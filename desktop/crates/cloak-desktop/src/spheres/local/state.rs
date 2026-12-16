@@ -13,6 +13,10 @@ use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
 use cloak_core::models::{CatalogModelSpec, InstalledModelStatus};
+use cloak_core::notebooks::{
+    NotebookDocument, NotebookLibrarySnapshot, NotebookTemplateKind, ProposedCellEdit,
+    build_template_cells, render_marimo_source,
+};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::benchmarks::{
     ActiveBenchmarkHandle, ActiveBenchmarkSubmitHandle, BenchProgress, BenchmarkSubmitPreview,
@@ -25,8 +29,11 @@ use gpui_kit::component::VirtualListScrollHandle;
 use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 pub(crate) type FileStamp = (SystemTime, u64);
@@ -85,6 +92,119 @@ pub(crate) enum SwarmTransportMode {
     ConfinedP2p,
 }
 
+/// Scope passed to the `cloak-web` offline website capture helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) enum WebsiteImportScope {
+    #[default]
+    Page,
+    Site,
+}
+
+impl WebsiteImportScope {
+    pub const fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Site => "site",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Page => "Single Page",
+            Self::Site => "Site Docs",
+        }
+    }
+}
+
+/// One captured page returned by `cloak-web` and stored on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WebsitePage {
+    pub url: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// Preview payload returned by `cloak-web` prior to explicit user save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WebsitePreview {
+    pub pages: Vec<WebsitePage>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Persisted metadata for an offline website snapshot stored on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedWebsiteRecord {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub page_count: usize,
+    pub saved_at: String,
+    #[serde(default)]
+    pub indexed: bool,
+    #[serde(default)]
+    pub rag_folder_id: Option<String>,
+    #[serde(default)]
+    pub index_error: Option<String>,
+}
+
+/// Cancellation handle for an active off-UI-thread `cloak-web` capture.
+pub(crate) struct ActiveWebsiteImportHandle {
+    pub url: String,
+    pub scope: WebsiteImportScope,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveWebsiteImportHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// Explicit state machine for `Local -> Websites` capture, preview, and retry.
+#[derive(Default)]
+pub(crate) enum WebsiteImportPhase {
+    #[default]
+    Idle,
+    InProgress {
+        handle: ActiveWebsiteImportHandle,
+    },
+    Preview {
+        url: String,
+        scope: WebsiteImportScope,
+        preview: WebsitePreview,
+        saving: bool,
+    },
+    Failed {
+        url: String,
+        scope: WebsiteImportScope,
+        message: String,
+    },
+}
+
+/// Reopened persisted website snapshot displayed in the offline reader.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenedWebsiteView {
+    pub record: SavedWebsiteRecord,
+    pub pages: Vec<WebsitePage>,
+    pub selected_page_ix: usize,
+}
+
+/// Real Privacy-Shield-scrubbed recipe preview over actual local workspace turns.
+#[derive(Debug, Clone)]
+pub(crate) struct RecipePreviewResult {
+    pub format: &'static str,
+    pub thread_count: usize,
+    pub raw_turn_count: usize,
+    pub included_record_count: usize,
+    pub deduped_count: usize,
+    pub secrets_redacted: usize,
+    pub output_bytes: usize,
+    pub approx_tokens: usize,
+    pub preview_excerpt: String,
+    pub truncated_preview: bool,
+}
+
 /// Per-window UI state entity for `CloakSphere::Local`.
 pub(crate) struct LocalUiState {
     pub bound_window_id: Option<WindowId>,
@@ -110,6 +230,8 @@ pub(crate) struct LocalUiState {
     pub bench_submit_gen: u64,
     pub legacy_import_gen: u64,
     pub pqc_audit_gen: u64,
+    pub notebook_gen: u64,
+    pub website_gen: u64,
 
     // Transient notices & cross-sphere return link
     pub status_notice: Option<String>,
@@ -157,13 +279,25 @@ pub(crate) struct LocalUiState {
     // Files / Websites / Notebooks / Recipes
     pub rag_scroll: VirtualListScrollHandle,
     pub rag_renewal_notice: Option<String>,
-    pub saved_websites: Vec<(String, String, String)>,
+    pub website_library_loaded: bool,
+    pub website_scope: WebsiteImportScope,
+    pub website_records: Vec<SavedWebsiteRecord>,
+    pub website_import_phase: WebsiteImportPhase,
+    pub website_opened: Option<OpenedWebsiteView>,
+    pub website_store_notice: Option<String>,
     pub websites_scroll: VirtualListScrollHandle,
     pub notebook_selected_id: String,
+    pub notebook_selected_doc_id: Option<String>,
+    pub notebook_selected_revision: u64,
+    pub notebook_library_loaded: bool,
+    pub notebook_library_snapshot: Option<NotebookLibrarySnapshot>,
     pub notebook_diff_mode: DiffMode,
+    pub notebook_diff_label: String,
     pub notebook_diff_state: Option<Entity<DiffState>>,
     pub notebook_launch_notice: Option<String>,
+    pub notebook_error_notice: Option<String>,
     pub recipe_format: &'static str,
+    pub recipe_preview: Option<RecipePreviewResult>,
 
     // Voice & Media
     pub voice_translate_pair: &'static str,
@@ -200,6 +334,7 @@ pub(crate) struct LocalUiState {
     pub bench_model_input: Option<Entity<InputState>>,
     pub inbox_note_input: Option<Entity<InputState>>,
     pub legacy_import_path_input: Option<Entity<InputState>>,
+    pub notebook_import_path_input: Option<Entity<InputState>>,
 
     // Secrets & SSH + nested Local PQC Audit (always run off UI thread)
     pub secrets_broker_running: bool,
@@ -242,6 +377,8 @@ impl Default for LocalUiState {
             bench_submit_gen: 1,
             legacy_import_gen: 1,
             pqc_audit_gen: 1,
+            notebook_gen: 1,
+            website_gen: 1,
             status_notice: None,
             return_deep_link: None,
             model_category: ModelCategoryTab::EverydayAgentic,
@@ -281,13 +418,25 @@ impl Default for LocalUiState {
             swarm_scroll: VirtualListScrollHandle::new(),
             rag_scroll: VirtualListScrollHandle::new(),
             rag_renewal_notice: None,
-            saved_websites: Vec::new(),
+            website_library_loaded: false,
+            website_scope: WebsiteImportScope::Page,
+            website_records: Vec::new(),
+            website_import_phase: WebsiteImportPhase::Idle,
+            website_opened: None,
+            website_store_notice: None,
             websites_scroll: VirtualListScrollHandle::new(),
             notebook_selected_id: "bioemu2-mlx".into(),
+            notebook_selected_doc_id: None,
+            notebook_selected_revision: 0,
+            notebook_library_loaded: false,
+            notebook_library_snapshot: None,
             notebook_diff_mode: DiffMode::Unified,
+            notebook_diff_label: String::new(),
             notebook_diff_state: None,
             notebook_launch_notice: None,
+            notebook_error_notice: None,
             recipe_format: "ChatML JSONL",
+            recipe_preview: None,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
             inbox_items: Vec::new(),
@@ -318,6 +467,7 @@ impl Default for LocalUiState {
             bench_model_input: None,
             inbox_note_input: None,
             legacy_import_path_input: None,
+            notebook_import_path_input: None,
             secrets_broker_running: false,
             git_signing_only: true,
             pqc_audit_running: false,
@@ -346,6 +496,13 @@ impl LocalUiState {
         self.bench_pending_submit_preview = None;
         self.swarm_seeding_enabled = false;
         self.swarm_pending_p2p_repo = None;
+        if matches!(
+            self.website_import_phase,
+            WebsiteImportPhase::InProgress { .. }
+        ) {
+            self.website_import_phase = WebsiteImportPhase::Idle;
+        }
+        self.website_gen = self.website_gen.saturating_add(1);
     }
 
     fn cancel_all_jobs(&mut self) {
@@ -358,6 +515,8 @@ impl LocalUiState {
         self.bench_progress = None;
         self.legacy_import_gen = self.legacy_import_gen.saturating_add(1);
         self.legacy_import_running = false;
+        self.notebook_gen = self.notebook_gen.saturating_add(1);
+        self.website_import_phase = WebsiteImportPhase::Idle;
     }
 
     pub fn enforce_policy_teardown(
@@ -369,8 +528,13 @@ impl LocalUiState {
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
         let has_bench_submit =
             self.active_bench_submit.is_some() || self.bench_pending_submit_preview.is_some();
+        let has_website = matches!(
+            self.website_import_phase,
+            WebsiteImportPhase::InProgress { .. }
+        );
         let has_online = self.active_download.is_some()
             || has_bench_submit
+            || has_website
             || self.swarm_seeding_enabled
             || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
@@ -396,28 +560,44 @@ impl LocalUiState {
             self.bench_pending_submit_preview = None;
             self.swarm_seeding_enabled = false;
             self.swarm_pending_p2p_repo = None;
-            self.status_notice = match (had_dl, had_swarm, had_submit) {
-                (true, true, _) => Some(
+            if has_website {
+                self.website_import_phase = WebsiteImportPhase::Idle;
+            }
+            self.website_gen = self.website_gen.saturating_add(1);
+            self.status_notice = match (had_dl, had_swarm, had_submit, has_website) {
+                (true, true, _, _) => Some(
                     "Privacy mode tightened: cancelled model download and stopped P2P seeding."
                         .into(),
                 ),
-                (true, false, _) => {
+                (true, false, _, _) => {
                     Some("Privacy mode tightened: cancelled active model download.".into())
                 }
-                (false, true, _) => Some(
+                (false, true, _, _) => Some(
                     "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request."
                         .into(),
                 ),
-                (false, false, true) => Some(
+                (false, false, true, _) => Some(
                     "Privacy mode tightened: cancelled opt-in benchmark submission immediately."
                         .into(),
                 ),
-                (false, false, false) => self.status_notice.take(),
+                (false, false, false, true) => {
+                    Some("Privacy mode tightened: cancelled active website capture.".into())
+                }
+                (false, false, false, false) => self.status_notice.take(),
             };
         }
         self.last_policy_epoch = policy_epoch;
         self.last_online_allowed = online_allowed;
         aborted_model
+    }
+
+    pub fn selected_notebook_doc(&self) -> Option<&NotebookDocument> {
+        let doc_id = self.notebook_selected_doc_id.as_deref()?;
+        self.notebook_library_snapshot
+            .as_ref()?
+            .notebooks
+            .iter()
+            .find(|d| d.document_id == doc_id)
     }
 
     pub fn ensure_notebook_diff(&mut self, cx: &mut App) -> Entity<DiffState> {
@@ -428,30 +608,125 @@ impl LocalUiState {
     }
 
     pub fn rebuild_notebook_diff(&mut self, cx: &mut App) {
-        let files =
-            DiffFile::parse(&sample_marimo_patch(&self.notebook_selected_id)).unwrap_or_default();
+        let (rev, label, patch) = if let Some(doc) = self.selected_notebook_doc() {
+            let (l, p) = build_document_diff(doc);
+            (doc.local_document_revision, l, p)
+        } else {
+            let (l, p) = build_template_preview_diff(&self.notebook_selected_id);
+            (0, l, p)
+        };
+        self.notebook_selected_revision = rev;
+        let files = DiffFile::parse(&patch).unwrap_or_default();
         let mode = self.notebook_diff_mode;
+        self.notebook_diff_label = label;
         self.notebook_diff_state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode)));
     }
 }
 
-pub(crate) fn sample_marimo_patch(notebook_id: &str) -> String {
-    format!(
-        "diff --git a/notebooks/{notebook_id}.py b/notebooks/{notebook_id}.py\n\
-         --- a/notebooks/{notebook_id}.py\n\
-         +++ b/notebooks/{notebook_id}.py\n\
-         @@ -1,9 +1,11 @@\n\
-          import marimo as mo\n\
-         +# Cloak local notebook (marimo 0.26.1 · Python 3.12 · zero cloud egress)\n\
-          app = mo.App(width=\"medium\")\n\
-          \n\
-          @app.cell\n\
-          def load_local_inputs():\n\
-         -    source = \"https://remote.example/dataset.csv\"\n\
-         +    source = \"./approved-library/local-sample.parquet\"\n\
-         +    verify_offline_sha256(source)\n\
-              return (source,)\n"
-    )
+fn format_source_as_unified_diff(rel_path: &str, source: &str) -> String {
+    let lines: Vec<&str> = source.lines().take(240).collect();
+    let line_count = lines.len().max(1);
+    let mut out = format!(
+        "diff --git a/{rel_path} b/{rel_path}\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{line_count} @@\n"
+    );
+    if lines.is_empty() {
+        out.push_str("+# (empty notebook)\n");
+    } else {
+        for line in lines {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn format_cell_edit_unified_diff(doc: &NotebookDocument, prop: &ProposedCellEdit) -> String {
+    let rel_path = format!("notebooks/{}/{}.py", doc.document_id, prop.cell_id);
+    let old_code = doc
+        .cells
+        .iter()
+        .find(|c| c.cell_id == prop.cell_id)
+        .map(|c| c.code.as_str())
+        .unwrap_or("");
+    let old_lines: Vec<&str> = old_code.lines().collect();
+    let new_lines: Vec<&str> = prop.proposed_code.lines().collect();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_mid_end = old_lines.len() - suffix;
+    let new_mid_end = new_lines.len() - suffix;
+    let mut out = format!(
+        "diff --git a/{rel_path} b/{rel_path}\n--- a/{rel_path}\n+++ b/{rel_path}\n\
+         @@ -{},{} +{},{} @@\n",
+        usize::from(!old_lines.is_empty()),
+        old_lines.len(),
+        usize::from(!new_lines.is_empty()),
+        new_lines.len(),
+    );
+    for line in &old_lines[..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[prefix..old_mid_end] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines[prefix..new_mid_end] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[old_mid_end..] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) fn build_document_diff(doc: &NotebookDocument) -> (String, String) {
+    if let Some(prop) = doc.proposed_edits.iter().find(|p| !p.committed) {
+        let label = format!(
+            "Proposed Cell Edit · {} · {} (rev {})",
+            doc.title, prop.cell_id, doc.local_document_revision
+        );
+        return (label, format_cell_edit_unified_diff(doc, prop));
+    }
+    let source = render_marimo_source(&doc.title, &doc.dependencies, &doc.cells);
+    let rel_path = format!("notebooks/{}/notebook.py", doc.document_id);
+    let label = format!(
+        "Saved Notebook · {} (rev {} · {} cells)",
+        doc.title,
+        doc.local_document_revision,
+        doc.cells.len()
+    );
+    (label, format_source_as_unified_diff(&rel_path, &source))
+}
+
+pub(crate) fn build_template_preview_diff(template_slug: &str) -> (String, String) {
+    let kind =
+        NotebookTemplateKind::parse(template_slug).unwrap_or(NotebookTemplateKind::BioEmu2Mlx);
+    let deps = kind.dependencies();
+    let cells = build_template_cells(kind);
+    let source = render_marimo_source(kind.default_title(), &deps, &cells);
+    let rel_path = format!("template-preview/{}.py", kind.id());
+    let label = format!(
+        "Template Preview (unsaved) · {} ({} cells)",
+        kind.default_title(),
+        cells.len()
+    );
+    (label, format_source_as_unified_diff(&rel_path, &source))
 }
 
 /// GPUI Global storing isolated `Entity<LocalUiState>` instances keyed by `window_id`.
@@ -523,7 +798,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
     );
     let rag_filter_input = mk("Search approved local folders & citations...", window, cx);
     let website_url_input = mk(
-        "https://docs.example.org/guide (saves offline Markdown snapshot)",
+        "https://docs.example.org/guide (import & preview offline Markdown)",
         window,
         cx,
     );
@@ -544,6 +819,11 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
     );
     let legacy_import_path_input = mk(
         "Optional legacy 0.11.5 data folder (blank uses default OS Cloak path)",
+        window,
+        cx,
+    );
+    let notebook_import_path_input = mk(
+        "Local .ipynb or .py file path to import as a read-only marimo notebook...",
         window,
         cx,
     );
@@ -580,6 +860,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             st.bench_model_input = Some(bench_model_input);
             st.inbox_note_input = Some(inbox_note_input);
             st.legacy_import_path_input = Some(legacy_import_path_input);
+            st.notebook_import_path_input = Some(notebook_import_path_input);
             cx.notify();
         }
     });

@@ -24,7 +24,7 @@ use cloak_ui_kit::{
     check_row, choice_btn, choice_strip, col, empty_group, end_truncate, format_thousands,
     format_usd_micros, grouped_rows, human_plural, kv_row, kv_sub, maybe_group_rows, metrics_rows,
     middle_truncate, padded_quiet, pick, quiet_value, row_sub, row_wrap, scroll_pane,
-    section_heading_xs, section_sub, switch_row, wrap_bar,
+    section_heading_xs, section_sub, selectable_mono, selectable_row, selectable_text, switch_row,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -289,18 +289,26 @@ impl WorkspaceWindow {
             .gap_4()
             .child(section_sub(schema.display_name.clone(), header_sub, cx))
             .when(ui.break_ui_mode == BreakUiMode::WorstCase, |el| {
-                el.child(banner(
-                    NoticeTone::ErrorRed,
-                    "Worst-Case Upstream Error & Long Model ID Stress Check",
-                    end_truncate(
-                        "HTTP 503 upstream_zdr_pool_exhausted: organization/enterprise-eu-\
-                         strict-zero-retention-confidential-inference-v4-llama-405b-fp8-\
-                         instruct-20261216-canary returned no verified enclave host; \
-                         stopped cleanly with zero silent failover.",
-                        180,
-                    ),
-                    cx,
-                ))
+                let err_diag = "HTTP 503 upstream_zdr_pool_exhausted: organization/enterprise-eu-\
+                    strict-zero-retention-confidential-inference-v4-llama-405b-fp8-\
+                    instruct-20261216-canary returned no verified enclave host; \
+                    stopped cleanly with zero silent failover.";
+                el.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2p5()
+                        .gap_1()
+                        .rounded(px(10.))
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(rgb(NoticeTone::ErrorRed.border_hex(dark)))
+                        .child(section_heading_xs(
+                            "Worst-Case Upstream Error & Long Model ID Stress Check",
+                        ))
+                        .child(selectable_text("cloud-worst-error-diag", err_diag, cx)),
+                )
             })
             .when_some(schema.platform_note.clone(), |el, note| {
                 let tone = if schema.platform_supported {
@@ -336,10 +344,17 @@ impl WorkspaceWindow {
                     kv_row("Plaintext visibility", None, plaintext_access_label(pm.plaintext_access), cx),
                     kv_row("Verification status", None, verification_status_label(pm.verification_status), cx),
                     kv_sub("Tor & cancellation", tor_support_label(def.tor_support), cancellation_label(def.cancellation_semantics), cx),
-                    kv_sub(
+                    selectable_row(
+                        format!("cloud-endpoint-{}", def.id),
                         "Billing & endpoint",
-                        end_truncate(&payment, 120),
-                        format!("{} · {} origin(s)", def.base_url, def.allowed_origins.len()),
+                        format!(
+                            "{} ({} origin(s)) · {}",
+                            def.base_url,
+                            def.allowed_origins.len(),
+                            end_truncate(&payment, 96)
+                        ),
+                        true,
+                        quiet_value("Selectable URL", cx),
                         cx,
                     ),
                 ];
@@ -474,14 +489,17 @@ impl WorkspaceWindow {
                 return grouped_rows(
                     "antseed-panel",
                     [
-                        kv_sub(
-                            format!("{} ({})", def.display_name, def.base_url),
+                        selectable_row(
+                            format!("antseed-endpoint-{}", def.id),
+                            def.display_name.clone(),
                             format!(
-                                "route_id: {} · authType: {auth_lbl} · Optional headers: x-antseed-peer, x-antseed-service · {}",
+                                "{} · route_id: {} · authType: {auth_lbl} · headers: x-antseed-peer, x-antseed-service · {}",
+                                def.base_url,
                                 def.id,
                                 plaintext_access_label(def.privacy_matrix.plaintext_access)
                             ),
-                            "Loopback Proxy",
+                            true,
+                            quiet_value("Loopback Proxy", cx),
                             cx,
                         ),
                         kv_sub(
@@ -840,17 +858,21 @@ impl WorkspaceWindow {
                         .when_some(trace, |inner, tr| {
                             inner
                                 .child(div().text_xs().font_medium().child(format!(
-                                    "{} · {} · {} ms",
-                                    tr.id, tr.stage_label, tr.latency_ms
+                                    "{} · {} · {} ms · Intel TDX/GPU: {} · Ed25519: {}",
+                                    tr.id,
+                                    tr.stage_label,
+                                    tr.latency_ms,
+                                    pick(tr.tdx_verified, "Verified", "Unverified"),
+                                    pick(tr.ed25519_verified, "Verified", "Pending"),
                                 )))
-                                .child(quiet_value(
-                                    format!(
-                                        "Intel TDX/GPU: {} · Ed25519 Receipt: {} · TLS {} · Receipt {}",
-                                        pick(tr.tdx_verified, "Verified", "Unverified"),
-                                        pick(tr.ed25519_verified, "Verified", "Pending"),
-                                        middle_truncate(&tr.gateway_tls_sha256, 28),
-                                        middle_truncate(&tr.wire_receipt_sha256, 28),
-                                    ),
+                                .child(selectable_mono(
+                                    format!("near-tls-sha-{}", tr.id),
+                                    format!("gatewayTlsSha256: {}", tr.gateway_tls_sha256),
+                                    cx,
+                                ))
+                                .child(selectable_mono(
+                                    format!("near-wire-sha-{}", tr.id),
+                                    format!("wireReceiptSha256: {}", tr.wire_receipt_sha256),
                                     cx,
                                 ))
                         })
@@ -1089,7 +1111,9 @@ impl WorkspaceWindow {
             res_rows.push(
                 div()
                     .id("pearl-local-egress-preview-box")
-                    .child(padded_quiet(prev, cx))
+                    .px_3()
+                    .py_2()
+                    .child(selectable_text("pearl-egress-preview-text", prev, cx))
                     .into_any_element(),
             );
         }
@@ -1141,15 +1165,12 @@ impl WorkspaceWindow {
             rcpt_rows.push(padded_quiet("No Pearl turns recorded yet.", cx));
         } else {
             rcpt_rows.extend(ui.pearl_receipts.iter().take(6).map(|r| {
-                kv_sub(
-                    format!("{} · {}", r.id, middle_truncate(&r.model_id, 36)),
-                    format!(
-                        "{} · {} · {}",
-                        r.residency.label(),
-                        r.timestamp_label,
-                        r.status
-                    ),
-                    format_usd_micros(r.cost_micro_usd),
+                selectable_row(
+                    format!("pearl-rcpt-{}", r.id),
+                    format!("{} · {}", r.residency.label(), r.timestamp_label),
+                    format!("{} · {} · {}", r.id, r.model_id, r.status),
+                    true,
+                    quiet_value(format_usd_micros(r.cost_micro_usd), cx),
                     cx,
                 )
             }));
@@ -1203,12 +1224,15 @@ impl WorkspaceWindow {
             .py_2p5()
             .gap_2()
             .child(
-                wrap_bar()
-                    .justify_between()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
                     .child(section_heading_xs(
                         "Enterprise Custom HTTPS URL (Draft-Before-Save)",
                     ))
-                    .child(quiet_value(
+                    .child(selectable_mono(
+                        "pearl-saved-custom-url",
                         format!(
                             "Saved: {}",
                             ui.pearl_saved_custom_url
@@ -1311,17 +1335,35 @@ impl WorkspaceWindow {
                     )),
             )
             .when_some(ui.pearl_url_error.clone(), |el, err| {
-                el.child(banner(NoticeTone::ErrorRed, "Custom URL rejected", err, cx))
+                el.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(rgb(NoticeTone::ErrorRed.border_hex(cx.theme().is_dark())))
+                        .child(section_heading_xs("Custom URL rejected"))
+                        .child(selectable_text("pearl-custom-url-error-text", err, cx)),
+                )
             })
             .when(ui.pearl_url_error.is_none(), |el| {
                 el.when_some(validation, |inner, res| {
-                    inner.child(quiet_value(
-                        match res {
-                            Ok(ok) => format!("Draft valid HTTPS endpoint: {ok}"),
-                            Err(e) => format!("Draft rejected before save: {e}"),
-                        },
-                        cx,
-                    ))
+                    inner.child(match res {
+                        Ok(ok) => selectable_mono(
+                            "pearl-draft-valid-url",
+                            format!("Draft valid HTTPS endpoint: {ok}"),
+                            cx,
+                        ),
+                        Err(e) => selectable_text(
+                            "pearl-draft-reject-msg",
+                            format!("Draft rejected before save: {e}"),
+                            cx,
+                        ),
+                    })
                 })
             })
     }
@@ -1388,26 +1430,33 @@ impl WorkspaceWindow {
             })
             .collect();
         rows.extend([
-            action_row(
+            selectable_row(
+                "malibu-agent-route-plan",
                 "Route Coding Agents via Malibu",
                 route_note,
-                ("malibu-route-agents-btn", "Prepare Agent Route Plan", Btn::Primary, false),
-                cx.listener(|this, _, _, cx| {
-                    let (_, live) = this.live_cloud_ctx(cx);
-                    if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
-                        return;
-                    }
-                    let port = this.host_readonly.read(cx).host.door_port;
-                    this.update_cloud_ui(cx, |st| {
-                        st.malibu_agent_route_note = Some(StampedNote {
-                            text: format!(
-                                "Agent route ready: OPENAI_BASE_URL=http://127.0.0.1:{port}/v1 (model: {})",
-                                st.malibu_selected_model
-                            ),
-                            stamp: live,
+                true,
+                btn(
+                    "malibu-route-agents-btn",
+                    "Prepare Agent Route Plan",
+                    Btn::Primary,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        let (_, live) = this.live_cloud_ctx(cx);
+                        if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+                            return;
+                        }
+                        let port = this.host_readonly.read(cx).host.door_port;
+                        this.update_cloud_ui(cx, |st| {
+                            st.malibu_agent_route_note = Some(StampedNote {
+                                text: format!(
+                                    "Agent route ready: OPENAI_BASE_URL=http://127.0.0.1:{port}/v1 (model: {})",
+                                    st.malibu_selected_model
+                                ),
+                                stamp: live,
+                            });
                         });
-                    });
-                }),
+                    }),
+                ),
                 cx,
             ),
             check_row(
@@ -1488,10 +1537,12 @@ impl WorkspaceWindow {
                 },
                 cx,
             ),
-            kv_sub(
+            selectable_row(
+                "blackthorn-policy-sha256",
                 "Policy SHA-256 (bllm gateway policy v1)",
-                middle_truncate(&policy_sha, 52),
-                "3/3 MPC · 9 prog · 3 launch",
+                policy_sha,
+                true,
+                quiet_value("3/3 MPC · 9 prog · 3 launch", cx),
                 cx,
             ),
             kv_sub(
@@ -1517,8 +1568,9 @@ impl WorkspaceWindow {
                             .iter()
                             .enumerate()
                             .map(|(ix, pk)| {
-                                quiet_value(
-                                    format!("Party {}: {}", ix + 1, middle_truncate(pk, 46)),
+                                selectable_mono(
+                                    format!("blackthorn-mpc-party-{}", ix + 1),
+                                    format!("Party {}: {pk}", ix + 1),
                                     cx,
                                 )
                             }),
