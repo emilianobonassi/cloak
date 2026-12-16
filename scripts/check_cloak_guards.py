@@ -11,10 +11,14 @@ Checks enforced:
      (while explicitly allowing internal source comments `//`/`///`, tests, and
      `docs/internal/**`).
   2. Anti-LOC-Gaming Detector (diff mode):
-     - Swift added lines: rejects >= 2 semicolons outside strings/comments, or
-       > 160-char lines packing multiple declarations.
-     - Rust added production lines: rejects > 140-char lines outside raw strings,
-       URLs, comments, and `#[cfg(test)]` / `tests/`.
+     - Added production lines > 140 chars across `.rs`, `.swift`, `.ts`, `.tsx`
+       (exempting comments, URLs, raw strings, Tailwind/SVG string-literal-only
+       tags, and test/Dev files).
+     - Swift added production lines: rejects >= 1 semicolon outside strings/comments
+       and >= 3-variable tuple-packing assignments `(a, b, c) = (x, y, z)`.
+     - Rust added production lines: rejects >= 2 `pub <field>:` declarations on one line.
+     - TypeScript/TSX added production lines: rejects >= 2 semicolons outside
+       strings/comments (exempting standard `for (...; ...; ...)` loop headers).
      - Test relocation guard: rejects removing `#[cfg(test)]` blocks from existing
        production `.rs` files without an `# APPROVED_TEST_MOVE:` trailer.
   3. Single-Source Metadata & Count Parity:
@@ -104,6 +108,19 @@ HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
 RUST_CFG_TEST_LINE_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 RUST_RAW_STRING_RE = re.compile(r'(?:^|[^A-Za-z0-9_])(?:b|c)?r#*"')
+SWIFT_RAW_STRING_RE = re.compile(r'#+"""|#+"|"""')
+MAX_ADDED_PROD_LINE_CHARS = 140
+RUST_PUB_FIELD_RE = re.compile(
+    r"\bpub(?:\s*\([^)]*\))?\s+"
+    r"(?!(?:fn|const|static|type|struct|enum|trait|mod|use|impl|extern|unsafe|async|crate|super|self|in)\b)"
+    r"[A-Za-z_][A-Za-z0-9_]*\s*:(?!:)"
+)
+_TS_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+_TS_FOR_START_RE = re.compile(r"\bfor\s*(?:await\s*)?\(")
+_TS_INLINE_PAIR_TYPE_RE = re.compile(r"(?<=[:<,|&])\s*\{[^{};]+;[^{};]+\}")
+_TS_TAILWIND_OR_SVG_ATTR_RE = re.compile(
+    r"""\b(?:className|d|points)\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+)
 APPROVED_TEST_MOVE_MARKER = "# APPROVED_TEST_MOVE:"
 
 PUBLIC_ROOT_DOCS = (
@@ -1297,6 +1314,233 @@ def _is_swift_test_or_dev_file(rel: str) -> bool:
     )
 
 
+def _is_ts_test_or_dev_file(rel: str) -> bool:
+    parts = rel.split("/")
+    return (
+        "tests" in parts
+        or "dev-fixtures" in parts
+        or rel.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".d.ts"))
+    )
+
+
+def strip_rust_strings_and_comments_single_line(line: str) -> str:
+    """Strip string/char/raw literals and comments from a single Rust line."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ni, _, skipped = _skip_rust_non_code(line, i, 1)
+        if skipped:
+            out.append(" ")
+            i = ni
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out)
+
+
+def strip_ts_strings_and_comments_single_line(line: str) -> str:
+    """Strip comments, string/template/regex literals, and JSX HTML entities from one TS/TSX line."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            end = line.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append(" ")
+            i = end + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append('""')
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == "$" and j + 1 < n and line[j + 1] == "{":
+                    j += 2
+                    depth = 1
+                    while j < n and depth > 0:
+                        c = line[j]
+                        if c == "\\":
+                            j += 2
+                            continue
+                        if c in ('"', "'"):
+                            q = c
+                            j += 1
+                            while j < n and line[j] != q:
+                                j += 2 if line[j] == "\\" else 1
+                            if j < n:
+                                j += 1
+                            continue
+                        if c == "{":
+                            depth += 1
+                        elif c == "}":
+                            depth -= 1
+                        j += 1
+                    continue
+                if line[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            out.append('""')
+            i = j
+            continue
+        if (
+            ch == "/"
+            and i + 1 < n
+            and line[i + 1] not in ("/", "*", ">")
+            and not (i > 0 and line[i - 1] == "<")
+        ):
+            k = i - 1
+            while k >= 0 and line[k] in " \t":
+                k -= 1
+            prev = line[k] if k >= 0 else ""
+            is_regex = k < 0 or not (prev.isalnum() or prev in "_$)]<\"'`")
+            if not is_regex and (prev.isalnum() or prev in "_$"):
+                word_end = k + 1
+                while k >= 0 and (line[k].isalnum() or line[k] in "_$"):
+                    k -= 1
+                is_regex = line[k + 1 : word_end] in _JSX_PRECEDING_KEYWORDS
+            if is_regex:
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n:
+                    rc = line[j]
+                    if rc == "\\":
+                        j += 2
+                        continue
+                    if rc == "[":
+                        in_class = True
+                    elif rc == "]" and in_class:
+                        in_class = False
+                    elif rc == "/" and not in_class:
+                        j += 1
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    while j < n and line[j].isalpha():
+                        j += 1
+                    out.append("//")
+                    i = j
+                    continue
+        out.append(ch)
+        i += 1
+    return _TS_HTML_ENTITY_RE.sub("", "".join(out))
+
+
+def _strip_ts_for_headers(stripped: str) -> str:
+    """Replace standard `for (...; ...; ...)` headers with spaces before counting semicolons."""
+    out: list[str] = []
+    pos = 0
+    n = len(stripped)
+    while pos < n:
+        m = _TS_FOR_START_RE.search(stripped, pos)
+        if not m:
+            out.append(stripped[pos:])
+            break
+        out.append(stripped[pos : m.start()])
+        j = m.end()
+        depth = 1
+        while j < n and depth > 0:
+            if stripped[j] == "(":
+                depth += 1
+            elif stripped[j] == ")":
+                depth -= 1
+            j += 1
+        out.append("for ()")
+        pos = j
+    return "".join(out)
+
+
+def _is_exempt_ts_long_line(raw_line: str) -> bool:
+    """Allow >140-char TS/TSX lines caused solely by Tailwind `className` or SVG `d`/`points` strings."""
+    if not _TS_TAILWIND_OR_SVG_ATTR_RE.search(raw_line):
+        return False
+    without_attrs = _TS_TAILWIND_OR_SVG_ATTR_RE.sub("", raw_line)
+    stripped = strip_ts_strings_and_comments_single_line(without_attrs)
+    if "=>" in stripped or ";" in stripped:
+        return False
+    return len(without_attrs) <= 80
+
+
+def _split_top_level_tuple(expr: str) -> list[str] | None:
+    """If `expr` is a single parenthesized tuple `(a, b, ...)`, return its top-level items."""
+    s = expr.strip()
+    if len(s) < 2 or s[0] != "(" or s[-1] != ")":
+        return None
+    depth = 0
+    items: list[str] = []
+    start = 1
+    for idx, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+            if depth == 0 and idx != len(s) - 1:
+                return None
+        elif ch == "," and depth == 1:
+            items.append(s[start:idx].strip())
+            start = idx + 1
+    if depth != 0:
+        return None
+    items.append(s[start:-1].strip())
+    return items if len(items) >= 2 and all(items) else None
+
+
+def _is_swift_tuple_packing(stripped: str) -> bool:
+    """Return True if a Swift line assigns a >=3-element tuple literal to a >=3-element tuple LHS."""
+    s = re.sub(
+        r"^(?:(?:public|private|fileprivate|internal|static)\s+)*(?:let|var)\s+",
+        "",
+        stripped.strip(),
+    )
+    if not s.startswith("("):
+        return False
+    depth = 0
+    close_idx = -1
+    for idx, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                close_idx = idx
+                break
+    if close_idx <= 0:
+        return False
+    lhs = s[: close_idx + 1]
+    rest = s[close_idx + 1 :].lstrip()
+    if not rest.startswith("=") or rest.startswith(("==", "=>")):
+        return False
+    rhs = rest[1:].strip()
+    lhs_items = _split_top_level_tuple(lhs)
+    rhs_items = _split_top_level_tuple(rhs)
+    return bool(lhs_items and rhs_items and len(lhs_items) >= 3 and len(rhs_items) >= 3)
+
+
 def _swift_decl_count(stripped_code: str) -> int:
     # Avoid false positives on single `if let a = x, let b = y` or `guard let ...` headers
     if _SWIFT_CONTROL_BINDING_RE.match(stripped_code) and ";" not in stripped_code:
@@ -1436,15 +1680,26 @@ def check_diff_text(
                     continue
 
                 # Check 2: Swift LOC gaming
-                if stripped.count(";") >= 2:
+                if ";" in stripped:
                     violations.append(
                         GuardViolation(
                             check="loc-gaming",
                             severity="P1",
                             file=rel,
                             line=ln,
-                            issue=f"Added Swift line packs {stripped.count(';')} semicolons on one line (LOC gaming).",
+                            issue=f"Added Swift line packs statement(s) with {stripped.count(';')} semicolon(s) on one line (LOC gaming).",
                             fix="Split statements onto separate idiomatic lines; never compress lines to fit `MAX_PROD_LOC`.",
+                        )
+                    )
+                elif _is_swift_tuple_packing(stripped):
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue="Added Swift line packs >= 3 variable assignments via tuple literal (LOC gaming).",
+                            fix="Assign each variable on its own idiomatic line instead of packing unrelated assignments into a tuple.",
                         )
                     )
                 elif len(raw_line) > 160 and _swift_decl_count(stripped) >= 2:
@@ -1456,6 +1711,21 @@ def check_diff_text(
                             line=ln,
                             issue=f"Added Swift line ({len(raw_line)} chars) packs multiple declarations (LOC gaming).",
                             fix="Place each declaration on its own line; never compress lines to fit `MAX_PROD_LOC`.",
+                        )
+                    )
+                elif (
+                    len(raw_line) > MAX_ADDED_PROD_LINE_CHARS
+                    and not HTTP_URL_RE.search(raw_line)
+                    and not SWIFT_RAW_STRING_RE.search(raw_line)
+                ):
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added Swift production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
+                            fix="Wrap long Swift statements idiomatically across multiple lines instead of compressing onto one line.",
                         )
                     )
 
@@ -1556,19 +1826,75 @@ def check_diff_text(
                 if ln in cfg_test_lines:
                     continue
                 trimmed = raw_line.lstrip()
-                if trimmed.startswith("//"):
+                if trimmed.startswith(("//", "/*", "*")):
                     continue
-                if HTTP_URL_RE.search(raw_line) or RUST_RAW_STRING_RE.search(raw_line):
-                    continue
-                if len(raw_line) > 140:
+                stripped_rs = strip_rust_strings_and_comments_single_line(raw_line)
+                pub_fields = RUST_PUB_FIELD_RE.findall(stripped_rs)
+                if len(pub_fields) >= 2:
                     violations.append(
                         GuardViolation(
                             check="loc-gaming",
                             severity="P1",
                             file=rel,
                             line=ln,
-                            issue=f"Added Rust production line is {len(raw_line)} chars (> 140 char LOC-gaming ceiling).",
+                            issue=f"Added Rust line packs {len(pub_fields)} `pub` struct fields on one line (LOC gaming).",
+                            fix="Format struct definitions with `rustfmt` (one field per line); never pack multiple `pub` fields onto one line.",
+                        )
+                    )
+                    continue
+                if HTTP_URL_RE.search(raw_line) or RUST_RAW_STRING_RE.search(raw_line):
+                    continue
+                if len(raw_line) > MAX_ADDED_PROD_LINE_CHARS:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added Rust production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
                             fix="Format idiomatically with `rustfmt` / multi-line wrapping instead of compressing statements onto one line.",
+                        )
+                    )
+
+        # TypeScript / TSX diff checks (LOC gaming)
+        if rel.endswith((".ts", ".tsx")) and not _is_ts_test_or_dev_file(rel):
+            for ln, raw_line in hunk.added:
+                trimmed = raw_line.lstrip()
+                if (
+                    not trimmed
+                    or trimmed.startswith(("//", "/*", "*"))
+                    or (trimmed.startswith("{/*") and trimmed.endswith("*/}"))
+                ):
+                    continue
+                stripped_ts = strip_ts_strings_and_comments_single_line(raw_line)
+                if not stripped_ts.strip():
+                    continue
+                semicolons = _TS_INLINE_PAIR_TYPE_RE.sub(
+                    "", _strip_ts_for_headers(stripped_ts)
+                ).count(";")
+                if semicolons >= 2:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added TypeScript/TSX line packs {semicolons} semicolons on one line (LOC gaming).",
+                            fix="Split statements or interface fields onto separate idiomatic lines instead of semicolon-packing.",
+                        )
+                    )
+                    continue
+                if HTTP_URL_RE.search(raw_line) or _is_exempt_ts_long_line(raw_line):
+                    continue
+                if len(raw_line) > MAX_ADDED_PROD_LINE_CHARS:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added TypeScript/TSX production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
+                            fix="Wrap long TypeScript/JSX lines cleanly across multiple lines (<= 140 chars).",
                         )
                     )
 

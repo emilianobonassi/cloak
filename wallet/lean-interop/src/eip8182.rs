@@ -419,9 +419,8 @@ pub fn eip8272_decode_verify_calldata(data: &[u8]) -> Result<Vec<RecentRootTuple
         count <= MAX_RECENT_ROOT_REFERENCES,
         format!("EIP-8272 tuple count {count} exceeds MAX_RECENT_ROOT_REFERENCES ({MAX_RECENT_ROOT_REFERENCES})"),
     )?;
-    data.chunks_exact(RECENT_ROOT_TUPLE_BYTES)
-        .map(RecentRootTuple::decode_72)
-        .collect()
+    let (chunks, _) = data.as_chunks::<RECENT_ROOT_TUPLE_BYTES>();
+    chunks.iter().map(|c| RecentRootTuple::decode_72(c)).collect()
 }
 
 fn canonical_verify_frame(
@@ -894,7 +893,7 @@ pub fn validate_eip8182_spend_tx(
         format!("EIP-8182 dep_verify claim count {dep_count} exceeds max_statements_per_tx ({})", ctx.spec.max_statements_per_tx),
     )?;
     let mut triples = Vec::with_capacity(dep_count);
-    for chunk in f4.data.chunks_exact(DEPENDENCY_TRIPLE_LEN) {
+    for chunk in f4.data.as_chunks::<DEPENDENCY_TRIPLE_LEN>().0 {
         invalid_env(chunk[..31].iter().all(|&b| b == 0), "EIP-8288 triple missing 31-byte zero prefix")?;
         let scheme = chunk[31];
         precheck(

@@ -193,6 +193,137 @@ class AntiLocGamingTests(unittest.TestCase):
         )
         self.assertEqual(approved, [])
 
+    def test_catches_single_swift_semicolon_and_tuple_packing_with_clean_exemptions(self) -> None:
+        bad_diff = (
+            "--- a/app/Sources/RegentsCloak/Packed.swift\n"
+            "+++ b/app/Sources/RegentsCloak/Packed.swift\n"
+            "@@ -1,0 +2,4 @@\n"
+            "+for _ in 0..<n { val = val + 1; idx += 1 }\n"
+            "+(self.loading, self.error, self.items) = (false, nil, [])\n"
+            "+let (a, b, c) = (1, 2, 3)\n"
+            "+let overlong = computeSomething(firstArg: alphaValue, secondArg: betaValue, thirdArg: gammaValue, fourthArg: deltaValue, fifthArg: epsilonValue)\n"
+        )
+        violations = ccg.check_diff_text(bad_diff)
+        self.assertEqual(len(violations), 4, f"Expected 4 violations, got: {violations}")
+        self.assertTrue(all(v.check == "loc-gaming" for v in violations))
+
+        # Exemptions: 2-tuple swap, destructuring from call, tuple comparison, URLs, raw strings, comments, Dev/Tests
+        ok_diff = (
+            "--- a/app/Sources/RegentsCloak/Clean.swift\n"
+            "+++ b/app/Sources/RegentsCloak/Clean.swift\n"
+            "@@ -1,0 +2,8 @@\n"
+            "+(a, b) = (b, a)\n"
+            "+let (x, y) = computePair()\n"
+            "+let (p, q, r) = try await fetchTriple()\n"
+            "+if (a, b, c) == (1, 2, 3) {}\n"
+            '+let raw = #"this raw string is intentionally longer than 140 characters ' + ("x" * 90) + '"#\n'
+            '+let doc = "https://example.com/' + ("segment/" * 18) + '"\n'
+            "+// " + ("comment word " * 14) + "\n"
+            '+let sel = #selector(NSObject.description) // trailing; comment\n'
+            "--- a/app/Sources/RegentsCloak/Dev/BreakUIHarness.swift\n"
+            "+++ b/app/Sources/RegentsCloak/Dev/BreakUIHarness.swift\n"
+            "@@ -1,0 +2,2 @@\n"
+            "+let a = 1; let b = 2\n"
+            "+let longDev = " + ("1 + " * 40) + "0\n"
+        )
+        self.assertEqual(ccg.check_diff_text(ok_diff), [])
+
+    def test_catches_rust_multi_pub_field_packing_and_allows_single_field_or_fn(self) -> None:
+        bad_diff = (
+            "--- a/core/crates/cloak-core/src/dto.rs\n"
+            "+++ b/core/crates/cloak-core/src/dto.rs\n"
+            "@@ -1,0 +2,2 @@\n"
+            "+    pub id: String, pub count: u64,\n"
+            "+    pub(crate) alpha: i32, pub(super) beta: i32,\n"
+        )
+        violations = ccg.check_diff_text(bad_diff)
+        self.assertEqual(len(violations), 2, f"Expected 2 violations, got: {violations}")
+        self.assertTrue(all(v.check == "loc-gaming" for v in violations))
+
+        ok_diff = (
+            "--- a/core/crates/cloak-core/src/dto.rs\n"
+            "+++ b/core/crates/cloak-core/src/dto.rs\n"
+            "@@ -1,0 +2,5 @@\n"
+            "+    pub id: String,\n"
+            "+    pub fn handle(a: usize, b: usize) -> usize { a + b }\n"
+            '+    const EXAMPLE: &str = "pub a: u8, pub b: u8";\n'
+            "+    // pub a: u8, pub b: u8\n"
+            "+    pub const LIMIT: usize = 10;\n"
+        )
+        self.assertEqual(ccg.check_diff_text(ok_diff), [])
+
+    def test_catches_ts_tsx_semicolon_packing_and_long_lines_with_exemptions(self) -> None:
+        long_ts_code = (
+            "export const mergedValue = computeAlpha(firstInput) + computeBeta(secondInput) + "
+            "computeGamma(thirdInput) + computeDelta(fourthInput) + computeEpsilon(fifthInput);"
+        )
+        long_packed_jsx = (
+            '      <button type="button" disabled={busy || !ready} onClick={() => runAction(item.id)} '
+            'className="cloak-btn-primary inline-flex items-center gap-1.5">Run Action Now</button>'
+        )
+        self.assertGreater(len(long_ts_code), 140)
+        self.assertGreater(len(long_packed_jsx), 140)
+
+        bad_diff = (
+            "--- a/windows/src/views/SampleView.tsx\n"
+            "+++ b/windows/src/views/SampleView.tsx\n"
+            "@@ -1,0 +2,10 @@\n"
+            "+setAlpha(1); setBeta(2);\n"
+            "+export interface Crammed { a: string; b: number; c: boolean; }\n"
+            "+for (let i = 0; i < 5; i++) { doA(i); doB(i); }\n"
+            f"+{long_ts_code}\n"
+            f"+{long_packed_jsx}\n"
+            "+<span>a</span><button onClick={() => { a(); b(); }}>x</button>\n"
+            "+const x = <span>a</span>; setA(1); setB(2); const y = <span>b</span>;\n"
+            '+<Icon className="x" /><button onClick={() => { a(); b(); }}>x</button>\n'
+            '+<span>a</span><button onClick={() => { a(); b(); }} className="flex items-center justify-between gap-2 rounded-lg border border-hairline px-3 py-2 text-xs font-medium text-sec">x</button>\n'
+            '+<span>a</span><button onClick={() => run()} className="flex items-center justify-between gap-2 rounded-lg border border-hairline px-3 py-2 text-xs font-medium text-sec">x</button>\n'
+        )
+        violations = ccg.check_diff_text(bad_diff)
+        self.assertEqual(len(violations), 10, f"Expected 10 violations, got: {violations}")
+        self.assertTrue(all(v.check == "loc-gaming" for v in violations))
+        self.assertFalse(
+            ccg._is_exempt_ts_long_line(
+                '<span>a</span><button onClick={() => { a(); b(); }} '
+                'className="flex items-center justify-between gap-2 rounded-lg border border-hairline px-3 py-2 text-xs font-medium text-sec">x</button>'
+            )
+        )
+
+        tailwind_only = (
+            '    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] '
+            'border border-hairline bg-subtle px-3 py-2 text-[12px] font-medium text-sec">'
+        )
+        svg_path_only = (
+            '      <path d="M8 3.5Q7.2 1.8 5.8 1M8 3.5Q8.8 1.8 10.2 1M8 3.5C9.9 4.5 13.4 6.7 13.4 9.9'
+            'C13.4 13.1 10.9 15 8 15C5.1 15 2.6 13.1 2.6 9.9" fill="none" />'
+        )
+        self.assertGreater(len(tailwind_only), 140)
+        self.assertGreater(len(svg_path_only), 140)
+
+        ok_diff = (
+            "--- a/windows/src/views/SampleView.tsx\n"
+            "+++ b/windows/src/views/SampleView.tsx\n"
+            "@@ -1,0 +2,11 @@\n"
+            "+for (let i = 0; i < items.length; i++) {\n"
+            "+  const label = `a; b; ${items[i]}`;\n"
+            "+  const rx = /[;;]+/g;\n"
+            "+  const copy = 'first; second; third'; // comment; with; semicolons\n"
+            "+  const el = <p>Model Card &amp; Files &mdash; Ready</p>;\n"
+            "+  function pair(opts: { a: string; b: number }) { return opts.a; }\n"
+            "+  const [prog, setProg] = useState<{ block: number; target: number } | null>(null);\n"
+            f"+{tailwind_only}\n"
+            f"+{svg_path_only}\n"
+            '+  const docs = "https://example.com/' + ("path/" * 25) + '";\n'
+            "+  // " + ("comment text " * 14) + "\n"
+            "+  {/* " + ("jsx comment " * 14) + " */}\n"
+            "--- a/windows/tests/sample.test.ts\n"
+            "+++ b/windows/tests/sample.test.ts\n"
+            "@@ -1,0 +2,2 @@\n"
+            "+const a = 1; const b = 2; const c = 3;\n"
+            f"+{long_ts_code}\n"
+        )
+        self.assertEqual(ccg.check_diff_text(ok_diff), [])
+
 
 class MetadataParityTests(unittest.TestCase):
     def test_catches_stale_doc_loc_ceiling_and_hardcoded_tla_count(self) -> None:
