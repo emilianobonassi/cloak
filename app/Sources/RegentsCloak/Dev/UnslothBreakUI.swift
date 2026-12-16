@@ -2055,9 +2055,13 @@ final class BreakUIStore {
             }
         )
         store.inFlightReservedMicroUSD = 0
+        store.sessionSpentMicroUSD = snap.receipts.prefix(2).compactMap(\.estimatedMicroUsd).reduce(0) { $0 &+ $1 }
         store.toolApprovals = snap.toolApprovals
         store.streamState = snap.streamState
         store.lastValidation = snap.validation
+        store.lastEgressPreview = snap.egressPreview
+        store.detectedAgents = ["claude-code", "codex", "opencode"]
+        store.wiredAgents = snap.hasAPIKey ? ["claude-code", "opencode"] : []
     }
 
     var pearlSnapshotOverride: PearlBreakUISnapshot?
@@ -2079,7 +2083,14 @@ final class BreakUIStore {
             let ts = (isW && i == 0) ? Date(timeIntervalSince1970: 0) : Date().addingTimeInterval(Double(-i * 180))
             let cost: UInt64? = (isW && i == 0) ? nil : (isW ? 999_999_990_000 : 12_500)
             let note = isW ? "<script>alert(1)</script> [click](https://evil.example) · 👩🏽‍💻 Priya" : "Completed via Pearl"
-            return PearlUsageReceiptDTO(timestamp: ts, residency: res, endpointHost: host, modelId: models[i].id, estimatedMicroUsd: cost, status: "completed", redactedSummary: note)
+            let rHost = (isW && i == 1) ? "unexpected-proxy.example.com" : host
+            return PearlUsageReceiptDTO(
+                timestamp: ts, residency: res, endpointHost: rHost, modelId: models[i].id,
+                promptTokens: 400, completionTokens: 120, cachedPromptTokens: 280,
+                estimatedMicroUsd: cost, status: "completed",
+                viaTor: isW && i % 2 == 0, latencyMs: UInt64(110 + (i % 5) * 28),
+                privacyMaskedCount: isW ? 3 : 1, redactedSummary: note
+            )
         }
         let cat = n == 0 ? nil : PearlCatalogSnapshotDTO(residency: res, endpointOrigin: host, keyFingerprintPrefix: "deadbeef", fetchedAt: .now, models: models)
         let conn: PearlConnectionState = mode == .empty ? .unconfigured : (isW ? .creditExhausted("Top up at platform.pearlresearch.ai") : .connected(modelCount: n, latencyMs: 118, host: host))
@@ -2101,8 +2112,25 @@ final class BreakUIStore {
                 PearlSchemaValidationErrorDTO(path: "$.items[\($0)].amount_micro_usd", message: "Expected integer >= 0 (error #\($0) · Benachrichtigungseinstellungen)")
             })
             : nil
-        let prof = PearlConnectionProfileDTO(residency: res, selectedModelId: models.first?.id, dailySpendCapMicroUsd: isW ? 0 : 25_000_000)
-        return PearlBreakUISnapshot(profile: prof, hasAPIKey: mode != .empty, connectionState: conn, catalog: cat, receipts: receipts, toolApprovals: apprs, streamState: stream, validation: val)
+        let prof = PearlConnectionProfileDTO(
+            residency: res, selectedModelId: models.first?.id,
+            dailySpendCapMicroUsd: isW ? 0 : 25_000_000,
+            sessionSpendCapMicroUsd: isW ? 5_000_000 : 0
+        )
+        let preview: PearlEgressPreviewDTO? = isW
+            ? PearlEgressPreviewDTO(
+                allowed: true, maskedPiiCount: 2,
+                previewPrompt: "Summarize Q3 report for [EMAIL_1] at [PATH_1]",
+                estimatedPromptTokens: 42, estimatedMicroUsd: 1_850,
+                estimatedCachedSavingsPct: 75, localAiMicroUsd: 0,
+                residencyHost: host, viaTor: true, transportLabel: "Tor · TLS 1.3"
+            )
+            : nil
+        return PearlBreakUISnapshot(
+            profile: prof, hasAPIKey: mode != .empty, connectionState: conn, catalog: cat,
+            receipts: receipts, toolApprovals: apprs, streamState: stream, validation: val,
+            egressPreview: preview
+        )
     }
 }
 
@@ -2115,6 +2143,7 @@ struct PearlBreakUISnapshot: Sendable {
     let toolApprovals: [PearlToolApprovalItem]
     let streamState: PearlStreamState
     let validation: PearlSchemaValidationResultDTO?
+    let egressPreview: PearlEgressPreviewDTO?
     let offlineSession: Bool
     let profileBlocked: Bool
     let residencyDraft: PearlResidency?
@@ -2125,6 +2154,7 @@ struct PearlBreakUISnapshot: Sendable {
         catalog: PearlCatalogSnapshotDTO?, receipts: [PearlUsageReceiptDTO],
         toolApprovals: [PearlToolApprovalItem], streamState: PearlStreamState,
         validation: PearlSchemaValidationResultDTO?,
+        egressPreview: PearlEgressPreviewDTO? = nil,
         offlineSession: Bool = false, profileBlocked: Bool = false,
         residencyDraft: PearlResidency? = nil, customBaseURLDraft: String? = nil
     ) {
@@ -2136,6 +2166,7 @@ struct PearlBreakUISnapshot: Sendable {
         self.toolApprovals = toolApprovals
         self.streamState = streamState
         self.validation = validation
+        self.egressPreview = egressPreview
         self.offlineSession = offlineSession
         self.profileBlocked = profileBlocked
         self.residencyDraft = residencyDraft
@@ -2785,6 +2816,9 @@ enum BreakUISnapshotRunner {
         snap("p10_worst_680_light", out, w: 680, h: 1200, scheme: .light, mkPearl())
         snap("p10_worst_360_dark", out, w: 360, h: 1200, mkPearl())
         snap("p10_worst_360_dark_bottom", out, w: 360, h: 1200, scrollEnd: true, mkPearl())
+        snap("p10_worst_320_dark", out, w: 320, h: 1200, mkPearl())
+        snap("p10_worst_320_dark_bottom", out, w: 320, h: 1200, scrollEnd: true, mkPearl())
+        snap("p10_worst_320_light", out, w: 320, h: 1200, scheme: .light, mkPearl())
         snap("p10_worst_rtl_680", out, w: 680, h: 1200, dir: .rightToLeft, mkPearl())
         snap("p10_worst_xxl_680", out, w: 680, h: 1200, ts: .accessibility3, mkPearl())
 

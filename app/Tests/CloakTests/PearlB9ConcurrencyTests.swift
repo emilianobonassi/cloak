@@ -341,4 +341,83 @@ struct PearlB9ConcurrencyTests {
         #expect(eval(doorPaused: true, wired: true)?.kind == .doorPaused)
         #expect(eval() == nil)
     }
+
+    @Test("10x Pearl parity: verified receipts, telemetry summary, preview_egress FFI, session cap reset, 8 agents, and isVisible")
+    func pearl10xVerifiedReceiptsPreviewSessionCapAndContracts() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "cloak-pearl-10x-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let euOk = PearlUsageReceiptDTO(
+            residency: .enterpriseEu, endpointHost: "inference-eu.pearlresearch.ai",
+            modelId: "pearl/eu-1", promptTokens: 200, completionTokens: 80, cachedPromptTokens: 150,
+            estimatedMicroUsd: 100_000, status: "completed", viaTor: true, latencyMs: 140,
+            privacyMaskedCount: 3, redactedSummary: "EU ok"
+        )
+        let euBad = PearlUsageReceiptDTO(
+            residency: .enterpriseEu, endpointHost: "proxy.evil.example",
+            modelId: "pearl/eu-1", status: "completed", viaTor: false, latencyMs: 260,
+            privacyMaskedCount: 1, redactedSummary: "Mismatch"
+        )
+        #expect(euOk.residencyVerified(customBaseURL: nil))
+        #expect(!euBad.residencyVerified(customBaseURL: nil))
+        #expect(euOk.transportLabel == "Tor · TLS 1.3")
+        #expect(euBad.transportLabel == "Direct HTTPS · TLS 1.3")
+
+        let tel = PearlFormatting.summarizeTelemetry(receipts: [euOk, euBad], customBaseURL: nil)
+        #expect(tel.avgLatencyMs == 200)
+        #expect(tel.cacheHitPct == 75)
+        #expect(tel.cachedTokensSaved == 150)
+        #expect(tel.verifiedReceiptCount == 1)
+        #expect(tel.totalReceiptCount == 2)
+        #expect(tel.totalPrivacyMasked == 4)
+
+        // FFI: preview_egress blocks secrets & masks PII locally ($0) and reset_session_spend preserves daily spend.
+        let profile = PearlConnectionProfileDTO(
+            residency: .enterpriseEu, viaTor: true,
+            dailySpendCapMicroUsd: 1_000_000, sessionSpendCapMicroUsd: 200_000, perRequestCapMicroUsd: 500_000
+        )
+        struct SaveP: Encodable { let dataDir: String; let profile: PearlConnectionProfileDTO }
+        let _: PearlPersistedStateDTO = try CloakFFI.invoke("pearl.save_profile", params: SaveP(dataDir: dir.path, profile: profile))
+
+        struct PreviewP: Encodable { let dataDir: String; let systemPrompt: String; let userPrompt: String }
+        let prevOk: PearlEgressPreviewDTO = try CloakFFI.invoke(
+            "pearl.preview_egress",
+            params: PreviewP(dataDir: dir.path, systemPrompt: "Sys", userPrompt: "Mail alice@example.com")
+        )
+        #expect(prevOk.allowed && prevOk.maskedPiiCount >= 1 && prevOk.localAiMicroUsd == 0)
+        #expect(prevOk.residencyHost == "inference-eu.pearlresearch.ai")
+
+        let prevBlocked: PearlEgressPreviewDTO = try CloakFFI.invoke(
+            "pearl.preview_egress",
+            params: PreviewP(dataDir: dir.path, systemPrompt: "Sys", userPrompt: "sk-prl-infapi-0123456789abcdef01234567")
+        )
+        #expect(!prevBlocked.allowed && !prevBlocked.blockedSecrets.isEmpty)
+
+        struct ResP: Encodable { let dataDir: String; let estimatedMicroUsd: UInt64 }
+        let r1: PearlTurnReservationDTO = try CloakFFI.invoke("pearl.reserve_turn", params: ResP(dataDir: dir.path, estimatedMicroUsd: 180_000))
+        struct SetP: Encodable { let dataDir: String; let reservationId: UInt64; let sentToUpstream: Bool; let receipt: PearlUsageReceiptDTO? }
+        let _: PearlTurnSettlementDTO = try CloakFFI.invoke(
+            "pearl.settle_turn",
+            params: SetP(dataDir: dir.path, reservationId: r1.reservationId, sentToUpstream: true, receipt: euOk)
+        )
+        let afterReset: PearlSpendSummaryDTO = try CloakFFI.invoke(
+            "pearl.reset_session_spend", params: CloakFFIDataDirParams(dataDir: dir.path)
+        )
+        #expect((afterReset.sessionSettledMicroUsd ?? 0) == 0 && afterReset.settledTodayMicroUsd == 100_000)
+
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let pearlStore = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlStore.swift"), encoding: .utf8)
+        let pearlView = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlWorkspaceView.swift"), encoding: .utf8)
+        let localWork = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift"), encoding: .utf8)
+        for agentID in ["claude-code", "codex", "hermes", "grok-build", "opencode", "aider", "continue", "cline"] {
+            #expect(pearlStore.contains("\"\(agentID)\""))
+        }
+        #expect(pearlStore.contains("pearl.preview_egress"))
+        #expect(pearlStore.contains("pearl.reset_session_spend"))
+        #expect(pearlView.contains("let isVisible: Bool"))
+        #expect(pearlView.contains("guard isVisible else { return }"))
+        #expect(localWork.contains("PearlWorkspaceView(settings: settings, supervisor: supervisor, isVisible: isVisible)"))
+    }
 }

@@ -2739,7 +2739,10 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                         }
                         Ok(tr) => {
                             let settings = CloudRouteSettings::from_config(cfg);
-                            if let Some(ref mut guard) = pearl_guard { guard.mark_sent(); }
+                            if let Some(ref mut guard) = pearl_guard {
+                                guard.set_privacy_masked_count(ctx.redaction_map.len().min(u32::MAX as usize) as u32);
+                                guard.mark_sent();
+                            }
                             let pearl_progress = std::sync::Mutex::new((
                                 String::new(),
                                 Option::<String>::None,

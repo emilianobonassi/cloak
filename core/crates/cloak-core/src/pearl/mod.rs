@@ -23,6 +23,9 @@ use uuid::Uuid;
 use crate::cloud_usage::NormalizedTokenUsage;
 use crate::credentials::EncryptedCredentialStore;
 use crate::diagnostics::redact_diagnostic_text;
+use crate::privacy_shield::{
+    PrivacyShield, PrivacyShieldError, PrivacyShieldPolicy, RedactionMap,
+};
 use crate::security_profile::{DoorRoute, SecurityProfile};
 use crate::state::sha256;
 use crate::storage::{self, SecretStore};
@@ -50,6 +53,18 @@ pub const PEARL_CATALOG_TTL_SECS: u64 = 300;
 pub const PEARL_MAX_CUSTOM_URL_LEN: usize = 2048;
 pub const PEARL_MAX_RECEIPTS: usize = 1000;
 pub const PEARL_MAX_CONCURRENCY_CAP: u8 = 16;
+
+/// Canonical 8 flagship coding agents supported for 1-click Cloak Incognito Pearl wiring.
+pub const PEARL_CODING_AGENTS: &[(&str, &str, &str)] = &[
+    ("claude-code", "Claude Code", "Anthropic CLI routed via Cloak localhost pass"),
+    ("codex", "Codex CLI", "OpenAI Codex agent routed via Cloak Door"),
+    ("hermes", "Hermes", "Autonomous agent routed via Cloak Door"),
+    ("grok-build", "Cursor / Grok Build", "Editor agent routed via Cloak Door"),
+    ("opencode", "OpenCode", "OpenAI-compatible localhost coding agent"),
+    ("aider", "Aider", "Terminal pair programmer over 127.0.0.1"),
+    ("continue", "Continue", "IDE assistant routed via Cloak Door"),
+    ("cline", "Cline", "Autonomous editor agent with local approval"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +131,8 @@ pub struct PearlConnectionProfile {
     pub daily_spend_cap_micro_usd: u64,
     #[serde(default = "default_per_req_cap")]
     pub per_request_cap_micro_usd: u64,
+    #[serde(default)]
+    pub session_spend_cap_micro_usd: u64,
 }
 
 fn default_concurrency() -> u8 { 4 }
@@ -133,6 +150,7 @@ impl Default for PearlConnectionProfile {
             max_concurrency: default_concurrency(),
             daily_spend_cap_micro_usd: default_daily_cap(),
             per_request_cap_micro_usd: default_per_req_cap(),
+            session_spend_cap_micro_usd: 0,
         }
     }
 }
@@ -258,25 +276,16 @@ impl PearlError {
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || o[0] == 0
-        || o[0] >= 240
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation()
+        || o[0] == 0 || o[0] >= 240
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-        || ip.is_multicast()
+    ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+        || ip.is_unicast_link_local() || ip.is_multicast()
         || ip.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
         || ip.to_ipv4().is_some_and(is_disallowed_ipv4)
 }
@@ -312,13 +321,9 @@ pub fn validate_custom_base_url(raw: &str) -> Result<String, PearlError> {
         }
         Some(Host::Domain(dom)) => {
             let norm = dom.trim_end_matches('.').to_ascii_lowercase();
-            if norm.is_empty()
-                || norm.contains('%')
-                || norm == "localhost"
-                || norm.ends_with(".localhost")
-                || norm.ends_with(".local")
-                || norm.ends_with(".internal")
-            {
+            let bad = norm.is_empty() || norm.contains('%') || norm == "localhost"
+                || norm.ends_with(".localhost") || norm.ends_with(".local") || norm.ends_with(".internal");
+            if bad {
                 return Err(block_url("Custom Pearl URL cannot target localhost or local-network hostnames."));
             }
         }
@@ -451,6 +456,12 @@ pub struct PearlUsageReceipt {
     pub client_stopped: bool,
     #[serde(default)]
     pub store_prompts_posture: StorePromptsPosture,
+    #[serde(default)]
+    pub via_tor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub privacy_masked_count: u32,
     pub redacted_summary: String,
 }
 
@@ -464,6 +475,8 @@ pub struct PearlReceiptInput<'a> {
     pub status: &'a str,
     pub partial_stream: bool,
     pub client_stopped: bool,
+    pub latency_ms: Option<u64>,
+    pub privacy_masked_count: u32,
     pub raw_summary: &'a str,
 }
 
@@ -485,8 +498,152 @@ impl PearlUsageReceipt {
             partial_stream: input.partial_stream,
             client_stopped: input.client_stopped,
             store_prompts_posture: profile.store_prompts,
+            via_tor: profile.via_tor,
+            latency_ms: input.latency_ms,
+            privacy_masked_count: input.privacy_masked_count,
             redacted_summary: redact_diagnostic_text(input.raw_summary),
         }
+    }
+
+    pub fn expected_residency_host(&self, custom_base_url: Option<&str>) -> Option<String> {
+        let base = match self.residency {
+            PearlResidency::Global => PEARL_GLOBAL_BASE_URL.to_string(),
+            PearlResidency::EnterpriseEu => PEARL_EU_BASE_URL.to_string(),
+            PearlResidency::EnterpriseCustom => validate_custom_base_url(custom_base_url?).ok()?,
+        };
+        Url::parse(&base).ok()?.host_str().map(str::to_ascii_lowercase)
+    }
+
+    pub fn residency_verified(&self, custom_base_url: Option<&str>) -> bool {
+        let actual = self.endpoint_host.trim().to_ascii_lowercase();
+        !actual.is_empty() && self.expected_residency_host(custom_base_url).is_some_and(|exp| exp == actual)
+    }
+
+    pub const fn transport_label(&self) -> &'static str {
+        if self.via_tor { "Tor · TLS 1.3" } else { "Direct HTTPS · TLS 1.3" }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PearlTelemetrySummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<u8>,
+    pub cached_tokens_saved: u64,
+    pub verified_receipt_count: usize,
+    pub total_receipt_count: usize,
+    pub total_privacy_masked: u64,
+}
+
+pub fn summarize_pearl_telemetry(state: &PearlPersistedState) -> PearlTelemetrySummary {
+    let custom = state.profile.custom_base_url.as_deref();
+    let (mut lat_sum, mut lat_n, mut prompt_sum, mut cached_sum, mut verified, mut masked) = (0u64, 0u64, 0u64, 0u64, 0usize, 0u64);
+    for r in &state.recent_receipts {
+        if let Some(ms) = r.latency_ms.filter(|&m| m > 0) {
+            lat_sum = lat_sum.saturating_add(ms);
+            lat_n += 1;
+        }
+        prompt_sum = prompt_sum.saturating_add(r.prompt_tokens.unwrap_or(0));
+        cached_sum = cached_sum.saturating_add(r.cached_prompt_tokens.unwrap_or(0));
+        verified += usize::from(r.residency_verified(custom));
+        masked = masked.saturating_add(u64::from(r.privacy_masked_count));
+    }
+    PearlTelemetrySummary {
+        avg_latency_ms: (lat_n > 0).then(|| (lat_sum / lat_n).max(1)),
+        cache_hit_pct: (prompt_sum > 0 && cached_sum > 0)
+            .then(|| ((cached_sum.min(prompt_sum).saturating_mul(100)) / prompt_sum).min(100) as u8),
+        cached_tokens_saved: cached_sum,
+        verified_receipt_count: verified,
+        total_receipt_count: state.recent_receipts.len(),
+        total_privacy_masked: masked,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PearlEgressPreview {
+    pub allowed: bool,
+    pub blocked_secrets: Vec<String>,
+    pub masked_pii_count: u32,
+    pub preview_prompt: String,
+    pub estimated_prompt_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cached_savings_pct: Option<u8>,
+    pub local_ai_micro_usd: u64,
+    pub residency_host: String,
+    pub via_tor: bool,
+    pub transport_label: String,
+}
+
+pub fn estimate_pearl_turn_micro_usd(
+    state: &PearlPersistedState,
+    model_id: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> Option<u64> {
+    let model = state.cached_catalog.as_ref()?.models.iter().find(|m| m.id == model_id)?;
+    estimate_model_micro_usd(model, prompt_tokens, completion_tokens)
+}
+
+fn estimate_model_micro_usd(model: &PearlModelRecord, prompt_tokens: u64, completion_tokens: u64) -> Option<u64> {
+    let (in_rate, out_rate) = (model.input_usd_per_mtok?, model.output_usd_per_mtok?);
+    if !in_rate.is_finite() || !out_rate.is_finite() || in_rate < 0.0 || out_rate < 0.0 {
+        return None;
+    }
+    let micro = ((prompt_tokens as f64) * in_rate + (completion_tokens as f64) * out_rate).round();
+    if !micro.is_finite() || micro < 0.0 {
+        return None;
+    }
+    let total = if micro >= (u64::MAX as f64) { u64::MAX } else { micro as u64 };
+    (total > 0).then_some(total)
+}
+
+/// Runs Privacy Shield + cost estimation locally ($0, zero egress) before sending a Pearl prompt.
+pub fn preview_pearl_egress(
+    state: &PearlPersistedState,
+    model_id: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    policy: &PrivacyShieldPolicy,
+) -> PearlEgressPreview {
+    let selected_id = model_id
+        .map(str::trim).filter(|s| !s.is_empty())
+        .or(state.profile.selected_model_id.as_deref()).unwrap_or("unselected");
+    let body = build_cache_stable_chat_request(
+        selected_id, Some(system_prompt), &[json!({ "role": "user", "content": user_prompt })], &[], true,
+    );
+    let raw_bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let mut map = RedactionMap::default();
+    let (allowed, blocked_secrets, masked_pii_count, preview_prompt) =
+        match PrivacyShield::protect_request_json(&raw_bytes, &mut map, policy) {
+            Ok(prot) => {
+                let wire = serde_json::from_slice::<Value>(&prot.data).ok()
+                    .and_then(|v| v.get("messages")?.as_array()?.last()?.get("content")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| user_prompt.to_string());
+                (true, Vec::new(), prot.masked_count.min(u32::MAX as usize) as u32, wire)
+            }
+            Err(PrivacyShieldError::SecretBlocked { kinds, .. }) => (false, kinds, 0, redact_diagnostic_text(user_prompt)),
+            Err(_) => (false, vec!["Privacy Shield error".into()], 0, String::new()),
+        };
+    let est_prompt = ((system_prompt.len() + user_prompt.len() + 3) / 4).max(1) as u64;
+    let model = state.cached_catalog.as_ref().and_then(|c| c.models.iter().find(|m| m.id == selected_id));
+    let estimated_micro_usd = model.and_then(|m| estimate_model_micro_usd(m, est_prompt, 512));
+    let estimated_cached_savings_pct = model.and_then(|m| {
+        let (inp, cached) = (m.input_usd_per_mtok?, m.cached_input_usd_per_mtok?);
+        (inp > 0.0 && cached >= 0.0 && cached < inp).then(|| (((inp - cached) / inp) * 100.0).round().clamp(1.0, 99.0) as u8)
+    });
+    let residency_host = state.profile.resolved_base_url().ok()
+        .and_then(|u| Url::parse(&u).ok().and_then(|p| p.host_str().map(str::to_string)))
+        .unwrap_or_else(|| "unconfigured".into());
+    let via_tor = state.profile.via_tor;
+    PearlEgressPreview {
+        allowed, blocked_secrets, masked_pii_count, preview_prompt, estimated_prompt_tokens: est_prompt,
+        estimated_micro_usd, estimated_cached_savings_pct, local_ai_micro_usd: 0, residency_host, via_tor,
+        transport_label: if via_tor { "Tor · TLS 1.3".into() } else { "Direct HTTPS · TLS 1.3".into() },
     }
 }
 
@@ -570,6 +727,10 @@ pub struct PearlSpendSummary {
     pub settled_today_micro_usd: u64,
     pub in_flight_reserved_micro_usd: u64,
     pub effective_today_micro_usd: u64,
+    #[serde(default)]
+    pub session_settled_micro_usd: u64,
+    #[serde(default)]
+    pub session_effective_micro_usd: u64,
     pub active_turns: usize,
     pub daily_spend: PearlDailySpendLedger,
 }
@@ -653,23 +814,14 @@ impl PearlPersistedState {
         if self.daily_spend.utc_day == today {
             return;
         }
-        if self.daily_spend.utc_day.is_empty() {
-            let (legacy_total, legacy_turns) =
-                sum_receipts_for_utc_date(&self.recent_receipts, now.date_naive());
-            self.daily_spend = PearlDailySpendLedger {
-                utc_day: today,
-                settled_micro_usd: legacy_total,
-                settled_turns: legacy_turns,
-                conservative_fallback_turns: 0,
-            };
+        let (settled_micro_usd, settled_turns) = if self.daily_spend.utc_day.is_empty() {
+            sum_receipts_for_utc_date(&self.recent_receipts, now.date_naive())
         } else {
-            self.daily_spend = PearlDailySpendLedger {
-                utc_day: today,
-                settled_micro_usd: 0,
-                settled_turns: 0,
-                conservative_fallback_turns: 0,
-            };
-        }
+            (0, 0)
+        };
+        self.daily_spend = PearlDailySpendLedger {
+            utc_day: today, settled_micro_usd, settled_turns, conservative_fallback_turns: 0,
+        };
     }
 
     /// Authoritative settled spend for `now`'s UTC calendar day.
@@ -686,20 +838,29 @@ impl PearlPersistedState {
 }
 
 static PEARL_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static PEARL_INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, HashMap<u64, InFlightReservation>>>> =
-    OnceLock::new();
+static PEARL_INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, DirInFlightState>>> = OnceLock::new();
 static PEARL_RESERVATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default)]
+struct DirInFlightState {
+    session_settled_micro_usd: u64,
+    reservations: HashMap<u64, InFlightReservation>,
+}
 
 #[derive(Debug, Clone)]
 struct InFlightReservation {
     reserved_micro_usd: u64,
 }
 
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn pearl_state_lock() -> &'static Mutex<()> {
     PEARL_STATE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn pearl_inflight_map() -> &'static Mutex<HashMap<PathBuf, HashMap<u64, InFlightReservation>>> {
+fn pearl_inflight_map() -> &'static Mutex<HashMap<PathBuf, DirInFlightState>> {
     PEARL_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -707,19 +868,10 @@ fn canonical_pearl_dir(data_dir: &Path) -> PathBuf {
     fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
 }
 
-fn active_inflight_totals(
-    map: &HashMap<PathBuf, HashMap<u64, InFlightReservation>>,
-    key: &Path,
-) -> (usize, u64) {
-    let Some(entries) = map.get(key) else {
-        return (0, 0);
-    };
-    let count = entries.len();
-    let reserved = entries
-        .values()
-        .map(|e| e.reserved_micro_usd)
-        .fold(0u64, u64::saturating_add);
-    (count, reserved)
+fn active_inflight_totals(map: &HashMap<PathBuf, DirInFlightState>, key: &Path) -> (usize, u64, u64) {
+    let Some(dir_state) = map.get(key) else { return (0, 0, 0); };
+    let reserved = dir_state.reservations.values().map(|e| e.reserved_micro_usd).fold(0u64, u64::saturating_add);
+    (dir_state.reservations.len(), reserved, dir_state.session_settled_micro_usd)
 }
 
 fn normalized_custom_url(raw: Option<&str>) -> Option<String> {
@@ -769,9 +921,7 @@ fn mutate_pearl_state_raw<T, F>(data_dir: &Path, f: F) -> Result<T, PearlError>
 where
     F: FnOnce(&mut PearlPersistedState) -> Result<T, PearlError>,
 {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_unpoison(pearl_state_lock());
     let mut state = load_pearl_state_raw(data_dir);
     let out = f(&mut state)?;
     save_pearl_state(data_dir, &state)?;
@@ -801,49 +951,30 @@ pub fn commit_pearl_catalog_if_matching(
     current_key_fingerprint: Option<&str>,
     snapshot: PearlCatalogSnapshot,
 ) -> Result<PearlCatalogCommitResult, PearlError> {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_unpoison(pearl_state_lock());
     let mut state = load_pearl_state(data_dir);
+    let stale_res = |msg: &str, catalog| {
+        Ok(PearlCatalogCommitResult { committed: false, stale: true, reason: Some(msg.into()), catalog })
+    };
     if state.profile.residency != expected_residency {
-        return Ok(PearlCatalogCommitResult {
-            committed: false,
-            stale: true,
-            reason: Some("Pearl residency changed while refreshing models; discarded stale catalog.".into()),
-            catalog: state.cached_catalog,
-        });
+        return stale_res("Pearl residency changed while refreshing models; discarded stale catalog.", state.cached_catalog);
     }
     if expected_residency == PearlResidency::EnterpriseCustom {
         let cur_url = normalized_custom_url(state.profile.custom_base_url.as_deref());
         let exp_url = normalized_custom_url(expected_custom_base_url);
         if exp_url.is_some() && cur_url != exp_url {
-            return Ok(PearlCatalogCommitResult {
-                committed: false,
-                stale: true,
-                reason: Some("Pearl custom endpoint changed while refreshing models; discarded stale catalog.".into()),
-                catalog: state.cached_catalog,
-            });
+            return stale_res("Pearl custom endpoint changed while refreshing models; discarded stale catalog.", state.cached_catalog);
         }
     }
     if let Some(cur_fp) = current_key_fingerprint
         && !expected_key_fingerprint.is_empty()
         && cur_fp != expected_key_fingerprint
     {
-        return Ok(PearlCatalogCommitResult {
-            committed: false,
-            stale: true,
-            reason: Some("Pearl API key changed while refreshing models; discarded stale catalog.".into()),
-            catalog: state.cached_catalog,
-        });
+        return stale_res("Pearl API key changed while refreshing models; discarded stale catalog.", state.cached_catalog);
     }
     state.cached_catalog = Some(snapshot.clone());
     save_pearl_state(data_dir, &state)?;
-    Ok(PearlCatalogCommitResult {
-        committed: true,
-        stale: false,
-        reason: None,
-        catalog: Some(snapshot),
-    })
+    Ok(PearlCatalogCommitResult { committed: true, stale: false, reason: None, catalog: Some(snapshot) })
 }
 
 /// Durably records a redacted Pearl receipt and updates `daily_spend` independently of
@@ -889,16 +1020,12 @@ fn push_redacted_receipt(state: &mut PearlPersistedState, mut receipt: PearlUsag
 }
 
 fn with_synced_pearl_state<R>(data_dir: &Path, now: DateTime<Utc>, f: impl FnOnce(PearlPersistedState) -> R) -> R {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_unpoison(pearl_state_lock());
     let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(now);
     f(state)
 }
 
-/// Clears persisted `cached_catalog` (for example on API key removal or rotation) while
-/// preserving durable `daily_spend`, profile policy, and redacted audit receipts.
 pub fn clear_pearl_cached_catalog(data_dir: &Path) -> Result<PearlPersistedState, PearlError> {
     mutate_pearl_state(data_dir, |state| {
         state.cached_catalog = None;
@@ -906,8 +1033,6 @@ pub fn clear_pearl_cached_catalog(data_dir: &Path) -> Result<PearlPersistedState
     })
 }
 
-/// Clears displayed `recent_receipts` while preserving durable `daily_spend` so clearing
-/// UI receipts NEVER resets today's spend budget.
 pub fn clear_pearl_receipts_preserving_spend(
     data_dir: &Path,
     now: DateTime<Utc>,
@@ -920,30 +1045,38 @@ pub fn clear_pearl_receipts_preserving_spend(
     })
 }
 
-/// Returns authoritative durable daily spend plus outstanding in-flight reservations.
 pub fn pearl_active_spend_summary(data_dir: &Path, now: DateTime<Utc>) -> PearlSpendSummary {
     with_synced_pearl_state(data_dir, now, |state| {
         let settled = state.settled_today_micro_usd(now);
         let key = canonical_pearl_dir(data_dir);
-        let (active_turns, in_flight) = {
-            let map = pearl_inflight_map()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active_inflight_totals(&map, &key)
-        };
+        let (active_turns, in_flight, session_settled) = active_inflight_totals(&lock_unpoison(pearl_inflight_map()), &key);
         PearlSpendSummary {
             utc_day: pearl_utc_day(now),
             settled_today_micro_usd: settled,
             in_flight_reserved_micro_usd: in_flight,
             effective_today_micro_usd: settled.saturating_add(in_flight),
+            session_settled_micro_usd: session_settled,
+            session_effective_micro_usd: session_settled.saturating_add(in_flight),
             active_turns,
             daily_spend: state.daily_spend,
         }
     })
 }
 
-/// Atomically enforces Pearl max concurrency and daily/per-request spend caps across both
-/// durable settled spend AND active in-flight reservations, registering a new reservation.
+pub fn pearl_reset_session_spend(data_dir: &Path, now: DateTime<Utc>) -> PearlSpendSummary {
+    let key = canonical_pearl_dir(data_dir);
+    {
+        let mut map = lock_unpoison(pearl_inflight_map());
+        if let Some(entry) = map.get_mut(&key) {
+            entry.session_settled_micro_usd = 0;
+            if entry.reservations.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+    pearl_active_spend_summary(data_dir, now)
+}
+
 pub fn pearl_reserve_turn(
     data_dir: &Path,
     estimated_micro_usd: u64,
@@ -953,38 +1086,35 @@ pub fn pearl_reserve_turn(
         let settled = state.settled_today_micro_usd(now);
         let key = canonical_pearl_dir(data_dir);
         let max_conc = state.profile.effective_concurrency();
-        let mut map = pearl_inflight_map()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (active_turns, active_reserved) = active_inflight_totals(&map, &key);
+        let mut map = lock_unpoison(pearl_inflight_map());
+        let (active_turns, active_reserved, session_settled) = active_inflight_totals(&map, &key);
         if active_turns >= usize::from(max_conc) {
             return Err(PearlError::ConcurrencyLimit { max: max_conc });
         }
-        let effective_spent = settled.saturating_add(active_reserved);
         if let PearlSpendCapDecision::Blocked { reason } =
-            check_pearl_spend_cap(&state.profile, effective_spent, estimated_micro_usd)
+            check_pearl_spend_cap(&state.profile, settled.saturating_add(active_reserved), estimated_micro_usd)
         {
             return Err(PearlError::SpendCapExceeded(reason));
         }
+        if state.profile.session_spend_cap_micro_usd > 0 {
+            let proj = session_settled.saturating_add(active_reserved).saturating_add(estimated_micro_usd);
+            if proj > state.profile.session_spend_cap_micro_usd {
+                return Err(PearlError::SpendCapExceeded(format!(
+                    "Projected Pearl session spend (${:.4}) exceeds session cap (${:.4}).",
+                    proj as f64 / 1_000_000.0, state.profile.session_spend_cap_micro_usd as f64 / 1_000_000.0
+                )));
+            }
+        }
         let reservation_id = PEARL_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        map.entry(key)
-            .or_default()
-            .insert(reservation_id, InFlightReservation { reserved_micro_usd: estimated_micro_usd });
+        map.entry(key).or_default().reservations.insert(reservation_id, InFlightReservation { reserved_micro_usd: estimated_micro_usd });
         Ok(PearlTurnReservation {
-            reservation_id,
-            utc_day: pearl_utc_day(now),
-            reserved_micro_usd: estimated_micro_usd,
-            settled_today_micro_usd: settled,
-            in_flight_reserved_micro_usd: active_reserved.saturating_add(estimated_micro_usd),
+            reservation_id, utc_day: pearl_utc_day(now), reserved_micro_usd: estimated_micro_usd,
+            settled_today_micro_usd: settled, in_flight_reserved_micro_usd: active_reserved.saturating_add(estimated_micro_usd),
             active_turns: active_turns + 1,
         })
     })
 }
 
-/// Idempotently reconciles an in-flight Pearl reservation exactly once.
-/// - `sent_to_upstream == false` (definite pre-charge failure): releases reservation with $0 charged.
-/// - `sent_to_upstream == true`: settles actual `receipt.estimated_micro_usd`, or falls back
-///   conservatively to `reserved_micro_usd` when upstream usage or pricing is missing.
 pub fn pearl_settle_turn(
     data_dir: &Path,
     reservation_id: u64,
@@ -995,66 +1125,50 @@ pub fn pearl_settle_turn(
     with_synced_pearl_state(data_dir, now, |mut state| {
         let key = canonical_pearl_dir(data_dir);
         let (removed, remaining_turns, remaining_in_flight) = {
-            let mut map = pearl_inflight_map()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let removed = map.get_mut(&key).and_then(|m| m.remove(&reservation_id));
-            if map.get(&key).is_some_and(HashMap::is_empty) {
+            let mut map = lock_unpoison(pearl_inflight_map());
+            let removed = map.get_mut(&key).and_then(|d| d.reservations.remove(&reservation_id));
+            if map.get(&key).is_some_and(|d| d.reservations.is_empty() && d.session_settled_micro_usd == 0) {
                 map.remove(&key);
             }
-            let (turns, reserved) = active_inflight_totals(&map, &key);
+            let (turns, reserved, _) = active_inflight_totals(&map, &key);
             (removed, turns, reserved)
         };
-        let build_settlement = |st: PearlPersistedState, already_settled, charged, used_fallback| {
-            PearlTurnSettlement {
-                reservation_id,
-                already_settled,
-                charged_micro_usd: charged,
-                used_conservative_fallback: used_fallback,
-                settled_today_micro_usd: st.settled_today_micro_usd(now),
-                in_flight_reserved_micro_usd: remaining_in_flight,
-                active_turns: remaining_turns,
-                receipt_count: st.recent_receipts.len(),
-                daily_spend: st.daily_spend,
-            }
+        let build = |st: PearlPersistedState, already_settled, charged_micro_usd, used_conservative_fallback| PearlTurnSettlement {
+            reservation_id, already_settled, charged_micro_usd, used_conservative_fallback,
+            settled_today_micro_usd: st.settled_today_micro_usd(now), in_flight_reserved_micro_usd: remaining_in_flight,
+            active_turns: remaining_turns, receipt_count: st.recent_receipts.len(), daily_spend: st.daily_spend,
         };
-        let Some(entry) = removed else {
-            return Ok(build_settlement(state, true, 0, false));
-        };
-        if !sent_to_upstream {
-            return Ok(build_settlement(state, false, 0, false));
-        }
-
-        let mut charged = entry.reserved_micro_usd;
-        let mut used_fallback = true;
+        let Some(entry) = removed else { return Ok(build(state, true, 0, false)); };
+        if !sent_to_upstream { return Ok(build(state, false, 0, false)); }
+        let (mut charged, mut used_fallback) = (entry.reserved_micro_usd, true);
         if let Some(mut r) = receipt {
             match r.estimated_micro_usd {
                 Some(v) if v > 0 => {
                     charged = v;
                     used_fallback = false;
                 }
-                _ => {
-                    r.estimated_micro_usd = (charged > 0).then_some(charged);
-                }
+                _ => r.estimated_micro_usd = (charged > 0).then_some(charged),
             }
             push_redacted_receipt(&mut state, r);
         }
-
         if charged > 0 {
             record_settled_daily_spend(&mut state.daily_spend, charged, used_fallback);
+            let mut map = lock_unpoison(pearl_inflight_map());
+            let dir_entry = map.entry(key).or_default();
+            dir_entry.session_settled_micro_usd = dir_entry.session_settled_micro_usd.saturating_add(charged);
         }
         save_pearl_state(data_dir, &state)?;
-        Ok(build_settlement(state, false, charged, used_fallback))
+        Ok(build(state, false, charged, used_fallback))
     })
 }
 
-/// RAII guard for Rust callers ensuring an in-flight Pearl reservation is always settled
-/// exactly once — releasing on pre-charge failure or conservatively billing if dropped after send.
 #[derive(Debug)]
 pub struct PearlReservationGuard {
     data_dir: PathBuf,
     reservation_id: u64,
     reserved_micro_usd: u64,
+    started_at: std::time::Instant,
+    privacy_masked_count: u32,
     sent_to_upstream: bool,
     settled: bool,
 }
@@ -1063,29 +1177,25 @@ impl PearlReservationGuard {
     pub fn reserve(data_dir: &Path, estimated_micro_usd: u64) -> Result<Self, PearlError> {
         let token = pearl_reserve_turn(data_dir, estimated_micro_usd, Utc::now())?;
         Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            reservation_id: token.reservation_id,
-            reserved_micro_usd: token.reserved_micro_usd,
-            sent_to_upstream: false,
-            settled: false,
+            data_dir: data_dir.to_path_buf(), reservation_id: token.reservation_id,
+            reserved_micro_usd: token.reserved_micro_usd, started_at: std::time::Instant::now(),
+            privacy_masked_count: 0, sent_to_upstream: false, settled: false,
         })
     }
+    pub fn reservation_id(&self) -> u64 { self.reservation_id }
+    pub fn reserved_micro_usd(&self) -> u64 { self.reserved_micro_usd }
+    pub fn set_privacy_masked_count(&mut self, count: u32) { self.privacy_masked_count = count; }
+    pub fn mark_sent(&mut self) { self.sent_to_upstream = true; }
 
-    pub fn reservation_id(&self) -> u64 {
-        self.reservation_id
-    }
-
-    pub fn reserved_micro_usd(&self) -> u64 {
-        self.reserved_micro_usd
-    }
-
-    pub fn mark_sent(&mut self) {
-        self.sent_to_upstream = true;
-    }
-
-    pub fn settle_with_receipt(&mut self, receipt: PearlUsageReceipt) -> Result<PearlTurnSettlement, PearlError> {
+    pub fn settle_with_receipt(&mut self, mut receipt: PearlUsageReceipt) -> Result<PearlTurnSettlement, PearlError> {
         self.sent_to_upstream = true;
         self.settled = true;
+        if receipt.latency_ms.is_none() {
+            receipt.latency_ms = Some(self.started_at.elapsed().as_millis().max(1) as u64);
+        }
+        if receipt.privacy_masked_count == 0 && self.privacy_masked_count > 0 {
+            receipt.privacy_masked_count = self.privacy_masked_count;
+        }
         pearl_settle_turn(&self.data_dir, self.reservation_id, Some(receipt), true, Utc::now())
     }
 
@@ -1099,13 +1209,7 @@ impl Drop for PearlReservationGuard {
     fn drop(&mut self) {
         if !self.settled {
             self.settled = true;
-            let _ = pearl_settle_turn(
-                &self.data_dir,
-                self.reservation_id,
-                None,
-                self.sent_to_upstream,
-                Utc::now(),
-            );
+            let _ = pearl_settle_turn(&self.data_dir, self.reservation_id, None, self.sent_to_upstream, Utc::now());
         }
     }
 }
