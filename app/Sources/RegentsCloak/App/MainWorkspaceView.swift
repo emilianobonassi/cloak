@@ -146,6 +146,14 @@ final class MainWindowSelection {
         }
     }
     var requestedEVMTab: ShieldedWalletTab?
+    var regentsSlug: String = "gallery" {
+        didSet {
+            if regentsSlug != oldValue {
+                let slug = regentsSlug
+                Speed.untilDrawn("regents \(slug)")
+            }
+        }
+    }
     var privateRail: PrivateFundsRail = .defaultRail {
         didSet {
             if privateRail != oldValue {

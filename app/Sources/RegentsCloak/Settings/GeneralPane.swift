@@ -177,10 +177,14 @@ struct GeneralPane: View {
                     Switch("Remote Control", isOn: $settings.remoteControlEnabled).disabled(!effectiveProfile.allowsCloudIntegrations)
                 }
             }
-            AppIconSection(settings: settings)
             RegentsAccountSection(profile: effectiveProfile)
             walletBackupHealthSection
             Section("Launch & History") {
+                LabeledContent("Show app icon") {
+                    Picker("Show app icon", selection: $settings.appIconVisibility) {
+                        ForEach(AppIconVisibility.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden().pickerStyle(.menu).fixedSize()
+                }
                 Row("Launch at login", note: "Opens Cloak ready in the menu bar — local models load on demand, and Tor starts only when you pick a Tor route.") {
                     VStack(alignment: .trailing, spacing: 4) {
                         Switch("Launch at login", isOn: Binding(get: { login.isOn }, set: { login = LoginItem.set($0) }))
@@ -284,72 +288,6 @@ struct GeneralPane: View {
                 }
             }
         } header: { Text("Wallet Backup Boundaries") } footer: { Text("Cloak keeps keys strictly on this Mac with zero iCloud sync. Back up each active boundary before erasing or replacing your Mac.") }
-    }
-}
-
-private struct AppIconSection: View {
-    @Bindable var settings: AppSettings
-    private static let alternates: [CloakAppIconStyle] = [.classic, .stealth, .obsidian]
-
-    var body: some View {
-        Section("App Icon") {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Dynamic").font(.caption).foregroundStyle(.secondary)
-                        iconTile(selected: settings.appIconStyle == .dynamic, width: 156) {
-                            HStack(spacing: 8) {
-                                iconThumb(.dynamic, tintOverlay: nil)
-                                iconThumb(.obsidian, tintOverlay: nil)
-                                iconThumb(.stealth, tintOverlay: Color.accentColor.opacity(0.22))
-                            }
-                        } action: { settings.appIconStyle = .dynamic }
-                        HStack(spacing: 4) {
-                            Text("Cloak").font(.caption.weight(settings.appIconStyle == .dynamic ? .semibold : .regular))
-                            Text("— Default").font(.caption).foregroundStyle(.secondary)
-                        }.frame(width: 156)
-                    }
-                    Divider().frame(height: 62).padding(.top, 20)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Alternates").font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
-                            ForEach(Self.alternates) { style in
-                                VStack(spacing: 5) {
-                                    iconTile(selected: settings.appIconStyle == style, width: 72) { iconThumb(style, tintOverlay: nil) } action: { settings.appIconStyle = style }
-                                    Text(style.title).font(.caption.weight(settings.appIconStyle == style ? .semibold : .regular))
-                                        .foregroundStyle(settings.appIconStyle == style ? .primary : .secondary)
-                                }
-                            }
-                        }
-                    }
-                }.padding(.vertical, 4)
-            }
-            LabeledContent("Show app icon") {
-                Picker("Show app icon", selection: $settings.appIconVisibility) {
-                    ForEach(AppIconVisibility.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden().pickerStyle(.menu).fixedSize()
-            }
-        }
-    }
-
-    private func iconTile<Content: View>(selected: Bool, width: CGFloat, @ViewBuilder content: () -> Content, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            ZStack {
-                LinearGradient(colors: [Color.accentColor.opacity(0.45), Color.blue.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                content()
-            }
-            .frame(width: width, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 2.5 : 0.75))
-        }.buttonStyle(.plain)
-    }
-
-    private func iconThumb(_ style: CloakAppIconStyle, tintOverlay: Color?) -> some View {
-        Image(nsImage: CloakAppIconRenderer.previewImage(for: style)).resizable().interpolation(.high)
-            .frame(width: 36, height: 36)
-            .overlay(tintOverlay ?? .clear)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }
 }
 

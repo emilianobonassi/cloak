@@ -49,6 +49,12 @@ extension AppDelegate {
     func showLocalWorkspace() { showMain(sphere: .local) }
     func showLocalWorkspace(page: LocalWorkspaceView.Page, returnTo: CloakReturnLink? = nil) { localWorkspaceSelection.page = page; showMain(sphere: .local, returnTo: returnTo) }
     func showLocalWork(tab: LocalWorkTab? = nil) { if let tab { mainSelection.localWorkTab = tab }; showMain(sphere: .localWork) }
+    func showRegents(slug: String? = nil) {
+        if let slug, !slug.isEmpty {
+            mainSelection.regentsSlug = slug == "today" ? "gallery" : slug
+        }
+        showMain(sphere: .regents)
+    }
     func showSettings() { settings.show() }
     func showCredits() { mainWindow.show(); mainSelection.activeSheet = .credits }
     func showTrustProofs() { mainWindow.show(); mainSelection.activeSheet = .trustProofs }

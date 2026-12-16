@@ -228,7 +228,13 @@ struct SettingsView: View {
 
                 Button { AppDelegate.current?.showMainWindow() } label: {
                     HStack(spacing: 9) {
-                        Image(nsImage: CloakAppIconRenderer.previewImage(for: settings.appIconStyle)).resizable().interpolation(.high).frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        Image(nsImage: NSApp?.applicationIconImage
+                            ?? NSImage(named: NSImage.applicationIconName)
+                            ?? NSImage())
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Cloak Engine").font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                             Text(engineStatusSubtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)

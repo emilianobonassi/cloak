@@ -45,7 +45,7 @@ final class AppSettings {
         case betterModelOfferClosed, trioOnboardingClosed, notifyWhenReady, quickBarOffered
         case completedCodingAgentQuickstart, pinnedChats, lastChat, releaseNotesSeen
         case pinnedLocalModels, persistEncryptedKVCache, yukonRunnerConfig, offlineSessionEnforced, compatChatModels
-        case updateChannel, deviceLabel, remoteControlEnabled, appIconStyle, appIconVisibility
+        case updateChannel, deviceLabel, remoteControlEnabled, appIconVisibility
         case colorSchemePreference, interfaceStyle, tintWithTheme, lightTheme, darkTheme
         case paneDensity, sidebarBehavior, hiddenSpheres, pinnedSphereApps
         case notifySecurityAlerts, notifyModelDownloads, notifyChatReplies, notifyWorkUpdates, notifySound
@@ -352,7 +352,6 @@ final class AppSettings {
     var effectiveDeviceLabel: String { deviceLabel.isEmpty ? (Host.current().localizedName ?? "Cloak on Mac") : deviceLabel }
     var remoteControlEnabled: Bool { get { bool(\.remoteControlEnabled, .remoteControlEnabled, default: true) } set { write(\.remoteControlEnabled, .remoteControlEnabled, newValue) } }
     var effectiveRemoteControlEnabled: Bool { effectiveSecurityProfile.allowsCloudIntegrations && remoteControlEnabled }
-    var appIconStyle: CloakAppIconStyle { get { raw(\.appIconStyle, .appIconStyle, default: .dynamic) } set { write(\.appIconStyle, .appIconStyle, newValue.rawValue); CloakAppIconRenderer.apply(style: newValue) } }
     var appIconVisibility: AppIconVisibility { get { raw(\.appIconVisibility, .appIconVisibility, default: .dockAndMenuBar) } set { write(\.appIconVisibility, .appIconVisibility, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
     var colorSchemePreference: ColorSchemePreference { get { raw(\.colorSchemePreference, .colorSchemePreference, default: .auto) } set { write(\.colorSchemePreference, .colorSchemePreference, newValue.rawValue); AppWindow.applyPresentationPreferences(settings: self) } }
     var interfaceStyle: InterfaceStyle { get { raw(\.interfaceStyle, .interfaceStyle, default: .glass) } set { write(\.interfaceStyle, .interfaceStyle, newValue.rawValue) } }
@@ -849,7 +848,6 @@ final class AppSettings {
             case .darkbloomLocalHandoff: reset(key, \.darkbloomLocalHandoff); case .activeProjectProfileID: reset(key, \.activeProjectProfileID); PrivateFundsLifecycle.shared.deactivateAll(reason: .projectProfileSwitched) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; case .securityProfile: reset(key, \.securityProfile); PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
             case .doorPaused: reset(key, \.doorPaused); case .notifyWhenReady: reset(key, \.notifyWhenReady); case .persistEncryptedKVCache: reset(key, \.persistEncryptedKVCache); case .yukonRunnerConfig: reset(key, \.yukonRunnerConfig); case .offlineSessionEnforced: reset(key, \.offlineSessionEnforced); PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .offlineEnforced) { AppDelegate.current?.mainSelection.privateRail = .defaultRail }; NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: self)
             case .updateChannel: reset(key, \.updateChannel); case .deviceLabel: reset(key, \.deviceLabel); case .remoteControlEnabled: reset(key, \.remoteControlEnabled)
-            case .appIconStyle: reset(key, \.appIconStyle); CloakAppIconRenderer.apply(style: .dynamic)
             case .appIconVisibility: reset(key, \.appIconVisibility); case .colorSchemePreference: reset(key, \.colorSchemePreference); AppWindow.applyPresentationPreferences(settings: self)
             case .interfaceStyle: reset(key, \.interfaceStyle); case .tintWithTheme: reset(key, \.tintWithTheme); case .lightTheme: reset(key, \.lightTheme); case .darkTheme: reset(key, \.darkTheme)
             case .paneDensity: reset(key, \.paneDensity); case .sidebarBehavior: reset(key, \.sidebarBehavior); case .hiddenSpheres: reset(key, \.hiddenSpheres); case .pinnedSphereApps: reset(key, \.pinnedSphereApps)
@@ -990,12 +988,6 @@ enum UpdateChannel: String, CaseIterable, Identifiable, Sendable {
     var title: String { self == .stable ? "Stable" : "Beta" }
     var summary: String { self == .stable ? "Releases for everyone." : "Early previews with new models and features." }
     var detail: String { self == .stable ? "Checks the public release feed. Switching back to Stable keeps your installed version until a newer public update is available." : "Checks a separate feed for beta releases. You can switch back to Stable at any time." }
-}
-enum CloakAppIconStyle: String, CaseIterable, Identifiable, Sendable {
-    case dynamic, classic, stealth, obsidian
-    var id: Self { self }
-    var title: String { switch self { case .dynamic: "Cloak"; case .classic: "Bright"; case .stealth: "Stealth"; case .obsidian: "Obsidian" } }
-    var subtitle: String? { self == .dynamic ? "Default" : nil }
 }
 enum AppIconVisibility: String, CaseIterable, Identifiable, Sendable {
     case dockAndMenuBar, menuBarOnly, dockOnly

@@ -30,7 +30,10 @@ struct RemoteHostsPane: View {
             Section("Install Cloak on Other Devices") {
                 HStack(spacing: 0) {
                     VStack(spacing: 10) {
-                        Image(nsImage: CloakAppIconRenderer.previewImage(for: settings.appIconStyle)).resizable().interpolation(.high)
+                        Image(nsImage: NSApp?.applicationIconImage
+                            ?? NSImage(named: NSImage.applicationIconName)
+                            ?? NSImage())
+                            .resizable().interpolation(.high)
                             .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         Text("Use on iOS & Android").font(.callout.weight(.semibold))
                         Button("Pair / Install…") { showingPhonePairing = true }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule())
@@ -393,7 +396,10 @@ struct ShortcutsPane: View {
                         if settings.shortcut == nil { HStack(spacing: 6) { Button("Use ⌥Space") { prompt.choose(.optionSpace) }.controlSize(.mini); Button("Use ⌘⇧K") { prompt.choose(.commandShiftK) }.controlSize(.mini) } }
                     }
                 }
-                Row("Radial Command Wheel", note: "Hold or tap anywhere on macOS to flick between privacy postures, clipboard scrub, and quick actions.") {
+                Row(
+                    "Radial Command Wheel",
+                    note: "Hold or tap anywhere on macOS to jump into Local, Cloud, Private, Work, and Regents apps or switch posture."
+                ) {
                     HStack(spacing: 8) { keycap("⌥⇧Space"); Button("Open") { AppDelegate.current?.presentCommandWheel() }.controlSize(.small).buttonStyle(.bordered).clipShape(Capsule()) }
                 }
             }

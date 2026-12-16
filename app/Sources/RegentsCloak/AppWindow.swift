@@ -97,7 +97,7 @@ final class AppWindow: NSObject, NSWindowDelegate {
     }
     static func applyPresentationPreferences(settings: AppSettings = .standard) {
         NSApp.appearance = settings.colorSchemePreference.nsAppearance
-        CloakAppIconRenderer.apply(style: settings.appIconStyle)
+        NSApp.applicationIconImage = nil
         switch settings.appIconVisibility {
         case .dockAndMenuBar, .dockOnly: if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         case .menuBarOnly: leaveDock()

@@ -1,51 +1,5 @@
 import AppKit
-import CoreImage
 import SwiftUI
-
-/// Live icon renderer for Dynamic (macOS Tahoe native), Classic, Stealth (monochrome), and Obsidian app icons.
-@MainActor
-enum CloakAppIconRenderer {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private static var cache: [CloakAppIconStyle: NSImage] = [:]
-
-    private static var baseIcon: NSImage {
-        if let named = Bundle.main.infoDictionary?["CFBundleIconFile"] as? String,
-           let img = Bundle.main.image(forResource: named) { return img }
-        if let img = NSImage(named: NSImage.applicationIconName) { return img }
-        return NSApp?.applicationIconImage ?? NSImage(size: NSSize(width: 128, height: 128))
-    }
-
-    static func previewImage(for style: CloakAppIconStyle) -> NSImage {
-        if let cached = cache[style] { return cached }
-        let base = baseIcon
-        let rendered: NSImage = switch style {
-        case .dynamic, .classic: base
-        case .stealth: filter(base, saturation: 0.0, brightness: 0.02, contrast: 1.12) ?? base
-        case .obsidian: filter(base, saturation: 0.14, brightness: -0.22, contrast: 1.28) ?? base
-        }
-        cache[style] = rendered
-        return rendered
-    }
-
-    static func apply(style: CloakAppIconStyle) {
-        guard let app = NSApp else { return }
-        switch style {
-        case .dynamic: app.applicationIconImage = nil
-        case .classic, .stealth, .obsidian: app.applicationIconImage = previewImage(for: style)
-        }
-    }
-
-    private static func filter(_ image: NSImage, saturation: Double, brightness: Double, contrast: Double) -> NSImage? {
-        guard let tiff = image.tiffRepresentation, let ci = CIImage(data: tiff),
-              let f = CIFilter(name: "CIColorControls") else { return nil }
-        f.setValue(ci, forKey: kCIInputImageKey)
-        f.setValue(saturation, forKey: kCIInputSaturationKey)
-        f.setValue(brightness, forKey: kCIInputBrightnessKey)
-        f.setValue(contrast, forKey: kCIInputContrastKey)
-        guard let out = f.outputImage, let cg = ciContext.createCGImage(out, from: ci.extent) else { return nil }
-        return NSImage(cgImage: cg, size: image.size)
-    }
-}
 
 extension CloakSurfaceTheme {
     func canvasColor(for scheme: ColorScheme) -> Color {
@@ -209,7 +163,13 @@ enum SettingsSearchIndex {
         .init(id: "fw", title: "Firewall Preset", subtitle: "Standard, Strict, or Custom disclosure rules for connected apps", tab: .preferences, keywords: ["secrets", "pii", "mask", "rules", "tripwire"]),
         .init(id: "label", title: "Device Label", subtitle: "Name this Mac for Companion pairing, Darkbloom, and Taskmarket", tab: .preferences, keywords: ["client", "hostname", "device", "name", "companion"]),
         .init(id: "remctl", title: "Remote Control", subtitle: "Allow paired phones and external links to run actions in Cloak", tab: .preferences, keywords: ["phone", "handoff", "kill switch", "external", "remote"]),
-        .init(id: "icon", title: "App Icon & Dock Visibility", subtitle: "Pick Dynamic/Alternate icons and Dock or Menu Bar visibility", tab: .preferences, keywords: ["dock", "menu bar", "stealth", "obsidian", "icon"]),
+        .init(
+            id: "icon",
+            title: "Dock & Menu Bar Visibility",
+            subtitle: "Choose whether Cloak appears in the Dock, Menu Bar, or both",
+            tab: .preferences,
+            keywords: ["dock", "menu bar", "visibility", "icon"]
+        ),
         .init(id: "login", title: "Launch at Login & Chat History", subtitle: "Start Cloak on login and choose whether chats save on disk", tab: .preferences, keywords: ["startup", "ephemeral", "history", "save"]),
         .init(id: "voice", title: "Offline Voice & Read Aloud", subtitle: "Speak replies aloud and manage offline Kokoro voice downloads", tab: .preferences, keywords: ["tts", "speech", "audio", "kokoro"]),
         .init(id: "regents", title: "Regents Account", subtitle: "Sign in to sync Regents account features", tab: .preferences, keywords: ["account", "login", "sync"]),
