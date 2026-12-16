@@ -223,6 +223,18 @@ struct V03Tests {
         for quant in MacHardwareProfile.verifiedInkling2SmallQuants { #expect(!quant.engine.contains("`")); #expect(!quant.highlight.contains("`")) }
         let m3Ultra192 = MacHardwareProfile(brandString: "Apple M3 Ultra", memoryBytes: 192 * (1 << 30))
         #expect(m3Ultra192.canRunInkling2Small); #expect(m3Ultra192.bestFittingInkling2SmallQuant?.id == "peasantsmith-iq2-xxs-mix")
+        #expect(!m5Base.canRunDeepSeekV41AbliteratedMLX && !m5Max128.canRunDeepSeekV41AbliteratedMLX && !m3Ultra192.canRunDeepSeekV41AbliteratedMLX)
+        #expect(m3Ultra192.bestFittingDeepSeekV41AbliteratedMLXQuant == nil)
+        #expect(m5Ultra256.canRunDeepSeekV41AbliteratedMLX && m5Ultra256.bestFittingDeepSeekV41AbliteratedMLXQuant?.id == "orcarouter-deepseek-v41-abliterated-2bit")
+        let m5Ultra384 = MacHardwareProfile(brandString: "Apple M5 Ultra", memoryBytes: 384 * (1 << 30))
+        #expect(m5Ultra384.canRunDeepSeekV41AbliteratedMLX && m5Ultra384.bestFittingDeepSeekV41AbliteratedMLXQuant?.id == "orcarouter-deepseek-v41-abliterated-2bit")
+        let m5Ultra512 = MacHardwareProfile(brandString: "Apple M5 Ultra", memoryBytes: 512 * (1 << 30))
+        #expect(m5Ultra512.canRunDeepSeekV41AbliteratedMLX && m5Ultra512.bestFittingDeepSeekV41AbliteratedMLXQuant?.id == "orcarouter-deepseek-v41-abliterated-4bit")
+        #expect(MacHardwareProfile.verifiedDeepSeekV41AbliteratedMLXQuants.count == 3)
+        for quant in MacHardwareProfile.verifiedDeepSeekV41AbliteratedMLXQuants {
+            #expect(quant.repo == "orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-MLX")
+            #expect(!quant.engine.contains("`") && !quant.highlight.contains("`"))
+        }
         let m4Max48 = MacHardwareProfile(brandString: "Apple M4 Max", memoryBytes: 48 * (1 << 30))
         #expect(m4Max48.summaryBadge == "Apple M4 Max · 48 GB RAM")
         #expect(m4Max48.summaryBadge(freeDiskBytes: 250_000_000_000) == "Apple M4 Max · 48 GB RAM · 250 GB Disk Free")

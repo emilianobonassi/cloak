@@ -4,7 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import {
   LOCAL_MODEL_CATEGORIES,
+  NON_SCIENTIFIC_CANDIDATES,
   SCIENTIFIC_CANDIDATES,
+  UNCENSORED_CANDIDATES,
   externalDecisionLaunchCommands,
   isCatalogVisibleOnDesktop,
   isExternalDecisionModel,
@@ -14,7 +16,7 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
-test("Available local model categories match the 4 requested tabs in order", () => {
+test("Available local model categories match the 5 requested tabs in order", () => {
   assert.deepEqual(
     LOCAL_MODEL_CATEGORIES.map((c) => [c.id, c.label]),
     [
@@ -22,9 +24,14 @@ test("Available local model categories match the 4 requested tabs in order", () 
       ["everydayAgentic", "Everyday, Agentic"],
       ["smarterSlower", "Smarter, Slower"],
       ["scientific", "Scientific"],
+      ["uncensoredAbliterated", "Uncensored / Abliterated"],
     ],
   );
   assert.ok(SCIENTIFIC_CANDIDATES.some((m) => m.id === "bioemu2-mlx"));
+  assert.ok(UNCENSORED_CANDIDATES.some((m) => m.id === "inkling-mini-unbound"));
+  assert.equal(NON_SCIENTIFIC_CANDIDATES.some((m) => m.id === "inkling-mini-unbound"), false);
+  assert.equal(resolveLocalModelCategory({ id: "deepseek-v41-flash-1214-abliterated-mlx-4bit", role: "specialist" }), "uncensoredAbliterated");
+  assert.equal(resolveLocalModelCategory({ id: "glm-5.3-flash-uncensored", role: "everyday" }), "uncensoredAbliterated");
 });
 
 test("NVIDIA Nemotron-3.5-Decision-8B-NVFP4 is visible in Fast Decisions, never llama.cpp runnable, with honest vLLM/SGLang commands", () => {
@@ -69,10 +76,30 @@ test("reference/models.json and reference/tested-local-models.json pin verified 
   const tested = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "reference/tested-local-models.json"), "utf8"));
   for (const rec of tested) {
     assert.ok(
-      ["fastDecisions", "everydayAgentic", "smarterSlower", "scientific"].includes(rec.catalogCategory),
+      ["fastDecisions", "everydayAgentic", "smarterSlower", "scientific", "uncensoredAbliterated"].includes(rec.catalogCategory),
       `missing or invalid catalogCategory on ${rec.id}`,
     );
   }
   const tNem = tested.find((r: { id: string }) => r.id === "nvidia-nemotron-3.5-decision-8b-nvfp4");
   assert.ok(tNem && tNem.catalogCategory === "fastDecisions" && tNem.downloadGB === 7.11 && tNem.workingMemoryGB === 9.0);
+  const unbound = tested.find((r: { id: string }) => r.id === "inkling-mini-unbound");
+  assert.ok(unbound && unbound.catalogCategory === "uncensoredAbliterated");
+  for (const [id, dl, ram] of [
+    ["deepseek-v41-flash-1214-abliterated-mlx-4bit", 458.7, 512],
+    ["deepseek-v41-flash-1214-abliterated-mlx-3bit", 364.3, 512],
+    ["deepseek-v41-flash-1214-abliterated-mlx-2bit", 212.2, 256],
+  ] as const) {
+    const rec = tested.find((r: { id: string }) => r.id === id);
+    assert.ok(
+      rec
+        && rec.catalogCategory === "uncensoredAbliterated"
+        && rec.repo === "orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-MLX"
+        && rec.revision === "778b94fb1e705cdcb234e1fee141b97fbbd9c5e8"
+        && rec.license === "MIT"
+        && rec.builtInModelName === null
+        && rec.downloadGB === dl
+        && rec.minMacRAMGiB === ram,
+      `invalid OrcaRouter MLX entry for ${id}`,
+    );
+  }
 });

@@ -8,7 +8,7 @@ import { cloakIpc, isTauriRuntime, pickFolderDialog, pickLocalFile, plural } fro
 import { LOCAL_MODEL_CATEGORIES, externalDecisionLaunchCommands, isCatalogVisibleOnDesktop, isExternalDecisionModel, isFeatured32GbModel, isGgufRunnable, resolveLocalModelCategory, startManagedLlamaChecked, useModelDownloads } from "../lib/localModels";
 import { moveRovingFocus } from "../lib/navigation";
 import { fileManagerLabel } from "../lib/platform";
-import { NON_SCIENTIFIC_CANDIDATES, SCIENTIFIC_CANDIDATES, candidateResources } from "../lib/modelCandidates";
+import { NON_SCIENTIFIC_CANDIDATES, SCIENTIFIC_CANDIDATES, UNCENSORED_CANDIDATES, candidateResources } from "../lib/modelCandidates";
 import { checkSimpleModelDiskSpace, formatSmokeRunSummary } from "../lib/swarmClient";
 import { ConfirmModal, CopySnippet, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
@@ -68,10 +68,22 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
     everydayAgentic: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "everydayAgentic")),
     smarterSlower: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "smarterSlower")),
     scientific: sortAvailable(availableAll.filter((m) => resolveLocalModelCategory(m) === "scientific")),
+    uncensoredAbliterated: sortAvailable(
+      availableAll.filter((m) => resolveLocalModelCategory(m) === "uncensoredAbliterated" || Boolean(m.unfiltered)),
+    ),
   };
-  const categoryCount = (cat: LocalModelCategory) => cat === "scientific" ? availableByCategory.scientific.length + SCIENTIFIC_CANDIDATES.length : availableByCategory[cat].length;
+  const categoryCount = (cat: LocalModelCategory) =>
+    cat === "scientific" ? availableByCategory.scientific.length + SCIENTIFIC_CANDIDATES.length
+      : cat === "uncensoredAbliterated" ? availableByCategory.uncensoredAbliterated.length + UNCENSORED_CANDIDATES.length
+      : availableByCategory[cat].length;
   const activeCategoryMeta = LOCAL_MODEL_CATEGORIES.find((c) => c.id === selectedCategory) ?? LOCAL_MODEL_CATEGORIES[1];
   const visibleAvailable = availableByCategory[selectedCategory];
+  const tabCandidates =
+    selectedCategory === "scientific"
+      ? SCIENTIFIC_CANDIDATES
+      : selectedCategory === "uncensoredAbliterated"
+        ? UNCENSORED_CANDIDATES
+        : [];
   const canCheckUpdates = state.securityProfile === "privateCloud" && !state.offlineSessionEnforced;
   const installedIds = installedModels.filter(m => !m.isUserOverride).map(m => m.id).sort().join("\n");
   useEffect(() => { setUpdates({}); setUpdateState(""); return checkSeq.invalidate; }, [canCheckUpdates, installedIds, checkSeq]);
@@ -237,7 +249,10 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
           )}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted">Available to Install ({formatInt(availableAll.length + SCIENTIFIC_CANDIDATES.length)})</p>
+              <p className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted">
+                Available to Install (
+                {formatInt(availableAll.length + SCIENTIFIC_CANDIDATES.length + UNCENSORED_CANDIDATES.length)})
+              </p>
               <div className="flex flex-wrap items-center gap-2">
                 {matrixMsg && <span className="text-[11.5px] font-medium text-sec">{matrixMsg}</span>}
                 <RefreshButton busy={catOp.isBusy("matrix")} label="Refresh List" busyLabel="Refreshing…" onClick={refreshMatrixList} className="cloak-btn-secondary py-0.5 px-2 text-[11.5px]" />
@@ -286,7 +301,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
               className="space-y-2.5"
             >
               {visibleAvailable.map(renderModelCard)}
-              {selectedCategory === "scientific" && SCIENTIFIC_CANDIDATES.map((m) => {
+              {tabCandidates.map((m) => {
                 const fits = catalog?.memoryGb == null || catalog.memoryGb >= m.needsMemoryGb;
                 return (
                   <div key={m.id} className={`rounded-[8px] border border-hairline bg-card p-3.5 space-y-1.5 ${fits ? "" : "opacity-80"}`}>
@@ -304,7 +319,7 @@ export function LocalModelsView({ state, localServers, onRefreshServers, onState
                   </div>
                 );
               })}
-              {visibleAvailable.length === 0 && selectedCategory !== "scientific" && (
+              {visibleAvailable.length === 0 && tabCandidates.length === 0 && (
                 <p className="text-[12.5px] text-sec">All built-in {activeCategoryMeta.label} models are already installed above.</p>
               )}
             </div>
