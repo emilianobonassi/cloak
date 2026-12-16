@@ -10,9 +10,10 @@
 //!    whenever security posture tightens to `LocalOnly`, `AnonCloud`, or `OfflineSession`.
 //! 4. Adopted Swarm bundles (`adopt_install_for_local_chat`) register their verified runtime path
 //!    and exact `model_id` / filename into `DesktopService`'s local picker model registry and
-//!    trigger `workspace_refresh_local_models_async()` so `Local -> Models` and Chat see them
-//!    immediately with zero disk scan during UI `render()`.
+//!    refresh Wave 2A's off-lock `Arc<[LocalPickerModel]>` cache so `Local -> Models` and Chat
+//!    see them immediately with zero disk scan during UI `render()`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -55,21 +56,30 @@ use crate::domains::workspace_agent::runtime::{imported_model_labels, inspect_im
 use crate::domains::workspace_agent::{WorkspaceAgentSnapshot, sha256_hex};
 use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
-type ServiceShareRegistry = Vec<(Weak<Mutex<ServiceInner>>, Arc<ShareRuntimeManager>)>;
+#[derive(Clone)]
+struct ServiceShareSlot {
+    manager: Arc<ShareRuntimeManager>,
+    policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+type ServiceShareRegistry = Vec<(Weak<Mutex<ServiceInner>>, ServiceShareSlot)>;
 
 static SERVICE_SHARE_MANAGERS: OnceLock<Mutex<ServiceShareRegistry>> = OnceLock::new();
 
-fn share_manager_for_service(svc: &DesktopService) -> Arc<ShareRuntimeManager> {
+fn share_slot_for_service(svc: &DesktopService) -> ServiceShareSlot {
     let target = Arc::downgrade(&svc.inner);
     let registry = SERVICE_SHARE_MANAGERS.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, mgr)) = guard.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
-        return Arc::clone(mgr);
+    if let Some((_, slot)) = guard.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
+        return slot.clone();
     }
-    let mgr = Arc::new(ShareRuntimeManager::default());
-    guard.push((target, Arc::clone(&mgr)));
-    mgr
+    let slot = ServiceShareSlot {
+        manager: Arc::new(ShareRuntimeManager::default()),
+        policy_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    guard.push((target, slot.clone()));
+    slot
 }
 
 /// Returns true only when external direct model transfers (HTTPS / confined P2P / seeding)
@@ -200,6 +210,17 @@ pub struct SwarmSeedStartInput {
     pub upload_cap_bps: Option<u64>,
     pub allow_dht: bool,
     pub explicit_seed_consent: bool,
+}
+
+/// Verified, intact on-disk Swarm-adopted local model ready for `WorkspaceAgentState`,
+/// `LocalPickerModel`, and `resolve_builtin_local_endpoint` on cold relaunch (zero writes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedLocalModelEntry {
+    pub model_id: String,
+    pub display_name: String,
+    pub file_path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
 }
 
 /// Verified Swarm bundle adopted into Cloak's local Chat / Models inventory.
@@ -372,12 +393,12 @@ impl ModelShareService {
                 include_patterns: input.include_patterns,
                 use_p2p,
                 transport_mode: Some(input.transport_mode),
-                allow_dht: input.allow_dht,
+                allow_dht: use_p2p && input.allow_dht,
                 tor_socks_proxy: None,
                 via_tor: false,
                 profile,
                 offline_session_enforced,
-                explicit_p2p_consent: input.explicit_p2p_consent,
+                explicit_p2p_consent: use_p2p && input.explicit_p2p_consent,
             })
             .await
     }
@@ -414,12 +435,12 @@ impl ModelShareService {
                 expected_manifest_fingerprint: input.expected_manifest_fingerprint,
                 use_p2p,
                 transport_mode: Some(input.transport_mode),
-                allow_dht: input.allow_dht,
+                allow_dht: use_p2p && input.allow_dht,
                 tor_socks_proxy: None,
                 via_tor: false,
                 profile,
                 offline_session_enforced,
-                explicit_p2p_consent: input.explicit_p2p_consent,
+                explicit_p2p_consent: use_p2p && input.explicit_p2p_consent,
             })
             .await
     }
@@ -480,6 +501,34 @@ impl ModelShareService {
 
     pub async fn stop_transfers(&self, target_id: Option<&str>) -> Result<usize, String> {
         self.manager.stop_transfers(&self.data_dir, target_id).await
+    }
+
+    /// Queries the live runtime manager (never a cached UI snapshot) and stops every active
+    /// seeding session, surfacing any unconfirmed stop error honestly.
+    pub async fn stop_active_seeds(&self) -> Result<usize, String> {
+        let snap = self.snapshot()?;
+        let seed_ids: Vec<String> = snap
+            .live_transfers
+            .into_iter()
+            .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
+            .map(|t| t.id)
+            .collect();
+        let mut stopped = 0usize;
+        let mut first_err: Option<String> = None;
+        for id in seed_ids {
+            match self.manager.stop_transfers(&self.data_dir, Some(&id)).await {
+                Ok(n) => stopped = stopped.saturating_add(n),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(stopped)
     }
 
     /// Unconditionally syncs policy to `ShareRuntimeManager` and stops every live transfer/seed
@@ -601,10 +650,173 @@ impl ModelShareService {
     }
 }
 
+fn compute_imported_model_key(existing: &BTreeMap<String, PathBuf>, canon: &Path) -> String {
+    if let Some((key, _)) = existing.iter().find(|(_, p)| *p == canon) {
+        return key.clone();
+    }
+    let filename = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "swarm-model.gguf".into());
+    let base_key = format!("imported:{filename}");
+    match existing.get(&base_key) {
+        Some(other) if other != canon => {
+            let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
+            format!("imported:{filename}#{tag}")
+        }
+        _ => base_key,
+    }
+}
+
+fn path_is_inside_runtime_views(path: &Path, data_dir: &Path, canon_views: Option<&Path>) -> bool {
+    let raw_views = data_dir.join("model-share/runtime-views");
+    if path.starts_with(&raw_views) {
+        return true;
+    }
+    if let Some(cv) = canon_views
+        && path.starts_with(cv)
+    {
+        return true;
+    }
+    if let Ok(canon_data) = fs::canonicalize(data_dir)
+        && path.starts_with(canon_data.join("model-share/runtime-views"))
+    {
+        return true;
+    }
+    false
+}
+
+fn pinned_artifact_files_intact(
+    canon_target: &Path,
+    files: &[cloak_core::local_models_studio::ArtifactFileEntry],
+) -> bool {
+    if files.is_empty() {
+        return true;
+    }
+    let base_dir = if canon_target.is_file() {
+        let Some(parent) = canon_target.parent() else {
+            return false;
+        };
+        parent
+    } else {
+        canon_target
+    };
+    for entry in files {
+        let rel = entry.path.trim();
+        if rel.is_empty() || rel == "." || rel == ".." || rel.contains('/') || rel.contains('\\') {
+            return false;
+        }
+        let full = base_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        if let Some(expected_size) = entry.size_bytes
+            && meta.len() != expected_size
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure, side-effect-free loader returning every verified, intact on-disk Swarm-adopted local
+/// model pinned inside `data_dir/local-model-pins.json` and living under
+/// `data_dir/model-share/runtime-views/` (ZERO disk writes on blank profiles).
+///
+/// Single source of truth shared by `DesktopService::model_share_sync_pinned_adopted_models`,
+/// `Local -> Models` / `Local -> Swarm`, and `WorkspaceAgentState` cold relaunch hydration.
+pub fn load_valid_adopted_local_models_readonly(data_dir: &Path) -> Vec<AdoptedLocalModelEntry> {
+    let pins_path = PinnedArtifactStore::default_path(data_dir);
+    let Ok(pins_meta) = fs::symlink_metadata(&pins_path) else {
+        return Vec::new();
+    };
+    if pins_meta.file_type().is_symlink() || !pins_meta.is_file() {
+        return Vec::new();
+    }
+    let views_root = data_dir.join("model-share/runtime-views");
+    let Ok(canon_views_root) = fs::canonicalize(&views_root) else {
+        return Vec::new();
+    };
+    let store = PinnedArtifactStore::open(data_dir);
+    let mut assigned: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut entries = Vec::new();
+
+    for art in &store.data.artifacts {
+        if !art.files_verified {
+            continue;
+        }
+        let candidate = match &art.provenance {
+            ArtifactProvenance::LocalFile { path } => Some(PathBuf::from(path)),
+            ArtifactProvenance::HuggingFace { .. } => art.local_dir.as_ref().map(PathBuf::from),
+        };
+        let Some(path) = candidate else {
+            continue;
+        };
+        let Ok(raw_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if raw_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_views_root) {
+            continue;
+        }
+        if assigned.values().any(|p| p == &canon) {
+            continue;
+        }
+        let insp = inspect_imported_model(&canon);
+        if !insp.installed || !pinned_artifact_files_intact(&canon, &art.files) {
+            continue;
+        }
+        let model_id = compute_imported_model_key(&assigned, &canon);
+        assigned.insert(model_id.clone(), canon.clone());
+        let (_, display_name) = imported_model_labels(&model_id, &canon);
+        let pinned_bytes: u64 = art.files.iter().filter_map(|f| f.size_bytes).sum();
+        let size_bytes = if pinned_bytes > 0 {
+            pinned_bytes
+        } else {
+            insp.total_bytes
+        };
+        let sha256 = art
+            .files
+            .iter()
+            .find(|f| f.role == "weights" || f.role == "shard")
+            .and_then(|f| f.sha256.clone())
+            .or_else(|| art.files.iter().find_map(|f| f.sha256.clone()));
+        entries.push(AdoptedLocalModelEntry {
+            model_id,
+            display_name,
+            file_path: canon,
+            size_bytes,
+            sha256,
+        });
+    }
+    entries
+}
+
 fn register_verified_path_in_workspace(
     svc: &DesktopService,
     runtime_path: &Path,
 ) -> Result<(String, String, String, u64), String> {
+    let raw_meta = fs::symlink_metadata(runtime_path).map_err(|e| {
+        format!(
+            "Adopted runtime path '{}' is unavailable on disk: {e}",
+            runtime_path.display()
+        )
+    })?;
+    if raw_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symlinked runtime path '{}'.",
+            runtime_path.display()
+        ));
+    }
     let insp = inspect_imported_model(runtime_path);
     if !insp.installed {
         return Err(format!(
@@ -613,37 +825,21 @@ fn register_verified_path_in_workspace(
         ));
     }
     let canon = fs::canonicalize(runtime_path).unwrap_or_else(|_| runtime_path.to_path_buf());
-    let filename = canon
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "swarm-model.gguf".into());
+    let data_dir = svc.data_dir();
+    let canon_views = fs::canonicalize(data_dir.join("model-share/runtime-views")).ok();
     let mut g = svc.inner.lock().expect("service lock");
-    let existing_key = g
-        .workspace_agent
+    g.workspace_agent.imported_local_models.retain(|_, p| {
+        !path_is_inside_runtime_views(p.as_path(), &data_dir, canon_views.as_deref())
+            || (fs::symlink_metadata(p.as_path()).is_ok_and(|m| !m.file_type().is_symlink())
+                && inspect_imported_model(p.as_path()).installed)
+    });
+    let model_id = compute_imported_model_key(&g.workspace_agent.imported_local_models, &canon);
+    g.workspace_agent
         .imported_local_models
-        .iter()
-        .find(|(_, p)| *p == &canon)
-        .map(|(k, _)| k.clone());
-    let model_id = if let Some(key) = existing_key {
-        key
-    } else {
-        let base_key = format!("imported:{filename}");
-        let key = match g.workspace_agent.imported_local_models.get(&base_key) {
-            Some(other) if other != &canon => {
-                let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
-                format!("imported:{filename}#{tag}")
-            }
-            _ => base_key,
-        };
-        g.workspace_agent
-            .imported_local_models
-            .insert(key.clone(), canon.clone());
-        g.workspace_agent.missing_local_model_override = None;
-        g.workspace_agent.local_models_refresh_gen =
-            g.workspace_agent.local_models_refresh_gen.saturating_add(1);
-        key
-    };
+        .insert(model_id.clone(), canon.clone());
+    g.workspace_agent.missing_local_model_override = None;
+    g.workspace_agent.local_models_refresh_gen =
+        g.workspace_agent.local_models_refresh_gen.saturating_add(1);
     let (manifest_name, picker_display_name) = imported_model_labels(&model_id, &canon);
     Ok((
         model_id,
@@ -656,13 +852,23 @@ fn register_verified_path_in_workspace(
 impl DesktopService {
     /// Returns this service instance's isolated `ModelShareService` bound to `self.data_dir()`.
     pub fn model_share_service(&self) -> ModelShareService {
-        ModelShareService::with_manager(self.data_dir(), share_manager_for_service(self))
+        let slot = share_slot_for_service(self);
+        ModelShareService::with_manager(self.data_dir(), slot.manager)
     }
 
     /// Reads the live `(SecurityProfile, offline_session_enforced)` posture for Swarm gating.
     pub fn model_share_live_policy(&self) -> (SecurityProfile, bool) {
         let g = self.inner.lock().expect("service lock");
         (
+            wire_to_profile(&g.meta.security_profile),
+            g.meta.offline_session_enforced,
+        )
+    }
+
+    fn model_share_live_policy_with_epoch(&self) -> (u64, SecurityProfile, bool) {
+        let g = self.inner.lock().expect("service lock");
+        (
+            g.meta.policy_epoch,
             wire_to_profile(&g.meta.security_profile),
             g.meta.offline_session_enforced,
         )
@@ -683,18 +889,40 @@ impl DesktopService {
         self.model_share_service().search_offline_catalog(query)
     }
 
-    /// Triggers an immediate off-thread policy teardown (`sync_policy` + `stop_transfers`)
-    /// on the shared Tokio runtime whenever security posture tightens.
+    /// Serialized, monotonic live-policy convergence for `ShareRuntimeManager`: always reads the
+    /// authoritative `(policy_epoch, SecurityProfile, offline_session_enforced)` from `self.inner`
+    /// under a per-service async lock so concurrent rapid profile toggles can NEVER regress
+    /// `LocalOnly` or `OfflineSession` back to `PrivateCloud`.
+    pub async fn model_share_sync_live_policy(&self) -> Result<PolicySyncOutcome, String> {
+        let slot = share_slot_for_service(self);
+        let _guard = slot.policy_sync_lock.lock().await;
+        let share = ModelShareService::with_manager(self.data_dir(), slot.manager);
+        let mut total_stopped = 0usize;
+        let mut last_outcome = None;
+        for _ in 0..8 {
+            let (epoch, profile, offline) = self.model_share_live_policy_with_epoch();
+            let mut outcome = share.enforce_policy_teardown(profile, offline).await?;
+            total_stopped = total_stopped.saturating_add(outcome.stopped_live);
+            outcome.stopped_live = total_stopped;
+            last_outcome = Some(outcome);
+            let (cur_epoch, cur_profile, cur_offline) = self.model_share_live_policy_with_epoch();
+            if cur_epoch == epoch && cur_profile == profile && cur_offline == offline {
+                break;
+            }
+        }
+        Ok(last_outcome.expect("loop runs at least once"))
+    }
+
+    /// Triggers an immediate serialized off-thread live-policy sync & teardown (`sync_policy` +
+    /// `stop_transfers`) on the shared Tokio runtime whenever security posture changes.
     pub fn model_share_enforce_policy_teardown_async(
         &self,
-        profile: SecurityProfile,
-        offline_session_enforced: bool,
+        _profile: SecurityProfile,
+        _offline_session_enforced: bool,
     ) {
-        let share = self.model_share_service();
+        let svc = self.clone();
         drop(self.runtime_bridge().spawn(async move {
-            let _ = share
-                .enforce_policy_teardown(profile, offline_session_enforced)
-                .await;
+            let _ = svc.model_share_sync_live_policy().await;
         }));
     }
 
@@ -740,45 +968,60 @@ impl DesktopService {
         )
     }
 
-    /// Re-hydrates previously adopted Swarm bundles from `PinnedArtifactStore` into Chat's
-    /// local picker cache strictly off-lock (never called during UI `render()`).
+    /// Reconciles `WorkspaceAgentState::imported_local_models` against the single-source-of-truth
+    /// `load_valid_adopted_local_models_readonly(data_dir)` list strictly off-lock: adds intact
+    /// pinned Swarm bundles, prunes externally deleted `runtime-views/` entries, and refreshes
+    /// Wave 2A's off-lock `Arc<[LocalPickerModel]>` cache whenever anything changed.
     pub fn model_share_sync_pinned_adopted_models(&self) -> usize {
         let data_dir = self.data_dir();
-        let views_root = data_dir.join("model-share/runtime-views");
-        let Ok(canon_views_root) = fs::canonicalize(&views_root) else {
-            return 0;
-        };
-        let store = PinnedArtifactStore::open(&data_dir);
-        let mut added = 0usize;
-        for art in &store.data.artifacts {
-            if !art.files_verified {
-                continue;
-            }
-            let candidate = match &art.provenance {
-                ArtifactProvenance::LocalFile { path } => Some(PathBuf::from(path)),
-                ArtifactProvenance::HuggingFace { .. } => art.local_dir.as_ref().map(PathBuf::from),
-            };
-            let Some(path) = candidate else {
-                continue;
-            };
-            let Ok(canon) = fs::canonicalize(&path) else {
-                continue;
-            };
-            if !canon.starts_with(&canon_views_root) {
-                continue;
-            }
-            let already = {
-                let g = self.inner.lock().expect("service lock");
-                g.workspace_agent
+        let valid = load_valid_adopted_local_models_readonly(&data_dir);
+        let canon_views = fs::canonicalize(data_dir.join("model-share/runtime-views")).ok();
+        let valid_paths: BTreeSet<PathBuf> = valid.iter().map(|e| e.file_path.clone()).collect();
+        let (added, pruned) = {
+            let mut g = self.inner.lock().expect("service lock");
+            let before = g.workspace_agent.imported_local_models.len();
+            g.workspace_agent.imported_local_models.retain(|_, p| {
+                !path_is_inside_runtime_views(p, &data_dir, canon_views.as_deref())
+                    || valid_paths.contains(p)
+            });
+            let pruned = before.saturating_sub(g.workspace_agent.imported_local_models.len());
+            let mut added = 0usize;
+
+            for entry in valid {
+                if g.workspace_agent
                     .imported_local_models
                     .values()
-                    .any(|p| p == &canon)
-            };
-            if !already && register_verified_path_in_workspace(self, &canon).is_ok() {
+                    .any(|p| p == &entry.file_path)
+                {
+                    continue;
+                }
+                let key = if !g
+                    .workspace_agent
+                    .imported_local_models
+                    .contains_key(&entry.model_id)
+                {
+                    entry.model_id
+                } else {
+                    compute_imported_model_key(
+                        &g.workspace_agent.imported_local_models,
+                        &entry.file_path,
+                    )
+                };
+                g.workspace_agent
+                    .imported_local_models
+                    .insert(key, entry.file_path);
                 added += 1;
             }
-        }
-        if added > 0 {
+            if added > 0 {
+                g.workspace_agent.missing_local_model_override = None;
+            }
+            if added > 0 || pruned > 0 {
+                g.workspace_agent.local_models_refresh_gen =
+                    g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+            }
+            (added, pruned)
+        };
+        if added > 0 || pruned > 0 {
             let _ = self.workspace_refresh_local_models();
         }
         added

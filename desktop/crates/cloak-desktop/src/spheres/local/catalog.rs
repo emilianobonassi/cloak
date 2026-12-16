@@ -353,6 +353,17 @@ pub(crate) fn append_adopted_local_models(
             continue;
         }
         let dl_gb = (m.total_bytes as f64) / 1_000_000_000.0;
+        let summary = if m.runnable_on_host {
+            format!(
+                "Verified local/Swarm bundle ({}) ready for on-device Local Chat.",
+                m.manifest_name
+            )
+        } else {
+            format!(
+                "Verified local/Swarm bundle ({}) — {} weights are not runnable on this host.",
+                m.manifest_name, m.engine
+            )
+        };
         entries.push(LocalModelEntry {
             id: m.model_id.clone(),
             display_name: m.display_name.clone(),
@@ -362,10 +373,7 @@ pub(crate) fn append_adopted_local_models(
             revision: "sha256-verified".into(),
             download_url: format!("local://{}", m.manifest_name),
             license: "Verified local / Swarm".into(),
-            summary: format!(
-                "Verified local/Swarm bundle ({}) ready for on-device Local Chat.",
-                m.manifest_name
-            ),
+            summary,
             download_gb: dl_gb,
             working_memory_gb: (dl_gb * 1.2).max(1.0),
             min_ram_gib: 8,
