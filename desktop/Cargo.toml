@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cloak-platform",
+    "crates/cloak-ui-kit",
     "crates/cloak-desktop-service",
     "crates/cloak-desktop",
 ]
@@ -15,8 +17,10 @@ license = "MIT"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 cloak-core = { path = "../core/crates/cloak-core" }
+cloak-platform = { path = "crates/cloak-platform" }
 cloak-preferences = { path = "../core/crates/cloak-preferences" }
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+cloak-ui-kit = { path = "crates/cloak-ui-kit" }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +29,7 @@ sha2 = "0.10"
 smol = "2"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 wallet-clear-sign-core = { path = "../wallet/clear-sign-core" }
 

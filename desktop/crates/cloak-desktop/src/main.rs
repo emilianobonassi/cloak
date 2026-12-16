@@ -13,6 +13,7 @@ use cloak_desktop::{CloakSphere, WorkspaceWindow};
 #[cfg(feature = "fixture-pilot")]
 use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
+    sample_process_memory_mib,
 };
 #[cfg(feature = "fixture-pilot")]
 use gpui_kit::assets::Assets;
@@ -42,8 +43,9 @@ struct NativeWindowSmokeReport {
     gpui_kit_version: &'static str,
     fixture_pilot: bool,
     single_instance_owner_pid: u32,
-    first_frame_observed: bool,
-    first_frame_ms: Option<f64>,
+    first_render_entry_observed: bool,
+    first_render_entry_ms: Option<f64>,
+    phys_footprint_mib: Option<f64>,
     rss_mib: Option<f64>,
     inbox_rows: usize,
     chat_chunks_emitted: u64,
@@ -57,13 +59,20 @@ struct NativePerfBenchReport {
     platform: &'static str,
     arch: &'static str,
     gpui_kit_version: &'static str,
-    first_frame_ms: Option<f64>,
-    sphere_switches_ms: std::collections::BTreeMap<String, f64>,
+    focus_withheld_control: bool,
+    window_was_active: bool,
+    first_render_entry_ms: Option<f64>,
+    usable_composer_char_observed: bool,
+    usable_composer_ready_ms: Option<f64>,
+    sphere_switches_ms: std::collections::BTreeMap<String, Option<f64>>,
     chat_stream_40steps_avg_ms: f64,
     chat_stream_40steps_max_ms: f64,
     review_open_p1_ms: f64,
     review_mutate_rev8_ms: f64,
     cycles_executed: u32,
+    phys_footprint_initial_mib: Option<f64>,
+    phys_footprint_after_cycles_mib: Option<f64>,
+    phys_footprint_delta_mib: Option<f64>,
     rss_initial_mib: Option<f64>,
     rss_after_cycles_mib: Option<f64>,
     rss_delta_mib: Option<f64>,
@@ -137,6 +146,7 @@ fn main() {
             .windows(2)
             .find(|w| w[0] == "--wait-for-activation-json")
             .map(|w| PathBuf::from(&w[1]));
+        let bench_withhold_focus = args.iter().any(|a| a == "--bench-withhold-focus");
 
         let instance_lock = match SingleInstanceLock::acquire(&db_dir) {
             Ok(lock) => Arc::new(lock),
@@ -289,20 +299,96 @@ fn main() {
                 }
 
                 if let Some(out_path) = bench_path {
-                    let rss_initial = current_process_rss_mib();
+                    // 1. Real usable-composer startup timing (§15.3):
+                    //    Activate the native window so compositor display-link frames run, switch
+                    //    to Chat, focus chat_input (unless --bench-withhold-focus control),
+                    //    dispatch a real GPUI keystroke through PlatformInputHandler, await the
+                    //    painted frame, and record time ONLY if the test char actually displayed!
+                    cx.update(|cx| cx.activate(true));
+                    let mut window_was_active = false;
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        window.activate_window();
+                        window_was_active = window.is_window_active();
+                        view_entity.update(cx, |view, cx| {
+                            view.select_sphere(CloakSphere::Chat, window, cx);
+                            if !bench_withhold_focus {
+                                let inp = view.chat_input_entity();
+                                let fh = inp.focus_handle(cx);
+                                window.focus(&fh, cx);
+                            }
+                        });
+                        window.refresh();
+                    });
+                    // Wait one painted frame so Input mounts its PlatformInputHandler when focused.
+                    let (ready_tx, ready_rx) = smol::channel::bounded::<()>(1);
+                    let _ = cx.update_window(win_handle, |_, window, _| {
+                        window.on_next_frame(move |_, _| {
+                            let _ = ready_tx.try_send(());
+                        });
+                        window.refresh();
+                    });
+                    for _ in 0..80 {
+                        if ready_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        smol::Timer::after(Duration::from_millis(5)).await;
+                    }
+                    let (typed_tx, typed_rx) = smol::channel::bounded::<f64>(1);
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        if let Ok(ks) = Keystroke::parse("k") {
+                            let _ = window.dispatch_keystroke(ks, cx);
+                        }
+                        window.on_next_frame(move |_, _| {
+                            let _ =
+                                typed_tx.try_send(process_start.elapsed().as_secs_f64() * 1000.0);
+                        });
+                        window.refresh();
+                    });
+                    let mut composer_frame_ms = None;
+                    for _ in 0..80 {
+                        if let Ok(ms) = typed_rx.try_recv() {
+                            composer_frame_ms = Some(ms);
+                            break;
+                        }
+                        smol::Timer::after(Duration::from_millis(5)).await;
+                    }
+                    let char_observed =
+                        cx.update(|cx| view_entity.read(cx).chat_input_value(cx).contains('k'));
+                    let usable_composer_ready_ms = if char_observed {
+                        composer_frame_ms.map(round2)
+                    } else {
+                        None
+                    };
+                    if char_observed {
+                        let _ = cx.update_window(win_handle, |_, window, cx| {
+                            let inp = view_entity.read(cx).chat_input_entity();
+                            inp.update(cx, |st, cx| st.set_value("", window, cx));
+                        });
+                    }
+
+                    let mem_initial = sample_process_memory_mib();
                     let mut sphere_switches = std::collections::BTreeMap::new();
                     for sphere in CloakSphere::ALL {
+                        let (frame_tx, frame_rx) = smol::channel::bounded::<f64>(1);
                         let t0 = Instant::now();
                         let _ = cx.update_window(win_handle, |_, window, cx| {
                             view_entity.update(cx, |view, cx| {
                                 view.select_sphere(*sphere, window, cx);
                             });
+                            window.on_next_frame(move |_, _| {
+                                let _ = frame_tx.try_send(t0.elapsed().as_secs_f64() * 1000.0);
+                            });
+                            window.refresh();
                         });
-                        smol::Timer::after(Duration::from_millis(16)).await;
-                        sphere_switches.insert(
-                            sphere.id().to_owned(),
-                            round2(t0.elapsed().as_secs_f64() * 1000.0),
-                        );
+                        let mut frame_ms = None;
+                        for _ in 0..60 {
+                            if let Ok(ms) = frame_rx.try_recv() {
+                                frame_ms = Some(round2(ms));
+                                break;
+                            }
+                            smol::Timer::after(Duration::from_millis(2)).await;
+                        }
+                        sphere_switches.insert(sphere.id().to_owned(), frame_ms);
                     }
 
                     // 40-step concurrent chat streaming latency
@@ -356,11 +442,16 @@ fn main() {
                         });
                     }
                     smol::Timer::after(Duration::from_millis(50)).await;
-                    let rss_after = current_process_rss_mib();
-                    let rss_delta = match (rss_initial, rss_after) {
+                    let mem_after = sample_process_memory_mib();
+                    let rss_delta = match (mem_initial.rss_mib, mem_after.rss_mib) {
                         (Some(a), Some(b)) => Some(round2(b - a)),
                         _ => None,
                     };
+                    let phys_delta =
+                        match (mem_initial.phys_footprint_mib, mem_after.phys_footprint_mib) {
+                            (Some(a), Some(b)) => Some(round2(b - a)),
+                            _ => None,
+                        };
                     let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
                     let _ = cx.update_window(win_handle, |_, window, _| {
                         window.remove_window();
@@ -369,15 +460,22 @@ fn main() {
                         platform: std::env::consts::OS,
                         arch: std::env::consts::ARCH,
                         gpui_kit_version: "1.0.0",
-                        first_frame_ms: elapsed.map(round2),
+                        focus_withheld_control: bench_withhold_focus,
+                        window_was_active,
+                        first_render_entry_ms: elapsed.map(round2),
+                        usable_composer_char_observed: char_observed,
+                        usable_composer_ready_ms,
                         sphere_switches_ms: sphere_switches,
                         chat_stream_40steps_avg_ms: round2(total_stream_ms / 40.0),
                         chat_stream_40steps_max_ms: round2(max_stream_ms),
                         review_open_p1_ms: review_open_ms,
                         review_mutate_rev8_ms: review_mut_ms,
                         cycles_executed: cycles,
-                        rss_initial_mib: rss_initial,
-                        rss_after_cycles_mib: rss_after,
+                        phys_footprint_initial_mib: mem_initial.phys_footprint_mib,
+                        phys_footprint_after_cycles_mib: mem_after.phys_footprint_mib,
+                        phys_footprint_delta_mib: phys_delta,
+                        rss_initial_mib: mem_initial.rss_mib,
+                        rss_after_cycles_mib: mem_after.rss_mib,
                         rss_delta_mib: rss_delta,
                         clean_close: true,
                     };
@@ -394,7 +492,8 @@ fn main() {
                         (v.inbox_count(cx), v.chat_chunks(cx))
                     });
                     let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
-                    let rss_mib = current_process_rss_mib();
+                    let mem = sample_process_memory_mib();
+                    let rss_mib = mem.rss_mib.or_else(current_process_rss_mib);
                     let _ = cx.update_window(win_handle, |_, window, _| {
                         window.remove_window();
                     });
@@ -404,8 +503,9 @@ fn main() {
                         gpui_kit_version: "1.0.0",
                         fixture_pilot: true,
                         single_instance_owner_pid: owner_pid,
-                        first_frame_observed: elapsed.is_some(),
-                        first_frame_ms: elapsed.map(round2),
+                        first_render_entry_observed: elapsed.is_some(),
+                        first_render_entry_ms: elapsed.map(round2),
+                        phys_footprint_mib: mem.phys_footprint_mib,
                         rss_mib,
                         inbox_rows,
                         chat_chunks_emitted: chat_chunks,

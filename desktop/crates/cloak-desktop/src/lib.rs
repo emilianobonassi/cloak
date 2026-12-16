@@ -1,4 +1,4 @@
-//! GPUI Kit 1.0 cross-platform desktop pilot for Regents Cloak (Changes A–C).
+//! GPUI Kit 1.0 cross-platform desktop shell for Regents Cloak.
 //!
 //! Boundary rules:
 //! - Owns windows, routes, focus, selection, input drafts, presentation, accessible actions, and
@@ -8,8 +8,9 @@
 
 extern crate gpui_kit as gpui;
 
-pub mod host_ui;
 pub mod preferences_ui;
+pub mod router;
+pub mod spheres;
 pub mod state;
 pub mod workspace;
 

@@ -15,13 +15,16 @@ fixture-pilot = []
 [dependencies]
 chrono.workspace = true
 cloak-core.workspace = true
+cloak-platform.workspace = true
 cloak-preferences.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+smol.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 uuid.workspace = true
 wallet-clear-sign-core.workspace = true
 

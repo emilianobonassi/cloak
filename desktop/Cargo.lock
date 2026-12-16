@@ -1293,7 +1293,9 @@ dependencies = [
  "chrono",
  "cloak-core",
  "cloak-desktop-service",
+ "cloak-platform",
  "cloak-preferences",
+ "cloak-ui-kit",
  "gpui-kit",
  "serde",
  "serde_json",
@@ -1309,16 +1311,27 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "cloak-core",
+ "cloak-platform",
  "cloak-preferences",
  "hex",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "smol",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "uuid",
  "wallet-clear-sign-core",
+]
+
+[[package]]
+name = "cloak-platform"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1335,6 +1348,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "cloak-ui-kit"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
 ]
 
 [[package]]

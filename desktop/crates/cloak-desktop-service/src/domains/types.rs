@@ -1,0 +1,325 @@
+//! Public error, event, snapshot, lifecycle, and bounded subscriber types for `DesktopService`.
+
+use cloak_core::security_profile::SecurityProfile;
+use cloak_preferences::PreferencesError;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use thiserror::Error;
+use uuid::Uuid;
+use wallet_clear_sign_core::{InboxProposalRef, Position, RedactedEventSummary};
+
+#[cfg(any(test, feature = "fixture-pilot"))]
+use crate::fake_worker::{WorkerDispatchBehavior, WorkerPrepBehavior};
+use crate::host_readonly::HostReadOnlyError;
+use crate::ledger::LedgerError;
+
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 64;
+
+pub const STREAM_CHUNKS: &[&str] = &[
+    "Checking local workspace status and verifying offline fixture integrity... ",
+    "Wallet review plans freeze exact unsigned 256-bit quantities before display. ",
+    "Canonical RFC 8785 JCS binds every recipient, asset ID, fee ceiling, and signer route. ",
+    "When a proposal changes mid-review, prior acknowledgments clear automatically. ",
+    "Host commits use a single SQLite WAL transaction while custody stays isolated by attempt ID. ",
+    "Meanwhile, this chat continues streaming smoothly without blocking wallet interactions.\n",
+];
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("ledger error: {0}")]
+    Ledger(#[from] LedgerError),
+    #[error("canonicalization error: {0}")]
+    Jcs(#[from] wallet_clear_sign_core::JcsError),
+    #[error("invalid amount: {0}")]
+    Amount(#[from] wallet_clear_sign_core::DecimalParseError),
+    #[error("position error: {0}")]
+    Position(#[from] wallet_clear_sign_core::types::PositionError),
+    #[error("proposal not found: {0}")]
+    NotFound(String),
+    #[error("idempotency key conflict against existing proposal {0}")]
+    IdempotencyConflict(String),
+    #[error("wallet surface is locked ({0}); re-authenticate to continue")]
+    Locked(String),
+    #[error(
+        "stale revision or generation (expected rev {expected_rev}, got {got_rev}; expected gen {expected_gen}, got {got_gen})"
+    )]
+    StaleRevisionOrGeneration {
+        expected_rev: u64,
+        got_rev: u64,
+        expected_gen: u64,
+        got_gen: u64,
+    },
+    #[error("plan digest mismatch; review changed before decision")]
+    PlanDigestMismatch,
+    #[error("one-time review challenge mismatch")]
+    ChallengeMismatch,
+    #[error("grant was revoked before execution")]
+    GrantRevoked,
+    #[error("decision already recorded for this proposal")]
+    DecisionAlreadyRecorded,
+    #[error("missing required risk acknowledgments: {0:?}")]
+    MissingRiskAcknowledgments(Vec<String>),
+    #[error("owner presence verification failed or was cancelled: {0}")]
+    PresenceFailed(String),
+    #[error("operation cannot execute: {0}")]
+    ExecutionBlocked(String),
+    #[error("approval binding revalidation failed: {0}")]
+    ApprovalRevalidation(String),
+    #[error("insufficient spendable balance for {asset_id}")]
+    InsufficientBalance { asset_id: String },
+    #[error("interrupted at host stage {0:?}")]
+    InjectedHostInterruption(HostInterruptionPoint),
+    #[error("worker unavailable or failed: {0}")]
+    Worker(String),
+    #[error("fixture pilot is disabled in this build")]
+    FixtureDisabled,
+    #[error("memory governor denied prover lease: {0}")]
+    ProverBusy(String),
+    #[error("caller disconnected before dispatch claim; request cancelled cleanly")]
+    CallerDisconnectedBeforeDispatch,
+    #[error("preferences error: {0}")]
+    Preferences(#[from] PreferencesError),
+    #[error("host read-only error: {0}")]
+    HostReadOnly(#[from] HostReadOnlyError),
+    #[error("runtime initialization error: {0}")]
+    Runtime(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostInterruptionPoint {
+    BeforeHostDecisionCommit,
+    AfterHostDecisionCommitBeforeWorkerPrep,
+    AfterWorkerPrepBeforeHostRecord,
+    BeforeDispatchClaimCommit,
+    AfterDispatchClaimBeforeWorkerSend,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DispatchFaultInjector {
+    pub host_interrupt: Option<HostInterruptionPoint>,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub worker_prep: WorkerPrepBehavior,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub worker_dispatch: WorkerDispatchBehavior,
+    pub disconnect_rpc_before_claim: bool,
+    pub disconnect_rpc_after_claim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceEvidence {
+    pub owner_principal_id: Uuid,
+    pub device_id: String,
+    pub auth_generation: u64,
+    pub verified: bool,
+    pub reason: Option<String>,
+}
+
+impl PresenceEvidence {
+    pub fn simulated_verified(auth_generation: u64) -> Self {
+        Self {
+            owner_principal_id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+            device_id: "fixture-owner-presence".into(),
+            auth_generation,
+            verified: true,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    SystemSleep,
+    ScreenSleep,
+    SessionLock,
+    UserSwitch,
+    EmergencyLockdown,
+    OfflineEnforced(bool),
+    SecurityProfileChanged(SecurityProfile),
+    DoorPaused(bool),
+    LeavePrivateFunds,
+    RailChanged {
+        new_rail: String,
+    },
+    WindowHidden,
+    WindowMinimized,
+    WindowClosed,
+    ForegroundLossForOsAuth,
+    OsAuthCompleted {
+        auth_generation: u64,
+        succeeded: bool,
+    },
+    UnlockWithFreshPresence,
+    RpcCallerDisconnected {
+        proposal_id: String,
+    },
+    RevokeGrant {
+        grant_id: String,
+    },
+    ForkReset {
+        new_instance_gen: String,
+    },
+    TorAvailabilityChanged(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeardownAck {
+    pub hard_locked: bool,
+    pub clipboard_cleared: bool,
+    pub service_generation: u64,
+    pub policy_epoch: u64,
+    pub cancelled_unclaimed_proposals: Vec<String>,
+    pub preserved_claimed_attempts: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: u64,
+    pub role: String,
+    pub content: String,
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReplayState {
+    pub messages: Vec<ChatMessage>,
+    pub total_chunks_emitted: u64,
+    pub streaming_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSnapshot {
+    pub cursor_seq: u64,
+    pub service_generation: u64,
+    pub policy_epoch: u64,
+    pub accounting_revision: u64,
+    pub security_profile: SecurityProfile,
+    pub apps_paused: bool,
+    pub offline_session_enforced: bool,
+    pub tor_available: bool,
+    pub locked: bool,
+    pub lock_reason: Option<String>,
+    pub os_auth_in_progress: bool,
+    pub clipboard_has_owned_secret: bool,
+    pub inbox: Vec<InboxProposalRef>,
+    pub positions: Vec<Position>,
+    pub recent_audit: Vec<RedactedEventSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ServiceEventKind {
+    InboxUpdated {
+        item: InboxProposalRef,
+    },
+    ProposalMutated {
+        proposal_id: String,
+        new_revision: u64,
+        announcement: String,
+    },
+    OperationUpdated {
+        proposal_id: String,
+        attempt_id: String,
+        stage: String,
+        announcement: String,
+    },
+    LifecycleChanged {
+        locked: bool,
+        reason: Option<String>,
+        os_auth_in_progress: bool,
+    },
+    ProgressCoalesced {
+        proposal_id: String,
+        percent: u8,
+        generation: u64,
+    },
+    SnapshotResync {
+        snapshot: Box<ServiceSnapshot>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceEvent {
+    pub seq: u64,
+    pub service_generation: u64,
+    pub kind: ServiceEventKind,
+}
+
+/// Bounded cursor-ordered event subscriber with separate coalesced progress & resnapshot fallback.
+#[derive(Debug)]
+pub struct EventSubscriber {
+    capacity: usize,
+    queue: VecDeque<ServiceEvent>,
+    coalesced_progress: Option<ServiceEvent>,
+    overflowed: bool,
+    last_delivered_seq: u64,
+}
+
+impl EventSubscriber {
+    pub(crate) fn new(capacity: usize, initial_cursor: u64) -> Self {
+        Self {
+            capacity: capacity.max(2),
+            queue: VecDeque::new(),
+            coalesced_progress: None,
+            overflowed: false,
+            last_delivered_seq: initial_cursor,
+        }
+    }
+
+    pub(crate) fn push_event(&mut self, event: ServiceEvent) {
+        if matches!(event.kind, ServiceEventKind::ProgressCoalesced { .. }) {
+            // High-rate progress coalesces independently and never crowds out durable transitions.
+            self.coalesced_progress = Some(event);
+            return;
+        }
+        if self.queue.len() >= self.capacity {
+            self.queue.clear();
+            self.overflowed = true;
+            return;
+        }
+        self.queue.push_back(event);
+    }
+
+    pub fn needs_resync(&self) -> bool {
+        self.overflowed
+    }
+
+    pub fn drain(&mut self, snapshot_fn: impl FnOnce() -> ServiceSnapshot) -> Vec<ServiceEvent> {
+        if self.overflowed {
+            self.overflowed = false;
+            self.queue.clear();
+            self.coalesced_progress = None;
+            let snap = snapshot_fn();
+            let seq = snap.cursor_seq;
+            let sgen = snap.service_generation;
+            self.last_delivered_seq = seq;
+            return vec![ServiceEvent {
+                seq,
+                service_generation: sgen,
+                kind: ServiceEventKind::SnapshotResync {
+                    snapshot: Box::new(snap),
+                },
+            }];
+        }
+        let mut out: Vec<ServiceEvent> = self.queue.drain(..).collect();
+        if let Some(prog) = self.coalesced_progress.take() {
+            out.push(prog);
+        }
+        if let Some(last) = out.last() {
+            self.last_delivered_seq = self.last_delivered_seq.max(last.seq);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProverLeaseHandle {
+    pub lease_id: u64,
+    pub job_id: String,
+    pub stop_pending: bool,
+}

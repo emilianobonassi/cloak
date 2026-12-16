@@ -17,7 +17,9 @@ anyhow.workspace = true
 chrono.workspace = true
 cloak-core.workspace = true
 cloak-desktop-service = { path = "../cloak-desktop-service" }
+cloak-platform.workspace = true
 cloak-preferences.workspace = true
+cloak-ui-kit.workspace = true
 gpui-kit = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true

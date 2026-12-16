@@ -1,0 +1,12 @@
+[package]
+name = "cloak-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Cross-OS platform service traits and capability descriptors for the Cloak GPUI desktop shell (WP-0C / WP-1B)."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

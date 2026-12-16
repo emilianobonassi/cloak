@@ -1252,6 +1252,59 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     assert!(!note.body.contains("alice@example.com"));
 }
 
+#[test]
+fn wp0c_tokio_smol_runtime_bridge_and_production_open_without_fixtures() {
+    use cloak_core::state::CloakConfig;
+    use cloak_desktop_service::{HostEvent, HostEventSink};
+
+    // 1. Non-fixture production open seeds ZERO fixture proposals/preferences and writes ZERO host bytes.
+    let host_dir = TempDir::new().unwrap();
+    let mut cfg = CloakConfig {
+        door_paused: true,
+        ..Default::default()
+    };
+    cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    std::fs::write(
+        host_dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let before = list_tree_snapshot(host_dir.path());
+
+    let prod_dir = TempDir::new().unwrap();
+    let prod = DesktopService::open_production(prod_dir.path(), Some(host_dir.path())).unwrap();
+    assert!(!prod.is_fixture_mode());
+    let snap = prod.snapshot().unwrap();
+    assert!(snap.inbox.is_empty());
+    assert!(snap.apps_paused);
+    assert_eq!(snap.security_profile, SecurityProfile::PrivateCloud);
+    assert!(prod.preferences_snapshot().items.is_empty());
+    assert!(prod.chat_state().messages.is_empty());
+    assert_eq!(before, list_tree_snapshot(host_dir.path()));
+    assert_eq!(prod.platform_capabilities().os, std::env::consts::OS);
+
+    // 2. Single shared Tokio runtime bridges async tasks cleanly to smol::channel with backpressure.
+    let bridge = prod.runtime_bridge();
+    let (sink, rx) = bridge.create_bounded_sink(4);
+    let sink_for_task = std::sync::Arc::clone(&sink);
+    let handle = bridge.spawn(async move {
+        for i in 0..8u64 {
+            let _ = sink_for_task.emit(HostEvent::SnapshotInvalidated {
+                domain: format!("domain-{i}"),
+                service_generation: i + 1,
+            });
+        }
+    });
+    bridge.block_on(handle).unwrap();
+    // Bounded capacity 4 queued first 4 events and counted 4 backpressure drops without blocking Tokio!
+    assert_eq!(sink.dropped_count(), 4);
+    let mut received = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        received.push(ev);
+    }
+    assert_eq!(received.len(), 4);
+}
+
 fn list_tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
