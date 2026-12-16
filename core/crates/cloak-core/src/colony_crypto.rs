@@ -222,7 +222,7 @@ pub fn is_contract_signature(sig: &[u8]) -> bool {
     if sig.len() != 65 || (sig[64] != 27 && sig[64] != 28) {
         return false;
     }
-    &sig[32..64] <= &SECP256K1_HALF_ORDER[..]
+    sig[32..64] <= SECP256K1_HALF_ORDER[..]
 }
 
 pub fn recover_address_from_digest(
@@ -255,7 +255,7 @@ pub fn generate_worker_key() -> GeneratedWorkerKey {
     let raw = Zeroizing::new(sk.to_bytes());
     let address = lowercase_address(sk.verifying_key());
     GeneratedWorkerKey {
-        private_key_hex: format!("0x{}", hex::encode(&*raw)),
+        private_key_hex: format!("0x{}", hex::encode(*raw)),
         address,
     }
 }
@@ -360,7 +360,7 @@ pub fn parse_worker_attribution_tail(metadata: &[u8]) -> Option<Vec<(String, u64
         return None;
     }
     let magic = keccak256(b"antseed:worker-attribution:v1");
-    if &metadata[metadata.len() - 32..] != &magic[..] {
+    if metadata[metadata.len() - 32..] != magic[..] {
         return None;
     }
     let count = usize::from(metadata[metadata.len() - TRAILER_BYTES]);

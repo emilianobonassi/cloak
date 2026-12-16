@@ -359,8 +359,24 @@ impl ProviderRegistry {
             };
             let supports_tor = !matches!(def.tor_support, TorSupportPolicy::NotApplicable | TorSupportPolicy::BlockedByProvider);
             let url = def.allowed_origins.first().cloned();
+            let catalog_id = if def.id == "antseed" {
+                "antseed_buyer".to_string()
+            } else {
+                def.id.clone()
+            };
+            let mut keywords = Vec::new();
+            for kw in [
+                catalog_id.clone(),
+                def.id.clone(),
+                def.display_name.to_ascii_lowercase(),
+                category.to_ascii_lowercase(),
+            ] {
+                if !keywords.contains(&kw) {
+                    keywords.push(kw);
+                }
+            }
             items.push(IntegrationDescriptor {
-                id: def.id.clone(),
+                id: catalog_id,
                 sphere: IntegrationSphere::Cloud,
                 category: category.into(),
                 display_name: def.display_name.clone(),
@@ -369,7 +385,7 @@ impl ProviderRegistry {
                 requires_cloud_profile: def.required_profile == SecurityProfile::PrivateCloud,
                 supports_tor,
                 supported_platforms: def.supported_platforms,
-                keywords: vec![def.id.clone(), def.display_name.to_ascii_lowercase(), category.to_ascii_lowercase()],
+                keywords,
             });
         }
 

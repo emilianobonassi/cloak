@@ -38,6 +38,19 @@ fn integration_catalog_covers_all_four_spheres_with_unique_ids() {
         assert!(local_ids.contains(required), "missing Local descriptor: {required}");
     }
 
+    let cloud_catalog = reg.integration_catalog(Some(IntegrationSphere::Cloud));
+    let cloud_ids: BTreeSet<&str> = cloud_catalog.iter().map(|d| d.id.as_str()).collect();
+    assert!(
+        cloud_ids.contains("antseed_buyer"),
+        "missing Cloud descriptor: antseed_buyer"
+    );
+    let antseed_cloud = cloud_catalog
+        .iter()
+        .find(|d| d.id == "antseed_buyer")
+        .expect("antseed_buyer descriptor must exist");
+    assert!(antseed_cloud.keywords.iter().any(|k| k == "antseed"));
+    assert!(antseed_cloud.keywords.iter().any(|k| k == "antseed_buyer"));
+
     let work_catalog = reg.integration_catalog(Some(IntegrationSphere::Work));
     let work_ids: BTreeSet<&str> = work_catalog.iter().map(|d| d.id.as_str()).collect();
     for required in ["darkbloom", "antseed", "taskmarket", "poidh", "imd", "arkhai", "yukon"] {

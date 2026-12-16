@@ -1402,7 +1402,7 @@ pub fn scan_and_dedupe_local_weights(
         });
     }
 
-    duplicate_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+    duplicate_groups.sort_by_key(|a| std::cmp::Reverse(a.reclaimable_bytes));
     let note = if !apply_cow {
         concat!(
             "Dry-run complete. Apply deduplication uses OS Copy-on-Write clones ",
