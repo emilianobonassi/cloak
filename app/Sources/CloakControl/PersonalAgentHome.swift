@@ -847,11 +847,6 @@ public protocol CloakCapabilityProvider: Sendable {
     func stop(job: DurableJob) async -> JobStopResult
 }
 
-public protocol WorkInboxSubmitting: Sendable {
-    func submitProposal(_ proposal: WorkProposal) async throws
-    func reportAttention(jobId: UUID, summary: String, actionHint: String) async
-}
-
 // MARK: - Detached Async FFI Facade (Zero @MainActor Blocking I/O)
 
 public struct HandoffCommitRequest: Encodable, Sendable {

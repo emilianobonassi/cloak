@@ -72,20 +72,24 @@ internal actor SandboxedLinePipe {
         let process: Process
         let stdin: FileHandle
         let wakeWrite: FileHandle
+        let onTerminate: (@Sendable () -> Void)?
         private struct QueueState {
             var closed = false
+            var lineTooLarge = false
             var buffered: [Data] = []
             var readers: [CheckedContinuation<Data?, Never>] = []
         }
         private let state = OSAllocatedUnfairLock(initialState: QueueState())
 
-        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle) {
+        init(process: Process, stdin: FileHandle, wakeWrite: FileHandle, onTerminate: (@Sendable () -> Void)?) {
             self.process = process
             self.stdin = stdin
             self.wakeWrite = wakeWrite
+            self.onTerminate = onTerminate
         }
 
         var isRunning: Bool { !state.withLock { $0.closed } && process.isRunning }
+        var didOverflowLine: Bool { state.withLock { $0.lineTooLarge } }
 
         func yieldLine(_ line: Data) {
             let reader: CheckedContinuation<Data?, Never>? = state.withLock { s in
@@ -102,9 +106,10 @@ internal actor SandboxedLinePipe {
             }
         }
 
-        func finishLines() {
+        func finishLines(overflowed: Bool = false) {
             let readers: [CheckedContinuation<Data?, Never>] = state.withLock { s in
                 s.closed = true
+                if overflowed { s.lineTooLarge = true }
                 for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
                 s.buffered.removeAll()
                 let pending = s.readers
@@ -142,6 +147,7 @@ internal actor SandboxedLinePipe {
             _ = Darwin.write(wakeWrite.fileDescriptor, &byte, 1)
             try? wakeWrite.close()
             try? stdin.close()
+            onTerminate?()
             if process.isRunning {
                 process.terminate()
                 let box = ProcessBox(process: process)
@@ -161,26 +167,42 @@ internal actor SandboxedLinePipe {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    init(spawned: SandboxedWalletProcess.Spawned, queueLabel: String) throws {
+    enum PipeError: Error, Sendable {
+        case lineTooLarge
+    }
+
+    init(
+        spawned: SandboxedWalletProcess.Spawned,
+        queueLabel: String,
+        maxLineBytes: Int = 16 << 20,
+        onTerminate: (@Sendable () -> Void)? = nil
+    ) throws {
         let wake = Pipe()
         guard fcntl(wake.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
             try? spawned.stdin.close()
             try? spawned.stdout.close()
+            onTerminate?()
             if spawned.process.isRunning { spawned.process.terminate() }
             throw ShieldedWalletProblem.cannotStart
         }
-        let res = Resources(process: spawned.process, stdin: spawned.stdin, wakeWrite: wake.fileHandleForWriting)
+        let res = Resources(
+            process: spawned.process,
+            stdin: spawned.stdin,
+            wakeWrite: wake.fileHandleForWriting,
+            onTerminate: onTerminate
+        )
         self.resources = res
         let handles = ReaderHandles(stdout: spawned.stdout, wakeRead: wake.fileHandleForReading)
         DispatchQueue(label: queueLabel).async {
             var readBuf = [UInt8](repeating: 0, count: 65_536)
             var lineBuf = Data()
+            var overflowed = false
             defer {
                 Places.zeroize(&lineBuf)
                 Places.zeroize(&readBuf)
                 try? handles.stdout.close()
                 try? handles.wakeRead.close()
-                res.finishLines()
+                res.finishLines(overflowed: overflowed)
             }
             let outFD = handles.stdout.fileDescriptor
             let wakeFD = handles.wakeRead.fileDescriptor
@@ -202,7 +224,10 @@ internal actor SandboxedLinePipe {
                         readBuf.withUnsafeMutableBytes { raw in
                             if let base = raw.baseAddress { _ = Darwin.memset_s(base, raw.count, 0, n) }
                         }
-                        if lineBuf.count > 16 << 20 { break }
+                        if lineBuf.count > maxLineBytes {
+                            overflowed = true
+                            break
+                        }
                         while let nl = lineBuf.firstIndex(of: 0x0A) {
                             let count = lineBuf.distance(from: lineBuf.startIndex, to: nl)
                             let line = Data(lineBuf[lineBuf.startIndex..<nl])
@@ -270,8 +295,10 @@ internal actor SandboxedLinePipe {
                 res.terminate()
             }
             guard var buf = nextLine else {
+                let overflowed = res.didOverflowLine
                 stop()
-                throw Task.isCancelled ? CancellationError() : ShieldedWalletProblem.cannotStart
+                if Task.isCancelled { throw CancellationError() }
+                throw overflowed ? PipeError.lineTooLarge : ShieldedWalletProblem.cannotStart
             }
             do {
                 let outcome = try await onLine(buf)
@@ -368,5 +395,68 @@ public enum BrokerURLValidator {
             if isBlockedIPv4(hostOrder: v4) { return true }
         }
         return (b[0] & 0xFE) == 0xFC || (b[0] == 0xFE && (b[1] & 0x80) == 0x80) || b[0] == 0xFF
+    }
+}
+
+/// Shared bounded, redirect-blocking HTTP executor for sandboxed wallet broker endpoints.
+public enum BrokerHTTPExecutor {
+    public struct Failure: Error, Sendable {
+        public let code: String
+        public let message: String
+    }
+
+    public static func perform(
+        method rawMethod: String,
+        allowedMethods: Set<String>,
+        url: URL,
+        headers: [String: String],
+        injectedHeaders: [String: String] = [:],
+        bodyBase64: String?,
+        session: URLSession,
+        maxBytes: Int,
+        redirectSourceLabel: String
+    ) async -> Result<(status: UInt16, body: Data), Failure> {
+        let method = rawMethod.uppercased()
+        guard allowedMethods.contains(method) else {
+            return .failure(Failure(code: "disallowed_method", message: "Disallowed broker HTTP method."))
+        }
+        var urlReq = URLRequest(url: url)
+        urlReq.httpMethod = method
+        urlReq.timeoutInterval = 30
+        urlReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        urlReq.httpShouldHandleCookies = false
+        for (key, value) in headers {
+            urlReq.setValue(value, forHTTPHeaderField: key)
+        }
+        for (key, value) in injectedHeaders {
+            urlReq.setValue(value, forHTTPHeaderField: key)
+        }
+        if let bodyBase64 {
+            guard let body = Data(base64Encoded: bodyBase64) else {
+                return .failure(Failure(code: "invalid_body", message: "Broker request bodyBase64 was invalid."))
+            }
+            urlReq.httpBody = body
+        }
+        do {
+            let (data, http) = try await session.cloakBoundedData(
+                for: urlReq,
+                maxBytes: maxBytes,
+                validateResponse: { response in
+                    if (300...399).contains(response.statusCode) {
+                        throw Failure(
+                            code: "redirect_blocked",
+                            message: "Blocked HTTP \(response.statusCode) redirect from \(redirectSourceLabel)."
+                        )
+                    }
+                }
+            )
+            return .success((UInt16(clamping: max(0, http.statusCode)), data))
+        } catch let err as Failure {
+            return .failure(err)
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            return .failure(Failure(code: "response_too_large", message: "Broker response exceeded 12 MiB cap."))
+        } catch {
+            return .failure(Failure(code: "broker_http_error", message: error.localizedDescription))
+        }
     }
 }

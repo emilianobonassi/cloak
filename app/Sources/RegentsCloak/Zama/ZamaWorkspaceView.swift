@@ -230,10 +230,29 @@ struct ZamaWorkspaceView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            Text("Balances and transfer amounts stay encrypted onchain; addresses and transaction activity remain public. Usage telemetry is off.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "Balances and transfer amounts stay encrypted onchain; addresses and transaction activity "
+                    + "remain public. Usage telemetry is off."
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func smallActionButton(
+        _ title: String,
+        prominent: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        if prominent {
+            Button(title, action: action)
+                .buttonStyle(.cloakProminent)
+                .controlSize(.small)
+                .disabled(disabled)
+        } else {
+            Button(title, action: action)
+                .controlSize(.small)
+                .disabled(disabled)
         }
     }
 
@@ -303,25 +322,16 @@ struct ZamaWorkspaceView: View {
                                 .foregroundStyle(.secondary)
                         }
                         HStack(spacing: 8) {
-                            if prop.id == wallet.pendingProposals.first?.id {
-                                Button("Review…") {
-                                    Task { await wallet.reviewAgentProposal(prop) }
-                                }
-                                .buttonStyle(.cloakProminent)
-                                .controlSize(.small)
-                                .disabled(!wallet.liveAllowed || !wallet.hasLocalWorkerRuntime || wallet.busy || wallet.signing)
-                            } else {
-                                Button("Review…") {
-                                    Task { await wallet.reviewAgentProposal(prop) }
-                                }
-                                .controlSize(.small)
-                                .disabled(!wallet.liveAllowed || !wallet.hasLocalWorkerRuntime || wallet.busy || wallet.signing)
+                            smallActionButton(
+                                "Review…",
+                                prominent: prop.id == wallet.pendingProposals.first?.id,
+                                disabled: !wallet.liveAllowed || !wallet.hasLocalWorkerRuntime || wallet.busy || wallet.signing
+                            ) {
+                                Task { await wallet.reviewAgentProposal(prop) }
                             }
-                            Button("Dismiss") {
+                            smallActionButton("Dismiss", disabled: wallet.busy || wallet.signing) {
                                 Task { await wallet.dismissAgentProposal(prop) }
                             }
-                            .controlSize(.small)
-                            .disabled(wallet.busy || wallet.signing)
                         }
                     }
                     .padding(.vertical, 4)
@@ -401,75 +411,44 @@ struct ZamaWorkspaceView: View {
             .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                if wallet.accountAddress != nil && wallet.pendingProposals.isEmpty {
-                    Button("Send") {
-                        resetDrafts()
-                        activeSheet = .send(asset)
-                    }
-                    .buttonStyle(.cloakProminent)
-                    .controlSize(.small)
-                    .disabled(!canTransact)
-                } else {
-                    Button("Send") {
-                        resetDrafts()
-                        activeSheet = .send(asset)
-                    }
-                    .controlSize(.small)
-                    .disabled(!canTransact)
+                smallActionButton(
+                    "Send",
+                    prominent: wallet.accountAddress != nil && wallet.pendingProposals.isEmpty,
+                    disabled: !canTransact
+                ) {
+                    resetDrafts()
+                    activeSheet = .send(asset)
                 }
-
-                Button("Receive") { activeSheet = .receive }
-                    .controlSize(.small)
-                    .disabled(wallet.accountAddress == nil)
-
-                Button("Make confidential") {
+                smallActionButton("Receive", disabled: wallet.accountAddress == nil) {
+                    activeSheet = .receive
+                }
+                smallActionButton("Make confidential", disabled: !canTransact) {
                     resetDrafts()
                     activeSheet = .makeConfidential(asset)
                 }
-                .controlSize(.small)
-                .disabled(!canTransact)
-
-                Button("Convert to public") {
+                smallActionButton("Convert to public", disabled: !canTransact) {
                     resetDrafts()
                     activeSheet = .convertToPublic(asset)
                 }
-                .controlSize(.small)
-                .disabled(!canTransact)
-
                 Spacer()
-
-                Button(wallet.busy ? "Checking…" : "Check Token") {
+                smallActionButton(
+                    wallet.busy ? "Checking…" : "Check Token",
+                    disabled: !wallet.liveAllowed || !wallet.hasLocalWorkerRuntime || wallet.busy || wallet.signing
+                ) {
                     Task { await wallet.verifyWrapper(for: asset) }
                 }
-                .controlSize(.small)
-                .disabled(!wallet.liveAllowed || !wallet.hasLocalWorkerRuntime || wallet.busy || wallet.signing)
             }
 
-            let isTechExpanded = expandedTechnicalAssetIDs.contains(asset.id)
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    if isTechExpanded {
-                        expandedTechnicalAssetIDs.remove(asset.id)
-                    } else {
-                        expandedTechnicalAssetIDs.insert(asset.id)
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isTechExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 10)
-                        Text("Technical details")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
+            let techExpanded = Binding(
+                get: { expandedTechnicalAssetIDs.contains(asset.id) },
+                set: { on in
+                    if on { expandedTechnicalAssetIDs.insert(asset.id) }
+                    else { expandedTechnicalAssetIDs.remove(asset.id) }
                 }
-                .buttonStyle(.plain)
-
-                if isTechExpanded {
+            )
+            VStack(alignment: .leading, spacing: 6) {
+                DisclosureHeader("Technical details", isExpanded: techExpanded, secondaryTitle: true)
+                if techExpanded.wrappedValue {
                     LabeledContent("Underlying ERC-20") {
                         ShieldedWalletAddress(address: asset.underlyingAddress, sensitive: false)
                     }
@@ -506,108 +485,90 @@ struct ZamaWorkspaceView: View {
     @ViewBuilder
     private var accessSections: some View {
         Section {
-            Text("Who can see or spend? Viewing permissions, spending operators, and token-level observers are shown separately. Onchain grant/revoke transactions require a linked Cloak EVM signer and are never simulated locally.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "Who can see or spend? Viewing permissions, spending operators, and token-level observers "
+                    + "are shown separately. Onchain grant/revoke transactions require a linked Cloak EVM "
+                    + "signer and are never simulated locally."
+            )
         }
 
         Section("People or services I allow to read") {
             let viewers = wallet.activeDecryptionGrants()
             if viewers.isEmpty {
-                Text("Only you can decrypt your confidential balances.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote("Only you can decrypt your confidential balances.")
             } else {
                 ForEach(viewers) { grant in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: grant.label).font(.callout.weight(.medium))
                         ShieldedWalletAddress(address: grant.delegateAddress, sensitive: false)
-                        Text(verbatim: "Scope: \(grant.scope.displayLabel)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        CaptionNote("Scope: \(grant.scope.displayLabel)")
                     }
                 }
             }
-            Text("Onchain delegated-decryption grants and revocations require linking a live Cloak EVM signer.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            CaptionNote("Onchain delegated-decryption grants and revocations require linking a live Cloak EVM signer.")
         }
 
         Section("Apps allowed to spend") {
-            Text("Spending authority is separate from viewing authority. A time-limited ERC-7984 operator grant does not enforce an onchain spending cap.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "Spending authority is separate from viewing authority. A time-limited ERC-7984 operator "
+                    + "grant does not enforce an onchain spending cap."
+            )
             let spenders = wallet.activeOperatorGrants()
             if spenders.isEmpty {
-                Text("No external apps are authorized to move your confidential tokens.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote("No external apps are authorized to move your confidential tokens.")
             } else {
                 ForEach(spenders) { grant in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: grant.label).font(.callout.weight(.medium))
                         ShieldedWalletAddress(address: grant.operatorAddress, sensitive: false)
-                        Text(verbatim: "Expires \(Self.formatUnixExpiry(grant.validUntilUnix))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        CaptionNote("Expires \(Self.formatUnixExpiry(grant.validUntilUnix))")
                     }
                 }
             }
-            Text("Granting or revoking an onchain spender requires broadcasting an ERC-7984 setOperator transaction via a linked Cloak EVM signer.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            CaptionNote(
+                "Granting or revoking an onchain spender requires broadcasting an ERC-7984 setOperator "
+                    + "transaction via a linked Cloak EVM signer."
+            )
         }
 
         Section("Token-level observers") {
-            Text("Some wrappers let the wrapper owner appoint observers. Token holders cannot revoke wrapper-owner observers; Cloak reports Unknown whenever an onchain check is unavailable.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "Some wrappers let the wrapper owner appoint observers. Token holders cannot revoke "
+                    + "wrapper-owner observers; Cloak reports Unknown whenever an onchain check is unavailable."
+            )
             let wrappers = (wallet.status?.journal.verifiedWrappers ?? []).filter { $0.network == wallet.network.rawValue }
             if wrappers.isEmpty {
                 LabeledContent("Observer Policy") {
-                    Text("Unknown — check a token wrapper in Assets first.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    CaptionNote("Unknown — check a token wrapper in Assets first.")
                 }
             } else {
                 ForEach(wrappers) { item in
                     VStack(alignment: .leading, spacing: 2) {
                         ShieldedWalletAddress(address: item.wrapperAddress, sensitive: false)
-                        Text(verbatim: item.observerPolicy.summaryText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("Managed by wrapper owner (not holder-revocable)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        CaptionNote(item.observerPolicy.summaryText)
+                        CaptionNote("Managed by wrapper owner (not holder-revocable)", font: .caption2)
                     }
                 }
             }
         }
 
         Section("Connected Agent balance access") {
-            Text("By default, local agents can inspect public policies and prepare payment proposals, but cannot read decrypted balances. Grant temporary per-token disclosure only if needed.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "By default, local agents can inspect public policies and prepare payment proposals, but "
+                    + "cannot read decrypted balances. Grant temporary per-token disclosure only if needed."
+            )
             let grants = wallet.activeAgentBalanceGrants()
             if grants.isEmpty {
-                Text("No agents are authorized to read decrypted Zama balances.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote("No agents are authorized to read decrypted Zama balances.")
             } else {
                 ForEach(grants) { grant in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: grant.callerLabel).font(.callout.weight(.medium))
-                            Text(verbatim: "Expires \(Self.formatISOExpiry(grant.expiresAt))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            CaptionNote("Expires \(Self.formatISOExpiry(grant.expiresAt))")
                         }
                         Spacer()
-                        Button("Revoke") {
+                        smallActionButton("Revoke", disabled: wallet.busy || wallet.signing) {
                             Task {
                                 await wallet.manageAgentBalanceGrant(
                                     action: "revoke_agent_balance",
@@ -615,17 +576,13 @@ struct ZamaWorkspaceView: View {
                                 )
                             }
                         }
-                        .controlSize(.small)
-                        .disabled(wallet.busy || wallet.signing)
                     }
                 }
             }
-            Button("Grant agent read access…") {
+            smallActionButton("Grant agent read access…", disabled: wallet.busy || wallet.signing) {
                 resetDrafts()
                 activeSheet = .grantAgentBalance
             }
-            .controlSize(.small)
-            .disabled(wallet.busy || wallet.signing)
         }
     }
 
@@ -633,16 +590,14 @@ struct ZamaWorkspaceView: View {
     private var activitySections: some View {
         Section("Operations & Recovery") {
             HStack {
-                Text("Recorded onchain operations survive restarts and privacy-mode changes. Reconcile before starting duplicate conversions.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(
+                    "Recorded onchain operations survive restarts and privacy-mode changes. "
+                        + "Reconcile before starting duplicate conversions."
+                )
                 Spacer()
-                Button("Reconcile") {
+                smallActionButton("Reconcile", disabled: wallet.busy || wallet.signing) {
                     Task { await wallet.reconcileInterruptedOperations() }
                 }
-                .controlSize(.small)
-                .disabled(wallet.busy || wallet.signing)
             }
 
             if wallet.operations.isEmpty {
@@ -775,39 +730,9 @@ struct ZamaWorkspaceView: View {
                     .monospacedDigit()
             }
         case .makeConfidential(let asset):
-            let parsedAtomic = ZamaAmountFormatter.parseDecimalToAtomic(amountInput, decimals: asset.decimals)
-            FundActionSheet(
-                title: "Make \(asset.underlyingSymbol) Confidential",
-                subtitle: "Shield \(asset.underlyingSymbol) into \(asset.confidentialSymbol) on \(wallet.network.title). The initial converted amount is public onchain.",
-                primaryTitle: "Review Conversion…",
-                primaryDisabled: parsedAtomic == nil,
-                busy: wallet.busy,
-                onCancel: { activeSheet = nil },
-                onPrimary: {
-                    guard let atomic = parsedAtomic else { return }
-                    Task { await wallet.prepareMakeConfidential(asset: asset, amountAtomic: atomic) }
-                }
-            ) {
-                TextField("Amount (\(asset.underlyingSymbol))", text: $amountInput, prompt: Text("e.g. 40.00"))
-                    .monospacedDigit()
-            }
+            conversionSheet(asset: asset, toPublic: false)
         case .convertToPublic(let asset):
-            let parsedAtomic = ZamaAmountFormatter.parseDecimalToAtomic(amountInput, decimals: asset.decimals)
-            FundActionSheet(
-                title: "Convert \(asset.confidentialSymbol) to Public \(asset.underlyingSymbol)",
-                subtitle: "Two-step Unshield flow (request + finalization). The resulting public transfer will be visible onchain.",
-                primaryTitle: "Review Conversion…",
-                primaryDisabled: parsedAtomic == nil,
-                busy: wallet.busy,
-                onCancel: { activeSheet = nil },
-                onPrimary: {
-                    guard let atomic = parsedAtomic else { return }
-                    Task { await wallet.prepareConvertToPublic(asset: asset, amountAtomic: atomic) }
-                }
-            ) {
-                TextField("Amount (\(asset.confidentialSymbol))", text: $amountInput, prompt: Text("e.g. 25.00"))
-                    .monospacedDigit()
-            }
+            conversionSheet(asset: asset, toPublic: true)
         case .grantAgentBalance:
             FundActionSheet(
                 title: "Grant Agent Balance Read Access",
@@ -906,6 +831,39 @@ struct ZamaWorkspaceView: View {
                 }
                 .modalEditingGuard(wallet.signing)
             }
+        }
+    }
+
+    private func conversionSheet(asset: ZamaCuratedAssetDTO, toPublic: Bool) -> some View {
+        let parsedAtomic = ZamaAmountFormatter.parseDecimalToAtomic(amountInput, decimals: asset.decimals)
+        let title = toPublic
+            ? "Convert \(asset.confidentialSymbol) to Public \(asset.underlyingSymbol)"
+            : "Make \(asset.underlyingSymbol) Confidential"
+        let subtitle = toPublic
+            ? "Two-step Unshield flow (request + finalization). The resulting public transfer will be visible onchain."
+            : "Shield \(asset.underlyingSymbol) into \(asset.confidentialSymbol) on \(wallet.network.title). "
+                + "The initial converted amount is public onchain."
+        return FundActionSheet(
+            title: title,
+            subtitle: subtitle,
+            primaryTitle: "Review Conversion…",
+            primaryDisabled: parsedAtomic == nil,
+            busy: wallet.busy,
+            onCancel: { activeSheet = nil },
+            onPrimary: {
+                guard let atomic = parsedAtomic else { return }
+                Task {
+                    if toPublic { await wallet.prepareConvertToPublic(asset: asset, amountAtomic: atomic) }
+                    else { await wallet.prepareMakeConfidential(asset: asset, amountAtomic: atomic) }
+                }
+            }
+        ) {
+            TextField(
+                "Amount (\(toPublic ? asset.confidentialSymbol : asset.underlyingSymbol))",
+                text: $amountInput,
+                prompt: Text(toPublic ? "e.g. 25.00" : "e.g. 40.00")
+            )
+            .monospacedDigit()
         }
     }
 

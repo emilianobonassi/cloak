@@ -131,6 +131,41 @@ extension SubtitledLabeledToggle where TitleAccessory == EmptyView {
     }
 }
 
+/// Multi-line wrapping caption note for grouped forms and detail sections.
+struct CaptionNote: View {
+    let text: String
+    var font: Font = .caption
+    var color: Color = .secondary
+
+    init(_ text: String, font: Font = .caption, color: Color = .secondary) {
+        self.text = text
+        self.font = font
+        self.color = color
+    }
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(font)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Full-width clickable label for `DisclosureGroup` rows in grouped forms.
+struct DisclosureLabel: View {
+    let title: String
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        Text(verbatim: title)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
 extension View {
     func cloakSurfaceCard(cornerRadius: CGFloat = 10) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

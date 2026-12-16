@@ -237,17 +237,17 @@ struct DarkbloomServingSection: View {
                     }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 8)], spacing: 8) {
                         if let balance = earnings.balanceMicroUsd {
-                            earningsTile("Payout Balance", DarkbloomCloudEarnings.formatMicroUSD(balance), detail: nil, accent: balance > 0)
+                            DarkbloomMetricTile.view("Payout Balance", DarkbloomCloudEarnings.formatMicroUSD(balance), accent: balance > 0)
                         }
                         if let week = earnings.weekMicroUsd {
-                            earningsTile("Last 7 Days", DarkbloomCloudEarnings.formatMicroUSD(week), detail: nil)
+                            DarkbloomMetricTile.view("Last 7 Days", DarkbloomCloudEarnings.formatMicroUSD(week))
                         }
                         if let lifetime = earnings.lifetimeMicroUsd {
                             let jobs = earnings.settledRecords.flatMap { $0 >= 0 ? "\($0.formatted()) \($0 == 1 ? "job" : "jobs")" : nil }
-                            earningsTile("Lifetime", DarkbloomCloudEarnings.formatMicroUSD(lifetime), detail: jobs)
+                            DarkbloomMetricTile.view("Lifetime", DarkbloomCloudEarnings.formatMicroUSD(lifetime), detail: jobs)
                         }
                         if let day = earnings.localDayMicroUsd {
-                            earningsTile("This Mac (24h)", DarkbloomCloudEarnings.formatMicroUSD(day), detail: nil)
+                            DarkbloomMetricTile.view("This Mac (24h)", DarkbloomCloudEarnings.formatMicroUSD(day))
                         }
                     }
                     let captionBasis = (earnings.balanceMicroUsd ?? 0) > 0 ? (earnings.balanceMicroUsd ?? 0) : (earnings.lifetimeMicroUsd ?? 0)
@@ -312,19 +312,6 @@ struct DarkbloomServingSection: View {
         return nil
     }
 
-    private func earningsTile(_ label: String, _ value: String, detail: String?, accent: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Text(verbatim: value).font(.callout.weight(.semibold)).foregroundStyle(accent ? .green : .primary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
-            if let detail, !detail.isEmpty {
-                Text(verbatim: detail).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-    }
-
     @ViewBuilder
     private func fleetSection(_ machines: [DarkbloomSnapshot.Machine]) -> some View {
         Section {
@@ -379,7 +366,7 @@ struct DarkbloomServingSection: View {
                             .font(.callout.weight(.medium)).foregroundStyle(life > 0 ? .green : .secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
                     }
                     let reqText = mac.requests24h.flatMap { $0 > 0 ? "\($0.formatted()) \($0 == 1 ? "req" : "reqs")" : nil }
-                    let tokText = totalHourlyTokens > 0 ? "\(Self.compactTokens(totalHourlyTokens)) tok" : nil
+                    let tokText = totalHourlyTokens > 0 ? "\(DarkbloomMetricTile.compactTokens(totalHourlyTokens)) tok" : nil
                     let stat = [reqText, tokText].compactMap(\.self).joined(separator: " · ")
                     if !stat.isEmpty {
                         Text(verbatim: stat).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
@@ -399,13 +386,6 @@ struct DarkbloomServingSection: View {
                 .accessibilityHidden(true)
             }
         }.padding(.vertical, 2)
-    }
-
-    private static func compactTokens(_ count: UInt64) -> String {
-        if count >= 1_000_000_000 { return "\((Double(count) / 1_000_000_000).formatted(.number.precision(.fractionLength(1))))B" }
-        if count >= 1_000_000 { return "\((Double(count) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M" }
-        if count >= 1_000 { return "\((Double(count) / 1_000).formatted(.number.precision(.fractionLength(1))))K" }
-        return count.formatted()
     }
 
     @ViewBuilder private var status: some View {
@@ -439,6 +419,32 @@ struct DarkbloomServingSection: View {
         } else if snapshot.models.contains(where: { $0.registration == "routable" }) { CalmStatusLabel("Serving", .ready) }
         else if let ap = snapshot.autopilot, ap.enabled { CalmStatusLabel(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready) }
         else { CalmStatusLabel("Joining", .working) }
+    }
+}
+
+enum DarkbloomMetricTile {
+    @MainActor
+    static func view(_ label: String, _ value: String, detail: String? = nil, accent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(verbatim: value)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(accent ? .green : .primary)
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            if let detail, !detail.isEmpty {
+                Text(verbatim: detail).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    static func compactTokens(_ count: UInt64) -> String {
+        if count >= 1_000_000_000 { return "\((Double(count) / 1_000_000_000).formatted(.number.precision(.fractionLength(1))))B" }
+        if count >= 1_000_000 { return "\((Double(count) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M" }
+        if count >= 1_000 { return "\((Double(count) / 1_000).formatted(.number.precision(.fractionLength(1))))K" }
+        return count.formatted()
     }
 }
 

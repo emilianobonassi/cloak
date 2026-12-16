@@ -494,29 +494,31 @@ public struct AntseedReadinessStep: Identifiable, Equatable, Sendable {
     public let status: AntseedActionStatus
     public let title: String
     public let detail: String
-    public let buttonLabel: String?
-    public let intent: AntseedActionIntent?
-
-    public init(
-        id: String,
-        status: AntseedActionStatus,
-        title: String,
-        detail: String,
-        buttonLabel: String? = nil,
-        intent: AntseedActionIntent? = nil
-    ) {
-        self.id = id
-        self.status = status
-        self.title = title
-        self.detail = detail
-        self.buttonLabel = buttonLabel
-        self.intent = intent
-    }
+    public var buttonLabel: String? = nil
+    public var intent: AntseedActionIntent? = nil
 }
 
 /// Pure deterministic action-graph evaluator for every Antseed + Colony screen so users and agents
 /// never hit a dead end when a wallet, deposit, ETH gas, local model, CLI, or Join file is missing.
 public enum AntseedActionGraph {
+    private static func step(
+        _ id: String,
+        _ status: AntseedActionStatus,
+        _ title: String,
+        _ detail: String,
+        button: String? = nil,
+        intent: AntseedActionIntent? = nil
+    ) -> AntseedReadinessStep {
+        AntseedReadinessStep(
+            id: id,
+            status: status,
+            title: title,
+            detail: detail,
+            buttonLabel: button,
+            intent: intent
+        )
+    }
+
     @MainActor
     public static func colonySteps(
         worker: ColonyWorker,
@@ -528,86 +530,70 @@ public enum AntseedActionGraph {
         var steps: [AntseedReadinessStep] = []
 
         if let collision = worker.externalColony.collisionNotice {
-            steps.append(AntseedReadinessStep(
-                id: "colony.external",
-                status: .blocked,
-                title: "Quit external Antseed Colony app",
-                detail: collision,
-                buttonLabel: "Re-check",
-                intent: .recheckExternalColony
+            steps.append(step(
+                "colony.external", .blocked, "Quit external Antseed Colony app",
+                collision, button: "Re-check", intent: .recheckExternalColony
             ))
         }
 
-        let poolReady = worker.plan.poolProblem == nil && worker.plan.serviceProblem == nil && worker.plan.pinProblem == nil
+        let poolReady = worker.plan.poolProblem == nil
+            && worker.plan.serviceProblem == nil
+            && worker.plan.pinProblem == nil
         if !poolReady {
             let needsPool = worker.plan.poolProblem != nil
-            steps.append(AntseedReadinessStep(
-                id: "colony.pool",
-                status: .actionNeeded,
-                title: needsPool ? "Add a Colony pool" : "Pick a pool service",
-                detail: needsPool
+            steps.append(step(
+                "colony.pool", .actionNeeded,
+                needsPool ? "Add a Colony pool" : "Pick a pool service",
+                needsPool
                     ? "Import the pool operator’s .command Join file (read as plain text) or paste a wss:// pool address."
                     : "Inspect the pool to pick a supported model, or enter the service name from the pool operator.",
-                buttonLabel: needsPool ? "Import Join File…" : "Inspect Pool Models",
+                button: needsPool ? "Import Join File…" : "Inspect Pool Models",
                 intent: needsPool ? .importColonyJoin : .inspectColonyPool
             ))
         } else {
-            steps.append(AntseedReadinessStep(
-                id: "colony.pool",
-                status: .done,
-                title: "Pool configured (\(worker.plan.trimmedService))",
-                detail: "Ready to connect directly over wss:// with end-to-end encryption."
+            steps.append(step(
+                "colony.pool", .done, "Pool configured (\(worker.plan.trimmedService))",
+                "Ready to connect directly over wss:// with end-to-end encryption."
             ))
         }
 
         if worker.poolIsFreePool && worker.plan.freePerHour == 0 {
-            steps.append(AntseedReadinessStep(
-                id: "colony.freeLimit",
-                status: .actionNeeded,
-                title: "Enable free requests for this Free pool",
-                detail: "Free pools price requests at $0 and send zero buyer traffic while Free requests/hr is 0.",
-                buttonLabel: "Set to 120/hr",
-                intent: .setColonyFreeLimit
+            steps.append(step(
+                "colony.freeLimit", .actionNeeded, "Enable free requests for this Free pool",
+                "Free pools price requests at $0 and send zero buyer traffic while Free requests/hr is 0.",
+                button: "Set to 120/hr", intent: .setColonyFreeLimit
             ))
         }
 
         if localModels.isEmpty {
-            steps.append(AntseedReadinessStep(
-                id: "colony.model",
-                status: .actionNeeded,
-                title: "Start a local chat model",
-                detail: "No local model server is running yet. Start a model in Cloak Models "
+            steps.append(step(
+                "colony.model", .actionNeeded, "Start a local chat model",
+                "No local model server is running yet. Start a model in Cloak Models "
                     + "(mlx-serve / llama-server), Ollama, or LM Studio.",
-                buttonLabel: "Open Models",
-                intent: .openLocalModels
+                button: "Open Models", intent: .openLocalModels
             ))
         } else if chosenModel == nil {
-            steps.append(AntseedReadinessStep(
-                id: "colony.model",
-                status: .actionNeeded,
-                title: "Select a local model to share",
-                detail: chatModel != nil
+            steps.append(step(
+                "colony.model", .actionNeeded, "Select a local model to share",
+                chatModel != nil
                     ? "Pick your running chat model or choose another local model below."
                     : "Choose one of your running local models in the Local model section below.",
-                buttonLabel: chatModel != nil ? "Use Chat Model" : "Refresh Models",
+                button: chatModel != nil ? "Use Chat Model" : "Refresh Models",
                 intent: chatModel != nil ? .useChatModel : .refreshLocalModels
             ))
         } else {
-            steps.append(AntseedReadinessStep(
-                id: "colony.model",
-                status: .done,
-                title: "Local model ready (\(chosenModel?.model ?? ""))",
-                detail: "Decrypted buyer prompts forward only to this local loopback server."
+            steps.append(step(
+                "colony.model", .done, "Local model ready (\(chosenModel?.model ?? ""))",
+                "Decrypted buyer prompts forward only to this local loopback server."
             ))
         }
 
-        if worker.readiness(model: chosenModel) == nil && !(worker.poolIsFreePool && worker.plan.freePerHour == 0) {
-            steps.append(AntseedReadinessStep(
-                id: "colony.start",
-                status: .actionNeeded,
-                title: "Start sharing on Colony",
-                detail: "Cloak reserves unified memory via Memory Governor and pauses automatically if local Chat needs RAM.",
-                buttonLabel: worker.phase == .failed ? "Retry Sharing" : "Start Sharing",
+        if worker.readiness(model: chosenModel) == nil
+            && !(worker.poolIsFreePool && worker.plan.freePerHour == 0) {
+            steps.append(step(
+                "colony.start", .actionNeeded, "Start sharing on Colony",
+                "Cloak reserves unified memory via Memory Governor and pauses automatically if local Chat needs RAM.",
+                button: worker.phase == .failed ? "Retry Sharing" : "Start Sharing",
                 intent: .startColony
             ))
         }
@@ -623,78 +609,58 @@ public enum AntseedActionGraph {
 
         switch mode.wallet {
         case .missing:
-            steps.append(AntseedReadinessStep(
-                id: "use.wallet",
-                status: .actionNeeded,
-                title: "Create your Antseed wallet",
-                detail: "Antseed generates a local Base wallet automatically the first time you start the buyer.",
-                buttonLabel: buyerRunning ? nil : "Start Buyer",
+            steps.append(step(
+                "use.wallet", .actionNeeded, "Create your Antseed wallet",
+                "Antseed generates a local Base wallet automatically the first time you start the buyer.",
+                button: buyerRunning ? nil : "Start Buyer",
                 intent: buyerRunning ? nil : .startBuyer
             ))
         case .locked:
-            steps.append(AntseedReadinessStep(
-                id: "use.wallet",
-                status: .blocked,
-                title: "Wallet is locked (passphrase / Antseed Desktop)",
-                detail: "Cloak cannot sign with a passphrase-locked wallet. "
+            steps.append(step(
+                "use.wallet", .blocked, "Wallet is locked (passphrase / Antseed Desktop)",
+                "Cloak cannot sign with a passphrase-locked wallet. "
                     + "You can still browse Network offers or use Cloak’s built-in Colony tab.",
-                buttonLabel: "Open Built-in Colony",
-                intent: .switchToColony
+                button: "Open Built-in Colony", intent: .switchToColony
             ))
         case .unknown:
             if !mode.readingWallet {
-                steps.append(AntseedReadinessStep(
-                    id: "use.wallet",
-                    status: .blocked,
-                    title: "Wallet could not be read",
-                    detail: "Recheck the local Antseed CLI to read your wallet address.",
-                    buttonLabel: "Check Again",
-                    intent: .checkCliSetup
+                steps.append(step(
+                    "use.wallet", .blocked, "Wallet could not be read",
+                    "Recheck the local Antseed CLI to read your wallet address.",
+                    button: "Check Again", intent: .checkCliSetup
                 ))
             }
         case .ready(let address):
             let walletPos = Antseed.hasPositiveDecimal(mode.balance?.walletUSDC)
             let creditsPos = Antseed.hasPositiveDecimal(mode.balance?.depositsAvailable)
             if walletPos == false && creditsPos == false {
-                steps.append(AntseedReadinessStep(
-                    id: "use.fund",
-                    status: .actionNeeded,
-                    title: "Account not funded yet ($0 USDC)",
-                    detail: "Send at least $1 USDC on Base to \(ShieldedWalletAddressShortener.short(address)) "
+                steps.append(step(
+                    "use.fund", .actionNeeded, "Account not funded yet ($0 USDC)",
+                    "Send at least $1 USDC on Base to \(ShieldedWalletAddressShortener.short(address)) "
                         + "for paid models, or try free offers on Network first.",
-                    buttonLabel: "Browse Free Offers",
-                    intent: .browseFreeOffers
+                    button: "Browse Free Offers", intent: .browseFreeOffers
                 ))
             } else if mode.balance == nil && mode.balanceFailure == nil {
-                steps.append(AntseedReadinessStep(
-                    id: "use.balance",
-                    status: .actionNeeded,
-                    title: "Check Base USDC balance",
-                    detail: "Refresh balance to verify wallet USDC and buyer credits.",
-                    buttonLabel: "Refresh Balance",
-                    intent: .refreshBalance
+                steps.append(step(
+                    "use.balance", .actionNeeded, "Check Base USDC balance",
+                    "Refresh balance to verify wallet USDC and buyer credits.",
+                    button: "Refresh Balance", intent: .refreshBalance
                 ))
             }
         }
 
         if !buyerRunning && mode.wallet != .missing {
-            steps.append(AntseedReadinessStep(
-                id: "use.buyer",
-                status: .actionNeeded,
-                title: "Start local Antseed buyer",
-                detail: "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, "
+            steps.append(step(
+                "use.buyer", .actionNeeded, "Start local Antseed buyer",
+                "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, "
                     + "and connected coding agents (Claude Code, Codex, OpenCode).",
-                buttonLabel: "Start Buyer",
-                intent: .startBuyer
+                button: "Start Buyer", intent: .startBuyer
             ))
         } else if buyerRunning && mode.models.isEmpty && !mode.modelsUnavailable {
-            steps.append(AntseedReadinessStep(
-                id: "use.models",
-                status: .actionNeeded,
-                title: "Waiting for peer models",
-                detail: "Buyer is discovering peers on the network. Refresh or browse Network offers while peers connect.",
-                buttonLabel: "Refresh Models",
-                intent: .refreshBuyerModels
+            steps.append(step(
+                "use.models", .actionNeeded, "Waiting for peer models",
+                "Buyer is discovering peers on the network. Refresh or browse Network offers while peers connect.",
+                button: "Refresh Models", intent: .refreshBuyerModels
             ))
         }
 
@@ -707,74 +673,54 @@ public enum AntseedActionGraph {
         var steps: [AntseedReadinessStep] = []
 
         if mode.restoredSeller {
-            steps.append(AntseedReadinessStep(
-                id: "serve.restored",
-                status: .blocked,
-                title: "Stop restored seller to change payment mode",
-                detail: "Cloak adopted a seller started before launch, so its paid/free flag is unknown until stopped.",
-                buttonLabel: "Stop Restored Seller",
-                intent: .stopRestoredSeller
+            steps.append(step(
+                "serve.restored", .blocked, "Stop restored seller to change payment mode",
+                "Cloak adopted a seller started before launch, so its paid/free flag is unknown until stopped.",
+                button: "Stop Restored Seller", intent: .stopRestoredSeller
             ))
         }
 
         if mode.localModels.isEmpty {
-            steps.append(AntseedReadinessStep(
-                id: "serve.localModel",
-                status: .actionNeeded,
-                title: "Start a local model server",
-                detail: "No local models detected. Start a model in Cloak Models, Ollama, or LM Studio, then Refresh.",
-                buttonLabel: "Open Models",
-                intent: .openLocalModels
+            steps.append(step(
+                "serve.localModel", .actionNeeded, "Start a local model server",
+                "No local models detected. Start a model in Cloak Models, Ollama, or LM Studio, then Refresh.",
+                button: "Open Models", intent: .openLocalModels
             ))
         } else if nothingListed {
-            steps.append(AntseedReadinessStep(
-                id: "serve.list",
-                status: .actionNeeded,
-                title: "Save a model to list",
-                detail: "Choose a local model below and click Save before starting direct P2P serving "
+            steps.append(step(
+                "serve.list", .actionNeeded, "Save a model to list",
+                "Choose a local model below and click Save before starting direct P2P serving "
                     + "(or use Colony for zero-CLI pool sharing).",
-                buttonLabel: "Open Colony",
-                intent: .switchToColony
+                button: "Open Colony", intent: .switchToColony
             ))
         }
 
         if paid && !mode.restoredSeller {
             if mode.wallet == .missing {
-                steps.append(AntseedReadinessStep(
-                    id: "serve.wallet",
-                    status: .actionNeeded,
-                    title: "Create an Antseed wallet for paid serving",
-                    detail: "Paid P2P serving requires an Antseed wallet on Base. Start Buyer or Seller once to initialize it.",
-                    buttonLabel: "Go to Use",
-                    intent: .switchToUse
+                steps.append(step(
+                    "serve.wallet", .actionNeeded, "Create an Antseed wallet for paid serving",
+                    "Paid P2P serving requires an Antseed wallet on Base. Start Buyer or Seller once to initialize it.",
+                    button: "Go to Use", intent: .switchToUse
                 ))
             } else {
                 let gasEmpty = mode.sellerStatus?.health?.gas?.depleted == true
                     || Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false
                 if gasEmpty {
-                    steps.append(AntseedReadinessStep(
-                        id: "serve.gas",
-                        status: .actionNeeded,
-                        title: "Add Base ETH for registration gas",
-                        detail: "Copy your Antseed wallet address and send a small amount of ETH on Base to register on-chain.",
-                        buttonLabel: "Copy Wallet Address",
-                        intent: .copyWalletAddress
+                    steps.append(step(
+                        "serve.gas", .actionNeeded, "Add Base ETH for registration gas",
+                        "Copy your Antseed wallet address and send a small amount of ETH on Base to register on-chain.",
+                        button: "Copy Wallet Address", intent: .copyWalletAddress
                     ))
                 } else if mode.sellerStatus?.onChain?.registryBound == false {
-                    steps.append(AntseedReadinessStep(
-                        id: "serve.register",
-                        status: .actionNeeded,
-                        title: "Register this Mac as a seller",
-                        detail: "Use Register in the Readiness section below to bind your wallet on Base."
+                    steps.append(step(
+                        "serve.register", .actionNeeded, "Register this Mac as a seller",
+                        "Use Register in the Readiness section below to bind your wallet on Base."
                     ))
                 } else if mode.sellerStatus?.onChain?.eligible == false {
-                    steps.append(AntseedReadinessStep(
-                        id: "serve.stake",
-                        status: .actionNeeded,
-                        title: "Stake ANTS for paid eligibility",
-                        detail: "Paid sellers need staked ANTS to become eligible for paid buyer routing.",
-                        buttonLabel: "Open ANTS",
-                        intent: .switchToAnts
+                    steps.append(step(
+                        "serve.stake", .actionNeeded, "Stake ANTS for paid eligibility",
+                        "Paid sellers need staked ANTS to become eligible for paid buyer routing.",
+                        button: "Open ANTS", intent: .switchToAnts
                     ))
                 }
             }
@@ -790,52 +736,39 @@ public enum AntseedActionGraph {
 
         switch mode.wallet {
         case .missing:
-            steps.append(AntseedReadinessStep(
-                id: "ants.wallet",
-                status: .actionNeeded,
-                title: "Create an Antseed wallet first",
-                detail: "Start Antseed once in Use to create your local Base wallet before staking or claiming ANTS.",
-                buttonLabel: "Go to Use",
-                intent: .switchToUse
+            steps.append(step(
+                "ants.wallet", .actionNeeded, "Create an Antseed wallet first",
+                "Start Antseed once in Use to create your local Base wallet before staking or claiming ANTS.",
+                button: "Go to Use", intent: .switchToUse
             ))
         case .locked:
-            steps.append(AntseedReadinessStep(
-                id: "ants.wallet",
-                status: .blocked,
-                title: "Wallet locked by passphrase or Antseed Desktop",
-                detail: "Staking, claiming, and withdrawals cannot be signed inside Cloak while this wallet is locked."
+            steps.append(step(
+                "ants.wallet", .blocked, "Wallet locked by passphrase or Antseed Desktop",
+                "Staking, claiming, and withdrawals cannot be signed inside Cloak while this wallet is locked."
             ))
         case .unknown:
             if !mode.readingWallet {
-                steps.append(AntseedReadinessStep(
-                    id: "ants.wallet",
-                    status: .blocked,
-                    title: "Could not read Antseed wallet",
-                    detail: "Check Antseed CLI status and try again.",
-                    buttonLabel: "Check Again",
-                    intent: .checkCliSetup
+                steps.append(step(
+                    "ants.wallet", .blocked, "Could not read Antseed wallet",
+                    "Check Antseed CLI status and try again.",
+                    button: "Check Again", intent: .checkCliSetup
                 ))
             }
         case .ready:
             if Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false {
-                steps.append(AntseedReadinessStep(
-                    id: "ants.gas",
-                    status: .actionNeeded,
-                    title: "Add Base ETH for transaction gas",
-                    detail: "Claiming rewards, staking, extending, Max Lock, and withdrawing ANTS all require a little ETH on Base.",
-                    buttonLabel: "Copy Wallet Address",
-                    intent: .copyWalletAddress
+                steps.append(step(
+                    "ants.gas", .actionNeeded, "Add Base ETH for transaction gas",
+                    "Claiming rewards, staking, extending, Max Lock, and withdrawing ANTS all require a little ETH on Base.",
+                    button: "Copy Wallet Address", intent: .copyWalletAddress
                 ))
             }
-            if Antseed.hasPositiveUnits(mode.ants?.wallet?.ants) == false && (mode.positions?.positions ?? []).isEmpty {
-                steps.append(AntseedReadinessStep(
-                    id: "ants.balance",
-                    status: .actionNeeded,
-                    title: "No ANTS balance yet",
-                    detail: "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving "
+            if Antseed.hasPositiveUnits(mode.ants?.wallet?.ants) == false
+                && (mode.positions?.positions ?? []).isEmpty {
+                steps.append(step(
+                    "ants.balance", .actionNeeded, "No ANTS balance yet",
+                    "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving "
                         + "before staking with a seller pool.",
-                    buttonLabel: "Copy Wallet Address",
-                    intent: .copyWalletAddress
+                    button: "Copy Wallet Address", intent: .copyWalletAddress
                 ))
             }
         }

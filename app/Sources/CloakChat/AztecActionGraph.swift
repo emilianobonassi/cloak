@@ -53,24 +53,6 @@ public struct AztecActionNode: Codable, Equatable, Identifiable, Sendable {
     public let agentCanDrive: Bool
     public let blockers: [String]
     public let unblockHint: String
-
-    public init(
-        id: AztecActionID,
-        surface: String,
-        title: String,
-        state: AztecActionState,
-        agentCanDrive: Bool,
-        blockers: [String],
-        unblockHint: String
-    ) {
-        self.id = id
-        self.surface = surface
-        self.title = title
-        self.state = state
-        self.agentCanDrive = agentCanDrive
-        self.blockers = blockers
-        self.unblockHint = unblockHint
-    }
 }
 
 /// Pure, side-effect-free input snapshot for `AztecActionGraph.evaluate(_:)`.
@@ -322,52 +304,61 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
         let accountBlocker = s.hasWallet
             ? "Unlock your local Aztec account with Touch ID."
             : "Create or restore a local Aztec account first."
+        let needsReconcile = s.needsReconcile || s.claimingBridgeCount > 0
+
+        func node(
+            _ id: AztecActionID,
+            surface: String = "aztec",
+            _ title: String,
+            readyState: AztecActionState = .needsHumanApproval,
+            agentCanDrive: Bool = false,
+            blockers: [String] = [],
+            readyHint: String
+        ) -> AztecActionNode {
+            AztecActionNode(
+                id: id,
+                surface: surface,
+                title: title,
+                state: blockers.isEmpty ? readyState : .blocked,
+                agentCanDrive: agentCanDrive,
+                blockers: blockers,
+                unblockHint: blockers.first ?? readyHint
+            )
+        }
+
+        func openAccountBlockers(_ extra: (inout [String]) -> Void = { _ in }) -> [String] {
+            if !s.hasLocalHelperBinary { return [packBlocker] }
+            if !s.accountOpen { return [accountBlocker] }
+            var b: [String] = []
+            extra(&b)
+            return b
+        }
 
         var list: [AztecActionNode] = [
-            AztecActionNode(
-                id: .zkMoneyInspectLink,
-                surface: "zkmoney",
-                title: "Inspect zk.money link or paylink",
-                state: .available,
-                agentCanDrive: true,
-                blockers: [],
-                unblockHint: "Works offline locally in memory without storing bearer secrets."
+            node(
+                .zkMoneyInspectLink, surface: "zkmoney", "Inspect zk.money link or paylink",
+                readyState: .available, agentCanDrive: true,
+                readyHint: "Works offline locally in memory without storing bearer secrets."
             ),
-            AztecActionNode(
-                id: .zkMoneyCreateRequest,
-                surface: "zkmoney",
-                title: "Create zk.money payment request QR",
-                state: .available,
-                agentCanDrive: false,
-                blockers: [],
-                unblockHint: "Works offline; Mainnet links omit non-Mainnet L2 addresses automatically."
+            node(
+                .zkMoneyCreateRequest, surface: "zkmoney", "Create zk.money payment request QR",
+                readyState: .available,
+                readyHint: "Works offline; Mainnet links omit non-Mainnet L2 addresses automatically."
             ),
-            AztecActionNode(
-                id: .zkMoneyLookupHandle,
-                surface: "zkmoney",
-                title: "Look up yourname.zk.money handle",
-                state: s.online ? .available : .blocked,
-                agentCanDrive: false,
-                blockers: s.online ? [] : [offlineMsg],
-                unblockHint: s.online ? "Checks Ethereum NameRegistry over Tor." : offlineMsg
+            node(
+                .zkMoneyLookupHandle, surface: "zkmoney", "Look up yourname.zk.money handle",
+                readyState: .available, blockers: s.online ? [] : [offlineMsg],
+                readyHint: "Checks Ethereum NameRegistry over Tor."
             ),
-            AztecActionNode(
-                id: .zkMoneyVerifyOxide,
-                surface: "zkmoney",
-                title: "Verify Oxide AWS Nitro Enclave PCR0",
-                state: s.online ? .available : .blocked,
-                agentCanDrive: false,
-                blockers: s.online ? [] : [offlineMsg],
-                unblockHint: s.online ? "Verifies TeeRegistry.PCR0_HASH() and portal capacity over Tor." : offlineMsg
+            node(
+                .zkMoneyVerifyOxide, surface: "zkmoney", "Verify Oxide AWS Nitro Enclave PCR0",
+                readyState: .available, blockers: s.online ? [] : [offlineMsg],
+                readyHint: "Verifies TeeRegistry.PCR0_HASH() and portal capacity over Tor."
             ),
-            AztecActionNode(
-                id: .zkMoneyFundFromEvm,
-                surface: "zkmoney",
-                title: "Quote & fund private DAI via Cloak EVM Wallet",
-                state: .available,
-                agentCanDrive: true,
-                blockers: [],
-                unblockHint: "Quotes DAI/USDC/USDT (< $2,500 guidance) and jumps to Cloak EVM Wallet."
+            node(
+                .zkMoneyFundFromEvm, surface: "zkmoney", "Quote & fund private DAI via Cloak EVM Wallet",
+                readyState: .available, agentCanDrive: true,
+                readyHint: "Quotes DAI/USDC/USDT (< $2,500 guidance) and jumps to Cloak EVM Wallet."
             ),
         ]
 
@@ -376,141 +367,85 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
         else if !s.packStaged { installBlockers.append("Runtime pack is not staged in this build's manifest yet.") }
         else if !s.online { installBlockers.append(offlineMsg) }
         else if s.packBusy { installBlockers.append("Download already in progress.") }
-        list.append(AztecActionNode(
-            id: .installRuntimePack,
-            surface: "aztec",
-            title: "Install Aztec proving runtime pack",
-            state: installBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
+        list.append(node(
+            .installRuntimePack, "Install Aztec proving runtime pack",
             blockers: installBlockers,
-            unblockHint: installBlockers.first ?? "Click Install over Tor in Local Proving Runtime."
+            readyHint: "Click Install over Tor in Local Proving Runtime."
         ))
 
-        let createBlockers = accountEntryBlockers(s, packBlocker: packBlocker, forCreate: true)
-        list.append(AztecActionNode(
-            id: .createAccount,
-            surface: "aztec",
-            title: "Create local Aztec account",
-            state: createBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: createBlockers,
-            unblockHint: createBlockers.first ?? "Click Create Aztec Account and approve Touch ID."
+        list.append(node(
+            .createAccount, "Create local Aztec account",
+            blockers: accountEntryBlockers(s, packBlocker: packBlocker, forCreate: true),
+            readyHint: "Click Create Aztec Account and approve Touch ID."
+        ))
+        list.append(node(
+            .unlockAccount, "Unlock local Aztec account",
+            blockers: accountEntryBlockers(s, packBlocker: packBlocker, forCreate: false),
+            readyHint: "Click Unlock Aztec Account and approve Touch ID."
         ))
 
-        let unlockBlockers = accountEntryBlockers(s, packBlocker: packBlocker, forCreate: false)
-        list.append(AztecActionNode(
-            id: .unlockAccount,
-            surface: "aztec",
-            title: "Unlock local Aztec account",
-            state: unlockBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: unlockBlockers,
-            unblockHint: unlockBlockers.first ?? "Click Unlock Aztec Account and approve Touch ID."
-        ))
-
-        var recBlockers: [String] = []
-        if !s.hasLocalHelperBinary { recBlockers.append(packBlocker) }
-        else if !s.accountOpen { recBlockers.append(accountBlocker) }
+        var recBlockers = openAccountBlockers()
         if !s.online { recBlockers.append(offlineMsg) }
         if s.busy || s.proving { recBlockers.append("Wait for the current wallet operation to finish.") }
-        list.append(AztecActionNode(
-            id: .reconcileAccount,
-            surface: "aztec",
-            title: s.needsReconcile || s.claimingBridgeCount > 0 ? "Reconcile account state" : "Sync account balances",
-            state: recBlockers.isEmpty ? .available : .blocked,
-            agentCanDrive: false,
-            blockers: recBlockers,
-            unblockHint: recBlockers.first ?? "Click Sync / Reconcile to verify on-chain state over Tor."
+        list.append(node(
+            .reconcileAccount, needsReconcile ? "Reconcile account state" : "Sync account balances",
+            readyState: .available, blockers: recBlockers,
+            readyHint: "Click Sync / Reconcile to verify on-chain state over Tor."
         ))
 
-        var receiveBlockers: [String] = []
-        if !s.hasLocalHelperBinary { receiveBlockers.append(packBlocker) }
-        else if !s.accountOpen { receiveBlockers.append(accountBlocker) }
-        else if s.needsReconcile || s.claimingBridgeCount > 0 {
-            receiveBlockers.append("Finish reconciliation first before generating single-use payment links.")
-        }
-        list.append(AztecActionNode(
-            id: .receivePrivate,
-            surface: "aztec",
-            title: "Receive private payment link",
-            state: receiveBlockers.isEmpty ? .available : .blocked,
-            agentCanDrive: false,
-            blockers: receiveBlockers,
-            unblockHint: receiveBlockers.first ?? "Open Receive to share your Aztec address or single-use URI."
+        list.append(node(
+            .receivePrivate, "Receive private payment link",
+            readyState: .available,
+            blockers: openAccountBlockers { b in
+                if needsReconcile { b.append("Finish reconciliation first before generating single-use payment links.") }
+            },
+            readyHint: "Open Receive to share your Aztec address or single-use URI."
         ))
 
-        var bridgeBlockers: [String] = []
-        if !s.hasLocalHelperBinary { bridgeBlockers.append(packBlocker) }
-        else if !s.accountOpen { bridgeBlockers.append(accountBlocker) }
-        else {
-            if s.needsReconcile || s.claimingBridgeCount > 0 { bridgeBlockers.append("Reconcile pending operations first.") }
-            if s.p256LocalKeyMissing { bridgeBlockers.append("Hardware P-256 signing key is missing on this Mac.") }
-            if !s.hasVerifiedBridgeTokens {
-                bridgeBlockers.append("No audited Sepolia bridge portals are pinned yet; switch to Local Sandbox for local bridge testing.")
-            }
-        }
-        list.append(AztecActionNode(
-            id: .bridgeDeposit,
-            surface: "aztec",
-            title: "Bridge tokens from Ethereum",
-            state: bridgeBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: bridgeBlockers,
-            unblockHint: bridgeBlockers.first ?? "Open Bridge to prepare an L1 → Aztec deposit."
+        list.append(node(
+            .bridgeDeposit, "Bridge tokens from Ethereum",
+            blockers: openAccountBlockers { b in
+                if needsReconcile { b.append("Reconcile pending operations first.") }
+                if s.p256LocalKeyMissing { b.append("Hardware P-256 signing key is missing on this Mac.") }
+                if !s.hasVerifiedBridgeTokens {
+                    b.append("No audited Sepolia bridge portals are pinned yet; switch to Local Sandbox for local bridge testing.")
+                }
+            },
+            readyHint: "Open Bridge to prepare an L1 → Aztec deposit."
         ))
 
-        var claimBlockers: [String] = []
-        if !s.hasLocalHelperBinary { claimBlockers.append(packBlocker) }
-        else if !s.accountOpen { claimBlockers.append(accountBlocker) }
-        else if s.pendingClaimCount == 0 { claimBlockers.append("No pending L1 → L2 bridge deposits to claim.") }
-        else {
-            if !s.proverActive { claimBlockers.append("Activate the local Aztec ZK prover runtime to claim private notes.") }
-            if s.needsReconcile || s.claimingBridgeCount > 0 { claimBlockers.append("Reconcile in-progress claims first.") }
-            if s.p256LocalKeyMissing { claimBlockers.append("Hardware P-256 signing key is missing on this Mac.") }
-        }
-        list.append(AztecActionNode(
-            id: .claimBridgeNotes,
-            surface: "aztec",
-            title: "Claim pending L1 → L2 bridge notes",
-            state: claimBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: claimBlockers,
-            unblockHint: claimBlockers.first ?? "Click Claim on a pending deposit in Assets."
+        list.append(node(
+            .claimBridgeNotes, "Claim pending L1 → L2 bridge notes",
+            blockers: openAccountBlockers { b in
+                if s.pendingClaimCount == 0 {
+                    b.append("No pending L1 → L2 bridge deposits to claim.")
+                } else {
+                    if !s.proverActive { b.append("Activate the local Aztec ZK prover runtime to claim private notes.") }
+                    if needsReconcile { b.append("Reconcile in-progress claims first.") }
+                    if s.p256LocalKeyMissing { b.append("Hardware P-256 signing key is missing on this Mac.") }
+                }
+            },
+            readyHint: "Click Claim on a pending deposit in Assets."
         ))
 
-        var sendBlockers: [String] = []
-        if !s.hasLocalHelperBinary { sendBlockers.append(packBlocker) }
-        else if !s.accountOpen { sendBlockers.append(accountBlocker) }
-        else {
-            if !s.online { sendBlockers.append(offlineMsg) }
-            if s.needsReconcile || s.claimingBridgeCount > 0 { sendBlockers.append("Reconcile pending transactions before sending.") }
-            if s.p256LocalKeyMissing { sendBlockers.append("Hardware P-256 signing key is missing on this Mac (read-only).") }
-            if s.fundedTokenCount == 0 {
-                sendBlockers.append("Account has 0 spendable private balance; receive or bridge funds first.")
-            }
-            if !s.proverActive { sendBlockers.append("Local Aztec ZK prover runtime is inactive.") }
-        }
-        list.append(AztecActionNode(
-            id: .sendPrivate,
-            surface: "aztec",
-            title: "Send confidential Aztec transfer",
-            state: sendBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: sendBlockers,
-            unblockHint: sendBlockers.first ?? "Open Send, review Who can see this?, and approve with Touch ID."
+        list.append(node(
+            .sendPrivate, "Send confidential Aztec transfer",
+            blockers: openAccountBlockers { b in
+                if !s.online { b.append(offlineMsg) }
+                if needsReconcile { b.append("Reconcile pending transactions before sending.") }
+                if s.p256LocalKeyMissing { b.append("Hardware P-256 signing key is missing on this Mac (read-only).") }
+                if s.fundedTokenCount == 0 {
+                    b.append("Account has 0 spendable private balance; receive or bridge funds first.")
+                }
+                if !s.proverActive { b.append("Local Aztec ZK prover runtime is inactive.") }
+            },
+            readyHint: "Open Send, review Who can see this?, and approve with Touch ID."
         ))
 
-        var backupBlockers: [String] = []
-        if !s.hasLocalHelperBinary { backupBlockers.append(packBlocker) }
-        else if !s.accountOpen { backupBlockers.append(accountBlocker) }
-        list.append(AztecActionNode(
-            id: .exportBackup,
-            surface: "aztec",
-            title: "Export encrypted .cloakaztec backup",
-            state: backupBlockers.isEmpty ? .needsHumanApproval : .blocked,
-            agentCanDrive: false,
-            blockers: backupBlockers,
-            unblockHint: backupBlockers.first ?? "Open Export Encrypted Backup in Assets with a 12+ character passphrase."
+        list.append(node(
+            .exportBackup, "Export encrypted .cloakaztec backup",
+            blockers: openAccountBlockers(),
+            readyHint: "Open Export Encrypted Backup in Assets with a 12+ character passphrase."
         ))
 
         return list

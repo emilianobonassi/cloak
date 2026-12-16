@@ -323,50 +323,22 @@ public enum ZamaBrokerHTTP {
         injectedHeaders: [String: String] = [:],
         maxBytes: Int = maxResponseBytes
     ) async -> ZamaBrokerReply {
-        let method = req.method.uppercased()
-        guard ZamaBrokerPolicy.allowedMethods.contains(method) else {
-            return .failure(id: req.id, code: "disallowed_method", message: "Disallowed broker HTTP method.")
-        }
-        var urlReq = URLRequest(url: url)
-        urlReq.httpMethod = method
-        urlReq.timeoutInterval = 30
-        urlReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        urlReq.httpShouldHandleCookies = false
-        for (k, v) in ZamaBrokerPolicy.sanitizeWorkerHeaders(req.headers ?? [:]) {
-            urlReq.setValue(v, forHTTPHeaderField: k)
-        }
-        for (k, v) in injectedHeaders {
-            urlReq.setValue(v, forHTTPHeaderField: k)
-        }
-        if let b64 = req.bodyBase64 {
-            guard let body = Data(base64Encoded: b64) else {
-                return .failure(id: req.id, code: "invalid_body", message: "Broker request bodyBase64 was invalid.")
-            }
-            urlReq.httpBody = body
-        }
-        do {
-            let (data, http) = try await session.cloakBoundedData(
-                for: urlReq,
-                maxBytes: maxBytes,
-                validateResponse: { response in
-                    if (300...399).contains(response.statusCode) {
-                        throw ZamaWalletError.worker(
-                            code: "redirect_blocked",
-                            message: "Blocked HTTP \(response.statusCode) redirect from Zama endpoint."
-                        )
-                    }
-                }
-            )
-            return .success(id: req.id, status: UInt16(clamping: max(0, http.statusCode)), body: data)
-        } catch let err as ZamaWalletError {
-            if case .worker(let code, let message) = err {
-                return .failure(id: req.id, code: code, message: message)
-            }
-            return .failure(id: req.id, code: "broker_http_error", message: err.localizedDescription)
-        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
-            return .failure(id: req.id, code: "response_too_large", message: "Broker response exceeded 12 MiB cap.")
-        } catch {
-            return .failure(id: req.id, code: "broker_http_error", message: error.localizedDescription)
+        let cleanHeaders = ZamaBrokerPolicy.sanitizeWorkerHeaders(req.headers ?? [:])
+        switch await BrokerHTTPExecutor.perform(
+            method: req.method,
+            allowedMethods: ZamaBrokerPolicy.allowedMethods,
+            url: url,
+            headers: cleanHeaders,
+            injectedHeaders: injectedHeaders,
+            bodyBase64: req.bodyBase64,
+            session: session,
+            maxBytes: maxBytes,
+            redirectSourceLabel: "Zama endpoint"
+        ) {
+        case .success(let res):
+            return .success(id: req.id, status: res.status, body: res.body)
+        case .failure(let err):
+            return .failure(id: req.id, code: err.code, message: err.message)
         }
     }
 }

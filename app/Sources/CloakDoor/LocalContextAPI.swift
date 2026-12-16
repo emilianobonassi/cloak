@@ -359,123 +359,66 @@ enum LocalContextAPI {
                     ))
                 }
             case "cloak_aztec_status" where remoteLease == nil && allowedTools == nil:
-                let aztecPurpose = purpose
-                    ?? "Read Aztec Private & zk.money action-graph readiness and optional offline link/quote check"
-                switch await pc.authorize(
-                    appID: app.id,
-                    appName: app.name,
-                    scope: .readProjects,
-                    endpoint: endpoint,
-                    purpose: aztecPurpose
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Read Aztec Private & zk.money action-graph readiness and optional offline link/quote check",
+                    auditDetail: "Returned read-only Aztec Private & zk.money action-graph status."
                 ) {
-                case .denied(let c, let m):
-                    outcome = .failure(APIError(status: 403, code: c, message: m))
-                case .allowed:
                     let inspectUrl = (args["inspectUrl"] as? String) ?? (args["inspect_url"] as? String)
                     let fundAsset = (args["fundingAsset"] as? String) ?? (args["funding_asset"] as? String)
                     let fundAmt = (args["fundingAmountDecimal"] as? String)
                         ?? (args["funding_amount_decimal"] as? String)
-                    let report: [String: Any]
                     if let provider = snapshot.aztecStatusProvider {
-                        report = provider(inspectUrl, fundAsset, fundAmt)
-                    } else {
-                        let online = !snapshot.offlineSessionEnforced && snapshot.securityProfile != "localOnly"
-                        let fallbackInput = AztecActionGraphInput(
-                            network: .testnet,
-                            online: online,
-                            offlineSessionEnforced: snapshot.offlineSessionEnforced
-                        )
-                        report = AztecActionGraph.evaluate(fallbackInput).toAgentJSON(
-                            input: fallbackInput,
-                            inspectUrl: inspectUrl,
-                            fundingAsset: fundAsset,
-                            fundingAmountDecimal: fundAmt
-                        )
+                        return .success(provider(inspectUrl, fundAsset, fundAmt))
                     }
-                    pc.appendOutcomeAudit(
-                        appID: app.id,
-                        appName: app.name,
-                        endpoint: endpoint,
-                        scope: .readProjects,
-                        purpose: purpose,
-                        detail: "Returned read-only Aztec Private & zk.money action-graph status."
+                    let online = !snapshot.offlineSessionEnforced && snapshot.securityProfile != "localOnly"
+                    let fallbackInput = AztecActionGraphInput(
+                        network: .testnet, online: online, offlineSessionEnforced: snapshot.offlineSessionEnforced
                     )
-                    outcome = .success(report)
+                    return .success(AztecActionGraph.evaluate(fallbackInput).toAgentJSON(
+                        input: fallbackInput, inspectUrl: inspectUrl,
+                        fundingAsset: fundAsset, fundingAmountDecimal: fundAmt
+                    ))
                 }
             case "cloak_tacit_registry" where remoteLease == nil && allowedTools == nil:
-                let regPurpose = purpose
-                    ?? "Read Tacit/STARFISH registry and action-graph preconditions"
-                switch await pc.authorize(
-                    appID: app.id,
-                    appName: app.name,
-                    scope: .readProjects,
-                    endpoint: endpoint,
-                    purpose: regPurpose
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Read Tacit/STARFISH registry and action-graph preconditions",
+                    auditDetail: "Returned pinned Tacit/STARFISH registry and action-graph preconditions."
                 ) {
-                case .denied(let c, let m):
-                    outcome = .failure(APIError(status: 403, code: c, message: m))
-                case .allowed:
-                    if let data = try? CloakFFI.invokeRawJSONData("starfish.registry"),
-                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                        pc.appendOutcomeAudit(
-                            appID: app.id,
-                            appName: app.name,
-                            endpoint: endpoint,
-                            scope: .readProjects,
-                            purpose: purpose,
-                            detail: "Returned pinned Tacit/STARFISH registry and action-graph preconditions."
-                        )
-                        outcome = .success(obj)
-                    } else {
-                        outcome = .failure(APIError(
-                            status: 500,
-                            code: "registry_unavailable",
+                    guard let data = try? CloakFFI.invokeRawJSONData("starfish.registry"),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        return .failure(APIError(
+                            status: 500, code: "registry_unavailable",
                             message: "Could not load pinned Tacit/STARFISH registry."
                         ))
                     }
+                    return .success(obj)
                 }
             case "cloak_starfish_verify_archive" where remoteLease == nil && allowedTools == nil:
                 struct ArchiveReq: Encodable { let rawJson: String }
                 let rawJson = (args["rawJson"] as? String) ?? (args["raw_json"] as? String) ?? ""
-                let verifyPurpose = purpose ?? "Verify public STARFISH V2 migration archive offline"
-                switch await pc.authorize(
-                    appID: app.id,
-                    appName: app.name,
-                    scope: .readProjects,
-                    endpoint: endpoint,
-                    purpose: verifyPurpose
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Verify public STARFISH V2 migration archive offline",
+                    auditDetail: "Verified public STARFISH archive offline."
                 ) {
-                case .denied(let c, let m):
-                    outcome = .failure(APIError(status: 403, code: c, message: m))
-                case .allowed:
                     do {
                         let reqData = try JSONEncoder().encode(ArchiveReq(rawJson: rawJson))
                         let reqStr = String(decoding: reqData, as: UTF8.self)
                         let outData = try await Task.detached(priority: .userInitiated) {
-                            try CloakFFI.invokeRawJSONData(
-                                "starfish.verify_archive",
-                                rawParamsJSON: reqStr
-                            )
+                            try CloakFFI.invokeRawJSONData("starfish.verify_archive", rawParamsJSON: reqStr)
                         }.value
                         let reportObj = (try? JSONSerialization.jsonObject(with: outData)) ?? [:]
-                        pc.appendOutcomeAudit(
-                            appID: app.id,
-                            appName: app.name,
-                            endpoint: endpoint,
-                            scope: .readProjects,
-                            purpose: purpose,
-                            detail: "Verified public STARFISH archive offline."
-                        )
-                        outcome = .success([
+                        return .success([
                             "report": reportObj,
                             "zkProofsVerifiedOffline": false,
                             "note": "Verified SHA-256 tacit-v2-list commitments, state chain, and "
                                 + "u128 totals offline. SP1/Ziren ZK proofs are NOT verified offline.",
                         ])
                     } catch {
-                        outcome = .failure(APIError(
-                            status: 400,
-                            code: "invalid_archive",
+                        return .failure(APIError(
+                            status: 400, code: "invalid_archive",
                             message: "\(error.localizedDescription) Provide a complete public "
                                 + "STARFISH JSON archive from genesis (<= 1 MiB) and do not retry "
                                 + "an uncertain move."
@@ -733,22 +676,52 @@ enum LocalContextAPI {
         return result
     }
 
-    private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
-        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
-        struct ProbeRes: Decodable, Sendable { let text: String }
-        let probed = await taskmarketGate.run {
-            try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dataDir, sourcePath: sourcePath)) as ProbeRes
+    private static func runAuthorizedRead(
+        app: AgentApp, pc: PermissionCenter, endpoint: String,
+        purpose: String?, defaultPurpose: String, auditDetail: String,
+        body: () async -> Result<[String: Any], APIError>
+    ) async -> Result<[String: Any], APIError> {
+        switch await pc.authorize(
+            appID: app.id, appName: app.name, scope: .readProjects,
+            endpoint: endpoint, purpose: purpose ?? defaultPurpose
+        ) {
+        case .denied(let c, let m):
+            return .failure(APIError(status: 403, code: c, message: m))
+        case .allowed:
+            let result = await body()
+            if case .success = result {
+                pc.appendOutcomeAudit(
+                    appID: app.id, appName: app.name, endpoint: endpoint,
+                    scope: .readProjects, purpose: purpose, detail: auditDetail
+                )
+            }
+            return result
         }
+    }
+
+    private struct ProbeRes: Decodable, Sendable {
+        let text: String
+    }
+
+    private static func probeFFIText<P: Encodable & Sendable>(_ op: String, params: P) async -> String {
+        let probed = await taskmarketGate.run { try CloakFFI.invoke(op, params: params) as ProbeRes }
         return (try? probed.get().text) ?? ""
     }
 
-    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
-        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let documentId: String }
-        struct ProbeRes: Decodable, Sendable { let text: String }
-        let probed = await taskmarketGate.run {
-            try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId)) as ProbeRes
+    private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
+        struct ProbeReq: Encodable, Sendable {
+            let dataDir: String?
+            let sourcePath: String
         }
-        return (try? probed.get().text) ?? ""
+        return await probeFFIText("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dataDir, sourcePath: sourcePath))
+    }
+
+    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
+        struct ProbeReq: Encodable, Sendable {
+            let dataDir: String?
+            let documentId: String
+        }
+        return await probeFFIText("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId))
     }
 
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
@@ -870,15 +843,12 @@ enum LocalContextAPI {
                 } else if op != "imd.mcp_call", name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
+                } else if name == "cloak_zama_propose_payment" {
+                    probe = (args["rationale"] as? String) ?? ""
                 } else {
                     probe = nil
                 }
                 if let probe {
-                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
-                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
-                }
-                if name == "cloak_zama_propose_payment" {
-                    let probe = (args["rationale"] as? String) ?? ""
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }

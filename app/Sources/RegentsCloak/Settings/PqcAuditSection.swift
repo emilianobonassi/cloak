@@ -64,11 +64,10 @@ struct PqcAuditSection: View {
         probingEndpoint = false
     }
 
-    private func secondaryCaption(_ text: String) -> some View {
-        Text(verbatim: text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+    private func openCookbook(_ technology: String) {
+        if let entry = try? CloakFFI.pqcCookbook(technology: technology) {
+            selectedCookbook = entry
+        }
     }
 
     private var overviewSection: some View {
@@ -89,7 +88,10 @@ struct PqcAuditSection: View {
                             Text("Post-Quantum Readiness").font(.headline).fixedSize(horizontal: false, vertical: true)
                             StatusPill("Offline Local", .ready).fixedSize()
                         }
-                        secondaryCaption("Checks SSH, TLS tools, and project folders on this Mac for quantum-safe encryption. Read-only and sends nothing.")
+                        CaptionNote(
+                            "Checks SSH, TLS tools, and project folders on this Mac for quantum-safe "
+                                + "encryption. Read-only and sends nothing."
+                        )
                     }
                 }
             } trailing: {
@@ -117,15 +119,11 @@ struct PqcAuditSection: View {
 
             switch phase {
             case .idle:
-                Text(PqcAuditPresentation.honestyCaption(for: phase))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote(PqcAuditPresentation.honestyCaption(for: phase))
             case .scanning:
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(PqcAuditPresentation.honestyCaption(for: phase))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    CaptionNote(PqcAuditPresentation.honestyCaption(for: phase))
                 }
             case .ready(let report):
                 MetricHairlineStrip(items: [
@@ -133,9 +131,7 @@ struct PqcAuditSection: View {
                     MetricStripItem("Manual Check", value: report.summary.manualCheck.formatted(), detail: "Review version or vendor"),
                     MetricStripItem("Quantum-Ready", value: report.summary.quantumReady.formatted(), detail: "Hybrid ML-KEM capable"),
                 ])
-                Text(PqcAuditPresentation.honestyCaption(for: phase))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote(PqcAuditPresentation.honestyCaption(for: phase))
             case .failed(let message):
                 InlineNoticeBanner(message, title: "Scan stopped", tone: .attention)
             }
@@ -163,9 +159,7 @@ struct PqcAuditSection: View {
         let groups = PqcAuditPresentation.groupedFindings(from: report)
         return Section {
             if groups.isEmpty {
-                Text("No cryptographic findings were detected in \(report.targetLabel).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CaptionNote("No cryptographic findings were detected in \(report.targetLabel).")
             } else {
                 ForEach(groups) { group in
                     let isExpanded = Binding<Bool>(
@@ -189,7 +183,7 @@ struct PqcAuditSection: View {
             if !report.notInUse.isEmpty {
                 DisclosureHeader("Not installed on this Mac (\(report.notInUse.count.formatted()))", isExpanded: $showNotInUse, secondaryTitle: true)
                 if showNotInUse {
-                    secondaryCaption(report.notInUse.joined(separator: " · "))
+                    CaptionNote(report.notInUse.joined(separator: " · "))
                 }
             }
             ForEach(report.notes, id: \.self) { note in
@@ -207,23 +201,15 @@ struct PqcAuditSection: View {
                     Text(verbatim: item.title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                     if item.owner == "vendor" { StatusPill("Vendor-managed", .off).fixedSize() }
                 }
-                Text(verbatim: item.evidence)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                secondaryCaption(item.summary)
+                CaptionNote(item.evidence, font: .caption.monospaced())
+                CaptionNote(item.summary)
             }
         } trailing: {
             HStack(spacing: 6) {
                 if !item.verifyCommand.isEmpty {
                     CopyButton("Copy verify command", side: 24, text: item.verifyCommand)
                 }
-                Button("Guide") {
-                    if let entry = try? CloakFFI.pqcCookbook(technology: item.cookbookId) {
-                        selectedCookbook = entry
-                    }
-                }
-                .controlSize(.small)
+                Button("Guide") { openCookbook(item.cookbookId) }.controlSize(.small)
             }
         }
         .padding(.vertical, 2)
@@ -250,30 +236,24 @@ struct PqcAuditSection: View {
                             .fixedSize()
                             .disabled(!validHost || probingEndpoint)
                     }
-                    secondaryCaption("Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. Private and loopback addresses are blocked.")
+                    CaptionNote(
+                        "Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. "
+                            + "Private and loopback addresses are blocked."
+                    )
                     if let probeError { InlineNoticeBanner(probeError, tone: .attention) }
                     if let res = probeResult {
                         AdaptiveSplitRow(alignment: .center, spacing: 8, verticalSpacing: 6, minSpacer: 6, leadingMinWidth: 150, trailingWrap: .trailing) {
                             TMFlowLayout(spacing: 6) {
                                 StatusPill(res.status.title, tone(for: res.status)).fixedSize()
-                                Text(verbatim: "\(res.host):\(res.port) · \(res.routeLabel)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                CaptionNote("\(res.host):\(res.port) · \(res.routeLabel)", font: .caption.monospaced())
                             }
                         } trailing: {
                             HStack(spacing: 6) {
                                 CopyButton("Copy verify command", side: 22, text: res.verifyCommand)
-                                Button("Guide") {
-                                    if let entry = try? CloakFFI.pqcCookbook(technology: "tls-endpoint") {
-                                        selectedCookbook = entry
-                                    }
-                                }
-                                .controlSize(.mini)
-                                .fixedSize()
+                                Button("Guide") { openCookbook("tls-endpoint") }.controlSize(.mini).fixedSize()
                             }
                         }
-                        secondaryCaption(res.summary)
+                        CaptionNote(res.summary)
                     }
                 }
             }
@@ -304,12 +284,8 @@ struct PqcAuditSection: View {
     }
 
     private func pickAndScanFolder() async {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Folder to Audit Offline"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        guard await panel.presentAsync() == .OK, let url = panel.url else { return }
+        let panel = CloakFilePanel.open(title: "Choose Folder to Audit Offline", directories: true)
+        guard let url = await CloakFilePanel.pickAsync(panel) else { return }
         let path = url.path
         let label = url.lastPathComponent.isEmpty ? "Folder" : url.lastPathComponent
         startScan(target: label) {

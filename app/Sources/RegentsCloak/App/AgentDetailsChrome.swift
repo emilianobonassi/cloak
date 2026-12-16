@@ -183,8 +183,7 @@ struct CloakAgentDetailsSheet: View {
 
             HStack {
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(spec.copyableText, forType: .string)
+                    Clipboard.copy(spec.copyableText)
                     copied = true
                 } label: {
                     Label(copied ? "Copied" : "Copy for Agent", systemImage: copied ? "checkmark" : "doc.on.doc")
@@ -306,50 +305,6 @@ struct AppleBlueLink: View {
                 pushedCursor = false
             }
         }
-    }
-}
-
-/// Apple macOS System Settings full-width external web row (`Get Support on Web  ↗`).
-struct AppleExternalLinkRow: View {
-    let title: String
-    let subtitle: String?
-    let url: URL
-    let onExternalURL: (URL) -> Void
-    @State private var isHovered = false
-
-    init(_ title: String, subtitle: String? = nil, url: URL, onExternalURL: @escaping (URL) -> Void) {
-        self.title = title
-        self.subtitle = subtitle
-        self.url = url
-        self.onExternalURL = onExternalURL
-    }
-
-    var body: some View {
-        Button {
-            onExternalURL(url)
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: title).font(.callout).foregroundStyle(.primary)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "arrow.up.right")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(isHovered ? 0.055 : 0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help("Open \(url.host ?? url.absoluteString) in your default browser")
     }
 }
 

@@ -699,6 +699,12 @@ public extension CloakFFI {
         try invoke("paranoid.status", params: params)
     }
 
+    private struct ParanoidPolicyPayload: Encodable {
+        let blockSecrets: Bool
+        let maskEntities: Bool
+        let privateTerms: [String]
+    }
+
     static func paranoidPrepareReview(
         question: String,
         staysHere: [String],
@@ -707,15 +713,10 @@ public extension CloakFFI {
         privateTerms: [String] = [],
         priorUserTurns: [String] = []
     ) throws -> ParanoidReviewDTO {
-        struct PolicyPayload: Encodable {
-            let blockSecrets: Bool
-            let maskEntities: Bool
-            let privateTerms: [String]
-        }
         struct RequestPayload: Encodable {
             let proposedQuestion: String
             let staysHere: [String]
-            let policy: PolicyPayload
+            let policy: ParanoidPolicyPayload
             let priorUserTurns: [String]
             let quote: ParanoidQuoteDTO
             let viaTor: Bool
@@ -725,7 +726,7 @@ public extension CloakFFI {
             params: RequestPayload(
                 proposedQuestion: question,
                 staysHere: staysHere,
-                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                policy: ParanoidPolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
                 priorUserTurns: priorUserTurns,
                 quote: quote,
                 viaTor: viaTor
@@ -739,15 +740,10 @@ public extension CloakFFI {
         privateTerms: [String] = [],
         priorUserTurns: [String] = []
     ) throws -> ParanoidReviewDTO {
-        struct PolicyPayload: Encodable {
-            let blockSecrets: Bool
-            let maskEntities: Bool
-            let privateTerms: [String]
-        }
         struct RequestPayload: Encodable {
             let review: ParanoidReviewDTO
             let factId: String
-            let policy: PolicyPayload
+            let policy: ParanoidPolicyPayload
             let priorUserTurns: [String]
         }
         return try invoke(
@@ -755,7 +751,7 @@ public extension CloakFFI {
             params: RequestPayload(
                 review: review,
                 factId: factID,
-                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                policy: ParanoidPolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
                 priorUserTurns: priorUserTurns
             )
         )
@@ -792,11 +788,6 @@ public extension CloakFFI {
         viaTor: Bool = true,
         quote: ParanoidQuoteDTO
     ) throws -> LiveConsultationPreviewDTO {
-        struct PolicyPayload: Encodable {
-            let blockSecrets: Bool
-            let maskEntities: Bool
-            let privateTerms: [String]
-        }
         struct RequestPayload: Encodable {
             let draftText: String
             let localAttachments: [LiveConsultationAttachmentDTO]
@@ -804,7 +795,7 @@ public extension CloakFFI {
             let localNotesCharCount: Int
             let prohibitedLocalValues: [String]
             let priorRemoteTurns: [String]
-            let policy: PolicyPayload
+            let policy: ParanoidPolicyPayload
             let viaTor: Bool
             let quote: ParanoidQuoteDTO
         }
@@ -817,7 +808,7 @@ public extension CloakFFI {
                 localNotesCharCount: localNotesCharCount,
                 prohibitedLocalValues: prohibitedLocalValues,
                 priorRemoteTurns: priorRemoteTurns,
-                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                policy: ParanoidPolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
                 viaTor: viaTor,
                 quote: quote
             )
@@ -850,16 +841,11 @@ public extension CloakFFI {
         blockSecrets: Bool = true,
         maskEntities: Bool = true
     ) throws {
-        struct PolicyPayload: Encodable {
-            let blockSecrets: Bool
-            let maskEntities: Bool
-            let privateTerms: [String]
-        }
         struct RequestPayload: Encodable {
             let bodyJson: String
             let expectedQuestionSha256: String
             let prohibitedValues: [String]
-            let policy: PolicyPayload
+            let policy: ParanoidPolicyPayload
         }
         struct ResponsePayload: Decodable {
             let verified: Bool
@@ -870,7 +856,7 @@ public extension CloakFFI {
                 bodyJson: bodyJSON,
                 expectedQuestionSha256: expectedQuestionSha256,
                 prohibitedValues: prohibitedValues,
-                policy: PolicyPayload(blockSecrets: blockSecrets, maskEntities: maskEntities, privateTerms: privateTerms)
+                policy: ParanoidPolicyPayload(blockSecrets: blockSecrets, maskEntities: maskEntities, privateTerms: privateTerms)
             )
         )
     }

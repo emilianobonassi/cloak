@@ -400,15 +400,9 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
     /// Parses RFC3339 deal reclaim deadlines and returns unique sorted future instants (capped at 256)
     /// so `TimelineView(.explicit(...))` transitions expired escrows to Reclaimable automatically.
     public static func upcomingDealDeadlines(from isoDeadlines: [String], after now: Date) -> [Date] {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        let dates = Set(isoDeadlines.compactMap { raw -> Date? in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { return nil }
-            return withFrac.date(from: t) ?? plain.date(from: t)
-        }.filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture })
+        let dates = Set(isoDeadlines.compactMap(parseISO).filter {
+            $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture
+        })
         return Array(dates.sorted().prefix(256))
     }
 }
@@ -618,131 +612,70 @@ public extension ArkhaiDraft {
         hasQuotes: Bool
     ) -> ArkhaiNextAction? {
         let netName = network == "baseSepolia" ? "Base Sepolia" : "Ethereum Mainnet"
+        func act(
+            _ kind: ArkhaiNextAction.Kind, _ headline: String, _ detail: String,
+            _ label: String, attention: Bool = true
+        ) -> ArkhaiNextAction {
+            ArkhaiNextAction(kind: kind, headline: headline, detail: detail, primaryLabel: label, isAttention: attention)
+        }
         if liveMode, !postureAllowed {
-            return .init(
-                kind: .openPrivacySettings,
-                headline: "Live mode paused by privacy settings",
-                detail: "Direct HTTPS requires Private Cloud with Offline Session off — or switch to Simulation.",
-                primaryLabel: "Open Privacy Settings",
-                isAttention: true
-            )
+            return act(.openPrivacySettings, "Live mode paused by privacy settings",
+                       "Direct HTTPS requires Private Cloud with Offline Session off — or switch to Simulation.", "Open Privacy Settings")
         }
         if liveMode, network == "baseMainnet" {
-            return .init(
-                kind: .switchToMainnet,
-                headline: "Base Mainnet is read-only",
-                detail: "Alkahest escrow is live on Ethereum Mainnet and Base Sepolia.",
-                primaryLabel: "Switch to Ethereum Mainnet",
-                isAttention: true
-            )
+            return act(.switchToMainnet, "Base Mainnet is read-only",
+                       "Alkahest escrow is live on Ethereum Mainnet and Base Sepolia.", "Switch to Ethereum Mainnet")
         }
         if liveMode, !walletTermsAccepted {
-            return .init(
-                kind: .reviewWalletTerms,
-                headline: "Accept Wallet Terms for live escrow",
-                detail: "Review self-custody terms before creating or signing with your Arkhai Wallet.",
-                primaryLabel: "Review Wallet Terms…",
-                isAttention: true
-            )
+            return act(.reviewWalletTerms, "Accept Wallet Terms for live escrow",
+                       "Review self-custody terms before creating or signing with your Arkhai Wallet.", "Review Wallet Terms…")
         }
         if liveMode, !hasWallet {
-            return .init(
-                kind: .createWallet,
-                headline: "Create your dedicated Arkhai Wallet",
-                detail: "Isolated from Venice/Base wallets and backed up in .cloakvault.",
-                primaryLabel: "Create Arkhai Wallet",
-                isAttention: true
-            )
+            return act(.createWallet, "Create your dedicated Arkhai Wallet",
+                       "Isolated from Venice/Base wallets and backed up in .cloakvault.", "Create Arkhai Wallet")
         }
         if liveMode, !walletChecked {
-            return .init(
-                kind: .checkBalances,
-                headline: "Check Arkhai Wallet balances",
-                detail: "Verify USDC + ETH gas on \(netName) before locking.",
-                primaryLabel: "Refresh Balances",
-                isAttention: false
-            )
+            return act(.checkBalances, "Check Arkhai Wallet balances",
+                       "Verify USDC + ETH gas on \(netName) before locking.", "Refresh Balances", attention: false)
         }
         if liveMode, (!hasMinGas || usdcMicro == 0) {
-            let need = (!hasMinGas && usdcMicro == 0)
-                ? "ETH gas and USDC"
-                : (!hasMinGas ? "ETH for gas" : "USDC")
-            return .init(
-                kind: .fundWallet,
-                headline: "Fund Arkhai Wallet with \(need)",
-                detail: "Copy your Arkhai address to fund on \(netName), or test risk-free in Simulation.",
-                primaryLabel: "Copy Address",
-                isAttention: true
-            )
+            let need = (!hasMinGas && usdcMicro == 0) ? "ETH gas and USDC" : (!hasMinGas ? "ETH for gas" : "USDC")
+            return act(.fundWallet, "Fund Arkhai Wallet with \(need)",
+                       "Copy your Arkhai address to fund on \(netName), or test risk-free in Simulation.", "Copy Address")
         }
         let hasPendingTx = dealStates.contains(.awaitingApproveTx)
             || dealStates.contains(.awaitingEscrowConfirm)
             || dealStates.contains(.awaitingReclaimConfirm)
         if hasPendingTx {
-            return .init(
-                kind: .checkPendingTx,
-                headline: "On-chain transaction confirming",
-                detail: "Check status in Deals to capture receipts and Escrow UIDs.",
-                primaryLabel: "Open Deals",
-                isAttention: false
-            )
+            return act(.checkPendingTx, "On-chain transaction confirming",
+                       "Check status in Deals to capture receipts and Escrow UIDs.", "Open Deals", attention: false)
         }
         if dealStates.contains(.readyToReclaim) {
-            return .init(
-                kind: .reclaimDeal,
-                headline: "Escrow ready to reclaim (100%)",
-                detail: "Open Deals to recover escrowed funds cleanly.",
-                primaryLabel: "Open Deals",
-                isAttention: true
-            )
+            return act(.reclaimDeal, "Escrow ready to reclaim (100%)",
+                       "Open Deals to recover escrowed funds cleanly.", "Open Deals")
         }
         if pendingLiveProposals > 0 {
-            return .init(
-                kind: .reviewProposals,
-                headline: "\(plural(pendingLiveProposals, singular: "agent proposal")) waiting",
-                detail: "Review and approve or decline coding-agent compute proposals.",
-                primaryLabel: "Review Proposals",
-                isAttention: true
-            )
+            return act(.reviewProposals, "\(plural(pendingLiveProposals, singular: "agent proposal")) waiting",
+                       "Review and approve or decline coding-agent compute proposals.", "Review Proposals")
         }
         if dealStates.contains(.readyToVerifyHardware) {
-            return .init(
-                kind: .verifyHardware,
-                headline: "Verify delivered GPU hardware",
-                detail: "Open Deals and paste nvidia-smi output to verify hardware before settling.",
-                primaryLabel: "Open Deals",
-                isAttention: false
-            )
+            return act(.verifyHardware, "Verify delivered GPU hardware",
+                       "Open Deals and paste nvidia-smi output to verify hardware before settling.", "Open Deals", attention: false)
         }
         if dealStates.contains(where: \.isReadyToLock) {
-            return .init(
-                kind: .lockDeal,
-                headline: "Staged deal ready to lock",
-                detail: "Confirm compute terms and authorize escrow with Touch ID in Deals.",
-                primaryLabel: "Open Deals",
-                isAttention: false
-            )
+            return act(.lockDeal, "Staged deal ready to lock",
+                       "Confirm compute terms and authorize escrow with Touch ID in Deals.", "Open Deals", attention: false)
         }
         if dealStates.contains(.demandExpired) {
-            return .init(
-                kind: .lockDeal,
-                headline: "Staged deal deadline passed",
-                detail: "Open Deals to re-stage fresh terms or dismiss the expired draft.",
-                primaryLabel: "Open Deals",
-                isAttention: true
-            )
+            return act(.lockDeal, "Staged deal deadline passed",
+                       "Open Deals to re-stage fresh terms or dismiss the expired draft.", "Open Deals")
         }
         if dealStates.isEmpty {
             let emptyDetail = hasQuotes
                 ? "Review your compared offers below and select Start Escrow."
                 : "Load example offers or connect a live SCM registry to compare GPU deals."
-            return .init(
-                kind: .compareOffers,
-                headline: "Start your first Alkahest escrow",
-                detail: emptyDetail,
-                primaryLabel: hasQuotes ? "View Offers" : "Try Example Offers",
-                isAttention: false
-            )
+            return act(.compareOffers, "Start your first Alkahest escrow", emptyDetail,
+                       hasQuotes ? "View Offers" : "Try Example Offers", attention: false)
         }
         return nil
     }

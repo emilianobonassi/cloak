@@ -145,10 +145,9 @@ final class NotebookStore {
         didSet {
             if oldValue != selectedNotebookID {
                 wasmCheckGeneration &+= 1
-                hubPreviewGeneration &+= 1
+                invalidateHubPreview()
                 wasmReport = nil
                 lastExport = nil
-                hubDisclosurePreview = nil
                 errorText = nil
                 runtimeSetupSpec = nil
             }
@@ -159,20 +158,10 @@ final class NotebookStore {
     var newNotebookTitle = ""
     var newDependencySpec = ""
     var hubURLDraft = "" {
-        didSet {
-            if oldValue != hubURLDraft {
-                hubPreviewGeneration &+= 1
-                hubDisclosurePreview = nil
-            }
-        }
+        didSet { if oldValue != hubURLDraft { invalidateHubPreview() } }
     }
     var hubProjectDraft = "" {
-        didSet {
-            if oldValue != hubProjectDraft {
-                hubPreviewGeneration &+= 1
-                hubDisclosurePreview = nil
-            }
-        }
+        didSet { if oldValue != hubProjectDraft { invalidateHubPreview() } }
     }
     var hubKeychainTokenSaved = false
     var hubDisclosurePreview: HubDisclosurePreviewDTO?
@@ -215,12 +204,18 @@ final class NotebookStore {
             ?? URL(string: "https://pypi.org/project/marimo/")!
     }
 
+    private var isPrivateCloudBlocked: Bool {
+        settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud
+    }
+
     var runtimeInstallBlockedReason: String? {
-        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
-            return "Offline, Local-only, and Anon-only modes block direct package downloads. Allow Private Cloud in Settings to install automatically, or copy the command below."
+        if isPrivateCloudBlocked {
+            return "Offline, Local-only, and Anon-only modes block direct package downloads. "
+                + "Allow Private Cloud in Settings to install automatically, or copy the command below."
         }
         if locateUVBinary() == nil && locatePythonBinary() == nil {
-            return "Python 3 or uv is required to install the Notebook Runtime automatically. Copy the command below after installing uv or Python."
+            return "Python 3 or uv is required to install the Notebook Runtime automatically. "
+                + "Copy the command below after installing uv or Python."
         }
         return nil
     }
@@ -235,8 +230,11 @@ final class NotebookStore {
         activeLaunchSpec?.documentId == docID && activeEditorURL != nil
     }
 
-    func hubPublishBlockedReason(for doc: NotebookDocumentDTO, hubCfg: MarimoHubConfigDTO?) -> (message: String, needsSettings: Bool)? {
-        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
+    func hubPublishBlockedReason(
+        for doc: NotebookDocumentDTO,
+        hubCfg: MarimoHubConfigDTO?
+    ) -> (message: String, needsSettings: Bool)? {
+        if isPrivateCloudBlocked {
             return ("marimoHub sync requires Allow all in Security Settings (currently \(globalNetworkSummary)).", true)
         }
         let hasURL = !hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -263,11 +261,9 @@ final class NotebookStore {
 
     func handlePolicyChange() {
         invalidateHubPreview()
-        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
-            cancelRuntimeInstall()
-        }
-        guard let spec = activeLaunchSpec,
-              settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud else { return }
+        guard isPrivateCloudBlocked else { return }
+        cancelRuntimeInstall()
+        guard let spec = activeLaunchSpec else { return }
         let activeDoc = snapshot?.notebooks.first { $0.documentId == spec.documentId }
         if activeDoc == nil || activeDoc?.networkPolicy != .off {
             stopActiveSession()
@@ -276,7 +272,11 @@ final class NotebookStore {
     }
     var dataDir: String { Launch.layout.support.path }
 
-    private func call<R: Decodable & Sendable>(_ op: String, _ params: [String: Any], preserveError: Bool = false) async -> R? {
+    private func call<R: Decodable & Sendable>(
+        _ op: String,
+        _ params: [String: Any],
+        preserveError: Bool = false
+    ) async -> R? {
         inFlightCount += 1
         if !preserveError { errorText = nil }
         defer { inFlightCount = max(0, inFlightCount - 1) }
@@ -288,6 +288,24 @@ final class NotebookStore {
             setError(error.localizedDescription)
             return nil
         }
+    }
+
+    @discardableResult
+    private func mutateAndReload<R: Decodable & Sendable>(
+        _ op: String,
+        _ params: [String: Any],
+        selecting docID: String? = nil,
+        notice: String? = nil
+    ) async -> R? {
+        guard let result: R = await call(op, params) else { return nil }
+        if let notice { setNotice(notice) }
+        await loadSnapshot(selecting: docID)
+        return result
+    }
+
+    private func syncInterrupt(docID: String) async {
+        let _: NotebookDocumentDTO? = await call("notebooks.interrupt", ["documentId": docID], preserveError: true)
+        await loadSnapshot(selecting: selectedNotebookID)
     }
 
     func loadSnapshot(selecting preferredID: String? = nil) async {
@@ -335,15 +353,10 @@ final class NotebookStore {
     }
 
     func importNotebookFromPanel() async {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [
-            UTType(filenameExtension: "ipynb") ?? .json,
-            UTType.pythonScript,
-        ]
-        panel.prompt = "Import Notebook"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(
+            prompt: "Import Notebook",
+            types: [UTType(filenameExtension: "ipynb") ?? .json, UTType.pythonScript]
+        )) else { return }
         importGeneration &+= 1
         let gen = importGeneration
         let isPython = url.pathExtension.lowercased() == "py"
@@ -419,10 +432,10 @@ final class NotebookStore {
             "readSource": true, "proposeEdits": isSuggest || isDrive, "commitEdits": isDrive,
             "runCells": isDrive, "installPackages": false, "readGrantedFiles": isDrive, "publish": false,
         ]
-        if let _: NotebookDocumentDTO = await call("notebooks.set_agent_permission", ["documentId": docID, "permission": perm]) {
-            noticeText = "Agent access set to \(preset.capitalized)."
-            await loadSnapshot(selecting: docID)
-        }
+        let _: NotebookDocumentDTO? = await mutateAndReload(
+            "notebooks.set_agent_permission", ["documentId": docID, "permission": perm],
+            selecting: docID, notice: "Agent access set to \(preset.capitalized)."
+        )
     }
 
     private func authenticateOwner(reason: String) async -> Bool {
@@ -473,10 +486,9 @@ final class NotebookStore {
             errorText = "Failed to remove marimoHub token from macOS Keychain (\(error))."
             return
         }
-        if let _: MarimoHubConfigDTO = await call("notebooks.hub_clear_token", [:]) {
-            noticeText = "Cleared saved marimoHub token."
-            await loadSnapshot(selecting: selectedNotebookID)
-        }
+        let _: MarimoHubConfigDTO? = await mutateAndReload(
+            "notebooks.hub_clear_token", [:], selecting: selectedNotebookID, notice: "Cleared saved marimoHub token."
+        )
     }
 
     private func buildHubDisclosureContext(docID: String) async -> (terms: [String], corpus: [[String]]) {
@@ -491,11 +503,11 @@ final class NotebookStore {
         )
     }
 
-    func previewHubPublish(docID: String) async {
-        hubPreviewGeneration &+= 1
-        let gen = hubPreviewGeneration
-        let ctx = await buildHubDisclosureContext(docID: docID)
-        guard gen == hubPreviewGeneration, selectedNotebookID == docID else { return }
+    private func hubPolicyArgs(
+        docID: String,
+        ctx: (terms: [String], corpus: [[String]]),
+        extra: [String: Any] = [:]
+    ) -> [String: Any] {
         var args: [String: Any] = [
             "documentId": docID,
             "securityProfile": settings.effectiveSecurityProfile.rawValue,
@@ -503,10 +515,21 @@ final class NotebookStore {
             "privateTerms": ctx.terms,
             "privateCorpus": ctx.corpus,
         ]
+        for (k, v) in extra { args[k] = v }
+        return args
+    }
+
+    func previewHubPublish(docID: String) async {
+        hubPreviewGeneration &+= 1
+        let gen = hubPreviewGeneration
+        let ctx = await buildHubDisclosureContext(docID: docID)
+        guard gen == hubPreviewGeneration, selectedNotebookID == docID else { return }
+        var extra: [String: Any] = [:]
         let u = hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !u.isEmpty { args["hubUrl"] = u }
+        if !u.isEmpty { extra["hubUrl"] = u }
         let p = hubProjectDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !p.isEmpty { args["remoteProject"] = p }
+        if !p.isEmpty { extra["remoteProject"] = p }
+        let args = hubPolicyArgs(docID: docID, ctx: ctx, extra: extra)
         if let prev: HubDisclosurePreviewDTO = await call("notebooks.hub_preview_publish", args),
            gen == hubPreviewGeneration,
            selectedNotebookID == docID {
@@ -520,16 +543,11 @@ final class NotebookStore {
             return
         }
         let ctx = await buildHubDisclosureContext(docID: docID)
-        let args: [String: Any] = [
-            "documentId": docID,
-            "securityProfile": settings.effectiveSecurityProfile.rawValue,
-            "offlineSessionEnforced": settings.offlineSessionEnforced,
-            "privateTerms": ctx.terms,
-            "privateCorpus": ctx.corpus,
+        let args = hubPolicyArgs(docID: docID, ctx: ctx, extra: [
             "hubUrl": reviewedPreview.hubUrl,
             "remoteProject": reviewedPreview.remoteProject,
             "expectedPayloadSha256": reviewedPreview.payloadSha256,
-        ]
+        ])
         if let prop: NotebookPublishProposalDTO = await call("notebooks.hub_propose_publish", args) {
             invalidateHubPreview()
             setNotice("Queued marimoHub publish proposal (sha256 \(prop.payloadSha256.prefix(12))…) for approval.")
@@ -542,15 +560,10 @@ final class NotebookStore {
             reason: "Approve publishing notebook to \(proposal.hubUrl) (sha256:\(proposal.payloadSha256.prefix(12)))"
         ) else { return }
         let ctx = await buildHubDisclosureContext(docID: docID)
-        let args: [String: Any] = [
-            "documentId": docID,
+        let args = hubPolicyArgs(docID: docID, ctx: ctx, extra: [
             "proposalId": proposal.proposalId,
             "expectedPayloadSha256": proposal.payloadSha256,
-            "securityProfile": settings.effectiveSecurityProfile.rawValue,
-            "offlineSessionEnforced": settings.offlineSessionEnforced,
-            "privateTerms": ctx.terms,
-            "privateCorpus": ctx.corpus,
-        ]
+        ])
         if let updated: NotebookPublishProposalDTO = await call("notebooks.hub_approve_publish", args) {
             noticeText = updated.transportNote
             await loadSnapshot(selecting: docID)
@@ -558,10 +571,10 @@ final class NotebookStore {
     }
 
     func dismissPublishProposal(docID: String, proposalID: String) async {
-        if let _: NotebookDocumentDTO = await call("notebooks.hub_dismiss_publish", ["documentId": docID, "proposalId": proposalID]) {
-            noticeText = "Dismissed marimoHub publish proposal."
-            await loadSnapshot(selecting: docID)
-        }
+        let _: NotebookDocumentDTO? = await mutateAndReload(
+            "notebooks.hub_dismiss_publish", ["documentId": docID, "proposalId": proposalID],
+            selecting: docID, notice: "Dismissed marimoHub publish proposal."
+        )
     }
 
     func addDependency(docID: String) async {
@@ -570,25 +583,21 @@ final class NotebookStore {
         wasmCheckGeneration &+= 1
         wasmReport = nil
         invalidateHubPreview()
-        if let _: NotebookDocumentDTO = await call("notebooks.add_dependency", ["documentId": docID, "packageSpec": pkg]) {
+        if let _: NotebookDocumentDTO = await mutateAndReload(
+            "notebooks.add_dependency", ["documentId": docID, "packageSpec": pkg],
+            selecting: docID, notice: "Added package '\(pkg)'."
+        ) {
             newDependencySpec = ""
-            setNotice("Added package '\(pkg)'.")
-            await loadSnapshot(selecting: docID)
         }
     }
 
     func attachReadOnlyFile(docID: String) async {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.prompt = "Grant Read-Only Access"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(prompt: "Grant Read-Only Access")) else { return }
         invalidateHubPreview()
         let args: [String: Any] = ["documentId": docID, "sourcePath": url.path, "label": url.lastPathComponent, "readOnly": true]
-        if let _: NotebookFileGrantDTO = await call("notebooks.attach_file", args) {
-            setNotice("Granted read-only access to '\(url.lastPathComponent)'.")
-            await loadSnapshot(selecting: docID)
-        }
+        let _: NotebookFileGrantDTO? = await mutateAndReload(
+            "notebooks.attach_file", args, selecting: docID, notice: "Granted read-only access to '\(url.lastPathComponent)'."
+        )
     }
 
     func launchEmbeddedEditor(docID: String, readOnlyApp: Bool = false) async {
@@ -636,8 +645,7 @@ final class NotebookStore {
                 self.activeEditorURL = nil
                 self.activeLaunchSpec = nil
                 if let stoppedDocID {
-                    let _: NotebookDocumentDTO? = await self.call("notebooks.interrupt", ["documentId": stoppedDocID], preserveError: true)
-                    await self.loadSnapshot(selecting: self.selectedNotebookID)
+                    await self.syncInterrupt(docID: stoppedDocID)
                 }
                 if status != 0 {
                     let cleanName = ScienceUI.singleLine(docTitle, "Notebook")
@@ -864,10 +872,9 @@ final class NotebookStore {
 
     func interruptActiveRun(docID: String) async {
         stopActiveSession(markInterrupted: false)
-        if let _: NotebookDocumentDTO = await call("notebooks.interrupt", ["documentId": docID]) {
-            setNotice("Stopped notebook. Your file is saved.")
-            await loadSnapshot(selecting: docID)
-        }
+        let _: NotebookDocumentDTO? = await mutateAndReload(
+            "notebooks.interrupt", ["documentId": docID], selecting: docID, notice: "Stopped notebook. Your file is saved."
+        )
     }
 
     func stopActiveSession(markInterrupted: Bool = true) {
@@ -877,15 +884,7 @@ final class NotebookStore {
         activeLaunchSpec = nil
         procGuard.terminate()
         if markInterrupted, let stoppedDocID {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let _: NotebookDocumentDTO? = await self.call(
-                    "notebooks.interrupt",
-                    ["documentId": stoppedDocID],
-                    preserveError: true
-                )
-                await self.loadSnapshot(selecting: self.selectedNotebookID)
-            }
+            Task { @MainActor [weak self] in await self?.syncInterrupt(docID: stoppedDocID) }
         }
     }
 
@@ -893,12 +892,7 @@ final class NotebookStore {
         let stoppedDocID = activeLaunchSpec?.documentId
         stopActiveSession(markInterrupted: false)
         if markInterrupted, let stoppedDocID {
-            let _: NotebookDocumentDTO? = await call(
-                "notebooks.interrupt",
-                ["documentId": stoppedDocID],
-                preserveError: true
-            )
-            await loadSnapshot(selecting: selectedNotebookID)
+            await syncInterrupt(docID: stoppedDocID)
         }
     }
 
@@ -971,10 +965,9 @@ final class NotebookStore {
             "rationale": "Add reproducible local RMSD summary readout (zero outbound network).",
             "proposedBy": "Claude Code (via Cloak MCP)",
         ]
-        if let _: ProposedCellEditDTO = await call("notebooks.propose_edit", args) {
-            noticeText = "Queued agent edit on '\(cellID)' for your review."
-            await loadSnapshot(selecting: doc.documentId)
-        }
+        let _: ProposedCellEditDTO? = await mutateAndReload(
+            "notebooks.propose_edit", args, selecting: doc.documentId, notice: "Queued agent edit on '\(cellID)' for your review."
+        )
     }
 
     func commitProposal(docID: String, proposalID: String) async {
@@ -987,10 +980,10 @@ final class NotebookStore {
     }
 
     func dismissProposal(docID: String, proposalID: String) async {
-        if let _: NotebookDocumentDTO = await call("notebooks.dismiss_edit", ["documentId": docID, "proposalId": proposalID]) {
-            setNotice("Dismissed suggested edit.")
-            await loadSnapshot(selecting: docID)
-        }
+        let _: NotebookDocumentDTO? = await mutateAndReload(
+            "notebooks.dismiss_edit", ["documentId": docID, "proposalId": proposalID],
+            selecting: docID, notice: "Dismissed suggested edit."
+        )
     }
 
     func stageNotebookToMoleculeAirlock(doc: NotebookDocumentDTO, labID: String = "mol-local-draft-lab") async {
@@ -1020,27 +1013,20 @@ final class NotebookStore {
         }
     }
 
+    private func firstExecutable(in paths: [String]) -> URL? {
+        paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+    }
+
     private func locateMarimoBinary() -> URL? {
-        ScienceUI.marimoCandidatePaths(supportPath: dataDir, homeDir: NSHomeDirectory())
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-            .map { URL(fileURLWithPath: $0) }
+        firstExecutable(in: ScienceUI.marimoCandidatePaths(supportPath: dataDir, homeDir: NSHomeDirectory()))
     }
 
     /// Bootstrap binaries MUST live outside `runtime-packs/python-notebook` so retries never overwrite their own interpreter.
     private func locateUVBinary() -> URL? {
-        let home = NSHomeDirectory()
-        return [
-            home + "/.local/bin/uv",
-            "/opt/homebrew/bin/uv",
-            "/usr/local/bin/uv",
-        ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+        firstExecutable(in: ["\(NSHomeDirectory())/.local/bin/uv", "/opt/homebrew/bin/uv", "/usr/local/bin/uv"])
     }
 
     private func locatePythonBinary() -> URL? {
-        [
-            "/opt/homebrew/bin/python3",
-            "/usr/local/bin/python3",
-            "/usr/bin/python3",
-        ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+        firstExecutable(in: ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"])
     }
 }

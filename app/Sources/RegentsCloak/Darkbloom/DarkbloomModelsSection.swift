@@ -76,10 +76,7 @@ struct DarkbloomModelsSection: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Model Autopilot").font(.callout.weight(.semibold))
-                        Text("Paused while two-Mac cluster mode is active.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        CaptionNote("Paused while two-Mac cluster mode is active.")
                     }.frame(minWidth: 0, alignment: .leading)
                 } trailing: {
                     CalmStatusLabel("Cluster Active", .off, truncatable: false)
@@ -225,23 +222,14 @@ struct DarkbloomModelsSection: View {
                 }
             }
             if !enabled, !networkServingAllowed {
-                Text("Autopilot requires All modes (Private Cloud) in Settings → General.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Autopilot requires All modes (Private Cloud) in Settings → General.")
             } else if !enabled, mode.snapshot?.linked != true {
-                Text(
+                CaptionNote(
                     "Link a free Darkbloom account first (no deposit or funding needed) "
                         + "to enroll in Model Autopilot."
                 )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             } else if !enabled, fitting.isEmpty {
-                Text("Raise Idle Max RAM under Hardware to fit models into the Autopilot pool.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Raise Idle Max RAM under Hardware to fit models into the Autopilot pool.")
             }
         }
     }

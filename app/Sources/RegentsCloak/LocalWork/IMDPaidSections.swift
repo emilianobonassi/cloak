@@ -2,6 +2,25 @@ import CloakChat
 import CloakControl
 import SwiftUI
 
+private struct IMDStatusCaption: View {
+    let text: String
+    let isError: Bool
+
+    var body: some View {
+        Label {
+            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle")
+        }
+        .font(.caption)
+        .foregroundStyle(isError ? .red : .green)
+    }
+}
+
+private func imdClampedBinding(_ source: Binding<String>, maxLength: Int) -> Binding<String> {
+    Binding(get: { source.wrappedValue }, set: { source.wrappedValue = String($0.prefix(maxLength)) })
+}
+
 /// Compact grouped surface card for static IMD controls inside a virtualized `LazyVStack`.
 struct IMDCardSection<Content: View>: View {
     let title: String?
@@ -142,6 +161,26 @@ struct IMDActionGuideSection: View {
         }
     }
 
+    private func guideRow<Action: View>(
+        _ title: String,
+        status: String,
+        tone: Tone,
+        detail: String,
+        @ViewBuilder action: @escaping () -> Action
+    ) -> some View {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(verbatim: title).font(.callout.weight(.medium))
+                    CalmStatusLabel(status, tone)
+                }
+                CaptionNote(detail)
+            }
+        } trailing: {
+            action()
+        }
+    }
+
     @ViewBuilder
     private var watchPortfolioRow: some View {
         let state = store.watchPortfolioState
@@ -172,16 +211,7 @@ struct IMDActionGuideSection: View {
                     + " · 0 local RAM."
             )
         }
-        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("Watched external portfolio").font(.callout.weight(.medium))
-                    CalmStatusLabel(statusText, tone)
-                }
-                Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } trailing: {
+        guideRow("Watched external portfolio", status: statusText, tone: tone, detail: detail) {
             Button(state == .empty ? "Add Wallet / Seats" : "Add More") { onOpenWatchBuilder() }
                 .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         }
@@ -234,16 +264,7 @@ struct IMDActionGuideSection: View {
                 "Dedicated IMD wallet, spend caps, funds, and bounded Permit2 allowance are ready for Touch ID."
             )
         }
-        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("Local paid requester").font(.callout.weight(.medium))
-                    CalmStatusLabel(info.0, info.1)
-                }
-                Text(verbatim: info.2).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } trailing: {
+        guideRow("Local paid requester", status: info.0, tone: info.1, detail: info.2) {
             localAccountAction(readiness, canRead: canRead)
         }
     }
@@ -327,8 +348,7 @@ struct IMDActionGuideSection: View {
                 + (ids.count > 5 ? " +\((ids.count - 5).formatted()) more" : "")
         }
         AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
-            Text(verbatim: copy).font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(copy)
         } trailing: {
             Button(owned == .unchecked ? "Check local NFTs" : "Inspect") {
                 store.show(.wallet(address))
@@ -346,8 +366,8 @@ struct IMDWatchPortfolioBuilder: View {
     @State private var label = ""
 
     var body: some View {
-        let inputBind = Binding(get: { input }, set: { input = String($0.prefix(512)) })
-        let labelBind = Binding(get: { label }, set: { label = String($0.prefix(64)) })
+        let inputBind = imdClampedBinding($input, maxLength: 512)
+        let labelBind = imdClampedBinding($label, maxLength: 64)
         let parsed = imdParseWatchBatch(input)
         let submit = {
             guard parsed != nil else { return }
@@ -375,29 +395,32 @@ struct IMDWatchPortfolioBuilder: View {
                 let s = targets.filter { if case .worker = $0 { true } else { false } }.count
                 let parts = [w > 0 ? imdCount(w, "wallet") : nil, s > 0 ? imdCount(s, "Seat NFT") : nil]
                     .compactMap { $0 }.joined(separator: " and ")
-                Text(verbatim: "Ready to add \(parts) · public watch only · 0 private keys.")
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Ready to add \(parts) · public watch only · 0 private keys.").monospacedDigit()
             } else if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text("Enter 1–50 valid 42-char 0x addresses or numeric #seat IDs separated by commas or spaces.")
-                    .font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Enter 1–50 valid 42-char 0x addresses or numeric #seat IDs separated by commas or spaces.", color: .orange)
             } else {
-                Text("Build a watchlist from an external wallet holding your Seat NFTs, specific #seat IDs, or both.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Build a watchlist from an external wallet holding your Seat NFTs, specific #seat IDs, or both.")
             }
             if let err = store.watchError {
-                Label {
-                    Text(verbatim: err).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "exclamationmark.triangle") }
-                .font(.caption).foregroundStyle(.red)
+                IMDStatusCaption(text: err, isError: true)
             } else if let note = store.watchNotice {
-                Label {
-                    Text(verbatim: note).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "checkmark.circle") }
-                .font(.caption).foregroundStyle(.green)
+                IMDStatusCaption(text: note, isError: false)
             }
+        }
+    }
+}
+
+struct IMDEmptyFilterRow: View {
+    let message: String
+    var buttonTitle = "Clear Filter"
+    let onClear: () -> Void
+
+    var body: some View {
+        AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
+            CaptionNote(message)
+        } trailing: {
+            Button(buttonTitle, action: onClear)
+                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         }
     }
 }
@@ -459,13 +482,7 @@ struct IMDPinnedPaidBanner: View {
                         totalCount: store.pendingProposals.count
                     )
                     if shown.isEmpty {
-                        AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
-                            Text("No proposals match this filter.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } trailing: {
-                            Button("Clear Filter") { proposalQuery = "" }
-                                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                        }
+                        IMDEmptyFilterRow(message: "No proposals match this filter.") { proposalQuery = "" }
                     }
                 }
             }
@@ -526,20 +543,13 @@ struct IMDPaidCheckoutSection: View {
                     Text(verbatim: "Max research steps: \(goalSteps) (ceiling: 8)")
                         .monospacedDigit()
                 }
-                Text(
-                    "Research-only goals only. Purchased child jobs, schedules, "
-                        + "and deployments are disabled in Cloak v1."
-                )
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Research-only goals only. Purchased child jobs, schedules, and deployments are disabled in Cloak v1.")
             }
         }
         if let check = store.draftCheck, check.disclosureScan.passed {
             IMDCardSection("Paid checkout with Cloak IMD wallet") {
                 if let loadErr = store.walletLoadError ?? store.journalLoadError {
-                    Label {
-                        Text(verbatim: loadErr).fixedSize(horizontal: false, vertical: true)
-                    } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.caption).foregroundStyle(.red)
+                    IMDStatusCaption(text: loadErr, isError: true)
                     Button("Open Wallet & Settings") { store.section = .settings }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 } else if store.walletStatus?.configured != true {
@@ -564,11 +574,10 @@ struct IMDPaidCheckoutSection: View {
                 } else {
                     if !store.hasConfiguredSpendPolicy {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: nil, trailingWrap: .flow) {
-                            Text(
-                                "Set spend caps and allow IMD's verified Mainnet treasury before requesting a quote."
+                            CaptionNote(
+                                "Set spend caps and allow IMD's verified Mainnet treasury before requesting a quote.",
+                                color: .orange
                             )
-                            .font(.caption).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
                         } trailing: {
                             TMFlowLayout(spacing: 6) {
                                 Button(store.walletBusy ? "Saving…" : "Trust IMD Treasury (5 / 25 IMD)") {
@@ -619,16 +628,10 @@ struct IMDPaidCheckoutSection: View {
                     }
                 }
                 if let err = store.paidError {
-                    Label {
-                        Text(verbatim: err).fixedSize(horizontal: false, vertical: true)
-                    } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.caption).foregroundStyle(.red)
+                    IMDStatusCaption(text: err, isError: true)
                 }
                 if let note = store.paidNotice {
-                    Label {
-                        Text(verbatim: note).fixedSize(horizontal: false, vertical: true)
-                    } icon: { Image(systemName: "checkmark.circle") }
-                    .font(.caption).foregroundStyle(.green)
+                    IMDStatusCaption(text: note, isError: false)
                 }
             }
             if let pre = store.preflight {
@@ -655,29 +658,21 @@ struct IMDPaidCheckoutSection: View {
     }
 
     @ViewBuilder
+    private func preflightList(_ title: String, items: [String], color: Color) -> some View {
+        if !items.isEmpty {
+            IMDVirtualSectionHeader("\(title) (\(items.count.formatted()))")
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                IMDVirtualGroupedRow(isFirst: idx == 0, isLast: idx == items.count - 1) {
+                    CaptionNote("• \(item)", color: color)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func preflightVirtualizedDetails(_ pre: IMDRemotePreflightResult) -> some View {
-        if !pre.blockers.isEmpty {
-            IMDVirtualSectionHeader("Preflight blockers (\(pre.blockers.count.formatted()))")
-            ForEach(Array(pre.blockers.enumerated()), id: \.offset) { idx, blocker in
-                IMDVirtualGroupedRow(isFirst: idx == 0, isLast: idx == pre.blockers.count - 1) {
-                    Text(verbatim: "• \(blocker)")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        if !pre.suggestions.isEmpty {
-            IMDVirtualSectionHeader("Preflight suggestions (\(pre.suggestions.count.formatted()))")
-            ForEach(Array(pre.suggestions.enumerated()), id: \.offset) { idx, sug in
-                IMDVirtualGroupedRow(isFirst: idx == 0, isLast: idx == pre.suggestions.count - 1) {
-                    Text(verbatim: "• \(sug)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
+        preflightList("Preflight blockers", items: pre.blockers, color: .red)
+        preflightList("Preflight suggestions", items: pre.suggestions, color: .secondary)
     }
 
     @ViewBuilder
@@ -715,16 +710,14 @@ struct IMDPaidCheckoutSection: View {
                 .environment(\.layoutDirection, layoutDirection)
             if let shortfall {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: nil, trailingWrap: .flow) {
-                    Text(verbatim: shortfall).font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(shortfall, color: .orange)
                 } trailing: {
                     Button("Open Wallet & Settings") { store.section = .settings }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                 }
             }
             if expired {
-                Text("This quote has expired. Request a fresh quote before paying.")
-                    .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                CaptionNote("This quote has expired. Request a fresh quote before paying.", color: .red)
             }
             HStack {
                 Spacer()
@@ -836,27 +829,15 @@ struct IMDMineOrdersSection: View {
                 )
             }
             if let err = store.journalLoadError ?? store.paidError {
-                Label {
-                    Text(verbatim: err).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "exclamationmark.triangle") }
-                .font(.caption).foregroundStyle(.red)
+                IMDStatusCaption(text: err, isError: true)
             }
             if let note = store.paidNotice {
-                Label {
-                    Text(verbatim: note).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "checkmark.circle") }
-                .font(.caption).foregroundStyle(.green)
+                IMDStatusCaption(text: note, isError: false)
             }
             if !store.orders.isEmpty && shown.isEmpty {
-                AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
-                    Text("No orders match these filters.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } trailing: {
-                    Button("Clear Filters") {
-                        query = ""
-                        filter = .all
-                    }
-                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                IMDEmptyFilterRow(message: "No orders match these filters.", buttonTitle: "Clear Filters") {
+                    query = ""
+                    filter = .all
                 }
             }
         }
@@ -877,8 +858,10 @@ struct IMDMineOrdersSection: View {
                     .help(ord.orderId ?? ord.operationId)
             } trailing: {
                 TMFlowLayout(spacing: 8) {
-                    CalmStatusLabel(paymentLabel(ord.paymentTrack), paymentTone(ord.paymentTrack))
-                    CalmStatusLabel(admissionLabel(ord.admissionTrack), admissionTone(ord.admissionTrack), sep: true)
+                    let pay = paymentBadge(ord.paymentTrack)
+                    let adm = admissionBadge(ord.admissionTrack)
+                    CalmStatusLabel(pay.0, pay.1)
+                    CalmStatusLabel(adm.0, adm.1, sep: true)
                 }
             }
             let amtLabel = imdFormatAtomicDisplay(ord.amountAtomic)
@@ -898,12 +881,9 @@ struct IMDMineOrdersSection: View {
             if ord.admissionTrack.state == "refusedAfterPayment" {
                 let reason = ord.admissionTrack.reason ?? "Admission refused after payment settlement."
                 let refund = ord.admissionTrack.refundStatus ?? "Not verified by IMD"
-                Text(verbatim: "Refused after payment: \(reason) · Refund: \(refund)")
-                    .font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Refused after payment: \(reason) · Refund: \(refund)", color: .orange)
             } else if let reason = ord.paymentTrack.reason, !reason.isEmpty {
-                Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(reason)
             }
             TMFlowLayout(spacing: 8) {
                 if let target = ord.targetRoute {
@@ -924,45 +904,25 @@ struct IMDMineOrdersSection: View {
         .padding(.vertical, 3)
     }
 
-    private func paymentLabel(_ t: IMDOrderPaymentTrackDTO) -> String {
+    private func paymentBadge(_ t: IMDOrderPaymentTrackDTO) -> (String, Tone) {
         switch t.state {
-        case "confirmed": "Payment confirmed"
-        case "signedPending": "Signed · pending"
-        case "uncertain": "Payment uncertain"
-        case "refunded": "Refunded"
-        case "failed": "Payment failed"
-        case "quoted": "Quoted"
-        default: t.state
+        case "confirmed": ("Payment confirmed", .ready)
+        case "signedPending": ("Signed · pending", .working)
+        case "uncertain": ("Payment uncertain", .attention)
+        case "refunded": ("Refunded", .ready)
+        case "failed": ("Payment failed", .blocked)
+        case "quoted": ("Quoted", .working)
+        default: (t.state, .off)
         }
     }
 
-    private func paymentTone(_ t: IMDOrderPaymentTrackDTO) -> Tone {
+    private func admissionBadge(_ t: IMDOrderAdmissionTrackDTO) -> (String, Tone) {
         switch t.state {
-        case "confirmed", "refunded": .ready
-        case "signedPending", "quoted": .working
-        case "uncertain": .attention
-        case "failed": .blocked
-        default: .off
-        }
-    }
-
-    private func admissionLabel(_ t: IMDOrderAdmissionTrackDTO) -> String {
-        switch t.state {
-        case "accepted": "Accepted"
-        case "refusedAfterPayment": "Refused after payment"
-        case "expired": "Expired"
-        case "pending": "Admission pending"
-        default: "Not submitted"
-        }
-    }
-
-    private func admissionTone(_ t: IMDOrderAdmissionTrackDTO) -> Tone {
-        switch t.state {
-        case "accepted": .ready
-        case "pending": .working
-        case "refusedAfterPayment": .attention
-        case "expired": .blocked
-        default: .off
+        case "accepted": ("Accepted", .ready)
+        case "refusedAfterPayment": ("Refused after payment", .attention)
+        case "expired": ("Expired", .blocked)
+        case "pending": ("Admission pending", .working)
+        default: ("Not submitted", .off)
         }
     }
 }
@@ -981,17 +941,14 @@ struct IMDWalletSettingsSection: View {
 
     var body: some View {
         let canRead = store.canRead(at: now)
-        let rpcBind = Binding(get: { rpcURL }, set: { rpcURL = String($0.prefix(512)) })
-        let recipBind = Binding(get: { allowedRecipient }, set: { allowedRecipient = String($0.prefix(512)) })
-        let perBind = Binding(get: { perRequestIMD }, set: { perRequestIMD = String($0.prefix(64)) })
-        let cumBind = Binding(get: { cumulativeIMD }, set: { cumulativeIMD = String($0.prefix(64)) })
-        let grantBind = Binding(get: { permit2GrantIMD }, set: { permit2GrantIMD = String($0.prefix(64)) })
+        let rpcBind = imdClampedBinding($rpcURL, maxLength: 512)
+        let recipBind = imdClampedBinding($allowedRecipient, maxLength: 512)
+        let perBind = imdClampedBinding($perRequestIMD, maxLength: 64)
+        let cumBind = imdClampedBinding($cumulativeIMD, maxLength: 64)
+        let grantBind = imdClampedBinding($permit2GrantIMD, maxLength: 64)
         IMDCardSection("Paid requester wallet (dedicated Ethereum key)") {
             if let loadErr = store.walletLoadError {
-                Label {
-                    Text(verbatim: loadErr).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "exclamationmark.triangle") }
-                .font(.caption).foregroundStyle(.red)
+                IMDStatusCaption(text: loadErr, isError: true)
                 Button("Retry Load") { store.reloadPaidState() }
                     .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
             } else if let ws = store.walletStatus, ws.configured, let addr = ws.address {
@@ -1007,11 +964,10 @@ struct IMDWalletSettingsSection: View {
                     Text(verbatim: addr).font(.caption.monospaced()).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .environment(\.layoutDirection, .leftToRight)
-                    Text(
+                    CaptionNote(
                         "Backed up in Wallet Recovery (.cloakvault) under IMD Ethereum Wallet. "
                             + "Keep Seat NFTs on your external wallet — this wallet is only for paying requests."
                     )
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: nil, trailingWrap: .flow) {
                     TMFlowLayout(spacing: 6) {
@@ -1036,12 +992,10 @@ struct IMDWalletSettingsSection: View {
                     LabeledContent("ETH gas balance", value: oc.ethBalanceDisplay).monospacedDigit()
                     LabeledContent("Permit2 allowance", value: oc.permit2AllowanceDisplay).monospacedDigit()
                     if !oc.hasMinimumGas {
-                        Text("Low ETH gas (< 0.0005 ETH) — add ETH before sending Permit2 approve or revoke.")
-                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        CaptionNote("Low ETH gas (< 0.0005 ETH) — add ETH before sending Permit2 approve or revoke.", color: .orange)
                     }
                     if oc.unlimitedAllowanceDetected {
-                        Text("Unlimited Permit2 allowance detected on-chain. Use Revoke (0) to reset.")
-                            .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                        CaptionNote("Unlimited Permit2 allowance detected on-chain. Use Revoke (0) to reset.", color: .red)
                     }
                 }
                 TextField("Secondary Ethereum RPC URL (optional https://)", text: rpcBind)
@@ -1058,16 +1012,10 @@ struct IMDWalletSettingsSection: View {
                 .buttonStyle(.cloakProminent).fixedSize().disabled(store.walletBusy)
             }
             if let err = store.walletError {
-                Label {
-                    Text(verbatim: err).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "exclamationmark.triangle") }
-                .font(.caption).foregroundStyle(.red)
+                IMDStatusCaption(text: err, isError: true)
             }
             if let note = store.walletNotice {
-                Label {
-                    Text(verbatim: note).fixedSize(horizontal: false, vertical: true)
-                } icon: { Image(systemName: "checkmark.circle") }
-                .font(.caption).foregroundStyle(.green)
+                IMDStatusCaption(text: note, isError: false)
             }
         }
         if store.walletStatus?.configured == true {
@@ -1117,11 +1065,11 @@ struct IMDWalletSettingsSection: View {
                     }
                 }
                 if store.hasUncertainOrders {
-                    Text(
+                    CaptionNote(
                         "Permit2 allowance changes are locked while an IMD payment is pending or uncertain. "
-                            + "Reconcile in Activity → Mine first."
+                            + "Reconcile in Activity → Mine first.",
+                        color: .orange
                     )
-                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 if let rule = store.journalPolicy?.rules.values.first {
                     let spentStr = imdFormatAtomicDisplay(rule.cumulativeSpentAtomic)

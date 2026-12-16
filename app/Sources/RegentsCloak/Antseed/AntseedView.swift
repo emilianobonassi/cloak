@@ -519,14 +519,7 @@ private struct AntseedActivitySection: View {
                     }
                     if entry.lines.isEmpty { label(entry) } else {
                         DisclosureGroup {
-                            ScrollView {
-                                Text(verbatim: entry.lines.joined(separator: "\n"))
-                                    .font(.caption.monospaced()).textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(logMaxHeight, 360))
-                            .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            AntseedLogBox(lines: entry.lines, maxHeight: min(logMaxHeight, 360), selectable: true)
                         } label: { label(entry) }
                     }
                     ForEach(entry.transactions.prefix(10), id: \.self) {
@@ -625,6 +618,27 @@ struct AntseedFailureRow: View {
     }
 }
 
+struct AntseedLogBox: View {
+    let lines: [String]
+    let maxHeight: CGFloat
+    var selectable = false
+
+    var body: some View {
+        ScrollView {
+            let text = Text(verbatim: lines.joined(separator: "\n"))
+                .font(.caption.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if selectable { text.textSelection(.enabled) } else { text }
+        }
+        .scrollIndicators(.visible)
+        .environment(\.layoutDirection, .leftToRight)
+        .frame(maxHeight: maxHeight)
+        .padding(8)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
 struct AntseedLog: View {
     let lines: [String]
     @State private var open = false
@@ -632,16 +646,7 @@ struct AntseedLog: View {
     var body: some View {
         if !lines.isEmpty {
             DisclosureHeader(title: "Log", isExpanded: $open, secondaryTitle: true) { CopyButton("Copy Log", text: lines.joined(separator: "\n")) }
-            if open {
-                ScrollView {
-                    Text(verbatim: lines.joined(separator: "\n"))
-                        .font(.caption.monospaced()).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(logMaxHeight, 360))
-                .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
+            if open { AntseedLogBox(lines: lines, maxHeight: min(logMaxHeight, 360), selectable: true) }
         }
     }
 }

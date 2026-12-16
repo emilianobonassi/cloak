@@ -33,17 +33,6 @@ extension Door.State {
         case .refused(.portTaken(let port)): .refused("Port \(port) in use")
         }
     }
-
-    func menuStatus(paused: Bool) -> (label: String, tone: Tone) {
-        if paused { return ("Paused", .attention) }
-        switch self {
-        case .closed: return ("Off", .off)
-        case .open: return ("On", .ready)
-        case .refused(.appsUnread): return ("Can’t read app list", .attention)
-        case .refused(.address): return ("Address unavailable", .attention)
-        case .refused(.portTaken(let port)): return ("Port \(port) in use", .attention)
-        }
-    }
 }
 
 extension CloakMenuPanelPresentation.Tone {

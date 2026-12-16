@@ -285,45 +285,27 @@ struct IMDWorkspaceView: View {
                     totalCount: store.watchlist.count
                 )
                 if shown.isEmpty {
-                    AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
-                        Text("No watched targets match this filter.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } trailing: {
-                        Button("Clear Filter") { watchQuery = "" }
-                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                    }
+                    IMDEmptyFilterRow(message: "No watched targets match this filter.") { watchQuery = "" }
                 }
             }
         }
         ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
             let titleText = item.label ?? (item.kind == "seat" ? "Seat #\(item.value)" : item.value)
-            let ownershipNote: String = {
-                guard item.kind == "wallet" else { return "Watched Seat NFT · \(subtitleSuffix)" }
+            let (ownershipNote, statusText, statusTone): (String, String, Tone) = {
+                guard item.kind == "wallet" else {
+                    return ("Watched Seat NFT · \(subtitleSuffix)", "Watching", .off)
+                }
                 switch store.seatOwnership(forWallet: item.value) {
                 case .unchecked:
-                    return "Watched external wallet · \(subtitleSuffix)"
+                    return ("Watched external wallet · \(subtitleSuffix)", "Watching", .off)
                 case .noneOwned:
-                    return "Watched external wallet · 0 Seat NFTs found"
+                    return ("Watched external wallet · 0 Seat NFTs found", "0 NFTs", .off)
                 case .ownsSeats(let ids):
                     let preview = ids.prefix(4).map { "#\($0)" }.joined(separator: ", ")
                     let more = ids.count > 4 ? " +\((ids.count - 4).formatted())" : ""
-                    return "Watched wallet · \(imdCount(ids.count, "Seat NFT")) (\(preview)\(more))"
+                    let note = "Watched wallet · \(imdCount(ids.count, "Seat NFT")) (\(preview)\(more))"
+                    return (note, imdCount(ids.count, "seat"), .ready)
                 }
-            }()
-            let statusText: String = {
-                if item.kind == "wallet", case .noneOwned = store.seatOwnership(forWallet: item.value) {
-                    return "0 NFTs"
-                }
-                if item.kind == "wallet", case .ownsSeats(let ids) = store.seatOwnership(forWallet: item.value) {
-                    return imdCount(ids.count, "seat")
-                }
-                return "Watching"
-            }()
-            let statusTone: Tone = {
-                if item.kind == "wallet", case .ownsSeats = store.seatOwnership(forWallet: item.value) {
-                    return .ready
-                }
-                return .off
             }()
             IMDVirtualGroupedRow(
                 isFirst: !showFilter && idx == 0,
@@ -337,7 +319,7 @@ struct IMDWorkspaceView: View {
         }
         if let footerNote {
             IMDVirtualGroupedRow(isFirst: !showFilter && shown.isEmpty, isLast: true) {
-                captionNote(footerNote)
+                CaptionNote(footerNote)
             }
         }
     }
@@ -350,7 +332,7 @@ struct IMDWorkspaceView: View {
                 now: now,
                 rpcURL: secondaryRPCURL,
                 onOpenWatchBuilder: { showInlineWatchBuilder = true },
-                onCopyAddress: copyToClipboard
+                onCopyAddress: { Clipboard.copy($0) }
             )
             if showInlineWatchBuilder || store.watchlist.isEmpty {
                 IMDCardSection("Watch external wallets or Seat NFT IDs") {
@@ -436,18 +418,16 @@ struct IMDWorkspaceView: View {
                     check.disclosureScan.passed ? "Disclosure check passed" : "Disclosure findings (\(count))",
                     check.disclosureScan.passed ? .ready : .blocked
                 )
-                captionNote(check.boundaryNotice)
+                CaptionNote(check.boundaryNotice)
             }
-            captionNote("Cloak checks your brief locally before opening explorer.imd.fun or running paid preflight.")
+            CaptionNote("Cloak checks your brief locally before opening explorer.imd.fun or running paid preflight.")
         }
         if let check = store.draftCheck, !check.disclosureScan.findings.isEmpty {
             let findings = check.disclosureScan.findings
             IMDVirtualSectionHeader("Disclosure findings (\(findings.count.formatted()))")
             ForEach(Array(findings.enumerated()), id: \.offset) { idx, finding in
                 IMDVirtualGroupedRow(isFirst: idx == 0, isLast: idx == findings.count - 1) {
-                    Text(verbatim: "• \(finding)")
-                        .font(.caption).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote("• \(finding)", color: .red)
                 }
             }
         }
@@ -506,13 +486,7 @@ struct IMDWorkspaceView: View {
                     totalCount: store.watchlist.count
                 )
                 if shownWatch.isEmpty {
-                    AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
-                        Text("No saved targets match this filter.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } trailing: {
-                        Button("Clear Filter") { watchQuery = "" }
-                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                    }
+                    IMDEmptyFilterRow(message: "No saved targets match this filter.") { watchQuery = "" }
                 }
             }
         }
@@ -529,7 +503,7 @@ struct IMDWorkspaceView: View {
                             .lineLimit(1).truncationMode(.middle)
                             .textSelection(.enabled).help(entry.value)
                             .environment(\.layoutDirection, .leftToRight)
-                        captionNote("Public watch · 0 keys · 0 local RAM").monospacedDigit()
+                        CaptionNote("Public watch · 0 keys · 0 local RAM").monospacedDigit()
                     }
                 } trailing: {
                     TMFlowLayout(spacing: 6) {
@@ -574,7 +548,7 @@ struct IMDWorkspaceView: View {
                 let extra = unknown.count > 8 ? " +\((unknown.count - 8).formatted()) more" : ""
                 kvRow("Ignored unknown actions", unknown.prefix(8).joined(separator: ", ") + extra)
             }
-            captionNote(
+            CaptionNote(
                 "IMD reports public activity. Cloak does not verify ownership, admission, "
                     + "runtime access, payment or transaction finality."
             )
@@ -630,7 +604,7 @@ struct IMDWorkspaceView: View {
                     .buttonStyle(.cloakProminent).fixedSize().disabled(next == nil)
                 }
             }
-            captionNote(
+            CaptionNote(
                 (!input.isEmpty && next == nil)
                     ? "Enter a seat #, 42-char 0x address, job UUID, or canonical explorer.imd.fun link."
                     : "Public lookups go to api.imd.fun and auto-route without a wallet connection."
@@ -670,7 +644,7 @@ struct IMDWorkspaceView: View {
             }
             if !chatAvailable {
                 AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
-                    captionNote("Chat will open automatically when drafting.")
+                    CaptionNote("Chat will open automatically when drafting.")
                 } trailing: {
                     Button("Open Chat") { AppDelegate.current?.showChat() }
                         .buttonStyle(.link).font(.caption).fixedSize()
@@ -799,13 +773,7 @@ struct IMDWorkspaceView: View {
                         totalCount: sec.rows.count
                     )
                     if filteredRows.isEmpty {
-                        AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
-                            Text("No items match this filter.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        } trailing: {
-                            Button("Clear Filter") { listQueries[sectionKey] = "" }
-                                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                        }
+                        IMDEmptyFilterRow(message: "No items match this filter.") { listQueries[sectionKey] = "" }
                     }
                 }
             }
@@ -828,7 +796,7 @@ struct IMDWorkspaceView: View {
         }
         if let footer = sec.footer {
             IMDVirtualGroupedRow(isFirst: startsCard && !hasMeta && filteredRows.isEmpty, isLast: true) {
-                captionNote(footer)
+                CaptionNote(footer)
             }
         }
     }
@@ -853,10 +821,6 @@ struct IMDWorkspaceView: View {
         return text.replacing(/\b(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\b/) { m in
             imdDate("\(m.1)T\(m.2)Z")?.formatted(date: .abbreviated, time: .shortened) ?? String(m.0)
         }
-    }
-
-    private func captionNote(_ text: String) -> some View {
-        Text(verbatim: text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func iconBanner(_ text: String, systemImage: String, color: Color = .secondary) -> some View {
@@ -929,10 +893,5 @@ struct IMDWorkspaceView: View {
             }
         }
         .padding(.vertical, 2)
-    }
-
-    private func copyToClipboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
     }
 }

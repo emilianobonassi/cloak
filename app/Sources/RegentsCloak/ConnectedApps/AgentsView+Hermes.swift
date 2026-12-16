@@ -368,10 +368,11 @@ extension AgentsView {
 
     private func exportHermesCloudBundle() {
         guard !hermesExportingBundle else { return }
-        let panel = NSOpenPanel()
-        panel.title = "Choose Folder for Scrubbed Hermes Cloud Bundle"
-        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true; panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let parentURL = panel.url else { return }
+        guard let parentURL = CloakFilePanel.pickModal(CloakFilePanel.open(
+            title: "Choose Folder for Scrubbed Hermes Cloud Bundle",
+            directories: true,
+            canCreateDirectories: true
+        )) else { return }
         let stamp = ISO8601DateFormatter().string(from: .now).replacingOccurrences(of: ":", with: "-")
         let outDir = parentURL.appending(path: "hermes-cloud-bundle-\(hermesSelectedProfile)-\(stamp)").path
         let targetProfile = hermesSelectedProfile, homePath = FileManager.default.homeDirectoryForCurrentUser.path

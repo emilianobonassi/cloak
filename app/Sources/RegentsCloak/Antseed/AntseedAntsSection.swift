@@ -87,12 +87,9 @@ struct AntseedAntsSection: View {
             let knownNoRewards = Antseed.hasPositiveUnits(mode.ants?.rewards?.total) == false
             AntseedAdaptiveRow {
                 if knownNoRewards {
-                    Text("No pending rewards to claim.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    CaptionNote("No pending rewards to claim.")
                 } else if knownNoGas {
-                    Text("Add a little ETH on Base for gas before claiming rewards.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote("Add a little ETH on Base for gas before claiming rewards.", color: .orange)
                 }
             } trailing: {
                 HStack(spacing: 8) {
@@ -211,12 +208,7 @@ struct AntseedAntsSection: View {
         let check = mode.activity.first { $0.owner == mode.wallet && $0.id == previewID && $0.action == .withdrawPreview(positions: [position.id]) }
         let reviewed = check?.state == .succeeded && check?.lines.isEmpty == false
         if let check, !check.lines.isEmpty {
-            ScrollView {
-                Text(verbatim: check.lines.joined(separator: "\n")).font(.caption.monospaced())
-                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(previewMaxHeight, 320))
-            .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            AntseedLogBox(lines: check.lines, maxHeight: min(previewMaxHeight, 320))
         }
         if !reviewed {
             Text(check?.state == .running ? "Checking withdrawal…" : "A successful withdrawal check is required. Choose Withdraw to retry.")

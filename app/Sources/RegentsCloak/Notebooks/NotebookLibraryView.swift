@@ -265,8 +265,7 @@ struct NotebookLibraryView: View {
                     port: spec.port,
                     isRunning: true
                 ) else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(authedURL.absoluteString, forType: .string)
+                Clipboard.copy(authedURL.absoluteString)
                 copiedLocalAddress = true
             } label: {
                 Label(copiedLocalAddress ? "Copied" : "Copy Address", systemImage: copiedLocalAddress ? "checkmark" : "doc.on.doc")
@@ -303,45 +302,16 @@ struct NotebookLibraryView: View {
                         .buttonStyle(.cloakPush).controlSize(.small)
                 }
             case .failed(let message):
-                Text(verbatim: message)
-                    .font(.caption).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                TMFlowLayout(spacing: 8) {
-                    Button("Retry Install") {
-                        Task { await store.installNotebookRuntime(autoLaunchDocID: docID) }
-                    }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
-                    .disabled(blockedReason != nil)
-                    copyMarimoButton
-                    if blockedReason != nil {
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
-                            .buttonStyle(.cloakPush).controlSize(.small)
-                    }
-                }
+                CaptionNote(message, color: .red)
+                runtimeInstallButtons(title: "Retry Install", docID: docID, blockedReason: blockedReason)
             case .idle, .installed:
-                Text(verbatim: "Install Cloak's Notebook Runtime once to open this notebook automatically on 127.0.0.1:\(spec.port), or copy the command to install marimo yourself.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let blockedReason {
-                    Text(verbatim: blockedReason)
-                        .font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                TMFlowLayout(spacing: 8) {
-                    Button("Install Runtime Pack") {
-                        Task { await store.installNotebookRuntime(autoLaunchDocID: docID) }
-                    }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
-                    .disabled(blockedReason != nil)
+                CaptionNote(
+                    "Install Cloak's Notebook Runtime once to open this notebook automatically on "
+                        + "127.0.0.1:\(spec.port), or copy the command to install marimo yourself."
+                )
+                if let blockedReason { CaptionNote(blockedReason, color: .orange) }
+                runtimeInstallButtons(title: "Install Runtime Pack", docID: docID, blockedReason: blockedReason)
                     .accessibilityIdentifier("cloak.notebooks.installRuntimeButton")
-
-                    copyMarimoButton
-
-                    if blockedReason != nil {
-                        Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
-                            .buttonStyle(.cloakPush).controlSize(.small)
-                    }
-                }
             }
 
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
@@ -367,10 +337,21 @@ struct NotebookLibraryView: View {
         .accessibilityIdentifier("cloak.notebooks.runtimeSetupCard")
     }
 
+    private func runtimeInstallButtons(title: String, docID: String, blockedReason: String?) -> some View {
+        TMFlowLayout(spacing: 8) {
+            Button(title) { Task { await store.installNotebookRuntime(autoLaunchDocID: docID) } }
+                .buttonStyle(.cloakProminent).controlSize(.small).disabled(blockedReason != nil)
+            copyMarimoButton
+            if blockedReason != nil {
+                Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                    .buttonStyle(.cloakPush).controlSize(.small)
+            }
+        }
+    }
+
     private var copyMarimoButton: some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(store.marimoInstallCommand, forType: .string)
+            Clipboard.copy(store.marimoInstallCommand)
             copiedInstallCommand = true
         } label: {
             Label(

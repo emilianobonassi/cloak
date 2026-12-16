@@ -44,98 +44,7 @@ public enum ZcashSessionStateReducer {
     }
 }
 public actor SandboxedZcashTransport: ZcashEngineTransport {
-    private final class BlockingPipeSession: @unchecked Sendable {
-        let process: Process
-        private let stdinHandle: FileHandle
-        private let stdoutHandle: FileHandle
-        private let wakeReadHandle: FileHandle
-        private let wakeWriteHandle: FileHandle
-        private let tunnel: ShieldedWalletTunnel?
-        private let ioQueue = DispatchQueue(label: "sh.regents.cloak.zcash.transport.io")
-        private let stateLock = NSLock()
-        private var stopped = false
-        private var lineBuffer = Data()
-
-        init(process: Process, stdinHandle: FileHandle, stdoutHandle: FileHandle, wakeReadHandle: FileHandle, wakeWriteHandle: FileHandle, tunnel: ShieldedWalletTunnel?) {
-            self.process = process
-            self.stdinHandle = stdinHandle
-            self.stdoutHandle = stdoutHandle
-            self.wakeReadHandle = wakeReadHandle
-            self.wakeWriteHandle = wakeWriteHandle
-            self.tunnel = tunnel
-        }
-
-        var isRunning: Bool {
-            stateLock.lock(); let active = !stopped; stateLock.unlock()
-            return active && process.isRunning
-        }
-
-        func stop() {
-            stateLock.lock()
-            let alreadyStopped = stopped
-            stopped = true
-            stateLock.unlock()
-            guard !alreadyStopped else { return }
-            try? wakeWriteHandle.write(contentsOf: Data([1]))
-            try? wakeWriteHandle.close()
-            try? stdinHandle.close()
-            tunnel?.stop()
-            if process.isRunning { process.terminate() }
-            ioQueue.async { [self] in
-                Places.zeroize(&self.lineBuffer); self.lineBuffer = Data()
-                try? self.stdoutHandle.close()
-                try? self.wakeReadHandle.close()
-            }
-        }
-
-        func exchangeLine(_ line: Data, completion: @escaping @Sendable (Result<Data, any Error>) -> Void) {
-            ioQueue.async { [self] in
-                var payload = line; payload.append(0x0A); defer { Places.zeroize(&payload) }
-                guard isRunning else { completion(.failure(ZcashWalletError.stopped)); return }
-                do { try stdinHandle.write(contentsOf: payload) } catch { stop(); completion(.failure(ZcashWalletError.stopped)); return }
-                let outFD = stdoutHandle.fileDescriptor
-                let wakeFD = wakeReadHandle.fileDescriptor
-                var readBuf = [UInt8](repeating: 0, count: 16_384)
-                while true {
-                    if let nl = lineBuffer.firstIndex(of: 0x0A) {
-                        let out = Data(lineBuffer[..<nl])
-                        var p = Data(lineBuffer[...nl]); Places.zeroize(&p)
-                        lineBuffer.removeSubrange(...nl)
-                        completion(.success(out))
-                        return
-                    }
-                    guard isRunning else { completion(.failure(ZcashWalletError.stopped)); return }
-                    var pfds = [
-                        pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
-                        pollfd(fd: wakeFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
-                    ]
-                    let pr = Darwin.poll(&pfds, 2, -1)
-                    if pr < 0 {
-                        if errno == EINTR { continue }
-                        stop(); completion(.failure(ZcashWalletError.stopped)); return
-                    }
-                    if pfds[1].revents != 0 || !isRunning {
-                        stop(); completion(.failure(ZcashWalletError.stopped)); return
-                    }
-                    if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                        let n = Darwin.read(outFD, &readBuf, readBuf.count)
-                        if n > 0 {
-                            lineBuffer.append(contentsOf: readBuf[0..<n])
-                            _ = readBuf.withUnsafeMutableBytes { memset($0.baseAddress, 0, n) }
-                            if lineBuffer.count > 4 << 20 {
-                                Places.zeroize(&lineBuffer); lineBuffer = Data()
-                                stop(); completion(.failure(ZcashWalletError.unreadable)); return
-                            }
-                        } else if n == 0 || errno != EINTR {
-                            stop(); completion(.failure(ZcashWalletError.stopped)); return
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private let session: BlockingPipeSession
+    private let pipe: SandboxedLinePipe
     public static func verifyBinaryPin(at url: URL, expectedSHA256: String) throws(ZcashWalletError) {
         let exp = expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard exp.count == 64, exp.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw .pinVerificationFailed("missing or invalid SHA-256 pin") }
@@ -150,40 +59,38 @@ public actor SandboxedZcashTransport: ZcashEngineTransport {
     }
     public init(binaryURL: URL, expectedSHA256: String, tunnel: ShieldedWalletTunnel?, dataDirectory: URL) throws(ZcashWalletError) {
         try Self.verifyBinaryPin(at: binaryURL, expectedSHA256: expectedSHA256)
-        let wakePipe = Pipe()
-        guard fcntl(wakePipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw .cannotStart }
         var env = ["HOME": FileManager.default.homeDirectoryForCurrentUser.path, "CLOAK_ZCASH_DATA_DIR": dataDirectory.path]
         if let tunnel { env["HTTPS_PROXY"] = "http://127.0.0.1:\(tunnel.port)" } else { env["HTTPS_PROXY"] = "http://127.0.0.1:9"; env["HTTP_PROXY"] = "http://127.0.0.1:9" }
-        let spawned: SandboxedWalletProcess.Spawned
-        do { spawned = try SandboxedWalletProcess.spawn(binaryPath: binaryURL.path, policy: Self.sandboxPolicy(tunnelPort: tunnel?.port), env: env) }
-        catch { throw .cannotStart }
-        self.session = BlockingPipeSession(
-            process: spawned.process, stdinHandle: spawned.stdin, stdoutHandle: spawned.stdout,
-            wakeReadHandle: wakePipe.fileHandleForReading, wakeWriteHandle: wakePipe.fileHandleForWriting, tunnel: tunnel)
-    }
-    public var isRunning: Bool { session.isRunning }
-    public func sendLine(_ line: Data) async throws -> Data {
-        let session = self.session
-        guard session.isRunning else { throw ZcashWalletError.stopped }
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                if Task.isCancelled {
-                    session.stop()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                session.exchangeLine(line) { result in
-                    switch result {
-                    case .success(let data): continuation.resume(returning: data)
-                    case .failure(let error): continuation.resume(throwing: Task.isCancelled ? CancellationError() : error)
-                    }
-                }
-            }
-        } onCancel: {
-            session.stop()
+        do {
+            let spawned = try SandboxedWalletProcess.spawn(
+                binaryPath: binaryURL.path,
+                policy: Self.sandboxPolicy(tunnelPort: tunnel?.port),
+                env: env
+            )
+            self.pipe = try SandboxedLinePipe(
+                spawned: spawned,
+                queueLabel: "sh.regents.cloak.zcash.transport.io",
+                maxLineBytes: 4 << 20,
+                onTerminate: { tunnel?.stop() }
+            )
+        } catch {
+            tunnel?.stop()
+            throw .cannotStart
         }
     }
-    public func stop() async { session.stop() }
+    public var isRunning: Bool { get async { await pipe.running } }
+    public func sendLine(_ line: Data) async throws -> Data {
+        do {
+            return try await pipe.exchange(line) { .finished($0) }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch SandboxedLinePipe.PipeError.lineTooLarge {
+            throw ZcashWalletError.unreadable
+        } catch {
+            throw ZcashWalletError.stopped
+        }
+    }
+    public func stop() async { await pipe.stop() }
 }
 public actor ZcashWalletEngine {
     public static let schemaVersion = 1

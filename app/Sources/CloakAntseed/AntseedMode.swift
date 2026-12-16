@@ -886,35 +886,12 @@ public final class AntseedMode {
         guard let root = parts.agentRuntimeDirectory else { return }
         let version: String? = if case .ready(let t) = setup { t.version } else { nil }
         let chosenColonyModel = localModels.first { $0.id == colony.plan.modelID }
-        let runName: (Run) -> String = { run in
-            switch run {
-            case .off: "off"
-            case .starting: "starting"
-            case .on: "on"
-            case .stopping: "stopping"
-            case .outside: "outside"
-            case .failed: "failed"
-            }
-        }
-        let colonyPhaseName: String = switch colony.phase {
-        case .idle: "idle"
-        case .starting: "starting"
-        case .connecting: "connecting"
-        case .waiting: "waiting"
-        case .sharing: "sharing"
-        case .paused: "paused"
-        case .retrying: "retrying"
-        case .stopping: "stopping"
-        case .stopUnconfirmed: "stop_unconfirmed"
-        case .stopped: "stopped"
-        case .failed: "failed"
-        }
         var payload: [String: Any] = [
             "toolInstalled": version != nil,
             "nativeColonyReady": colony.installed,
-            "buyerState": runName(buyer),
-            "sellerState": runName(seller),
-            "colonyPhase": colonyPhaseName,
+            "buyerState": AntseedOperationalHealthDTO.runLabel(buyer),
+            "sellerState": AntseedOperationalHealthDTO.runLabel(seller),
+            "colonyPhase": AntseedOperationalHealthDTO.colonyLabel(colony.phase),
             "availableModelIds": models.map(\.id),
             "localModelCount": localModels.count,
             "colonyPlanReady": colony.plan.problem(model: chosenColonyModel) == nil,

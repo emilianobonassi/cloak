@@ -475,13 +475,7 @@ final class AppSettings {
     struct ExternalLocalSelection: Equatable, Sendable {
         let serverName: String; let baseURL: URL; let modelID: String
         var displayName: String {
-            let stripped = (modelID.split(separator: "/").last.map(String.init) ?? modelID)
-                .replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "_", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stripped.isEmpty { return stripped }
-            let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Unnamed model" : trimmed
+            DiscoveredLocalModel.cleanDisplayName(for: modelID)
         }
     }
     var externalLocalSelection: ExternalLocalSelection? { read(\.externalLocalSelection, Self.externalLocalSelection(in:)) }

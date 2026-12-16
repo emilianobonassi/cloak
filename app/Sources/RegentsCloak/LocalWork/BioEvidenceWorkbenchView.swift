@@ -252,8 +252,7 @@ struct BioEvidenceWorkbenchView: View {
                                 id: item.researchId, title: item.question,
                                 author: item.authorIdentity, citations: item.citations
                             )
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(bib, forType: .string)
+                            Clipboard.copy(bib)
                             store.noticeText = "Copied BibTeX citation for \(item.researchId)."
                         },
                         onSendToChat: openDraft.map { send in
@@ -273,14 +272,7 @@ struct BioEvidenceWorkbenchView: View {
                         isSelected: selectedNode?.id == "ol:\(proj.projectId)",
                         onSelect: { selectedNodeID = "ol:\(proj.projectId)" },
                         onOpenNotebook: {
-                            Task {
-                                await store.analyzeInNotebook(
-                                    title: ScienceUI.nonEmpty(proj.title, "Bio Analysis"),
-                                    summary: proj.hypothesisSummary,
-                                    citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
-                                    onOpenNotebook: openNotebook
-                                )
-                            }
+                            Task { await store.analyzeOpenLabsProject(proj, onOpenNotebook: openNotebook) }
                         },
                         onExternalURL: onExternalURL
                     )
@@ -387,8 +379,7 @@ struct BioEvidenceWorkbenchView: View {
                         }.buttonStyle(.cloakProminent).controlSize(.small)
                         Button("Copy BibTeX") {
                             let bib = ScienceUI.bibtexEntry(id: node.id, title: node.label, author: "Cloak Literature Evidence", citations: node.citations)
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(bib, forType: .string)
+                            Clipboard.copy(bib)
                             store.noticeText = "Copied BibTeX citation."
                         }.buttonStyle(.cloakPush).controlSize(.small)
                         if let url = node.browserURL {

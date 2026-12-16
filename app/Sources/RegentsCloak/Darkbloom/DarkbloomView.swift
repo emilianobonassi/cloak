@@ -62,30 +62,18 @@ struct DarkbloomView: View {
                     }
                     DarkbloomBrandHeader()
                     if (!settings.securityProfile.allowsNetworkServing || settings.offlineSessionEnforced) && !mode.connected {
+                        let pauseText = settings.offlineSessionEnforced
+                            ? "Offline Session turns off Darkbloom Earn until turned off in Settings → General."
+                            : "\(settings.securityProfile.title) turns off Darkbloom Earn. "
+                                + "Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn."
+                        let pauseSymbol = settings.offlineSessionEnforced ? "wifi.slash" : settings.securityProfile.symbol
                         Section {
                             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                                if settings.offlineSessionEnforced {
-                                    Label(
-                                        "Offline Session turns off Darkbloom Earn until turned off in Settings → General.",
-                                        systemImage: "wifi.slash"
-                                    )
-                                    .font(.callout)
-                                    .foregroundStyle(.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                } else {
-                                    Label(
-                                        "\(settings.securityProfile.title) turns off Darkbloom Earn. "
-                                            + "Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.",
-                                        systemImage: settings.securityProfile.symbol
-                                    )
-                                    .font(.callout)
-                                    .foregroundStyle(.orange)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                }
+                                Label(pauseText, systemImage: pauseSymbol)
+                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                             } trailing: {
                                 Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
-                                    .controlSize(.small)
-                                    .fixedSize()
+                                    .controlSize(.small).fixedSize()
                             }
                         }
                     }
@@ -366,21 +354,27 @@ private struct DarkbloomSetupSection: View {
             if let progress = mode.installProgress {
                 installProgressDetail(progress)
             } else if case .notSetUp = mode.state {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(networkServingAllowed
-                         ? "Install with one click above (SHA-256 + Apple Developer ID SLDQ2GJ6TL verified, zero shell scripts), or download manually from darkbloom.dev."
-                         : "Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
-                }
+                setupDownloadFooter(
+                    networkServingAllowed
+                        ? "Install with one click above (SHA-256 + Apple Developer ID SLDQ2GJ6TL verified, "
+                            + "zero shell scripts), or download manually from darkbloom.dev."
+                        : "Install the Apple-signed Darkbloom app manually, then click Check Again. "
+                            + "Cloak verifies team SLDQ2GJ6TL before connecting."
+                )
             } else if case .needsUpdate(let version) = mode.state {
                 let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; update with one click above, run `darkbloom update` in Terminal, or download manually.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
-                }
+                setupDownloadFooter(
+                    "\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; "
+                        + "update with one click above, run `darkbloom update` in Terminal, or download manually."
+                )
             }
+        }
+    }
+
+    private func setupDownloadFooter(_ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CaptionNote(note)
+            DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
         }
     }
 
@@ -407,31 +401,25 @@ private struct DarkbloomSetupSection: View {
                 } else {
                     ProgressView().controlSize(.small)
                 }
-                Text("Downloading signed Darkbloom bundle from darkbloom.dev…")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                CaptionNote("Downloading signed Darkbloom bundle from darkbloom.dev…")
             case .checking:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Fetching latest Darkbloom release manifest…")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
+                spinnerProgressRow("Fetching latest Darkbloom release manifest…")
             case .verifying:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Verifying SHA-256 digests and Apple Developer ID SLDQ2GJ6TL…")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
+                spinnerProgressRow("Verifying SHA-256 digests and Apple Developer ID SLDQ2GJ6TL…")
             case .staging:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Staging verified Darkbloom.app into ~/.darkbloom…")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
+                spinnerProgressRow("Staging verified Darkbloom.app into ~/.darkbloom…")
             case .installed(let v):
                 Label("Installed verified Darkbloom \(v). Connecting…", systemImage: "checkmark.circle.fill")
                     .font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 2)
+    }
+
+    private func spinnerProgressRow(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            CaptionNote(text)
+        }
     }
 }
 

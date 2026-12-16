@@ -419,8 +419,7 @@ struct StagedDecisionModelRow: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(copiedCommand ? "Copied" : "Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(vllmCommand, forType: .string)
+                    Clipboard.copy(vllmCommand)
                     copiedCommand = true
                     copyResetTask?.cancel()
                     copyResetTask = Task {

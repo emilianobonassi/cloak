@@ -35,47 +35,23 @@ struct BioWorkspaceView: View {
         self._store = State(initialValue: BioStore(settings: settings, supervisor: supervisor))
     }
 
-    private var activeSnap: ScienceWorkspaceSnapshotDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakTuple?.0 { return mock }
-        #endif
-        return store.snap
-    }
-
-    private var activeLabFiles: [LabFileEntryDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakTuple?.1 { return mock }
-        #endif
-        return store.labFiles
-    }
-
-    private var activeLabRoles: [LabRoleAssignmentDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.roles { return mock }
-        #endif
-        return store.labRoles
-    }
-
-    private var activeLabProvenance: [LabProvenanceRecordDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.provenance { return mock }
-        #endif
-        return store.labProvenance
-    }
-
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private var activeSnap: ScienceWorkspaceSnapshotDTO? { BreakUIStore.shared.bioBreakTuple?.0 ?? store.snap }
+    private var activeLabFiles: [LabFileEntryDTO] { BreakUIStore.shared.bioBreakTuple?.1 ?? store.labFiles }
+    private var activeLabRoles: [LabRoleAssignmentDTO] { BreakUIStore.shared.bioBreakExtras?.roles ?? store.labRoles }
+    private var activeLabProvenance: [LabProvenanceRecordDTO] { BreakUIStore.shared.bioBreakExtras?.provenance ?? store.labProvenance }
     private var activeResearchPreview: BioResearchPreviewResponseDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.researchPreview { return mock }
-        #endif
-        return store.researchPreview
+        BreakUIStore.shared.bioBreakExtras?.researchPreview ?? store.researchPreview
     }
-
-    private var activeStagedPayload: StagedSciencePayloadDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.stagedPayload { return mock }
-        #endif
-        return store.stagedPayload
-    }
+    private var activeStagedPayload: StagedSciencePayloadDTO? { BreakUIStore.shared.bioBreakExtras?.stagedPayload ?? store.stagedPayload }
+    #else
+    private var activeSnap: ScienceWorkspaceSnapshotDTO? { store.snap }
+    private var activeLabFiles: [LabFileEntryDTO] { store.labFiles }
+    private var activeLabRoles: [LabRoleAssignmentDTO] { store.labRoles }
+    private var activeLabProvenance: [LabProvenanceRecordDTO] { store.labProvenance }
+    private var activeResearchPreview: BioResearchPreviewResponseDTO? { store.researchPreview }
+    private var activeStagedPayload: StagedSciencePayloadDTO? { store.stagedPayload }
+    #endif
 
     var body: some View {
         @Bindable var store = store
@@ -236,14 +212,7 @@ struct BioWorkspaceView: View {
                             settings: settings,
                             isBusy: store.isBusy,
                             onAnalyze: {
-                                Task {
-                                    await store.analyzeInNotebook(
-                                        title: ScienceUI.nonEmpty(proj.title, "Bio Analysis"),
-                                        summary: proj.hypothesisSummary,
-                                        citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
-                                        onOpenNotebook: openNotebook
-                                    )
-                                }
+                                Task { await store.analyzeOpenLabsProject(proj, onOpenNotebook: openNotebook) }
                             },
                             onExternalURL: onExternalURL
                         )
@@ -298,6 +267,12 @@ struct BioWorkspaceView: View {
     }
 
     @ViewBuilder
+    private func opActionButton(_ title: String, prominent: Bool = false, _ work: @escaping () async -> Void) -> some View {
+        let btn = Button(title) { Task { await work() } }.controlSize(.small).fixedSize().disabled(store.isBusy)
+        if prominent { btn.buttonStyle(.cloakProminent) } else { btn.buttonStyle(.cloakPush) }
+    }
+
+    @ViewBuilder
     private func operationSettingsRow(_ op: ScienceOperationDTO) -> some View {
         let isLegalHandoff = op.privacyProfile == "legal" || op.kind == "moleculeTokenizationProposal"
         let isOpenLabsApproved = op.phase == "approved" && op.kind == "stageOpenLabsPost"
@@ -315,36 +290,24 @@ struct BioWorkspaceView: View {
                     .foregroundStyle(op.phase == "prepared" || op.phase == "reconciling" ? Color.orange : .secondary)
                 if op.phase == "prepared" && isLegalHandoff {
                     if let url = URL(string: "https://app.molecule.xyz") {
-                        AppleBlueLink(title: "Open Molecule", external: true) { onExternalURL(url) }
-                            .font(.caption)
+                        AppleBlueLink(title: "Open Molecule", external: true) { onExternalURL(url) }.font(.caption)
                     }
-                    Button("Dismiss") { Task { await store.cancelOperation(opID: op.opId) } }
-                        .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                        .disabled(store.isBusy)
+                    opActionButton("Dismiss") { await store.cancelOperation(opID: op.opId) }
                 } else {
                     if op.phase == "prepared" {
-                        Button("Approve") { Task { await store.approveOperation(op) } }
-                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                            .disabled(store.isBusy)
+                        opActionButton("Approve", prominent: true) { await store.approveOperation(op) }
                     }
                     if isOpenLabsApproved {
                         if let url = URL(string: "https://openlabs.bio") {
-                            AppleBlueLink(title: "Open OpenLabs", external: true) { onExternalURL(url) }
-                                .font(.caption)
+                            AppleBlueLink(title: "Open OpenLabs", external: true) { onExternalURL(url) }.font(.caption)
                         }
-                        Button("Mark Posted") { Task { await store.reconcileOperation(op, remoteCompleted: true) } }
-                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                            .disabled(store.isBusy)
+                        opActionButton("Mark Posted", prominent: true) { await store.reconcileOperation(op, remoteCompleted: true) }
                     }
                     if op.phase == "reconciling" || op.phase == "challengeRequested" {
-                        Button("Mark Failed") { Task { await store.reconcileOperation(op, remoteCompleted: false) } }
-                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                            .disabled(store.isBusy)
+                        opActionButton("Mark Failed") { await store.reconcileOperation(op, remoteCompleted: false) }
                     }
-                    if op.phase == "prepared" || op.phase == "approved" || op.phase == "reconciling" || op.phase == "challengeRequested" {
-                        Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
-                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                            .disabled(store.isBusy)
+                    if ["prepared", "approved", "reconciling", "challengeRequested"].contains(op.phase) {
+                        opActionButton("Cancel") { await store.cancelOperation(opID: op.opId) }
                     }
                 }
             }
@@ -412,8 +375,7 @@ struct BioWorkspaceView: View {
                         .disabled(!draft.readyForReview || store.isBusy)
                     if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
                         AppleBlueLink(title: "Copy & Open OpenLabs", external: true) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(draft.disclosure?.exactPreview ?? draft.body, forType: .string)
+                            Clipboard.copy(draft.disclosure?.exactPreview ?? draft.body)
                             store.noticeText = "Copied OpenLabs draft to clipboard."
                             onExternalURL(url)
                         }
@@ -463,8 +425,7 @@ struct BioWorkspaceView: View {
                                 .font(.caption)
                             }
                             Button(copiedRuntimeSetup ? "Copied" : "Copy Setup") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(setupCmd, forType: .string)
+                                Clipboard.copy(setupCmd)
                                 copiedRuntimeSetup = true
                             }
                             .buttonStyle(.cloakPush).controlSize(.small)

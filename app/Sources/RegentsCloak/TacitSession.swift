@@ -354,10 +354,8 @@ final class TacitPreviewSession {
                     if !self.isClearnetAllowed {
                         self.proverPoolMiningOptIn = false
                         if self.activeWorkerUsesClearnet {
-                            let kind = self.activeWorkerKind ?? .prover
-                            self.stopManagedWorker(resetState: false)
-                            self.managedWorkerState = .pausedByQoS(
-                                kind: kind,
+                            self.pauseWorker(
+                                self.activeWorkerKind ?? .prover,
                                 reason: "Stopped because Anon only (Tor-only) forbids direct clearnet egress."
                             )
                         }
@@ -489,76 +487,119 @@ final class TacitPreviewSession {
 
     // MARK: - Live STARFISH V2 Tor Reader
 
-    func refreshLiveStatus() {
-        guard !isNetworkBlocked else {
-            cancelLiveRefresh()
-            liveState = .failed(
-                "On-chain Tor reads are paused while Local only / Offline mode is active."
-            )
-            return
-        }
-        cancelLiveRefresh()
-        liveRunID &+= 1
-        let runID = liveRunID
-        let reqID = "starfish-live-\(UUID().uuidString)"
-        activeLiveRequestID = reqID
+    private struct TorPolicyReq: Encodable, Sendable {
+        let securityProfile: SecurityProfile
+        let offlineSessionEnforced: Bool
+        let torSocksProxy: String
+        let account: String?
+        let requestId: String
+    }
+
+    private func startTorTrackedOp<R: Decodable & Sendable>(
+        op: String,
+        reqPrefix: String,
+        account: String? = nil,
+        runIDKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, UInt64>,
+        taskKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, Task<Void, Never>?>,
+        reqIDKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, String?>,
+        setBootstrapping: @escaping @MainActor (TacitPreviewSession) -> Void,
+        setActive: @escaping @MainActor (TacitPreviewSession) -> Void,
+        setSuccess: @escaping @MainActor (TacitPreviewSession, R) -> Void,
+        setIdle: @escaping @MainActor (TacitPreviewSession) -> Void,
+        setFailed: @escaping @MainActor (TacitPreviewSession, String) -> Void
+    ) {
+        self[keyPath: runIDKeyPath] &+= 1
+        let runID = self[keyPath: runIDKeyPath]
+        let reqID = "\(reqPrefix)-\(UUID().uuidString)"
+        self[keyPath: reqIDKeyPath] = reqID
         let profile = AppSettings.standard.effectiveSecurityProfile
         let offline = AppSettings.standard.offlineSessionEnforced
-        liveState = torLauncher.isRunning ? .loading : .bootstrappingTor
+        if torLauncher.isRunning { setActive(self) } else { setBootstrapping(self) }
 
-        struct LiveReq: Encodable, Sendable {
-            let securityProfile: SecurityProfile
-            let offlineSessionEnforced: Bool
-            let torSocksProxy: String
-            let requestId: String
-        }
-        liveTask = Task { [weak self] in
+        self[keyPath: taskKeyPath] = Task { [weak self] in
             guard let self else { return }
             do {
-                let snap: StarfishLiveSnapshotDTO = try await self.runTorFFI(
-                    op: "starfish.live_status",
-                    stillValid: { [weak self] in self?.liveRunID == runID },
+                let result: R = try await self.runTorFFI(
+                    op: op,
+                    stillValid: { [weak self] in self?[keyPath: runIDKeyPath] == runID },
                     onBootstrapping: { [weak self] in
-                        if self?.liveRunID == runID { self?.liveState = .bootstrappingTor }
+                        if let self, self[keyPath: runIDKeyPath] == runID { setBootstrapping(self) }
                     },
                     onConnected: { [weak self] in
-                        if self?.liveRunID == runID { self?.liveState = .loading }
+                        if let self, self[keyPath: runIDKeyPath] == runID { setActive(self) }
                     },
                     makeParams: { sock in
-                        LiveReq(
+                        TorPolicyReq(
                             securityProfile: profile,
                             offlineSessionEnforced: offline,
                             torSocksProxy: sock,
+                            account: account,
                             requestId: reqID
                         )
                     }
                 )
-                guard self.liveRunID == runID, !Task.isCancelled else { return }
-                self.activeLiveRequestID = nil
-                self.liveState = .loaded(snap)
+                guard self[keyPath: runIDKeyPath] == runID, !Task.isCancelled else { return }
+                self[keyPath: reqIDKeyPath] = nil
+                setSuccess(self, result)
             } catch is CancellationError {
-                if self.liveRunID == runID {
-                    self.activeLiveRequestID = nil
-                    self.liveState = .idle
+                if self[keyPath: runIDKeyPath] == runID {
+                    self[keyPath: reqIDKeyPath] = nil
+                    setIdle(self)
                 }
             } catch {
-                if self.liveRunID == runID, !Task.isCancelled {
-                    self.activeLiveRequestID = nil
-                    self.liveState = .failed(error.localizedDescription)
+                if self[keyPath: runIDKeyPath] == runID, !Task.isCancelled {
+                    self[keyPath: reqIDKeyPath] = nil
+                    setFailed(self, error.localizedDescription)
                 }
             }
         }
     }
 
-    func cancelLiveRefresh() {
-        liveRunID &+= 1
-        liveTask?.cancel()
-        liveTask = nil
-        if let reqID = activeLiveRequestID {
-            activeLiveRequestID = nil
+    private func cancelTrackedTorOp(
+        runIDKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, UInt64>,
+        taskKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, Task<Void, Never>?>,
+        reqIDKeyPath: ReferenceWritableKeyPath<TacitPreviewSession, String?>,
+        resetIfBusy: () -> Void
+    ) {
+        self[keyPath: runIDKeyPath] &+= 1
+        self[keyPath: taskKeyPath]?.cancel()
+        self[keyPath: taskKeyPath] = nil
+        if let reqID = self[keyPath: reqIDKeyPath] {
+            self[keyPath: reqIDKeyPath] = nil
             fireRustCancel(requestId: reqID)
         }
-        if liveState.isBusy { liveState = .idle }
+        resetIfBusy()
+    }
+
+    func refreshLiveStatus() {
+        guard !isNetworkBlocked else {
+            cancelLiveRefresh()
+            liveState = .failed("On-chain Tor reads are paused while Local only / Offline mode is active.")
+            return
+        }
+        cancelLiveRefresh()
+        startTorTrackedOp(
+            op: "starfish.live_status",
+            reqPrefix: "starfish-live",
+            runIDKeyPath: \.liveRunID,
+            taskKeyPath: \.liveTask,
+            reqIDKeyPath: \.activeLiveRequestID,
+            setBootstrapping: { $0.liveState = .bootstrappingTor },
+            setActive: { $0.liveState = .loading },
+            setSuccess: { $0.liveState = .loaded($1) },
+            setIdle: { $0.liveState = .idle },
+            setFailed: { $0.liveState = .failed($1) }
+        )
+    }
+
+    func cancelLiveRefresh() {
+        cancelTrackedTorOp(
+            runIDKeyPath: \.liveRunID,
+            taskKeyPath: \.liveTask,
+            reqIDKeyPath: \.activeLiveRequestID
+        ) {
+            if liveState.isBusy { liveState = .idle }
+        }
     }
 
     // MARK: - 4-Chain ERC-8810 PQ Coverage Inspector
@@ -573,82 +614,38 @@ final class TacitPreviewSession {
         let cleaned = pqAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard EthereumAddressValidator.isValidAddress(cleaned, allowZero: false) else {
             cancelPQCoverageCheck()
-            pqCoverageState = .failed(
-                "Enter a valid 42-character EIP-55 Ethereum address (non-zero)."
-            )
+            pqCoverageState = .failed("Enter a valid 42-character EIP-55 Ethereum address (non-zero).")
             return
         }
         guard !isNetworkBlocked else {
             cancelPQCoverageCheck()
-            pqCoverageState = .failed(
-                "4-chain ERC-8810 Tor reads are paused while Local only / Offline mode is active."
-            )
+            pqCoverageState = .failed("4-chain ERC-8810 Tor reads are paused while Local only / Offline mode is active.")
             return
         }
         cancelPQCoverageCheck()
-        pqRunID &+= 1
-        let runID = pqRunID
-        let reqID = "starfish-pq-\(UUID().uuidString)"
-        activePQRequestID = reqID
-        let profile = AppSettings.standard.effectiveSecurityProfile
-        let offline = AppSettings.standard.offlineSessionEnforced
-        pqCoverageState = torLauncher.isRunning ? .checking : .bootstrappingTor
-
-        struct PQReq: Encodable, Sendable {
-            let securityProfile: SecurityProfile
-            let offlineSessionEnforced: Bool
-            let torSocksProxy: String
-            let account: String
-            let requestId: String
-        }
-        pqTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let report: PQCoverageReportDTO = try await self.runTorFFI(
-                    op: "starfish.pq_coverage",
-                    stillValid: { [weak self] in self?.pqRunID == runID },
-                    onBootstrapping: { [weak self] in
-                        if self?.pqRunID == runID { self?.pqCoverageState = .bootstrappingTor }
-                    },
-                    onConnected: { [weak self] in
-                        if self?.pqRunID == runID { self?.pqCoverageState = .checking }
-                    },
-                    makeParams: { sock in
-                        PQReq(
-                            securityProfile: profile,
-                            offlineSessionEnforced: offline,
-                            torSocksProxy: sock,
-                            account: cleaned,
-                            requestId: reqID
-                        )
-                    }
-                )
-                guard self.pqRunID == runID, !Task.isCancelled else { return }
-                self.activePQRequestID = nil
-                self.pqCoverageState = .checked(report)
-            } catch is CancellationError {
-                if self.pqRunID == runID {
-                    self.activePQRequestID = nil
-                    self.pqCoverageState = .idle
-                }
-            } catch {
-                if self.pqRunID == runID, !Task.isCancelled {
-                    self.activePQRequestID = nil
-                    self.pqCoverageState = .failed(error.localizedDescription)
-                }
-            }
-        }
+        startTorTrackedOp(
+            op: "starfish.pq_coverage",
+            reqPrefix: "starfish-pq",
+            account: cleaned,
+            runIDKeyPath: \.pqRunID,
+            taskKeyPath: \.pqTask,
+            reqIDKeyPath: \.activePQRequestID,
+            setBootstrapping: { $0.pqCoverageState = .bootstrappingTor },
+            setActive: { $0.pqCoverageState = .checking },
+            setSuccess: { $0.pqCoverageState = .checked($1) },
+            setIdle: { $0.pqCoverageState = .idle },
+            setFailed: { $0.pqCoverageState = .failed($1) }
+        )
     }
 
     func cancelPQCoverageCheck() {
-        pqRunID &+= 1
-        pqTask?.cancel()
-        pqTask = nil
-        if let reqID = activePQRequestID {
-            activePQRequestID = nil
-            fireRustCancel(requestId: reqID)
+        cancelTrackedTorOp(
+            runIDKeyPath: \.pqRunID,
+            taskKeyPath: \.pqTask,
+            reqIDKeyPath: \.activePQRequestID
+        ) {
+            if pqCoverageState.isBusy { pqCoverageState = .idle }
         }
-        if pqCoverageState.isBusy { pqCoverageState = .idle }
     }
 
     // MARK: - Offline Archive Verifier & Native macOS File I/O
@@ -673,12 +670,11 @@ final class TacitPreviewSession {
 
     func openArchiveFromDisk() {
         guard !modalPanelOpen else { return }
-        let panel = NSOpenPanel()
-        panel.title = "Open Public STARFISH Archive"
-        panel.message = "Select a local STARFISH JSON archive (up to 1 MiB). Symlinks are rejected."
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.json, .plainText]
+        let panel = CloakFilePanel.open(
+            title: "Open Public STARFISH Archive",
+            message: "Select a local STARFISH JSON archive (up to 1 MiB). Symlinks are rejected.",
+            types: [.json, .plainText]
+        )
 
         let openGen = teardownGen
         Task { @MainActor [weak self] in
@@ -690,15 +686,9 @@ final class TacitPreviewSession {
             self.archiveState = .verifying
             self.archiveStatusMessage = nil
             self.archiveTask = Task { [weak self] in
-                let loaded: Result<String, TacitBinaryError> = await Task.detached(
-                    priority: .userInitiated
-                ) {
-                    do throws(TacitBinaryError) {
-                        return .success(try TacitSafeFileIO.readArchiveFile(at: url))
-                    } catch {
-                        return .failure(error)
-                    }
-                }.value
+                let loaded = await Self.runDetachedBinary {
+                    try TacitSafeFileIO.readArchiveFile(at: url)
+                }
                 guard let self, self.archiveRunID == runID, !Task.isCancelled else { return }
                 switch loaded {
                 case .success(let text):
@@ -732,11 +722,11 @@ final class TacitPreviewSession {
                 totals: move.totals
             )
         }
-        let panel = NSSavePanel()
-        panel.title = "Export Verified STARFISH Bookmarks"
-        panel.nameFieldStringValue = "starfish-bookmarks.\(format.rawValue)"
-        panel.allowedContentTypes = format == .json ? [.json] : [.plainText]
-        panel.canCreateDirectories = true
+        let panel = CloakFilePanel.save(
+            title: "Export Verified STARFISH Bookmarks",
+            name: "starfish-bookmarks.\(format.rawValue)",
+            types: format == .json ? [.json] : [.plainText]
+        )
 
         let snapshotRunID = archiveRunID
         Task { @MainActor [weak self] in
@@ -961,12 +951,7 @@ final class TacitPreviewSession {
         onVerified: @escaping @MainActor (TacitVerifiedBinary) -> Void
     ) {
         guard !modalPanelOpen, !managedWorkerState.isBusy else { return }
-        let panel = NSOpenPanel()
-        panel.title = title
-        panel.message = message
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        if !types.isEmpty { panel.allowedContentTypes = types }
+        let panel = CloakFilePanel.open(title: title, message: message, types: types)
 
         let openGen = teardownGen
         Task { @MainActor [weak self] in
@@ -977,15 +962,9 @@ final class TacitPreviewSession {
             self.workerTask?.cancel()
             self.managedWorkerState = .verifyingBinary(kind)
             self.workerTask = Task { [weak self] in
-                let outcome: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
-                    priority: .userInitiated
-                ) {
-                    do throws(TacitBinaryError) {
-                        return .success(try verify(url))
-                    } catch {
-                        return .failure(error)
-                    }
-                }.value
+                let outcome = await Self.runDetachedBinary {
+                    try verify(url)
+                }
                 guard let self, self.workerRunID == runID, !Task.isCancelled else { return }
                 switch outcome {
                 case .success(let verified):
@@ -1175,22 +1154,14 @@ final class TacitPreviewSession {
 
         workerTask = Task { [weak self] in
             guard let self else { return }
-            let recheck: Result<TacitVerifiedBinary, TacitBinaryError> = await Task.detached(
-                priority: .userInitiated
-            ) {
-                do throws(TacitBinaryError) {
-                    return .success(
-                        try TacitBinaryVerifier.verifyDirectBinary(
-                            at: URL(filePath: binary.executablePath),
-                            kind: binary.kind,
-                            expectedSha256Hex: binary.sha256Hex,
-                            officialPin: binary.verifiedAgainstOfficialPin
-                        )
-                    )
-                } catch {
-                    return .failure(error)
-                }
-            }.value
+            let recheck = await Self.runDetachedBinary {
+                try TacitBinaryVerifier.verifyDirectBinary(
+                    at: URL(filePath: binary.executablePath),
+                    kind: binary.kind,
+                    expectedSha256Hex: binary.sha256Hex,
+                    officialPin: binary.verifiedAgainstOfficialPin
+                )
+            }
 
             guard self.workerRunID == runID, !Task.isCancelled else { return }
             if self.isNetworkBlocked || (usesClearnet && !self.isClearnetAllowed) {
@@ -1291,29 +1262,33 @@ final class TacitPreviewSession {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.workerRunID == runID else { return }
                 if self.isNetworkBlocked {
-                    self.stopManagedWorker(resetState: false)
-                    self.managedWorkerState = .pausedByQoS(
-                        kind: kind,
-                        reason: "Stopped because Local only / Offline mode became active."
-                    )
+                    self.pauseWorker(kind, reason: "Stopped because Local only / Offline mode became active.")
                     return
                 }
                 if usesClearnet && !self.isClearnetAllowed {
-                    self.stopManagedWorker(resetState: false)
-                    self.managedWorkerState = .pausedByQoS(
-                        kind: kind,
-                        reason: "Stopped because Anon only (Tor-only) forbids direct clearnet egress."
-                    )
+                    self.pauseWorker(kind, reason: "Stopped because Anon only (Tor-only) forbids direct clearnet egress.")
                     return
                 }
                 if let pause = self.currentQoSPauseReason() {
-                    self.stopManagedWorker(resetState: false)
-                    self.refreshPreFlight()
-                    self.managedWorkerState = .pausedByQoS(kind: kind, reason: pause)
+                    self.pauseWorker(kind, reason: pause, refreshPreFlight: true)
                     return
                 }
             }
         }
+    }
+
+    private func pauseWorker(_ kind: TacitManagedWorkerKind, reason: String, refreshPreFlight: Bool = false) {
+        stopManagedWorker(resetState: false)
+        if refreshPreFlight { self.refreshPreFlight() }
+        managedWorkerState = .pausedByQoS(kind: kind, reason: reason)
+    }
+
+    private static func runDetachedBinary<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async -> Result<T, any Error> {
+        await Task.detached(priority: .userInitiated) {
+            Result { try work() }
+        }.value
     }
 
     private func acquireSleepGuard(reason: String) {

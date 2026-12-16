@@ -6,103 +6,22 @@ struct TacitWorkspaceView: View {
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var breakUI = BreakUIStore.shared
     private var activeFixture: TacitBreakUIFixture? { breakUI.tacitFixture }
-    private var effectiveLiveState: TacitPreviewSession.LiveStatusState {
-        guard let fixture = activeFixture else { return session.liveState }
-        return fixture.liveSnapshot.map { .loaded($0) } ?? .idle
-    }
-    private var effectivePQCoverageState: TacitPreviewSession.PQCoverageState {
-        guard let fixture = activeFixture else { return session.pqCoverageState }
-        return fixture.pqCoverage.map { .checked($0) } ?? .idle
-    }
-    private var effectiveVanityState: TacitPreviewSession.VanityMinerState {
-        guard let fixture = activeFixture else { return session.vanityState }
-        return fixture.vanityResult.map {
-            .stopped(best: $0, totalIterations: UInt64($0.iterationsRun))
-        } ?? .idle
-    }
-    private var effectiveArchiveState: TacitPreviewSession.ArchiveState {
-        guard let fixture = activeFixture else { return session.archiveState }
-        guard let report = fixture.report else { return .idle }
-        let copies = max(1, fixture.moveRepeat ?? 1)
-        guard copies > 1, let seed = report.moves.first else { return .verified(report) }
-        let expanded = (0..<copies).map { index in
-            StarfishMoveDTO(
-                block: seed.block + index,
-                position: index,
-                bookmark: "STARFISH V2 | \(report.chainId) | \(seed.block + index) | \(index) | 0x"
-                    + String(repeating: "cd", count: 32),
-                destination: seed.destination,
-                item: "0x" + String(format: "%064x", index + 1),
-                totals: seed.totals
-            )
-        }
-        return .verified(
-            StarfishArchiveReportDTO(
-                example: report.example,
-                chainId: report.chainId,
-                blockCount: report.blockCount,
-                moves: expanded
-            )
-        )
-    }
-    private var effectiveProverState: TacitPreviewSession.ProverState {
-        guard let fixture = activeFixture else { return session.proverState }
-        guard let status = fixture.proverStatus else { return .unchecked }
-        return fixture.proverHealthy == true ? .healthy(status) : .unavailable(status)
-    }
-    private var effectivePreFlight: TacitCeremonyPreFlight {
-        activeFixture?.preFlight ?? session.preFlight
-    }
-    private var effectiveRegistry: TacitRegistrySnapshotDTO? {
-        activeFixture != nil ? activeFixture?.registry : session.registry
-    }
-    private var effectivePayDraft: TacitPayDraft? {
-        guard let fixture = activeFixture else { return session.payDraft }
-        guard let amount = fixture.payAmount else { return nil }
-        return try? TacitPayDraft.build(
-            asset: fixture.payAsset ?? .eth,
-            amountText: amount,
-            memo: fixture.payMemo ?? ""
-        )
-    }
+    private var effectiveLiveState: TacitPreviewSession.LiveStatusState { activeFixture?.liveState ?? session.liveState }
+    private var effectivePQCoverageState: TacitPreviewSession.PQCoverageState { activeFixture?.pqCoverageState ?? session.pqCoverageState }
+    private var effectiveVanityState: TacitPreviewSession.VanityMinerState { activeFixture?.vanityState ?? session.vanityState }
+    private var effectiveArchiveState: TacitPreviewSession.ArchiveState { activeFixture?.archiveState ?? session.archiveState }
+    private var effectiveProverState: TacitPreviewSession.ProverState { activeFixture?.proverState ?? session.proverState }
+    private var effectivePreFlight: TacitCeremonyPreFlight { activeFixture?.preFlight ?? session.preFlight }
+    private var effectiveRegistry: TacitRegistrySnapshotDTO? { activeFixture != nil ? activeFixture?.registry : session.registry }
+    private var effectivePayDraft: TacitPayDraft? { activeFixture != nil ? activeFixture?.payDraft : session.payDraft }
+    private var effectivePayError: String? { activeFixture != nil ? activeFixture?.payError : session.payError }
     private var effectiveManagedWorkerState: TacitPreviewSession.ManagedWorkerState {
-        guard let fixture = activeFixture else { return session.managedWorkerState }
-        if let kind = fixture.managedWorkerKind, let pid = fixture.managedWorkerPid {
-            return .running(
-                kind: kind,
-                pid: pid,
-                sandboxSummary: fixture.managedWorkerSandboxSummary
-                    ?? "sandbox-exec: loopback localhost:47815 only"
-            )
-        }
-        if let pause = fixture.managedWorkerPauseReason {
-            return .pausedByQoS(kind: fixture.managedWorkerKind ?? .prover, reason: pause)
-        }
-        return .stopped
+        activeFixture?.managedWorkerState ?? session.managedWorkerState
     }
-    private var effectiveWorkerLogLines: [String] {
-        guard let fixture = activeFixture else { return session.workerLogRing.lines }
-        return fixture.workerLogLines ?? []
-    }
-    private var effectivePayError: String? {
-        guard let fixture = activeFixture else { return session.payError }
-        guard let amount = fixture.payAmount else { return nil }
-        do {
-            _ = try TacitPayDraft.build(
-                asset: fixture.payAsset ?? .eth,
-                amountText: amount,
-                memo: fixture.payMemo ?? ""
-            )
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
+    private var effectiveWorkerLogLines: [String] { activeFixture.map { $0.workerLogLines ?? [] } ?? session.workerLogRing.lines }
     #else
     private var effectiveLiveState: TacitPreviewSession.LiveStatusState { session.liveState }
-    private var effectivePQCoverageState: TacitPreviewSession.PQCoverageState {
-        session.pqCoverageState
-    }
+    private var effectivePQCoverageState: TacitPreviewSession.PQCoverageState { session.pqCoverageState }
     private var effectiveVanityState: TacitPreviewSession.VanityMinerState { session.vanityState }
     private var effectiveArchiveState: TacitPreviewSession.ArchiveState { session.archiveState }
     private var effectiveProverState: TacitPreviewSession.ProverState { session.proverState }
@@ -229,13 +148,28 @@ struct TacitWorkspaceView: View {
         }
     }
 
+    private func pill(_ words: String, _ color: Color) -> some View {
+        ShieldedWalletPill(words: words, color: color, flexible: true)
+    }
+
+    private func monoField(
+        _ placeholder: String,
+        text: Binding<String>,
+        disabled: Bool = false,
+        onChange: @escaping () -> Void
+    ) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospaced())
+            .privacySensitive()
+            .disabled(disabled)
+            .onChange(of: text.wrappedValue) { _, _ in onChange() }
+    }
+
     private func progressNote(_ text: String) -> some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
-            Text(verbatim: text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(text)
         }
     }
 
@@ -243,7 +177,7 @@ struct TacitWorkspaceView: View {
         let label = session.torIsRunning
             ? "Testnet Preview · Tor Active"
             : (session.isNetworkBlocked ? "Testnet Preview · Offline Locked" : "Testnet Preview · Tor On-Demand")
-        return ShieldedWalletPill(words: label, color: session.torIsRunning ? .green : .orange, flexible: true)
+        return pill(label, session.torIsRunning ? .green : .orange)
     }
 
     // MARK: - Starfish Tab
@@ -256,131 +190,108 @@ struct TacitWorkspaceView: View {
             } trailing: {
                 liveStatusBadge
             }
-                Text(
-                    "Reads TacitBlocksV2 and TacitSeatsV2 directly over Cloak's isolated Tor "
-                        + "SOCKS5 transport on demand (zero background polling, zero clearnet fallback)."
+            CaptionNote(
+                "Reads TacitBlocksV2 and TacitSeatsV2 directly over Cloak's isolated Tor "
+                    + "SOCKS5 transport on demand (zero background polling, zero clearnet fallback)."
+            )
+
+            if session.isNetworkBlocked {
+                CaptionNote(
+                    "Paused by Local only / Offline mode. Switch Security Profile to "
+                        + "Anon only (Tor) or All modes in Cloak settings to fetch live state over Tor.",
+                    font: .caption2,
+                    color: .orange
                 )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if session.isNetworkBlocked {
-                    Text(
-                        "Paused by Local only / Offline mode. Switch Security Profile to "
-                            + "Anon only (Tor) or All modes in Cloak settings to fetch live state over Tor."
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-
-                switch effectiveLiveState {
-                case .idle:
-                    staticStarfishSummary
-                case .bootstrappingTor:
-                    progressNote("Bootstrapping isolated Tor circuit for Ethereum RPC…")
-                case .loading:
-                    progressNote("Querying TacitBlocksV2 & TacitSeatsV2 via Tor…")
-                case .failed(let message):
-                    ShieldedWalletProblemText(message: message)
-                    staticStarfishSummary
-                case .loaded(let snap):
-                    liveSnapshotView(snap)
-                }
-
-                let notice = effectiveRegistry?.quantumStatusNotice
-                    ?? TacitPreviewSession.fallbackQuantumNotice
-                Text(verbatim: "PQAI Scope (docs/QUANTUM-STATUS.md): \(notice)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } header: {
-                sectionHeaderWithPosture("Starfish V2 · Live On-Chain State (Tor-Only)")
             }
 
-            Section("Offline Successor Migration Archive Verifier") {
-                Text(
-                    "Checks canonical SHA-256 `tacit-v2-list` commitments, state chain, "
-                        + "and `u128` totals completely offline. Does NOT verify SP1 or Ziren ZK proofs."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            switch effectiveLiveState {
+            case .idle:
+                staticStarfishSummary
+            case .bootstrappingTor:
+                progressNote("Bootstrapping isolated Tor circuit for Ethereum RPC…")
+            case .loading:
+                progressNote("Querying TacitBlocksV2 & TacitSeatsV2 via Tor…")
+            case .failed(let message):
+                ShieldedWalletProblemText(message: message)
+                staticStarfishSummary
+            case .loaded(let snap):
+                liveSnapshotView(snap)
+            }
 
-                TextEditor(text: $session.archiveInput)
-                    .font(.system(.caption, design: .monospaced))
-                    .frame(minHeight: 80, maxHeight: 130)
-                    .privacySensitive()
-                    .onChange(of: session.archiveInput) { _, _ in
-                        session.didEditArchiveInput()
-                        visibleMoveLimit = 20
-                    }
+            let notice = effectiveRegistry?.quantumStatusNotice
+                ?? TacitPreviewSession.fallbackQuantumNotice
+            CaptionNote("PQAI Scope (docs/QUANTUM-STATUS.md): \(notice)")
+        } header: {
+            sectionHeaderWithPosture("Starfish V2 · Live On-Chain State (Tor-Only)")
+        }
 
-                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
-                    archiveActionButtons
+        Section("Offline Successor Migration Archive Verifier") {
+            CaptionNote(
+                "Checks canonical SHA-256 `tacit-v2-list` commitments, state chain, "
+                    + "and `u128` totals completely offline. Does NOT verify SP1 or Ziren ZK proofs."
+            )
+
+            TextEditor(text: $session.archiveInput)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 80, maxHeight: 130)
+                .privacySensitive()
+                .onChange(of: session.archiveInput) { _, _ in
+                    session.didEditArchiveInput()
+                    visibleMoveLimit = 20
+                }
+
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                archiveActionButtons
+            } trailing: {
+                archiveSizeIndicator
+            }
+
+            if let statusMsg = session.archiveStatusMessage {
+                CaptionNote(statusMsg)
+            }
+
+            switch effectiveArchiveState {
+            case .idle: EmptyView()
+            case .verifying:
+                progressNote("Verifying archive SHA-256 commitments and state chain offline…")
+            case .failed(let error): ShieldedWalletProblemText(message: error)
+            case .verified(let report): archiveReportView(report)
+            }
+        }
+
+        Section {
+            let contracts = effectiveRegistry?.contracts ?? []
+            if contracts.isEmpty {
+                AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
+                    CaptionNote("Contract registry unavailable in this snapshot.")
                 } trailing: {
-                    archiveSizeIndicator
+                    actionButton("Retry") { session.ensureRegistryLoaded(forceRetry: true) }
                 }
-
-                if let statusMsg = session.archiveStatusMessage {
-                    Text(verbatim: statusMsg)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                switch effectiveArchiveState {
-                case .idle: EmptyView()
-                case .verifying:
-                    progressNote("Verifying archive SHA-256 commitments and state chain offline…")
-                case .failed(let error): ShieldedWalletProblemText(message: error)
-                case .verified(let report): archiveReportView(report)
-                }
-            }
-
-            Section {
-                let contracts = effectiveRegistry?.contracts ?? []
-                if contracts.isEmpty {
-                    AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
-                        Text("Contract registry unavailable in this snapshot.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } trailing: {
-                        actionButton("Retry") { session.ensureRegistryLoaded(forceRetry: true) }
-                    }
-                } else {
-                    DisclosureHeader(
-                        "Verified Ethereum Mainnet \(Self.plural(contracts.count, "Contract"))",
-                        isExpanded: $showContracts,
-                        secondaryTitle: true
-                    )
-                    if showContracts {
-                        ForEach(contracts) { contract in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(verbatim: contract.label)
-                                        .font(.callout.weight(.medium))
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                    ShieldedWalletPill(
-                                        words: contract.category,
-                                        color: .secondary,
-                                        flexible: true
-                                    )
-                                }
-                                ShieldedWalletAddress(address: contract.address, sensitive: false)
-                                Text(verbatim: contract.note)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+            } else {
+                DisclosureHeader(
+                    "Verified Ethereum Mainnet \(Self.plural(contracts.count, "Contract"))",
+                    isExpanded: $showContracts,
+                    secondaryTitle: true
+                )
+                if showContracts {
+                    ForEach(contracts) { contract in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(verbatim: contract.label)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                pill(contract.category, .secondary)
                             }
-                            .padding(.vertical, 2)
+                            ShieldedWalletAddress(address: contract.address, sensitive: false)
+                            CaptionNote(contract.note)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
             }
+        }
     }
 
     private var liveControlButtons: some View {
@@ -402,17 +313,13 @@ struct TacitWorkspaceView: View {
     private var liveStatusBadge: some View {
         switch effectiveLiveState {
         case .loaded(let snap):
-            ShieldedWalletPill(
-                words: "Block #\(snap.height.formatted()) · \(snap.rpcHost)",
-                color: snap.frozen ? .red : (snap.retired ? .orange : .green),
-                flexible: true
+            pill(
+                "Block #\(snap.height.formatted()) · \(snap.rpcHost)",
+                snap.frozen ? .red : (snap.retired ? .orange : .green)
             )
-        case .bootstrappingTor:
-            ShieldedWalletPill(words: "Bootstrapping Tor…", color: .blue, flexible: true)
-        case .loading:
-            ShieldedWalletPill(words: "Tor Circuit Active", color: .blue, flexible: true)
-        case .idle, .failed:
-            ShieldedWalletPill(words: "Not Fetched", color: .secondary, flexible: true)
+        case .bootstrappingTor: pill("Bootstrapping Tor…", .blue)
+        case .loading: pill("Tor Circuit Active", .blue)
+        case .idle, .failed: pill("Not Fetched", .secondary)
         }
     }
 
@@ -422,14 +329,10 @@ struct TacitWorkspaceView: View {
                 .font(.callout.weight(.medium))
                 .fixedSize(horizontal: false, vertical: true)
             TMFlowLayout(spacing: 6) {
-                ShieldedWalletPill(words: "Ziren (Hash / WHIR)", color: .green, flexible: true)
-                ShieldedWalletPill(words: "SP1 (Groth16 BN254)", color: .blue, flexible: true)
+                pill("Ziren (Hash / WHIR)", .green)
+                pill("SP1 (Groth16 BN254)", .blue)
                 ForEach(TacitAsset.allCases) { asset in
-                    ShieldedWalletPill(
-                        words: "\(asset.rawValue) \(asset.alphaCapLabel)",
-                        color: .secondary,
-                        flexible: true
-                    )
+                    pill("\(asset.rawValue) \(asset.alphaCapLabel)", .secondary)
                 }
             }
         }
@@ -467,37 +370,19 @@ struct TacitWorkspaceView: View {
         }
 
         TMFlowLayout(spacing: 6) {
-            ShieldedWalletPill(
-                words: snap.zirenActive ? "Ziren Active" : "Ziren Dropped",
-                color: snap.zirenActive ? .green : .red,
-                flexible: true
+            pill(snap.zirenActive ? "Ziren Active" : "Ziren Dropped", snap.zirenActive ? .green : .red)
+            pill(snap.sp1Active ? "SP1 Active" : "SP1 Shed", snap.sp1Active ? .blue : .orange)
+            pill("Queue \(snap.pendingQueue.formatted()) pending", snap.backlogged ? .orange : .secondary)
+            pill(
+                "Epoch \(snap.seatsEpoch.formatted()) · \(snap.stakedSeats.formatted())/\(snap.totalDrawSeats.formatted()) seats",
+                .secondary
             )
-            ShieldedWalletPill(
-                words: snap.sp1Active ? "SP1 Active" : "SP1 Shed",
-                color: snap.sp1Active ? .blue : .orange,
-                flexible: true
-            )
-            ShieldedWalletPill(
-                words: "Queue \(snap.pendingQueue.formatted()) pending",
-                color: snap.backlogged ? .orange : .secondary,
-                flexible: true
-            )
-            ShieldedWalletPill(
-                words: "Epoch \(snap.seatsEpoch.formatted()) · \(snap.stakedSeats.formatted())/\(snap.totalDrawSeats.formatted()) seats",
-                color: .secondary,
-                flexible: true
-            )
-            if snap.houseRetired {
-                ShieldedWalletPill(words: "House Seats Retired", color: .secondary, flexible: true)
-            }
+            if snap.houseRetired { pill("House Seats Retired", .secondary) }
         }
 
         if snap.fetchedAtUnix > 0 {
             let fetched = CloakDateFormat.timestamp(Date(timeIntervalSince1970: TimeInterval(snap.fetchedAtUnix)))
-            Text(verbatim: "Snapshot via Tor (\(snap.rpcHost)) · \(fetched)")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote("Snapshot via Tor (\(snap.rpcHost)) · \(fetched)", font: .caption2)
         }
 
         AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
@@ -508,10 +393,7 @@ struct TacitWorkspaceView: View {
             if snap.currentLeader.hasPrefix("0x") {
                 ShieldedWalletAddress(address: snap.currentLeader, sensitive: false)
             } else {
-                Text(verbatim: snap.currentLeader)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(snap.currentLeader)
             }
         }
 
@@ -698,116 +580,95 @@ struct TacitWorkspaceView: View {
             } trailing: {
                 proverControls(prover)
             }
-            Text(verbatim: prover.statusText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(prover.statusText)
 
-                Divider()
+            Divider()
 
-                copyablePinRow(
-                    "Pinned \(TacitBinaryPins.proverReleaseTag) tar.gz",
-                    sha: TacitBinaryPins.proverDarwinArm64TarballSha256
+            copyablePinRow(
+                "Pinned \(TacitBinaryPins.proverReleaseTag) tar.gz",
+                sha: TacitBinaryPins.proverDarwinArm64TarballSha256
+            )
+            Toggle(
+                "Enable remote proof-pool mining (opens direct HTTPS 443; requires All modes)",
+                isOn: $session.proverPoolMiningOptIn
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .disabled(effectiveManagedWorkerState.isBusy || !session.isClearnetAllowed)
+            .onChange(of: session.proverPoolMiningOptIn) { _, _ in session.didEditProverConfig() }
+
+            if !session.isClearnetAllowed {
+                CaptionNote(
+                    session.isNetworkBlocked
+                        ? "Managed prover is paused while Local only / Offline mode is active. "
+                            + "Switch to Anon only (loopback proving) or All modes (remote pool mining)."
+                        : "Direct pool mining is disabled in Anon only (Tor-only); "
+                            + "local loopback proving on 127.0.0.1:47815 remains available.",
+                    font: .caption2
                 )
-                Toggle(
-                    "Enable remote proof-pool mining (opens direct HTTPS 443; requires All modes)",
-                    isOn: $session.proverPoolMiningOptIn
-                )
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .disabled(effectiveManagedWorkerState.isBusy || !session.isClearnetAllowed)
-                .onChange(of: session.proverPoolMiningOptIn) { _, _ in session.didEditProverConfig() }
-
-                if !session.isClearnetAllowed {
-                    Text(
-                        session.isNetworkBlocked
-                            ? "Managed prover is paused while Local only / Offline mode is active. "
-                                + "Switch to Anon only (loopback proving) or All modes (remote pool mining)."
-                            : "Direct pool mining is disabled in Anon only (Tor-only); "
-                                + "local loopback proving on 127.0.0.1:47815 remains available."
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if session.proverPoolMiningOptIn && session.isClearnetAllowed {
-                    TextField("Payout address (0x… EIP-55)", text: $session.proverPayoutAddress)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption.monospaced())
-                        .privacySensitive()
-                        .disabled(effectiveManagedWorkerState.isBusy)
-                        .onChange(of: session.proverPayoutAddress) { _, _ in session.didEditProverConfig() }
-                }
-
-                managedProverButtons
-
-                if !effectiveManagedWorkerState.isBusy {
-                    let proverBlockers = TacitActionBlockers.proverBlockers(
-                        hasVerifiedBinary: session.verifiedProverBinary != nil,
-                        networkBlocked: session.isNetworkBlocked,
-                        clearnetAllowed: session.isClearnetAllowed,
-                        poolMiningOptIn: session.proverPoolMiningOptIn,
-                        payoutAddressValid: proverPayoutValid,
-                        qosPauseReason: pre.qosPauseReason
-                    )
-                    blockerChecklist("To start sandboxed prover:", items: proverBlockers)
-                    if session.proverPoolMiningOptIn && !session.isClearnetAllowed {
-                        actionButton("Use Loopback Only (Uncheck Pool Mining)") {
-                            session.disablePoolMiningForLoopback()
-                        }
-                    }
-                }
-
-                if let staged = session.verifiedProverBinary {
-                    let sizeLabel = ByteCountFormatter.string(
-                        fromByteCount: staged.sizeBytes,
-                        countStyle: .binary
-                    )
-                    Text(
-                        "Staged binary SHA-256: \(staged.sha256Hex.prefix(16))… (\(sizeLabel) · 0700)"
-                    )
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                managedWorkerStatusView
-            } header: {
-                sectionHeaderWithPosture("Local tacit-prover Health & Managed Sandbox")
             }
 
-            Section("Real Vanity Address Salt Miner (Keccak-256 · QoS-Governed)") {
-                Picker("Address Scheme", selection: $session.vanityScheme) {
-                    ForEach(VanitySchemeKind.allCases) { Text($0.title).tag($0) }
-                }
-                .onChange(of: session.vanityScheme) { _, _ in session.didEditVanityConfig() }
-                .disabled(vanity.isMining)
+            if session.proverPoolMiningOptIn && session.isClearnetAllowed {
+                monoField(
+                    "Payout address (0x… EIP-55)",
+                    text: $session.proverPayoutAddress,
+                    disabled: effectiveManagedWorkerState.isBusy
+                ) { session.didEditProverConfig() }
+            }
 
-                TextField(
-                    session.vanityScheme == .tacitCreate3
-                        ? "Deployer (optional; defaults to Tacit deployer)"
-                        : "Deployer address (0x… EIP-55)",
-                    text: $session.vanityDeployerInput
+            managedProverButtons
+
+            if !effectiveManagedWorkerState.isBusy {
+                let proverBlockers = TacitActionBlockers.proverBlockers(
+                    hasVerifiedBinary: session.verifiedProverBinary != nil,
+                    networkBlocked: session.isNetworkBlocked,
+                    clearnetAllowed: session.isClearnetAllowed,
+                    poolMiningOptIn: session.proverPoolMiningOptIn,
+                    payoutAddressValid: proverPayoutValid,
+                    qosPauseReason: pre.qosPauseReason
                 )
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
-                .privacySensitive()
-                .onChange(of: session.vanityDeployerInput) { _, _ in session.didEditVanityConfig() }
-                .disabled(vanity.isMining)
-
-                if session.vanityScheme.requiresInitCodeHash {
-                    TextField(
-                        "Required keccak256(initCode) (0x + 64 hex, non-zero)",
-                        text: $session.vanityInitCodeHashInput
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
-                    .privacySensitive()
-                    .onChange(of: session.vanityInitCodeHashInput) { _, _ in
-                        session.didEditVanityConfig()
+                blockerChecklist("To start sandboxed prover:", items: proverBlockers)
+                if session.proverPoolMiningOptIn && !session.isClearnetAllowed {
+                    actionButton("Use Loopback Only (Uncheck Pool Mining)") {
+                        session.disablePoolMiningForLoopback()
                     }
-                    .disabled(vanity.isMining)
                 }
+            }
+
+            if let staged = session.verifiedProverBinary {
+                let sizeLabel = ByteCountFormatter.string(fromByteCount: staged.sizeBytes, countStyle: .binary)
+                CaptionNote(
+                    "Staged binary SHA-256: \(staged.sha256Hex.prefix(16))… (\(sizeLabel) · 0700)",
+                    font: .caption2.monospaced()
+                )
+            }
+            managedWorkerStatusView
+        } header: {
+            sectionHeaderWithPosture("Local tacit-prover Health & Managed Sandbox")
+        }
+
+        Section("Real Vanity Address Salt Miner (Keccak-256 · QoS-Governed)") {
+            Picker("Address Scheme", selection: $session.vanityScheme) {
+                ForEach(VanitySchemeKind.allCases) { Text($0.title).tag($0) }
+            }
+            .onChange(of: session.vanityScheme) { _, _ in session.didEditVanityConfig() }
+            .disabled(vanity.isMining)
+
+            monoField(
+                session.vanityScheme == .tacitCreate3
+                    ? "Deployer (optional; defaults to Tacit deployer)"
+                    : "Deployer address (0x… EIP-55)",
+                text: $session.vanityDeployerInput,
+                disabled: vanity.isMining
+            ) { session.didEditVanityConfig() }
+
+            if session.vanityScheme.requiresInitCodeHash {
+                monoField(
+                    "Required keccak256(initCode) (0x + 64 hex, non-zero)",
+                    text: $session.vanityInitCodeHashInput,
+                    disabled: vanity.isMining
+                ) { session.didEditVanityConfig() }
+            }
 
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
                     TMFlowLayout(spacing: 8, lineSpacing: 6) {
@@ -835,59 +696,41 @@ struct TacitWorkspaceView: View {
                 vanityResultView(vanity)
             }
 
-            Section("BLS12-381 Phase-1 Ceremony Pre-Flight & Sandboxed Runner") {
-                TMFlowLayout(spacing: 6) {
-                    ShieldedWalletPill(
-                        words: pre.diskReady ? "Disk ≥ 22 GB" : "Low Disk (< 22 GB)",
-                        color: pre.diskReady ? .green : .red,
-                        flexible: true
-                    )
-                    ShieldedWalletPill(
-                        words: pre.cpuReady
-                            ? Self.plural(pre.cpuCores, "CPU Core")
-                            : "Low CPU (\(pre.cpuCores))",
-                        color: pre.cpuReady ? .green : .orange,
-                        flexible: true
-                    )
-                    ShieldedWalletPill(
-                        words: pre.qosReady ? "QoS Ready (AC · Cool)" : "QoS Paused",
-                        color: pre.qosReady ? .green : .orange,
-                        flexible: true
-                    )
-                }
-                if let pause = pre.qosPauseReason {
-                    Text(verbatim: pause)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                copyablePinRow(
-                    "Pinned darwin-arm64 SHA-256",
-                    sha: TacitCeremonyPreFlight.pinnedDarwinArm64Sha256
+        Section("BLS12-381 Phase-1 Ceremony Pre-Flight & Sandboxed Runner") {
+            TMFlowLayout(spacing: 6) {
+                pill(pre.diskReady ? "Disk ≥ 22 GB" : "Low Disk (< 22 GB)", pre.diskReady ? .green : .red)
+                pill(
+                    pre.cpuReady ? Self.plural(pre.cpuCores, "CPU Core") : "Low CPU (\(pre.cpuCores))",
+                    pre.cpuReady ? .green : .orange
                 )
-                if let disclosure = effectiveRegistry?.ceremonyTransportDisclosure {
-                    Text(verbatim: disclosure)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Toggle(
-                    "I understand the ceremony streams ~20 GB over raw HTTP "
-                        + "(136.36.139.116:18518) authenticated by the pinned Ed25519 coordinator key.",
-                    isOn: $session.ceremonyTransportOptIn
-                )
-                .toggleStyle(.checkbox)
-                .font(.caption)
+                pill(pre.qosReady ? "QoS Ready (AC · Cool)" : "QoS Paused", pre.qosReady ? .green : .orange)
+            }
+            if let pause = pre.qosPauseReason {
+                CaptionNote(pause, color: .orange)
+            }
+            copyablePinRow(
+                "Pinned darwin-arm64 SHA-256",
+                sha: TacitCeremonyPreFlight.pinnedDarwinArm64Sha256
+            )
+            if let disclosure = effectiveRegistry?.ceremonyTransportDisclosure {
+                CaptionNote(disclosure)
+            }
+            Toggle(
+                "I understand the ceremony streams ~20 GB over raw HTTP "
+                    + "(136.36.139.116:18518) authenticated by the pinned Ed25519 coordinator key.",
+                isOn: $session.ceremonyTransportOptIn
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
 
-                if !session.isClearnetAllowed {
-                    Text(
-                        "Phase-1 ceremony requires direct HTTP (136.36.139.116:18518) and is "
-                            + "disabled in Anon only (Tor-only) and Local only / Offline modes."
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+            if !session.isClearnetAllowed {
+                CaptionNote(
+                    "Phase-1 ceremony requires direct HTTP (136.36.139.116:18518) and is "
+                        + "disabled in Anon only (Tor-only) and Local only / Offline modes.",
+                    font: .caption2,
+                    color: .orange
+                )
+            }
 
                 TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     actionButton("Verify Ceremony Binary…", disabled: effectiveManagedWorkerState.isBusy) {
@@ -948,25 +791,18 @@ struct TacitWorkspaceView: View {
         case .running(let kind, let pid, let summary):
             VStack(alignment: .leading, spacing: 4) {
                 TMFlowLayout(spacing: 6, lineSpacing: 4) {
-                    ShieldedWalletPill(
-                        words: "\(kind.displayTitle) · PID \(pid.formatted())",
-                        color: .green,
-                        flexible: true
-                    )
-                    ShieldedWalletPill(words: "Sleep Guard On", color: .blue, flexible: true)
+                    pill("\(kind.displayTitle) · PID \(pid.formatted())", .green)
+                    pill("Sleep Guard On", .blue)
                 }
-                Text(verbatim: summary)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(summary, font: .caption2.monospaced())
             }
         case .pausedByQoS(let kind, let reason):
             ShieldedWalletProblemText(message: "\(kind.displayTitle) paused: \(reason)")
         case .exited(let kind, let code):
-            Text("\(kind.displayTitle) exited with status \(code).")
-                .font(.caption)
-                .foregroundStyle(code == 0 ? Color.secondary : Color.orange)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "\(kind.displayTitle) exited with status \(code).",
+                color: code == 0 ? .secondary : .orange
+            )
         case .failed(let message):
             ShieldedWalletProblemText(message: message)
         }
@@ -1010,21 +846,12 @@ struct TacitWorkspaceView: View {
     private func vanityBestCard(_ result: VanityBatchResultDTO) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             TMFlowLayout(spacing: 6) {
-                ShieldedWalletPill(
-                    words: Self.plural(Int(result.leadingZeroBits), "leading zero bit"),
-                    color: result.leadingZeroBits >= 16 ? .green : .blue,
-                    flexible: true
+                pill(
+                    Self.plural(Int(result.leadingZeroBits), "leading zero bit"),
+                    result.leadingZeroBits >= 16 ? .green : .blue
                 )
-                ShieldedWalletPill(
-                    words: "-\(result.calldataGasSaved.formatted()) calldata gas",
-                    color: .secondary,
-                    flexible: true
-                )
-                ShieldedWalletPill(
-                    words: Self.plural(Int(result.totalZeroBytes), "zero byte"),
-                    color: .secondary,
-                    flexible: true
-                )
+                pill("-\(result.calldataGasSaved.formatted()) calldata gas", .secondary)
+                pill(Self.plural(Int(result.totalZeroBytes), "zero byte"), .secondary)
             }
             AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
                 Text("Predicted Address")
@@ -1049,7 +876,7 @@ struct TacitWorkspaceView: View {
     private func proverControls(_ prover: TacitPreviewSession.ProverState) -> some View {
         let label = prover.isHealthy ? "Healthy" : (prover.isProbing ? "Checking…" : "Not Detected")
         return TMFlowLayout(spacing: 8, lineSpacing: 6) {
-            ShieldedWalletPill(words: label, color: prover.isHealthy ? .green : .secondary, flexible: true)
+            pill(label, prover.isHealthy ? .green : .secondary)
             actionButton("Check Health", disabled: prover.isProbing || session.isNetworkBlocked) {
                 session.probeLocalProver()
             }
@@ -1062,13 +889,10 @@ struct TacitWorkspaceView: View {
     private var payAndPQSections: some View {
         let pqState = effectivePQCoverageState
         Section {
-            Text(
+            CaptionNote(
                 "Formats a local review line offline via ShieldedAmount. Holds zero keys, "
                     + "makes zero network calls, and clears on sleep, hide, lock, or rail switch."
             )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
 
                 Picker("Asset", selection: $session.payAsset) {
                     ForEach(TacitAsset.allCases) { Text($0.rawValue).tag($0) }
@@ -1119,26 +943,21 @@ struct TacitWorkspaceView: View {
                 sectionHeaderWithPosture("Local Pay Draft (Offline Format Check Only)")
             }
 
-            Section("ERC-8810 PQRecoveryRegistry · 4-Chain Tor Inspector") {
-                LabeledContent("Registry Contract") {
-                    ShieldedWalletAddress(
-                        address: TacitCeremonyPreFlight.erc8810RegistryAddress,
-                        sensitive: false
-                    )
-                }
-                Text(
-                    "Checks Ethereum, Base, Arbitrum One, and OP Mainnet in parallel over "
-                        + "separate isolated Tor circuits. Never asks for a 24-word seed phrase."
+        Section("ERC-8810 PQRecoveryRegistry · 4-Chain Tor Inspector") {
+            LabeledContent("Registry Contract") {
+                ShieldedWalletAddress(
+                    address: TacitCeremonyPreFlight.erc8810RegistryAddress,
+                    sensitive: false
                 )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            }
+            CaptionNote(
+                "Checks Ethereum, Base, Arbitrum One, and OP Mainnet in parallel over "
+                    + "separate isolated Tor circuits. Never asks for a 24-word seed phrase."
+            )
 
-                TextField("Ethereum address to audit (0x… EIP-55)", text: $session.pqAddressInput)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
-                    .privacySensitive()
-                    .onChange(of: session.pqAddressInput) { _, _ in session.didEditPQAddress() }
+            monoField("Ethereum address to audit (0x… EIP-55)", text: $session.pqAddressInput) {
+                session.didEditPQAddress()
+            }
 
                 let pqTrimmed = session.pqAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 let pqValid = EthereumAddressValidator.isValidAddress(pqTrimmed, allowZero: false)
@@ -1180,26 +999,17 @@ struct TacitWorkspaceView: View {
     private func pqCoverageReportView(_ report: PQCoverageReportDTO) -> some View {
         let errorCount = report.chains.filter { $0.status == "error" }.count
         TMFlowLayout(spacing: 6) {
-            ShieldedWalletPill(
-                words: "\(report.protectedCount.formatted())/\(report.totalChains.formatted()) Chains Protected",
-                color: report.protectedCount == report.totalChains
+            pill(
+                "\(report.protectedCount.formatted())/\(report.totalChains.formatted()) Chains Protected",
+                report.protectedCount == report.totalChains
                     ? .green
-                    : (report.protectedCount > 0 ? .orange : .secondary),
-                flexible: true
+                    : (report.protectedCount > 0 ? .orange : .secondary)
             )
             if report.contestedCount > 0 {
-                ShieldedWalletPill(
-                    words: Self.plural(Int(report.contestedCount), "Contested Dispute"),
-                    color: .red,
-                    flexible: true
-                )
+                pill(Self.plural(Int(report.contestedCount), "Contested Dispute"), .red)
             }
             if errorCount > 0 {
-                ShieldedWalletPill(
-                    words: Self.plural(errorCount, "RPC Error"),
-                    color: .orange,
-                    flexible: true
-                )
+                pill(Self.plural(errorCount, "RPC Error"), .orange)
             }
         }
         if report.contestedCount > 0 {
@@ -1209,10 +1019,11 @@ struct TacitWorkspaceView: View {
         }
         if errorCount > 0 {
             AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
-                Text("\(Self.plural(errorCount, "chain")) could not be reached over Tor — coverage may be incomplete.")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(
+                    "\(Self.plural(errorCount, "chain")) could not be reached over Tor — coverage may be incomplete.",
+                    font: .caption2,
+                    color: .orange
+                )
             } trailing: {
                 actionButton("Retry Audit", disabled: session.isNetworkBlocked) {
                     session.checkPQCoverage()
@@ -1229,23 +1040,21 @@ struct TacitWorkspaceView: View {
                     pqChainPill(chain)
                 }
                 if let err = chain.error {
-                    Text(verbatim: err)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(err, font: .caption2, color: .orange)
                 } else if chain.registered {
                     let mode = chain.permanent ? "Permanent" : "Rotatable (7d seal)"
                     let commit = chain.commitment.map { Self.shortHex($0, lead: 12, tail: 6) } ?? "—"
                     let authNote = chain.keyAuthorized ? "" : " · key not authorized"
-                    Text(verbatim: "\(chain.algorithm) · \(mode) · nonce \(chain.nonce.formatted()) · commit \(commit)\(authNote)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(chain.keyAuthorized ? Color.secondary : Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(
+                        "\(chain.algorithm) · \(mode) · nonce \(chain.nonce.formatted()) · commit \(commit)\(authNote)",
+                        font: .caption2.monospaced(),
+                        color: chain.keyAuthorized ? .secondary : .orange
+                    )
                 } else {
-                    Text(verbatim: "No ERC-8810 ML-DSA-44 backup registered on \(chain.chainName).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(
+                        "No ERC-8810 ML-DSA-44 backup registered on \(chain.chainName).",
+                        font: .caption2
+                    )
                 }
             }
             .padding(.vertical, 2)
@@ -1253,19 +1062,13 @@ struct TacitWorkspaceView: View {
     }
 
     private func pqChainPill(_ chain: PQChainStatusDTO) -> some View {
-        let color: Color = switch chain.status {
-        case "protected": .green
-        case "contested": .red
-        case "error": .orange
-        default: .secondary
+        let (label, color): (String, Color) = switch chain.status {
+        case "protected": ("Protected", .green)
+        case "contested": ("Contested", .red)
+        case "error": ("RPC Error", .orange)
+        default: ("Unregistered", .secondary)
         }
-        let label = switch chain.status {
-        case "protected": "Protected"
-        case "contested": "Contested"
-        case "error": "RPC Error"
-        default: "Unregistered"
-        }
-        return ShieldedWalletPill(words: label, color: color, flexible: true)
+        return pill(label, color)
     }
 
     private func weiLabel(_ wei: UInt128) -> some View {

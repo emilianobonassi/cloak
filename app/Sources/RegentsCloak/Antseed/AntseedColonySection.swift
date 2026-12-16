@@ -38,25 +38,21 @@ struct AntseedColonySection: View {
             }
             if let collision = worker.externalColony.collisionNotice {
                 AntseedAdaptiveRow {
-                    Label { Text(verbatim: collision) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    warningLabel(collision, symbol: "exclamationmark.triangle.fill")
                 } trailing: {
                     Button("Re-check") { worker.refreshEnvironmentDiagnostics(model: chosen) }
                         .controlSize(.small).fixedSize().accessibilityIdentifier("colony.recheckExternal")
                 }
             }
             if let verdict = worker.poolCodeVerdict, let notice = verdict.notice {
-                Label { Text(verbatim: notice) } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                warningLabel(notice)
             }
             if let message = worker.message {
-                Label { Text(verbatim: message) } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                warningLabel(message)
             }
             if (worker.phase == .connecting || worker.phase == .retrying || worker.probePoolError != nil),
                let vpnHint = worker.networkConflicts.diagnosticHint {
-                Label { Text(verbatim: vpnHint) } icon: { Image(systemName: "network.badge.shield.half.filled") }
-                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                warningLabel(vpnHint, symbol: "network.badge.shield.half.filled")
             }
             hostReadinessRow
             if !worker.active {
@@ -191,29 +187,28 @@ struct AntseedColonySection: View {
 
     private var pool: some View {
         @Bindable var worker = mode.colony
+        let importBtn = Button("Import Join File (.command)…") { openJoinFilePanel() }
+            .fixedSize().accessibilityIdentifier("colony.importJoin")
+        let probeControls: some View = Group {
+            if worker.probingPool {
+                ProgressView().controlSize(.small).accessibilityLabel("Inspecting pool")
+                Button("Cancel") { worker.cancelPoolProbe() }.fixedSize()
+            } else {
+                Button("Inspect Pool Models") { worker.probePoolOffers() }
+                    .disabled(worker.plan.poolProblem != nil)
+                    .fixedSize().accessibilityIdentifier("colony.inspectPool")
+            }
+        }
         return Section("Pool") {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    Button("Import Join File (.command)…") { openJoinFilePanel() }
-                        .fixedSize().accessibilityIdentifier("colony.importJoin")
-                    if worker.probingPool {
-                        ProgressView().controlSize(.small).accessibilityLabel("Inspecting pool")
-                        Button("Cancel") { worker.cancelPoolProbe() }.fixedSize()
-                    } else {
-                        Button("Inspect Pool Models") { worker.probePoolOffers() }
-                            .disabled(worker.plan.poolProblem != nil)
-                            .fixedSize().accessibilityIdentifier("colony.inspectPool")
-                    }
+                    importBtn
+                    probeControls
                     Spacer()
                 }
                 TMFlowLayout(spacing: 8) {
-                    Button("Import Join File (.command)…") { openJoinFilePanel() }.fixedSize()
-                    if worker.probingPool {
-                        Button("Cancel") { worker.cancelPoolProbe() }.fixedSize()
-                    } else {
-                        Button("Inspect Pool Models") { worker.probePoolOffers() }
-                            .disabled(worker.plan.poolProblem != nil).fixedSize()
-                    }
+                    importBtn
+                    probeControls
                 }
             }
             if let msg = joinImportMessage { note(msg, warning: joinImportIsError) }
@@ -309,23 +304,12 @@ struct AntseedColonySection: View {
             )
 
             DisclosureGroup("Model revision & custom RPC") {
-                TextField("Pin", text: $worker.plan.pin, prompt: Text("owner/model@40-char-commit"), axis: .vertical)
-                    .lineLimit(1...3)
-                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-                if !worker.plan.trimmedPin.isEmpty, let prob = worker.plan.pinProblem { note(prob, warning: true) }
-                TextField(
-                    "Custom RPC (optional)",
-                    text: $worker.plan.customRPC,
-                    prompt: Text("https://base.gateway.tenderly.co"),
-                    axis: .vertical
-                )
-                    .lineLimit(1...3)
-                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-                if !worker.plan.trimmedCustomRPC.isEmpty, let prob = worker.plan.rpcProblem { note(prob, warning: true) }
-                TextField("Channels contract (optional)", text: $worker.plan.channelsOverride, prompt: Text("0x…"), axis: .vertical)
-                    .lineLimit(1...2)
-                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-                if !worker.plan.trimmedChannelsOverride.isEmpty, let prob = worker.plan.channelsProblem { note(prob, warning: true) }
+                poolField("Pin", text: $worker.plan.pin, prompt: "owner/model@40-char-commit",
+                          trimmed: worker.plan.trimmedPin, problem: worker.plan.pinProblem)
+                poolField("Custom RPC (optional)", text: $worker.plan.customRPC, prompt: "https://base.gateway.tenderly.co",
+                          trimmed: worker.plan.trimmedCustomRPC, problem: worker.plan.rpcProblem)
+                poolField("Channels contract (optional)", text: $worker.plan.channelsOverride, prompt: "0x…",
+                          maxLines: 2, trimmed: worker.plan.trimmedChannelsOverride, problem: worker.plan.channelsProblem)
                 note("Importing a .command Join file reads flags as plain text — Cloak never executes shell scripts.")
             }
         }
@@ -441,43 +425,12 @@ struct AntseedColonySection: View {
                     }
                 }
                 if let report = worker.estimate {
-                    AntseedKeyValueRow(
-                        title: "Today",
-                        value: "\(AntseedFormat.groupDecimalString(report.today)) USDC",
-                        ltr: true,
-                        allowTruncation: false
-                    ).monospacedDigit()
-                    AntseedKeyValueRow(
-                        title: "7 days",
-                        value: "\(AntseedFormat.groupDecimalString(report.week)) USDC",
-                        ltr: true,
-                        allowTruncation: false
-                    ).monospacedDigit()
-                    AntseedKeyValueRow(
-                        title: "All time",
-                        value: "\(AntseedFormat.groupDecimalString(report.total)) USDC",
-                        ltr: true,
-                        allowTruncation: false
-                    ).monospacedDigit()
-                    AntseedKeyValueRow(
-                        title: "Total requests",
-                        value: report.requests.formatted(),
-                        ltr: true,
-                        allowTruncation: false
-                    ).monospacedDigit()
-                    if report.outputTokens > 0 {
-                        AntseedKeyValueRow(
-                            title: "Output tokens",
-                            value: report.outputTokens.formatted(),
-                            ltr: true,
-                            allowTruncation: false
-                        ).monospacedDigit()
-                    }
-                    AntseedKeyValueRow(
-                        title: "Last report",
-                        value: AntseedFormat.timestamp(report.readAt, seconds: true),
-                        allowTruncation: false
-                    ).monospacedDigit()
+                    estimateRow("Today", "\(AntseedFormat.groupDecimalString(report.today)) USDC")
+                    estimateRow("7 days", "\(AntseedFormat.groupDecimalString(report.week)) USDC")
+                    estimateRow("All time", "\(AntseedFormat.groupDecimalString(report.total)) USDC")
+                    estimateRow("Total requests", report.requests.formatted())
+                    if report.outputTokens > 0 { estimateRow("Output tokens", report.outputTokens.formatted()) }
+                    estimateRow("Last report", AntseedFormat.timestamp(report.readAt, seconds: true), ltr: false)
                 }
                 if let issue = worker.estimateProblem { note(issue, warning: true) }
                 if worker.reading {
@@ -622,8 +575,7 @@ struct AntseedColonySection: View {
             HStack(spacing: 8) {
                 Button(copiedDiagnostics ? "Copied Scrubbed Report" : "Copy Scrubbed Diagnostics") {
                     let report = worker.scrubbedDiagnosticReport()
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(report, forType: .string)
+                    Clipboard.copy(report)
                     copiedDiagnostics = true
                     Task {
                         try? await Task.sleep(for: .seconds(2))
@@ -640,13 +592,11 @@ struct AntseedColonySection: View {
     }
 
     private func openJoinFilePanel() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Antseed Colony Join File"
-        panel.message = "Cloak reads pool flags as plain text and never executes the .command script."
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.plainText, .shellScript, .data]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(
+            title: "Import Antseed Colony Join File",
+            message: "Cloak reads pool flags as plain text and never executes the .command script.",
+            types: [.plainText, .shellScript, .data]
+        )) else { return }
         do {
             let text = try String(contentsOf: url, encoding: .utf8)
             if let err = worker.importJoinCommand(text) {
@@ -667,6 +617,26 @@ struct AntseedColonySection: View {
     private func note(_ text: String, warning: Bool = false) -> some View {
         Text(verbatim: text).font(.callout).foregroundStyle(warning ? Color.orange : Color.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func warningLabel(_ text: String, symbol: String = "exclamationmark.triangle") -> some View {
+        Label { Text(verbatim: text) } icon: { Image(systemName: symbol) }
+            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func estimateRow(_ title: String, _ value: String, ltr: Bool = true) -> some View {
+        AntseedKeyValueRow(title: title, value: value, ltr: ltr, allowTruncation: false).monospacedDigit()
+    }
+
+    @ViewBuilder
+    private func poolField(
+        _ title: String, text: Binding<String>, prompt: String,
+        maxLines: Int = 3, trimmed: String, problem: String?
+    ) -> some View {
+        TextField(title, text: text, prompt: Text(prompt), axis: .vertical)
+            .lineLimit(1...maxLines)
+            .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
+        if !trimmed.isEmpty, let problem { note(problem, warning: true) }
     }
 
     private func cancelProbe() {

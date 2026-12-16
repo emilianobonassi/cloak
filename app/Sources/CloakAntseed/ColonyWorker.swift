@@ -17,15 +17,6 @@ public protocol ColonyPoolTransport: Sendable {
     func open(_ url: URL) -> any ColonyPoolConnection
 }
 
-/// Refuses HTTP redirects so a pool cannot bounce the worker to another endpoint.
-private final class ColonyRedirectRefusal: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = ColonyRedirectRefusal()
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 private final class URLSessionColonyConnection: ColonyPoolConnection, @unchecked Sendable {
     private let task: URLSessionWebSocketTask
     init(task: URLSessionWebSocketTask) {
@@ -52,7 +43,7 @@ private final class URLSessionColonyConnection: ColonyPoolConnection, @unchecked
 }
 
 public struct URLSessionColonyTransport: ColonyPoolTransport {
-    private static let session = URLSession(configuration: .ephemeral, delegate: ColonyRedirectRefusal.shared, delegateQueue: nil)
+    private static let session = URLSession(configuration: .ephemeral, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
     public init() {}
     public func open(_ url: URL) -> any ColonyPoolConnection {
         URLSessionColonyConnection(task: Self.session.webSocketTask(with: url))
@@ -76,7 +67,7 @@ public protocol ColonyLocalInferenceClient: Sendable {
 }
 
 public struct LoopbackColonyInferenceClient: ColonyLocalInferenceClient {
-    private static let session = URLSession(configuration: .ephemeral, delegate: ColonyRedirectRefusal.shared, delegateQueue: nil)
+    private static let session = URLSession(configuration: .ephemeral, delegate: CloakNoRedirectDelegate.shared, delegateQueue: nil)
     public init() {}
 
     public func complete(
@@ -695,27 +686,39 @@ public final class ColonyWorker {
         record("Worker stopped.")
     }
 
-    private func teardownConnectionAndDrainRequests() async {
-        connectionGeneration &+= 1
-        reconnectTask?.cancel()
-        reconnectTask = nil
+    private func cancelConnectionTasks(includeReconnect: Bool = true, includePoolCode: Bool = false) {
+        if includeReconnect {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
         pingTask?.cancel()
         pingTask = nil
         statsPollTask?.cancel()
         statsPollTask = nil
-        poolCodeTask?.cancel()
-        poolCodeTask = nil
+        if includePoolCode {
+            poolCodeTask?.cancel()
+            poolCodeTask = nil
+        }
         receiveTask?.cancel()
         receiveTask = nil
+    }
 
-        let inFlight = Array(activeRequests.values)
-        for t in inFlight { t.cancel() }
-        for t in inFlight { await t.value }
+    private func resetRequestTracking() {
         activeRequests.removeAll()
         sentOutput.removeAll()
         startedStreams.removeAll()
         ledger.connectionEnded()
         gate.reset()
+    }
+
+    private func teardownConnectionAndDrainRequests() async {
+        connectionGeneration &+= 1
+        cancelConnectionTasks(includePoolCode: true)
+
+        let inFlight = Array(activeRequests.values)
+        for t in inFlight { t.cancel() }
+        for t in inFlight { await t.value }
+        resetRequestTracking()
 
         let oldConn = connection
         connection = nil
@@ -729,14 +732,7 @@ public final class ColonyWorker {
             fail("Invalid pool URL.")
             return
         }
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        pingTask?.cancel()
-        pingTask = nil
-        statsPollTask?.cancel()
-        statsPollTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
+        cancelConnectionTasks()
         connection?.close()
 
         connectionGeneration &+= 1
@@ -781,18 +777,9 @@ public final class ColonyWorker {
     private func scheduleReconnect(reason: String) {
         guard phase != .stopping && phase != .stopped else { return }
         connectionGeneration &+= 1
-        pingTask?.cancel()
-        pingTask = nil
-        statsPollTask?.cancel()
-        statsPollTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
+        cancelConnectionTasks(includeReconnect: false)
         for t in activeRequests.values { t.cancel() }
-        activeRequests.removeAll()
-        sentOutput.removeAll()
-        startedStreams.removeAll()
-        ledger.connectionEnded()
-        gate.reset()
+        resetRequestTracking()
         connection?.close()
         connection = nil
 

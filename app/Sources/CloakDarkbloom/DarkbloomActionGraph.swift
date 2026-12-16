@@ -251,156 +251,113 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         }
 
         var blockers: [Blocker] = []
+        func addBlocker(_ id: String, _ title: String, _ detail: String, _ fix: Remediation?) {
+            blockers.append(Blocker(id: id, title: title, detail: detail, remediation: fix))
+        }
         if let f = activeFailure {
-            blockers.append(
-                Blocker(
-                    id: "action_error",
-                    title: sanitize(f.words, maxChars: 80) ?? "Darkbloom error",
-                    detail: sanitize(f.detail, maxChars: 280) ?? "An action failed.",
-                    remediation: .dismissFailure
-                )
+            addBlocker(
+                "action_error",
+                sanitize(f.words, maxChars: 80) ?? "Darkbloom error",
+                sanitize(f.detail, maxChars: 280) ?? "An action failed.",
+                .dismissFailure
             )
         }
         if !networkServingAllowed {
-            blockers.append(
-                Blocker(
-                    id: "policy_blocked",
-                    title: offlineSessionEnforced
-                        ? "Offline Session pauses network earning"
-                        : "\(securityProfileTitle) pauses network earning",
-                    detail: policyDetail,
-                    remediation: .openSecuritySettings
-                )
+            addBlocker(
+                "policy_blocked",
+                offlineSessionEnforced
+                    ? "Offline Session pauses network earning"
+                    : "\(securityProfileTitle) pauses network earning",
+                policyDetail,
+                .openSecuritySettings
             )
         }
         if hasCatErr {
-            blockers.append(
-                Blocker(
-                    id: "catalog_unavailable",
-                    title: "Model catalog unavailable",
-                    detail: "Darkbloom couldn't load its model list. Refresh to retry.",
-                    remediation: .refreshModels
-                )
+            addBlocker(
+                "catalog_unavailable",
+                "Model catalog unavailable",
+                "Darkbloom couldn't load its model list. Refresh to retry.",
+                .refreshModels
             )
         } else if eligibleCount == 0 {
-            blockers.append(
-                Blocker(
-                    id: "no_fitting_model",
-                    title: "No model fits your current RAM limit",
-                    detail: ramDetail,
-                    remediation: .openHardwareLimits
-                )
-            )
+            addBlocker("no_fitting_model", "No model fits your current RAM limit", ramDetail, .openHardwareLimits)
         } else if !hasModel, let rec = recommended {
             let safeName = sanitize(activeDownloadModel ?? rec.resolvedDisplayName, maxChars: 80)
                 ?? rec.resolvedDisplayName
             if activeDownloadModel != nil {
-                blockers.append(
-                    Blocker(
-                        id: "downloading_model",
-                        title: "Downloading \(safeName)",
-                        detail: "Serving unlocks automatically once the model finishes downloading.",
-                        remediation: .openModelsTab
-                    )
+                addBlocker(
+                    "downloading_model",
+                    "Downloading \(safeName)",
+                    "Serving unlocks automatically once the model finishes downloading.",
+                    .openModelsTab
                 )
             } else {
-                blockers.append(
-                    Blocker(
-                        id: "needs_model",
-                        title: "Step 1: Download a model",
-                        detail: networkServingAllowed
-                            ? "\(safeName) fits your Mac's memory budget. "
-                                + "Download it once to serve local apps or earn."
-                            : "No Darkbloom model is on disk yet. \(policyDetail)",
-                        remediation: networkServingAllowed
-                            ? .downloadRecommendedModel(modelID: rec.id, displayName: safeName)
-                            : .openSecuritySettings
-                    )
+                addBlocker(
+                    "needs_model",
+                    "Step 1: Download a model",
+                    networkServingAllowed
+                        ? "\(safeName) fits your Mac's memory budget. "
+                            + "Download it once to serve local apps or earn."
+                        : "No Darkbloom model is on disk yet. \(policyDetail)",
+                    networkServingAllowed
+                        ? .downloadRecommendedModel(modelID: rec.id, displayName: safeName)
+                        : .openSecuritySettings
                 )
             }
         }
         if let link = linking {
             let safeCode = sanitize(link.code, maxChars: 32) ?? link.code
-            blockers.append(
-                Blocker(
-                    id: "linking_in_progress",
-                    title: "Finish Darkbloom sign-in (\(safeCode))",
-                    detail: "Confirm the code in your browser to link this Mac. "
-                        + "Cancel anytime to stay local-only.",
-                    remediation: .continueBrowserSignIn
-                )
+            addBlocker(
+                "linking_in_progress",
+                "Finish Darkbloom sign-in (\(safeCode))",
+                "Confirm the code in your browser to link this Mac. Cancel anytime to stay local-only.",
+                .continueBrowserSignIn
             )
         } else if !linked {
-            blockers.append(
-                Blocker(
-                    id: "account_not_linked",
-                    title: "Link a Darkbloom account to earn",
-                    detail: "Create or sign into a free Darkbloom provider account in your browser "
-                        + "(no wallet funding or deposit required). "
-                        + "Local apps work immediately under My apps.",
-                    remediation: networkServingAllowed ? .linkAccount : .openSecuritySettings
-                )
+            addBlocker(
+                "account_not_linked",
+                "Link a Darkbloom account to earn",
+                "Create or sign into a free Darkbloom provider account in your browser "
+                    + "(no wallet funding or deposit required). Local apps work immediately under My apps.",
+                networkServingAllowed ? .linkAccount : .openSecuritySettings
             )
         } else if unverified {
-            blockers.append(
-                Blocker(
-                    id: "identity_unverified",
-                    title: "Waiting for Darkbloom to verify this Mac",
-                    detail: safeReadiness,
-                    remediation: .runVerificationChecks
-                )
-            )
+            addBlocker("identity_unverified", "Waiting for Darkbloom to verify this Mac", safeReadiness, .runVerificationChecks)
         }
         if needsDashSignIn {
-            blockers.append(
-                Blocker(
-                    id: "dashboard_sign_in_needed",
-                    title: "Sign in to refresh payout balance",
-                    detail: safeCloudErr,
-                    remediation: networkServingAllowed ? .signInDashboard : .openSecuritySettings
-                )
+            addBlocker(
+                "dashboard_sign_in_needed",
+                "Sign in to refresh payout balance",
+                safeCloudErr,
+                networkServingAllowed ? .signInDashboard : .openSecuritySettings
             )
         }
         if let qosSummary {
-            blockers.append(
-                Blocker(
-                    id: "qos_paused",
-                    title: "Auto-paused by your Mac limits",
-                    detail: qosSummary,
-                    remediation: .openAutoPauseSettings
-                )
-            )
+            addBlocker("qos_paused", "Auto-paused by your Mac limits", qosSummary, .openAutoPauseSettings)
         }
         if localBurstYielded {
-            blockers.append(
-                Blocker(
-                    id: "local_burst_yielded",
-                    title: "Yielded for a local task on this Mac",
-                    detail: lastHandoffNote
-                        ?? "Darkbloom yielded GPU memory and resumes when idle.",
-                    remediation: nil
-                )
+            addBlocker(
+                "local_burst_yielded",
+                "Yielded for a local task on this Mac",
+                lastHandoffNote ?? "Darkbloom yielded GPU memory and resumes when idle.",
+                nil
             )
         }
         if resourcePolicyNeedsApply {
-            blockers.append(
-                Blocker(
-                    id: "limits_pending_apply",
-                    title: "Apply updated RAM and compute limits",
-                    detail: "Your limits changed since Darkbloom started. "
-                        + "Apply them now so the daemon enforces the new caps.",
-                    remediation: .applyResourceLimits
-                )
+            addBlocker(
+                "limits_pending_apply",
+                "Apply updated RAM and compute limits",
+                "Your limits changed since Darkbloom started. "
+                    + "Apply them now so the daemon enforces the new caps.",
+                .applyResourceLimits
             )
         }
         if hasPair {
-            blockers.append(
-                Blocker(
-                    id: "cluster_pair_active",
-                    title: "Model Autopilot unavailable in cluster mode",
-                    detail: "Two-Mac cluster mode manages the active model directly while paired.",
-                    remediation: nil
-                )
+            addBlocker(
+                "cluster_pair_active",
+                "Model Autopilot unavailable in cluster mode",
+                "Two-Mac cluster mode manages the active model directly while paired.",
+                nil
             )
         }
 
@@ -580,16 +537,13 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         ramDetail: String,
         balance: UInt64
     ) -> [ActionID: Availability] {
-        let policyBlock = Availability.blocked(
-            code: "policy_blocked",
-            reason: policyDetail,
-            remediation: .openSecuritySettings
-        )
+        func blocked(_ code: String, _ reason: String, _ fix: Remediation? = nil) -> Availability {
+            .blocked(code: code, reason: reason, remediation: fix)
+        }
+        let policyBlock = blocked("policy_blocked", policyDetail, .openSecuritySettings)
         let qosAvail: Availability = switch qosDecision {
-        case .pause(let reason):
-            .blocked(code: "qos_paused", reason: reason.summary, remediation: .openAutoPauseSettings)
-        case .allow:
-            .available
+        case .pause(let reason): blocked("qos_paused", reason.summary, .openAutoPauseSettings)
+        case .allow: .available
         }
 
         var actions: [ActionID: Availability] = [
@@ -601,57 +555,33 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if hasModel {
             actions[.serveLocal] = .available
         } else if hasCatErr {
-            actions[.serveLocal] = .blocked(
-                code: "catalog_unavailable",
-                reason: "Model list is unavailable.",
-                remediation: .refreshModels
-            )
+            actions[.serveLocal] = blocked("catalog_unavailable", "Model list is unavailable.", .refreshModels)
         } else if eligibleCount == 0 {
-            actions[.serveLocal] = .blocked(
-                code: "no_fitting_model",
-                reason: "No model fits your current RAM cap.",
-                remediation: .openHardwareLimits
-            )
+            actions[.serveLocal] = blocked("no_fitting_model", "No model fits your current RAM cap.", .openHardwareLimits)
         } else {
-            actions[.serveLocal] = .blocked(
-                code: "needs_model",
-                reason: "Download a model first.",
-                remediation: networkServingAllowed ? .openModelsTab : .openSecuritySettings
+            actions[.serveLocal] = blocked(
+                "needs_model",
+                "Download a model first.",
+                networkServingAllowed ? .openModelsTab : .openSecuritySettings
             )
         }
 
         if !networkServingAllowed {
             actions[.earnNetwork] = policyBlock
         } else if !canAlsoServe {
-            actions[.earnNetwork] = .blocked(
-                code: "needs_update",
-                reason: "Update Darkbloom to enable earning with --me-first.",
-                remediation: .installVerifiedRuntime
-            )
+            actions[.earnNetwork] = blocked("needs_update", "Update Darkbloom to enable earning with --me-first.", .installVerifiedRuntime)
         } else if !hasModel {
-            actions[.earnNetwork] = .blocked(
-                code: "needs_model",
-                reason: "Download a fitting model before earning.",
-                remediation: .openModelsTab
-            )
+            actions[.earnNetwork] = blocked("needs_model", "Download a fitting model before earning.", .openModelsTab)
         } else if linking != nil {
-            actions[.earnNetwork] = .blocked(
-                code: "linking_in_progress",
-                reason: "Finish browser sign-in to start earning.",
-                remediation: .continueBrowserSignIn
-            )
+            actions[.earnNetwork] = blocked("linking_in_progress", "Finish browser sign-in to start earning.", .continueBrowserSignIn)
         } else if !linked {
-            actions[.earnNetwork] = .blocked(
-                code: "account_not_linked",
-                reason: "Link a free Darkbloom account to earn (no funding required).",
-                remediation: .linkAccount
+            actions[.earnNetwork] = blocked(
+                "account_not_linked",
+                "Link a free Darkbloom account to earn (no funding required).",
+                .linkAccount
             )
         } else if unverified {
-            actions[.earnNetwork] = .blocked(
-                code: "identity_unverified",
-                reason: safeReadiness,
-                remediation: .runVerificationChecks
-            )
+            actions[.earnNetwork] = blocked("identity_unverified", safeReadiness, .runVerificationChecks)
         } else {
             actions[.earnNetwork] = qosAvail
         }
@@ -659,17 +589,9 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if !networkServingAllowed {
             actions[.downloadModels] = policyBlock
         } else if hasCatErr {
-            actions[.downloadModels] = .blocked(
-                code: "catalog_unavailable",
-                reason: "Model catalog unavailable.",
-                remediation: .refreshModels
-            )
+            actions[.downloadModels] = blocked("catalog_unavailable", "Model catalog unavailable.", .refreshModels)
         } else if eligibleCount == 0 {
-            actions[.downloadModels] = .blocked(
-                code: "no_fitting_model",
-                reason: ramDetail,
-                remediation: .openHardwareLimits
-            )
+            actions[.downloadModels] = blocked("no_fitting_model", ramDetail, .openHardwareLimits)
         } else {
             actions[.downloadModels] = .available
         }
@@ -677,11 +599,7 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if !networkServingAllowed {
             actions[.linkAccount] = policyBlock
         } else if linking != nil {
-            actions[.linkAccount] = .blocked(
-                code: "linking_in_progress",
-                reason: "Browser sign-in already in progress.",
-                remediation: .continueBrowserSignIn
-            )
+            actions[.linkAccount] = blocked("linking_in_progress", "Browser sign-in already in progress.", .continueBrowserSignIn)
         } else {
             actions[.linkAccount] = .available
         }
@@ -689,11 +607,7 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if !networkServingAllowed {
             actions[.signInDashboard] = policyBlock
         } else if !linked {
-            actions[.signInDashboard] = .blocked(
-                code: "account_not_linked",
-                reason: "Link your Darkbloom account first.",
-                remediation: .linkAccount
-            )
+            actions[.signInDashboard] = blocked("account_not_linked", "Link your Darkbloom account first.", .linkAccount)
         } else {
             actions[.signInDashboard] = .available
         }
@@ -701,23 +615,11 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if !networkServingAllowed {
             actions[.enableAutopilot] = policyBlock
         } else if hasPair {
-            actions[.enableAutopilot] = .blocked(
-                code: "cluster_pair_active",
-                reason: "Autopilot is unavailable in cluster mode.",
-                remediation: nil
-            )
+            actions[.enableAutopilot] = blocked("cluster_pair_active", "Autopilot is unavailable in cluster mode.")
         } else if !linked {
-            actions[.enableAutopilot] = .blocked(
-                code: "account_not_linked",
-                reason: "Link your Darkbloom account first.",
-                remediation: .linkAccount
-            )
+            actions[.enableAutopilot] = blocked("account_not_linked", "Link your Darkbloom account first.", .linkAccount)
         } else if eligibleCount == 0 {
-            actions[.enableAutopilot] = .blocked(
-                code: "no_fitting_model",
-                reason: ramDetail,
-                remediation: .openHardwareLimits
-            )
+            actions[.enableAutopilot] = blocked("no_fitting_model", ramDetail, .openHardwareLimits)
         } else {
             actions[.enableAutopilot] = .available
         }
@@ -725,17 +627,9 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if !networkServingAllowed {
             actions[.viewEarnings] = policyBlock
         } else if !linked {
-            actions[.viewEarnings] = .blocked(
-                code: "account_not_linked",
-                reason: "Link your Darkbloom account to view settled earnings.",
-                remediation: .linkAccount
-            )
+            actions[.viewEarnings] = blocked("account_not_linked", "Link your Darkbloom account to view settled earnings.", .linkAccount)
         } else if needsDashSignIn {
-            actions[.viewEarnings] = .blocked(
-                code: "dashboard_sign_in_needed",
-                reason: safeCloudErr,
-                remediation: .signInDashboard
-            )
+            actions[.viewEarnings] = blocked("dashboard_sign_in_needed", safeCloudErr, .signInDashboard)
         } else {
             actions[.viewEarnings] = .available
         }
@@ -743,33 +637,23 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         if isOn && localEndpointAvailable && activeChatModelID != nil {
             actions[.chatWithModel] = .available
         } else if !hasModel {
-            actions[.chatWithModel] = .blocked(
-                code: "needs_model",
-                reason: "Download a model and start serving to chat locally.",
-                remediation: .openModelsTab
-            )
+            actions[.chatWithModel] = blocked("needs_model", "Download a model and start serving to chat locally.", .openModelsTab)
         } else {
-            actions[.chatWithModel] = .blocked(
-                code: "not_serving",
-                reason: "Choose My apps or Earn to start the local endpoint.",
-                remediation: .startLocalServing
-            )
+            actions[.chatWithModel] = blocked("not_serving", "Choose My apps or Earn to start the local endpoint.", .startLocalServing)
         }
 
         if !networkServingAllowed {
             actions[.withdrawPayouts] = policyBlock
         } else if !linked {
-            actions[.withdrawPayouts] = .blocked(
-                code: "account_not_linked",
-                reason: "Link your Darkbloom account first (no deposit required).",
-                remediation: .linkAccount
+            actions[.withdrawPayouts] = blocked(
+                "account_not_linked",
+                "Link your Darkbloom account first (no deposit required).",
+                .linkAccount
             )
         } else if balance == 0 {
-            actions[.withdrawPayouts] = .blocked(
-                code: "zero_balance",
-                reason: "Payout balance is $0.00. No funding is needed — "
-                    + "serve verified jobs to accrue USD.",
-                remediation: nil
+            actions[.withdrawPayouts] = blocked(
+                "zero_balance",
+                "Payout balance is $0.00. No funding is needed — serve verified jobs to accrue USD."
             )
         } else {
             actions[.withdrawPayouts] = .available
@@ -790,86 +674,45 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
         func byID(_ id: String) -> Blocker? {
             blockers.first { $0.id == id }
         }
-
-        if let b = byID("action_error") {
-            return (
-                .error,
-                step(.blocked, b.title, b.detail, primaryTitle: "Dismiss", primaryRemediation: .dismissFailure)
-            )
+        func singleStep(_ id: String, _ stage: Stage, _ tone: Tone, _ label: String, _ fix: Remediation) -> (Stage, NextStep?)? {
+            guard let b = byID(id) else { return nil }
+            return (stage, step(tone, b.title, b.detail, primaryTitle: label, primaryRemediation: fix))
         }
+
+        if let res = singleStep("action_error", .error, .blocked, "Dismiss", .dismissFailure) { return res }
         if let b = byID("linking_in_progress") {
             return (
                 .linkingInProgress,
                 step(
-                    .info,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Continue in Browser",
-                    primaryRemediation: .continueBrowserSignIn,
-                    secondaryTitle: "Cancel",
-                    secondaryRemediation: .cancelSignIn
+                    .info, b.title, b.detail,
+                    primaryTitle: "Continue in Browser", primaryRemediation: .continueBrowserSignIn,
+                    secondaryTitle: "Cancel", secondaryRemediation: .cancelSignIn
                 )
             )
         }
-        if let b = byID("catalog_unavailable") {
-            return (
-                .noFittingModel,
-                step(
-                    .attention,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Refresh Models",
-                    primaryRemediation: .refreshModels
-                )
-            )
-        }
-        if let b = byID("no_fitting_model") {
-            return (
-                .noFittingModel,
-                step(
-                    .attention,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Open Hardware Limits",
-                    primaryRemediation: .openHardwareLimits
-                )
-            )
-        }
-        if let b = byID("downloading_model") {
-            return (
-                .downloadingModel,
-                step(
-                    .info,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "View Models",
-                    primaryRemediation: .openModelsTab
-                )
-            )
+        for (id, stage, tone, label, fix): (String, Stage, Tone, String, Remediation) in [
+            ("catalog_unavailable", .noFittingModel, .attention, "Refresh Models", .refreshModels),
+            ("no_fitting_model", .noFittingModel, .attention, "Open Hardware Limits", .openHardwareLimits),
+            ("downloading_model", .downloadingModel, .info, "View Models", .openModelsTab),
+        ] {
+            if let res = singleStep(id, stage, tone, label, fix) { return res }
         }
         if let b = byID("needs_model") {
             if networkServingAllowed {
                 return (
                     .needsModel,
                     step(
-                        .info,
-                        b.title,
-                        b.detail,
-                        primaryTitle: "Download Model",
-                        primaryRemediation: b.remediation,
-                        secondaryTitle: "Browse Models",
-                        secondaryRemediation: .openModelsTab
+                        .info, b.title, b.detail,
+                        primaryTitle: "Download Model", primaryRemediation: b.remediation,
+                        secondaryTitle: "Browse Models", secondaryRemediation: .openModelsTab
                     )
                 )
             }
             return (
                 .blockedByPolicy,
                 step(
-                    .attention,
-                    "No model on disk while offline",
-                    policyDetail,
-                    primaryTitle: "Open Settings",
-                    primaryRemediation: .openSecuritySettings
+                    .attention, "No model on disk while offline", policyDetail,
+                    primaryTitle: "Open Settings", primaryRemediation: .openSecuritySettings
                 )
             )
         }
@@ -880,11 +723,8 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
             return (
                 isOn ? .servingLocal : .blockedByPolicy,
                 step(
-                    .attention,
-                    b.title,
-                    detail,
-                    primaryTitle: "Open Settings",
-                    primaryRemediation: .openSecuritySettings,
+                    .attention, b.title, detail,
+                    primaryTitle: "Open Settings", primaryRemediation: .openSecuritySettings,
                     secondaryTitle: isOn ? nil : "Serve My Apps",
                     secondaryRemediation: isOn ? nil : .startLocalServing
                 )
@@ -894,68 +734,28 @@ public struct DarkbloomActionGraph: Equatable, Sendable {
             return (
                 .needsAccountLink,
                 step(
-                    .info,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Link Account",
-                    primaryRemediation: .linkAccount,
+                    .info, b.title, b.detail,
+                    primaryTitle: "Link Account", primaryRemediation: .linkAccount,
                     secondaryTitle: isOn ? nil : "Serve My Apps",
                     secondaryRemediation: isOn ? nil : .startLocalServing
                 )
             )
         }
-        if let b = byID("identity_unverified") {
-            return (
-                .identityUnverified,
-                step(
-                    .attention,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Run Checks",
-                    primaryRemediation: .runVerificationChecks
-                )
-            )
+        if let res = singleStep("identity_unverified", .identityUnverified, .attention, "Run Checks", .runVerificationChecks) {
+            return res
         }
-        if let b = byID("qos_paused") {
-            return (
-                .pausedByQoS,
-                step(
-                    .attention,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Adjust Auto-Pause",
-                    primaryRemediation: .openAutoPauseSettings
-                )
-            )
+        if let res = singleStep("qos_paused", .pausedByQoS, .attention, "Adjust Auto-Pause", .openAutoPauseSettings) {
+            return res
         }
         if localBurstYielded {
             return (.yieldedForLocalBurst, nil)
         }
-        if let b = byID("dashboard_sign_in_needed") {
-            let stage: Stage = isOn ? (alsoServe ? .earning : .servingLocal) : .readyToServe
-            return (
-                stage,
-                step(
-                    .attention,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Sign In",
-                    primaryRemediation: .signInDashboard
-                )
-            )
+        let activeStage: Stage = isOn ? (alsoServe ? .earning : .servingLocal) : .readyToServe
+        if let res = singleStep("dashboard_sign_in_needed", activeStage, .attention, "Sign In", .signInDashboard) {
+            return res
         }
-        if let b = byID("limits_pending_apply") {
-            let stage: Stage = isOn ? (alsoServe ? .earning : .servingLocal) : .readyToServe
-            return (
-                stage,
-                step(
-                    .info,
-                    b.title,
-                    b.detail,
-                    primaryTitle: "Apply Limits",
-                    primaryRemediation: .applyResourceLimits
-                )
-            )
+        if let res = singleStep("limits_pending_apply", activeStage, .info, "Apply Limits", .applyResourceLimits) {
+            return res
         }
         if !isOn {
             return (

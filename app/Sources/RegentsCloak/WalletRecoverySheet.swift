@@ -217,11 +217,11 @@ struct WalletRecoverySheet: View {
                     return try WalletRecoveryVault.seal(entries: entries, passphrase: secretPass)
                 }.value
             } catch { errorMessage = error.localizedDescription; return }
-            let panel = NSSavePanel()
             let tag = ISO8601DateFormatter.string(from: .now, timeZone: .current, formatOptions: [.withFullDate])
-            panel.nameFieldStringValue = "Regents-Cloak-Wallets-\(tag).\(WalletRecoveryVault.fileExtension)"
-            panel.canCreateDirectories = true; panel.isExtensionHidden = false
-            guard await panel.presentAsync() == .OK, let dest = panel.url else { return }
+            guard let dest = await CloakFilePanel.pickAsync(CloakFilePanel.save(
+                name: "Regents-Cloak-Wallets-\(tag).\(WalletRecoveryVault.fileExtension)",
+                isExtensionHidden: false
+            )) else { return }
             do {
                 try WalletRecoveryVault.write(sealedData, to: dest)
             } catch { errorMessage = "Could not write backup file: \(error.localizedDescription)"; return }
@@ -240,9 +240,8 @@ struct WalletRecoverySheet: View {
         busy = true
         Task {
             defer { busy = false }
-            let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-            if let t = UTType(filenameExtension: WalletRecoveryVault.fileExtension) { panel.allowedContentTypes = [t, .json] }
-            guard await panel.presentAsync() == .OK, let url = panel.url else { return }
+            let types = UTType(filenameExtension: WalletRecoveryVault.fileExtension).map { [$0, .json] } ?? []
+            guard let url = await CloakFilePanel.pickAsync(CloakFilePanel.open(types: types)) else { return }
             selectedBackupURL = url; unlockedPayload = nil; restoreLimit = 50; errorMessage = nil; successMessage = nil
         }
     }

@@ -244,9 +244,10 @@ struct PrivateInboxView: View {
     }
 
     private func importLocalFiles() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true; panel.canChooseFiles = true; panel.canChooseDirectories = false
-        panel.message = "Choose text files, Markdown notes, PDFs, screenshots, or recordings to extract on this Mac."
+        let panel = CloakFilePanel.open(
+            message: "Choose text files, Markdown notes, PDFs, screenshots, or recordings to extract on this Mac.",
+            multiple: true
+        )
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         ingestURLs(panel.urls)
     }

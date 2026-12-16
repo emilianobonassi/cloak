@@ -303,11 +303,7 @@ final class ArkhaiStore {
             params["hasTorSocket"] = true
         }
         for (k, v) in extra { params[k] = v }
-        let raw = String(data: try JSONSerialization.data(withJSONObject: params), encoding: .utf8) ?? "{}"
-        let out = try await Task.detached(priority: .userInitiated) {
-            try CloakFFI.invokeRawJSONData(op, rawParamsJSON: raw)
-        }.value
-        return try JSONDecoder().decode(R.self, from: out)
+        return try await ScienceFFI.call(op, params)
     }
 
     private func runBusy(clearError: Bool = true, _ work: () async throws -> Void) async {

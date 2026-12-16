@@ -100,7 +100,7 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
         )
     }
 
-    private static func runLabel(_ run: AntseedMode.Run) -> String {
+    static func runLabel(_ run: AntseedMode.Run) -> String {
         switch run {
         case .off: "off"
         case .starting: "starting"
@@ -111,7 +111,7 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
         }
     }
 
-    private static func colonyLabel(_ phase: ColonyWorker.Phase) -> String {
+    static func colonyLabel(_ phase: ColonyWorker.Phase) -> String {
         switch phase {
         case .idle: "idle"
         case .starting: "starting"

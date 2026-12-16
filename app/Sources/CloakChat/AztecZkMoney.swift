@@ -73,76 +73,18 @@ public enum ZkMoneyHex {
     }
 }
 
-/// Pure Swift Keccak-256 (Ethereum / ENS `0x01` domain padding, NOT NIST SHA3-256).
+/// Ethereum / ENS Keccak-256 (`0x01` domain padding, NOT NIST SHA3-256), delegating to `ShieldedEIP55`.
 public enum ZkMoneyKeccak {
-    private static let rc: [UInt64] = [
-        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
-    ]
-    private static let rot: [Int] = [
-        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
-    ]
-
     public static func hash(_ input: Data) -> Data {
-        var state = [UInt64](repeating: 0, count: 25)
-        let rate = 136
-        var padded = [UInt8](input)
-        padded.append(0x01)
-        while padded.count % rate != rate - 1 { padded.append(0x00) }
-        padded.append(0x80)
-        for offset in stride(from: 0, to: padded.count, by: rate) {
-            for i in 0..<(rate / 8) {
-                var lane: UInt64 = 0
-                for b in 0..<8 { lane |= UInt64(padded[offset + i * 8 + b]) << (b * 8) }
-                state[i] ^= lane
-            }
-            keccakF1600(&state)
-        }
-        var out = Data(count: 32)
-        for i in 0..<4 {
-            let lane = state[i]
-            for b in 0..<8 { out[i * 8 + b] = UInt8((lane >> (b * 8)) & 0xFF) }
-        }
-        return out
+        Data(ShieldedEIP55.keccak256(input))
     }
 
-    public static func hash(_ string: String) -> Data { hash(Data(string.utf8)) }
+    public static func hash(_ string: String) -> Data {
+        hash(Data(string.utf8))
+    }
 
     public static func selectorHex(_ signature: String) -> String {
         ZkMoneyHex.encode(hash(signature).prefix(4))
-    }
-
-    private static func keccakF1600(_ a: inout [UInt64]) {
-        var b = [UInt64](repeating: 0, count: 25)
-        var c = [UInt64](repeating: 0, count: 5)
-        var d = [UInt64](repeating: 0, count: 5)
-        for round in 0..<24 {
-            for x in 0..<5 { c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] }
-            for x in 0..<5 {
-                let r = c[(x + 1) % 5]
-                d[x] = c[(x + 4) % 5] ^ ((r << 1) | (r >> 63))
-            }
-            for i in 0..<25 { a[i] ^= d[i % 5] }
-            for x in 0..<5 {
-                for y in 0..<5 {
-                    let i = x + 5 * y
-                    let r = rot[i]
-                    let v = a[i]
-                    b[y + 5 * ((2 * x + 3 * y) % 5)] = r == 0 ? v : ((v << r) | (v >> (64 - r)))
-                }
-            }
-            for y in 0..<5 {
-                let row = y * 5
-                for x in 0..<5 {
-                    a[row + x] = b[row + x] ^ (~b[row + ((x + 1) % 5)] & b[row + ((x + 2) % 5)])
-                }
-            }
-            a[0] ^= rc[round]
-        }
     }
 }
 

@@ -212,23 +212,11 @@ struct BioConformationStudioView: View {
                         ForEach(BioTrajectoryPreset.allCases) { Text(verbatim: $0.rawValue).tag($0) }
                     }
                     .labelsHidden().controlSize(.small).frame(maxWidth: 200)
-                    .onChange(of: store.conformationPreset) { _, _ in
-                        pdbLoadGeneration &+= 1
-                        isPlaying = false
-                        progress = 0.25
-                        store.loadedPDB = nil
-                        loadError = nil
-                    }
+                    .onChange(of: store.conformationPreset) { _, _ in resetLoadedPDB() }
                     Button { pickLocalPDB() } label: { Label("Open .pdb…", systemImage: "cube") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     if loadedPDB != nil {
-                        Button("Reset") {
-                            pdbLoadGeneration &+= 1
-                            isPlaying = false
-                            progress = 0.25
-                            store.loadedPDB = nil
-                            loadError = nil
-                        }
+                        Button("Reset") { resetLoadedPDB() }
                             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     }
                 }
@@ -417,13 +405,19 @@ struct BioConformationStudioView: View {
         }
     }
 
+    private func resetLoadedPDB() {
+        pdbLoadGeneration &+= 1
+        isPlaying = false
+        progress = 0.25
+        store.loadedPDB = nil
+        loadError = nil
+    }
+
     private func pickLocalPDB() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [UTType(filenameExtension: "pdb") ?? .plainText, .plainText]
-        panel.prompt = "Load Local PDB"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(
+            prompt: "Load Local PDB",
+            types: [UTType(filenameExtension: "pdb") ?? .plainText, .plainText]
+        )) else { return }
         loadPDB(from: url)
     }
 

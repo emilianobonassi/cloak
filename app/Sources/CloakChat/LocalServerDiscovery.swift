@@ -110,7 +110,7 @@ public struct DiscoveredLocalModel: Identifiable, Equatable, Hashable, Sendable,
     }
     public var supportsEmbeddings: Bool { capabilities.contains("embeddings") }
     public var supportsDecisions: Bool { capabilities.contains("decision") }
-    public var displayName: String {
+    public static func cleanDisplayName(for modelID: String) -> String {
         let stripped = (modelID.split(separator: "/").last.map(String.init) ?? modelID)
             .replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)
             .replacingOccurrences(of: "_", with: " ")
@@ -118,6 +118,10 @@ public struct DiscoveredLocalModel: Identifiable, Equatable, Hashable, Sendable,
         if !stripped.isEmpty { return stripped }
         let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Unnamed model" : trimmed
+    }
+
+    public var displayName: String {
+        Self.cleanDisplayName(for: modelID)
     }
 
     public init(

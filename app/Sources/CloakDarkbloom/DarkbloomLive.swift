@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 import Security
 
@@ -213,17 +214,14 @@ public enum Darkbloom {
         guard DarkbloomPricing.endpoint.scheme == "https",
               DarkbloomPricing.endpoint.user == nil,
               DarkbloomPricing.endpoint.password == nil else { return nil }
-        var req = URLRequest(url: DarkbloomPricing.endpoint); req.timeoutInterval = 10; req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let cfg = URLSessionConfiguration.ephemeral; cfg.urlCache = nil; cfg.httpCookieStorage = nil; cfg.httpShouldSetCookies = false
-        let session = URLSession(configuration: cfg, delegate: DarkbloomNoRedirect.shared, delegateQueue: nil); defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: DarkbloomPricing.endpoint)
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 10, resourceTimeout: 20)
+        defer { session.finishTasksAndInvalidate() }
         guard let (data, resp) = try? await session.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONDecoder.darkbloom.decode(DarkbloomPricing.self, from: data)
     }
-}
-
-private final class DarkbloomNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = DarkbloomNoRedirect()
-    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest: URLRequest) async -> URLRequest? { nil }
 }
 
 public struct DarkbloomControlClient: Sendable {
@@ -353,10 +351,5 @@ public struct DarkbloomControl: Sendable {
         return answer
     }
 
-    private static let session: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil; cfg.requestCachePolicy = .reloadIgnoringLocalCacheData; cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false; cfg.connectionProxyDictionary = [:]; cfg.timeoutIntervalForRequest = 25
-        return URLSession(configuration: cfg, delegate: DarkbloomNoRedirect.shared, delegateQueue: nil)
-    }()
+    private static let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 25, bypassProxies: true)
 }

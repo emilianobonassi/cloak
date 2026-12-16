@@ -322,10 +322,11 @@ struct SentCloudReceiptSheet: View {
         isExporting = true
         Task {
             defer { isExporting = false }
-            let panel = NSSavePanel()
-            panel.title = "Export Receipt"; panel.allowedContentTypes = [.json]
-            panel.nameFieldStringValue = "cloak-receipt-\(receipt.turnID.uuidString.prefix(8).lowercased()).json"
-            guard await panel.presentAsync() == .OK, let url = panel.url else { return }
+            guard let url = await CloakFilePanel.pickAsync(CloakFilePanel.save(
+                title: "Export Receipt",
+                name: "cloak-receipt-\(receipt.turnID.uuidString.prefix(8).lowercased()).json",
+                types: [.json]
+            )) else { return }
             let bundle = CloudReceiptBundleExporter.makeBundle(
                 receipts: [receipt],
                 build: CloudReceiptBundle.BuildPosture(

@@ -1,3 +1,4 @@
+import CloakControl
 import CoreServices
 import CryptoKit
 import Darwin
@@ -25,22 +26,8 @@ public enum DarkbloomInstaller {
         public let version: String
         public let url: String
         public let bundleHash: String
-        public let binaryHash: String?
-        public let metallibHash: String?
-
-        public init(
-            version: String,
-            url: String,
-            bundleHash: String,
-            binaryHash: String? = nil,
-            metallibHash: String? = nil
-        ) {
-            self.version = version
-            self.url = url
-            self.bundleHash = bundleHash
-            self.binaryHash = binaryHash
-            self.metallibHash = metallibHash
-        }
+        public var binaryHash: String? = nil
+        public var metallibHash: String? = nil
     }
 
     public static func isAllowedDownloadURL(_ url: URL) -> Bool {
@@ -177,12 +164,7 @@ public enum DarkbloomInstaller {
         }
 
         await progress(.checking)
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false
-        cfg.timeoutIntervalForRequest = 30
-        let session = URLSession(configuration: cfg, delegate: InstallerNoRedirect.shared, delegateQueue: nil)
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 30, resourceTimeout: 604_800)
         defer { session.finishTasksAndInvalidate() }
 
         var metaReq = URLRequest(url: releaseMetadataURL)
@@ -465,18 +447,5 @@ public enum DarkbloomInstaller {
         } catch {
             throw DarkbloomFailure("Hash check failed", detail: error.localizedDescription)
         }
-    }
-}
-
-private final class InstallerNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    static let shared = InstallerNoRedirect()
-
-    func urlSession(
-        _ s: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection r: HTTPURLResponse,
-        newRequest: URLRequest
-    ) async -> URLRequest? {
-        nil
     }
 }

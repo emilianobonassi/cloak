@@ -368,6 +368,20 @@ struct LocalBenchmarksView: View {
 
     // MARK: - Section 3: Your Machine Card Preview
 
+    @ViewBuilder
+    private func machineCardGroup(_ heading: String, items: [StoredBenchmarkReceipt]) -> some View {
+        if !items.isEmpty {
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: heading)
+                    .font(.caption2.weight(.semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(.secondary)
+                ForEach(items.prefix(6)) { machineCardRow($0) }
+            }
+        }
+    }
+
     private var machineCardSection: some View {
         Section("Your Machine Card") {
             if receipts.isEmpty {
@@ -396,32 +410,8 @@ struct LocalBenchmarksView: View {
                         Spacer()
                         CalmStatusLabel("Cloak Signed", .ready, symbol: "checkmark.seal.fill", truncatable: false)
                     }
-
-                    if !taskRuns.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("TASK BENCHMARKS")
-                                .font(.caption2.weight(.semibold))
-                                .tracking(0.5)
-                                .foregroundStyle(.secondary)
-                            ForEach(taskRuns.prefix(6)) { item in
-                                machineCardRow(item)
-                            }
-                        }
-                    }
-
-                    if !speedRuns.isEmpty {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("GENERATION SPEED")
-                                .font(.caption2.weight(.semibold))
-                                .tracking(0.5)
-                                .foregroundStyle(.secondary)
-                            ForEach(speedRuns.prefix(6)) { item in
-                                machineCardRow(item)
-                            }
-                        }
-                    }
+                    machineCardGroup("TASK BENCHMARKS", items: taskRuns)
+                    machineCardGroup("GENERATION SPEED", items: speedRuns)
                 }
                 .padding(14)
                 .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -510,7 +500,7 @@ struct LocalBenchmarksView: View {
                             .controlSize(.small)
 
                             Button("Copy SHA-256") {
-                                copyToPasteboard(item.envelope.payloadSHA256)
+                                Clipboard.copy(item.envelope.payloadSHA256)
                                 lastNotice = "Copied receipt SHA-256."
                             }
                             .controlSize(.small)
@@ -565,55 +555,53 @@ struct LocalBenchmarksView: View {
     }
 
     private func buildTarget() throws -> BenchmarkTarget {
-        let cleanAdapter = adapterName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanQuant = quantizationOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanKey = loopbackAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quant = quantizationOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let adapter = adapterName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = loopbackAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let url: URL
+        let modelID: String
+        var displayName: String?
+        let engine: String
+        var apiKey: String?
         switch selectedTarget {
         case .discovered(let model):
-            return BenchmarkTarget(
-                endpointURL: model.baseURL,
-                modelID: model.modelID,
-                displayName: model.displayName,
-                runtimeEngine: model.server.rawValue,
-                quantization: cleanQuant.isEmpty ? nil : cleanQuant,
-                adapterName: cleanAdapter.isEmpty ? nil : cleanAdapter
-            )
-        case .externalSelection(let url, let serverName, let modelID):
-            return BenchmarkTarget(
-                endpointURL: url,
-                modelID: modelID,
-                runtimeEngine: serverName,
-                quantization: cleanQuant.isEmpty ? nil : cleanQuant,
-                adapterName: cleanAdapter.isEmpty ? nil : cleanAdapter
-            )
-        case .cloakGateway(let modelName, let label, let engine, let port):
-            guard let url = URL(string: "http://127.0.0.1:\(port)") else {
+            url = model.baseURL
+            modelID = model.modelID
+            displayName = model.displayName
+            engine = model.server.rawValue
+        case .externalSelection(let extURL, let serverName, let extModelID):
+            url = extURL
+            modelID = extModelID
+            engine = serverName
+        case .cloakGateway(let modelName, let label, let gwEngine, let port):
+            guard let gwURL = URL(string: "http://127.0.0.1:\(port)") else {
                 throw CloakBenchError.nonLoopbackEndpoint("http://127.0.0.1:\(port)")
             }
-            return BenchmarkTarget(
-                endpointURL: url,
-                modelID: modelName,
-                displayName: label,
-                runtimeEngine: engine,
-                quantization: cleanQuant.isEmpty ? nil : cleanQuant,
-                adapterName: cleanAdapter.isEmpty ? nil : cleanAdapter,
-                apiKey: cleanKey.isEmpty ? nil : cleanKey
-            )
+            url = gwURL
+            modelID = modelName
+            displayName = label
+            engine = gwEngine
+            apiKey = key.isEmpty ? nil : key
         case .custom:
             let raw = customEndpointText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: raw) else {
+            guard let customURL = URL(string: raw) else {
                 throw CloakBenchError.nonLoopbackEndpoint(raw)
             }
-            return BenchmarkTarget(
-                endpointURL: url,
-                modelID: customModelID.trimmingCharacters(in: .whitespacesAndNewlines),
-                runtimeEngine: customEngine,
-                quantization: cleanQuant.isEmpty ? nil : cleanQuant,
-                adapterName: cleanAdapter.isEmpty ? nil : cleanAdapter,
-                apiKey: cleanKey.isEmpty ? nil : cleanKey
-            )
+            url = customURL
+            modelID = customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            engine = customEngine
+            apiKey = key.isEmpty ? nil : key
         }
+        return BenchmarkTarget(
+            endpointURL: url,
+            modelID: modelID,
+            displayName: displayName,
+            runtimeEngine: engine,
+            quantization: quant.isEmpty ? nil : quant,
+            adapterName: adapter.isEmpty ? nil : adapter,
+            apiKey: apiKey
+        )
     }
 
     private func startBenchmark() {
@@ -637,6 +625,10 @@ struct LocalBenchmarksView: View {
         activeProgress = BenchmarkProgress(stage: "Starting offline benchmark…", completedUnits: 0, totalUnits: suite == .toolCall ? 12 : 256)
 
         runTask = Task {
+            defer {
+                activeProgress = nil
+                runTask = nil
+            }
             do {
                 let envelope = try await runner.run(
                     suite: suite,
@@ -644,28 +636,18 @@ struct LocalBenchmarksView: View {
                     thinkingEnabled: thinking,
                     store: store,
                     onProgress: { progress in
-                        Task { @MainActor in
-                            activeProgress = progress
-                        }
+                        Task { @MainActor in activeProgress = progress }
                     }
                 )
-                activeProgress = nil
-                runTask = nil
                 reloadReceipts()
                 if let decoded = try? envelope.decodedPayload() {
                     lastNotice = "Signed receipt saved: \(decoded.metrics.headlineValue)."
                 }
             } catch is CancellationError {
-                activeProgress = nil
-                runTask = nil
                 lastNotice = "Benchmark cancelled."
             } catch CloakBenchError.cancelled {
-                activeProgress = nil
-                runTask = nil
                 lastNotice = "Benchmark cancelled."
             } catch {
-                activeProgress = nil
-                runTask = nil
                 runError = error.localizedDescription
             }
         }
@@ -680,10 +662,8 @@ struct LocalBenchmarksView: View {
 
     private func exportReceiptJSON(_ item: StoredBenchmarkReceipt) {
         guard let data = try? store.exportJSON(envelope: item.envelope) else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "cloak-bench-\(item.payload.suite.id)-\(item.envelope.payloadSHA256.prefix(12)).json"
+        let name = "cloak-bench-\(item.payload.suite.id)-\(item.envelope.payloadSHA256.prefix(12)).json"
+        let panel = CloakFilePanel.save(name: name, types: [.json])
         panel.begin { response in
             guard response == .OK, let dest = panel.url else { return }
             do {
@@ -703,12 +683,6 @@ struct LocalBenchmarksView: View {
         } catch {
             runError = error.localizedDescription
         }
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
     }
 }
 
@@ -874,9 +848,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                             Spacer()
                             if case .success(let (_, _, envelopePretty)) = previewState {
                                 Button("Copy JSON") {
-                                    let pb = NSPasteboard.general
-                                    pb.clearContents()
-                                    pb.setString(envelopePretty, forType: .string)
+                                    Clipboard.copy(envelopePretty)
                                     copiedFeedback = "Copied exact upload envelope JSON."
                                 }
                                 .controlSize(.small)
@@ -889,27 +861,14 @@ struct BenchmarkSubmissionPreviewSheet: View {
                                 Text("Signed Payload Contents:")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                ScrollView([.vertical, .horizontal]) {
-                                    Text(verbatim: payloadPretty)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(10)
-                                }
-                                .frame(height: 190)
-                                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75))
+                                jsonPreviewBox(payloadPretty, font: .caption, height: 190, padding: 10, opacity: 0.045)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+                                    )
 
                                 DisclosureGroup("Wire Envelope (cloak-bench/1 + Ed25519 Signature)") {
-                                    ScrollView([.vertical, .horizontal]) {
-                                        Text(verbatim: envelopePretty)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .padding(8)
-                                    }
-                                    .frame(height: 130)
-                                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    jsonPreviewBox(envelopePretty, font: .caption2, height: 130, padding: 8, opacity: 0.035)
                                 }
                                 .font(.caption.weight(.medium))
                             }
@@ -978,6 +937,24 @@ struct BenchmarkSubmissionPreviewSheet: View {
         .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
+    private func jsonPreviewBox(
+        _ text: String,
+        font: Font.TextStyle,
+        height: CGFloat,
+        padding: CGFloat,
+        opacity: Double
+    ) -> some View {
+        ScrollView([.vertical, .horizontal]) {
+            Text(verbatim: text)
+                .font(.system(font, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(padding)
+        }
+        .frame(height: height)
+        .background(Color.primary.opacity(opacity), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     private var previewIsValid: Bool {
         if case .success = previewState { return true }
         return false
@@ -1006,9 +983,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                     .buttonStyle(.borderedProminent)
                 }
                 Button("Copy Permalink") {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(sub.permalink, forType: .string)
+                    Clipboard.copy(sub.permalink)
                     copiedFeedback = "Copied permalink."
                 }
                 .controlSize(.small)
@@ -1020,9 +995,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                         URLQueryItem(name: "url", value: sub.permalink),
                     ]
                     if let shareURL = comps?.url?.absoluteString {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(shareURL, forType: .string)
+                        Clipboard.copy(shareURL)
                         copiedFeedback = "Copied X share link."
                     }
                 }
