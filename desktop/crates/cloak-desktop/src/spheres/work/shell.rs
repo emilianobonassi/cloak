@@ -53,7 +53,17 @@ impl Render for WorkWorkbenchView {
                 pick(self.refresh_busy, "Refreshing...", "Refresh"),
                 Btn::Ghost,
                 self.refresh_busy
-                    || (spec.requires_private_cloud_online && !self.is_network_allowed(&sess)),
+                    || (spec.requires_private_cloud_online
+                        && !matches!(
+                            self.active_tab,
+                            WorkTabId::Arkhai
+                                | WorkTabId::Bio
+                                | WorkTabId::Pearl
+                                | WorkTabId::Poidh
+                                | WorkTabId::Imd
+                                | WorkTabId::Malibu
+                        )
+                        && !self.is_network_allowed(&sess)),
                 cx.listener(|this, _, _, cx| this.trigger_refresh(cx)),
             )))
             .when(show_break_ui, |row| {
@@ -425,18 +435,7 @@ impl WorkWorkbenchView {
     ) -> AnyElement {
         if rows.is_empty() {
             let has_filter = !self.filter_query.trim().is_empty() || self.active_facet != "All";
-            let spec = self.active_tab.spec();
-            let body = if has_filter {
-                format!("Try clearing filters ({}).", spec.filter_hint)
-            } else if self.active_tab == WorkTabId::Taskmarket {
-                "No live tasks loaded yet. Search or paste taskmarket.dev/tasks/<id> above, or click Refresh when Cloud is allowed."
-                    .into()
-            } else {
-                format!(
-                    "No live {} loaded for this profile yet. Connect when Cloud is allowed or inspect local status in the detail panel.",
-                    spec.item_nouns.1
-                )
-            };
+            let (title, body) = self.active_tab_empty_copy(has_filter);
             let action = has_filter.then(|| {
                 act_btn(
                     "work-clear-filters",
@@ -458,15 +457,9 @@ impl WorkWorkbenchView {
                 )
                 .into_any_element()
             });
-            return empty_state_card(
-                "work-empty-list",
-                pick(has_filter, "No matching records", "No live records yet"),
-                body,
-                action,
-                cx,
-            )
-            .flex_1()
-            .into_any_element();
+            return empty_state_card("work-empty-list", title, body, action, cx)
+                .flex_1()
+                .into_any_element();
         }
 
         let item_sizes = Rc::new(vec![size(px(0.), px(88.)); rows.len()]);

@@ -1,28 +1,33 @@
 //! Domain-specific detail panels plugged into `WorkWorkbenchShell` for all 12 Local Work tabs,
 //! wired directly to `cloak_core` registries, posture checks, and side-effect-free disk reads.
 
-use super::schema::{PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS, WorkTabId};
+use super::schema::{
+    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
+    WorkTabId, arkhai_stage_label, is_arkhai_deal_in_flight, parse_canonical_arkhai_quote_line,
+};
 use super::state::{AntseedOfferSort, AntseedSubTab, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
-    DEFAULT_ARKHAI_REGISTRY_URL, compiled_arkhai_contracts, evaluate_arkhai_network_posture,
+    AlkahestStage, ArkhaiGpu, ArkhaiNetwork, ArkhaiProposalStatus, DEFAULT_ARKHAI_REGISTRY_URL,
+    arkhai_mcp_tool_definitions, check_bounty_compute_margin, checked_escrow_total_cents,
+    compiled_arkhai_contracts, evaluate_arkhai_network_posture, format_usd_cents,
     verify_arkhai_contract,
 };
+use cloak_core::imd::models::ImdRoute;
 use cloak_core::notebooks::{
-    PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION, notebook_template_catalog,
+    NotebookTemplateKind, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION, notebook_template_catalog,
 };
 use cloak_core::pearl::{PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency};
-use cloak_core::poidh::{PoidhNetwork, evaluate_poidh_egress};
+use cloak_core::poidh::evaluate_poidh_egress;
 use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
-    ScienceNetworkGate, SciencePrivacyProfile,
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, action_group, action_row, adaptive_row, btn, choice_strip, col,
+    Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, choice_btn, choice_strip, col,
     end_truncate, format_usd_micros, grouped_rows, human_plural, kv_sub, metrics_rows,
-    notice_banner, pick, section_header, section_kv,
+    notice_banner, pick, quiet_value, section_header, section_kv, wrap_bar,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -64,7 +69,7 @@ impl WorkWorkbenchView {
             T::Yukon => self.render_yukon_panel(cx).into_any_element(),
             T::Bio => self.render_bio_panel(sess, cx).into_any_element(),
             T::Pearl => self.render_pearl_panel(sess, cx).into_any_element(),
-            T::Imd => self.render_imd_panel(cx).into_any_element(),
+            T::Imd => self.render_imd_panel(sess, cx).into_any_element(),
             T::Visa => self.render_visa_panel(sess, cx).into_any_element(),
         }
     }
@@ -80,11 +85,16 @@ impl WorkWorkbenchView {
             .iter()
             .filter(|s| s.support == PlatformSupportKind::CrossPlatform)
             .count();
-        let daily_spent = self
-            .read_only_pearl_spend()
-            .map_or(self.pearl_spend.durable_daily_spent_micro_usd, |s| {
-                s.effective_today_micro_usd
-            });
+        let pearl_metric = match self.read_only_pearl_spend() {
+            Some((spend, cap)) => (
+                format_usd_micros(spend.effective_today_micro_usd),
+                format!("of {} UTC cap", format_usd_micros(cap)),
+            ),
+            None => (
+                "Not loaded".into(),
+                "Open Pearl to inspect durable spend".into(),
+            ),
+        };
 
         v_flex()
             .w_full()
@@ -114,11 +124,8 @@ impl WorkWorkbenchView {
                     ),
                     (
                         "Pearl Daily Spend",
-                        format_usd_micros(daily_spent),
-                        format!(
-                            "of {} UTC cap",
-                            format_usd_micros(self.pearl_spend.daily_cap_micro_usd)
-                        ),
+                        pearl_metric.0,
+                        pearl_metric.1,
                     ),
                 ],
                 cx,
@@ -575,33 +582,114 @@ impl WorkWorkbenchView {
         let port = self.host_readonly.read(cx).host.door_port;
         let caps = self.service.platform_capabilities();
         let mac_silicon = caps.os == "macos" && caps.arch == "aarch64";
-        section_kv(
-            "malibu-route-group",
-            "Malibu 10x · Live Pool, HF Alias Bridge & Cloak Incognito Route",
+        let mut out = col().child(section_header(
+            "Malibu · 3-OS Incognito Client & macOS Apple Silicon MLX Host",
             Some(
-                "Serving hosts see masked prompt text; Privacy Shield scrubs locally first.".into(),
+                "Client pool routes through Cloak Privacy Shield on all 3 OSes; local MLX hosting is macOS Apple Silicon only."
+                    .into(),
             ),
-            [
-                (
-                    "Cloak Incognito Agent Route Plan",
-                    format!("127.0.0.1:{port} -> Privacy Shield -> api.malibu.tech/v1"),
-                    pick(self.is_network_allowed(sess), "Route allowed", "Paused"),
-                ),
-                (
-                    "MLX Compute Host Console (macprovider-cli)",
-                    if mac_silicon {
-                        "Apple Silicon macOS detected — local MLX hosting supported.".into()
-                    } else {
-                        format!(
-                            "Client-only on {}/{}. MLX host requires macOS Apple Silicon.",
-                            caps.os, caps.arch
-                        )
-                    },
-                    pick(mac_silicon, "Host capable", "Client only"),
-                ),
-            ],
             cx,
-        )
+        ));
+        match &self.malibu_state {
+            LiveLoadState::NotLoaded => out.child(grouped_rows(
+                "malibu-not-loaded",
+                [action_row(
+                    "Malibu Local Status Not Loaded",
+                    "Inspect read-only Malibu disclosures, egress posture, and local host state (zero disk writes).",
+                    ("malibu-load-btn", "Load Snapshot", Btn::Primary, false),
+                    cx.listener(|this, _, _, cx| this.load_malibu_state(cx)),
+                    cx,
+                )],
+                cx,
+            )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Malibu local inspection failed",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "malibu-retry-btn",
+                    "Retry Load",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| this.load_malibu_state(cx)),
+                )),
+            LiveLoadState::Loaded(ro) => {
+                let host_summary = if !mac_silicon {
+                    format!(
+                        "Client-only on {}/{}. Local MLX hosting requires macOS Apple Silicon.",
+                        caps.os, caps.arch
+                    )
+                } else {
+                    format!(
+                        "CLI: {} · LaunchAgent: {} · Config: {} · Manifest: {}",
+                        pick(ro.cli_present, "Present", "Missing"),
+                        pick(ro.launch_agent_present, "Installed", "Not installed"),
+                        pick(ro.config_present, "Saved", "None"),
+                        pick(ro.install_manifest_present, "Present", "None")
+                    )
+                };
+                let mut rows = vec![
+                    action_row(
+                        "Cloak Incognito Client Route (3-OS)",
+                        format!(
+                            "127.0.0.1:{port} -> Privacy Shield -> {} (default {})",
+                            ro.api_base, ro.default_model
+                        ),
+                        ("malibu-refresh-local", "Refresh Local", Btn::Ghost, false),
+                        cx.listener(|this, _, _, cx| this.load_malibu_state(cx)),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Egress Posture",
+                        ro.egress_reason
+                            .clone()
+                            .unwrap_or_else(|| "Direct Private Cloud HTTPS allowed.".into()),
+                        pick(ro.egress_allowed && self.is_network_allowed(sess), "Allowed", "Paused"),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Local MLX Host Availability",
+                        host_summary,
+                        if !mac_silicon {
+                            "Client only"
+                        } else if ro.cli_present {
+                            "Host CLI found"
+                        } else {
+                            "Capable (not installed)"
+                        },
+                        cx,
+                    ),
+                    kv_sub(
+                        "Plaintext & Verification Boundary",
+                        format!("{} {}", ro.plaintext_boundary, ro.verification_boundary),
+                        "Honest disclosure",
+                        cx,
+                    ),
+                    kv_sub(
+                        "App Attest & Beta Credits",
+                        format!("{} {}", ro.app_attest_boundary, ro.credits_notice),
+                        format!("{} proposals", ro.proposals.len()),
+                        cx,
+                    ),
+                ];
+                if let Some(obs) = &ro.last_observed_at {
+                    rows.push(kv_sub(
+                        "Last Host Observation",
+                        format!(
+                            "CLI {} · Pool {}",
+                            ro.last_cli_version.as_deref().unwrap_or("unknown"),
+                            ro.last_pool_status.as_deref().unwrap_or("none")
+                        ),
+                        obs.clone(),
+                        cx,
+                    ));
+                }
+                out = out.child(grouped_rows("malibu-route-group", rows, cx));
+                out
+            }
+        }
     }
 
     fn render_taskmarket_panel(
@@ -775,67 +863,186 @@ impl WorkWorkbenchView {
     }
 
     fn render_poidh_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tor_port, tor_unix) = self.live_managed_tor_endpoint();
-        let tor_proxy = sess.tor_available.then(|| {
-            tor_port
-                .map(|p| format!("socks5h://127.0.0.1:{p}"))
-                .or(tor_unix)
-        });
+        let tor_proxy = self.live_tor_proxy_uri(sess.tor_available);
         let egress = evaluate_poidh_egress(
             sess.security_profile,
             sess.offline_session_enforced,
-            true,
-            tor_proxy.flatten().as_deref(),
+            self.poidh_via_tor,
+            tor_proxy.as_deref(),
         );
-        let pin = self.read_only_poidh_pinning();
-        let chains = PoidhNetwork::ALL
-            .iter()
-            .map(|n| format!("{n:?} ({})", n.chain_id()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let v3 = PoidhNetwork::ALL
-            .iter()
-            .filter(|n| !n.v3_core_contract().is_empty())
-            .count();
-        section_kv(
-            "poidh-group",
-            "POIDH · EXIF Preflight, IPFS Pinning & Tor Step-1 Shield",
+        let step1 = evaluate_poidh_egress(
+            sess.security_profile,
+            sess.offline_session_enforced,
+            true,
+            tor_proxy.as_deref(),
+        );
+        let mut out = col().child(section_header(
+            "POIDH v3 · Chain Pins, Local Cache, Proof Preflight & Tor Step-1",
             Some(
-                "Local EXIF/GPS scrub runs before IPFS pinning; Step-1 shield requires Tor.".into(),
+                "Zero disk writes on read; Step-1 shield routes over Tor with zero clearnet fallback."
+                    .into(),
             ),
-            [
-                (
-                    "Canonical POIDH v3 Networks",
-                    format!("{chains} ({v3} v3 contracts pinned in cloak-core)."),
-                    "Registry pinned",
-                ),
-                (
-                    "IPFS Proof Pinning",
-                    pin.as_ref().map_or_else(
-                        || "No pinning configuration saved in this profile.".into(),
-                        |s| format!("Provider: {:?} · configured: {}", s.provider, s.configured),
-                    ),
-                    pick(
-                        pin.is_some_and(|s| s.configured),
-                        "Configured",
-                        "Not configured",
-                    ),
-                ),
-                (
-                    "Tor Step-1 Egress Policy",
-                    egress.reason.unwrap_or_else(|| {
-                        pick(
-                            egress.use_tor,
-                            "Routing strictly through Tor SOCKS5 (zero clearnet fallback).",
-                            "Direct HTTPS allowed under Private Cloud.",
-                        )
-                        .into()
-                    }),
-                    pick(egress.allowed && egress.use_tor, "Tor Ready", "Blocked"),
-                ),
-            ],
             cx,
-        )
+        ));
+        match &self.poidh_state {
+            LiveLoadState::NotLoaded => out.child(grouped_rows(
+                "poidh-not-loaded",
+                [action_row(
+                    "POIDH Local State Not Loaded",
+                    "Inspect pinned v3 contracts (Ethereum, Base, Arbitrum), local ops, drafts, and IPFS pinning status.",
+                    ("poidh-load-btn", "Load Snapshot", Btn::Primary, false),
+                    cx.listener(|this, _, _, cx| this.load_poidh_state(cx)),
+                    cx,
+                )],
+                cx,
+            )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "POIDH local state error",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "poidh-retry-btn",
+                    "Retry Load",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| this.load_poidh_state(cx)),
+                )),
+            LiveLoadState::Loaded(ro) => {
+                let chains = ro
+                    .registry
+                    .iter()
+                    .map(|c| format!("{} ({})", c.display_name, c.chain_id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let feed_sub = match &self.poidh_feed {
+                    LiveLoadState::NotLoaded => {
+                        "Not fetched yet — click Fetch Live Feed when Cloud is allowed.".into()
+                    }
+                    LiveLoadState::Error { reason } => format!("Feed error: {reason}"),
+                    LiveLoadState::Loaded(f) => format!(
+                        "{} loaded ({} scanned, via Tor: {}).",
+                        human_plural(f.items.len(), "v3 bounty", "v3 bounties"),
+                        f.total_scanned,
+                        pick(f.verified_via_tor, "Yes", "Direct HTTPS")
+                    ),
+                };
+                out = out
+                    .child(metrics_rows(
+                        [
+                            (
+                                "Pinned v3 Chains",
+                                format!("{}", ro.registry.len()),
+                                chains,
+                            ),
+                            (
+                                "Local Ops & Drafts",
+                                format!("{} / {}", ro.ops.len(), ro.drafts.len()),
+                                "ops.json · drafts.json".into(),
+                            ),
+                            (
+                                "Dedicated Wallet",
+                                pick(
+                                    ro.wallet.as_ref().is_some_and(|w| w.configured),
+                                    "Configured",
+                                    "Not created",
+                                )
+                                .into(),
+                                ro.wallet
+                                    .as_ref()
+                                    .and_then(|w| w.wallet_address.clone())
+                                    .unwrap_or_else(|| "Zero-write check".into()),
+                            ),
+                        ],
+                        cx,
+                    ))
+                    .child(
+                        wrap_bar()
+                            .gap_1p5()
+                            .child(act_btn(
+                                "poidh-refresh-local",
+                                "Refresh Local",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.load_poidh_state(cx)),
+                            ))
+                            .child(choice_btn(
+                                "poidh-tor-toggle",
+                                pick(self.poidh_via_tor, "Feed: Tor", "Feed: Direct HTTPS"),
+                                self.poidh_via_tor,
+                                cx.listener(|this, _, _, cx| {
+                                    this.poidh_via_tor = !this.poidh_via_tor;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn(
+                                "poidh-fetch-feed",
+                                pick(self.refresh_busy, "Loading…", "Fetch Live Feed"),
+                                Btn::Primary,
+                                self.refresh_busy || sess.locked || !egress.allowed,
+                                cx.listener(|this, _, _, cx| this.fetch_poidh_feed(cx)),
+                            ))
+                            .child(act_btn(
+                                "poidh-preflight-check",
+                                "Validate Link / Proof URL",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.check_poidh_input(cx)),
+                            )),
+                    )
+                    .when_some(self.poidh_preflight_note.clone(), |el, (ok, note)| {
+                        el.child(notice_banner(
+                            if ok {
+                                NoticeTone::InfoBlue
+                            } else {
+                                NoticeTone::ErrorRed
+                            },
+                            note,
+                            None,
+                            cx,
+                        ))
+                    })
+                    .child(grouped_rows(
+                        "poidh-group",
+                        [
+                            kv_sub(
+                                "Live Bounty Feed",
+                                feed_sub,
+                                match &self.poidh_feed {
+                                    LiveLoadState::NotLoaded => "Not loaded",
+                                    LiveLoadState::Error { .. } => "Error",
+                                    LiveLoadState::Loaded(f) if f.items.is_empty() => "Empty",
+                                    LiveLoadState::Loaded(_) => "Loaded",
+                                },
+                                cx,
+                            ),
+                            kv_sub(
+                                "IPFS Proof Pinning",
+                                ro.pinning.as_ref().map_or_else(
+                                    || "No pinning configuration saved in this profile.".into(),
+                                    |s| format!("Provider: {:?} · configured: {}", s.provider, s.configured),
+                                ),
+                                pick(
+                                    ro.pinning.as_ref().is_some_and(|s| s.configured),
+                                    "Configured",
+                                    "Not configured",
+                                ),
+                                cx,
+                            ),
+                            kv_sub(
+                                "Tor Step-1 Egress Policy",
+                                step1.reason.unwrap_or_else(|| {
+                                    "Routing strictly through Tor SOCKS5 (zero clearnet fallback)."
+                                        .into()
+                                }),
+                                pick(step1.allowed && step1.use_tor, "Tor Ready", "Blocked"),
+                                cx,
+                            ),
+                        ],
+                        cx,
+                    ));
+                out
+            }
+        }
     }
 
     fn render_arkhai_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
@@ -844,286 +1051,1343 @@ impl WorkWorkbenchView {
             sess.offline_session_enforced,
             sess.tor_available,
         );
-        let pending = self.pending_reconcile_count(WorkTabId::Arkhai);
-        let contracts = compiled_arkhai_contracts();
-        let write_ready = contracts.iter().filter(|c| c.write_supported).count();
-        let reg_sub = self
-            .selected_row()
-            .and_then(|r| {
-                let cid = r.chain_id?;
-                Some(match verify_arkhai_contract(cid, &r.identifier, false) {
-                    Ok(pin) => format!("Verified pin: {} (chain {})", pin.name, pin.chain_id),
-                    Err(err) => format!("Registry check: {err}"),
-                })
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "{} pinned contracts ({write_ready} write-capable) in cloak-core.",
-                    contracts.len()
-                )
-            });
-
-        action_group(
-            "arkhai-registry-group",
-            "Arkhai SCM 10x · Pinned Registry & Batch Reconcile",
+        let weak_tab = cx.weak_entity();
+        let mut out = col().child(section_header(
+            "Arkhai SCM · Alkahest Escrow, Live Orderbook & Agent Proposals",
             Some(
-                format!("{DEFAULT_ARKHAI_REGISTRY_URL} · ERC-7730 clear-sign lock/reclaim.").into(),
+                format!(
+                    "{DEFAULT_ARKHAI_REGISTRY_URL} · Read-only snapshots separated from owner-gated lock/reclaim."
+                )
+                .into(),
             ),
-            [
-                kv_sub(
-                    "Compiled Contract Registry",
-                    reg_sub,
-                    format!("{} pinned", contracts.len()),
+            cx,
+        ));
+        match &self.arkhai_snapshot {
+            LiveLoadState::NotLoaded => out
+                .child(notice_banner(
+                    NoticeTone::Neutral,
+                    "Arkhai SCM snapshot not loaded yet",
+                    Some(
+                        "Pending escrow & proposal counts are unknown until loaded. Click Load Snapshot for zero-write local inspection."
+                            .into(),
+                    ),
                     cx,
-                ),
-                kv_sub(
-                    "Live Network Posture",
-                    posture.block_reason.unwrap_or(posture.summary),
-                    pick(posture.allowed, "Allowed", "Paused"),
+                ))
+                .child(grouped_rows(
+                    "arkhai-not-loaded",
+                    [
+                        kv_sub(
+                            "Live Network Posture",
+                            posture.block_reason.unwrap_or(posture.summary),
+                            pick(posture.allowed, "Allowed", "Paused"),
+                            cx,
+                        ),
+                        action_row(
+                            "Load Live ArkhaiSnapshot",
+                            format!(
+                                "{} pinned contracts compiled in cloak-core; journal has not been read yet.",
+                                compiled_arkhai_contracts().len()
+                            ),
+                            ("arkhai-load-snapshot", "Load Snapshot", Btn::Primary, false),
+                            cx.listener(|this, _, _, cx| this.load_arkhai_snapshot(cx)),
+                            cx,
+                        ),
+                    ],
                     cx,
-                ),
-                action_row(
-                    "Batch Reconcile Pending Escrows",
+                )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Arkhai SCM snapshot could not be loaded",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "arkhai-retry-snapshot",
+                    "Retry Load Snapshot",
+                    Btn::Primary,
+                    cx.listener(|this, _, _, cx| this.load_arkhai_snapshot(cx)),
+                )),
+            LiveLoadState::Loaded(snap) => {
+                let write_ready = snap.contracts.iter().filter(|c| c.write_supported).count();
+                let weak_net = cx.weak_entity();
+                let sub_body = match self.arkhai_sub_tab {
+                    ArkhaiSubTab::Market => self.render_arkhai_market_tab(snap, sess, cx),
+                    ArkhaiSubTab::Deals => self.render_arkhai_deals_tab(snap, sess, cx),
+                    ArkhaiSubTab::Sell => self.render_arkhai_sell_tab(sess, cx),
+                    ArkhaiSubTab::Agents => self.render_arkhai_agents_tab(snap, sess, cx),
+                };
+                out = out
+                    .child(
+                        wrap_bar()
+                            .gap_1p5()
+                            .child(choice_strip(
+                                "arkhai-subtab",
+                                ArkhaiSubTab::ITEMS,
+                                self.arkhai_sub_tab,
+                                move |tab, _, cx| {
+                                    let _ = weak_tab
+                                        .update(cx, |this, cx| this.set_arkhai_sub_tab(tab, cx));
+                                },
+                            ))
+                            .child(choice_btn(
+                                "arkhai-mode-sim",
+                                "Sim",
+                                !snap.config.live_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_arkhai_config(None, Some(false), None, cx)
+                                }),
+                            ))
+                            .child(choice_btn(
+                                "arkhai-mode-live",
+                                "Live",
+                                snap.config.live_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_arkhai_config(None, Some(true), None, cx)
+                                }),
+                            ))
+                            .child(act_btn(
+                                "arkhai-load-snapshot",
+                                "Refresh",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.load_arkhai_snapshot(cx)),
+                            ))
+                            .child(btn(
+                                "arkhai-batch-reconcile",
+                                "Reconcile",
+                                Btn::Ghost,
+                                sess.locked,
+                                cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx)),
+                            )),
+                    )
+                    .child(sub_body)
+                    .child(metrics_rows(
+                        [
+                            (
+                                "Active Escrows",
+                                format!("{}", snap.active_deal_count),
+                                format!("{} total tracked", snap.deals.len()),
+                            ),
+                            (
+                                "Reclaimable",
+                                format!("{}", snap.reclaimable_deal_count),
+                                format!("{} in-flight tx", snap.action_graph.in_flight_tx_count),
+                            ),
+                            (
+                                "Agent Proposals",
+                                format!("{}", snap.pending_proposal_count),
+                                "PendingOwnerApproval".into(),
+                            ),
+                            (
+                                "Pinned Contracts",
+                                format!("{}", snap.contracts.len()),
+                                format!("{write_ready} write-capable"),
+                            ),
+                        ],
+                        cx,
+                    ))
+                    .child(choice_strip(
+                        "arkhai-net",
+                        &[
+                            (ArkhaiNetwork::EthereumMainnet, "Ethereum (1)"),
+                            (ArkhaiNetwork::BaseSepolia, "Base Sepolia"),
+                            (ArkhaiNetwork::BaseMainnet, "Base RO"),
+                        ],
+                        snap.config.network,
+                        move |net, _, cx| {
+                            let _ = weak_net.update(cx, |this, cx| {
+                                this.update_arkhai_config(Some(net), None, None, cx);
+                            });
+                        },
+                    ))
+                    .child(notice_banner(
+                        if snap.config.live_mode {
+                            NoticeTone::SecurityOrange
+                        } else {
+                            NoticeTone::InfoBlue
+                        },
+                        snap.honesty_notice.clone(),
+                        Some(
+                            format!(
+                                "{} · Next: {}",
+                                snap.action_graph.headline, snap.action_graph.next_step
+                            )
+                            .into(),
+                        ),
+                        cx,
+                    ))
+                    .when_some(snap.action_graph.blockers.first().cloned(), |el, blk| {
+                        el.child(notice_banner(
+                            NoticeTone::SecurityOrange,
+                            format!("Action Graph · {}", blk.summary),
+                            Some(blk.human_action.into()),
+                            cx,
+                        ))
+                    });
+                out
+            }
+        }
+    }
+
+    fn render_arkhai_market_tab(
+        &self,
+        snap: &cloak_core::arkhai::ArkhaiSnapshot,
+        sess: &AppSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let reg_url = snap
+            .config
+            .registry_url
+            .as_deref()
+            .unwrap_or("Not connected (default https://registry.arkhai.io)");
+        let book_sub = match &self.arkhai_orderbook {
+            LiveLoadState::NotLoaded => format!("Registry: {reg_url} · Orderbook not fetched yet."),
+            LiveLoadState::Error { reason } => format!("Orderbook error: {reason}"),
+            LiveLoadState::Loaded(book) => format!(
+                "{} from {} (dropped {} injection, scrubbed {} secrets).",
+                human_plural(book.listings.len(), "listing", "listings"),
+                book.registry_url,
+                book.dropped_injection_count,
+                book.scrubbed_secret_count
+            ),
+        };
+        rows.push(
+            adaptive_row(
+                "Live SCM Orderbook",
+                Some(book_sub.into()),
+                h_flex()
+                    .gap_1()
+                    .when(snap.config.registry_url.is_none(), |el| {
+                        el.child(btn(
+                            "arkhai-save-default-registry",
+                            "Connect Registry",
+                            Btn::Ghost,
+                            sess.locked,
+                            cx.listener(|this, _, _, cx| {
+                                let raw = this.filter_query.trim();
+                                let url =
+                                    if raw.starts_with("http://") || raw.starts_with("https://") {
+                                        raw.to_owned()
+                                    } else {
+                                        DEFAULT_ARKHAI_REGISTRY_URL.to_owned()
+                                    };
+                                this.update_arkhai_config(None, None, Some(Some(url)), cx);
+                            }),
+                        ))
+                    })
+                    .child(btn(
+                        "arkhai-fetch-listings",
+                        pick(self.refresh_busy, "Loading…", "Fetch Live Listings"),
+                        Btn::Primary,
+                        self.refresh_busy || sess.locked || !snap.posture.allowed,
+                        cx.listener(|this, _, _, cx| this.fetch_arkhai_live_listings(cx)),
+                    )),
+                cx,
+            )
+            .into_any_element(),
+        );
+        if let LiveLoadState::Loaded(book) = &self.arkhai_orderbook {
+            for (ix, item) in book.listings.iter().take(6).enumerate() {
+                let (rf, gpu, cnt, hrs, rate, fees) = (
+                    item.reference.clone(),
+                    item.gpu,
+                    item.gpu_count,
+                    self.arkhai_router_hours.max(1).min(item.max_hours.max(1)),
+                    item.hourly_vm_cents,
+                    item.fees_cents,
+                );
+                rows.push(action_row(
                     format!(
-                        "{} awaiting on-chain lock/reclaim check.",
-                        human_plural(pending, "escrow", "escrows")
+                        "{} · {} × {}",
+                        item.reference,
+                        item.gpu_count,
+                        item.gpu.as_str()
+                    ),
+                    format!(
+                        "{}/h + {} fees · Alkahest: {}",
+                        format_usd_cents(item.hourly_vm_cents),
+                        format_usd_cents(item.fees_cents),
+                        pick(item.alkahest_supported, "Supported", "Unverified")
                     ),
                     (
-                        "arkhai-batch-reconcile",
-                        "Inspect Reconcile",
-                        Btn::Primary,
-                        !posture.allowed || sess.locked || pending == 0,
+                        format!("arkhai-stage-listing-{ix}"),
+                        "Stage Deal",
+                        Btn::Ghost,
+                        sess.locked,
                     ),
-                    cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx)),
+                    cx.listener(move |this, _, _, cx| {
+                        this.stage_arkhai_deal(rf.clone(), gpu, cnt, hrs, rate, fees, cx);
+                    }),
+                    cx,
+                ));
+            }
+        }
+        rows.push(
+            adaptive_row(
+                "Compute Intent Router (route_compute_intent)",
+                Some(
+                    format!(
+                        "{} GB VRAM · {} h · Private weights: {} · Dedicated VM: {}",
+                        self.arkhai_router_vram_gb,
+                        self.arkhai_router_hours,
+                        pick(self.arkhai_router_private_weights, "On", "Off"),
+                        pick(self.arkhai_router_dedicated_vm, "On", "Off")
+                    )
+                    .into(),
+                ),
+                wrap_bar()
+                    .gap_1()
+                    .child(choice_btn(
+                        "arkhai-vram-24",
+                        "24 GB",
+                        self.arkhai_router_vram_gb == 24,
+                        cx.listener(|this, _, _, cx| {
+                            this.arkhai_router_vram_gb = 24;
+                            this.run_arkhai_route_intent(cx);
+                        }),
+                    ))
+                    .child(choice_btn(
+                        "arkhai-vram-80",
+                        "80 GB",
+                        self.arkhai_router_vram_gb == 80,
+                        cx.listener(|this, _, _, cx| {
+                            this.arkhai_router_vram_gb = 80;
+                            this.run_arkhai_route_intent(cx);
+                        }),
+                    ))
+                    .child(choice_btn(
+                        "arkhai-vram-141",
+                        "141 GB",
+                        self.arkhai_router_vram_gb == 141,
+                        cx.listener(|this, _, _, cx| {
+                            this.arkhai_router_vram_gb = 141;
+                            this.run_arkhai_route_intent(cx);
+                        }),
+                    ))
+                    .child(choice_btn(
+                        "arkhai-router-private",
+                        "Private Weights",
+                        self.arkhai_router_private_weights,
+                        cx.listener(|this, _, _, cx| {
+                            this.arkhai_router_private_weights =
+                                !this.arkhai_router_private_weights;
+                            this.run_arkhai_route_intent(cx);
+                        }),
+                    ))
+                    .child(choice_btn(
+                        "arkhai-router-dedicated",
+                        "Dedicated VM",
+                        self.arkhai_router_dedicated_vm,
+                        cx.listener(|this, _, _, cx| {
+                            this.arkhai_router_dedicated_vm = !this.arkhai_router_dedicated_vm;
+                            this.run_arkhai_route_intent(cx);
+                        }),
+                    ))
+                    .child(act_btn(
+                        "arkhai-run-router",
+                        "Route Intent",
+                        Btn::Primary,
+                        cx.listener(|this, _, _, cx| this.run_arkhai_route_intent(cx)),
+                    )),
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows.push(
+            adaptive_row(
+                "Local Quote Scrub & Compare (extract_and_scrub_quotes)",
+                Some(
+                    self.arkhai_extraction.as_ref().map_or_else(
+                        || "Paste raw quotes into the search bar or run a local $0 sample scrub."
+                            .into(),
+                        |ex| {
+                            format!(
+                                "{} extracted · {} secrets scrubbed · injection: {}",
+                                human_plural(ex.rows.len(), "quote", "quotes"),
+                                ex.scrubbed_count,
+                                pick(ex.injection_flagged, "Flagged", "Clean")
+                            )
+                        },
+                    )
+                    .into(),
+                ),
+                h_flex()
+                    .gap_1()
+                    .child(act_btn(
+                        "arkhai-extract-quotes",
+                        "Scrub & Extract",
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| this.run_arkhai_extract_quotes(true, cx)),
+                    )),
+                cx,
+            )
+            .into_any_element(),
+        );
+        if let Some(rec) = &self.arkhai_route {
+            rows.push(kv_sub(
+                format!("Recommended: {}", rec.headline),
+                rec.rationale.clone(),
+                format!("{} rails", rec.rails.len()),
+                cx,
+            ));
+            for card in &rec.rails {
+                rows.push(kv_sub(
+                    format!("{}{}", card.title, if card.recommended { " ★" } else { "" }),
+                    card.block_reason
+                        .clone()
+                        .unwrap_or_else(|| format!("{} · {}", card.privacy_posture, card.summary)),
+                    pick(card.eligible, "Eligible", "Blocked"),
+                    cx,
+                ));
+            }
+        }
+        if let Some(ex) = &self.arkhai_extraction {
+            for (ix, q) in ex.rows.iter().enumerate() {
+                let rf = q.reference.clone();
+                let gpu = q.gpu;
+                let fallback_hrs = self.arkhai_router_hours.max(1);
+                let (cnt, hrs, rate, fees) = parse_canonical_arkhai_quote_line(&q.canonical_line)
+                    .unwrap_or_else(|| {
+                        (
+                            1,
+                            fallback_hrs,
+                            (q.total_cents / u64::from(fallback_hrs)).max(1),
+                            0,
+                        )
+                    });
+                rows.push(action_row(
+                    format!("{} · {} × {}", q.reference, cnt, q.gpu.as_str()),
+                    end_truncate(&q.canonical_line, 72),
+                    (
+                        format!("arkhai-stage-quote-{ix}"),
+                        "Stage Deal",
+                        Btn::Ghost,
+                        sess.locked,
+                    ),
+                    cx.listener(move |this, _, _, cx| {
+                        this.stage_arkhai_deal(rf.clone(), gpu, cnt, hrs, rate, fees, cx);
+                    }),
+                    cx,
+                ));
+            }
+        }
+        for pin in &snap.contracts {
+            let check = verify_arkhai_contract(pin.chain_id, &pin.address, false);
+            let write_check = verify_arkhai_contract(pin.chain_id, &pin.address, true);
+            rows.push(kv_sub(
+                format!("{} (chain {})", pin.name, pin.chain_id),
+                format!(
+                    "{} · {:?}",
+                    end_truncate(&pin.address, 44),
+                    pin.evidence_state
+                ),
+                if check.is_ok() && write_check.is_ok() {
+                    "Verified R/W"
+                } else if check.is_ok() {
+                    "Verified RO"
+                } else {
+                    "Unpinned"
+                },
+                cx,
+            ));
+        }
+        grouped_rows("arkhai-market-group", rows, cx).into_any_element()
+    }
+
+    fn render_arkhai_deals_tab(
+        &self,
+        snap: &cloak_core::arkhai::ArkhaiSnapshot,
+        sess: &AppSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if snap.deals.is_empty() {
+            rows.push(kv_sub(
+                "No Arkhai Escrows Tracked",
+                "Stage a deal from Market, Sell, or an approved Agent proposal to inspect ERC-7730 lock/reclaim.",
+                "0 deals",
+                cx,
+            ));
+        }
+        let now_utc = chrono::Utc::now();
+        for (ix, deal) in snap.deals.iter().enumerate() {
+            let deal_lock = deal.clone();
+            let deal_reclaim = deal.clone();
+            let deal_plan = deal.clone();
+            let id_hw = deal.deal_id.clone();
+            let id_settle = deal.deal_id.clone();
+            let id_dismiss = deal.deal_id.clone();
+            let in_flight = is_arkhai_deal_in_flight(deal);
+            let live_unconfirmed = deal.live_broadcast
+                && deal.broadcast_status.as_deref() != Some("confirmed")
+                && deal.escrow_uid.is_none();
+            let has_tx_or_uid = deal.approve_tx_hash.is_some()
+                || deal.escrow_tx_hash.is_some()
+                || deal.reclaim_tx_hash.is_some()
+                || deal.escrow_uid.is_some();
+            let deadline_passed =
+                chrono::DateTime::parse_from_rfc3339(&deal.terms.reclaim_deadline_utc)
+                    .ok()
+                    .is_some_and(|dl| now_utc >= dl.with_timezone(&chrono::Utc));
+            let live_reclaim_blocked = deal.live_broadcast
+                && (!deadline_passed
+                    || deal
+                        .escrow_uid
+                        .as_deref()
+                        .is_none_or(|u| u.trim().is_empty()));
+            let actions = wrap_bar()
+                .gap_1()
+                .when(deal.stage == AlkahestStage::Demand, |el| {
+                    el.child(btn(
+                        format!("arkhai-deal-lock-{ix}"),
+                        "Review & Lock",
+                        Btn::Primary,
+                        sess.locked || in_flight,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_arkhai_deal_drawer(&deal_lock, "arkhai.erc7730_lock.v3", cx);
+                        }),
+                    ))
+                    .child(btn(
+                        format!("arkhai-deal-dismiss-{ix}"),
+                        "Dismiss",
+                        Btn::Ghost,
+                        sess.locked || in_flight || has_tx_or_uid,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dismiss_arkhai_deal(&id_dismiss, cx)
+                        }),
+                    ))
+                })
+                .when(
+                    matches!(
+                        deal.stage,
+                        AlkahestStage::EscrowLocked
+                            | AlkahestStage::ArbiterCheck
+                            | AlkahestStage::Disputed
+                    ),
+                    |el| {
+                        el.child(btn(
+                            format!("arkhai-deal-hw-{ix}"),
+                            "Verify Hardware",
+                            Btn::Primary,
+                            sess.locked || in_flight || live_unconfirmed,
+                            cx.listener(move |this, _, _, cx| {
+                                this.verify_arkhai_deal_hardware(&id_hw, cx);
+                            }),
+                        ))
+                    },
+                )
+                .when(
+                    deal.stage == AlkahestStage::Fulfilled && !deal.live_broadcast,
+                    |el| {
+                        el.child(btn(
+                            format!("arkhai-deal-settle-{ix}"),
+                            "Settle Sim",
+                            Btn::Primary,
+                            sess.locked,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settle_arkhai_simulation_deal(&id_settle, cx);
+                            }),
+                        ))
+                    },
+                )
+                .when(
+                    matches!(
+                        deal.stage,
+                        AlkahestStage::Reclaimable | AlkahestStage::Disputed
+                    ),
+                    |el| {
+                        el.child(btn(
+                            format!("arkhai-deal-reclaim-{ix}"),
+                            "Review & Reclaim",
+                            Btn::Primary,
+                            sess.locked || in_flight || live_reclaim_blocked,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_arkhai_deal_drawer(
+                                    &deal_reclaim,
+                                    "arkhai.erc7730_reclaim.v3",
+                                    cx,
+                                );
+                            }),
+                        ))
+                    },
+                )
+                .child(act_btn(
+                    format!("arkhai-deal-plan-{ix}"),
+                    "Node / Funding Plan",
+                    Btn::Ghost,
+                    cx.listener(move |this, _, _, cx| {
+                        this.inspect_arkhai_deal_plan(&deal_plan, cx)
+                    }),
+                ));
+            let sub = format!(
+                "{} · {} ({}) · {} · deadline {}",
+                arkhai_stage_label(deal.stage),
+                format_usd_cents(deal.terms.total_cents),
+                pick(deal.live_broadcast, "Live", "Sim"),
+                deal.network.label(),
+                end_truncate(&deal.terms.reclaim_deadline_utc, 20)
+            );
+            rows.push(
+                adaptive_row(
+                    format!(
+                        "{} · {} × {} ({} h)",
+                        deal.terms.reference,
+                        deal.terms.gpu_count,
+                        deal.terms.gpu.as_str(),
+                        deal.terms.hours
+                    ),
+                    Some(sub.into()),
+                    actions,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let clear_disabled = sess.locked
+            || snap.action_graph.in_flight_tx_count > 0
+            || (snap.deals.is_empty() && snap.proposals.is_empty());
+        if self.arkhai_confirming_clear_deals {
+            rows.push(
+                adaptive_row(
+                    "Confirm Clear Local Arkhai Journal",
+                    Some(
+                        "Removes local simulation deals and proposals from disk. Blocked if any live tx is in flight."
+                            .into(),
+                    ),
+                    h_flex()
+                        .gap_1()
+                        .child(act_btn(
+                            "arkhai-clear-deals-cancel",
+                            "Cancel",
+                            Btn::Ghost,
+                            cx.listener(|this, _, _, cx| this.arm_clear_arkhai_deals(false, cx)),
+                        ))
+                        .child(btn(
+                            "arkhai-clear-deals-confirm",
+                            "Confirm Clear",
+                            Btn::Primary,
+                            clear_disabled,
+                            cx.listener(|this, _, _, cx| this.confirm_clear_arkhai_deals(cx)),
+                        )),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        } else {
+            rows.push(action_row(
+                "Clear Local Arkhai Journal",
+                "Two-step owner confirmation required; never clears while on-chain txs are in flight.",
+                ("arkhai-clear-deals-arm", "Clear Local Deals", Btn::Ghost, clear_disabled),
+                cx.listener(|this, _, _, cx| this.arm_clear_arkhai_deals(true, cx)),
+                cx,
+            ));
+        }
+        grouped_rows("arkhai-deals-group", rows, cx).into_any_element()
+    }
+
+    fn render_arkhai_sell_tab(&self, sess: &AppSession, cx: &mut Context<Self>) -> AnyElement {
+        let gpu = self.arkhai_sell_gpu;
+        let rate = gpu.reference_hourly_cents_per_gpu();
+        let hours = self.arkhai_sell_hours.max(1);
+        let (total_cents, cap_hex) = checked_escrow_total_cents(rate, u64::from(hours), 0)
+            .map(|(t, b)| (t, cloak_core::arkhai::be32_to_hex(&b)))
+            .unwrap_or((0, "0x0".into()));
+        let margin = check_bounty_compute_margin(
+            "task-margin",
+            self.arkhai_sell_bounty_cents.max(100),
+            total_cents,
+        );
+        let weak_gpu = cx.weak_entity();
+        let margin_sub = match &margin {
+            Ok(m) => m.rationale.clone(),
+            Err(e) => e.to_string(),
+        };
+        let margin_val = match &margin {
+            Ok(m) if m.within_safe_margin => format!("{}% OK", m.compute_share_pct),
+            Ok(m) => format!("{}% Over 60%", m.compute_share_pct),
+            Err(_) => "Invalid".into(),
+        };
+        grouped_rows(
+            "arkhai-sell-group",
+            [
+                adaptive_row(
+                    "SCM Offer & Escrow Calculator",
+                    Some(
+                        format!(
+                            "1 × {} ({} GB min VRAM) · {}/h · {} h = {} (cap {})",
+                            gpu.as_str(),
+                            gpu.expected_min_vram_gb(),
+                            format_usd_cents(rate),
+                            hours,
+                            format_usd_cents(total_cents),
+                            end_truncate(&cap_hex, 22)
+                        )
+                        .into(),
+                    ),
+                    wrap_bar()
+                        .gap_1()
+                        .child(choice_strip(
+                            "arkhai-sell-gpu",
+                            &[
+                                (ArkhaiGpu::A100, "A100"),
+                                (ArkhaiGpu::H100, "H100"),
+                                (ArkhaiGpu::H200, "H200"),
+                                (ArkhaiGpu::B200, "B200"),
+                            ],
+                            gpu,
+                            move |g, _, cx| {
+                                let _ = weak_gpu.update(cx, |this, cx| {
+                                    this.arkhai_sell_gpu = g;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(choice_btn(
+                            "arkhai-sell-2h",
+                            "2 h",
+                            hours == 2,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_hours = 2;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(choice_btn(
+                            "arkhai-sell-4h",
+                            "4 h",
+                            hours == 4,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_hours = 4;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(choice_btn(
+                            "arkhai-sell-8h",
+                            "8 h",
+                            hours == 8,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_hours = 8;
+                                cx.notify();
+                            }),
+                        )),
+                    cx,
+                )
+                .into_any_element(),
+                adaptive_row(
+                    "Bounty Compute Margin Guardrail (<= 60%)",
+                    Some(margin_sub.into()),
+                    h_flex()
+                        .gap_1()
+                        .child(choice_btn(
+                            "arkhai-bounty-25",
+                            "$25",
+                            self.arkhai_sell_bounty_cents == 2_500,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_bounty_cents = 2_500;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(choice_btn(
+                            "arkhai-bounty-40",
+                            "$40",
+                            self.arkhai_sell_bounty_cents == 4_000,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_bounty_cents = 4_000;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(choice_btn(
+                            "arkhai-bounty-100",
+                            "$100",
+                            self.arkhai_sell_bounty_cents == 10_000,
+                            cx.listener(|this, _, _, cx| {
+                                this.arkhai_sell_bounty_cents = 10_000;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(quiet_value(margin_val, cx)),
+                    cx,
+                )
+                .into_any_element(),
+                action_row(
+                    "Stage Deal From Offer Terms",
+                    "Stages a Demand record in Deals with RFC 8785 Step A & Step B digests (no funds locked).",
+                    ("arkhai-sell-stage", "Stage Deal", Btn::Primary, sess.locked),
+                    cx.listener(move |this, _, _, cx| {
+                        let ref_label = format!("scm-{}-{}h", gpu.as_str().to_ascii_lowercase(), hours);
+                        this.stage_arkhai_deal(ref_label, gpu, 1, hours, rate, 0, cx);
+                    }),
                     cx,
                 ),
             ],
             cx,
         )
+        .into_any_element()
+    }
+
+    fn render_arkhai_agents_tab(
+        &self,
+        snap: &cloak_core::arkhai::ArkhaiSnapshot,
+        sess: &AppSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = vec![kv_sub(
+            "Arkhai MCP Tools & Action Graph",
+            format!(
+                "{} tools defined · Callable now: {}",
+                arkhai_mcp_tool_definitions().len(),
+                snap.action_graph.available_agent_tools.join(", ")
+            ),
+            format!("{} pending", snap.pending_proposal_count),
+            cx,
+        )];
+        for blk in &snap.action_graph.blocked_agent_tools {
+            rows.push(kv_sub(
+                format!("Blocked Tool · {}", blk.code),
+                format!("{} Next: {}", blk.summary, blk.human_action),
+                "Gated",
+                cx,
+            ));
+        }
+        if snap.proposals.is_empty() {
+            rows.push(kv_sub(
+                "No Agent Deal Proposals",
+                "Connected agents can propose compute deals via cloak_arkhai_propose_deal; owner approval is always required.",
+                "0 proposals",
+                cx,
+            ));
+        }
+        for (ix, prop) in snap.proposals.iter().enumerate() {
+            let pending = prop.status == ArkhaiProposalStatus::PendingOwnerApproval;
+            let prop_clone = prop.clone();
+            let rej_id = prop.proposal_id.clone();
+            let sub = format!(
+                "From {} ({}) · {} · {} · deadline {}",
+                prop.caller_label,
+                pick(prop.is_remote, "Remote MCP", "Local MCP"),
+                format_usd_cents(prop.terms.total_cents),
+                end_truncate(&prop.rationale, 48),
+                end_truncate(&prop.terms.reclaim_deadline_utc, 20)
+            );
+            let right = if pending {
+                h_flex()
+                    .gap_1()
+                    .child(btn(
+                        format!("arkhai-prop-review-{ix}"),
+                        "Review & Approve",
+                        Btn::Primary,
+                        sess.locked,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_arkhai_proposal_drawer(&prop_clone, cx);
+                        }),
+                    ))
+                    .child(btn(
+                        format!("arkhai-prop-reject-{ix}"),
+                        "Reject",
+                        Btn::Ghost,
+                        sess.locked,
+                        cx.listener(move |this, _, _, cx| {
+                            this.reject_arkhai_proposal(&rej_id, cx);
+                        }),
+                    ))
+                    .into_any_element()
+            } else {
+                let status_txt = match prop.status {
+                    ArkhaiProposalStatus::Approved => "Approved",
+                    ArkhaiProposalStatus::Rejected => "Rejected",
+                    ArkhaiProposalStatus::PendingOwnerApproval => "Pending",
+                };
+                quiet_value(status_txt, cx).into_any_element()
+            };
+            rows.push(
+                adaptive_row(
+                    format!(
+                        "{} · {} × {} ({} h)",
+                        prop.terms.reference,
+                        prop.terms.gpu_count,
+                        prop.terms.gpu.as_str(),
+                        prop.terms.hours
+                    ),
+                    Some(sub.into()),
+                    right,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        grouped_rows("arkhai-agents-group", rows, cx).into_any_element()
     }
 
     fn render_bio_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tor_port, tor_unix) = self.live_managed_tor_endpoint();
-        let gate = ScienceNetworkGate::evaluate(
-            sess.security_profile,
-            sess.offline_session_enforced,
-            SciencePrivacyProfile::ResearchNetwork,
-            false,
-            sess.tor_available.then_some(tor_port).flatten(),
-            sess.tor_available.then_some(tor_unix.as_deref()).flatten(),
-            false,
-        );
-        let nb_count = notebook_template_catalog().len();
+        let gate = self.evaluate_bio_gate(sess);
         let sci_sub = gate.reason.unwrap_or_else(|| {
             format!(
                 "{} compiled read-only contracts verified in cloak-core.",
                 COMPILED_SCIENCE_CONTRACTS.len()
             )
         });
-        col()
-            .child(notice_banner(
-                NoticeTone::SecurityOrange,
-                RIGHTS_INTERPRETATION_NOT_COMPUTED,
-                Some(
-                    format!("{LEGAL_OWNERSHIP_WARNING} Unscanned files stay Local Confidential.")
-                        .into(),
-                ),
-                cx,
-            ))
-            .child(grouped_rows(
-                "bio-molecule-group",
+        let gate_badge = if gate.allowed {
+            pick(gate.via_tor, "Allowed (Tor)", "Research Allowed")
+        } else {
+            "Local Only"
+        };
+        let mut out = col().child(notice_banner(
+            NoticeTone::SecurityOrange,
+            RIGHTS_INTERPRETATION_NOT_COMPUTED,
+            Some(
+                format!("{LEGAL_OWNERSHIP_WARNING} Unscanned files stay Local Confidential.")
+                    .into(),
+            ),
+            cx,
+        ));
+        match &self.bio_state {
+            LiveLoadState::NotLoaded => out.child(grouped_rows(
+                "bio-not-loaded",
                 [
-                    kv_sub(
-                        "Science Network Gate & Contracts",
-                        sci_sub,
-                        pick(gate.allowed, "Research Allowed", "Local Only"),
-                        cx,
-                    ),
-                    kv_sub(
-                        "IP X-Ray Airlock",
-                        "Scans local files for secrets and disclosures before Molecule upload.",
-                        pick(self.bio_ip_xray_clean, "Airlock Ready", "Review Needed"),
-                        cx,
-                    ),
+                    kv_sub("Science Network Gate", sci_sub, gate_badge, cx),
                     action_row(
+                        "Bio & marimo Local Workspace Not Loaded",
                         format!(
-                            "BioEmu2 & marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION})"
+                            "Inspect local notebooks, science identities, ops, and {} curated templates (zero disk writes).",
+                            notebook_template_catalog().len()
                         ),
-                        format!(
-                            "{nb_count} offline reactive notebook templates ready with no account."
-                        ),
-                        ("bio-launch-marimo", "Stage BioEmu2 Notebook", Btn::Ghost, false),
-                        cx.listener(|this, _, _, cx| {
-                            this.status_notice = Some(format!(
-                                "Prepared BioEmu2 marimo {PINNED_MARIMO_VERSION} notebook template (opens in external browser)."
-                            ));
-                            cx.notify();
-                        }),
+                        ("bio-load-btn", "Load Snapshot", Btn::Primary, false),
+                        cx.listener(|this, _, _, cx| this.load_bio_state(cx)),
                         cx,
                     ),
                 ],
                 cx,
-            ))
+            )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Bio & Molecule local state error",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "bio-retry-btn",
+                    "Retry Load",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| this.load_bio_state(cx)),
+                )),
+            LiveLoadState::Loaded(ro) => {
+                let configured_ids = ro.identities.iter().filter(|i| i.configured).count();
+                let mut rows: Vec<AnyElement> = vec![
+                    action_row(
+                        "Science Network Gate & Local Workspace",
+                        format!(
+                            "{sci_sub} · {} local labs, {} drafts, {} cached research.",
+                            ro.local_labs_count,
+                            ro.openlabs_drafts_count,
+                            ro.cached_research_count
+                        ),
+                        ("bio-refresh-local", "Refresh Local", Btn::Ghost, false),
+                        cx.listener(|this, _, _, cx| this.load_bio_state(cx)),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Local Notebooks & marimoHub",
+                        format!(
+                            "marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION}) · Hub configured: {}",
+                            pick(ro.hub_config.configured, "Yes", "No (offline local-first)")
+                        ),
+                        human_plural(ro.notebooks.len(), "notebook", "notebooks"),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Isolated Science Identities",
+                        ro.identities
+                            .iter()
+                            .filter(|i| i.configured)
+                            .map(|i| i.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        format!("{configured_ids}/{} ready", ro.identities.len()),
+                        cx,
+                    ),
+                ];
+                if let Some(prev) = &self.bio_template_preview {
+                    rows.push(kv_sub(
+                        format!("Template Preview (In-Memory) · {}", prev.title),
+                        format!(
+                            "{} cells · {} bytes · {} · {}",
+                            prev.cell_count,
+                            prev.byte_len,
+                            prev.wasm_note,
+                            end_truncate(&prev.source_excerpt, 72)
+                        ),
+                        pick(prev.wasm_compatible, "WASM OK", "Native Py"),
+                        cx,
+                    ));
+                }
+                for tpl in notebook_template_catalog() {
+                    if let Some(kind) = NotebookTemplateKind::parse(&tpl.id) {
+                        rows.push(
+                            adaptive_row(
+                                tpl.title.clone(),
+                                Some(end_truncate(&tpl.subtitle, 80).into()),
+                                h_flex()
+                                    .gap_1()
+                                    .child(act_btn(
+                                        format!("bio-preview-tpl-{}", tpl.id),
+                                        "Preview",
+                                        Btn::Ghost,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.preview_bio_template(kind, cx);
+                                        }),
+                                    ))
+                                    .child(btn(
+                                        format!("bio-stage-tpl-{}", tpl.id),
+                                        "Stage Notebook",
+                                        Btn::Primary,
+                                        sess.locked,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.stage_bio_template_notebook(kind, cx);
+                                        }),
+                                    )),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+                out = out.child(grouped_rows("bio-molecule-group", rows, cx));
+                out
+            }
+        }
     }
 
     fn render_pearl_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
-        let spend = &self.pearl_spend;
-        let daily_display = self
-            .read_only_pearl_spend()
-            .map_or(spend.durable_daily_spent_micro_usd, |s| {
-                s.effective_today_micro_usd
-            });
-        let endpoint = match self.pearl_residency {
-            PearlResidency::Global => PEARL_GLOBAL_BASE_URL,
-            PearlResidency::EnterpriseEu => PEARL_EU_BASE_URL,
-            PearlResidency::EnterpriseCustom => "Validated HTTPS custom endpoint",
-        };
-        let agent_rows = PEARL_FLAGSHIP_AGENTS.iter().map(|&(id, label, detail)| {
-            let staged = self.pearl_staged_agents.contains(id);
-            let id_owned = id.to_owned();
-            action_row(
-                label,
-                detail,
-                (
-                    format!("pearl-wire-{id}"),
-                    pick(staged, "Staged", "Stage Wire"),
+        let mut out = col().child(section_header(
+            "Pearl · Durable UTC Spend Ledger, Residency & Detected Coding Agents",
+            Some(
+                "Persisted in pearl_state.json; clearing displayed receipts never resets today's durable UTC spend."
+                    .into(),
+            ),
+            cx,
+        ));
+        match &self.pearl_state {
+            LiveLoadState::NotLoaded => out.child(grouped_rows(
+                "pearl-not-loaded",
+                [action_row(
+                    "Pearl Local State Not Loaded",
+                    "Read durable UTC spend, residency settings, cached model catalog, and installed coding tools (zero disk writes).",
+                    ("pearl-load-btn", "Load Snapshot", Btn::Primary, false),
+                    cx.listener(|this, _, _, cx| this.load_pearl_state(cx)),
+                    cx,
+                )],
+                cx,
+            )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Pearl state could not be read",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "pearl-retry-btn",
+                    "Retry Load",
                     Btn::Ghost,
-                    sess.locked,
-                ),
-                cx.listener(move |this, _, _, cx| {
-                    if !this.pearl_staged_agents.remove(&id_owned) {
-                        this.pearl_staged_agents.insert(id_owned.clone());
-                    }
-                    this.status_notice = Some("Updated Pearl coding-agent wiring plan.".into());
-                    cx.notify();
-                }),
-                cx,
-            )
-        });
-        let weak = cx.weak_entity();
-        let sess_sub = format!(
-            "of {} · {}",
-            format_usd_micros(spend.session_cap_micro_usd),
-            human_plural(spend.ui_receipt_count, "UI receipt", "UI receipts")
-        );
-        col()
-            .child(section_header(
-                "Pearl 10x · 8 Flagship Coding Agents, Residency & Durable UTC Spend",
-                Some(
-                    "$0 local egress preview validates JSON offline; durable UTC spend survives receipt clears."
-                        .into(),
-                ),
-                cx,
-            ))
-            .child(metrics_rows(
-                [
-                    (
-                        "UTC Daily Spend",
-                        format_usd_micros(daily_display),
-                        format!(
-                            "{} · Cap {}",
-                            spend.utc_day,
-                            format_usd_micros(spend.daily_cap_micro_usd)
-                        ),
-                    ),
-                    (
-                        "Session Cap",
-                        format_usd_micros(spend.durable_session_spent_micro_usd),
-                        sess_sub,
-                    ),
-                    ("Residency", self.pearl_residency.label().into(), endpoint.into()),
-                ],
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .child(choice_strip(
-                        "pearl-res",
-                        &[
-                            (PearlResidency::Global, PearlResidency::Global.label()),
-                            (
-                                PearlResidency::EnterpriseEu,
-                                PearlResidency::EnterpriseEu.label(),
-                            ),
-                            (
-                                PearlResidency::EnterpriseCustom,
-                                PearlResidency::EnterpriseCustom.label(),
-                            ),
-                        ],
-                        self.pearl_residency,
-                        move |res, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.pearl_residency = res;
-                                this.status_notice =
-                                    Some(format!("Pearl residency set to {}.", res.label()));
-                                cx.notify();
-                            });
+                    cx.listener(|this, _, _, cx| this.load_pearl_state(cx)),
+                )),
+            LiveLoadState::Loaded(ro) => {
+                let prof = &ro.persisted.profile;
+                let endpoint = match prof.residency {
+                    PearlResidency::Global => PEARL_GLOBAL_BASE_URL.into(),
+                    PearlResidency::EnterpriseEu => PEARL_EU_BASE_URL.into(),
+                    PearlResidency::EnterpriseCustom => prof
+                        .custom_base_url
+                        .clone()
+                        .unwrap_or_else(|| "Custom HTTPS not configured".into()),
+                };
+                let weak = cx.weak_entity();
+                let model_count = ro
+                    .persisted
+                    .cached_catalog
+                    .as_ref()
+                    .map_or(0, |c| c.models.len());
+                let receipt_count = ro.persisted.recent_receipts.len();
+                let agent_rows = PEARL_FLAGSHIP_AGENTS.iter().map(|&(id, label, detail)| {
+                    let hit = ro.detected_tools.iter().find(|t| t.id == id);
+                    let (sub, badge) = match hit {
+                        Some(t) if t.wired => (format!("{detail} · {}", t.path), "Wired"),
+                        Some(t) => (format!("{detail} · {}", t.path), "Installed"),
+                        None => (detail.into(), "Not detected"),
+                    };
+                    kv_sub(label, sub, badge, cx)
+                });
+                out = out
+                    .child(notice_banner(
+                        if ro.blocker_count == 0 {
+                            NoticeTone::InfoBlue
+                        } else {
+                            NoticeTone::Neutral
                         },
+                        format!("Readiness ({}): {}", ro.readiness_state, ro.readiness_summary),
+                        (!ro.readiness_next_step.is_empty())
+                            .then(|| ro.readiness_next_step.clone().into()),
+                        cx,
                     ))
-                    .child(act_btn(
-                        "pearl-zero-egress-preview",
-                        "$0 Local Egress Preview",
-                        Btn::Primary,
-                        cx.listener(|this, _, _, cx| this.run_pearl_zero_dollar_egress_preview(cx)),
+                    .child(metrics_rows(
+                        [
+                            (
+                                "UTC Daily Spend",
+                                format_usd_micros(ro.spend.effective_today_micro_usd),
+                                format!(
+                                    "{} · Cap {} · {} settled turns",
+                                    ro.spend.utc_day,
+                                    format_usd_micros(prof.daily_spend_cap_micro_usd),
+                                    ro.spend.daily_spend.settled_turns
+                                ),
+                            ),
+                            (
+                                "Displayed Receipts",
+                                format!("{receipt_count}"),
+                                format!(
+                                    "{} · {} · {} models",
+                                    pick(ro.has_api_key, "API key stored", "No API key"),
+                                    pick(ro.state_file_exists, "pearl_state.json", "Defaults only"),
+                                    model_count
+                                ),
+                            ),
+                            ("Residency", prof.residency.label().into(), endpoint),
+                        ],
+                        cx,
                     ))
-                    .when(
-                        cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                        |row| {
-                            row.child(btn(
-                                "pearl-add-preview-usage",
-                                "+$0.25 Preview Usage",
+                    .child(
+                        wrap_bar()
+                            .gap_1p5()
+                            .child(act_btn(
+                                "pearl-refresh-local",
+                                "Refresh Local",
                                 Btn::Ghost,
-                                sess.locked,
+                                cx.listener(|this, _, _, cx| this.load_pearl_state(cx)),
+                            ))
+                            .child(choice_strip(
+                                "pearl-res",
+                                &[
+                                    (PearlResidency::Global, PearlResidency::Global.label()),
+                                    (
+                                        PearlResidency::EnterpriseEu,
+                                        PearlResidency::EnterpriseEu.label(),
+                                    ),
+                                    (
+                                        PearlResidency::EnterpriseCustom,
+                                        PearlResidency::EnterpriseCustom.label(),
+                                    ),
+                                ],
+                                prof.residency,
+                                move |res, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.set_pearl_residency(res, cx);
+                                    });
+                                },
+                            ))
+                            .child(choice_btn(
+                                "pearl-tor-toggle",
+                                pick(prof.via_tor, "Route: Tor", "Route: Direct HTTPS"),
+                                prof.via_tor,
+                                cx.listener(|this, _, _, cx| this.toggle_pearl_via_tor(cx)),
+                            ))
+                            .child(act_btn(
+                                "pearl-zero-egress-preview",
+                                "$0 Local Egress Preview",
+                                Btn::Primary,
                                 cx.listener(|this, _, _, cx| {
-                                    this.pearl_spend.record_preview_usage(250_000);
-                                    this.status_notice = Some(
-                                        "Recorded $0.25 local preview usage (durable UTC spend)."
-                                            .into(),
-                                    );
-                                    cx.notify();
+                                    this.run_pearl_zero_dollar_egress_preview(cx)
                                 }),
                             ))
-                        },
+                            .when(
+                                cfg!(any(debug_assertions, feature = "fixture-pilot")),
+                                |row| {
+                                    row.child(btn(
+                                        "pearl-add-preview-usage",
+                                        "+$0.25 Durable Receipt",
+                                        Btn::Ghost,
+                                        sess.locked,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.record_pearl_preview_usage(250_000, cx);
+                                        }),
+                                    ))
+                                },
+                            )
+                            .child(btn(
+                                "pearl-clear-ui-receipts",
+                                "Clear UI Receipts (Keeps Spend)",
+                                Btn::Ghost,
+                                sess.locked || receipt_count == 0,
+                                cx.listener(|this, _, _, cx| this.clear_pearl_ui_receipts(cx)),
+                            )),
                     )
-                    .child(act_btn(
-                        "pearl-clear-ui-receipts",
-                        "Clear UI Receipts (Keeps Spend)",
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.pearl_spend.clear_ui_receipts_preserving_spend();
-                            this.status_notice = Some(
-                                "Cleared UI receipt list; durable UTC daily & session spend preserved."
-                                    .into(),
-                            );
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(grouped_rows("pearl-agents-group", agent_rows, cx))
+                    .child(grouped_rows("pearl-agents-group", agent_rows, cx));
+                out
+            }
+        }
     }
 
-    fn render_imd_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        section_kv(
-            "imd-group",
+    fn render_imd_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut out = col().child(section_header(
             "IMD Phase 2C+2D · Offline Cache, Quarantine & Permit2 Checkout",
-            Some("Offline cache stays readable; checkout runs preflight -> quote -> approve -> reconcile.".into()),
-            [
-                (
-                    "Offline Disk Cache",
-                    "Cached snapshots remain inspectable in Local only and Offline Session.",
-                    pick(self.imd_cache_offline_ready, "Cache Ready", "Stale"),
-                ),
-                (
-                    "Dedicated IMD Wallet & Permit2 Cap",
-                    "Exact micro-USD Permit2 quote cap bound before signature approval.",
-                    "Quarantine Guard Active",
-                ),
-            ],
+            Some(
+                "Zero disk writes on read; offline snapshots remain inspectable in Local only and Offline Session."
+                    .into(),
+            ),
             cx,
-        )
+        ));
+        match &self.imd_state {
+            LiveLoadState::NotLoaded => out.child(grouped_rows(
+                "imd-not-loaded",
+                [action_row(
+                    "IMD Local Cache Not Loaded",
+                    "Inspect local watchlist, offline cached pages, quarantine folder, proposals, and Permit2 spend journal.",
+                    ("imd-load-btn", "Load Snapshot", Btn::Primary, false),
+                    cx.listener(|this, _, _, cx| this.load_imd_state(cx)),
+                    cx,
+                )],
+                cx,
+            )),
+            LiveLoadState::Error { reason } => out
+                .child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "IMD local state error",
+                    Some(reason.clone().into()),
+                    cx,
+                ))
+                .child(act_btn(
+                    "imd-retry-btn",
+                    "Retry Load",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| this.load_imd_state(cx)),
+                )),
+            LiveLoadState::Loaded(ro) => {
+                let pending_props = ro
+                    .proposals
+                    .iter()
+                    .filter(|p| !p.state.is_terminal())
+                    .count();
+                let live_sub = match &self.imd_live_inspect {
+                    LiveLoadState::NotLoaded => {
+                        "Not fetched this session — click Fetch Workers when network is allowed."
+                            .into()
+                    }
+                    LiveLoadState::Error { reason } => format!("Fetch error: {reason}"),
+                    LiveLoadState::Loaded(rep) => format!(
+                        "{} (as of {} · cache: {})",
+                        rep.summary,
+                        rep.as_of,
+                        pick(rep.from_cache, "Yes", "Live")
+                    ),
+                };
+                out = out
+                    .child(metrics_rows(
+                        [
+                            (
+                                "Offline Cache",
+                                format!("{}", ro.cached_pages.len()),
+                                format!("{} watched targets", ro.watchlist.len()),
+                            ),
+                            (
+                                "Quarantine",
+                                format!("{}", ro.quarantined_items.len()),
+                                "imd/quarantine/".into(),
+                            ),
+                            (
+                                "Orders & Proposals",
+                                format!("{} / {}", ro.journal.entries.len(), pending_props),
+                                pick(ro.wallet_seal_present, "Wallet seal present", "No local wallet")
+                                    .into(),
+                            ),
+                        ],
+                        cx,
+                    ))
+                    .child(
+                        wrap_bar()
+                            .gap_1p5()
+                            .child(act_btn(
+                                "imd-refresh-local",
+                                "Refresh Local",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.load_imd_state(cx)),
+                            ))
+                            .child(choice_btn(
+                                "imd-tor-toggle",
+                                pick(self.imd_via_tor, "IMD: Tor", "IMD: Direct HTTPS"),
+                                self.imd_via_tor,
+                                cx.listener(|this, _, _, cx| {
+                                    this.imd_via_tor = !this.imd_via_tor;
+                                    this.load_imd_state(cx);
+                                }),
+                            ))
+                            .child(btn(
+                                "imd-fetch-workers",
+                                pick(self.refresh_busy, "Loading…", "Fetch Workers"),
+                                Btn::Primary,
+                                self.refresh_busy
+                                    || sess.locked
+                                    || ro.capabilities.blocked_reason.is_some(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.fetch_imd_public_route(ImdRoute::Workers, cx);
+                                }),
+                            ))
+                            .child(act_btn(
+                                "imd-check-disclosure",
+                                "Check Draft Disclosure",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.check_imd_draft_disclosure(cx)),
+                            )),
+                    )
+                    .when_some(self.imd_draft_note.clone(), |el, (ok, note)| {
+                        el.child(notice_banner(
+                            if ok {
+                                NoticeTone::InfoBlue
+                            } else {
+                                NoticeTone::ErrorRed
+                            },
+                            note,
+                            None,
+                            cx,
+                        ))
+                    })
+                    .child(grouped_rows(
+                        "imd-group",
+                        [
+                            kv_sub(
+                                "Network & Capability Gate",
+                                ro.capabilities
+                                    .blocked_reason
+                                    .clone()
+                                    .unwrap_or_else(|| ro.capabilities.summary.clone()),
+                                pick(ro.capabilities.public_reads_allowed, "Ready", "Paused"),
+                                cx,
+                            ),
+                            kv_sub(
+                                "Live Swarm Readout",
+                                live_sub,
+                                match &self.imd_live_inspect {
+                                    LiveLoadState::NotLoaded => "Not loaded",
+                                    LiveLoadState::Error { .. } => "Error",
+                                    LiveLoadState::Loaded(_) => "Loaded",
+                                },
+                                cx,
+                            ),
+                            kv_sub(
+                                "Dedicated IMD Wallet & Permit2 Policy",
+                                format!(
+                                    "{} token cap rule(s) · {} allowed recipient(s)",
+                                    ro.journal.policy.rules.len(),
+                                    ro.journal.policy.allowed_recipients.len()
+                                ),
+                                pick(ro.wallet_seal_present, "Wallet Sealed", "Read-Only"),
+                                cx,
+                            ),
+                        ],
+                        cx,
+                    ));
+                out
+            }
+        }
     }
 
     fn render_visa_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {

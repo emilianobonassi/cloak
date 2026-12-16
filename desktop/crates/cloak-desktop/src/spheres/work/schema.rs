@@ -2,14 +2,25 @@
 //! `ApprovalBindingV3` review model, isolated Taskmarket chat drafts, Visa Tempo
 //! collision guard, Pearl durable UTC spend ledger, and dev-only `/break-ui` datasets.
 
+use cloak_core::app_platform::MalibuHostProposal;
+use cloak_core::arkhai::{
+    AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiProposalStatus, format_usd_cents,
+};
+use cloak_core::imd::CachedImdSnapshot;
+use cloak_core::imd::paid_flow::ImdRequestProposal;
+use cloak_core::notebooks::{NotebookDocument, NotebookPublishStatus};
+use cloak_core::pearl::{PearlResidency, PearlUsageReceipt};
+use cloak_core::poidh::{PoidhFeedItem, PoidhOpRecord, PoidhOpStatus};
+use cloak_core::science::{ScienceOpPhase, ScienceOperation};
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::spend_guard::parse_usd_to_micro;
 use cloak_core::taskmarket::{
     RichTaskDetail, RichTaskSummary, network_spec_for_chain, task_link_target,
 };
 use cloak_platform::PlatformCapabilities;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME, format_usd_micros,
-    human_plural, pick,
+    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME, end_truncate, format_bytes,
+    format_usd_micros, human_plural, pick,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -657,6 +668,518 @@ impl WorkItemRow {
         });
         row
     }
+
+    pub fn from_arkhai_deal(deal: &AlkahestDeal) -> Self {
+        let in_flight = is_arkhai_deal_in_flight(deal);
+        let stage_label = arkhai_stage_label(deal.stage);
+        let facet = if matches!(
+            deal.stage,
+            AlkahestStage::Reclaimable | AlkahestStage::Disputed
+        ) {
+            "Reclaimable"
+        } else if in_flight || deal.stage == AlkahestStage::ArbiterCheck {
+            "Pending Reconcile"
+        } else if deal.stage == AlkahestStage::Demand {
+            "Lockable"
+        } else {
+            "All"
+        };
+        let has_live_tx = deal.live_broadcast
+            && (deal.approve_tx_hash.is_some()
+                || deal.escrow_tx_hash.is_some()
+                || deal.escrow_uid.is_some());
+        let prop_op = if in_flight {
+            None
+        } else {
+            match deal.stage {
+                AlkahestStage::Demand if !has_live_tx => Some("arkhai.erc7730_lock.v3".into()),
+                AlkahestStage::Reclaimable | AlkahestStage::Disputed
+                    if !deal.live_broadcast || deal.escrow_uid.is_some() =>
+                {
+                    Some("arkhai.erc7730_reclaim.v3".into())
+                }
+                _ => None,
+            }
+        };
+        let mut notes = vec![
+            (
+                "Mode".into(),
+                pick(deal.live_broadcast, "Live On-Chain", "Local Simulation").into(),
+            ),
+            (
+                "Stage".into(),
+                format!(
+                    "{stage_label} · {} · {:?}",
+                    deal.network.label(),
+                    deal.evidence_state
+                ),
+            ),
+            (
+                "Reclaim Deadline".into(),
+                format!(
+                    "{} · Arbiter {}",
+                    deal.terms.reclaim_deadline_utc,
+                    deal.arbiter_kind.as_str()
+                ),
+            ),
+            (
+                "Step A / B".into(),
+                format!(
+                    "{} / {}",
+                    end_truncate(&deal.terms.approval_digest_a, 18),
+                    end_truncate(&deal.terms.approval_digest_b, 18)
+                ),
+            ),
+        ];
+        if let Some(rep) = &deal.hardware_report {
+            notes.push((
+                "Hardware Truth".into(),
+                pick(rep.passed, "PASS", "FAIL").into(),
+            ));
+        }
+        let identifier = deal
+            .escrow_contract
+            .clone()
+            .or_else(|| deal.network.escrow_contract().map(str::to_string))
+            .unwrap_or_else(|| deal.terms.approval_digest_b.clone());
+        Self {
+            id: deal.deal_id.clone(),
+            tab: WorkTabId::Arkhai,
+            title: format!(
+                "{} · {} × {} ({} h)",
+                deal.terms.reference,
+                deal.terms.gpu_count,
+                deal.terms.gpu.as_str(),
+                deal.terms.hours
+            ),
+            subtitle: format!(
+                "{} · {} · {}",
+                deal.network.label(),
+                stage_label,
+                pick(deal.live_broadcast, "Live On-Chain", "Simulation")
+            ),
+            identifier,
+            facet: facet.into(),
+            status_label: stage_label.into(),
+            amount_micro_usd: deal.terms.total_cents.checked_mul(10_000),
+            amount_display: Some(format!("{} USDC", format_usd_cents(deal.terms.total_cents))),
+            chain_id: Some(deal.network.chain_id()),
+            needs_reconcile: in_flight
+                || matches!(
+                    deal.stage,
+                    AlkahestStage::Reclaimable | AlkahestStage::ArbiterCheck
+                ),
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: prop_op,
+            detail_notes: notes,
+            public_brief: None,
+        }
+    }
+
+    pub fn from_arkhai_proposal(prop: &AgentDealProposal) -> Self {
+        let pending = prop.status == ArkhaiProposalStatus::PendingOwnerApproval;
+        let status_label = match prop.status {
+            ArkhaiProposalStatus::PendingOwnerApproval => "Pending Owner Approval",
+            ArkhaiProposalStatus::Approved => "Approved",
+            ArkhaiProposalStatus::Rejected => "Rejected",
+        };
+        Self {
+            id: prop.proposal_id.clone(),
+            tab: WorkTabId::Arkhai,
+            title: format!(
+                "Agent Proposal · {} ({} × {} · {} h)",
+                prop.terms.reference,
+                prop.terms.gpu_count,
+                prop.terms.gpu.as_str(),
+                prop.terms.hours
+            ),
+            subtitle: format!("From {} · {}", prop.caller_label, prop.rationale),
+            identifier: prop.terms.approval_digest_a.clone(),
+            facet: pick(pending, "Lockable", "All").into(),
+            status_label: status_label.into(),
+            amount_micro_usd: prop.terms.total_cents.checked_mul(10_000),
+            amount_display: Some(format!("{} USDC", format_usd_cents(prop.terms.total_cents))),
+            chain_id: None,
+            needs_reconcile: pending,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: pending.then(|| "arkhai.approve_agent_proposal.v3".into()),
+            detail_notes: vec![
+                ("Caller".into(), prop.caller_label.clone()),
+                (
+                    "Origin".into(),
+                    pick(prop.is_remote, "Remote MCP", "Local MCP").into(),
+                ),
+                ("Rationale".into(), prop.rationale.clone()),
+                (
+                    "Reclaim Deadline".into(),
+                    prop.terms.reclaim_deadline_utc.clone(),
+                ),
+                ("Step A Digest".into(), prop.terms.approval_digest_a.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_bio_notebook(doc: &NotebookDocument) -> Self {
+        let is_bioemu = doc.title.to_ascii_lowercase().contains("bioemu")
+            || doc
+                .dependencies
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("mlx"));
+        let pending_edits = doc.proposed_edits.iter().filter(|e| !e.committed).count();
+        let pending_pub = doc
+            .publish_proposals
+            .iter()
+            .filter(|p| p.status == NotebookPublishStatus::Prepared)
+            .count();
+        Self {
+            id: doc.document_id.clone(),
+            tab: WorkTabId::Bio,
+            title: doc.title.clone(),
+            subtitle: format!(
+                "marimo {} · {} cells · {:?}",
+                doc.provenance.marimo_version,
+                doc.cells.len(),
+                doc.trust_state
+            ),
+            identifier: doc.source_path.to_string_lossy().into_owned(),
+            facet: pick(is_bioemu, "BioEmu2", "Evidence").into(),
+            status_label: format!("{:?}", doc.trust_state),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: None,
+            needs_reconcile: pending_edits > 0 || pending_pub > 0,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("Runtime".into(), format!("{:?}", doc.runtime_kind)),
+                ("Network".into(), format!("{:?}", doc.network_policy)),
+                (
+                    "Dependencies".into(),
+                    if doc.dependencies.is_empty() {
+                        "Pure Python stdlib".into()
+                    } else {
+                        doc.dependencies.join(", ")
+                    },
+                ),
+                ("Pending Edits".into(), pending_edits.to_string()),
+                ("Pending Publishes".into(), pending_pub.to_string()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_bio_science_op(op: &ScienceOperation) -> Self {
+        let needs_rec = matches!(
+            op.phase,
+            ScienceOpPhase::Prepared | ScienceOpPhase::Reconciling
+        );
+        Self {
+            id: op.op_id.to_string(),
+            tab: WorkTabId::Bio,
+            title: op.summary.clone(),
+            subtitle: op.exact_effect.clone(),
+            identifier: op
+                .target_lab_id
+                .clone()
+                .unwrap_or_else(|| format!("science:{:?}", op.kind)),
+            facet: pick(op.target_lab_id.is_some(), "Molecule Lab", "IP X-Ray").into(),
+            status_label: format!("{:?}", op.phase),
+            amount_micro_usd: op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd),
+            amount_display: None,
+            chain_id: None,
+            needs_reconcile: needs_rec,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("Kind".into(), format!("{:?}", op.kind)),
+                ("Phase".into(), format!("{:?}", op.phase)),
+                ("Privacy".into(), format!("{:?}", op.privacy_profile)),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_pearl_receipt(r: &PearlUsageReceipt) -> Self {
+        let facet = match r.residency {
+            PearlResidency::EnterpriseEu => "EU Residency",
+            _ => "Verified",
+        };
+        Self {
+            id: r.id.clone(),
+            tab: WorkTabId::Pearl,
+            title: format!("{} · {}", r.model_id, r.status),
+            subtitle: r.redacted_summary.clone(),
+            identifier: format!("{} ({})", r.endpoint_host, r.residency.label()),
+            facet: facet.into(),
+            status_label: r.status.clone(),
+            amount_micro_usd: r.estimated_micro_usd,
+            amount_display: None,
+            chain_id: None,
+            needs_reconcile: false,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("Residency".into(), r.residency.label().into()),
+                ("Endpoint".into(), r.endpoint_host.clone()),
+                ("Timestamp".into(), r.timestamp.to_rfc3339()),
+                (
+                    "Store Prompts".into(),
+                    r.store_prompts_posture.honesty_label().into(),
+                ),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_poidh_op(op: &PoidhOpRecord) -> Self {
+        let needs_rec = matches!(
+            op.status,
+            PoidhOpStatus::Prepared | PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+        );
+        let facet = if op.action_kind.to_ascii_lowercase().contains("withdraw") {
+            "Withdrawable"
+        } else if op.action_kind.to_ascii_lowercase().contains("vote") {
+            "Voting"
+        } else {
+            "Open"
+        };
+        Self {
+            id: op.op_id.clone(),
+            tab: WorkTabId::Poidh,
+            title: format!("{} ({})", op.action_label, op.network.display_name()),
+            subtitle: op
+                .summary_lines
+                .first()
+                .cloned()
+                .unwrap_or_else(|| op.action_kind.clone()),
+            identifier: op
+                .canonical_bounty_url
+                .clone()
+                .unwrap_or_else(|| op.contract_address.clone()),
+            facet: facet.into(),
+            status_label: format!("{:?}", op.status),
+            amount_micro_usd: None,
+            amount_display: Some(format!("{} ETH", op.value_eth)),
+            chain_id: Some(op.chain_id),
+            needs_reconcile: needs_rec,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: (op.status == PoidhOpStatus::Prepared)
+                .then(|| "poidh.review_prepared_tx.v3".into()),
+            detail_notes: vec![
+                ("Contract".into(), op.contract_address.clone()),
+                ("Selector".into(), op.selector.clone()),
+                (
+                    "Verified via Tor".into(),
+                    pick(op.verified_via_tor, "Yes", "Direct HTTPS").into(),
+                ),
+                ("Intent Hash".into(), op.reviewed_intent_hash.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_poidh_feed_item(item: &PoidhFeedItem) -> Self {
+        let facet = pick(item.is_voting, "Voting", "Open");
+        Self {
+            id: format!("poidh-{}-{}", item.network.slug(), item.id),
+            tab: WorkTabId::Poidh,
+            title: item.title.clone(),
+            subtitle: if item.description.is_empty() {
+                format!("{} · #{}", item.network.display_name(), item.id)
+            } else {
+                item.description.clone()
+            },
+            identifier: item.url.clone(),
+            facet: facet.into(),
+            status_label: pick(item.is_voting, "Voting", "Open").into(),
+            amount_micro_usd: None,
+            amount_display: Some(format!("{} ETH", item.amount_eth)),
+            chain_id: Some(item.chain_id),
+            needs_reconcile: false,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("Network".into(), item.network.display_name().into()),
+                ("On-Chain ID".into(), item.on_chain_id.to_string()),
+                (
+                    "Type".into(),
+                    pick(item.is_multiplayer, "Open (Multiplayer)", "Solo").into(),
+                ),
+                ("Issuer".into(), item.issuer.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_imd_cached(key: &str, snap: &CachedImdSnapshot) -> Self {
+        Self {
+            id: format!("imd-cache-{key}"),
+            tab: WorkTabId::Imd,
+            title: format!("IMD Cache · {key}"),
+            subtitle: snap.page.summary.clone(),
+            identifier: key.into(),
+            facet: "Cached".into(),
+            status_label: "Cached Offline".into(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: Some(1),
+            needs_reconcile: false,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("Route".into(), snap.route.record_kind_label().into()),
+                ("As Of".into(), snap.as_of.clone()),
+                ("Received At".into(), snap.received_at.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_imd_proposal(prop: &ImdRequestProposal) -> Self {
+        let pending = !prop.state.is_terminal();
+        Self {
+            id: prop.proposal_id.clone(),
+            tab: WorkTabId::Imd,
+            title: format!("IMD {} Proposal", prop.output_kind),
+            subtitle: prop.brief.clone(),
+            identifier: prop.draft_check_token.clone(),
+            facet: "Quote Ready".into(),
+            status_label: pick(pending, "Prepared", "Resolved").into(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: Some(1),
+            needs_reconcile: pending,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: pending.then(|| "imd.review_request_proposal.v3".into()),
+            detail_notes: vec![
+                ("Output Kind".into(), prop.output_kind.clone()),
+                ("Boundary".into(), prop.boundary_notice.clone()),
+                ("Created".into(), prop.created_at.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_imd_quarantined(name: &str, bytes: u64) -> Self {
+        Self {
+            id: format!("imd-quarantine-{name}"),
+            tab: WorkTabId::Imd,
+            title: format!("Quarantined · {name}"),
+            subtitle: format!(
+                "{} · Isolated in imd/quarantine/ (read-only metadata)",
+                format_bytes(bytes)
+            ),
+            identifier: format!("imd/quarantine/{name}"),
+            facet: "Quarantined".into(),
+            status_label: "Quarantined".into(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: None,
+            needs_reconcile: false,
+            flagged_untrusted: true,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("File Size".into(), format_bytes(bytes)),
+                (
+                    "Quarantine Guard".into(),
+                    "Read-only inspection; untrusted payload never auto-executed".into(),
+                ),
+            ],
+            public_brief: None,
+        }
+    }
+
+    pub fn from_malibu_proposal(prop: &MalibuHostProposal) -> Self {
+        let pending = matches!(prop.status.as_str(), "pending" | "stale");
+        Self {
+            id: prop.id.clone(),
+            tab: WorkTabId::Malibu,
+            title: if prop.title.trim().is_empty() {
+                format!("Malibu host {}", prop.kind)
+            } else {
+                prop.title.clone()
+            },
+            subtitle: prop.exact_effect.clone(),
+            identifier: if prop.sha256.is_empty() {
+                format!("malibu:{}", prop.kind)
+            } else {
+                prop.sha256.clone()
+            },
+            facet: "MLX Host".into(),
+            status_label: prop.status.clone(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: Some(8453),
+            needs_reconcile: pending,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: pending.then(|| "malibu.review_host_proposal.v3".into()),
+            detail_notes: vec![
+                ("Kind".into(), prop.kind.clone()),
+                ("Proposed By".into(), prop.proposed_by.clone()),
+                ("Created".into(), prop.created_at.clone()),
+            ],
+            public_brief: None,
+        }
+    }
+}
+
+pub fn parse_canonical_arkhai_quote_line(line: &str) -> Option<(u32, u32, u64, u64)> {
+    let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+    if parts.len() != 8 || !parts[4].eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let gpu_count = parts[2]
+        .parse::<u32>()
+        .ok()
+        .filter(|&c| (1..=999).contains(&c))?;
+    let hours = parts[3]
+        .parse::<u32>()
+        .ok()
+        .filter(|&h| (1..=9_999).contains(&h))?;
+    let rate_cents = parse_usd_to_micro(parts[5])
+        .map(|m| m / 10_000)
+        .filter(|&r| r > 0)?;
+    let fees_cents = parse_usd_to_micro(parts[6]).map(|m| m / 10_000)?;
+    Some((gpu_count, hours, rate_cents, fees_cents))
+}
+
+pub fn is_arkhai_deal_in_flight(deal: &AlkahestDeal) -> bool {
+    deal.live_broadcast
+        && matches!(
+            deal.broadcast_status.as_deref(),
+            Some(
+                "approvePending"
+                    | "pendingReceipt"
+                    | "reclaimPending"
+                    | "lockSubmitting"
+                    | "reclaimSubmitting"
+            )
+        )
+}
+
+pub const fn arkhai_stage_label(stage: AlkahestStage) -> &'static str {
+    match stage {
+        AlkahestStage::Demand => "Demand (Staged)",
+        AlkahestStage::EscrowLocked => "Escrow Locked",
+        AlkahestStage::ArbiterCheck => "Arbiter Check",
+        AlkahestStage::Fulfilled => "Fulfilled",
+        AlkahestStage::Settled => "Settled",
+        AlkahestStage::Reclaimable => "Reclaimable",
+        AlkahestStage::Reclaimed => "Reclaimed",
+        AlkahestStage::Disputed => "Disputed",
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -840,52 +1363,48 @@ impl IsolatedTaskmarketDraft {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PearlDurableSpendLedger {
-    pub utc_day: String,
-    pub daily_cap_micro_usd: u64,
-    pub session_cap_micro_usd: u64,
-    pub durable_daily_spent_micro_usd: u64,
-    pub durable_session_spent_micro_usd: u64,
-    pub in_flight_reserved_micro_usd: u64,
-    pub ui_receipt_count: usize,
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LiveLoadState<T> {
+    #[default]
+    NotLoaded,
+    Loaded(T),
+    Error {
+        reason: String,
+    },
 }
 
-impl Default for PearlDurableSpendLedger {
-    fn default() -> Self {
-        Self {
-            utc_day: chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            daily_cap_micro_usd: 5_000_000,
-            session_cap_micro_usd: 1_500_000,
-            durable_daily_spent_micro_usd: 0,
-            durable_session_spent_micro_usd: 0,
-            in_flight_reserved_micro_usd: 0,
-            ui_receipt_count: 0,
+impl<T> LiveLoadState<T> {
+    pub fn loaded(&self) -> Option<&T> {
+        match self {
+            Self::Loaded(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Error { reason } => Some(reason.as_str()),
+            _ => None,
         }
     }
 }
 
-impl PearlDurableSpendLedger {
-    pub fn record_preview_usage(&mut self, micro_usd: u64) {
-        self.durable_daily_spent_micro_usd =
-            self.durable_daily_spent_micro_usd.saturating_add(micro_usd);
-        self.durable_session_spent_micro_usd = self
-            .durable_session_spent_micro_usd
-            .saturating_add(micro_usd);
-        self.ui_receipt_count = self.ui_receipt_count.saturating_add(1);
-    }
-    pub fn clear_ui_receipts_preserving_spend(&mut self) {
-        self.ui_receipt_count = 0;
-    }
-    pub fn is_cap_reached(&self) -> bool {
-        self.durable_daily_spent_micro_usd
-            .saturating_add(self.in_flight_reserved_micro_usd)
-            >= self.daily_cap_micro_usd
-            || self
-                .durable_session_spent_micro_usd
-                .saturating_add(self.in_flight_reserved_micro_usd)
-                >= self.session_cap_micro_usd
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArkhaiSubTab {
+    #[default]
+    Market,
+    Deals,
+    Sell,
+    Agents,
+}
+
+impl ArkhaiSubTab {
+    pub const ITEMS: &'static [(Self, &'static str)] = &[
+        (Self::Market, "Market"),
+        (Self::Deals, "Deals"),
+        (Self::Sell, "Sell"),
+        (Self::Agents, "Agents"),
+    ];
 }
 
 pub fn check_visa_tempo_collision(
