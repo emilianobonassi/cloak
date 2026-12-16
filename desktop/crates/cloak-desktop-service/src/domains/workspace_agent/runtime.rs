@@ -1241,20 +1241,27 @@ pub(crate) fn resolve_builtin_local_endpoint(
 
 fn build_openai_messages(
     included_prefs: &[String],
+    compacted_summary: Option<&str>,
     history: &[WorkspaceMessage],
     prompt: &str,
 ) -> Vec<Value> {
     let mut msgs = Vec::with_capacity(history.len() + 2);
+    let mut sys_blocks: Vec<String> = Vec::new();
     if !included_prefs.is_empty() {
-        let sys = format!(
+        sys_blocks.push(format!(
             "Follow these user preferences when answering:\n{}",
             included_prefs
                 .iter()
                 .map(|p| format!("- {p}"))
                 .collect::<Vec<_>>()
                 .join("\n")
-        );
-        msgs.push(json!({ "role": "system", "content": sys }));
+        ));
+    }
+    if let Some(summary) = compacted_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        sys_blocks.push(format!("Earlier conversation context summary:\n{summary}"));
+    }
+    if !sys_blocks.is_empty() {
+        msgs.push(json!({ "role": "system", "content": sys_blocks.join("\n\n") }));
     }
     for m in history {
         if !m.content.trim().is_empty() {
@@ -1271,6 +1278,7 @@ pub(crate) struct AskPrepareInput<'a> {
     pub selected_model: &'a str,
     pub prompt: &'a str,
     pub history: &'a [WorkspaceMessage],
+    pub compacted_summary: Option<&'a str>,
     pub included_prefs: &'a [String],
     pub profile: SecurityProfile,
     pub offline: bool,
@@ -1399,7 +1407,12 @@ pub(crate) fn prepare_ask_dispatch(
             external_discover: configured.is_none(),
             model_id,
             requested_display: input.selected_model.to_owned(),
-            messages: build_openai_messages(input.included_prefs, input.history, input.prompt),
+            messages: build_openai_messages(
+                input.included_prefs,
+                input.compacted_summary,
+                input.history,
+                input.prompt,
+            ),
             is_external: true,
         });
     }
@@ -1445,7 +1458,12 @@ pub(crate) fn prepare_ask_dispatch(
             external_discover: false,
             model_id: resolved_model,
             requested_display: input.selected_model.to_owned(),
-            messages: build_openai_messages(input.included_prefs, input.history, input.prompt),
+            messages: build_openai_messages(
+                input.included_prefs,
+                input.compacted_summary,
+                input.history,
+                input.prompt,
+            ),
             is_external: false,
         });
     }
@@ -1521,7 +1539,12 @@ pub(crate) fn prepare_ask_dispatch(
     );
     let mut payload_val = json!({
         "model": model_id,
-        "messages": build_openai_messages(&[], input.history, input.prompt),
+        "messages": build_openai_messages(
+            &[],
+            input.compacted_summary,
+            input.history,
+            input.prompt,
+        ),
         "stream": stream_flag,
     });
     if door_route == DoorRoute::Venice

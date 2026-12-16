@@ -454,6 +454,7 @@ pub struct ConversationThread {
     pub queued_followup: Option<String>,
     pub queued_followups: Vec<String>,
     pub compacted_summary: Option<String>,
+    pub context_window_start_msg_id: Option<u64>,
     pub run_state: AgentRunState,
     pub last_submission_rejected: Option<String>,
     pub staged_patch: Option<StagedPatch>,
@@ -748,6 +749,8 @@ struct PersistedThreadSnapshot {
     meta: PersistedThreadMeta,
     messages: Vec<WorkspaceMessage>,
     compacted_summary: Option<String>,
+    #[serde(default)]
+    context_window_start_msg_id: Option<u64>,
     turn_receipts: Vec<TurnReceipt>,
     estimated_cost_micros: u64,
     #[serde(default)]
@@ -779,7 +782,10 @@ struct PersistedTitleEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSummaryEvent {
     compacted_summary: String,
+    #[serde(default)]
     retained_messages: Vec<WorkspaceMessage>,
+    #[serde(default)]
+    context_start_msg_id: Option<u64>,
     updated_at: String,
 }
 
@@ -812,6 +818,7 @@ pub(crate) fn reconstruct_thread_from_records(
                     snap.meta.apply_to(&mut t);
                     t.messages = Arc::from(snap.messages);
                     t.compacted_summary = snap.compacted_summary;
+                    t.context_window_start_msg_id = snap.context_window_start_msg_id;
                     t.turn_receipts = snap.turn_receipts;
                     t.estimated_cost_micros = snap.estimated_cost_micros;
                     t.draft = snap.draft.unwrap_or_default();
@@ -873,7 +880,28 @@ pub(crate) fn reconstruct_thread_from_records(
             GateRecordKind::Summary => {
                 if let Ok(ev) = serde_json::from_str::<PersistedSummaryEvent>(&rec.payload_json) {
                     t.compacted_summary = Some(ev.compacted_summary);
-                    t.messages = Arc::from(ev.retained_messages);
+                    if !ev.retained_messages.is_empty() {
+                        let mut merged = t.messages.to_vec();
+                        let mut added = false;
+                        for msg in &ev.retained_messages {
+                            if !merged.iter().any(|existing| existing.id == msg.id) {
+                                merged.push(msg.clone());
+                                added = true;
+                            }
+                        }
+                        if added {
+                            merged.sort_by_key(|m| m.id);
+                            t.messages = Arc::from(merged);
+                        }
+                    }
+                    let boundary = ev
+                        .context_start_msg_id
+                        .or_else(|| ev.retained_messages.first().map(|m| m.id));
+                    t.context_window_start_msg_id = match (t.context_window_start_msg_id, boundary)
+                    {
+                        (Some(prev), Some(next)) => Some(prev.max(next)),
+                        (prev, next) => prev.or(next),
+                    };
                     t.updated_at = ev.updated_at;
                     hydrated = true;
                 }
@@ -1580,6 +1608,7 @@ impl WorkspaceAgentState {
                 meta: PersistedThreadMeta::from_thread(t),
                 messages: t.messages.to_vec(),
                 compacted_summary: t.compacted_summary.clone(),
+                context_window_start_msg_id: t.context_window_start_msg_id,
                 turn_receipts: t.turn_receipts.clone(),
                 estimated_cost_micros: t.estimated_cost_micros,
                 draft: (!t.draft.is_empty()).then(|| t.draft.clone()),
@@ -1825,6 +1854,7 @@ fn new_empty_thread(
         queued_followup: None,
         queued_followups: Vec::new(),
         compacted_summary: None,
+        context_window_start_msg_id: None,
         run_state: AgentRunState::Ready,
         last_submission_rejected: None,
         staged_patch: None,
@@ -2528,32 +2558,80 @@ impl DesktopService {
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
-    /// Compacts older turns into a transparent user-visible retention summary (zero hidden reasoning).
+    /// Compacts model prompt context while keeping the full canonical transcript visible,
+    /// searchable, forkable, and exportable (zero transcript truncation, zero hidden reasoning).
     pub fn workspace_compact_active_thread(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let mut summary_to_log: Option<(String, PersistedSummaryEvent)> = None;
+        let mut changed_tid: Option<String> = None;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
-            if t.messages.len() <= 4 {
-                t.compacted_summary = Some(
-                    "Thread is already compact (all visible turns retained; zero hidden reasoning)."
-                        .into(),
-                );
+            let completed_end = match t.messages.iter().position(|m| m.streaming) {
+                Some(idx) if idx > 0 && t.messages[idx - 1].role == "user" => idx - 1,
+                Some(idx) => idx,
+                None => t.messages.len(),
+            };
+            let completed = &t.messages[..completed_end];
+            if completed.len() <= 4 {
+                if t.context_window_start_msg_id.is_none() {
+                    t.compacted_summary = Some(
+                        "Thread has 4 or fewer completed messages; full transcript stays in model context."
+                            .into(),
+                    );
+                }
             } else {
-                let keep_from = t.messages.len() - 4;
-                let retained: Vec<WorkspaceMessage> = t.messages[keep_from..].to_vec();
-                t.messages = Arc::from(retained.clone());
+                let keep_from = completed.len() - 4;
+                let candidate_start = completed[keep_from].id;
+                let effective_start = t
+                    .context_window_start_msg_id
+                    .map_or(candidate_start, |prev| prev.max(candidate_start));
+                let omitted: Vec<&WorkspaceMessage> = completed
+                    .iter()
+                    .filter(|m| m.id < effective_start)
+                    .collect();
+                let kept_count = completed.len().saturating_sub(omitted.len());
+                let topic_bits: Vec<String> = omitted
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .take(4)
+                    .map(|m| {
+                        let clean: String =
+                            m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let clipped: String = clean.chars().take(72).collect();
+                        if clean.chars().count() > 72 {
+                            format!("{clipped}...")
+                        } else {
+                            clipped
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let topic_clause = if topic_bits.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Earlier topics: {}.", topic_bits.join(" | "))
+                };
                 let summary = format!(
-                    "Compacted {keep_from} earlier visible messages; retained the latest {} turns and active project citations.",
-                    t.messages.len()
+                    concat!(
+                        "Model context compacted before message #{} ({} earlier messages omitted ",
+                        "from prompt; latest {} completed messages kept in context).{} ",
+                        "Full transcript remains visible, searchable, and exportable."
+                    ),
+                    effective_start,
+                    omitted.len(),
+                    kept_count,
+                    topic_clause
                 );
+                t.context_window_start_msg_id = Some(effective_start);
                 t.compacted_summary = Some(summary.clone());
                 t.log_event("compact", summary.clone());
                 t.updated_at = short_now();
+                changed_tid = Some(t.id.clone());
                 summary_to_log = Some((
                     t.id.clone(),
                     PersistedSummaryEvent {
                         compacted_summary: summary,
-                        retained_messages: retained,
+                        retained_messages: Vec::new(),
+                        context_start_msg_id: Some(effective_start),
                         updated_at: t.updated_at.clone(),
                     },
                 ));
@@ -2565,6 +2643,9 @@ impl DesktopService {
         {
             g.workspace_agent
                 .record_gate_event(&tid, GateRecordKind::Summary, json);
+        }
+        if changed_tid.is_some() {
+            broadcast_workspace_update(&mut g, changed_tid);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -3619,7 +3700,9 @@ impl DesktopService {
             grant_opt,
             active_state,
             exclude_personal,
+            has_any_messages,
             history,
+            compacted_context_summary,
         ) = {
             let t = g
                 .workspace_agent
@@ -3641,6 +3724,19 @@ impl DesktopService {
                 .map(|l| l.model_name.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| t.selected_model.clone());
+            let derived_history: Vec<WorkspaceMessage> = t
+                .messages
+                .iter()
+                .filter(|m| {
+                    !m.streaming
+                        && t.context_window_start_msg_id
+                            .is_none_or(|start| m.id >= start)
+                })
+                .cloned()
+                .collect();
+            let context_summary = t
+                .context_window_start_msg_id
+                .and_then(|_| t.compacted_summary.clone());
             (
                 t.mode,
                 eff_route,
@@ -3652,7 +3748,9 @@ impl DesktopService {
                     .and_then(|gid| g.workspace_agent.grants.get(gid).cloned()),
                 t.run_state.clone(),
                 t.exclude_personal_context,
-                t.messages.to_vec(),
+                !t.messages.is_empty(),
+                derived_history,
+                context_summary,
             )
         };
 
@@ -3662,7 +3760,7 @@ impl DesktopService {
         if route_id == "local"
             && model_id.is_none()
             && model_name.trim().is_empty()
-            && history.is_empty()
+            && !has_any_messages
         {
             let resolved = g.workspace_agent.resolve_default_local_model_choice();
             if resolved.model_id.is_some() {
@@ -3897,6 +3995,7 @@ impl DesktopService {
                 selected_model: &model_name,
                 prompt: trimmed,
                 history: &history,
+                compacted_summary: compacted_context_summary.as_deref(),
                 included_prefs: &pref_audit.included_items,
                 profile,
                 offline,
