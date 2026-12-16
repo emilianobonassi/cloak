@@ -16,7 +16,11 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+static ACTIVATION_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_DEEP_LINK_BYTES: usize = 2048;
 
@@ -260,20 +264,51 @@ impl SingleInstanceLock {
         &self.lock_dir
     }
 
-    /// Consumes and deletes a pending single-instance activation signal if one arrived.
-    pub fn take_activation_signal(&self) -> Option<ActivationSignal> {
-        let sig_path = self.lock_dir.join("cloak-desktop.activate.json");
-        let bytes = fs::read(&sig_path).ok()?;
-        let _ = fs::remove_file(&sig_path);
-        serde_json::from_slice(&bytes).ok()
+    /// Returns true if any queued activation spool file is waiting to be consumed.
+    pub fn has_pending_activation_signals(&self) -> bool {
+        let Ok(rd) = fs::read_dir(&self.lock_dir) else {
+            return false;
+        };
+        rd.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_activation_spool_file)
+        })
     }
 
-    /// Writes an activation handoff signal for an already-running owner instance.
+    /// Consumes and deletes the oldest pending activation signal in FIFO order.
+    pub fn take_activation_signal(&self) -> Option<ActivationSignal> {
+        let rd = fs::read_dir(&self.lock_dir).ok()?;
+        let mut files: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                is_activation_spool_file(&name).then(|| (name, entry.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, path) in files {
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let _ = fs::remove_file(&path);
+            if let Ok(sig) = serde_json::from_slice::<ActivationSignal>(&bytes) {
+                return Some(sig);
+            }
+        }
+        None
+    }
+
+    /// Atomically enqueues a sequenced activation handoff signal in FIFO spool order so
+    /// concurrent second-instance launches never overwrite each other's deep links.
     pub fn post_activation_signal(
         lock_dir: &Path,
         requested_url: Option<String>,
         requested_sphere: Option<String>,
     ) -> Result<(), HostReadOnlyError> {
+        fs::create_dir_all(lock_dir)?;
         let sig = ActivationSignal {
             requested_url,
             requested_sphere,
@@ -281,9 +316,30 @@ impl SingleInstanceLock {
         };
         let bytes = serde_json::to_vec_pretty(&sig)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(lock_dir.join("cloak-desktop.activate.json"), bytes)?;
+        let ts_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let seq = ACTIVATION_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let final_name = format!("activate-{ts_nanos:020}-{seq:08}-{pid:08}.json");
+        let tmp_name = format!(".activate-tmp-{pid}-{seq}-{ts_nanos}.json");
+        let tmp_path = lock_dir.join(tmp_name);
+        let final_path = lock_dir.join(final_name);
+        if let Err(err) = fs::write(&tmp_path, &bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HostReadOnlyError::Io(err));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HostReadOnlyError::Io(err));
+        }
         Ok(())
     }
+}
+
+fn is_activation_spool_file(name: &str) -> bool {
+    name == "cloak-desktop.activate.json"
+        || (name.starts_with("activate-") && name.ends_with(".json"))
 }
 
 impl Drop for SingleInstanceLock {

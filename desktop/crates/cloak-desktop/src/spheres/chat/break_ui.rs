@@ -9,16 +9,18 @@
 
 use cloak_desktop_service::{
     AgentRunState, ChatMode, ConversationThread, GuestCheckState, StagedFileEdit, StagedFileStatus,
-    StagedPatch, ToolChronologyItem, TurnPreferenceAudit, WorkspaceMessage, build_unified_diff,
+    StagedPatch, ThreadSidebarSummary, ToolChronologyItem, TurnPreferenceAudit, WorkspaceMessage,
+    build_unified_diff,
 };
 use cloak_ui_kit::BreakUiMode;
+use std::sync::Arc;
 
 /// Projected view data rendered by the Chat & Agent workspace (either Live or BreakUI).
 #[derive(Debug, Clone)]
 pub(crate) struct ChatRenderData {
     pub thread_key: String,
-    pub threads: Vec<ConversationThread>,
-    pub active_thread: Option<ConversationThread>,
+    pub thread_summaries: Vec<ThreadSidebarSummary>,
+    pub active_thread: Option<Arc<ConversationThread>>,
     /// O(1) virtualized message count (10,000 in `BreakUiMode::Huge` without cloning 10k rows!).
     pub virtual_message_count: usize,
     pub is_huge_virtual_10k: bool,
@@ -140,24 +142,24 @@ pub(crate) fn build_huge_multifile_patch() -> StagedPatch {
 }
 
 pub(crate) fn build_worst_case_data(
-    live_threads: &[ConversationThread],
+    live_active: Option<&Arc<ConversationThread>>,
     mode: BreakUiMode,
 ) -> Option<ChatRenderData> {
     match mode {
         BreakUiMode::Normal => None,
         BreakUiMode::Empty => Some(ChatRenderData {
             thread_key: "breakui:empty".into(),
-            threads: Vec::new(),
+            thread_summaries: Vec::new(),
             active_thread: None,
             virtual_message_count: 0,
             is_huge_virtual_10k: false,
             huge_patch_override: None,
         }),
         BreakUiMode::One => {
-            let mut base = live_threads.first().cloned()?;
+            let mut base = live_active?.as_ref().clone();
             base.id = "thr-breakui-one".into();
             base.title = "Jo".into();
-            base.messages = vec![WorkspaceMessage {
+            base.messages = Arc::from(vec![WorkspaceMessage {
                 id: 1,
                 role: "user".into(),
                 content: "Check 1 file.".into(),
@@ -165,20 +167,21 @@ pub(crate) fn build_worst_case_data(
                 citations: vec!["index.md:1".into()],
                 streaming: false,
                 created_at: "09:00:01".into(),
-            }];
+            }]);
             base.staged_patch = None;
             base.run_state = AgentRunState::Ready;
+            let summary = base.to_sidebar_summary();
             Some(ChatRenderData {
                 thread_key: "breakui:one".into(),
-                threads: vec![base.clone()],
-                active_thread: Some(base),
+                thread_summaries: vec![summary],
+                active_thread: Some(Arc::new(base)),
                 virtual_message_count: 1,
                 is_huge_virtual_10k: false,
                 huge_patch_override: None,
             })
         }
         BreakUiMode::WorstCase => {
-            let mut base = live_threads.first().cloned()?;
+            let mut base = live_active?.as_ref().clone();
             base.id = "thr-breakui-worst".into();
             base.title = concat!(
                 "Aleksandra Wiśniewska-Kowalczyk · ",
@@ -200,7 +203,7 @@ pub(crate) fn build_worst_case_data(
                 )
                 .into(),
             };
-            base.messages = vec![
+            base.messages = Arc::from(vec![
                 WorkspaceMessage {
                     id: 1,
                     role: "user".into(),
@@ -234,7 +237,7 @@ pub(crate) fn build_worst_case_data(
                     streaming: false,
                     created_at: "23:59:59".into(),
                 },
-            ];
+            ]);
             let mut patch = build_huge_multifile_patch();
             if let Some(first) = patch.edits.first_mut() {
                 first.status = StagedFileStatus::ConflictStale;
@@ -260,27 +263,29 @@ pub(crate) fn build_worst_case_data(
             second.title = "Jo".into();
             second.saved = true;
             second.pinned = false;
+            let summaries = vec![base.to_sidebar_summary(), second.to_sidebar_summary()];
             Some(ChatRenderData {
                 thread_key: "breakui:worst".into(),
-                threads: vec![base.clone(), second],
-                active_thread: Some(base),
+                thread_summaries: summaries,
+                active_thread: Some(Arc::new(base)),
                 virtual_message_count: 2,
                 is_huge_virtual_10k: false,
                 huge_patch_override: Some(patch),
             })
         }
         BreakUiMode::Huge => {
-            let mut base = live_threads.first().cloned()?;
+            let mut base = live_active?.as_ref().clone();
             base.id = "thr-breakui-10k".into();
             base.title = "10,000-Message Virtualized Thread · Stress Test".into();
             base.mode = ChatMode::Agent;
             let patch = build_huge_multifile_patch();
             base.staged_patch = Some(patch.clone());
             base.run_state = AgentRunState::ReviewReady;
+            let summary = base.to_sidebar_summary();
             Some(ChatRenderData {
                 thread_key: "breakui:huge-10k".into(),
-                threads: vec![base.clone()],
-                active_thread: Some(base),
+                thread_summaries: vec![summary],
+                active_thread: Some(Arc::new(base)),
                 virtual_message_count: 10_000,
                 is_huge_virtual_10k: true,
                 huge_patch_override: Some(patch),

@@ -16,12 +16,15 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+cloak-agent-client = { path = "../core/crates/cloak-agent-client" }
 cloak-core = { path = "../core/crates/cloak-core" }
+cloak-door = { path = "../core/crates/cloak-door" }
 cloak-platform = { path = "crates/cloak-platform" }
 cloak-preferences = { path = "../core/crates/cloak-preferences" }
 cloak-ui-kit = { path = "crates/cloak-ui-kit" }
 gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 hex = "0.4"
+libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

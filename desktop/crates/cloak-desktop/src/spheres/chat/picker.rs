@@ -268,9 +268,8 @@ pub(crate) fn render_route_lock_banner(
                                     );
                                     if next.active_thread_id != prev_id {
                                         let fresh_draft = next
-                                            .threads
-                                            .iter()
-                                            .find(|t| t.id == next.active_thread_id)
+                                            .active_thread
+                                            .as_deref()
                                             .map(|t| t.draft.clone())
                                             .unwrap_or_default();
                                         c_inp.update(cx, |inp, cx| {
@@ -440,13 +439,22 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                             .label("Import offline")
                             .on_click(move |_, window, cx| {
                                 let p = inp_c.read(cx).value().to_string();
-                                let _ = svc.workspace_import_local_model(&p);
-                                inp_c.update(cx, |s, cx| s.set_value("", window, cx));
-                                ui_c.update(cx, |u, cx| {
-                                    u.show_model_import = false;
-                                    u.bump_gen_and_toast("Imported local model offline.");
-                                    cx.notify();
-                                });
+                                let snap = svc.workspace_import_local_model(&p);
+                                if !snap.missing_local_model {
+                                    inp_c.update(cx, |s, cx| s.set_value("", window, cx));
+                                    ui_c.update(cx, |u, cx| {
+                                        u.show_model_import = false;
+                                        u.bump_gen_and_toast("Imported local model offline.");
+                                        cx.notify();
+                                    });
+                                } else {
+                                    ui_c.update(cx, |u, cx| {
+                                        u.bump_gen_and_toast(
+                                            "Model path not found on disk — check the file path.",
+                                        );
+                                        cx.notify();
+                                    });
+                                }
                                 par.update(cx, |_, cx| cx.notify());
                             }),
                     ),

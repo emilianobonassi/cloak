@@ -1,7 +1,5 @@
-//! Main GPUI Kit 1.0 workspace shell, sidebar navigation, top status bar, and service event loop.
-//!
-//! Individual sphere views and routing live in file-disjoint modules under `crate::router` and
-//! `crate::spheres::*` (`WP-0C` / Wave 2 ready).
+//! Main GPUI Kit 1.0 workspace shell, sidebar navigation, top status bar, and event-driven
+//! service wakeup loop (zero 250ms polling timers, zero AB-BA subscriber/service lock inversions).
 
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
@@ -24,8 +22,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wallet_clear_sign_core::ReviewSemantics;
 
 pub struct WorkspaceWindow {
@@ -56,8 +55,17 @@ pub struct WorkspaceWindow {
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
+    spool_watcher_stop: Option<Arc<AtomicBool>>,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
+}
+
+impl Drop for WorkspaceWindow {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.spool_watcher_stop {
+            stop.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl WorkspaceWindow {
@@ -80,6 +88,14 @@ impl WorkspaceWindow {
     ) -> Self {
         let snap = service.snapshot().expect("initial service snapshot");
         let subscriber = service.subscribe(64);
+        let wakeup_rx = subscriber
+            .lock()
+            .expect("subscriber lock")
+            .wakeup_receiver();
+        let spool_watcher_stop = instance_lock
+            .as_ref()
+            .map(|lock| service.start_activation_spool_watcher(Arc::clone(lock)));
+
         let session = cx.new(|_| AppSession::from_snapshot(&snap));
         let inbox = cx.new(|_| {
             let mut s = InboxStore::default();
@@ -154,20 +170,21 @@ impl WorkspaceWindow {
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, _| {
                         this._stream_task = None;
+                        if let Some(stop) = &this.spool_watcher_stop {
+                            stop.store(true, Ordering::Release);
+                        }
                     });
                 });
             }
         });
 
+        // Purely event-driven wakeup loop (zero 250ms polling!).
         let stream_task = cx.spawn(async move |weak_self, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+            while wakeup_rx.recv().await.is_ok() {
                 let keep_going = cx.update_window(my_win_handle, |_, window, cx| {
                     weak_self.update(cx, |this, cx| {
-                        this.poll_service_and_chat(cx);
-                        let _ = this.poll_activation_signal(window, cx);
+                        this.drain_service_events(cx);
+                        while this.poll_activation_signal(window, cx) {}
                     })
                 });
                 if !matches!(keep_going, Ok(Ok(()))) {
@@ -207,6 +224,7 @@ impl WorkspaceWindow {
             subscriber,
             first_frame_probe,
             frame_count: 0,
+            spool_watcher_stop,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
         }
@@ -267,26 +285,28 @@ impl WorkspaceWindow {
         self.chat_input.clone()
     }
 
-    pub fn poll_service_and_chat(&mut self, cx: &mut Context<Self>) {
-        let updated_chat = self.service.tick_chat_stream();
-        self.chat.update(cx, |store, cx| {
-            store.replay = updated_chat;
-            cx.notify();
-        });
-        let svc = self.service.clone();
-        let events = {
-            if let Ok(mut sub) = self.subscriber.lock() {
-                sub.drain(|| svc.snapshot().expect("resync snapshot"))
-            } else {
-                Vec::new()
-            }
-        };
+    /// Lock-order-safe drain: drops `subscriber.lock()` BEFORE any `service.snapshot()` call.
+    pub(crate) fn drain_service_events(&mut self, cx: &mut Context<Self>) {
+        let events = self
+            .service
+            .drain_subscriber(&self.subscriber)
+            .unwrap_or_default();
         if !events.is_empty() {
             for ev in events {
                 self.apply_service_event(ev, cx);
             }
             cx.notify();
         }
+    }
+
+    /// Callable directly by existing replay/acceptance tests and benchmarks.
+    pub fn poll_service_and_chat(&mut self, cx: &mut Context<Self>) {
+        let updated_chat = self.service.tick_chat_stream();
+        self.chat.update(cx, |store, cx| {
+            store.replay = updated_chat;
+            cx.notify();
+        });
+        self.drain_service_events(cx);
     }
 
     pub(crate) fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +409,9 @@ impl WorkspaceWindow {
                     s.os_auth_in_progress = os_auth_in_progress;
                     cx.notify();
                 });
+            }
+            ServiceEventKind::WorkspaceUpdated { .. } => {
+                cx.notify();
             }
             ServiceEventKind::ProgressCoalesced { .. } => {}
         }
@@ -516,12 +539,14 @@ impl WorkspaceWindow {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("Chat stream chunks: {chat_chunks}")),
-                    )
+                    .when(self.service.is_fixture_mode(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Chat stream chunks: {chat_chunks}")),
+                        )
+                    })
                     .when(sess.locked, |el| {
                         el.child(
                             Button::new("topbar-unlock")
