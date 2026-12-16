@@ -6,7 +6,7 @@ import os
 public enum CloakBonjourConstants {
     public static let serviceType = "_cloak-handoff._tcp.", domain = "local."
     public static let defaultPort: UInt16 = 17654, protocolVersion = 2
-    public static let capabilities = "wallets,approvals,guardian,chat,screenshots,transfers,control,earn"
+    public static let capabilities = "wallets,approvals,guardian,chat,screenshots,transfers,control,earn,aztec-zktls"
 }
 
 public enum CloakDesktopPlatform: String, Codable, CaseIterable, Sendable {
@@ -261,14 +261,36 @@ public struct CloakCompanionWalletsSummary: Codable, Equatable, Sendable {
     public let version: Int, generatedAt: String, deviceName: String, securityProfile: SecurityProfile
     public let totalSpendableMicroUSD: UInt64, formattedTotalUSD: String, isLowBalance: Bool
     public let boundless: Boundless, surplus: Surplus, venice: Venice, arc: Arc, shielded: Shielded
+    public let aztec: AztecCompanionSummary?
 
     public init(
-        version: Int = 1, generatedAt: String, deviceName: String, securityProfile: SecurityProfile, totalSpendableMicroUSD: UInt64,
-        formattedTotalUSD: String, isLowBalance: Bool, boundless: Boundless, surplus: Surplus, venice: Venice, arc: Arc, shielded: Shielded
+        version: Int = 1,
+        generatedAt: String,
+        deviceName: String,
+        securityProfile: SecurityProfile,
+        totalSpendableMicroUSD: UInt64,
+        formattedTotalUSD: String,
+        isLowBalance: Bool,
+        boundless: Boundless,
+        surplus: Surplus,
+        venice: Venice,
+        arc: Arc,
+        shielded: Shielded,
+        aztec: AztecCompanionSummary? = nil
     ) {
-        self.version = version; self.generatedAt = generatedAt; self.deviceName = deviceName; self.securityProfile = securityProfile
-        self.totalSpendableMicroUSD = totalSpendableMicroUSD; self.formattedTotalUSD = formattedTotalUSD; self.isLowBalance = isLowBalance
-        self.boundless = boundless; self.surplus = surplus; self.venice = venice; self.arc = arc; self.shielded = shielded
+        self.version = version
+        self.generatedAt = generatedAt
+        self.deviceName = deviceName
+        self.securityProfile = securityProfile
+        self.totalSpendableMicroUSD = totalSpendableMicroUSD
+        self.formattedTotalUSD = formattedTotalUSD
+        self.isLowBalance = isLowBalance
+        self.boundless = boundless
+        self.surplus = surplus
+        self.venice = venice
+        self.arc = arc
+        self.shielded = shielded
+        self.aztec = aztec
     }
 }
 
@@ -333,10 +355,13 @@ public enum CloakRemoteApprovalKind: String, Codable, CaseIterable, Sendable {
     case arcBridge = "arc_bridge", shieldedWithdrawal = "shielded_withdrawal", spendCapOverride = "spend_cap_override", walletTransfer = "wallet_transfer"
     case railgunShielded = "railgun_shielded", privacyPoolsV2 = "privacy_pools_v2", zkapiCredential = "zkapi_credential", pqFrameTx = "pq_frame_tx"
     case taskmarketAction = "taskmarket_action"
+    case aztecZkTlsFund = "aztec_zktls_fund"
+    case aztecZkTlsClaim = "aztec_zktls_claim"
 
     public var isPrivateMoneyRail: Bool {
         switch self {
-        case .shieldedWithdrawal, .railgunShielded, .privacyPoolsV2, .zkapiCredential, .pqFrameTx: true
+        case .shieldedWithdrawal, .railgunShielded, .privacyPoolsV2,
+             .zkapiCredential, .pqFrameTx, .aztecZkTlsFund, .aztecZkTlsClaim: true
         case .arcBridge, .spendCapOverride, .walletTransfer, .taskmarketAction: false
         }
     }
@@ -361,15 +386,56 @@ public struct CloakRemoteApprovalCreateInput: Codable, Equatable, Sendable {
     public let id: UUID, kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64
     public let formattedAmount: String, sourceRail: String, destinationRail: String, destinationAddress: String?, reason: String, ttlSeconds: Int
     public let privacyMetadata: CloakApprovalPrivacyMetadata?
-    public let schemaVersion: UInt32?, stage: String?, artifactOrArgsSha256: String?, currency: String?, policyEpoch: UInt64?, postureHash: String?, approvingPrincipalId: String?
-    public init(id: UUID = UUID(), kind: CloakRemoteApprovalKind, title: String, summary: String, amountMicroUSD: UInt64, formattedAmount: String,
-                sourceRail: String, destinationRail: String, destinationAddress: String? = nil, reason: String, ttlSeconds: Int = 300,
-                privacyMetadata: CloakApprovalPrivacyMetadata? = nil, schemaVersion: UInt32? = nil, stage: String? = nil, artifactOrArgsSha256: String? = nil,
-                currency: String? = nil, policyEpoch: UInt64? = nil, postureHash: String? = nil, approvingPrincipalId: String? = nil) {
-        self.id = id; self.kind = kind; self.title = title; self.summary = summary; self.amountMicroUSD = amountMicroUSD; self.formattedAmount = formattedAmount
-        self.sourceRail = sourceRail; self.destinationRail = destinationRail; self.destinationAddress = destinationAddress; self.reason = reason; self.ttlSeconds = ttlSeconds
-        self.privacyMetadata = privacyMetadata; self.schemaVersion = schemaVersion; self.stage = stage; self.artifactOrArgsSha256 = artifactOrArgsSha256
-        self.currency = currency; self.policyEpoch = policyEpoch; self.postureHash = postureHash; self.approvingPrincipalId = approvingPrincipalId
+    public let aztecZkTlsMetadata: AztecZkTlsApprovalMetadata?
+    public let schemaVersion: UInt32?
+    public let stage: String?
+    public let artifactOrArgsSha256: String?
+    public let currency: String?
+    public let policyEpoch: UInt64?
+    public let postureHash: String?
+    public let approvingPrincipalId: String?
+    public init(
+        id: UUID = UUID(),
+        kind: CloakRemoteApprovalKind,
+        title: String,
+        summary: String,
+        amountMicroUSD: UInt64,
+        formattedAmount: String,
+        sourceRail: String,
+        destinationRail: String,
+        destinationAddress: String? = nil,
+        reason: String,
+        ttlSeconds: Int = 300,
+        privacyMetadata: CloakApprovalPrivacyMetadata? = nil,
+        aztecZkTlsMetadata: AztecZkTlsApprovalMetadata? = nil,
+        schemaVersion: UInt32? = nil,
+        stage: String? = nil,
+        artifactOrArgsSha256: String? = nil,
+        currency: String? = nil,
+        policyEpoch: UInt64? = nil,
+        postureHash: String? = nil,
+        approvingPrincipalId: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.summary = summary
+        self.amountMicroUSD = amountMicroUSD
+        self.formattedAmount = formattedAmount
+        self.sourceRail = sourceRail
+        self.destinationRail = destinationRail
+        self.destinationAddress = destinationAddress
+        self.reason = reason
+        self.ttlSeconds = ttlSeconds
+        self.privacyMetadata = privacyMetadata
+        self.aztecZkTlsMetadata = aztecZkTlsMetadata
+        self.schemaVersion = schemaVersion
+        self.stage = stage
+        self.artifactOrArgsSha256 = artifactOrArgsSha256
+        self.currency = currency
+        self.policyEpoch = policyEpoch
+        self.postureHash = postureHash
+        self.approvingPrincipalId = approvingPrincipalId
     }
 }
 
@@ -378,6 +444,7 @@ public struct CloakRemoteApprovalRequest: Codable, Identifiable, Equatable, Send
     public let formattedAmount: String, sourceRail: String, destinationRail: String, destinationAddress: String?
     public let reason: String, deviceName: String, status: CloakRemoteApprovalStatus, createdAt: String, expiresAt: String, challengeNonce: String
     public let privacyMetadata: CloakApprovalPrivacyMetadata?
+    public let aztecZkTlsMetadata: AztecZkTlsApprovalMetadata?
     public let schemaVersion: UInt32?, stage: String?, artifactOrArgsSha256: String?, currency: String?, policyEpoch: UInt64?, postureHash: String?, approvingPrincipalId: String?
     public let decidedAt: String?, decidedByDevice: String?, biometricVerified: Bool?, signature: String?, note: String?
 
@@ -459,6 +526,8 @@ public struct CloakRemoteApprovalPolicy: Equatable, Sendable {
         case .zkapiCredential: "One-time zkAPI anonymous credential issuance requires explicit biometric co-sign."
         case .pqFrameTx: "Post-quantum LeanSPHINCS / EIP-8141 Frame transactions require biometric co-sign."
         case .taskmarketAction: "Taskmarket financial actions require biometric co-sign."
+        case .aztecZkTlsFund: "Revolut zkTLS to private Aztec funding requires biometric co-sign."
+        case .aztecZkTlsClaim: "Private Aztec zkTLS note claims require biometric co-sign."
         case .arcBridge where amountMicroUSD >= largeArcBridgeThresholdMicroUSD: "Large Arc cross-rail bridge exceeds \(UnifiedBalanceSummary.formatUSD(largeArcBridgeThresholdMicroUSD)) threshold."
         case .spendCapOverride: "Spend exceeds daily auto-approve cap (\(UnifiedBalanceSummary.formatUSD(dailyAutoApproveCapMicroUSD)))."
         case .arcBridge, .walletTransfer: {
@@ -597,13 +666,39 @@ public struct CloakTaskmarketTasksPage: Codable, Equatable, Sendable {
 }
 
 public struct CloakCompanionControlStatus: Codable, Equatable, Sendable {
-    public let version: Int; public let platform: CloakDesktopPlatform; public let deviceName: String; public let securityProfile: SecurityProfile
-    public let appsPaused: Bool; public let connectedAppCount: Int; public let earn: CloakEarnStatus; public let taskmarket: CloakTaskmarketStatus?; public let updatedAt: String
+    public let version: Int
+    public let platform: CloakDesktopPlatform
+    public let deviceName: String
+    public let securityProfile: SecurityProfile
+    public let appsPaused: Bool
+    public let connectedAppCount: Int
+    public let earn: CloakEarnStatus
+    public let taskmarket: CloakTaskmarketStatus?
+    public let capabilities: [String]?
+    public let updatedAt: String
 
-    public init(version: Int = 1, platform: CloakDesktopPlatform = .macos, deviceName: String, securityProfile: SecurityProfile,
-                appsPaused: Bool, connectedAppCount: Int, earn: CloakEarnStatus, taskmarket: CloakTaskmarketStatus? = nil, updatedAt: String) {
-        self.version = version; self.platform = platform; self.deviceName = deviceName; self.securityProfile = securityProfile
-        self.appsPaused = appsPaused; self.connectedAppCount = connectedAppCount; self.earn = earn; self.taskmarket = taskmarket; self.updatedAt = updatedAt
+    public init(
+        version: Int = 1,
+        platform: CloakDesktopPlatform = .macos,
+        deviceName: String,
+        securityProfile: SecurityProfile,
+        appsPaused: Bool,
+        connectedAppCount: Int,
+        earn: CloakEarnStatus,
+        taskmarket: CloakTaskmarketStatus? = nil,
+        capabilities: [String]? = nil,
+        updatedAt: String
+    ) {
+        self.version = version
+        self.platform = platform
+        self.deviceName = deviceName
+        self.securityProfile = securityProfile
+        self.appsPaused = appsPaused
+        self.connectedAppCount = connectedAppCount
+        self.earn = earn
+        self.taskmarket = taskmarket
+        self.capabilities = capabilities
+        self.updatedAt = updatedAt
     }
 }
 

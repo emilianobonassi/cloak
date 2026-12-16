@@ -23,6 +23,7 @@ public enum AztecActionID: String, CaseIterable, Codable, Identifiable, Sendable
     case zkMoneyCreateRequest = "zkmoney_create_request"
     case zkMoneyVerifyOxide = "zkmoney_verify_oxide"
     case zkMoneyFundFromEvm = "zkmoney_fund_from_evm"
+    case zkMoneyRevolutHandoff = "zkmoney_revolut_handoff"
     case installRuntimePack = "install_runtime_pack"
     case createAccount = "create_account"
     case unlockAccount = "unlock_account"
@@ -78,6 +79,7 @@ public struct AztecActionGraphInput: Equatable, Sendable {
     public let busy: Bool
     public let proving: Bool
     public let oxideVerified: Bool
+    public let pendingHandoffCount: Int
     public let mainnetEnabled: Bool
 
     public init(
@@ -102,6 +104,7 @@ public struct AztecActionGraphInput: Equatable, Sendable {
         busy: Bool = false,
         proving: Bool = false,
         oxideVerified: Bool = false,
+        pendingHandoffCount: Int = 0,
         mainnetEnabled: Bool = AztecNetwork.isMainnetEnabled
     ) {
         self.network = network
@@ -125,6 +128,7 @@ public struct AztecActionGraphInput: Equatable, Sendable {
         self.busy = busy
         self.proving = proving
         self.oxideVerified = oxideVerified
+        self.pendingHandoffCount = pendingHandoffCount
         self.mainnetEnabled = mainnetEnabled
     }
 }
@@ -360,6 +364,12 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
                 readyState: .available, agentCanDrive: true,
                 readyHint: "Quotes DAI/USDC/USDT (< $2,500 guidance) and jumps to Cloak EVM Wallet."
             ),
+            node(
+                .zkMoneyRevolutHandoff, surface: "zkmoney", "Revolut zkTLS -> Private Aztec mobile handoff",
+                readyState: .needsHumanApproval,
+                blockers: s.network == .testnet && !s.online ? [offlineMsg] : [],
+                readyHint: "Create a minimal-info QR for Regents Mobile to verify a Revolut zkTLS payment proof."
+            ),
         ]
 
         var installBlockers: [String] = []
@@ -498,6 +508,17 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
                 "claimingBridgeCount": input.claimingBridgeCount,
                 "activeAuthWitCount": input.activeAuthWitCount,
                 "recentTxCount": input.recentTxCount,
+                "pendingHandoffCount": input.pendingHandoffCount,
+            ],
+            "revolutZkTls": [
+                "capability": "aztec-zktls",
+                "wireNetwork": AztecZkTlsPrivacyGuard.wireNetwork(for: input.network),
+                "isPreviewNetwork": input.network != .mainnet,
+                "supportedCurrencies": AztecFiatCurrency.allCases.map(\.rawValue),
+                "supportedAssets": AztecTargetAsset.allCases.map(\.rawValue),
+                "allowedSchemes": AztecZkTlsScheme.allCases.map(\.rawValue),
+                "pendingHandoffCount": input.pendingHandoffCount,
+                "qrScheme": "regentsmobile://aztec-handoff",
             ],
             "zkMoney": [
                 "ensDomain": ZkMoneyProfile.ensDomain,

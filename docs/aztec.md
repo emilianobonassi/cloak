@@ -43,6 +43,14 @@ Aztec custody and proving live in a separate Rust workspace (`cloak-aztec-helper
    - Displays a persistent BN254 advisory (Aztec UltraHonk uses BN254; keep shielded balances modest).
    - Non-shielded public L1 ecosystem tokens remain outside Private Funds.
 
+## Revolut / zkTLS -> Private Aztec Desktop & Mobile Handoff (v1)
+
+Cloak Desktop (`cloak-handoff` + macOS `PhoneHandoff` + Windows/Linux dev preview) interoperates with Regents Mobile (iOS and Android) using the canonical v1 `"aztec-zktls"` capability:
+
+- **Minimal-info QR / URI pointer:** `regentsmobile://aztec-handoff?v=1&sessionId=<uuid>&action=<fund|claim|status>&network=<aztec-sandbox|aztec-testnet>&fp=<16-hex>&expiresAt=<rfc3339>` (also accepts `https://regents.sh/mobile/aztec-handoff?...`, `cloak://aztec-handoff?...`, and JSON `{"v":1,"type":"aztec_handoff",...}`). Zero banking credentials, IBANs, cookies, or amounts are placed in the QR.
+- **HMAC-signed PhoneCompanion routes (`/v1/wallets/aztec/...`):** `GET/POST /v1/wallets/aztec/handoffs`, `GET /v1/wallets/aztec/handoffs/{sessionId}`, and `POST /v1/wallets/aztec/handoffs/{sessionId}/proof` (`<= 256 KiB` body cap, `sha256:<64-lower-hex>` commitments/nullifiers, anti-replay nullifier tracking, and bank-PII / HTML / secret blocking).
+- **Biometric co-sign (`ApprovalBindingV3`):** Verified mobile zkTLS proofs mint `aztec_zktls_fund` (`stage: "claimOrFund"`) or `aztec_zktls_claim` (`stage: "execute"`) approvals with `aztecZkTlsMetadata` and canonical `artifactOrArgsSha256` digests, requiring Touch ID or Face ID before completion. Testnet handoffs require Tor routing, and Mainnet remains locked off until security audit completes.
+
 ## Local Dev Preview (`DEBUG` Builds)
 
 In `DEBUG` builds without a manifest-installed `anon_funds_aztec` pack, point Cloak at a locally built `cloak-aztec-helper` binary pinned by exact SHA-256:

@@ -38,6 +38,7 @@ const ShieldedVaultAuditPanel = lazy(() => import("../components/ShieldedVaultAu
 const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHardwareCustodyCard").then((m) => ({ default: m.ShieldedHardwareCustodyCard })));
 const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
+const AztecWalletView = lazy(() => import("./AztecWalletView").then((m) => ({ default: m.AztecWalletView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -50,7 +51,13 @@ const SUB_TABS: Array<{ id: SubTab; label: string; icon: typeof ShieldCheck }> =
 const PPV2_CHAINS = new Set<number>([1, 8453, 11155111]);
 const ACTIVITY_FILTERS = [{ value: "all" as const, label: "All" }, { value: "deposit" as const, label: "Shielded" }, { value: "send" as const, label: "Private sends" }, { value: "withdraw" as const, label: "Unshielded" }];
 const ENTRY_STATUS: Record<string, string> = { poi_standby: "Pending check", confirmed: "Confirmed", pending: "Pending", failed: "Failed" };
-const RAIL_OPTIONS = [{ value: "evm" as const, label: "EVM Shielded" }, { value: "zcash" as const, label: "Zcash (ZEC)" }];
+const BASE_RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = [
+  { value: "evm", label: "EVM Shielded" },
+  { value: "zcash", label: "Zcash (ZEC)" },
+];
+const RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = import.meta.env.DEV
+  ? [...BASE_RAIL_OPTIONS, { value: "aztec", label: "Aztec (Preview)" }]
+  : BASE_RAIL_OPTIONS;
 
 function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onForget, onError, onAnnounce }: {
   modal: "import" | "forget" | "export"; vaultName: string; dev: string; entries: ShieldedActivityEntryDto[];
@@ -101,7 +108,7 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash";
+type FundsRail = "evm" | "zcash" | "aztec";
 
 export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
   rail: FundsRail | null;
@@ -140,6 +147,17 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
               <span className="text-[14px] font-semibold">Zcash (ZEC)</span>
               <span className="text-[12px] text-sec">Shielded ZEC on the Zcash testnet</span>
             </button>
+            {import.meta.env.DEV && (
+              <button
+                type="button"
+                onClick={() => onSelectRail("aztec")}
+                className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+              >
+                <ShieldCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-accent" />
+                <span className="text-[14px] font-semibold">Aztec &amp; zk.money (Preview)</span>
+                <span className="text-[12px] text-sec">Revolut zkTLS mobile handoff and Oxide quotes</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -147,6 +165,15 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
       {rail === "zcash" && (
         <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>
           <ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} />
+        </Suspense>
+      )}
+      {import.meta.env.DEV && rail === "aztec" && (
+        <Suspense fallback={<p role="status">Loading Aztec Private Preview…</p>}>
+          <AztecWalletView
+            isVisible={rail === "aztec"}
+            onOpenEvm={() => onSelectRail("evm")}
+            onAnnounce={onAnnounce}
+          />
         </Suspense>
       )}
     </div>

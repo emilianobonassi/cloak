@@ -36,6 +36,8 @@ final class PhoneHandoff {
     @ObservationIgnored private var invitationGen: UInt64 = 0
     @ObservationIgnored private var suppressNextStop = false
     @ObservationIgnored private var resolvedTaskmarketApprovals: Set<UUID> = []
+    @ObservationIgnored private var resolvedAztecApprovals: Set<UUID> = []
+    var currentFingerprint: String? { companionFingerprint }
     var state = State(); var invitation: URL?; var invitationExpiresAt: Date?; var invitationExpired = false; var qrImage: NSImage?; var detectedLANOrigin: String?; var bonjourActive = false; var problem: String?; var working = false
     var hasStoredPairingFile: Bool { storageURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
     var primaryPairedDeviceID: String? { state.devices?.first?.id ?? (state.pending == nil ? state.requestID : nil) }
@@ -107,6 +109,10 @@ final class PhoneHandoff {
         host.controlTaskmarketTaskActionHandler = { [weak self] req in guard let self else { return .failure(.init(code: 503, error: "unavailable", message: "Cloak Desktop is unavailable.")) }; return await self.handleControlTaskmarketTaskAction(req) }
         host.controlTaskmarketTasksHandler = { [weak self] req in guard let self else { return .failure(.init(code: 503, error: "unavailable", message: "Cloak Desktop is unavailable.")) }; return self.handleControlTaskmarketTasks(req) }
         host.controlSecurityProfileHandler = { [weak self] profile in self?.handleEmergencySecurityProfile(profile) }
+        host.aztecHandoffHandler = { [weak self] op, sid, body in
+            guard let self else { return (503, nil) }
+            return await self.handleAztecHandoff(operation: op, sessionId: sid, body: body)
+        }
     }
 
     private func answerRemoteChat(_ req: CloakRemoteChatTurnRequest, folders: [PhoneScreenshotFolder], onPartial: (@Sendable (String) -> Void)? = nil) async throws -> CloakRemoteChatTurnResponse {
@@ -191,6 +197,7 @@ final class PhoneHandoff {
                 try? await host?.publishWalletSummary(summary)
             }
             reconcileDecidedTaskmarketApprovals(state.approvals ?? [])
+            reconcileDecidedAztecApprovals(state.approvals ?? [])
         } catch {
             problem = error.localizedDescription
         }
@@ -296,7 +303,21 @@ final class PhoneHandoff {
         let (shStatus, shAvail): (CloakCompanionWalletsSummary.ShieldedStatus, Bool) = switch sw.phase { case .ready: (.ready, true); case .closed, .opening, .needsTestChain, .locked: (.locked, false); case .noWallet, .failed: (.notConfigured, false) }
         let shielded = CloakCompanionWalletsSummary.Shielded(status: shStatus, network: sw.network.title, chainID: sw.network.chainId, torPosture: tor, noteCount: sw.notesSnapshot?.notes.count ?? 0, shieldedBalanceText: sw.snapshot?.privateTokens.first.map { "\($0.symbol) shielded" }, isAvailable: shAvail)
 
-        return CloakCompanionWalletsSummary(generatedAt: iso, deviceName: AppSettings.standard.effectiveDeviceLabel, securityProfile: profile, totalSpendableMicroUSD: unified.totalSpendableMicroUSD, formattedTotalUSD: unified.formattedTotalUSD, isLowBalance: unified.isLowBalance, boundless: boundless, surplus: surplus, venice: venice, arc: arc, shielded: shielded)
+        let aztecSummary = AztecWallet.readOnlyCompanionSummary()
+        return CloakCompanionWalletsSummary(
+            generatedAt: iso,
+            deviceName: AppSettings.standard.effectiveDeviceLabel,
+            securityProfile: profile,
+            totalSpendableMicroUSD: unified.totalSpendableMicroUSD,
+            formattedTotalUSD: unified.formattedTotalUSD,
+            isLowBalance: unified.isLowBalance,
+            boundless: boundless,
+            surplus: surplus,
+            venice: venice,
+            arc: arc,
+            shielded: shielded,
+            aztec: aztecSummary
+        )
     }
 
     private func sanitizedAddress(_ raw: String?) -> String? { raw.flatMap { CloakCompanionRedactor.isValidEVMAddress($0) ? $0 : nil } }
@@ -325,7 +346,19 @@ final class PhoneHandoff {
         providers.append(CloakEarnProviderStatus(id: "darkbloom", name: "Darkbloom", status: "unavailable", canControl: false, settlement: "0% Regents cut · EigenLayer", detail: "Darkbloom module not included in this build"))
         #endif
         providers.append(CloakEarnProviderStatus(id: "antseed", name: "Antseed", status: "coming_soon", canControl: false, settlement: "P2P USDC on Base", detail: "Run it from Work in Cloak on your Mac"))
-        return CloakCompanionControlStatus(version: 1, platform: .macos, deviceName: settings.effectiveDeviceLabel, securityProfile: settings.effectiveSecurityProfile, appsPaused: settings.doorPaused, connectedAppCount: AppDelegate.current?.door.apps.count ?? 0, earn: CloakEarnStatus(providers: providers), taskmarket: buildTaskmarketCompanionStatus(), updatedAt: Date.now.ISO8601Format())
+        let caps = CloakBonjourConstants.capabilities.split(separator: ",").map(String.init)
+        return CloakCompanionControlStatus(
+            version: 1,
+            platform: .macos,
+            deviceName: settings.effectiveDeviceLabel,
+            securityProfile: settings.effectiveSecurityProfile,
+            appsPaused: settings.doorPaused,
+            connectedAppCount: AppDelegate.current?.door.apps.count ?? 0,
+            earn: CloakEarnStatus(providers: providers),
+            taskmarket: buildTaskmarketCompanionStatus(),
+            capabilities: caps,
+            updatedAt: Date.now.ISO8601Format()
+        )
     }
 
     private var activeCompanionModelLabel: String? {
@@ -399,6 +432,95 @@ final class PhoneHandoff {
                 }.value
                 if resolved { NotificationCenter.default.post(name: .cloakTaskmarketProposalQueued, object: aid) }
             }
+        }
+    }
+
+    private func reconcileDecidedAztecApprovals(_ approvals: [CloakRemoteApprovalRequest]) {
+        for req in approvals where (req.kind == .aztecZkTlsFund || req.kind == .aztecZkTlsClaim)
+            && req.status != .pending
+            && resolvedAztecApprovals.insert(req.id).inserted
+        {
+            let approved = req.status == .approved && req.biometricVerified == true
+            _ = try? AztecWallet.sharedHandoffStore.reconcileApproval(
+                approvalId: req.id.uuidString.lowercased(),
+                approved: approved,
+                note: req.note
+            )
+            AztecWallet.ifInitialized?.reloadRevolutHandoffs()
+            NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: req.id.uuidString.lowercased())
+        }
+    }
+
+    private func handleAztecHandoff(operation: String, sessionId: String?, body: Data?) async -> (Int, Data?) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        func errReply(_ code: Int, _ err: String, _ msg: String) -> (Int, Data?) {
+            (code, try? JSONSerialization.data(withJSONObject: ["error": err, "message": msg]))
+        }
+        let store = AztecWallet.sharedHandoffStore
+        let summary = AztecWallet.readOnlyCompanionSummary()
+        switch operation {
+        case "aztec-handoffs-list":
+            let payload = AztecZkTlsHandoffListResponse(
+                handoffs: store.listSessions(),
+                network: summary.network,
+                isPreviewNetwork: summary.isPreviewNetwork,
+                pxeReady: summary.pxeReady,
+                torPosture: summary.torPosture,
+                revolutRailEnabled: summary.revolutRailEnabled
+            )
+            return (200, try? enc.encode(payload))
+        case "aztec-handoff-get":
+            guard let sid = sessionId, let session = store.session(id: sid) else {
+                return errReply(404, "not_found", "Aztec handoff session not found.")
+            }
+            return (200, try? enc.encode(session))
+        case "aztec-handoff-create":
+            guard let body, let req = try? JSONDecoder().decode(AztecZkTlsCreateRequest.self, from: body) else {
+                return errReply(400, "invalid_request", "Invalid Aztec handoff create payload.")
+            }
+            do {
+                let fp = companionFingerprint ?? "0000000000000000"
+                let torOK = AppSettings.standard.effectiveSecurityProfile != .localOnly
+                    && !AppSettings.standard.offlineSessionEnforced
+                    && !(Launch.supervisor.torSocket ?? "").isEmpty
+                let created = try store.createSession(
+                    req,
+                    recipientAddress: AztecWallet.ifInitialized?.account?.accountAddress,
+                    desktopFingerprint: fp,
+                    torRouted: torOK || req.network == "aztec-sandbox"
+                )
+                AztecWallet.ifInitialized?.reloadRevolutHandoffs()
+                NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: created.sessionId)
+                return (201, try? enc.encode(created))
+            } catch {
+                return errReply(error.statusCode, error.code, error.message)
+            }
+        case "aztec-handoff-proof":
+            guard let sid = sessionId, let body,
+                  let sub = try? JSONDecoder().decode(AztecZkTlsProofSubmission.self, from: body) else {
+                return errReply(400, "invalid_request", "Invalid Aztec zkTLS proof payload.")
+            }
+            do {
+                let policyEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? 1
+                let settings = AppSettings.standard
+                let postureRaw = "\(settings.effectiveSecurityProfile.rawValue):\(settings.offlineSessionEnforced):\(policyEpoch)"
+                let postureHash = AztecZkTlsPrivacyGuard.sha256Digest(Data(postureRaw.utf8))
+                let (updated, approval) = try store.submitProof(
+                    sessionId: sid,
+                    sub,
+                    policyEpoch: policyEpoch,
+                    postureHash: postureHash
+                )
+                _ = try? await host?.createApproval(approval)
+                AztecWallet.ifInitialized?.reloadRevolutHandoffs()
+                NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: updated.sessionId)
+                return (200, try? enc.encode(updated))
+            } catch {
+                return errReply(error.statusCode, error.code, error.message)
+            }
+        default:
+            return (404, nil)
         }
     }
 

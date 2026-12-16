@@ -37,6 +37,7 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
         let controlTaskmarket: CloakControlTaskmarketRequest?
         let controlTaskmarketTaskAction: CloakControlTaskmarketTaskActionRequest?
         let controlTaskmarketTasks: CloakControlTaskmarketTasksRequest?
+        let aztecSessionId: String?
     }
     private struct CompanionDelivery: Decodable { let epoch: String; let shared: [String]; let request: CompanionRequest? }
     private struct CompanionResponsePayload: Encodable { let code: Int; var body: Data? }
@@ -67,6 +68,7 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
     public var controlTaskmarketTaskActionHandler: (@MainActor (CloakControlTaskmarketTaskActionRequest) async -> Result<CloakCompanionControlStatus, CloakControlRejection>)?
     public var controlTaskmarketTasksHandler: (@MainActor (CloakControlTaskmarketTasksRequest) async -> Result<CloakTaskmarketTasksPage, CloakControlRejection>)?
     public var controlSecurityProfileHandler: (@MainActor (SecurityProfile) -> CloakCompanionControlStatus?)?
+    public var aztecHandoffHandler: (@MainActor (String, String?, Data?) async -> (Int, Data?))?
     public var onCompanionWake: (@MainActor () -> Void)?
     public var allowNetworkBind: (@MainActor () -> Bool)?
     public var onEmergencyLockReplied: (@MainActor () -> Void)?
@@ -250,6 +252,13 @@ public struct PhoneScreenshotFolder: Identifiable, Sendable {
             }
             cancelInFlightRemoteWork()
             return encodeRedacted(controlSecurityProfileHandler?(.localOnly), encode: CloakCompanionRedactor.validatedControlStatusData)
+        case "aztec-handoffs-list", "aztec-handoff-create", "aztec-handoff-get", "aztec-handoff-proof":
+            guard let handler = aztecHandoffHandler else { return CompanionResponsePayload(code: 503) }
+            let (code, body) = await handler(request.operation, request.aztecSessionId, rawPayload)
+            if let body, CloakCompanionRedactor.containsForbiddenLeakAllowingTxHash(String(decoding: body, as: UTF8.self)) {
+                return CompanionResponsePayload(code: 500)
+            }
+            return CompanionResponsePayload(code: code, body: body)
         default: return CompanionResponsePayload(code: 404)
         }
     }

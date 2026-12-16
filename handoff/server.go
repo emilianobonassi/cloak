@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +131,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/wallets/summary":
 		s.serveWalletsSummary(w, r)
 		return
+	case strings.HasPrefix(p, "/wallets/aztec/"):
+		s.serveAztecHandoffs(w, r, strings.TrimPrefix(p, "/wallets/aztec/"))
+		return
 	case strings.HasPrefix(p, "/approvals/"):
 		s.serveApprovals(w, r, strings.TrimPrefix(p, "/approvals/"))
 		return
@@ -219,9 +223,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch {
 	case r.Method == "GET" && r.URL.Path == "/v1/device":
+		caps := dev.effectiveCapabilities()
+		if !slices.Contains(caps, "aztec-zktls") {
+			caps = append(caps, "aztec-zktls")
+		}
 		reply(w, 200, map[string]string{
 			"name": s.desktop, "platform": desktopPlatform(),
-			"deviceKind": dev.effectiveKind(), "capabilities": strings.Join(dev.effectiveCapabilities(), ","),
+			"deviceKind": dev.effectiveKind(), "capabilities": strings.Join(caps, ","),
 		})
 		return
 	case r.Method == "DELETE" && r.URL.Path == "/v1/device":
