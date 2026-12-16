@@ -20,7 +20,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateFundsPostureDecision, PrivateFundsRailId, PrivateTransportPolicy,
 };
 use cloak_ui_kit::{
-    Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, choice_btn, choice_strip, col,
+    Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, choice_btn, choice_strip, col,
     end_truncate, header_bar, human_plural, kv_group, list_or_notice, pick, privacy_pill,
     quiet_value, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
     sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
@@ -73,7 +73,7 @@ fn probe_socks5_stream(stream: &mut (impl std::io::Read + std::io::Write)) -> bo
         return false;
     }
     let mut resp = [0u8; 2];
-    stream.read_exact(&mut resp).is_ok() && resp[0] == 0x05 && resp[1] != 0xFF
+    stream.read_exact(&mut resp).is_ok() && resp[0] == 0x05 && matches!(resp[1], 0x00 | 0x02)
 }
 
 fn probe_live_tor_socks(data_dir: &Path) -> Option<String> {
@@ -88,6 +88,7 @@ fn probe_live_tor_socks(data_dir: &Path) -> Option<String> {
             }
         }
         unix_cands.push(default_tor_unix_socket_path(data_dir));
+        unix_cands.push(default_tor_unix_socket_path(&data_dir.join("tor")));
         for path in unix_cands {
             let is_sock = fs::symlink_metadata(&path)
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket());
@@ -300,13 +301,11 @@ impl WorkspaceWindow {
                 Btn::Ghost,
                 cx.listener(move |this, _, window, cx| {
                     let wid = this.window_id.clone();
+                    ensure_window_inputs(window, cx, &wid);
                     update_window_state(cx, &wid, |s| {
                         s.active_modal = m;
                         s.pending_modal_focus = m != ActivePrivateModal::None;
                     });
-                    if m == ActivePrivateModal::ClearSign {
-                        ensure_window_inputs(window, cx, &wid);
-                    }
                     cx.notify();
                 }),
             )
@@ -375,20 +374,23 @@ impl WorkspaceWindow {
                     }),
                 ))
             })
-            .child(self.render_posture_banner(sess, posture, cx))
+            .child(self.render_posture_banner(st, sess, posture, cx))
     }
 
     pub(super) fn request_private_funds_unlock(&mut self, cx: &mut Context<Self>) {
         let _ = self
             .service
             .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
+        self.refresh_all_stores(cx);
+        let sess = self.session.read(cx).clone();
         self.funds.update(cx, |f, _| f.deactivated_message = None);
         self.pf_update(cx, |s| {
+            s.clear_sign_acks.clear();
+            s.staged_effect = None;
             s.status_banner = None;
             s.error_banner = None;
+            s.mark_session_synced(&sess);
         });
-        self.refresh_all_stores(cx);
-        cx.notify();
     }
 
     pub(super) fn probe_private_funds_tor_circuit(&mut self, cx: &mut Context<Self>) {
@@ -396,7 +398,7 @@ impl WorkspaceWindow {
             Ok(s) => s,
             Err(err) => {
                 self.pf_update(cx, |s| {
-                    s.error_banner = Some(format!("Cannot inspect Private Funds session: {err}"));
+                    s.set_error(format!("Cannot inspect Private Funds session: {err}"));
                 });
                 return;
             }
@@ -406,10 +408,8 @@ impl WorkspaceWindow {
             || live.security_profile == SecurityProfile::LocalOnly
         {
             self.pf_update(cx, |s| {
-                s.status_banner = None;
-                s.error_banner = Some(
-                    "Private Funds Tor probe blocked while locked, Offline Session, or Local only."
-                        .into(),
+                s.set_error(
+                    "Private Funds Tor probe blocked while locked, Offline Session, or Local only.",
                 );
             });
             return;
@@ -418,8 +418,7 @@ impl WorkspaceWindow {
         let probe_gen = with_window_state(cx, &win_id, |s| {
             let g = s.bump_generation();
             s.tor_probe_gen = Some(g);
-            s.error_banner = None;
-            s.status_banner = Some("Probing local Private Funds Tor SOCKS5 circuit…".into());
+            s.set_status("Probing local Private Funds Tor SOCKS5 circuit…");
             g
         });
         cx.notify();
@@ -459,9 +458,7 @@ impl WorkspaceWindow {
                         this.refresh_all_stores(cx);
                         this.pf_update(cx, |s| {
                             s.tor_probe_gen = None;
-                            s.error_banner = None;
-                            s.status_banner =
-                                Some(format!("Verified live Private Funds Tor SOCKS5 ({ep})."));
+                            s.set_status(format!("Verified live Private Funds Tor SOCKS5 ({ep})."));
                         });
                     }
                     None => {
@@ -476,8 +473,7 @@ impl WorkspaceWindow {
                         };
                         this.pf_update(cx, |s| {
                             s.tor_probe_gen = None;
-                            s.status_banner = None;
-                            s.error_banner = Some(hint.into());
+                            s.set_error(hint);
                         });
                     }
                 }
@@ -488,6 +484,7 @@ impl WorkspaceWindow {
 
     fn render_posture_banner(
         &self,
+        st: &PrivateFundsUiState,
         sess: &AppSession,
         posture: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
@@ -501,6 +498,7 @@ impl WorkspaceWindow {
         } else {
             NoticeTone::InfoBlue
         };
+        let probing = st.tor_probe_gen.is_some();
         col()
             .gap_1p5()
             .child(banner(
@@ -532,10 +530,15 @@ impl WorkspaceWindow {
                     && sess.security_profile != SecurityProfile::LocalOnly
                     && !sess.tor_available,
                 |el| {
-                    el.child(act_btn(
+                    el.child(btn(
                         "private-start-tor",
-                        "Verify Private Funds Tor Circuit",
+                        pick(
+                            probing,
+                            "Probing Tor Circuit…",
+                            "Verify Private Funds Tor Circuit",
+                        ),
                         Btn::Primary,
+                        probing,
                         cx.listener(|this, _, _, cx| {
                             this.probe_private_funds_tor_circuit(cx);
                         }),

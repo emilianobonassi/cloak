@@ -53,6 +53,8 @@ pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
     }
 }
 
+type InputFieldSpec = (&'static str, f32, fn(&SharedInputs) -> &Entity<InputState>);
+
 fn inp_flex(id: &'static str, min_w_px: f32, state: &Entity<InputState>) -> Div {
     div()
         .flex_1()
@@ -177,13 +179,10 @@ impl WorkspaceWindow {
                 this.pf_update(cx, |s| {
                     set_flag(s, ok);
                     if ok {
-                        s.error_banner = None;
-                        s.status_banner =
-                            Some(format!("Verified {pack_id} pack manifest on disk."));
+                        s.set_status(format!("Verified {pack_id} pack manifest on disk."));
                     } else {
-                        s.status_banner = None;
-                        s.error_banner = Some(format!(
-                            "{pack_id} pack is not installed on disk; install over Tor before proving."
+                        s.set_error(format!(
+                            "{pack_id} pack is not installed or SHA-256 unverified; install over Tor first."
                         ));
                     }
                 });
@@ -223,14 +222,11 @@ impl WorkspaceWindow {
                 this.pf_update(cx, |s| match res {
                     Ok(path) => {
                         set_flag(s, true);
-                        s.error_banner = None;
-                        s.status_banner =
-                            Some(format!("Verified {bin_stem} binary ({}).", path.display()));
+                        s.set_status(format!("Verified {bin_stem} binary ({}).", path.display()));
                     }
                     Err(err) => {
                         set_flag(s, false);
-                        s.status_banner = None;
-                        s.error_banner = Some(err);
+                        s.set_error(err);
                     }
                 });
             }),
@@ -259,6 +255,29 @@ impl WorkspaceWindow {
             )
             .into_any_element(),
         }
+    }
+
+    fn two_input_strip(
+        &self,
+        st: &PrivateFundsUiState,
+        edit: (&'static str, impl Into<SharedString>),
+        first: InputFieldSpec,
+        second: InputFieldSpec,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        input_strip(self.inputs_or_edit(
+            st,
+            edit.0,
+            edit.1,
+            |inp| {
+                wrap_bar()
+                    .flex_1()
+                    .child(inp_flex(first.0, first.1, (first.2)(inp)))
+                    .child(inp_flex(second.0, second.1, (second.2)(inp)))
+                    .into_any_element()
+            },
+            cx,
+        ))
     }
 
     fn panel_overview(
@@ -443,17 +462,11 @@ impl WorkspaceWindow {
             format!("Privacy Pools v2 Relayed Withdraw ({chain})"),
             "Relayed exit avoids paying gas from your public EOA.",
         );
-        let inp_el = self.inputs_or_edit(
+        let inp_row = self.two_input_strip(
             st,
-            "ppv2-edit-inputs",
-            "Enter Amount & Target 0x…",
-            |inp| {
-                wrap_bar()
-                    .flex_1()
-                    .child(inp_flex("ppv2-amount-input", 116., &inp.amount))
-                    .child(inp_flex("ppv2-target-input", 160., &inp.recipient))
-                    .into_any_element()
-            },
+            ("ppv2-edit-inputs", "Enter Amount & Target 0x…"),
+            ("ppv2-amount-input", 116., |i| &i.amount),
+            ("ppv2-target-input", 160., |i| &i.recipient),
             cx,
         );
         let target_hint =
@@ -494,14 +507,10 @@ impl WorkspaceWindow {
                 "Tor .eth ENS & ASP Screening",
                 ens_sub,
                 ("ppv2-resolve-ens", "Resolve .eth Over Tor", false, !net),
-                |s| {
-                    s.error_banner = None;
-                    s.status_banner =
-                        Some("Attach Tor ENS resolver sidecar to verify .eth targets.".into());
-                },
+                |s| s.set_error("Attach Tor ENS resolver sidecar to verify .eth targets."),
                 cx,
             ),
-            input_strip(inp_el),
+            inp_row,
             pf_row(
                 format!("Shield / Relayed Withdraw ({chain} · Chain {cid})"),
                 target_hint,
@@ -557,7 +566,14 @@ impl WorkspaceWindow {
                     ("Sepolia", "Sepolia"),
                 ],
                 &self.window_id,
-                |s, c| s.ppv2_chain = c,
+                |s, c| {
+                    if s.ppv2_chain != c {
+                        s.ppv2_chain = c;
+                        s.invalidate_clear_sign(
+                            "Privacy Pools v2 network changed — re-stage review.",
+                        );
+                    }
+                },
                 cx,
             ))
             .child(rail_stack(
@@ -614,15 +630,12 @@ impl WorkspaceWindow {
                 }
                 let had_key = with_window_state(cx, &this.window_id, |st| {
                     if st.railgun_viewing_key_revealed.take().is_some() {
-                        st.error_banner = None;
-                        st.status_banner = Some("RAILGUN viewing key hidden and cleared.".into());
+                        st.set_status("RAILGUN viewing key hidden and cleared.");
                         true
                     } else {
-                        st.status_banner = None;
-                        st.error_banner = Some(
+                        st.set_error(
                             "No RAILGUN 0zk viewing key available: attach a verified RAILGUN \
-                             custody sidecar and unlock with fresh owner presence."
-                                .into(),
+                             custody sidecar and unlock with fresh owner presence.",
                         );
                         false
                     }
@@ -872,7 +885,12 @@ impl WorkspaceWindow {
                 self.srow(
                     "CreateX Vanity Salt Miner (Keccak-256)",
                     vanity_sub,
-                    ("tacit-vanity-step", "Mine 512 Salts", false, false),
+                    (
+                        "tacit-vanity-step",
+                        "Mine 512 Salts",
+                        false,
+                        sess.locked || sess.offline_session_enforced,
+                    ),
                     |s| {
                         let req = VanityMineRequest {
                             scheme: VanityScheme::TacitCreate3,
@@ -900,9 +918,7 @@ impl WorkspaceWindow {
                                 }
                                 s.error_banner = None;
                             }
-                            Err(err) => {
-                                s.error_banner = Some(err);
-                            }
+                            Err(err) => s.set_error(err),
                         }
                     },
                     cx,
@@ -985,7 +1001,7 @@ impl WorkspaceWindow {
             "SEAL Sepolia Private Pool Deposit",
             (11_155_111, false),
             SEPOLIA_POOL,
-            format!("{} USDC (Sepolia)", st.seal_quote_amount_snapshot),
+            format!("{} USDC (Sepolia)", st.seal_quote_amount_exact),
             "Public Sepolia deposit enters post-quantum SEAL pool over Tor.",
         );
         rail_stack(
@@ -1051,6 +1067,7 @@ impl WorkspaceWindow {
                                 {
                                     let exact = format_exact_decimal(units, 6, true);
                                     s.seal_quote_amount_snapshot = s.amount_draft.clone();
+                                    s.seal_quote_amount_exact = exact.clone();
                                     s.seal_quote_ready = Some(format!(
                                         "Local dry-run plan staged for {exact} USDC \
                                          (live minShares quote requires pinned seal-cli over Tor)."
@@ -1178,11 +1195,9 @@ impl WorkspaceWindow {
                     ),
                     |s| {
                         s.aztec_backup_exported = false;
-                        s.status_banner = None;
-                        s.error_banner = Some(
+                        s.set_error(
                             "Attach a verified Aztec custody sidecar to export an encrypted \
-                             0600 .cloakaztec backup."
-                                .into(),
+                             0600 .cloakaztec backup.",
                         );
                     },
                     cx,
@@ -1287,6 +1302,9 @@ impl WorkspaceWindow {
             |s| {
                 s.zama_wrapper_revoked = !s.zama_wrapper_revoked;
                 s.zama_wrapper_valid = false;
+                if s.zama_wrapper_revoked {
+                    s.invalidate_clear_sign("Zama wrapper revoked — acknowledgments cleared.");
+                }
             },
             cx,
         );
@@ -1298,10 +1316,8 @@ impl WorkspaceWindow {
             !p.network_allowed,
             |s| {
                 s.zama_wrapper_valid = false;
-                s.status_banner = None;
-                s.error_banner = Some(
-                    "Attach a verified Sepolia RPC custody sidecar to query wrapper isValid()."
-                        .into(),
+                s.set_error(
+                    "Attach a verified Sepolia RPC custody sidecar to query wrapper isValid().",
                 );
             },
             cx,
@@ -1434,25 +1450,15 @@ impl WorkspaceWindow {
                             cx,
                         );
                     }
-                    Err(e) => this.pf_update(cx, |s| s.error_banner = Some(e)),
+                    Err(e) => this.pf_update(cx, |s| s.set_error(e)),
                 }
             }),
         );
-        let inp_el = self.inputs_or_edit(
+        let inp_row = self.two_input_strip(
             st,
-            "monerium-edit-inputs",
-            "Edit IBAN / EUR…",
-            |inp| {
-                wrap_bar()
-                    .flex_1()
-                    .child(inp_flex("monerium-iban-input", 150., &inp.recipient))
-                    .child(
-                        div()
-                            .w(px(116.))
-                            .child(Input::new(&inp.amount).id("monerium-eur-input")),
-                    )
-                    .into_any_element()
-            },
+            ("monerium-edit-inputs", "Edit IBAN / EUR…"),
+            ("monerium-iban-input", 150., |i| &i.recipient),
+            ("monerium-eur-input", 116., |i| &i.amount),
             cx,
         );
         let env_right = row_wrap()
@@ -1465,7 +1471,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when(is_prod, |el| {
-                el.child(act_btn(
+                el.child(btn(
                     "monerium-prod-optin",
                     pick(
                         st.monerium_prod_opted_in,
@@ -1473,6 +1479,7 @@ impl WorkspaceWindow {
                         "Enable Prod Opt-In",
                     ),
                     Btn::Danger,
+                    !p.network_allowed,
                     cx.listener(|this, _, _, cx| {
                         this.pf_update(cx, |s| {
                             s.monerium_prod_opted_in = !s.monerium_prod_opted_in;
@@ -1554,17 +1561,15 @@ impl WorkspaceWindow {
                     ),
                     |s| {
                         s.monerium_oauth_connected = false;
-                        s.status_banner = None;
-                        s.error_banner = Some(
+                        s.set_error(
                             "Attach a verified Monerium OAuth PKCE + SIWE custody sidecar to \
-                             connect a live session."
-                                .into(),
+                             connect a live session.",
                         );
                     },
                     cx,
                 ),
                 pf_row("SEPA IBAN (MOD-97) & Exact EUR Cents", val_sub, b_ord, cx),
-                input_strip(inp_el),
+                inp_row,
             ],
             cx,
         )
@@ -1598,8 +1603,7 @@ impl WorkspaceWindow {
                     this.pf_update(cx, |s| {
                         s.bump_generation();
                         s.gnosis_connected = false;
-                        s.status_banner =
-                            Some("Gnosis VPN HOPR tunnel disconnected cleanly.".into());
+                        s.set_status("Gnosis VPN HOPR tunnel disconnected cleanly.");
                     });
                 } else {
                     let mut spec = RailClearSignSpec::simple(
@@ -1616,7 +1620,7 @@ impl WorkspaceWindow {
                 }
             }),
         );
-        let exit_ctrl: AnyElement = if st.break_ui_mode == BreakUiMode::Normal {
+        let exit_ctrl: AnyElement = if !st.is_synthetic_preview_mode() {
             quiet_value(
                 pick(
                     st.gnosis_selected_dest.is_empty(),
@@ -1641,7 +1645,10 @@ impl WorkspaceWindow {
                     ("jp-tokyo-hopr-03", "Tokyo, JP"),
                 ],
                 &self.window_id,
-                |s, d| s.gnosis_selected_dest = d.into(),
+                |s, d| {
+                    s.gnosis_selected_dest = d.into();
+                    s.invalidate_clear_sign("HOPR exit destination changed — re-stage review.");
+                },
                 cx,
             )
             .into_any_element()
@@ -1861,7 +1868,10 @@ impl WorkspaceWindow {
                             pick(st.safe_use_mode, "Safe Mode: ON", "EOA Mode"),
                             false,
                             false,
-                            |s| s.safe_use_mode = !s.safe_use_mode,
+                            |s| {
+                                s.safe_use_mode = !s.safe_use_mode;
+                                s.invalidate_clear_sign("Signer mode changed — re-stage review.");
+                            },
                             cx,
                         ),
                         self.cs_btn(
@@ -1934,19 +1944,23 @@ impl WorkspaceWindow {
                     "Zero webview; decoded locally with ERC-7730.",
                 );
                 defi_spec.production_opted_in = true;
-                let inp_el = self.inputs_or_edit(
+                let inp_row = self.two_input_strip(
                     st,
-                    "signer-defi-edit",
-                    "Enter Target Contract & Amount…",
-                    |inp| {
-                        wrap_bar()
-                            .flex_1()
-                            .child(inp_flex("signer-defi-target", 160., &inp.recipient))
-                            .child(inp_flex("signer-defi-amount", 116., &inp.amount))
-                            .into_any_element()
-                    },
+                    ("signer-defi-edit", "Enter Target Contract & Amount…"),
+                    ("signer-defi-target", 160., |i| &i.recipient),
+                    ("signer-defi-amount", 116., |i| &i.amount),
                     cx,
                 );
+                let defi_sub =
+                    if st.recipient_draft.trim().is_empty() && st.amount_draft.trim().is_empty() {
+                        st.defi_module.description().to_owned()
+                    } else if let Err(ref e) = target_res {
+                        format!("Target invalid: {e}")
+                    } else if let Err(ref e) = amt_res {
+                        format!("Amount invalid: {e}")
+                    } else {
+                        st.defi_module.description().to_owned()
+                    };
                 let opts = [
                     LocalDefiModule::LadderCowTwap,
                     LocalDefiModule::AllowanceTools,
@@ -1960,16 +1974,19 @@ impl WorkspaceWindow {
                         st.defi_module,
                         &opts,
                         &self.window_id,
-                        |s, m| s.defi_module = m,
+                        |s, m| {
+                            s.defi_module = m;
+                            s.invalidate_clear_sign("DeFi module changed — re-stage review.");
+                        },
                         cx,
                     ))
                     .child(grouped_rows(
                         "signer-defi-card",
                         [
-                            input_strip(inp_el),
+                            inp_row,
                             pf_row(
                                 lbl,
-                                st.defi_module.description(),
+                                defi_sub,
                                 self.cs_btn(
                                     "signer-defi-plan",
                                     "Review Clear-Sign Plan…",

@@ -6,9 +6,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cloak_core::seal_exec::verify_backup_file;
+use cloak_core::seal_exec::{verify_backup_file, verify_pinned_binary};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::sidecar_integrity::{locate_installed_sidecar, verify_sidecar_before_spawn};
+use cloak_core::sidecar_integrity::{
+    locate_bundled_manifest, locate_installed_sidecar, verify_sidecar_against_manifest,
+    verify_sidecar_before_spawn,
+};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
     PrivateClearSignPlan, PrivateFundsRailId, PrivateTransportPolicy, SealBackupGate,
@@ -158,7 +161,26 @@ pub fn parse_nonzero_evm_addr(raw: &str) -> Result<String, String> {
 }
 
 fn is_regular_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+}
+
+fn is_valid_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o002) != 0 || (mode & 0o111) == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Option<PathBuf> {
@@ -181,18 +203,42 @@ pub fn locate_and_verify_sidecar_binary(
     data_dir: &Path,
     subdirs: &[&str],
 ) -> Result<PathBuf, String> {
+    let label = names.first().copied().unwrap_or("sidecar");
+    let manifest = std::env::current_exe()
+        .ok()
+        .and_then(|exe| locate_bundled_manifest(Some(&exe)));
     let found = locate_installed_sidecar(env_var, names, subdirs, subdirs, &[], false)
         .filter(|p| is_regular_non_symlink(p))
-        .or_else(|| find_regular_in_dirs(data_dir, subdirs, names));
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|_| find_regular_in_dirs(data_dir, subdirs, names))
+        });
     let Some(path) = found else {
         return Err(format!(
-            "{} not installed (checked {} and {env_var}).",
-            names.first().copied().unwrap_or("sidecar"),
-            data_dir.display()
+            "{label} not installed (checked signed install dirs and {env_var})."
         ));
     };
-    verify_sidecar_before_spawn(&path)
-        .map_err(|e| format!("Sidecar verification failed for {}: {e}", path.display()))?;
+    if !is_valid_executable_file(&path) {
+        return Err(format!(
+            "{label} at {} is not a non-empty, owner-safe executable file.",
+            path.display()
+        ));
+    }
+    let Some(manifest_path) = manifest else {
+        return Err(format!(
+            "{label} found at {}, but no bundled manifest.json SHA-256 pin is available to verify it.",
+            path.display()
+        ));
+    };
+    verify_sidecar_against_manifest(&path, &manifest_path)
+        .and_then(|()| verify_sidecar_before_spawn(&path))
+        .map_err(|e| {
+            format!(
+                "Sidecar SHA-256 verification failed for {}: {e}",
+                path.display()
+            )
+        })?;
     Ok(path)
 }
 
@@ -265,10 +311,10 @@ pub struct PrivateFundsUiState {
     pub tacit_vanity_best: Option<(String, u8, String)>,
     pub tacit_prover_binary_verified: bool,
     pub tacit_pool_mining_opt_in: bool,
-    pub seal_binary_sha256: Option<String>,
     pub seal_backup_gate: SealBackupGate,
     pub seal_quote_ready: Option<String>,
     pub seal_quote_amount_snapshot: String,
+    pub seal_quote_amount_exact: String,
     pub aztec_network: AztecNetworkChoice,
     pub aztec_pack_installed: bool,
     pub aztec_backup_exported: bool,
@@ -359,10 +405,10 @@ impl Default for PrivateFundsUiState {
             tacit_vanity_best: None,
             tacit_prover_binary_verified: false,
             tacit_pool_mining_opt_in: false,
-            seal_binary_sha256: None,
             seal_backup_gate: SealBackupGate::NotExported,
             seal_quote_ready: None,
             seal_quote_amount_snapshot: String::new(),
+            seal_quote_amount_exact: String::new(),
             aztec_network: AztecNetworkChoice::TestnetAlpha,
             aztec_pack_installed: false,
             aztec_backup_exported: false,
@@ -451,7 +497,7 @@ impl PrivateFundsUiState {
             && self.active_rail != target
         {
             switched_to = Some(target);
-            self.force_volatile_teardown(None, false);
+            self.force_volatile_teardown(None, true);
             self.filter_query.clear();
             self.active_modal = ActivePrivateModal::None;
             self.status_banner = None;
@@ -465,6 +511,45 @@ impl PrivateFundsUiState {
             self.selected_item_id = None;
         }
         switched_to
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.error_banner = None;
+        self.status_banner = Some(msg.into());
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_banner = None;
+        self.error_banner = Some(msg.into());
+    }
+
+    pub fn is_synthetic_preview_mode(&self) -> bool {
+        matches!(
+            self.break_ui_mode,
+            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
+        )
+    }
+
+    pub fn set_break_ui_mode(&mut self, mode: BreakUiMode) {
+        let was_preview = self.is_synthetic_preview_mode();
+        self.break_ui_mode = mode;
+        if was_preview && !self.is_synthetic_preview_mode() {
+            self.reset_aztec_handoff();
+            if matches!(
+                self.gnosis_selected_dest.as_str(),
+                "ch-zurich-hopr-01" | "de-frankfurt-hopr-02" | "jp-tokyo-hopr-03"
+            ) {
+                self.gnosis_selected_dest.clear();
+            }
+            self.clear_sign_plan = None;
+            self.clear_sign_acks.clear();
+            self.clear_sign_mutated_banner = None;
+            self.clear_sign_dry_run_confirmed = false;
+            self.staged_effect = None;
+            if self.active_modal == ActivePrivateModal::ClearSign {
+                self.active_modal = ActivePrivateModal::None;
+            }
+        }
     }
 
     pub fn bump_generation(&mut self) -> u64 {
@@ -499,13 +584,11 @@ impl PrivateFundsUiState {
     }
 
     pub fn advance_aztec_stepper(&mut self) {
-        if self.break_ui_mode == BreakUiMode::Normal {
+        if !self.is_synthetic_preview_mode() {
             self.reset_aztec_handoff();
-            self.error_banner = None;
-            self.status_banner = Some(
+            self.set_status(
                 "Handoff inputs passed PII and wire checks. Attach a verified Aztec custody \
-                 sidecar to sign a live mobile QR pointer."
-                    .into(),
+                 sidecar to sign a live mobile QR pointer.",
             );
             return;
         }
@@ -542,6 +625,59 @@ impl PrivateFundsUiState {
         } else {
             &["seal", "seal-cli"]
         };
+        let seal_dir = data_dir.join("seal-sepolia-dev");
+        let explicit_bkp = std::env::var("CLOAK_SEAL_BACKUP_PATH")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let backup_path = match explicit_bkp {
+            Some(raw) => {
+                let p = PathBuf::from(&raw);
+                if !is_regular_non_symlink(&p) {
+                    self.seal_backup_gate = SealBackupGate::NotExported;
+                    self.set_error(format!(
+                        "Refused CLOAK_SEAL_BACKUP_PATH ({}): must be a non-empty regular non-symlink file.",
+                        p.display()
+                    ));
+                    return;
+                }
+                Some(p)
+            }
+            None => find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES),
+        };
+        let receipt = match backup_path {
+            Some(ref bkp) => {
+                let bkp_str = bkp.to_string_lossy();
+                match verify_backup_file(&bkp_str) {
+                    Ok(rec) => {
+                        let owner_only =
+                            u32::from_str_radix(&rec.mode_octal, 8).is_ok_and(|m| (m & 0o077) == 0);
+                        if !owner_only {
+                            self.seal_backup_gate = SealBackupGate::NotExported;
+                            self.set_error(format!(
+                                "Refused SEAL backup {} (mode {}): owner-only 0600 permissions required.",
+                                bkp.display(),
+                                rec.mode_octal
+                            ));
+                            return;
+                        }
+                        self.seal_backup_gate = SealBackupGate::ExportedUnverified {
+                            backup_path: bkp_str.into_owned(),
+                        };
+                        Some(rec)
+                    }
+                    Err(e) => {
+                        self.seal_backup_gate = SealBackupGate::NotExported;
+                        self.set_error(format!("Invalid SEAL backup {}: {e}", bkp.display()));
+                        return;
+                    }
+                }
+            }
+            None => {
+                self.seal_backup_gate = SealBackupGate::NotExported;
+                None
+            }
+        };
         let bin_path = locate_installed_sidecar(
             "CLOAK_SEAL_BIN",
             bin_names,
@@ -552,39 +688,8 @@ impl PrivateFundsUiState {
         )
         .filter(|p| is_regular_non_symlink(p))
         .or_else(|| find_regular_in_dirs(data_dir, SEAL_DIRS, bin_names));
-        let backup_path = std::env::var("CLOAK_SEAL_BACKUP_PATH")
-            .ok()
-            .map(|v| PathBuf::from(v.trim()))
-            .filter(|p| !p.as_os_str().is_empty() && is_regular_non_symlink(p))
-            .or_else(|| find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES));
-        let seal_dir = data_dir.join("seal-sepolia-dev");
-        let valid_backup = match backup_path {
-            Some(ref bkp) => {
-                let s = bkp.to_string_lossy();
-                match verify_backup_file(&s) {
-                    Ok(_) => {
-                        self.seal_backup_gate = SealBackupGate::ExportedUnverified {
-                            backup_path: s.into_owned(),
-                        };
-                        Some(bkp.clone())
-                    }
-                    Err(e) => {
-                        self.seal_backup_gate = SealBackupGate::NotExported;
-                        self.status_banner = None;
-                        self.error_banner =
-                            Some(format!("Invalid SEAL backup {}: {e}", bkp.display()));
-                        return;
-                    }
-                }
-            }
-            None => {
-                self.seal_backup_gate = SealBackupGate::NotExported;
-                None
-            }
-        };
         let Some(bin) = bin_path else {
-            self.status_banner = None;
-            self.error_banner = Some(format!(
+            self.set_error(format!(
                 "SEAL binary not installed (checked {} and CLOAK_SEAL_BIN). \
                  Install a SHA-256 pinned seal-cli binary and export a 0600 backup.",
                 seal_dir.display()
@@ -592,42 +697,39 @@ impl PrivateFundsUiState {
             return;
         };
         let env_sha = std::env::var("CLOAK_SEAL_BIN_SHA256").ok();
-        let expected_sha = self
-            .seal_binary_sha256
+        let expected_sha = env_sha
             .as_deref()
-            .or(env_sha.as_deref())
             .map(str::trim)
+            .map(|s| s.strip_prefix("sha256:").unwrap_or(s))
             .unwrap_or("");
         if expected_sha.is_empty() {
-            self.status_banner = None;
-            self.error_banner = Some(format!(
+            self.set_error(format!(
                 "SEAL binary found at {}, but no 64-hex SHA-256 pin is configured \
                  (set CLOAK_SEAL_BIN_SHA256).",
                 bin.display()
             ));
             return;
         }
-        let Some(bkp) = valid_backup else {
-            self.status_banner = None;
-            self.error_banner = Some(format!(
+        let Some(bkp_rec) = receipt else {
+            self.set_error(format!(
                 "No encrypted 0600 SEAL backup found under {} \
                  (checked seal-sepolia-backup.json and seal-sepolia.cloakseal).",
                 seal_dir.display()
             ));
             return;
         };
-        match SealBackupGate::verify_files_on_disk(&bin, expected_sha, &bkp) {
+        let bin_str = bin.to_string_lossy();
+        match verify_pinned_binary(&bin_str, expected_sha)
+            .map_err(|e| e.to_string())
+            .and_then(|v| SealBackupGate::verify_with_binary(&v.sha256_hex, &bkp_rec.sha256_hex))
+        {
             Ok(v) => {
                 self.seal_backup_gate = v;
-                self.error_banner = None;
-                self.status_banner = Some(
-                    "Verified pinned SEAL binary SHA-256 and encrypted 0600 backup on disk.".into(),
+                self.set_status(
+                    "Verified pinned SEAL binary SHA-256 and encrypted 0600 backup on disk.",
                 );
             }
-            Err(e) => {
-                self.status_banner = None;
-                self.error_banner = Some(e);
-            }
+            Err(e) => self.set_error(e),
         }
     }
 
@@ -649,14 +751,11 @@ impl PrivateFundsUiState {
         .collect();
         if missing.is_empty() {
             self.gnosis_binaries_verified = true;
-            self.error_banner = None;
-            self.status_banner =
-                Some("Verified SHA-256 pins for gnosis_vpn-{ctl,root,worker} on disk.".into());
+            self.set_status("Verified SHA-256 pins for gnosis_vpn-{ctl,root,worker} on disk.");
         } else {
             self.gnosis_binaries_verified = false;
             self.gnosis_connected = false;
-            self.status_banner = None;
-            self.error_banner = Some(format!(
+            self.set_error(format!(
                 "Gnosis VPN binaries not verified ({}/3 missing or unpinned): {}",
                 missing.len(),
                 missing[0]
@@ -712,6 +811,7 @@ impl PrivateFundsUiState {
             self.tor_probe_gen = None;
             self.seal_quote_ready = None;
             self.seal_quote_amount_snapshot.clear();
+            self.seal_quote_amount_exact.clear();
             self.ppv2_ens_resolved = None;
             self.clear_sign_acks.clear();
             self.clear_sign_dry_run_confirmed = false;
@@ -722,7 +822,7 @@ impl PrivateFundsUiState {
                 self.clear_sign_mutated_banner =
                     Some("Tor circuit dropped — acknowledgments cleared.".into());
             }
-            self.status_banner = Some("Tor circuit dropped: pending quotes paused.".into());
+            self.set_status("Tor circuit dropped: pending quotes paused.");
         } else if restricted || sess.locked {
             self.railgun_viewing_key_revealed = None;
             self.gnosis_connected = false;
@@ -742,6 +842,10 @@ impl PrivateFundsUiState {
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
         }
+        self.mark_session_synced(sess);
+    }
+
+    pub fn mark_session_synced(&mut self, sess: &AppSession) {
         self.last_service_generation = sess.service_generation;
         self.last_policy_epoch = sess.policy_epoch;
         self.last_profile = Some(sess.security_profile);
@@ -761,11 +865,15 @@ impl PrivateFundsUiState {
         self.staged_effect = None;
         self.seal_quote_ready = None;
         self.seal_quote_amount_snapshot.clear();
+        self.seal_quote_amount_exact.clear();
         self.reset_aztec_handoff();
         if hard_disconnect {
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
             self.monerium_prod_opted_in = false;
+            self.tacit_vanity_gen = 0;
+            self.tacit_vanity_iterations = 0;
+            self.tacit_vanity_best = None;
             self.clear_sign_plan = None;
             self.clear_sign_mutated_banner = None;
             self.amount_draft.clear();
@@ -787,7 +895,7 @@ impl PrivateFundsUiState {
                 Some("Posture or generation changed — acknowledgments cleared.".into());
         }
         if let Some(msg) = notice {
-            self.status_banner = Some(msg.to_owned());
+            self.set_status(msg);
         }
     }
 
@@ -999,13 +1107,15 @@ pub fn sync_inputs_for_rail(
         ))
     });
     if let Some((inp, amt, rec, memo, safe_addr)) = payload {
-        inp.filter
-            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
-        inp.amount.update(cx, |i, cx| i.set_value(amt, window, cx));
-        inp.recipient
-            .update(cx, |i, cx| i.set_value(rec, window, cx));
-        inp.memo.update(cx, |i, cx| i.set_value(memo, window, cx));
-        inp.safe_addr
-            .update(cx, |i, cx| i.set_value(safe_addr, window, cx));
+        let sync = |ent: &Entity<InputState>, val: String, w: &mut Window, cx: &mut App| {
+            if ent.read(cx).value().as_str() != val {
+                ent.update(cx, |i, cx| i.set_value(val, w, cx));
+            }
+        };
+        sync(&inp.filter, String::new(), window, cx);
+        sync(&inp.amount, amt, window, cx);
+        sync(&inp.recipient, rec, window, cx);
+        sync(&inp.memo, memo, window, cx);
+        sync(&inp.safe_addr, safe_addr, window, cx);
     }
 }

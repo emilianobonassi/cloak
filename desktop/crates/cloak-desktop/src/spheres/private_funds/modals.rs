@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
-    AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateFundsRailId,
-    evaluate_safe_zodiac_policy,
+    AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
+    PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
 };
 #[cfg(any(test, feature = "fixture-pilot"))]
 use cloak_ui_kit::act_btn;
@@ -25,11 +25,52 @@ use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
 use super::models::{allowances_for_mode, hardware_devices_for_mode, privacy_audit_rows};
+use super::rail_panels::ppv2_chain_meta;
 use super::shell::pf_row;
 use super::state::{
     ActivePrivateModal, AllowanceItem, LocalDryRunRecord, MoneriumEnvChoice, PrivateFundsUiState,
-    StagedConfirmEffect, ensure_window_inputs,
+    StagedConfirmEffect, ensure_window_inputs, parse_nonzero_evm_addr,
 };
+
+struct ClearSignGuard {
+    posture: PrivateFundsPostureDecision,
+    posture_blocked: bool,
+    stale: bool,
+    zama_revoked: bool,
+}
+
+fn eval_clear_sign_guard(
+    svc: &cloak_desktop_service::DesktopService,
+    st: &PrivateFundsUiState,
+    plan: &PrivateClearSignPlan,
+    live_gen: u64,
+    live_epoch: u64,
+) -> ClearSignGuard {
+    let posture =
+        svc.evaluate_rail_posture(plan.rail, plan.is_mainnet, st.monerium_prod_opted_in, true);
+    let zama_revoked = plan.rail == PrivateFundsRailId::Zama && st.zama_wrapper_revoked;
+    let posture_blocked = zama_revoked
+        || if plan.rail == PrivateFundsRailId::PqaiEthereum {
+            posture.requires_hard_teardown
+        } else {
+            !posture.network_allowed || !posture.writes_allowed
+        };
+    let env_drifted = (plan.rail == PrivateFundsRailId::Monerium
+        && ((st.monerium_env == MoneriumEnvChoice::Production) != plan.is_mainnet))
+        || (plan.rail == PrivateFundsRailId::PrivacyPoolsV2
+            && ppv2_chain_meta(st.ppv2_chain).0 != plan.chain_id);
+    let stale = st.clear_sign_mutated_banner.is_some()
+        || plan.revision != st.clear_sign_revision
+        || plan.service_generation != live_gen
+        || plan.policy_epoch != live_epoch
+        || env_drifted;
+    ClearSignGuard {
+        posture,
+        posture_blocked,
+        stale,
+        zama_revoked,
+    }
+}
 
 impl WorkspaceWindow {
     pub(super) fn render_active_private_modal(
@@ -99,24 +140,13 @@ impl WorkspaceWindow {
                     .required_acks
                     .iter()
                     .all(|(id, _)| st.clear_sign_acks.contains(id));
-                let live_posture = self.service.evaluate_rail_posture(
-                    plan.rail,
-                    plan.is_mainnet,
-                    st.monerium_prod_opted_in,
-                    true,
+                let g = eval_clear_sign_guard(
+                    &self.service,
+                    st,
+                    plan,
+                    st.last_service_generation,
+                    st.last_policy_epoch,
                 );
-                let posture_blocked = if plan.rail == PrivateFundsRailId::PqaiEthereum {
-                    live_posture.requires_hard_teardown
-                } else {
-                    !live_posture.network_allowed || !live_posture.writes_allowed
-                };
-                let env_drifted = plan.rail == PrivateFundsRailId::Monerium
-                    && ((st.monerium_env == MoneriumEnvChoice::Production) != plan.is_mainnet);
-                let stale = st.clear_sign_mutated_banner.is_some()
-                    || plan.revision != st.clear_sign_revision
-                    || plan.service_generation != st.last_service_generation
-                    || plan.policy_epoch != st.last_policy_epoch
-                    || env_drifted;
                 let mut rows = vec![
                     kv_sub(
                         "Rail & Chain",
@@ -166,9 +196,9 @@ impl WorkspaceWindow {
                     ));
                 }
                 let can_confirm = all_acks
-                    && !stale
+                    && !g.stale
                     && !offline_or_local
-                    && !posture_blocked
+                    && !g.posture_blocked
                     && !st.clear_sign_dry_run_confirmed;
                 let confirm_btn = btn(
                     "pf-cs-confirm-plan",
@@ -209,13 +239,17 @@ impl WorkspaceWindow {
                     .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
                         el.child(banner(NoticeTone::ErrorRed, "Plan mutated — acks cleared", msg, cx))
                     })
-                    .when(posture_blocked && !stale, |el| {
-                        el.child(banner(
-                            NoticeTone::SecurityOrange,
-                            live_posture.headline.clone(),
-                            live_posture.detail.clone(),
-                            cx,
-                        ))
+                    .when(g.posture_blocked && !g.stale, |el| {
+                        let (head, det) = if g.zama_revoked {
+                            (
+                                "Zama wrapper revoked — action blocked".to_owned(),
+                                "Revoked wrapper contracts are blocked even with a staged plan."
+                                    .to_owned(),
+                            )
+                        } else {
+                            (g.posture.headline.clone(), g.posture.detail.clone())
+                        };
+                        el.child(banner(NoticeTone::SecurityOrange, head, det, cx))
                     })
                     .when(plan.is_mainnet, |el| {
                         el.child(banner(
@@ -238,7 +272,7 @@ impl WorkspaceWindow {
                             format!("pf-cs-ack-{id}"),
                             lbl.clone(),
                             st.clear_sign_acks.contains(id),
-                            stale || posture_blocked || st.clear_sign_dry_run_confirmed,
+                            g.stale || g.posture_blocked || st.clear_sign_dry_run_confirmed,
                             cx.listener(move |this, checked, _, cx| {
                                 let (id_c, c) = (aid.clone(), *checked);
                                 this.pf_update(cx, |s| {
@@ -278,7 +312,7 @@ impl WorkspaceWindow {
             Ok(s) => s,
             Err(err) => {
                 self.pf_update(cx, |s| {
-                    s.error_banner = Some(format!("Cannot verify live session posture: {err}"));
+                    s.set_error(format!("Cannot verify live session posture: {err}"));
                 });
                 return;
             }
@@ -295,29 +329,20 @@ impl WorkspaceWindow {
             {
                 return;
             }
-            let live_posture =
-                svc.evaluate_rail_posture(p.rail, p.is_mainnet, s.monerium_prod_opted_in, true);
-            let env_drifted = p.rail == PrivateFundsRailId::Monerium
-                && ((s.monerium_env == MoneriumEnvChoice::Production) != p.is_mainnet);
-            let posture_blocked = if p.rail == PrivateFundsRailId::PqaiEthereum {
-                live_posture.requires_hard_teardown
-            } else {
-                !live_posture.network_allowed || !live_posture.writes_allowed
-            };
+            let g = eval_clear_sign_guard(&svc, s, &p, snap.service_generation, snap.policy_epoch);
             let drifted = snap.locked
                 || snap.offline_session_enforced
                 || snap.security_profile == SecurityProfile::LocalOnly
-                || snap.service_generation != p.service_generation
-                || snap.policy_epoch != p.policy_epoch
-                || p.revision != s.clear_sign_revision
-                || env_drifted
-                || posture_blocked;
+                || g.stale
+                || g.posture_blocked;
             if drifted {
                 s.clear_sign_acks.clear();
                 s.clear_sign_dry_run_confirmed = false;
                 s.staged_effect = None;
-                s.clear_sign_mutated_banner = Some(if posture_blocked {
-                    live_posture.detail
+                s.clear_sign_mutated_banner = Some(if g.zama_revoked {
+                    "Zama wrapper revoked before confirm; acknowledgments cleared.".into()
+                } else if g.posture_blocked {
+                    g.posture.detail
                 } else {
                     "Session, revision, environment, or policy changed before confirm; acks cleared."
                         .into()
@@ -333,7 +358,7 @@ impl WorkspaceWindow {
                     is_prod,
                 } = eff;
                 if let Err(err) = s.monerium_ledger_for(is_prod).check_would_fit(&idem, cents) {
-                    s.error_banner = Some(err);
+                    s.set_error(err);
                     return;
                 }
                 s.staged_effect = None;
@@ -354,7 +379,7 @@ impl WorkspaceWindow {
             );
             s.dry_run_records.truncate(64);
             s.clear_sign_dry_run_confirmed = true;
-            s.status_banner = Some("Clear-Sign dry-run recorded (not broadcast).".into());
+            s.set_status("Clear-Sign dry-run recorded (not broadcast).");
         });
     }
 
@@ -598,22 +623,21 @@ impl WorkspaceWindow {
         ensure_window_inputs(window, cx, &win_id);
         let Ok(sp_bytes) = parse_eip55_or_hex_address(&item.spender_address) else {
             self.pf_update(cx, |s| {
-                s.error_banner = Some("Invalid spender address for allowance revoke.".into());
+                s.set_error("Invalid spender address for allowance revoke.");
             });
             return;
         };
         if sp_bytes == [0u8; 20] {
-            self.pf_update(cx, |s| {
-                s.error_banner = Some("Zero spender address is blocked.".into());
-            });
+            self.pf_update(cx, |s| s.set_error("Zero spender address is blocked."));
             return;
         }
-        let sp = item
-            .spender_address
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches("0X")
-            .to_ascii_lowercase();
+        let Ok(token_addr) = parse_nonzero_evm_addr(&item.token_address) else {
+            self.pf_update(cx, |s| {
+                s.set_error("Invalid or zero token address for allowance revoke.");
+            });
+            return;
+        };
+        let sp: String = sp_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let mut spec = RailClearSignSpec::simple(
             PrivateFundsRailId::NativeSignerDefi,
             "evm.allowance.revoke",
@@ -622,7 +646,7 @@ impl WorkspaceWindow {
                 item.token_symbol, item.spender_label
             ),
             (1, true),
-            &item.token_address,
+            token_addr,
             format!("0 {} (Revoke)", item.token_symbol),
             "Sets ERC-20 allowance strictly to 0 over Tor.",
         );
