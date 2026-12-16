@@ -9,12 +9,20 @@
 
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub mod fake_worker;
+pub mod host_readonly;
 pub mod ledger;
 pub mod preferences;
 pub mod service;
 
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};
+pub use host_readonly::{
+    ActivationSignal, DeepLinkAction, HostReadOnlyError, ModelInventoryEntry, NotificationIntent,
+    OfflinePackStatus, ProviderSummary, ReadOnlyHostSnapshot, SingleInstanceLock, TrayMenuAction,
+    TrayStatusProjection, UpdateChannelProjection, build_redacted_notification,
+    current_process_rss_mib, evaluate_update_channel, inspect_readonly_host_dir,
+    parse_deep_link_url,
+};
 pub use ledger::{AttemptRecord, HostLedger, LedgerError, ProposalRecord, ServiceMeta};
 pub use preferences::{
     JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_DEFAULT_REPLY, JUNIPER_PLAIN_LANGUAGE_REPLY,

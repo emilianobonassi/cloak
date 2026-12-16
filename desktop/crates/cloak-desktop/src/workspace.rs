@@ -2,13 +2,13 @@
 //! and dedicated `WalletReviewView` (no `Dialog` Enter-to-confirm, no `NumberInput` f64).
 
 use crate::state::{
-    AppSession, ChatStore, CloakSphere, FundsStore, InboxStore, LOCAL_WORK_INTEGRATIONS,
-    PreferencesStore, ReviewSession, cloud_tabs_for_profile,
+    AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
+    LOCAL_WORK_INTEGRATIONS, PreferencesStore, ReviewSession, cloud_tabs_for_profile,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
     DesktopService, DispatchFaultInjector, EventSubscriber, LifecycleEvent, PresenceEvidence,
-    ServiceEventKind,
+    ServiceEventKind, SingleInstanceLock,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use gpui_kit::base::StyledExt as _;
@@ -35,16 +35,18 @@ pub struct WorkspaceWindow {
     window_focus: FocusHandle,
     review_heading_focus: FocusHandle,
     active_sphere: CloakSphere,
-    session: Entity<AppSession>,
+    pub(crate) session: Entity<AppSession>,
     inbox: Entity<InboxStore>,
     funds: Entity<FundsStore>,
     chat: Entity<ChatStore>,
     pub(crate) prefs: Entity<PreferencesStore>,
+    pub(crate) host_readonly: Entity<HostReadOnlyStore>,
     active_review: Option<ReviewSession>,
     chat_input: Entity<InputState>,
     amount_input: Entity<InputState>,
     pub(crate) candidate_input: Entity<InputState>,
     pub(crate) active_candidate_id: Option<uuid::Uuid>,
+    pub(crate) instance_lock: Option<Arc<SingleInstanceLock>>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
@@ -59,13 +61,14 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_first_frame_probe(service, window_id, None, window, cx)
+        Self::new_with_first_frame_probe(service, window_id, None, None, window, cx)
     }
 
     pub fn new_with_first_frame_probe(
         service: DesktopService,
         window_id: impl Into<String>,
         first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
+        instance_lock: Option<Arc<SingleInstanceLock>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -90,6 +93,11 @@ impl WorkspaceWindow {
         let active_candidate_id = initial_candidate.as_ref().map(|(id, _)| *id);
         let initial_candidate_text = initial_candidate.map(|(_, t)| t).unwrap_or_default();
         let prefs = cx.new(|_| PreferencesStore::new(pref_doc, pref_preview));
+        let host_snap = service.readonly_host_snapshot();
+        let tray_snap = service
+            .tray_status_projection()
+            .expect("initial tray projection");
+        let host_readonly = cx.new(|_| HostReadOnlyStore::new(host_snap, tray_snap));
 
         let chat_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Draft a local chat message..."));
@@ -123,7 +131,8 @@ impl WorkspaceWindow {
             },
         );
 
-        let my_win_id = window.window_handle().window_id();
+        let my_win_handle = window.window_handle();
+        let my_win_id = my_win_handle.window_id();
         let weak_close = cx.weak_entity();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id == my_win_id {
@@ -136,16 +145,20 @@ impl WorkspaceWindow {
             }
         });
 
-        // Owned foreground ticker draining bounded service events & advancing streaming chat replay.
+        // Owned foreground ticker draining bounded service events, streaming chat replay,
+        // and consuming any single-instance activation handoff signals on the live window.
         let stream_task = cx.spawn(async move |weak_self, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let keep_going = weak_self.update(cx, |this, cx| {
-                    this.poll_service_and_chat(cx);
+                let keep_going = cx.update_window(my_win_handle, |_, window, cx| {
+                    weak_self.update(cx, |this, cx| {
+                        this.poll_service_and_chat(cx);
+                        let _ = this.poll_activation_signal(window, cx);
+                    })
                 });
-                if keep_going.is_err() {
+                if !matches!(keep_going, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -165,11 +178,13 @@ impl WorkspaceWindow {
             funds,
             chat,
             prefs,
+            host_readonly,
             active_review: None,
             chat_input,
             amount_input,
             candidate_input,
             active_candidate_id,
+            instance_lock,
             subscriber,
             first_frame_probe,
             frame_count: 0,
@@ -255,7 +270,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
         if let Ok(snap) = self.service.snapshot() {
             self.session.update(cx, |s, cx| {
                 s.apply_snapshot(&snap);
@@ -270,6 +285,7 @@ impl WorkspaceWindow {
                 cx.notify();
             });
         }
+        self.refresh_host_readonly_store(cx);
     }
 
     fn apply_service_event(
@@ -1431,6 +1447,7 @@ impl WorkspaceWindow {
                         .child(*t)
                 })))
             })
+            .child(self.render_cloud_catalog_summary(cx))
     }
 
     fn render_private_funds_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1657,25 +1674,7 @@ impl WorkspaceWindow {
                             })),
                     ),
             )
-    }
-
-    fn render_placeholder_sphere(
-        &self,
-        title: &str,
-        detail: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_2()
-            .child(div().text_sm().font_semibold().child(title.to_owned()))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(detail.to_owned()),
-            )
+            .child(self.render_settings_host_and_os_section(cx))
     }
 }
 
@@ -1710,7 +1709,9 @@ impl Render for WorkspaceWindow {
                 // Esc dismisses an open review safely without ever approving.
                 if ev.keystroke.key == "escape" && this.active_review.is_some() {
                     this.close_review(window, cx);
+                    return;
                 }
+                let _ = this.try_handle_sphere_shortcut(ev, window, cx);
             }))
             .child(
                 h_flex().size_full().child(self.render_sidebar(cx)).child(
@@ -1723,7 +1724,7 @@ impl Render for WorkspaceWindow {
                             |el| match self.active_sphere {
                                 CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
                                 CloakSphere::Local => {
-                                    el.child(self.render_local_ai_profile_sphere(cx))
+                                    el.child(self.render_local_sphere_with_tabs(cx))
                                 }
                                 CloakSphere::Cloud => el.child(self.render_cloud_sphere(cx)),
                                 CloakSphere::Apps => el.child(self.render_apps_and_review(cx)),
@@ -1731,11 +1732,7 @@ impl Render for WorkspaceWindow {
                                     el.child(self.render_private_funds_sphere(cx))
                                 }
                                 CloakSphere::Work => el.child(self.render_work_sphere(cx)),
-                                CloakSphere::Regents => el.child(self.render_placeholder_sphere(
-                                    "Regents Account & Workspace (Shell Route)",
-                                    "Read-only account status migrates in Change D/E.",
-                                    cx,
-                                )),
+                                CloakSphere::Regents => el.child(self.render_regents_sphere(cx)),
                                 CloakSphere::Settings => el.child(self.render_settings_sphere(cx)),
                             },
                         )),

@@ -2,7 +2,10 @@
 //! and `(proposal_id, revision, service_generation)`-keyed `ReviewSession`.
 
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::{ChatReplayState, JuniperAgentRun, ServiceSnapshot};
+use cloak_desktop_service::{
+    ChatReplayState, JuniperAgentRun, NotificationIntent, ReadOnlyHostSnapshot, ServiceSnapshot,
+    TrayStatusProjection,
+};
 use cloak_preferences::{
     PreferencesDocument, PreferencesPreview, RemovePlanPreview, ShareApplyResult, ShareCheckReport,
     SharePlanPreview,
@@ -314,6 +317,36 @@ impl PreferencesStore {
             last_share_check: None,
             last_remove_preview: None,
             status_notice: None,
+        }
+    }
+}
+
+/// Sub-tab selector inside `CloakSphere::Local` (`AI Profile` vs. read-only `Models & Packs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalSubTab {
+    #[default]
+    AiProfile,
+    ModelsAndPacks,
+}
+
+/// Domain store for Change D read-only host projections, tray status, packs, and deep links.
+#[derive(Debug, Clone)]
+pub struct HostReadOnlyStore {
+    pub host: ReadOnlyHostSnapshot,
+    pub tray: TrayStatusProjection,
+    pub local_sub_tab: LocalSubTab,
+    pub last_deep_link: Option<String>,
+    pub last_notification: Option<NotificationIntent>,
+}
+
+impl HostReadOnlyStore {
+    pub fn new(host: ReadOnlyHostSnapshot, tray: TrayStatusProjection) -> Self {
+        Self {
+            host,
+            tray,
+            local_sub_tab: LocalSubTab::AiProfile,
+            last_deep_link: None,
+            last_notification: None,
         }
     }
 }

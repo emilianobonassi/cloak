@@ -552,3 +552,145 @@ fn pending_candidate_editor_tracks_active_id_across_dismiss_save_and_reopen(
         ]
     );
 }
+
+#[gpui_kit::test]
+fn change_d_deeplinks_models_packs_tray_actions_and_offline_update_gate(cx: &mut TestAppContext) {
+    use cloak_desktop::LocalSubTab;
+    use cloak_desktop_service::TrayMenuAction;
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+    // 1. Navigate to Settings, verify Offline Session toggle blocks updates & tray Pause toggles parity.
+    vcx.update(|window, cx| {
+        window.click("sphere-settings", cx);
+        window.render_frame(cx);
+        assert!(window.find("tray-action-toggle-pause").visible());
+        window.click("tray-action-toggle-pause", cx);
+        window.click("tray-action-check-updates", cx);
+        window.render_frame(cx);
+    });
+    assert!(svc.snapshot().unwrap().apps_paused);
+    let note = vcx
+        .read(|cx| view.read(cx).host_readonly_state(cx).last_notification)
+        .expect("update check notification recorded");
+    assert!(note.title.contains("blocked"));
+
+    // 2. Deep-link button (`cloak://local-models`) switches directly to Local -> Models & Offline Packs!
+    vcx.update(|window, cx| {
+        window.click("deeplink-open-models", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_sphere()),
+        CloakSphere::Local
+    );
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).host_readonly_state(cx).local_sub_tab),
+        LocalSubTab::ModelsAndPacks
+    );
+    assert!(!vcx.read(|cx| {
+        view.read(cx)
+            .host_readonly_state(cx)
+            .host
+            .local_models
+            .is_empty()
+    }));
+    assert!(!vcx.read(|cx| {
+        view.read(cx)
+            .host_readonly_state(cx)
+            .host
+            .offline_packs
+            .is_empty()
+    }));
+
+    // 3. OAuth callback deep link redacts secret query token cleanly and never exposes it!
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.apply_deep_link(
+                "cloak://oauth/orbio/callback?code=SUPER_SECRET_OAUTH_123",
+                window,
+                cx,
+            ));
+            // Invalid external scheme rejected cleanly!
+            assert!(!v.apply_deep_link("https://malicious.example", window, cx));
+        });
+        window.render_frame(cx);
+    });
+    let host_state = vcx.read(|cx| view.read(cx).host_readonly_state(cx));
+    assert!(
+        !host_state
+            .last_notification
+            .as_ref()
+            .unwrap()
+            .body
+            .contains("SUPER_SECRET_OAUTH_123")
+    );
+
+    // 4. Tray LockNow hard-locks the surface and Regents + Cloud spheres mount live read-only views!
+    vcx.update(|window, cx| {
+        window.click("sphere-cloud", cx);
+        window.render_frame(cx);
+        window.click("sphere-regents", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.execute_tray_action(TrayMenuAction::LockNow, window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert!(svc.snapshot().unwrap().locked);
+
+    // 5. WorkspaceWindow holds SingleInstanceLock alive and consumes posted activation signals!
+    let lock_dir = TempDir::new().unwrap();
+    let lock = std::sync::Arc::new(
+        cloak_desktop_service::SingleInstanceLock::acquire(lock_dir.path()).unwrap(),
+    );
+    let (mut vcx_lock, view_lock) = {
+        cx.update(gpui_kit::init);
+        let mut holder: Option<Entity<WorkspaceWindow>> = None;
+        let svc_c = svc.clone();
+        let lock_c = std::sync::Arc::clone(&lock);
+        let win = cx.add_window(|window: &mut Window, cx| {
+            let v = cx.new(|cx| {
+                WorkspaceWindow::new_with_first_frame_probe(
+                    svc_c,
+                    "lock-owner-win",
+                    None,
+                    Some(lock_c),
+                    window,
+                    cx,
+                )
+            });
+            holder = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        (vcx, holder.unwrap())
+    };
+    drop(lock); // Only WorkspaceWindow holds the Arc<SingleInstanceLock> now!
+    assert!(matches!(
+        cloak_desktop_service::SingleInstanceLock::acquire(lock_dir.path()),
+        Err(cloak_desktop_service::HostReadOnlyError::AlreadyRunning { .. })
+    ));
+    cloak_desktop_service::SingleInstanceLock::post_activation_signal(
+        lock_dir.path(),
+        Some("cloak://local-models".into()),
+        None,
+    )
+    .unwrap();
+    vcx_lock.update(|window, cx| {
+        let consumed = view_lock.update(cx, |v, cx| v.poll_activation_signal(window, cx));
+        assert!(consumed);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx_lock.read(|cx| view_lock.read(cx).active_sphere()),
+        CloakSphere::Local
+    );
+    assert_eq!(
+        vcx_lock.read(|cx| view_lock.read(cx).host_readonly_state(cx).local_sub_tab),
+        LocalSubTab::ModelsAndPacks
+    );
+}

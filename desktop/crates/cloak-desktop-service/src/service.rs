@@ -39,6 +39,10 @@ use wallet_clear_sign_core::{TxObservation, TxStatus, U256};
 use crate::fake_worker::{
     FakeCustodyWorker, WorkerDispatchBehavior, WorkerError, WorkerPrepBehavior,
 };
+use crate::host_readonly::{
+    DeepLinkAction, HostReadOnlyError, ReadOnlyHostSnapshot, TrayMenuAction, TrayStatusProjection,
+    evaluate_update_channel, inspect_readonly_host_dir, parse_deep_link_url,
+};
 use crate::ledger::{
     AttemptRecord, AuthorizeAttemptCommit, HostLedger, IdempotencyLookup, LedgerError,
     ProposalRecord, ServiceMeta,
@@ -107,6 +111,8 @@ pub enum ServiceError {
     CallerDisconnectedBeforeDispatch,
     #[error("preferences error: {0}")]
     Preferences(#[from] PreferencesError),
+    #[error("host read-only error: {0}")]
+    HostReadOnly(#[from] HostReadOnlyError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +372,8 @@ struct ServiceInner {
     pending_share_plan: Option<PendingSharePlan>,
     disposable_apps_home: PathBuf,
     cloak_onefold_data_dir: PathBuf,
+    readonly_host_dir: Option<PathBuf>,
+    readonly_host_snapshot: ReadOnlyHostSnapshot,
 }
 
 /// Shared UI-agnostic desktop application service.
@@ -406,6 +414,7 @@ impl DesktopService {
         };
         let disposable_apps_home = dir.join("disposable_apps_home");
         let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
+        let readonly_host_snapshot = inspect_readonly_host_dir(None);
         let governor = MemoryGovernor::default();
         governor.set_memory_budget(8 * 1024 * 1024 * 1024, 0, 0, 0);
 
@@ -459,6 +468,8 @@ impl DesktopService {
             pending_share_plan: None,
             disposable_apps_home,
             cloak_onefold_data_dir,
+            readonly_host_dir: None,
+            readonly_host_snapshot,
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -2248,6 +2259,133 @@ impl DesktopService {
             &g.cloak_onefold_data_dir,
             owner_approved,
         )?)
+    }
+
+    // -------------------------------------------------------------------------
+    // Change D: Read-only host projections, deep links, tray & update posture
+    // -------------------------------------------------------------------------
+
+    /// Attaches a host Cloak directory strictly READ-ONLY (zero writes to `host_dir`),
+    /// syncing pause and profile parity into the live snapshot.
+    pub fn attach_readonly_host_dir(
+        &self,
+        host_dir: &Path,
+    ) -> Result<ReadOnlyHostSnapshot, ServiceError> {
+        let snap = inspect_readonly_host_dir(Some(host_dir));
+        let mut g = self.inner.lock().expect("service lock");
+        g.readonly_host_dir = Some(host_dir.to_path_buf());
+        if snap.config_found {
+            g.meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
+            g.meta.apps_paused = snap.door_paused;
+            g.meta.offline_session_enforced = snap.offline_session_enforced;
+            g.ledger.save_meta(&g.meta)?;
+        }
+        g.readonly_host_snapshot = snap.clone();
+        Ok(snap)
+    }
+
+    pub fn readonly_host_snapshot(&self) -> ReadOnlyHostSnapshot {
+        let g = self.inner.lock().expect("service lock");
+        let mut snap = g.readonly_host_snapshot.clone();
+        let active_profile = wire_to_profile(&g.meta.security_profile);
+        let effective = if g.meta.offline_session_enforced {
+            SecurityProfile::LocalOnly
+        } else {
+            active_profile
+        };
+        snap.security_profile = active_profile;
+        snap.effective_profile = effective;
+        snap.offline_session_enforced = g.meta.offline_session_enforced;
+        snap.door_paused = g.meta.apps_paused;
+        snap.update_channel = evaluate_update_channel(
+            effective,
+            g.meta.offline_session_enforced,
+            snap.update_channel.auto_check_enabled,
+        );
+        snap
+    }
+
+    pub fn handle_deep_link(&self, raw_url: &str) -> Result<DeepLinkAction, ServiceError> {
+        let action = parse_deep_link_url(raw_url)?;
+        let mut g = self.inner.lock().expect("service lock");
+        let summary = match &action {
+            DeepLinkAction::OpenSphere { sphere, sub_route } => format!(
+                "Deep link navigated to sphere '{sphere}' (sub={}).",
+                sub_route.as_deref().unwrap_or("default")
+            ),
+            DeepLinkAction::OAuthCallbackRedacted { provider } => {
+                format!("Deep link received redacted OAuth callback for '{provider}'.")
+            }
+        };
+        let _ = g
+            .ledger
+            .record_audit("system", 0, "deep_link_dispatched", &summary);
+        Ok(action)
+    }
+
+    pub fn tray_status_projection(&self) -> Result<TrayStatusProjection, ServiceError> {
+        let g = self.inner.lock().expect("service lock");
+        let proposals = g.ledger.list_proposals()?;
+        let pending_inbox_count = proposals
+            .iter()
+            .filter(|p| p.review_state == "awaiting_review")
+            .count();
+        let profile = wire_to_profile(&g.meta.security_profile);
+        let effective = if g.meta.offline_session_enforced {
+            SecurityProfile::LocalOnly
+        } else {
+            profile
+        };
+        let profile_label = if g.meta.offline_session_enforced {
+            "Offline"
+        } else {
+            match effective {
+                SecurityProfile::LocalOnly => "Local only",
+                SecurityProfile::AnonCloud => "Anonymous cloud",
+                SecurityProfile::PrivateCloud => "Private cloud",
+            }
+        }
+        .to_owned();
+        let installed_model_count = g
+            .readonly_host_snapshot
+            .local_models
+            .iter()
+            .filter(|m| m.installed)
+            .count();
+        let installed_pack_count = g
+            .readonly_host_snapshot
+            .offline_packs
+            .iter()
+            .filter(|p| p.installed_files > 0)
+            .count();
+        let upd = evaluate_update_channel(
+            effective,
+            g.meta.offline_session_enforced,
+            g.readonly_host_snapshot.update_channel.auto_check_enabled,
+        );
+        Ok(TrayStatusProjection {
+            profile_label,
+            apps_paused: g.meta.apps_paused,
+            locked: g.meta.locked,
+            pending_inbox_count,
+            installed_model_count,
+            installed_pack_count,
+            update_check_allowed: upd.check_allowed,
+            available_actions: vec![
+                TrayMenuAction::ShowChat,
+                TrayMenuAction::ShowLocal,
+                TrayMenuAction::ShowCloud,
+                TrayMenuAction::ShowApps,
+                TrayMenuAction::ShowPrivateFunds,
+                TrayMenuAction::ShowWork,
+                TrayMenuAction::ShowRegents,
+                TrayMenuAction::ShowSettings,
+                TrayMenuAction::TogglePause,
+                TrayMenuAction::LockNow,
+                TrayMenuAction::CheckUpdates,
+                TrayMenuAction::Quit,
+            ],
+        })
     }
 }
 

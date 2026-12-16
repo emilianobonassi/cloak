@@ -1063,3 +1063,161 @@ fn onefold_conflicting_writing_guide_keeps_local_original_after_dismiss_and_rest
             .contains("EXTERNAL ONEFOLD WRITING GUIDE BODY.")
     );
 }
+
+#[test]
+fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_notifications() {
+    use cloak_core::state::CloakConfig;
+    use cloak_desktop_service::{
+        DeepLinkAction, HostReadOnlyError, SingleInstanceLock, build_redacted_notification,
+        parse_deep_link_url,
+    };
+
+    // 1. Single-instance lock prevents competing host processes and hands off activation signals.
+    let lock_dir = TempDir::new().unwrap();
+    let owner = SingleInstanceLock::acquire(lock_dir.path()).unwrap();
+    assert_eq!(owner.owner_pid(), std::process::id());
+    let second = SingleInstanceLock::acquire(lock_dir.path());
+    assert!(matches!(
+        second,
+        Err(HostReadOnlyError::AlreadyRunning { .. })
+    ));
+    SingleInstanceLock::post_activation_signal(
+        lock_dir.path(),
+        Some("cloak://local-models".into()),
+        Some("local".into()),
+    )
+    .unwrap();
+    let sig = owner.take_activation_signal().expect("activation handoff");
+    assert_eq!(sig.requested_url.as_deref(), Some("cloak://local-models"));
+    assert!(owner.take_activation_signal().is_none());
+    drop(owner);
+    // Once owner exits, a fresh owner can cleanly acquire the lock.
+    let _owner2 = SingleInstanceLock::acquire(lock_dir.path()).unwrap();
+
+    // 2. Read-only host directory attachment: parity for pause, profile, packs, update gate,
+    //    AND ZERO writes or extra files created inside `host_dir`!
+    let host_dir = TempDir::new().unwrap();
+    let mut host_cfg = CloakConfig::default();
+    host_cfg.firewall_snapshot.security_profile = SecurityProfile::AnonCloud;
+    host_cfg.door_paused = true;
+    host_cfg.offline_session_enforced = false;
+    host_cfg.offline_data_levels.insert("devdocs".into(), 2);
+    let cfg_bytes = serde_json::to_vec_pretty(&host_cfg).unwrap();
+    std::fs::write(host_dir.path().join("config.json"), &cfg_bytes).unwrap();
+    std::fs::create_dir_all(host_dir.path().join("offline-data/devdocs")).unwrap();
+    std::fs::write(
+        host_dir.path().join("offline-data/devdocs/git.json"),
+        b"{\"entries\":[]}",
+    )
+    .unwrap();
+
+    let before_entries = list_tree_snapshot(host_dir.path());
+    let svc_dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(svc_dir.path()).unwrap();
+    let ro = svc.attach_readonly_host_dir(host_dir.path()).unwrap();
+    assert!(ro.host_dir_attached);
+    assert!(ro.config_found);
+    assert!(ro.read_only_enforced);
+    assert_eq!(ro.security_profile, SecurityProfile::AnonCloud);
+    assert!(ro.door_paused);
+    assert!(ro.update_channel.check_allowed);
+    assert!(ro.update_channel.requires_tor);
+    assert!(ro.provider_count >= 10);
+    assert!(!ro.local_models.is_empty());
+    let devdocs = ro
+        .offline_packs
+        .iter()
+        .find(|p| p.id == "devdocs")
+        .expect("devdocs pack");
+    assert_eq!(devdocs.active_level, 2);
+    assert_eq!(devdocs.installed_files, 1);
+
+    // Pause and profile parity synced to service snapshot & tray projection!
+    let snap = svc.snapshot().unwrap();
+    assert!(snap.apps_paused);
+    assert_eq!(snap.security_profile, SecurityProfile::AnonCloud);
+    let tray = svc.tray_status_projection().unwrap();
+    assert!(tray.apps_paused);
+    assert_eq!(tray.profile_label, "Anonymous cloud");
+    assert_eq!(tray.installed_pack_count, 1);
+
+    // Strict ZERO production writes check on `host_dir`!
+    let after_entries = list_tree_snapshot(host_dir.path());
+    assert_eq!(
+        before_entries, after_entries,
+        "read-only host inspection MUST NOT write, create, or modify any file in host_dir"
+    );
+
+    // Offline session blocks updates cleanly!
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(true))
+        .unwrap();
+    let ro_offline = svc.readonly_host_snapshot();
+    assert!(!ro_offline.update_channel.check_allowed);
+    assert_eq!(ro_offline.effective_profile, SecurityProfile::LocalOnly);
+
+    // 3. Deep-link parsing: accepts cloak:// & cloak-dev://, redacts OAuth tokens, rejects unsafe schemes.
+    assert_eq!(
+        parse_deep_link_url("cloak://local-models").unwrap(),
+        DeepLinkAction::OpenSphere {
+            sphere: "local".into(),
+            sub_route: Some("local-models".into()),
+        }
+    );
+    assert_eq!(
+        svc.handle_deep_link(
+            "cloak-dev://oauth/orbio/callback?code=SECRET_OAUTH_CODE_999&state=xyz"
+        )
+        .unwrap(),
+        DeepLinkAction::OAuthCallbackRedacted {
+            provider: "orbio".into(),
+        }
+    );
+    // Verify OAuth secret NEVER landed in audit events!
+    assert!(
+        svc.snapshot()
+            .unwrap()
+            .recent_audit
+            .iter()
+            .all(|ev| !ev.opaque_message.contains("SECRET_OAUTH_CODE_999"))
+    );
+    assert!(parse_deep_link_url("https://evil.example/cloak").is_err());
+    assert!(parse_deep_link_url("cloak://../etc/passwd").is_err());
+
+    // 4. Redacted notifications scrub secrets, emails, and user home paths!
+    let note = build_redacted_notification(
+        "notif-1",
+        "status",
+        "Check sk-ant-api03-1234567890abcdef123456",
+        "Failed at /Users/alice/secret.key for alice@example.com",
+        false,
+    );
+    assert!(!note.title.contains("sk-ant-api03"));
+    assert!(!note.body.contains("alice"));
+    assert!(!note.body.contains("alice@example.com"));
+}
+
+fn list_tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if let Ok(bytes) = std::fs::read(&p) {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, bytes));
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
