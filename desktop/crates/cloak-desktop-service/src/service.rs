@@ -18,11 +18,14 @@ use uuid::Uuid;
 use wallet_clear_sign_core::types::UNCERTAIN_DISPATCH_MESSAGE;
 use wallet_clear_sign_core::{project_for_inbox, sha256_prefixed_jcs};
 
+use crate::domains::door_gateway::DoorGatewaySlot;
 pub use crate::domains::types::{
-    ChatMessage, ChatReplayState, DEFAULT_EVENT_QUEUE_CAPACITY, DispatchFaultInjector,
-    DrainOutcome, EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence,
-    ProverLeaseHandle, STREAM_CHUNKS, ServiceError, ServiceEvent, ServiceEventKind,
-    ServiceSnapshot, TeardownAck,
+    ChatMessage, ChatReplayState, DEFAULT_EVENT_QUEUE_CAPACITY, DOOR_GATEWAY_POLICY_FILE,
+    DOOR_GATEWAY_POLICY_VERSION, DispatchFaultInjector, DoorCoverSnapshot, DoorGatewayConfig,
+    DoorGatewayPolicy, DoorGatewaySnapshot, DoorParanoidSnapshot, DoorRewriteSnapshot,
+    DrainOutcome, EventSubscriber, HostInterruptionPoint, LifecycleEvent, MAX_DOOR_PORT,
+    MIN_DOOR_PORT, PresenceEvidence, ProverLeaseHandle, STREAM_CHUNKS, ServiceError, ServiceEvent,
+    ServiceEventKind, ServiceSnapshot, TeardownAck,
 };
 use crate::domains::workspace_agent::WorkspaceAgentState;
 #[cfg(any(test, feature = "fixture-pilot"))]
@@ -61,6 +64,7 @@ pub(crate) struct ServiceInner {
     pub(crate) readonly_host_snapshot: ReadOnlyHostSnapshot,
     pub(crate) pending_oauth_callbacks: BTreeMap<String, OAuthCallbackParams>,
     pub(crate) workspace_agent: WorkspaceAgentState,
+    pub(crate) door_gateway: DoorGatewaySlot,
 }
 
 /// Shared UI-agnostic desktop application service.
@@ -185,6 +189,7 @@ impl DesktopService {
                 readonly_host_dir.map(Path::to_path_buf),
                 false,
             ),
+            door_gateway: DoorGatewaySlot::new_unattached(),
         };
         let (owner_principal_id, device_id) = derive_owner_identity(dir);
         let svc = Self {
@@ -196,8 +201,10 @@ impl DesktopService {
             owner_principal_id,
             device_id,
         };
+        svc.init_door_gateway();
         if let Some(host_dir) = readonly_host_dir {
             let _ = svc.attach_readonly_host_dir(host_dir)?;
+            svc.sync_door_gateway_from_meta();
         }
         Ok(svc)
     }
@@ -285,6 +292,7 @@ impl DesktopService {
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
             workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), None, true),
+            door_gateway: DoorGatewaySlot::new_unattached(),
         };
         let (owner_principal_id, device_id) = derive_owner_identity(dir);
         let svc = Self {
@@ -296,6 +304,7 @@ impl DesktopService {
             owner_principal_id,
             device_id,
         };
+        svc.init_door_gateway();
         if is_fresh {
             svc.seed_pilot_fixtures()?;
         } else {

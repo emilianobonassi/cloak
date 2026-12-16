@@ -20,6 +20,7 @@ use self::state::{ChatUiState, ChatViewCtx};
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::door_gateway::DoorGatewaySnapshot;
 use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, VoicePackState};
 use cloak_desktop_service::domains::workspace_agent::catalog::ROUTE_CATALOG;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
@@ -640,15 +641,15 @@ fn render_top_workspace_bar(
     view_ctx: &ChatViewCtx<'_>,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let ws = view_ctx.ws;
     let sess = view_ctx.sess;
     let ui = view_ctx.ui;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
     let narrow_320 = ui_read.narrow_preview_320;
+    let door_snap = service.door_gateway_snapshot();
     let (posture_text, posture_tone) =
-        build_posture_summary(thread, grant, sess, ws.paranoid_mode, narrow_320);
+        build_posture_summary(thread, grant, sess, &door_snap, narrow_320);
     let model_label = thread
         .map(|t| {
             if t.selected_model.trim().is_empty() {
@@ -661,7 +662,7 @@ fn render_top_workspace_bar(
     let details_open = ui_read.details_open;
     let sidebar_open = ui_read.sidebar_open;
     let break_mode = ui_read.break_ui_mode;
-    let paranoid_on = ws.paranoid_mode;
+    let paranoid_on = door_snap.paranoid.enabled;
     let active_tid = thread.map(|t| t.id.clone()).unwrap_or_default();
     let is_popped_out = !active_tid.is_empty() && popout::is_thread_popped_out(&active_tid, cx);
     let win_id = parent.read(cx).window_id.clone();
@@ -899,20 +900,29 @@ fn render_top_workspace_bar(
                         })
                 })
                 .child({
-                    let svc = service.clone();
                     let par = parent.clone();
+                    let in_break = break_mode != BreakUiMode::Normal;
                     let mut btn = Button::new("chat-paranoid-toggle")
                         .xsmall()
+                        .disabled(in_break)
                         .label(if paranoid_on {
                             "Paranoid: ON"
                         } else {
                             "Paranoid Mode"
                         })
+                        .tooltip(if in_break {
+                            "Disabled while BreakUI preview is active"
+                        } else if paranoid_on {
+                            "Turn off Paranoid Mode and restore previous posture"
+                        } else {
+                            "Enable 1-click Paranoid Mode (Anonymous cloud, Tor cover traffic, prompt rewriting)"
+                        })
                         .on_click(move |_, _, cx| {
-                            let _ = svc.workspace_toggle_paranoid_mode();
+                            if in_break {
+                                return;
+                            }
                             par.update(cx, |v, cx| {
-                                v.refresh_all_stores(cx);
-                                cx.notify();
+                                v.toggle_paranoid_mode_from_ui(!paranoid_on, cx);
                             });
                         });
                     btn = if paranoid_on {
@@ -943,7 +953,7 @@ fn render_top_workspace_bar(
                 // Dev-only `/break-ui` toggle (never ships in production release builds)
                 .when(
                     cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                    |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, cx)),
+                    |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, parent, cx)),
                 ),
         )
 }
@@ -982,15 +992,26 @@ fn build_posture_summary(
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
     sess: &AppSession,
-    paranoid: bool,
+    door: &DoorGatewaySnapshot,
     narrow_320: bool,
 ) -> (String, PrivacyBadgeTone) {
     let effective_route = thread
         .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
         .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
         .unwrap_or("local");
-    let base = if paranoid {
-        ("Paranoid · Offline · RAM only", PrivacyBadgeTone::LocalOnly)
+    let paranoid_label;
+    let base = if door.paranoid.enabled {
+        let tone = if sess.offline_session_enforced {
+            PrivacyBadgeTone::LocalOnly
+        } else {
+            PrivacyBadgeTone::AnonymousTor
+        };
+        paranoid_label = if sess.offline_session_enforced {
+            "Paranoid · Offline · RAM only".to_owned()
+        } else {
+            format!("Paranoid · {}", door.paranoid.status.pill_label)
+        };
+        (paranoid_label.as_str(), tone)
     } else if sess.offline_session_enforced {
         ("Strict Offline", PrivacyBadgeTone::LocalOnly)
     } else if effective_route == "external_local" {
@@ -1025,6 +1046,7 @@ fn render_break_ui_bar(
     active: BreakUiMode,
     narrow_320: bool,
     ui: &Entity<ChatUiState>,
+    parent: &Entity<WorkspaceWindow>,
     cx: &App,
 ) -> Stateful<Div> {
     h_flex()
@@ -1039,6 +1061,7 @@ fn render_break_ui_bar(
         .border_color(cx.theme().border)
         .children(BreakUiMode::ALL.iter().copied().map(|mode| {
             let ui_c = ui.clone();
+            let par_c = parent.clone();
             let lbl = if mode == BreakUiMode::Huge {
                 "10k rows"
             } else {
@@ -1050,6 +1073,10 @@ fn render_break_ui_bar(
                 .on_click(move |_, _, cx| {
                     ui_c.update(cx, |u, cx| {
                         u.break_ui_mode = mode;
+                        cx.notify();
+                    });
+                    par_c.update(cx, |v, cx| {
+                        v.chat_break_ui_mode = mode;
                         cx.notify();
                     });
                 });
@@ -1096,6 +1123,10 @@ fn render_center_column(
     let folder_picker_open = ui.read(cx).folder_picker_open;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
+    let in_break_ui = ui.read(cx).break_ui_mode != BreakUiMode::Normal;
+    let paranoid_banner = (!in_break_ui)
+        .then(|| service.door_gateway_snapshot().paranoid)
+        .filter(|p| p.enabled);
     let active_patch = data
         .huge_patch_override
         .as_ref()
@@ -1142,6 +1173,32 @@ fn render_center_column(
                 ))
             },
         )
+        // Paranoid Mode honest readiness / prerequisite banner
+        .when_some(paranoid_banner, |el, p| {
+            let (tone, body) = match p.status.missing_prerequisite {
+                Some(ref prereq) => (NoticeTone::SecurityOrange, prereq.clone()),
+                None if view_ctx.sess.offline_session_enforced => (
+                    NoticeTone::InfoBlue,
+                    format!(
+                        "{} · {} Ephemeral history locked on.",
+                        p.status.live_readiness, p.status.reason
+                    ),
+                ),
+                None => (
+                    NoticeTone::InfoBlue,
+                    format!(
+                        "{} · Ephemeral history · Cover traffic & review-before-send locked on.",
+                        p.status.live_readiness
+                    ),
+                ),
+            };
+            el.child(notice_banner(
+                tone,
+                format!("Paranoid Mode · {}", p.status.pill_label),
+                Some(body.into()),
+                cx,
+            ))
+        })
         // Store-level cold-restart load error banner (kept distinct from healthy active threads)
         .when_some(ws.storage_load_error.clone(), |el, load_err| {
             el.child(notice_banner(

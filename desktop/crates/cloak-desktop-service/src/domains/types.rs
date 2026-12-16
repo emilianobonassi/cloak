@@ -1,6 +1,7 @@
 //! Public error, event, snapshot, lifecycle, and bounded subscriber types for `DesktopService`.
 
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::{CoverLiveState, FirewallRewriteMode, ParanoidStatusSnapshot};
 use cloak_preferences::PreferencesError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -505,4 +506,123 @@ pub struct ProverLeaseHandle {
     pub lease_id: u64,
     pub job_id: String,
     pub stop_pending: bool,
+}
+
+pub const DOOR_GATEWAY_POLICY_FILE: &str = "door-gateway-policy.json";
+pub const DOOR_GATEWAY_POLICY_VERSION: u32 = 1;
+pub const MIN_DOOR_PORT: u16 = 1024;
+pub const MAX_DOOR_PORT: u16 = u16::MAX;
+
+/// Shared persistent policy file at `<data_dir>/door-gateway-policy.json` (shared with Wave 8B).
+/// Always merged field-by-field so sibling keys remain untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoorGatewayPolicy {
+    pub version: u32,
+    pub block_secrets: bool,
+    pub mask_entities: bool,
+    pub neural_pii_enabled: bool,
+    pub cover_traffic: bool,
+    pub rewrite_enabled: bool,
+}
+
+impl Default for DoorGatewayPolicy {
+    fn default() -> Self {
+        Self {
+            version: DOOR_GATEWAY_POLICY_VERSION,
+            block_secrets: true,
+            mask_entities: true,
+            neural_pii_enabled: false,
+            cover_traffic: true,
+            rewrite_enabled: true,
+        }
+    }
+}
+
+/// Field-scoped mutation request for `DesktopService::door_gateway_apply_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorGatewayConfig {
+    pub enabled: Option<bool>,
+    pub paused: Option<bool>,
+    pub port: Option<u16>,
+    pub block_secrets: Option<bool>,
+    pub mask_entities: Option<bool>,
+    pub neural_pii_enabled: Option<bool>,
+    pub cover_traffic: Option<bool>,
+    pub rewrite_enabled: Option<bool>,
+    pub rewrite_mode: Option<FirewallRewriteMode>,
+    pub restart: bool,
+    pub spend_guard_enabled: Option<bool>,
+    pub daily_cap_micro_usd: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorParanoidSnapshot {
+    pub enabled: bool,
+    pub saved_profile: Option<SecurityProfile>,
+    pub local_model_ready: bool,
+    pub tor_ready: bool,
+    pub rewriter_ready: bool,
+    pub zkapi_ready: bool,
+    pub last_notice: Option<String>,
+    pub status: ParanoidStatusSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorCoverSnapshot {
+    pub configured_enabled: bool,
+    pub required_by_policy: bool,
+    pub effective_enabled: bool,
+    pub live_state: CoverLiveState,
+    pub status_label: String,
+    pub detail: String,
+    pub tor_available: bool,
+    pub total_requests: u32,
+    pub total_bytes: u64,
+    pub failed_requests: u32,
+    pub max_requests_per_session: u32,
+    pub max_bytes_per_session: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorRewriteSnapshot {
+    pub enabled: bool,
+    pub mode: FirewallRewriteMode,
+    pub locked_by_paranoid: bool,
+    pub model_label: String,
+    pub model_installed: bool,
+    pub binary_available: bool,
+    pub worker_running: bool,
+    pub ready: bool,
+    pub status_label: String,
+    pub detail: String,
+}
+
+/// Live snapshot of the persistent `CloakDoor` (`127.0.0.1`) gateway, Paranoid Mode,
+/// Tor cover traffic, and local prompt rewriter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorGatewaySnapshot {
+    pub enabled: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_reason: Option<String>,
+    pub bound_port: Option<u16>,
+    pub configured_port: u16,
+    pub active_policy: DoorGatewayPolicy,
+    pub last_error: Option<String>,
+    pub policy_error: Option<String>,
+    pub requests_handled: u64,
+    pub generation: u64,
+    pub security_profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub paranoid: DoorParanoidSnapshot,
+    pub cover_traffic: DoorCoverSnapshot,
+    pub rewrite: DoorRewriteSnapshot,
 }
