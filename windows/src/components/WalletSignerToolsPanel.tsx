@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Copy, RefreshCw, ShieldCheck, Vault } from "lucide-react";
+import { ShieldCheck, Vault } from "lucide-react";
 import { SegmentedControl, StatusPill } from "./Controls";
-import { AlertBanner, SectionCard, SubtlePanel } from "./primitives";
+import { AlertBanner, CopyButton, KvList, RefreshButton, SectionCard, SubtlePanel } from "./primitives";
 import { ClearSignReviewModal } from "./ClearSignReviewModal";
 import { useKeyedAsync } from "../lib/hooks";
 import { isMainnetChainId, shortShieldedAddress } from "../lib/shieldedWallet";
@@ -281,14 +281,12 @@ export function WalletSignerToolsPanel({
             <p>{outcome.summary} ({outcome.viaTor ? "via Tor" : "local test chain"}).</p>
             <div className="flex items-center gap-2">
               <code className="font-mono-cloak text-[11.5px]">{shortShieldedAddress(outcome.txHash)}</code>
-              <button
-                type="button"
-                className="cloak-btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
-                onClick={() => onCopyText(outcome.txHash, "Transaction hash", false)}
-              >
-                <Copy aria-hidden="true" className="h-3 w-3" />
-                <span>Copy hash</span>
-              </button>
+              <CopyButton
+                value={outcome.txHash}
+                label="Copy hash"
+                size="sm"
+                onCopy={() => onCopyText(outcome.txHash, "Transaction hash", false)}
+              />
             </div>
           </div>
         </AlertBanner>
@@ -302,15 +300,13 @@ export function WalletSignerToolsPanel({
           subtitle="Scan active ERC-20 spending approvals over Tor and broadcast exact zero-allowance revokes."
           icon={<ShieldCheck aria-hidden="true" className="h-4 w-4" />}
           actions={
-            <button
-              type="button"
-              className="cloak-btn-secondary inline-flex items-center gap-1.5"
+            <RefreshButton
+              busy={act.isBusy("scan")}
               disabled={!canRunTor || act.busy}
+              label="Scan Allowances"
+              busyLabel="Scanning…"
               onClick={() => void scanAllowances()}
-            >
-              <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${act.isBusy("scan") ? "animate-spin" : ""}`} />
-              <span>{act.isBusy("scan") ? "Scanning…" : "Scan Allowances"}</span>
-            </button>
+            />
           }
         >
           {!allowances.length ? (
@@ -450,12 +446,10 @@ export function WalletSignerToolsPanel({
             {defiState && (
               <SubtlePanel className="space-y-1 text-[12px]">
                 <p className="font-medium text-ink">{defiState.summary}</p>
-                {defiState.fields.map((f) => (
-                  <div key={f.label} className="flex items-center justify-between gap-2">
-                    <span className="text-sec">{f.label}</span>
-                    <code className="font-mono-cloak truncate">{f.value}</code>
-                  </div>
-                ))}
+                <KvList
+                  className="space-y-1 text-[12px]"
+                  rows={defiState.fields.map((f) => ({ label: f.label, value: f.value, mono: true }))}
+                />
               </SubtlePanel>
             )}
           </div>
@@ -467,16 +461,7 @@ export function WalletSignerToolsPanel({
           open
           chainId={review.kind === "safe" ? review.safeTx.chainId : review.tx.chainId}
           nonce={review.kind === "safe" ? review.safeTx.nonce : review.tx.nonce}
-          preview={
-            review.kind === "safe"
-              ? {
-                  decoded: review.safePreview.decoded,
-                  risks: review.safePreview.risks,
-                  binding: review.safePreview.binding,
-                  requiresExplicitRiskAck: review.safePreview.requiresExplicitRiskAck,
-                }
-              : review.preview
-          }
+          preview={review.kind === "safe" ? review.safePreview : review.preview}
           isOffline={transportMode === "offline"}
           isSafeMode={review.kind === "safe"}
           policyNotice={review.kind === "safe" ? (review.safePreview.policyDecision?.reason ?? null) : null}

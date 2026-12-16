@@ -268,6 +268,16 @@ export function ModelSwarmHub({ state, onOpenLocalChat, onAnnounce }: {
   const inProgress = (ih1: string) => checkingIds.includes(ih1) || ongoing.some((t) => t.kind !== "seed" && t.infohashV1 === ih1);
   const runSwarmOp = useCallback(<T,>(key: string, fn: () => Promise<T>) =>
     op.run(key, async () => { try { return await fn(); } catch (e) { throw new Error(friendlySwarmError(errText(e))); } }), [op]);
+  const resolveItemQuant = (item: OpenFaceAuditedItemDto) => {
+    const quants = groupGgufQuantOptions(item.files ?? []);
+    const recId = recommendedQuantId(quants, hw.ramBytes) ?? "";
+    const selectedId = selectedQuantByItem[item.selection.id] ?? recId;
+    const opt = quants.find((q) => q.id === selectedId);
+    const targetBytes = selectedDownloadBytes(item.totalSizeBytes, selectedId, quants);
+    const fit = hardwareFitVerdict(targetBytes, hw.ramBytes);
+    const disk = checkDownloadDiskSpace(targetBytes, hw.freeDiskBytes, supportsHardLinks);
+    return { quants, recId, selectedId, opt, targetBytes, fit, disk };
+  };
 
   const runBrowse = useCallback((override?: Partial<typeof flt> & { append?: boolean }) => {
     const append = Boolean(override?.append);
@@ -578,13 +588,7 @@ export function ModelSwarmHub({ state, onOpenLocalChat, onAnnounce }: {
               <>
                 <div className="grid gap-2.5 md:grid-cols-2">
                   {shownItems.slice(0, browseLimit).map((item) => {
-                    const quants = groupGgufQuantOptions(item.files ?? []);
-                    const recId = recommendedQuantId(quants, hw.ramBytes) ?? "";
-                    const selQuant = selectedQuantByItem[item.selection.id] ?? recId;
-                    const opt = quants.find((q) => q.id === selQuant);
-                    const targetBytes = selectedDownloadBytes(item.totalSizeBytes, selQuant, quants);
-                    const fit = hardwareFitVerdict(targetBytes, hw.ramBytes);
-                    const disk = checkDownloadDiskSpace(targetBytes, hw.freeDiskBytes, supportsHardLinks);
+                    const { quants, recId, selectedId: selQuant, opt, targetBytes, fit, disk } = resolveItemQuant(item);
                     const busy = inProgress(item.selection.infohashV1);
                     return (
                       <SubtlePanel key={item.selection.id} className="p-3 space-y-2 min-w-0 flex flex-col justify-between">
@@ -866,13 +870,8 @@ export function ModelSwarmHub({ state, onOpenLocalChat, onAnnounce }: {
       </SectionCard>
 
       {detailItem && (() => {
-        const quants = groupGgufQuantOptions(detailItem.files ?? []);
-        const recId = recommendedQuantId(quants, hw.ramBytes) ?? "";
-        const chosenQ = selectedQuantByItem[detailItem.selection.id] ?? recId;
-        const opt = quants.find((q) => q.id === chosenQ);
+        const { quants, recId, selectedId: chosenQ, opt, targetBytes, disk } = resolveItemQuant(detailItem);
         const transport = transportByItem[detailItem.selection.id] ?? "httpsOnly";
-        const targetBytes = selectedDownloadBytes(detailItem.totalSizeBytes, chosenQ, quants);
-        const disk = checkDownloadDiskSpace(targetBytes, hw.freeDiskBytes, supportsHardLinks);
         const previewables = (detailItem.files ?? []).filter((f) => isPreviewableTextPath(f.path));
         const p2pDisabled = transport !== "httpsOnly" && (!posture.p2pAllowed || detailItem.locallyVerifiedWitnesses === 0);
         return (

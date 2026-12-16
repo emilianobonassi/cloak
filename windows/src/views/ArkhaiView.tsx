@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Loader2, Settings } from "lucide-react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { Loader2, Settings } from "lucide-react";
 import { StatusPill } from "../components/Controls";
 import { IntegrationLogo } from "../components/ProviderLogos";
-import { AlertBanner, SectionCard, SubtlePanel, type Tone } from "../components/primitives";
+import { AlertBanner, CopyButton, SectionCard, SubtlePanel, type Tone } from "../components/primitives";
 import { errText } from "../lib/format";
-import { useCopyText, useQuoteCountdown } from "../lib/hooks";
+import { useCopyText, useDeadlineTimer, useQuoteCountdown } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import {
   arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL,
@@ -61,6 +61,14 @@ const label = "flex min-w-0 flex-col gap-1 font-medium";
 const row = "flex flex-wrap items-center justify-between gap-2";
 const unknowns = "Availability, delivery, preemption and settlement are unverified.";
 
+function syncCleanDraft(next: string, lastRef: MutableRefObject<string>, setDraft: (fn: (cur: string) => string) => void) {
+  setDraft((cur) => {
+    if (cur !== lastRef.current) return cur;
+    lastRef.current = next;
+    return next;
+  });
+}
+
 function PagedFooter({ total, limit, setLimit, singular }: { total: number; limit: number; setLimit: (fn: (n: number) => number) => void; singular: string }) {
   if (total <= 20) return null;
   return (
@@ -103,8 +111,6 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   const [rpcNote, setRpcNote] = useState<InlineNote | null>(null);
   const [marginNote, setMarginNote] = useState<InlineNote | null>(null);
   const [dealNotes, setDealNotes] = useState<Record<string, InlineNote>>({});
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
   const comparisonRef = useRef<HTMLDivElement>(null);
   const inFlightRef = useRef(0);
   const mountedRef = useRef(true);
@@ -141,10 +147,6 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
       epochGateRef.current.invalidateAll();
     };
   }, []);
@@ -162,16 +164,8 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
         .then((snap) => {
           if (cancelled || !mountedRef.current || !epochGateRef.current.isCurrent("snapshot", snapTok)) return;
           setSnapshot(snap);
-          const nextReg = snap.config?.registryUrl?.trim() || DEFAULT_ARKHAI_REGISTRY_URL;
-          setRegistryUrl((cur) => {
-            if (cur === lastSyncedRegRef.current) { lastSyncedRegRef.current = nextReg; return nextReg; }
-            return cur;
-          });
-          const nextRpc = snap.config?.customRpcUrl ?? "";
-          setCustomRpcUrl((cur) => {
-            if (cur === lastSyncedRpcRef.current) { lastSyncedRpcRef.current = nextRpc; return nextRpc; }
-            return cur;
-          });
+          syncCleanDraft(snap.config?.registryUrl?.trim() || DEFAULT_ARKHAI_REGISTRY_URL, lastSyncedRegRef, setRegistryUrl);
+          syncCleanDraft(snap.config?.customRpcUrl ?? "", lastSyncedRpcRef, setCustomRpcUrl);
         })
         .catch(() => {});
     };
@@ -425,25 +419,17 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   const dealStates = deals.map((d) => getDealActionState(d, nowMs));
   const nextDealDeadline = nextDealDeadlineMs(deals, nowMs);
   const nextClientFlip = nextClientFlipMs(deals, pendingProps, nowMs);
-  useEffect(() => {
-    if (nextDealDeadline === null) return;
-    const delay = Math.min(2_147_483_647, Math.max(250, nextDealDeadline - Date.now() + 250));
-    const timer = window.setTimeout(() => {
-      const tok = epochGateRef.current.begin("snapshot");
-      void cloakIpc.arkhaiAction<ArkhaiSnapshotDto>("snapshot")
-        .then((snap) => { if (mountedRef.current && epochGateRef.current.isCurrent("snapshot", tok)) setSnapshot(snap); })
-        .catch(() => {});
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [nextDealDeadline]);
-  useEffect(() => {
-    if (nextClientFlip === null) return;
-    const delay = Math.min(2_147_483_647, Math.max(250, nextClientFlip - Date.now() + 250));
-    const timer = window.setTimeout(() => {
-      if (mountedRef.current) setClockTick((t) => t + 1);
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [nextClientFlip]);
+  useDeadlineTimer(nextDealDeadline, () => {
+    const tok = epochGateRef.current.begin("snapshot");
+    void cloakIpc.arkhaiAction<ArkhaiSnapshotDto>("snapshot")
+      .then((snap) => {
+        if (mountedRef.current && epochGateRef.current.isCurrent("snapshot", tok)) setSnapshot(snap);
+      })
+      .catch(() => {});
+  });
+  useDeadlineTimer(nextClientFlip, () => {
+    if (mountedRef.current) setClockTick((t) => t + 1);
+  });
   const postureAllowed = snapshot?.posture.allowed ?? (state.securityProfile === "privateCloud" && !state.offlineSessionEnforced);
   const postureText = snapshot?.posture.summary
     ?? (SECURITY_PROFILE_META[state.securityProfile].title + (state.offlineSessionEnforced ? " · Offline" : ""));
@@ -532,7 +518,10 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
             {activeWallet ? (
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone="green">{activeWallet.label} · {shortHash(activeWallet.address)}</StatusPill>
-                <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11px]" onClick={() => void copy(activeWallet.address, "Arkhai Wallet address")}><Copy aria-hidden="true" className="h-3 w-3" />Copy</button>
+                <CopyButton
+                  value={activeWallet.address} label="Copy" size="sm"
+                  announceMsg="Copied Arkhai Wallet address" onAnnounce={onAnnounce}
+                />
               </div>
             ) : (
               <button className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void createArkhaiWallet()}>{busyIcon("create_wallet")}{isBusyTag("create_wallet") ? "Creating…" : "Create Arkhai Wallet"}</button>
@@ -629,9 +618,10 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
                 <>
                   <StatusPill tone="green">{activeWallet.label} · {activeWallet.address.slice(0, 6)}…{activeWallet.address.slice(-4)}</StatusPill>
                   {activeWallet.address && (
-                    <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 py-1 text-[11px]" onClick={() => void copy(activeWallet.address, "Arkhai Wallet address")}>
-                      <Copy aria-hidden="true" className="h-3 w-3" />Copy
-                    </button>
+                    <CopyButton
+                      value={activeWallet.address} label="Copy" size="sm"
+                      announceMsg="Copied Arkhai Wallet address" onAnnounce={onAnnounce}
+                    />
                   )}
                   {walletStatus?.usdcBalanceDisplay && <span className="shrink-0 whitespace-nowrap tabular-nums"><StatusPill tone="green">{walletStatus.usdcBalanceDisplay}</StatusPill></span>}
                   {walletStatus?.ethBalanceDisplay && <span className="shrink-0 whitespace-nowrap tabular-nums"><StatusPill tone={walletStatus.hasMinimumGas ? "neutral" : "amber"}>{walletStatus.ethBalanceDisplay}</StatusPill></span>}
@@ -971,14 +961,10 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
                 ))}
               </div>
             )}
-            <button className="cloak-btn-primary inline-flex items-center gap-1.5" onClick={() => {
-              void copy(AGENT_PROMPT, "agent prompt");
-              setCopiedPrompt(true);
-              if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-              copiedTimerRef.current = window.setTimeout(() => { copiedTimerRef.current = null; if (mountedRef.current) setCopiedPrompt(false); }, 2000);
-            }}>
-              {copiedPrompt && <Check aria-hidden="true" className="h-3.5 w-3.5" />}{copiedPrompt ? "Prompt Copied" : "Copy Agent Prompt"}
-            </button>
+            <CopyButton
+              value={AGENT_PROMPT} label="Copy Agent Prompt" copiedLabel="Prompt Copied"
+              announceMsg="Copied agent prompt" onAnnounce={onAnnounce} className="cloak-btn-primary"
+            />
           </SectionCard>
           <SectionCard title={pendingProps.length ? `Pending Proposals (${grouped(pendingProps.length)})` : "Pending Proposals"}>
             {pendingProps.length === 0 ? <p className="text-sec">No pending proposals from connected agents.</p>

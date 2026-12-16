@@ -102,9 +102,7 @@ export function createArkhaiEpochGate() {
     },
     invalidateAll(): void {
       epochs.snapshot += 1;
-      epochs.wallet += 1;
-      epochs.orderbook += 1;
-      epochs.route += 1;
+      this.invalidateNetworkBound();
     },
   };
 }
@@ -336,15 +334,18 @@ export interface LiveOrderbookSnapshotDto {
   scrubbedSecretCount: number;
 }
 
-export interface AlkahestDealDto {
-  dealId: string;
+export interface ArkhaiDealTerms {
   reference: string;
   gpu: string;
   gpuCount: number;
   hours: number;
+  totalCents: number;
+}
+
+export interface AlkahestDealDto extends ArkhaiDealTerms {
+  dealId: string;
   hourlyVmCents?: number;
   feesCents?: number;
-  totalCents: number;
   capU256Hex: string;
   reclaimDeadlineUtc: string;
   approvalDigestA: string;
@@ -364,14 +365,9 @@ export interface AlkahestDealDto {
   broadcastStatus?: string | null;
 }
 
-export interface AgentDealProposalDto {
+export interface AgentDealProposalDto extends ArkhaiDealTerms {
   proposalId: string;
   callerLabel: string;
-  reference: string;
-  gpu: string;
-  gpuCount: number;
-  hours: number;
-  totalCents: number;
   reclaimDeadlineUtc?: string | null;
   rationale: string;
   status: string;
