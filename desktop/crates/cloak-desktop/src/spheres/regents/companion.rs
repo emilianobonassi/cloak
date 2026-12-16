@@ -14,7 +14,7 @@ use cloak_ui_kit::{
     Btn, NoticeTone, QrMatrix, act_btn, action_row, banner, btn, btn_pair, col, end_truncate,
     grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box,
     padded_notice, pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs,
-    section_sub, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
+    section_sub, switch_row, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
 };
 use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -84,40 +84,59 @@ impl RegentsWorkbenchView {
     ) -> impl IntoElement {
         let allowed = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let now = chrono::Utc::now().timestamp();
-        let mut acct_rows: Vec<AnyElement> = Vec::new();
+        let connected = matches!(self.account_state, PkceDeviceLinkState::Connected { .. });
+        let mut acct_rows: Vec<AnyElement> = vec![switch_row(
+            "Route Regents lookups & SIWA over Tor",
+            "Optional Tor circuit for regents.sh public reads & SIWA RFC 9421 checks. \
+             While on, direct-HTTPS Regents Account / Techtree order sync is blocked \
+             (zero clearnet bypass).",
+            ("regents-tor-switch", self.regents_via_tor, false),
+            cx.listener(|this, v: &bool, _, cx| {
+                this.regents_via_tor = *v;
+                this.invalidate_in_flight();
+                if *v {
+                    this.cancel_account_and_order_ops_for_tor();
+                }
+                cx.notify();
+            }),
+            cx,
+        )];
         match &self.account_state {
             PkceDeviceLinkState::Disconnected => acct_rows.push(v_row_btn(
                 "Link Regents Account",
-                "Not connected · Single-use RFC 7636 PKCE S256 device code",
+                "Not connected · Single-use RFC 7636 PKCE S256 + Ed25519 device link",
                 (
                     "regents-start-pkce",
-                    "Prepare PKCE Link…",
+                    pick(
+                        self.account_busy,
+                        "Starting Link…",
+                        "Connect Regents Account…",
+                    ),
                     Btn::Primary,
-                    !allowed || sess.locked,
+                    !allowed || sess.locked || self.account_busy || self.regents_via_tor,
                 ),
                 |t, cx| t.start_pkce_device_link(cx),
                 cx,
             )),
             PkceDeviceLinkState::Pending {
-                code_challenge_s256,
+                link_id,
+                short_code,
+                qr_url,
                 expires_at_unix,
                 poll_interval_secs,
             } => {
                 let rem = expires_at_unix - now;
-                let url = format!(
-                    "https://regents.sh/account/link?code_challenge={code_challenge_s256}&code_challenge_method=S256"
-                );
                 let sub = if rem > 0 {
                     format!(
-                        "S256 {} · Expires in {} · Poll {poll_interval_secs}s",
-                        middle_truncate(code_challenge_s256, 22),
+                        "Code {short_code} · Link {} · Expires in {} · Polling every {poll_interval_secs}s",
+                        middle_truncate(link_id, 18),
                         format_countdown_secs(rem),
                     )
                 } else {
-                    "PKCE challenge expired — cancel and prepare a fresh link.".into()
+                    "PKCE challenge expired — cancel and start a fresh link.".into()
                 };
                 acct_rows.push(v_row_btn(
-                    "PKCE S256 Challenge Prepared",
+                    format!("Approve Regents Link ({short_code})"),
                     sub,
                     ("regents-cancel-pkce", "Cancel", Btn::Ghost, false),
                     |t, cx| t.cancel_pkce_device_link(cx),
@@ -127,25 +146,78 @@ impl RegentsWorkbenchView {
                     let copy = self.copy_link_btn(
                         "regents-copy-pkce-url",
                         "Copy Link",
-                        url.clone(),
+                        qr_url.clone(),
                         "Copied PKCE device link to clipboard.",
                         cx,
                     );
                     acct_rows.push(qr_detail_row(
                         None,
                         ("regents-pkce-qr-card", self.pkce_qr_matrix.clone(), 148.0),
-                        ("Scan with Regents Mobile", None, &url),
+                        ("Scan with Regents Mobile or open in browser", None, qr_url),
                         copy,
                         cx,
                     ));
                 }
             }
+            PkceDeviceLinkState::Connected {
+                device_id,
+                account_label,
+                linked_wallet_count,
+                linked_device_count,
+                ..
+            } => {
+                acct_rows.push(row_sub(
+                    format!("Connected: {account_label}"),
+                    format!(
+                        "Device {} · {} · {} (read-only)",
+                        middle_truncate(device_id, 18),
+                        human_plural(*linked_device_count, "device", "devices"),
+                        human_plural(*linked_wallet_count, "linked wallet", "linked wallets"),
+                    ),
+                    btn_pair(
+                        v_btn(
+                            "regents-refresh-orders-acct",
+                            pick(self.orders_busy, "Syncing…", "Refresh Orders"),
+                            Btn::Ghost,
+                            !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
+                            |t, cx| t.refresh_techtree_orders(cx),
+                            cx,
+                        ),
+                        v_btn(
+                            "regents-disconnect-acct",
+                            pick(self.account_busy, "Disconnecting…", "Disconnect"),
+                            Btn::Danger,
+                            sess.locked || self.account_busy,
+                            |t, cx| t.disconnect_regents_account(cx),
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ));
+            }
         }
 
-        let mut order_rows = vec![kv_sub(
+        let mut order_rows = vec![row_sub(
             "Techtree Skill & Environment Uplift Orders",
-            "Base x402 and Tempo MPP verified .tar.gz deliverables with SHA-256 checks.",
-            human_plural(self.techtree_orders.len(), "order", "orders"),
+            "Live authenticated orders from regents.sh with verified SHA-256 .tar.gz downloads.",
+            btn_pair(
+                quiet_value(
+                    human_plural(self.techtree_orders.len(), "order", "orders"),
+                    cx,
+                ),
+                v_btn(
+                    "regents-refresh-orders",
+                    pick(self.orders_busy, "Syncing…", "Sync Live Orders"),
+                    Btn::Ghost,
+                    !allowed
+                        || sess.locked
+                        || !connected
+                        || self.orders_busy
+                        || self.regents_via_tor,
+                    |t, cx| t.refresh_techtree_orders(cx),
+                    cx,
+                ),
+            ),
             cx,
         )];
         for order in &self.techtree_orders {
@@ -163,8 +235,8 @@ impl RegentsWorkbenchView {
             let right = if order.package_ready {
                 v_primary(
                     format!("tt-download-{}", order.id),
-                    "Verify Digest",
-                    !allowed || sess.locked,
+                    pick(self.orders_busy, "Downloading…", "Download & Verify"),
+                    !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
                     move |t, cx| t.verify_and_download_techtree_order(&oid, cx),
                     cx,
                 )
@@ -757,6 +829,14 @@ impl RegentsWorkbenchView {
                             a.active_grants_summary
                         ),
                         cx,
+                    ))
+                    .child(v_btn(
+                        "siwa-check-status-btn",
+                        pick(self.siwa_busy, "Checking…", "Check Remote SIWA Status"),
+                        Btn::Ghost,
+                        !online || sess.locked || self.siwa_busy,
+                        |t, cx| t.check_selected_siwa_status(cx),
+                        cx,
                     )),
             )
         })
@@ -765,9 +845,9 @@ impl RegentsWorkbenchView {
             self.siwa_name_input.as_ref(),
             btn(
                 "siwa-create-agent-btn",
-                "Create Local Agent",
+                pick(self.siwa_busy, "Working…", "Create Local Agent"),
                 Btn::Ghost,
-                sess.locked,
+                sess.locked || self.siwa_busy,
                 cx.listener(|t, _, w, cx| t.create_local_siwa_agent(w, cx)),
             ),
         ))
@@ -776,9 +856,9 @@ impl RegentsWorkbenchView {
             self.siwa_code_input.as_ref(),
             btn(
                 "siwa-pair-agent-btn",
-                "Pair Agent",
+                pick(self.siwa_busy, "Pairing…", "Pair Agent"),
                 Btn::Primary,
-                !online || sess.locked || !has_code || selected.is_none(),
+                !online || sess.locked || !has_code || selected.is_none() || self.siwa_busy,
                 cx.listener(|t, _, w, cx| t.pair_selected_siwa_agent(w, cx)),
             ),
         ))
