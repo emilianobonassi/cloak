@@ -3,9 +3,9 @@
   "generatedBy": "scripts/generate_capability_manifest.py",
   "evidenceSource": "reference/verification-evidence.v1.json",
   "sourceTargets": {
-    "macos": "0.11.3",
-    "windows": "0.11.3",
-    "linux": "0.11.3"
+    "macos": "0.11.4",
+    "windows": "0.11.4",
+    "linux": "0.11.4"
   },
   "releases": {
     "macos": {

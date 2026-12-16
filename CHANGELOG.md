@@ -4,6 +4,19 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+## v0.11.4 (Stable + Beta · 3-OS Source Release) — 2026-12-16
+
+Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.4` atop `0.11.3 (1474)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.4` / `linux-0.11.4` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.
+
+### Navigation, Command Wheel & Flagship Interface Polish
+- **6-Sector Apps Radial Command Wheel & Native App Icon Cleanup (macOS, Windows & Linux):** Shipped the 6-sector **Apps** Radial Command Wheel (`Ask`, `Local`, `Cloud`, `Private`, `Work`, `Regents`) across macOS, Windows, and Linux with deep navigation into Regents products, double-enforced Strict Offline Session guards, and removed redundant icon picker clutter for a cleaner native app icon experience.
+- **Wave C Flagship Polish — POIDH, Pearl Inference & Yukon (macOS, Windows & Linux):** Upgraded **POIDH**, **Pearl Inference**, and **Yukon** with native virtualized scrolling and inline filters (removing pagination footers), hardened Pearl pre-await concurrency and EU/Global residency checks, fixed React 19 Yukon ledger synchronization and macOS `mirrorLedger` race conditions, and added a collapsible Yukon readiness disclosure.
+- **Responsive Narrow-Width (`320px`) & `/break-ui` Verification:** Resolved all 5 narrow-width flagship overflows (`OpenFace 10x Hub`, `PQAI Ethereum`, `Wallet Allowances`, `SEAL Phase 3`, and `Wallet Clear-Sign Sheet`) to `0.0px` horizontal overflow across 56 verified snapshots.
+
+### Security, Reliability & Codebase Architecture
+- **MCP Authorization, Subprocess Reaping & Tor Teardown Hardening:** Enforced `WriteDrafts` and caller-principal binding on `cloak_antseed_propose_action` and `cloak_pack_*` MCP tools, split `SandboxedLinePipe` closed vs. terminated lifecycle states to reliably reap child processes on overflow/EOF, and hardened Zcash Tor tunnel teardown when switching to offline or local-only modes.
+- **Cross-Repo Deduplication, Test Restoration & Guardrails:** Reclaimed `-4,407` lines of genuine structural duplication across Rust `core/` & `cloak-ffi`, `windows/src-tauri/`, `app/Sources/` Swift, `wallet/`, and `windows/src/` TypeScript/React without formatting compression, restored 100% macOS Swift test health, cleared all Rust `1.100.1` Clippy warnings across `wallet/` alongside `audit_regressions` fee-ratio coverage, and tightened diff-mode anti-compression guards in `scripts/check_cloak_guards.py` (`50` Everystate TLA+ models / `233` configs).
+
 ## v0.11.3 (Stable + Beta) — 2026-12-15
 
 Synchronized Stable + Beta release (`origin/main` == `origin/beta`) integrating 13 verified Cycle 5.1 lanes atop `0.11.2 (1414)`. Published Windows and Linux prereleases remain `windows-0.11.1` / `linux-0.11.1` until their next build cut, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.

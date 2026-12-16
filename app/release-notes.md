@@ -1,5 +1,5 @@
-Cloak 0.11.3 for Mac
+Cloak 0.11.4 for Mac
 
-- 1-click Paranoid Mode (Tor, cover & rewriter), Aztec Private preview (zk.money), and live hegota-devnet-0 + EIP-8182.
-- Adds Nemotron-3.5-Decision-8B, 4-category Local Models tabs, OpenFace 10x Hub, Local PQC Audit, and Antseed Colony.
-- Upgrades virtualized IMD scrolling, Arkhai SCM, Darkbloom, Bio/Molecule/marimo, and Tacit/STARFISH reliability & UX.
+- 6-sector Apps Command Wheel (Ask, Local, Cloud, Private, Work, Regents) with Offline guards & cleaner app icon.
+- Native virtualized POIDH, Pearl & Yukon views with inline filters, residency/sync fixes, and 0px 320px layouts.
+- Tightens Antseed/pack auth, fixes pipe/Tor teardown, clears Rust 1.100.1 warnings, and trims 4,407 duplicate LOC.
