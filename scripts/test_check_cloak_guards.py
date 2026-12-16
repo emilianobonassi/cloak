@@ -522,5 +522,70 @@ class AssertTestsRanTests(unittest.TestCase):
             self.assertEqual(atr.main([str(log_zero)]), 1)
 
 
+class GodFileGuardrailTests(unittest.TestCase):
+    def test_full_tree_god_file_ceilings_flag_breach_and_allow_within_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel, limit in ccg.GOD_FILE_LINE_CEILINGS.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// line\n" * limit, encoding="utf-8")
+            self.assertEqual(ccg.check_god_file_ceilings(root), [])
+
+            target = "core/crates/cloak-ffi/src/dispatch.rs"
+            p = root / target
+            p.write_text("// line\n" * (ccg.GOD_FILE_LINE_CEILINGS[target] + 1), encoding="utf-8")
+            violations = ccg.check_god_file_ceilings(root)
+            self.assertEqual(len(violations), 1)
+            self.assertEqual(violations[0].check, "god-file-guard")
+            self.assertEqual(violations[0].file, target)
+
+    def test_diff_mode_allows_small_wiring_and_blocks_large_god_file_growth_unless_approved(self) -> None:
+        target = "windows/src-tauri/src/lib.rs"
+        small_added = "".join(f"+// route {i}\n" for i in range(25))
+        small_diff = f"--- a/{target}\n+++ b/{target}\n@@ -10,0 +11,25 @@\n{small_added}"
+        self.assertEqual(ccg.check_diff_text(small_diff), [])
+
+        large_count = ccg.MAX_GOD_FILE_NET_DIFF_LINES + 5
+        large_added = "".join(f"+// route {i}\n" for i in range(large_count))
+        large_diff = f"--- a/{target}\n+++ b/{target}\n@@ -10,0 +11,{large_count} @@\n{large_added}"
+        violations = ccg.check_diff_text(large_diff)
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0].check, "god-file-guard")
+        self.assertEqual(violations[0].file, target)
+
+        approved = ccg.check_diff_text(
+            large_diff,
+            commit_messages="feat: wire domain\n\n# APPROVED_GOD_FILE_GROWTH: temporary bridge",
+        )
+        self.assertEqual(approved, [])
+
+    def test_diff_mode_blocks_new_top_level_monolith_and_allows_submodules_or_dev(self) -> None:
+        big_count = ccg.MAX_NEW_TOP_LEVEL_FILE_LINES + 5
+        lines = "".join(f"+// line {i}\n" for i in range(big_count))
+
+        top_swift = "app/Sources/RegentsCloak/GiantTopLevelView.swift"
+        bad_diff = f"--- /dev/null\n+++ b/{top_swift}\n@@ -0,0 +1,{big_count} @@\n{lines}"
+        violations = ccg.check_diff_text(bad_diff)
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0].check, "god-file-guard")
+        self.assertEqual(violations[0].file, top_swift)
+
+        # Feature subdirectory and Dev harness files are allowed even if > 800 lines
+        subdir_swift = "app/Sources/RegentsCloak/Feature/BigSubmodule.swift"
+        dev_swift = "app/Sources/RegentsCloak/Dev/Wave3BreakUI.swift"
+        ok_diff = (
+            f"--- /dev/null\n+++ b/{subdir_swift}\n@@ -0,0 +1,{big_count} @@\n{lines}"
+            f"--- /dev/null\n+++ b/{dev_swift}\n@@ -0,0 +1,{big_count} @@\n{lines}"
+        )
+        self.assertEqual(ccg.check_diff_text(ok_diff), [])
+
+        # Compact top-level files (<= 800 lines) remain allowed
+        small_swift = "app/Sources/RegentsCloak/SmallHelper.swift"
+        small_lines = "".join(f"+// line {i}\n" for i in range(120))
+        small_diff = f"--- /dev/null\n+++ b/{small_swift}\n@@ -0,0 +1,120 @@\n{small_lines}"
+        self.assertEqual(ccg.check_diff_text(small_diff), [])
+
+
 if __name__ == "__main__":
     unittest.main()

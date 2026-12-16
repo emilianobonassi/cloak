@@ -34,6 +34,15 @@ Checks enforced:
        `URLSessionConfiguration.ephemeral` in Private Funds / Work Swift modules.
      - Full-tree ratchet: Rust `#!?[allow(` count in `core/crates/` and
        `windows/src-tauri/src/` locked at or below verified baseline.
+  5. Wave 3 God-File Guardrail:
+     - Full-tree ceiling: monitors line ceilings on `core/crates/cloak-ffi/src/dispatch.rs`,
+       `windows/src-tauri/src/lib.rs`, and
+       `app/Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift`.
+     - Diff mode: blocks large net growth (`> 80` net lines) in those 3 monitored
+       god files (without `# APPROVED_GOD_FILE_GROWTH:`) and blocks creating new
+       top-level monolithic source files (`> 800` lines directly under
+       `app/Sources/RegentsCloak/`, `core/crates/cloak-ffi/src/`, or
+       `windows/src-tauri/src/`).
 
 Usage:
   python3 scripts/check_cloak_guards.py
@@ -57,6 +66,22 @@ ROOT = Path(__file__).resolve().parent.parent
 # Never increase; lower these counts as lint suppressions are refactored away.
 MAX_RUST_ALLOW_CORE = 119
 MAX_RUST_ALLOW_TAURI = 25
+
+# Wave 3 God-File Guardrails (downward-only ceilings; leave modest wiring runway for
+# in-flight Wave 2B/Agent v1 branches while blocking new monolithic dumps).
+GOD_FILE_LINE_CEILINGS: dict[str, int] = {
+    "core/crates/cloak-ffi/src/dispatch.rs": 3_950,
+    "windows/src-tauri/src/lib.rs": 7_200,
+    "app/Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift": 2_350,
+}
+MAX_GOD_FILE_NET_DIFF_LINES = 80
+MAX_NEW_TOP_LEVEL_FILE_LINES = 800
+APPROVED_GOD_FILE_GROWTH_MARKER = "# APPROVED_GOD_FILE_GROWTH:"
+TOP_LEVEL_MONOLITH_DIRS: tuple[tuple[str, str], ...] = (
+    ("app/Sources/RegentsCloak/", ".swift"),
+    ("core/crates/cloak-ffi/src/", ".rs"),
+    ("windows/src-tauri/src/", ".rs"),
+)
 
 BANNED_PUBLIC_COPY_RE = re.compile(
     r"\bfail[- ]?closed\b|\bfails\s+closed\b|\bfailing\s+closed\b",
@@ -129,6 +154,7 @@ class GuardViolation:
             "metadata-parity": "Metadata Parity",
             "security-tripwire": "Security & UI Tripwire",
             "rust-allow-ratchet": "Rust Lint Ratchet",
+            "god-file-guard": "God-File Guardrail",
         }
         return {
             "severity": self.severity,
@@ -1154,6 +1180,44 @@ def check_rust_allow_ratchet(root: Path = ROOT, files: list[str] | None = None) 
     return violations
 
 
+def check_god_file_ceilings(root: Path = ROOT) -> list[GuardViolation]:
+    """Full-tree check enforcing downward-only line ceilings on monitored god files."""
+    violations: list[GuardViolation] = []
+    for rel, limit in sorted(GOD_FILE_LINE_CEILINGS.items()):
+        full = root / rel
+        if not full.is_file():
+            continue
+        data = full.read_bytes()
+        line_count = 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+        if line_count > limit:
+            violations.append(
+                GuardViolation(
+                    check="god-file-guard",
+                    severity="P1",
+                    file=rel,
+                    line=line_count,
+                    issue=(
+                        f"Monitored god file `{rel}` reached {line_count:,} lines "
+                        f"(ceiling: {limit:,} lines)."
+                    ),
+                    fix=(
+                        "Extract new handlers/commands/views into a dedicated submodule file "
+                        "and wire only a thin route entry here."
+                    ),
+                )
+            )
+    return violations
+
+
+def _is_top_level_monolith_target(rel: str) -> bool:
+    for prefix, ext in TOP_LEVEL_MONOLITH_DIRS:
+        if rel.startswith(prefix) and rel.endswith(ext):
+            remainder = rel[len(prefix) :]
+            if "/" not in remainder:
+                return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Checks 2 & 4 (diff mode): Anti-LOC-Gaming + Security/UI Tripwires
 # ---------------------------------------------------------------------------
@@ -1260,9 +1324,26 @@ def check_diff_text(
         APPROVED_TEST_MOVE_MARKER in diff_text
         or APPROVED_TEST_MOVE_MARKER in commit_messages
     )
+    approved_god_file_growth = (
+        APPROVED_GOD_FILE_GROWTH_MARKER in diff_text
+        or APPROVED_GOD_FILE_GROWTH_MARKER in commit_messages
+    )
 
     hunks = parse_unified_diff(diff_text)
+    new_files_in_diff: set[str] = set()
+    prev_minus_dev_null = False
+    for raw_line in diff_text.splitlines():
+        if raw_line == "--- /dev/null":
+            prev_minus_dev_null = True
+        elif raw_line.startswith("+++ b/"):
+            if prev_minus_dev_null:
+                new_files_in_diff.add(raw_line[6:].strip())
+            prev_minus_dev_null = False
+        elif raw_line.startswith("diff --git "):
+            prev_minus_dev_null = False
+
     cfg_test_delta: dict[str, tuple[int, int, int]] = {}  # file -> (removed, added, first_removed_ln)
+    file_line_delta: dict[str, tuple[int, int, int]] = {}  # file -> (added, removed, first_added_ln)
     rust_cfg_test_cache: dict[str, set[int]] = {}
 
     def get_rust_cfg_test_lines(rel: str) -> set[int]:
@@ -1279,6 +1360,9 @@ def check_diff_text(
         rel = hunk.file
         hunk_all_lines = sorted(hunk.added + hunk.context, key=lambda pair: pair[0])
         hunk_line_map = dict(hunk_all_lines)
+        prev_add, prev_rem, prev_first = file_line_delta.get(rel, (0, 0, 0))
+        first_ln = prev_first if prev_first > 0 else (hunk.added[0][0] if hunk.added else 1)
+        file_line_delta[rel] = (prev_add + len(hunk.added), prev_rem + len(hunk.removed), first_ln)
 
         # Track #[cfg(test)] removals in production Rust files
         if rel.endswith(".rs") and not _is_rust_test_file(rel):
@@ -1509,6 +1593,50 @@ def check_diff_text(
                     )
                 )
 
+    # Emit god-file net-growth and new top-level monolith violations
+    if not approved_god_file_growth:
+        for rel, (add_c, rem_c, first_ln) in sorted(file_line_delta.items()):
+            net = add_c - rem_c
+            if rel in GOD_FILE_LINE_CEILINGS and net > MAX_GOD_FILE_NET_DIFF_LINES:
+                violations.append(
+                    GuardViolation(
+                        check="god-file-guard",
+                        severity="P1",
+                        file=rel,
+                        line=first_ln,
+                        issue=(
+                            f"Added +{net} net lines (+{add_c}/-{rem_c}) to monitored god file `{rel}` "
+                            f"(diff limit: +{MAX_GOD_FILE_NET_DIFF_LINES} net lines)."
+                        ),
+                        fix=(
+                            "Place new handlers/commands/views in a focused submodule file and wire a thin route, "
+                            "or include `# APPROVED_GOD_FILE_GROWTH: <reason>` if genuinely required."
+                        ),
+                    )
+                )
+            elif (
+                rel in new_files_in_diff
+                and _is_top_level_monolith_target(rel)
+                and add_c > MAX_NEW_TOP_LEVEL_FILE_LINES
+            ):
+                violations.append(
+                    GuardViolation(
+                        check="god-file-guard",
+                        severity="P1",
+                        file=rel,
+                        line=first_ln,
+                        issue=(
+                            f"Created new top-level monolithic file `{rel}` ({add_c:,} lines > "
+                            f"{MAX_NEW_TOP_LEVEL_FILE_LINES:,}-line limit)."
+                        ),
+                        fix=(
+                            "Split new features into modular files inside a feature subdirectory "
+                            "(e.g. `app/Sources/RegentsCloak/<Feature>/`, `core/crates/cloak-ffi/src/<domain>/`, "
+                            "or `windows/src-tauri/src/<domain>/`)."
+                        ),
+                    )
+                )
+
     return violations
 
 
@@ -1557,6 +1685,7 @@ def run_all_checks(
     violations.extend(check_public_copy(root, files))
     violations.extend(check_metadata_parity(root, files))
     violations.extend(check_rust_allow_ratchet(root, files))
+    violations.extend(check_god_file_ceilings(root))
 
     if diff_text is not None:
         violations.extend(
