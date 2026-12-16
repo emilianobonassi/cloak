@@ -636,7 +636,18 @@ impl WorkspaceWindow {
         f: impl FnOnce(&mut PersistedSettings),
     ) -> bool {
         let db = self.service.db_path();
+        let prev_save = SettingsGlobal::ensure(&self.window_id, &db, cx)
+            .1
+            .save_chat_history;
         let ok = SettingsGlobal::mutate_prefs(&self.window_id, &db, cx, f);
+        if ok {
+            let new_save = SettingsGlobal::ensure(&self.window_id, &db, cx)
+                .1
+                .save_chat_history;
+            if new_save != prev_save {
+                let _ = self.service.workspace_set_default_save_history(new_save);
+            }
+        }
         cx.notify();
         ok
     }
@@ -655,7 +666,18 @@ impl WorkspaceWindow {
         f: impl FnOnce(&mut SettingsUiState, &mut PersistedSettings) -> (R, bool),
     ) -> (R, bool) {
         let db = self.service.db_path();
+        let prev_save = SettingsGlobal::ensure(&self.window_id, &db, cx)
+            .1
+            .save_chat_history;
         let out = SettingsGlobal::mutate_both_checked(&self.window_id, &db, cx, f);
+        if out.1 {
+            let new_save = SettingsGlobal::ensure(&self.window_id, &db, cx)
+                .1
+                .save_chat_history;
+            if new_save != prev_save {
+                let _ = self.service.workspace_set_default_save_history(new_save);
+            }
+        }
         cx.notify();
         out
     }

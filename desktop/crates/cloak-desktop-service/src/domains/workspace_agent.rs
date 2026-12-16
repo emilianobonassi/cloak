@@ -766,6 +766,8 @@ struct PersistedTurnEvent {
     assistant_message: WorkspaceMessage,
     receipt: Option<TurnReceipt>,
     estimated_cost_micros: u64,
+    #[serde(default)]
+    draft: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -842,12 +844,22 @@ pub(crate) fn reconstruct_thread_from_records(
             GateRecordKind::Event => {
                 if let Ok(ev) = serde_json::from_str::<PersistedTurnEvent>(&rec.payload_json) {
                     ev.meta.apply_to(&mut t);
+                    let user_content = ev.user_message.content.clone();
                     t.push_message(ev.user_message);
                     t.push_message(ev.assistant_message);
                     if let Some(rcpt) = ev.receipt {
                         t.turn_receipts.push(rcpt);
                     }
                     t.estimated_cost_micros = ev.estimated_cost_micros;
+                    match ev.draft {
+                        Some(d) => t.draft = d,
+                        None if !t.draft.trim().is_empty()
+                            && t.draft.trim() == user_content.trim() =>
+                        {
+                            t.draft.clear();
+                        }
+                        None => {}
+                    }
                     hydrated = true;
                 }
             }
@@ -934,6 +946,7 @@ struct ComputedLocalModelsCache {
     picker: Arc<[LocalPickerModel]>,
     missing: bool,
     guidance: MissingModelRecommendation,
+    effective_imported: BTreeMap<String, PathBuf>,
 }
 
 fn capture_local_models_inputs(g: &ServiceInner) -> LocalModelsRefreshInputs {
@@ -992,6 +1005,7 @@ fn compute_local_models_cache_off_lock(inp: &LocalModelsRefreshInputs) -> Comput
         picker,
         missing,
         guidance,
+        effective_imported,
     }
 }
 
@@ -1002,6 +1016,16 @@ fn apply_local_models_cache_locked(
 ) -> bool {
     if wa.local_models_refresh_gen != expected_gen {
         return false;
+    }
+    let views_root = wa.workspace_root.join("model-share/runtime-views");
+    wa.imported_local_models
+        .retain(|k, p| !p.starts_with(&views_root) || computed.effective_imported.contains_key(k));
+    for (k, p) in &computed.effective_imported {
+        if p.starts_with(&views_root) {
+            wa.imported_local_models
+                .entry(k.clone())
+                .or_insert_with(|| p.clone());
+        }
     }
     let changed = wa.cached_local_models != computed.picker
         || wa.cached_missing_local_model != computed.missing
@@ -1028,6 +1052,14 @@ pub(crate) fn refresh_local_models_from_weak(inner: &Weak<Mutex<ServiceInner>>) 
     if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
         broadcast_workspace_update(&mut g, None);
     }
+}
+
+fn read_persisted_save_chat_history(workspace_root: &Path) -> Option<bool> {
+    let raw = std::fs::read_to_string(workspace_root.join("settings-prefs.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("saveChatHistory")
+        .or_else(|| val.get("save_chat_history"))
+        .and_then(serde_json::Value::as_bool)
 }
 
 impl WorkspaceAgentState {
@@ -1077,18 +1109,22 @@ impl WorkspaceAgentState {
             }
         }
 
+        let initial_save = read_persisted_save_chat_history(&workspace_root)
+            .or_else(|| gate_store.legacy_chat_saving())
+            .unwrap_or(false);
+
         let active_id = if let Some(first) = threads.first() {
             first.id.clone()
         } else {
             let initial = new_empty_thread(
                 "New conversation",
                 ChatMode::Ask,
-                true,
+                initial_save,
                 None,
                 default_local.clone(),
             );
             let id = initial.id.clone();
-            let _ = gate_store.ensure_session(&id, GateSessionRetention::SavedEncrypted);
+            let _ = gate_store.ensure_session(&id, retention_for(initial_save));
             threads.push(Arc::new(initial));
             id
         };
@@ -1109,13 +1145,14 @@ impl WorkspaceAgentState {
                         })
                 })
                 .unwrap_or("");
-            WorkerLaunchContract::for_project_agent(route, model, true)
+            let active_saved = active.map(|t| t.saved).unwrap_or(initial_save);
+            WorkerLaunchContract::for_project_agent(route, model, active_saved)
         };
         let initial_disk_bytes = probe_available_disk_bytes(&workspace_root);
         let cached_missing_model_guidance =
             MissingModelRecommendation::tested_default(initial_disk_bytes);
         Self {
-            save_history_enabled: true,
+            save_history_enabled: initial_save,
             active_thread_id: active_id,
             previous_active_thread_id: None,
             threads,
@@ -1588,6 +1625,7 @@ impl WorkspaceAgentState {
             assistant_message: asst_msg,
             receipt,
             estimated_cost_micros: t.estimated_cost_micros,
+            draft: Some(t.draft.clone()),
         }) else {
             return;
         };
@@ -2573,6 +2611,16 @@ impl DesktopService {
         } else if g.workspace_agent.active_thread_id == thread_id {
             g.workspace_agent.active_thread_id = g.workspace_agent.threads[0].id.clone();
         }
+        g.workspace_agent.sync_worker_contract_for_active();
+        broadcast_workspace_update(&mut g, None);
+        g.workspace_agent.snapshot(g.meta.policy_epoch)
+    }
+
+    /// Updates ONLY the default `save_history_enabled` preference for future chats without
+    /// altering or deleting any existing saved chat (including the currently active chat).
+    pub fn workspace_set_default_save_history(&self, enabled: bool) -> WorkspaceAgentSnapshot {
+        let mut g = self.inner.lock().expect("service lock");
+        g.workspace_agent.save_history_enabled = enabled;
         g.workspace_agent.sync_worker_contract_for_active();
         broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)

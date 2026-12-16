@@ -198,7 +198,7 @@ if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   STAGED_HELPERS+=("cloak-agent" "cloak-share-worker")
 fi
 
-# Optional prebuilt Apple Speech helper (`cloak-dictate`) when staged locally.
+# Build or stage the native macOS Apple Speech dictation helper (`cloak-dictate`).
 DICTATE_CANDIDATE=""
 if [ -n "${CLOAK_DICTATION_BIN:-}" ]; then
   if [ ! -f "$CLOAK_DICTATION_BIN" ]; then
@@ -206,6 +206,11 @@ if [ -n "${CLOAK_DICTATION_BIN:-}" ]; then
     exit 1
   fi
   DICTATE_CANDIDATE="$CLOAK_DICTATION_BIN"
+elif [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-dictate/build.sh" ]; then
+  echo ">>> Building macOS on-device dictation helper (cloak-dictate)..."
+  DICTATE_BUILT="$STAGE_ROOT/cloak-dictate"
+  "$ROOT/desktop/helpers/macos-dictate/build.sh" "$DICTATE_BUILT"
+  DICTATE_CANDIDATE="$DICTATE_BUILT"
 else
   for cand in "${BIN_DIR}/cloak-dictate" "$ROOT/desktop/build/cloak-dictate"; do
     if [ -f "$cand" ]; then

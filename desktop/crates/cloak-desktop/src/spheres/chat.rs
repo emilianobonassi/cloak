@@ -1651,11 +1651,15 @@ fn render_unified_composer(
                                 .disabled(!dict_avail && !is_chat_dictating)
                                 .tooltip(tip)
                                 .label(lbl)
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     if is_chat_dictating {
-                                        let _ = svc.voice_stop_dictation();
+                                        let final_draft = svc.voice_stop_dictation();
+                                        inp_d.update(cx, |i, cx| {
+                                            i.set_value(final_draft.clone(), window, cx);
+                                        });
                                         ui_d.update(cx, |u, cx| {
                                             u.dictation_generation = None;
+                                            u.last_synced_dictated_draft = final_draft;
                                             u.bump_gen_and_toast(
                                                 "Stopped on-device dictation. Draft preserved.",
                                             );
@@ -1826,6 +1830,7 @@ fn render_unified_composer(
             let svc_stop = service.clone();
             let par_stop = parent.clone();
             let ui_stop = ui.clone();
+            let inp_stop = chat_input.clone();
             let svc_cancel = service.clone();
             let par_cancel = parent.clone();
             let ui_cancel = ui.clone();
@@ -1866,10 +1871,18 @@ fn render_unified_composer(
                                     .xsmall()
                                     .primary()
                                     .label("Stop")
-                                    .on_click(move |_, _, cx| {
-                                        let _ = svc_stop.voice_stop_dictation();
+                                    .on_click(move |_, window, cx| {
+                                        let final_draft = svc_stop.voice_stop_dictation();
+                                        if is_chat_dictating {
+                                            inp_stop.update(cx, |i, cx| {
+                                                i.set_value(final_draft.clone(), window, cx);
+                                            });
+                                        }
                                         ui_stop.update(cx, |u, cx| {
                                             u.dictation_generation = None;
+                                            if is_chat_dictating {
+                                                u.last_synced_dictated_draft = final_draft;
+                                            }
                                             u.bump_gen_and_toast(
                                                 "Dictation stopped; draft preserved.",
                                             );
