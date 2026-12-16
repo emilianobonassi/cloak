@@ -4,6 +4,7 @@
 //! and writable filesystem locations on every desktop OS.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -65,6 +66,7 @@ pub struct ConfinedWorkerProcess {
 }
 
 enum WorkerKiller {
+    #[cfg(not(windows))]
     Tokio(tokio::process::Child),
     #[cfg(windows)]
     WinAppContainer(cloak_win_sandbox::ConfinedWinChild),
@@ -73,6 +75,7 @@ enum WorkerKiller {
 impl ConfinedWorkerProcess {
     pub async fn wait_with_timeout(&mut self, timeout: Duration) -> Result<bool, AgentClientError> {
         match &mut self.killer {
+            #[cfg(not(windows))]
             WorkerKiller::Tokio(child) => match tokio::time::timeout(timeout, child.wait()).await {
                 Ok(Ok(_)) => Ok(true),
                 Ok(Err(e)) => Err(AgentClientError::WorkerFailed(e.to_string())),
@@ -88,6 +91,7 @@ impl ConfinedWorkerProcess {
 
     pub async fn force_kill(&mut self) -> Result<(), AgentClientError> {
         match &mut self.killer {
+            #[cfg(not(windows))]
             WorkerKiller::Tokio(child) => {
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -246,7 +250,7 @@ pub fn spawn_confined_worker(
     {
         use cloak_win_sandbox::{
             AppContainerProfileId, AppContainerSpawnSpec, NetworkCapabilityPolicy, StdioPolicy,
-            spawn_confined,
+            spawn_in_appcontainer,
         };
         let parent = canonical.parent().ok_or_else(|| {
             AgentClientError::ConfinementFailed("Worker binary has no parent directory.".into())
@@ -269,7 +273,7 @@ pub fn spawn_confined_worker(
             max_job_memory_bytes: Some(512 * 1024 * 1024),
             allow_dynamic_code: false,
         };
-        let mut child = spawn_confined(&spec).map_err(|e| {
+        let mut child = spawn_in_appcontainer(&spec).map_err(|e| {
             AgentClientError::ConfinementFailed(format!(
                 "Windows AppContainer confinement refused startup: {e}"
             ))
