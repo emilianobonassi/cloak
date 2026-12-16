@@ -74,7 +74,7 @@ for prev in "$out"/Regents-Cloak-*-*.dmg; do
 	[ -f "$prev" ] && ln -f "$prev" "$history/$(basename "$prev")"
 done
 rm -rf "$out" "$work"
-mkdir -p "$out" "$work/volume" "$work/appcast"
+mkdir -p "$out" "$work/appcast"
 
 # Sends a file to Apple's notary service and waits for its answer. Stops
 # unless that is Accepted, printing Apple's log of why. Accepts an optional
@@ -147,22 +147,29 @@ python3 -c 'import json,os,sys; m=json.load(open(sys.argv[1])); d=sys.argv[2]; r
 # A writable image first, mounted where Finder does not show it: the
 # window's layout names its picture by an alias that is only right when
 # made on the volume itself. Then the compressed, read-only image from it.
-diskutil image create blank --size "$(($(du -sm "$app" | cut -f1) + 60))m" --volumeName Cloak --fs APFS "$work/image.dmg"
-diskutil image attach --nobrowse --mountPoint "$work/volume" "$work/image.dmg"
-trap 'diskutil eject "$work/volume"' EXIT
-ditto "$app" "$work/volume/Cloak.app"
-ln -s /Applications "$work/volume/Applications"
-mkdir "$work/volume/.background"
-cp app/install-window.tiff "$work/volume/.background/"
-cp app/AppIcon.icns "$work/volume/.VolumeIcon.icns"
+# Stage the blank APFS image and mountpoint outside ~/Documents so macOS
+# iCloud/FileProvider monitors cannot deadlock open() on the mounted volume.
+dmg_tmp_root="${TMPDIR:-/tmp}"
+dmg_stage=$(mktemp -d "${dmg_tmp_root%/}/cloak-dmg.XXXXXX")
+dmg_vol="$dmg_stage/volume"
+mkdir -p "$dmg_vol"
+trap 'diskutil eject "$dmg_vol" >/dev/null 2>&1 || true; rm -rf "$dmg_stage"' EXIT
+diskutil image create blank --size "$(($(du -sm "$app" | cut -f1) + 60))m" --volumeName Cloak --fs APFS "$dmg_stage/image.dmg"
+diskutil image attach --nobrowse --mountPoint "$dmg_vol" "$dmg_stage/image.dmg"
+ditto "$app" "$dmg_vol/Cloak.app"
+ln -s /Applications "$dmg_vol/Applications"
+mkdir "$dmg_vol/.background"
+cp app/install-window.tiff "$dmg_vol/.background/"
+cp app/AppIcon.icns "$dmg_vol/.VolumeIcon.icns"
 # Set kHasCustomIcon (0x0400) in com.apple.FinderInfo directly via xattr;
 # deprecated Carbon SetFile (-a C) can deadlock in __setattrlist on macOS APFS DMGs.
-xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$work/volume"
-PYTHONDONTWRITEBYTECODE=1 uv run app/install-window.py "$work/volume"
-trap - EXIT
-diskutil eject "$work/volume"
+xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$dmg_vol"
+PYTHONDONTWRITEBYTECODE=1 uv run app/install-window.py "$dmg_vol"
+diskutil eject "$dmg_vol"
 dmg="$out/Regents-Cloak-$tag.dmg"
-diskutil image create from --format UDZO "$work/image.dmg" "$dmg"
+diskutil image create from --format UDZO "$dmg_stage/image.dmg" "$dmg"
+trap - EXIT
+rm -rf "$dmg_stage"
 codesign -s "$identity" --timestamp "$dmg"
 notarize "$dmg"
 xcrun stapler staple "$dmg"
