@@ -195,7 +195,7 @@ test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and valid
 
   // Extract real handleAddHoldout validation directly from LocalWorkView.tsx.
   const holdStart = src.indexOf("const handleAddHoldout = () => {");
-  const holdEnd = src.indexOf("const toWireHoldout =");
+  const holdEnd = src.indexOf("const activeNetName =", holdStart);
   const holdFnBody = stripBlock(src.slice(holdStart, holdEnd));
   const runHoldout = (kind, expVal, maxVal) => {
     let err = null;

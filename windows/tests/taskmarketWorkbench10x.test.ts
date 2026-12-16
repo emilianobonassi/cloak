@@ -33,6 +33,17 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const readRel = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const TASKMARKET_MODULE_FILES = [
+  "src/components/TaskmarketWorkbench.tsx",
+  "src/components/taskmarket/helpers.ts",
+  "src/components/taskmarket/primitives.tsx",
+  "src/components/taskmarket/ExploreTab.tsx",
+  "src/components/taskmarket/WorkAndRequestTabs.tsx",
+  "src/components/taskmarket/Modals.tsx",
+  "src/components/taskmarket/TapAndBountyUI.tsx",
+  "src/components/taskmarket/videoToGif.ts",
+] as const;
+const readTaskmarketSuite = () => TASKMARKET_MODULE_FILES.map(readRel).join("\n");
 
 test("Taskmarket 10x mode filtering and sorting covers all 6 modes cleanly", () => {
   assert.deepEqual(TASKMARKET_MODES, ["all", "claim", "bounty", "auction", "pitch", "benchmark", "campaign"]);
@@ -127,7 +138,7 @@ test("Taskmarket 10x Break-UI fixtures cover demo, worst, empty, one, and 1,000 
   }
 
   for (const rel of [
-    "src/components/TaskmarketWorkbench.tsx",
+    ...TASKMARKET_MODULE_FILES,
     "src/components/SendToPrivateModal.tsx",
     "src/views/LocalWorkView.tsx",
     "tests/dev-fixtures/taskmarketBreakUiFixtures.ts",
@@ -254,7 +265,7 @@ test("Taskmarket 10x tracked watcher IDs, commitment closures, pending approvals
 });
 
 test("Taskmarket 10x audit hardening invariants stay wired in TaskmarketWorkbench and SendToPrivateModal", () => {
-  const wb = readRel("src/components/TaskmarketWorkbench.tsx");
+  const wb = readTaskmarketSuite();
   const sendModal = readRel("src/components/SendToPrivateModal.tsx");
 
   // P0 #1: Offline Session enforcement in refresh deps, canBrowse, and background watcher.
@@ -280,9 +291,9 @@ test("Taskmarket 10x audit hardening invariants stay wired in TaskmarketWorkbenc
   assert.match(wb, /"fetch_artifact_preview",\s*\{[\s\S]*?expectedSha256/);
   assert.match(wb, /const handleSubmissionDecision = async[\s\S]*?await prepareAndReview[\s\S]*?if \(prepared\)[\s\S]*?subsSeq\.invalidate\(\);[\s\S]*?resetPreview\(\);[\s\S]*?setSubs\(null\);/);
 
-  // P1 #9: Auto-select only when selectedTaskId === null; chain switch clears selection & detail.
+  // P1 #9: Auto-select only when selectedTaskId === null; chain switch clears selection & detail unless retaining pasted task.
   assert.match(wb, /if \(!selectedLink && selectedTaskId === null && unifiedFeedTasks\.length > 0\)/);
-  assert.match(wb, /if \(chainChanged\) \{[\s\S]*?setSelectedTaskId\(null\);[\s\S]*?setSelectedLink\(null\);[\s\S]*?setMobileShowDetail\(false\);/);
+  assert.match(wb, /if \(chainChanged\) \{[\s\S]*?retainTaskIdRef\.current[\s\S]*?setSelectedTaskId\(null\);[\s\S]*?setSelectedLink\(null\);[\s\S]*?setMobileShowDetail\(false\);/);
 
   // P1 #10: Background watcher uses usePolling (no raw setInterval) and sequences syncSnap with snapshotSeq.
   assert.doesNotMatch(wb, /window\.setInterval\(/);
@@ -303,7 +314,7 @@ test("Taskmarket 10x audit hardening invariants stay wired in TaskmarketWorkbenc
 });
 
 test("Taskmarket 10x zero-pill design discipline: TaskmarketWorkbench and LocalWorkView import and render zero StatusPills", () => {
-  const wb = readRel("src/components/TaskmarketWorkbench.tsx");
+  const wb = readTaskmarketSuite();
   const localWork = readRel("src/views/LocalWorkView.tsx");
   assert.doesNotMatch(wb, /\bStatusPill\b/, "TaskmarketWorkbench.tsx must neither import nor render StatusPill");
   assert.doesNotMatch(localWork, /\bStatusPill\b/, "LocalWorkView.tsx must neither import nor render StatusPill");
@@ -373,7 +384,7 @@ test("Taskmarket 10x P0/P1 pure state-machine helpers: private unlock, claimable
 });
 
 test("Taskmarket 10x P0/P1/P2 UI wiring invariants across Workbench, SendToPrivateModal, LocalWorkView, and App", () => {
-  const wb = readRel("src/components/TaskmarketWorkbench.tsx");
+  const wb = readTaskmarketSuite();
   const sendModal = readRel("src/components/SendToPrivateModal.tsx");
   const localWork = readRel("src/views/LocalWorkView.tsx");
   const appTsx = readRel("src/App.tsx");
@@ -387,8 +398,9 @@ test("Taskmarket 10x P0/P1/P2 UI wiring invariants across Workbench, SendToPriva
   assert.doesNotMatch(wb, /if \(cfg && !cfg\.enabled\) \{[^}]*update_config",\s*\{\s*enabled:\s*true\s*\}/);
   assert.match(wb, /effectiveLegal && !effectiveLegal\.accepted && effectiveLegal\.enforcementEnabled && effectiveLegal\.acceptanceAvailable/);
   assert.match(wb, /data-testid="cloak-tm-tour-network-selector"/);
-  assert.match(wb, /data-testid="cloak-tm-tour-legal-check"/);
-  assert.match(wb, /id="cloak-tm-tour-legal-accept"/);
+  assert.match(wb, /checkTestId="cloak-tm-tour-legal-check"/);
+  assert.match(wb, /acceptBtnId="cloak-tm-tour-legal-accept"/);
+  assert.match(wb, /data-testid=\{checkTestId\}/);
   assert.match(wb, /Preview draft — signing not required yet/);
 
   // P1-F8: Evaluator tasks replace direct Pay This Worker with automatic evaluator settlement notice + Appeal Verdict.
@@ -428,7 +440,7 @@ test("Taskmarket 10x P0/P1/P2 UI wiring invariants across Workbench, SendToPriva
 });
 
 test("Taskmarket 10x native virtualized scrolling replaces all ShowMoreFooter pagination with >5 inline filters", () => {
-  const wb = readRel("src/components/TaskmarketWorkbench.tsx");
+  const wb = readTaskmarketSuite();
 
   // Zero ShowMoreFooter imports/usages and zero legacy pagination limit states.
   assert.doesNotMatch(wb, /\bShowMoreFooter\b/, "TaskmarketWorkbench.tsx must neither import nor render ShowMoreFooter");
@@ -537,4 +549,20 @@ test("Watchdog #2 P1-4: TaskmarketWorkbench boot effect guards async writes and 
   );
   assert.match(boot, /return \(\) => \{\s*cancelled = true;\s*\};/);
   assert.doesNotMatch(wb, /detectCodingTools\(\)\.then\(setDetectedTools/);
+});
+
+test("Taskmarket TAP verification, cross-chain link retention, Public Gallery, and Bounty Entry GIF Composer invariants", () => {
+  const suite = readTaskmarketSuite();
+  assert.match(suite, /data-testid="cloak-tm-tap-card"/);
+  assert.match(suite, /data-testid="cloak-tm-bounty-composer"/);
+  assert.match(suite, /retainTaskIdRef/);
+  assert.match(suite, /ENROL_TAP_KEY/);
+  assert.match(suite, /POLL_TAP_ENROLMENT/);
+  assert.match(suite, /Public Competition Gallery/);
+  assert.match(suite, /resolvePreviewArtifactId/);
+  assert.match(suite, /convertVideoFileToMemeGif/);
+  assert.match(suite, /stage_inline_artifact/);
+  assert.match(suite, /taskRequiresTap/);
+  assert.match(suite, /submitRequiresPayment/);
+  assert.doesNotMatch(suite, /window\.setInterval\(/);
 });
