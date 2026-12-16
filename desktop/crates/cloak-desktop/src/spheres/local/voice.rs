@@ -971,6 +971,7 @@ impl WorkspaceWindow {
         };
 
         let tr_for_start = transcript_inp.clone();
+        let tr_for_stop = transcript_inp.clone();
         let tr_for_cancel = transcript_inp.clone();
         let controls = row_wrap()
             .flex_shrink_0()
@@ -980,10 +981,17 @@ impl WorkspaceWindow {
                     "voice-dictation-stop",
                     "Stop",
                     Btn::Primary,
-                    cx.listener(|this, _, _, cx| {
-                        let _ = this.service.voice_stop_dictation();
-                        voice_ui_entity(&this.window_id, cx)
-                            .update(cx, |st, _| st.note_dictation_gen = None);
+                    cx.listener(move |this, _, window, cx| {
+                        let final_draft = this.service.voice_stop_dictation();
+                        if is_note_owned && let Some(tr) = &tr_for_stop {
+                            tr.update(cx, |i, cx| i.set_value(final_draft.clone(), window, cx));
+                        }
+                        voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
+                            if is_note_owned {
+                                st.last_synced_note_draft = final_draft.clone();
+                            }
+                            st.note_dictation_gen = None;
+                        });
                         this.set_local_status_notice("On-device dictation stopped.".into(), cx);
                     }),
                 ))
@@ -1503,11 +1511,18 @@ impl WorkspaceWindow {
                             Btn::Ghost
                         },
                         !snap.live_mic_available && !is_note_dictating,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             if is_note_dictating {
-                                let _ = this.service.voice_stop_dictation();
-                                voice_ui_entity(&this.window_id, cx)
-                                    .update(cx, |st, _| st.note_dictation_gen = None);
+                                let final_draft = this.service.voice_stop_dictation();
+                                if let Some(tr) = &tr_for_dictate {
+                                    tr.update(cx, |i, cx| {
+                                        i.set_value(final_draft.clone(), window, cx);
+                                    });
+                                }
+                                voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
+                                    st.last_synced_note_draft = final_draft.clone();
+                                    st.note_dictation_gen = None;
+                                });
                                 this.set_local_status_notice(
                                     "Stopped note dictation; transcript preserved.".into(),
                                     cx,

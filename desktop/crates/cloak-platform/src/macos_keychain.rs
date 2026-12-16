@@ -10,10 +10,12 @@ use thiserror::Error;
 /// Exact Apple `OSStatus` error codes from `<Security/SecBase.h>`.
 pub const ERR_SEC_SUCCESS: i32 = 0;
 pub const ERR_SEC_USER_CANCELED: i32 = -128;
+pub const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
 pub const ERR_SEC_AUTH_FAILED: i32 = -25293;
 pub const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
 pub const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 pub const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+pub const ERR_SEC_DECODE: i32 = -26275;
 pub const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -28,6 +30,8 @@ pub enum DataProtectionKeychainError {
         "macOS Data Protection Keychain entitlement is unavailable for this build (OSStatus {status})"
     )]
     EntitlementUnavailable { status: i32 },
+    #[error("macOS Data Protection Keychain is unavailable in this session (OSStatus {status})")]
+    KeychainUnavailable { status: i32 },
     #[error("macOS Keychain authorization was cancelled (OSStatus {status})")]
     AuthCanceled { status: i32 },
     #[error("invalid keychain query input: {0}")]
@@ -45,7 +49,10 @@ pub fn classify_os_status(status: i32) -> DataProtectionKeychainError {
         ERR_SEC_MISSING_ENTITLEMENT => {
             DataProtectionKeychainError::EntitlementUnavailable { status }
         }
-        ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_FAILED | ERR_SEC_NO_SUCH_KEYCHAIN => {
+        ERR_SEC_NOT_AVAILABLE | ERR_SEC_NO_SUCH_KEYCHAIN => {
+            DataProtectionKeychainError::KeychainUnavailable { status }
+        }
+        ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_FAILED => {
             DataProtectionKeychainError::Locked { status }
         }
         ERR_SEC_USER_CANCELED => DataProtectionKeychainError::AuthCanceled { status },
@@ -95,7 +102,7 @@ pub fn read_generic_password_data_protection(
 
 #[cfg(target_os = "macos")]
 mod macos_ffi {
-    use super::{DataProtectionKeychainError, ERR_SEC_SUCCESS, classify_os_status};
+    use super::{DataProtectionKeychainError, ERR_SEC_DECODE, ERR_SEC_SUCCESS, classify_os_status};
     use std::ffi::c_void;
     use std::ptr;
 
@@ -289,18 +296,27 @@ mod macos_ffi {
         let Some(data_ref) = result else {
             return Err(DataProtectionKeychainError::NotFound);
         };
+        extract_cf_data_bytes(&data_ref)
+    }
 
+    fn extract_cf_data_bytes(
+        data_ref: &OwnedCFRef,
+    ) -> Result<Vec<u8>, DataProtectionKeychainError> {
         // SAFETY: `data_ref` is a valid non-null CFTypeRef returned by `SecItemCopyMatching`.
         // Verify runtime CoreFoundation type ID equals `CFData` before accessing byte buffer.
         let is_data = unsafe { CFGetTypeID(data_ref.as_ptr()) == CFDataGetTypeID() };
         if !is_data {
-            return Err(DataProtectionKeychainError::OsStatus { status: -26275 });
+            return Err(DataProtectionKeychainError::OsStatus {
+                status: ERR_SEC_DECODE,
+            });
         }
 
         // SAFETY: `data_ref` has been verified as a valid `CFDataRef`.
         let len = unsafe { CFDataGetLength(data_ref.as_ptr()) };
         if len < 0 {
-            return Err(DataProtectionKeychainError::OsStatus { status: -26275 });
+            return Err(DataProtectionKeychainError::OsStatus {
+                status: ERR_SEC_DECODE,
+            });
         }
         if len == 0 {
             return Ok(Vec::new());
@@ -310,7 +326,9 @@ mod macos_ffi {
         // pointer valid for `len` bytes while `data_ref` remains alive.
         let byte_ptr = unsafe { CFDataGetBytePtr(data_ref.as_ptr()) };
         if byte_ptr.is_null() {
-            return Err(DataProtectionKeychainError::OsStatus { status: -26275 });
+            return Err(DataProtectionKeychainError::OsStatus {
+                status: ERR_SEC_DECODE,
+            });
         }
         let bytes = unsafe { std::slice::from_raw_parts(byte_ptr, len as usize) }.to_vec();
         Ok(bytes)

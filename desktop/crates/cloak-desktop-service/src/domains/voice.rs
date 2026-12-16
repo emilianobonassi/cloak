@@ -36,7 +36,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use unicode_normalization::UnicodeNormalization;
@@ -73,6 +73,8 @@ const MAX_TRANSCRIPT_BYTES: usize = 128_000;
 const MAX_TITLE_CHARS: usize = 256;
 const WAV_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(240);
 const SYNTH_TIMEOUT: Duration = Duration::from_secs(120);
+const DICTATION_STOP_GRACE: Duration = Duration::from_millis(350);
+const MAX_CHUNK_DURATION_SECS: f32 = 60.0;
 
 const NO_LOCAL_MODEL_MSG: &str =
     "Download or start a local model on 127.0.0.1 to summarize offline.";
@@ -254,11 +256,7 @@ impl SpeechOutputCapability {
         let engine_label = if explicit_supertonic_override_bin().is_some() {
             "Supertonic 3 (CLOAK_SUPERTONIC_BIN override · offline · 60s idle unload)"
         } else {
-            match os {
-                "macos" => "Supertonic 3 ONNX (in-process · Apple Silicon · 60s idle unload)",
-                "windows" => "Supertonic 3 ONNX (in-process · DirectML / CPU · 60s idle unload)",
-                _ => "Supertonic 3 ONNX (in-process · CPU · offline · 60s idle unload)",
-            }
+            "Supertonic 3 ONNX (in-process · CPU · offline · 60s idle unload)"
         };
         let audio_backend = detect_audio_playback_backend(os);
         let synthesis_runtime_ready = true;
@@ -701,6 +699,7 @@ struct PlaybackRuntime {
 struct DictationRuntime {
     state: DictationState,
     dictation_gen: u64,
+    stopping: bool,
     original_prefix: String,
     prefix_text: String,
     finalized_text: String,
@@ -719,6 +718,7 @@ struct VoiceDomainManager {
     engine: Mutex<Option<LoadedSupertonicEngine>>,
     playback: Mutex<PlaybackRuntime>,
     dictation: Mutex<DictationRuntime>,
+    dictation_stream_done: Arc<(Mutex<u64>, Condvar)>,
     download_gate: Arc<tokio::sync::Mutex<()>>,
     notes_revision: AtomicU64,
 }
@@ -760,6 +760,7 @@ impl VoiceDomainManager {
             dictation: Mutex::new(DictationRuntime {
                 state: DictationState::Idle,
                 dictation_gen: 1,
+                stopping: false,
                 original_prefix: String::new(),
                 prefix_text: String::new(),
                 finalized_text: String::new(),
@@ -770,6 +771,7 @@ impl VoiceDomainManager {
                 child_job: None,
                 task_abort: None,
             }),
+            dictation_stream_done: Arc::new((Mutex::new(0), Condvar::new())),
             download_gate: Arc::new(tokio::sync::Mutex::new(())),
             notes_revision: AtomicU64::new(1),
         }
@@ -820,6 +822,7 @@ impl VoiceDomainManager {
 
     fn cancel_active_dictation_locked(dc: &mut DictationRuntime) {
         dc.dictation_gen = dc.dictation_gen.saturating_add(1);
+        dc.stopping = false;
         drop(dc.child_stdin.take());
         if let Some(abort) = dc.task_abort.take() {
             abort.abort();
@@ -831,6 +834,15 @@ impl VoiceDomainManager {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn mark_dictation_stream_done(&self, finished_gen: u64) {
+        let (lock, cvar) = &*self.dictation_stream_done;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if finished_gen > *done {
+            *done = finished_gen;
+        }
+        cvar.notify_all();
     }
 }
 
@@ -958,6 +970,24 @@ fn detect_audio_playback_backend(os: &str) -> Option<String> {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn explicit_supertonic_override_bin() -> Option<PathBuf> {
     let env_bin = std::env::var("CLOAK_SUPERTONIC_BIN").ok()?;
     let trimmed = env_bin.trim();
@@ -965,7 +995,7 @@ fn explicit_supertonic_override_bin() -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(trimmed);
-    path.is_file().then_some(path)
+    is_executable_file(&path).then_some(path)
 }
 
 /// Returns ordered bundle-relative candidate locations for a companion helper binary alongside
@@ -998,7 +1028,7 @@ pub fn locate_dictation_helper_from(
         let trimmed = env_bin.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if is_executable_file(&p) {
                 return Some(p);
             }
         }
@@ -1010,14 +1040,14 @@ pub fn locate_dictation_helper_from(
     };
     if let Some(dir) = data_dir {
         let in_data = dir.join("bin").join(bin_name);
-        if in_data.is_file() {
+        if is_executable_file(&in_data) {
             return Some(in_data);
         }
     }
     let exe = exe_path?;
     candidate_bundle_helper_paths(exe, bin_name)
         .into_iter()
-        .find(|p| p.is_file())
+        .find(|p| is_executable_file(p))
 }
 
 fn locate_dictation_helper(data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -1933,6 +1963,16 @@ impl DesktopService {
             return Err(TAMPERED_PACK_MSG.to_owned());
         }
 
+        {
+            let mut pk = mgr.lock_pack();
+            if !matches!(
+                pk.state,
+                VoicePackState::Downloading { .. } | VoicePackState::Ready { .. }
+            ) {
+                pk.state = VoicePackState::Ready { loaded: pk.loaded };
+            }
+        }
+
         let os = self.platform_capabilities().os;
         if detect_audio_playback_backend(os).is_none() {
             let msg = "No local audio playback backend is available on this system \
@@ -1980,13 +2020,12 @@ impl DesktopService {
             };
             pb.playback_gen
         };
-        let was_already_loaded = {
+        {
             let mut pk = mgr.lock_pack();
             if let Some(abort) = pk.idle_task_abort.take() {
                 abort.abort();
             }
-            pk.loaded
-        };
+        }
         self.notify_workspace_updated(None);
 
         let svc_bg = self.clone();
@@ -2037,7 +2076,6 @@ impl DesktopService {
                         svc_bg.finish_playback_with_error(
                             next_gen,
                             "Supertonic 3 pack was removed during synthesis.".to_owned(),
-                            false,
                         );
                         return;
                     }
@@ -2051,7 +2089,7 @@ impl DesktopService {
                 }
                 Err(err) => {
                     let _ = fs::remove_file(&wav_path);
-                    svc_bg.finish_playback_with_error(next_gen, err, !was_already_loaded);
+                    svc_bg.finish_playback_with_error(next_gen, err);
                     return;
                 }
             }
@@ -2074,7 +2112,7 @@ impl DesktopService {
                     Err(err) => {
                         let _ = fs::remove_file(&wav_path);
                         drop(pb);
-                        svc_bg.finish_playback_with_error(next_gen, err, false);
+                        svc_bg.finish_playback_with_error(next_gen, err);
                         return;
                     }
                 }
@@ -2099,7 +2137,7 @@ impl DesktopService {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    svc_bg.finish_playback_with_error(next_gen, err, false);
+                    svc_bg.finish_playback_with_error(next_gen, err);
                 }
             }
         });
@@ -2123,7 +2161,7 @@ impl DesktopService {
         self.notify_workspace_updated(None);
     }
 
-    fn finish_playback_with_error(&self, expected_gen: u64, reason: String, zero_bytes: bool) {
+    fn finish_playback_with_error(&self, expected_gen: u64, reason: String) {
         let mgr = self.voice_manager();
         let held = {
             let mut pb = mgr.lock_playback();
@@ -2134,7 +2172,19 @@ impl DesktopService {
             pb.task_abort = None;
             std::mem::take(&mut pb.governor_in_flight)
         };
-        self.finish_playback_release(held, zero_bytes);
+        let (is_loaded, pack_ready) = {
+            let mut pk = mgr.lock_pack();
+            let ready = matches!(pk.state, VoicePackState::Ready { .. });
+            if !ready {
+                pk.loaded = false;
+                pk.last_used = None;
+            }
+            (pk.loaded, ready)
+        };
+        if !pack_ready {
+            mgr.drop_loaded_engine();
+        }
+        self.finish_playback_release(held, !is_loaded);
         self.notify_workspace_updated(None);
     }
 
@@ -2241,10 +2291,12 @@ impl DesktopService {
             let (mut child, job) = match spawn_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
+                    mgr_bg.mark_dictation_stream_done(dict_gen);
                     svc_bg.set_dictation_error_if_gen(dict_gen, err);
                     return;
                 }
                 Err(err) => {
+                    mgr_bg.mark_dictation_stream_done(dict_gen);
                     svc_bg.set_dictation_error_if_gen(
                         dict_gen,
                         format!("On-device dictation startup interrupted: {err}"),
@@ -2265,6 +2317,7 @@ impl DesktopService {
                     }
                     let _ = child.kill();
                     let _ = child.wait();
+                    mgr_bg.mark_dictation_stream_done(dict_gen);
                     return;
                 }
                 dc.child_stdin = child_stdin;
@@ -2282,7 +2335,6 @@ impl DesktopService {
 
             if let Some(out) = stdout {
                 let svc_stream = svc_bg.clone();
-                let mgr_stream = Arc::clone(&mgr_bg);
                 let _ = tokio::task::spawn_blocking(move || {
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
                         let cleaned = line.trim();
@@ -2296,9 +2348,8 @@ impl DesktopService {
                         } else {
                             (true, cleaned)
                         };
-                        let live = mgr_stream.lock_dictation().last_emitted_draft.clone();
                         if svc_stream
-                            .voice_apply_dictation_update(dict_gen, &live, text, is_final)
+                            .voice_apply_dictation_stream_chunk(dict_gen, text, is_final)
                             .is_none()
                         {
                             break;
@@ -2307,16 +2358,17 @@ impl DesktopService {
                 })
                 .await;
             }
+            mgr_bg.mark_dictation_stream_done(dict_gen);
 
             // Take child OUT of mutex before waiting so we never hold a lock across blocking I/O.
-            let taken_child = {
+            let (taken_child, was_stopping) = {
                 let mut dc = mgr_bg.lock_dictation();
                 if dc.dictation_gen != dict_gen {
                     return;
                 }
                 drop(dc.child_stdin.take());
                 dc.child_job = None;
-                dc.child.take()
+                (dc.child.take(), dc.stopping)
             };
             let exit_status = if let Some(mut c) = taken_child {
                 tokio::task::spawn_blocking(move || c.wait())
@@ -2328,7 +2380,8 @@ impl DesktopService {
             };
             let stderr_msg = stderr_task.await.unwrap_or_default();
 
-            if let Some(status) = exit_status
+            if !was_stopping
+                && let Some(status) = exit_status
                 && !status.success()
             {
                 let detail = if stderr_msg.is_empty() {
@@ -2344,6 +2397,7 @@ impl DesktopService {
             if dc.dictation_gen == dict_gen {
                 let completed_draft = dc.last_emitted_draft.clone();
                 dc.last_completed = Some((dict_gen, completed_draft));
+                dc.stopping = false;
                 dc.state = DictationState::Idle;
                 dc.task_abort = None;
                 drop(dc);
@@ -2455,12 +2509,90 @@ impl DesktopService {
         Some(merged)
     }
 
-    /// Stops dictation cleanly, keeping the composed draft (never losing text).
+    /// Applies a streamed helper chunk under a single lock so concurrent `voice_sync_live_draft`
+    /// manual edits can never be clobbered by a stale `last_emitted_draft` read.
+    fn voice_apply_dictation_stream_chunk(
+        &self,
+        generation: u64,
+        chunk: &str,
+        is_final: bool,
+    ) -> Option<String> {
+        let mgr = self.voice_manager();
+        let merged = {
+            let mut dc = mgr.lock_dictation();
+            if dc.dictation_gen != generation
+                || !matches!(dc.state, DictationState::Listening { .. })
+            {
+                return None;
+            }
+            let combined = compose_dictated_draft(&dc.finalized_text, chunk);
+            if is_final {
+                dc.finalized_text = combined.clone();
+            }
+            let merged = compose_dictated_draft(&dc.prefix_text, &combined);
+            dc.last_emitted_draft = merged.clone();
+            dc.state = DictationState::Listening {
+                initial_prefix: dc.original_prefix.clone(),
+                live_transcript: combined,
+                composed_draft: merged.clone(),
+                generation,
+            };
+            merged
+        };
+        self.notify_workspace_updated(None);
+        Some(merged)
+    }
+
+    /// Stops dictation cleanly, giving any active helper a brief EOF/SIGTERM grace window to flush
+    /// its `FINAL:` transcript before escalating to process termination (never losing text).
     pub fn voice_stop_dictation(&self) -> String {
         let mgr = self.voice_manager();
-        let final_draft = {
+        let (active_gen, wait_for_flush) = {
             let mut dc = mgr.lock_dictation();
             let active_gen = dc.dictation_gen;
+            let has_helper = dc.child.is_some() || dc.child_stdin.is_some();
+            if has_helper && matches!(dc.state, DictationState::Listening { .. }) {
+                dc.stopping = true;
+                drop(dc.child_stdin.take());
+                #[cfg(unix)]
+                if let Some(child) = dc.child.as_ref() {
+                    // SAFETY: Sending POSIX SIGTERM to our live direct child PID for clean `FINAL:` flush.
+                    unsafe {
+                        let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+                (active_gen, true)
+            } else {
+                (active_gen, false)
+            }
+        };
+
+        if wait_for_flush {
+            let deadline = Instant::now() + DICTATION_STOP_GRACE;
+            let (lock, cvar) = &*mgr.dictation_stream_done;
+            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while *done < active_gen {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = cvar
+                    .wait_timeout(done, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                done = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        let final_draft = {
+            let mut dc = mgr.lock_dictation();
+            if dc.dictation_gen != active_gen {
+                return dc.last_emitted_draft.clone();
+            }
             let draft = match &dc.state {
                 DictationState::Listening { composed_draft, .. } => composed_draft.clone(),
                 _ => dc.last_emitted_draft.clone(),
@@ -2603,7 +2735,7 @@ impl DesktopService {
                 );
             };
             let mut cmd = Command::new(helper_bin);
-            cmd.args(["--wav", &wav_path.to_string_lossy()]);
+            cmd.arg("--wav").arg(wav_path);
             let (status, stdout, stderr) = run_command_bounded(
                 cmd,
                 None,
@@ -2993,8 +3125,16 @@ impl SupertonicVoiceStyle {
         };
         let ttl_values = flatten(&parsed.style_ttl.data);
         let dp_values = flatten(&parsed.style_dp.data);
-        let ttl_expected: usize = parsed.style_ttl.dims.iter().product();
-        let dp_expected: usize = parsed.style_dp.dims.iter().product();
+        let checked_product = |dims: &[usize]| -> Result<usize, String> {
+            if dims.is_empty() {
+                return Err("Voice style tensor dimensions are empty.".to_owned());
+            }
+            dims.iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| "Voice style tensor dimensions overflow.".to_owned())
+        };
+        let ttl_expected = checked_product(&parsed.style_ttl.dims)?;
+        let dp_expected = checked_product(&parsed.style_dp.dims)?;
         if ttl_values.len() != ttl_expected || dp_values.len() != dp_expected {
             return Err("Voice style tensor dimensions do not match data length.".to_owned());
         }
@@ -3047,8 +3187,21 @@ struct SynthesisParams<'a> {
 }
 
 impl LoadedSupertonicEngine {
-    fn load(root_dir: &Path) -> Result<Self, String> {
+    fn load_cancellable<F: Fn() -> bool>(
+        root_dir: &Path,
+        is_cancelled: &F,
+    ) -> Result<Option<Self>, String> {
+        if is_cancelled() {
+            return Ok(None);
+        }
         let tts: TtsConfigJson = read_json_err(&root_dir.join("onnx/tts.json"), "tts.json")?;
+        if tts.ae.sample_rate == 0
+            || tts.ae.base_chunk_size == 0
+            || tts.ttl.chunk_compress_factor == 0
+            || tts.ttl.latent_dim == 0
+        {
+            return Err("Invalid tts.json: audio/latent dimensions must be non-zero.".to_owned());
+        }
         let indexer: Vec<i64> = read_json_err(
             &root_dir.join("onnx/unicode_indexer.json"),
             "unicode_indexer.json",
@@ -3057,26 +3210,43 @@ impl LoadedSupertonicEngine {
             &root_dir.join(format!("voice_styles/{SUPERTONIC_VOICE_NAME}.json")),
         )?;
         let env = shared_ort_env()?;
-        let load_session = |rel: &str| -> Result<Session, String> {
-            Session::builder(env)
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 4));
+        let load_session = |rel: &str| -> Result<Option<Session>, String> {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let session = Session::builder(env)
                 .map_err(|e| format!("ONNX Runtime init failed ({rel}): {e}"))?
-                .with_intra_threads(4)
+                .with_intra_threads(threads)
                 .map_err(|e| format!("ONNX thread config failed ({rel}): {e}"))?
                 .commit_from_file(root_dir.join(rel))
-                .map_err(|e| format!("Failed loading ONNX model {rel}: {e}"))
+                .map_err(|e| format!("Failed loading ONNX model {rel}: {e}"))?;
+            Ok(Some(session))
         };
-        Ok(Self {
+        let Some(duration_predictor) = load_session("onnx/duration_predictor.onnx")? else {
+            return Ok(None);
+        };
+        let Some(text_encoder) = load_session("onnx/text_encoder.onnx")? else {
+            return Ok(None);
+        };
+        let Some(vector_estimator) = load_session("onnx/vector_estimator.onnx")? else {
+            return Ok(None);
+        };
+        let Some(vocoder) = load_session("onnx/vocoder.onnx")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             sample_rate: tts.ae.sample_rate,
             base_chunk_size: tts.ae.base_chunk_size,
             chunk_compress_factor: tts.ttl.chunk_compress_factor,
             latent_dim: tts.ttl.latent_dim,
             indexer,
             style,
-            duration_predictor: load_session("onnx/duration_predictor.onnx")?,
-            text_encoder: load_session("onnx/text_encoder.onnx")?,
-            vector_estimator: load_session("onnx/vector_estimator.onnx")?,
-            vocoder: load_session("onnx/vocoder.onnx")?,
-        })
+            duration_predictor,
+            text_encoder,
+            vector_estimator,
+            vocoder,
+        }))
     }
 
     fn synthesize_cancellable<F: Fn() -> bool>(
@@ -3155,7 +3325,12 @@ impl LoadedSupertonicEngine {
             .first()
             .copied()
             .unwrap_or(0.5);
-        let duration = (raw_dur / params.speed.max(0.05)).max(0.05);
+        let safe_dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+            raw_dur
+        } else {
+            0.5
+        };
+        let duration = (safe_dur / params.speed.max(0.05)).clamp(0.05, MAX_CHUNK_DURATION_SECS);
         drop(dp_out);
 
         if is_cancelled() {
@@ -3171,7 +3346,13 @@ impl LoadedSupertonicEngine {
             ])
             .map_err(|e| format!("text_encoder inference failed: {e}"))?;
         let (te_shape, te_slice) = extract!(te_out, "text_encoder");
-        let emb_shape: Vec<usize> = te_shape.iter().map(|&d| d as usize).collect();
+        let emb_shape: Vec<usize> = te_shape
+            .iter()
+            .map(|&d| {
+                usize::try_from(d)
+                    .map_err(|_| format!("text_encoder returned negative dimension {d}"))
+            })
+            .collect::<Result<_, _>>()?;
         let emb_data: Vec<f32> = te_slice.to_vec();
         drop(te_out);
 
@@ -3216,6 +3397,13 @@ impl LoadedSupertonicEngine {
                 ])
                 .map_err(|e| format!("vector_estimator step {step} failed: {e}"))?;
             latent = extract!(ve_out, "vector_estimator").1.to_vec();
+            let expected_latent = channels.saturating_mul(latent_len);
+            if latent.len() != expected_latent {
+                return Err(format!(
+                    "vector_estimator step {step} returned {} floats (expected {expected_latent})",
+                    latent.len()
+                ));
+            }
         }
 
         if is_cancelled() {
@@ -3491,7 +3679,12 @@ pub fn encode_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
         out.extend_from_slice(chunk);
     }
     for &s in samples {
-        let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let finite = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let clamped = (finite * 32767.0).round() as i16;
         out.extend_from_slice(&clamped.to_le_bytes());
     }
     out
@@ -3525,14 +3718,21 @@ async fn run_cancellable_in_process_synthesis(
             return Ok(false);
         }
         if eng_guard.is_none() {
-            let loaded = LoadedSupertonicEngine::load(&root_dir)?;
-            if is_cancelled() {
-                drop(loaded);
+            let Some(loaded) = LoadedSupertonicEngine::load_cancellable(&root_dir, &is_cancelled)?
+            else {
                 return Ok(false);
-            }
+            };
             {
                 let mut pk = mgr.lock_pack();
+                // Re-check `synth_cancel` INSIDE `lock_pack()` for a strict happens-before total
+                // order with `voice_stop_playback` (which sets `synth_cancel` before reading `pk.loaded`).
+                if synth_cancel.load(Ordering::SeqCst) {
+                    drop(pk);
+                    drop(loaded);
+                    return Ok(false);
+                }
                 if !matches!(pk.state, VoicePackState::Ready { .. }) {
+                    drop(pk);
                     drop(loaded);
                     return Err("Supertonic 3 pack was removed during synthesis.".to_owned());
                 }

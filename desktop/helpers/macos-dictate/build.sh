@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SCRIPT_DIR}/cloak-dictate.swift"
+PLIST="${SCRIPT_DIR}/Info.plist"
 OUT="${1:-${SCRIPT_DIR}/cloak-dictate}"
 ARCH="${CLOAK_DICTATE_ARCH:-$(uname -m)}"
 MIN_MACOS="${CLOAK_DICTATE_MIN_MACOS:-13.0}"
@@ -18,6 +19,7 @@ compile_arch() {
         -framework Foundation \
         -framework AVFoundation \
         -framework Speech \
+        -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "${PLIST}" \
         "${SRC}" \
         -o "${dest}"
 }
@@ -36,4 +38,4 @@ else
 fi
 
 chmod 0755 "${OUT}"
-echo "Built ${OUT} (${ARCH}, macOS ${MIN_MACOS}+, on-device Apple Speech)"
+echo "Built ${OUT} (${ARCH}, macOS ${MIN_MACOS}+, on-device Apple Speech, embedded Info.plist)"

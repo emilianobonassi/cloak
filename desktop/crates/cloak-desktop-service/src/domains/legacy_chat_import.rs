@@ -657,6 +657,7 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
         // cannot read. Try read-only, non-interactive `SecItemCopyMatching` first before falling
         // back to the legacy login keychain.
         let mut dp_entitlement_unavailable = false;
+        let mut dp_keychain_unavailable = false;
         if !dev_namespace && explicit_keychain_path.is_none() {
             match read_generic_password_data_protection(
                 &service,
@@ -682,6 +683,9 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                 Err(DataProtectionKeychainError::NotFound) => {}
                 Err(DataProtectionKeychainError::EntitlementUnavailable { .. }) => {
                     dp_entitlement_unavailable = true;
+                }
+                Err(DataProtectionKeychainError::KeychainUnavailable { .. }) => {
+                    dp_keychain_unavailable = true;
                 }
                 Err(DataProtectionKeychainError::Locked { .. }) => {
                     return ResolvedMacOsKey::MissingOrLocked(
@@ -774,6 +778,13 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                              access group entitlement. Existing .conversation files were kept \
                              untouched and no replacement key was generated."
                         )
+                    } else if dp_keychain_unavailable {
+                        format!(
+                            "The macOS Data Protection Keychain was unavailable in this session \
+                             and '{service}' was not found in the login keychain. Sign into an \
+                             unlocked macOS user session and retry. Existing .conversation files \
+                             were kept untouched and no replacement key was generated."
+                        )
                     } else {
                         concat!(
                             "Restore your macOS Keychain backup containing ",
@@ -836,30 +847,8 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
 }
 
 #[cfg(target_os = "macos")]
-fn decode_raw_keychain_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(raw);
-        return Some(out);
-    }
-    decode_macos_keychain_key_bytes(raw)
-}
-
-#[cfg(target_os = "macos")]
-fn decode_macos_keychain_key_bytes(stdout: &[u8]) -> Option<[u8; 32]> {
-    let mut trimmed = stdout;
-    if let Some(stripped) = trimmed.strip_suffix(b"\n") {
-        trimmed = stripped;
-    }
-    if let Some(stripped) = trimmed.strip_suffix(b"\r") {
-        trimmed = stripped;
-    }
-    if trimmed.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(trimmed);
-        return Some(out);
-    }
-    let text = std::str::from_utf8(trimmed).ok()?.trim();
+fn decode_hex_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
     let hex_str = text.strip_prefix("0x").unwrap_or(text);
     if hex_str.len() == 64 && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         let decoded = hex::decode(hex_str).ok()?;
@@ -870,6 +859,41 @@ fn decode_macos_keychain_key_bytes(stdout: &[u8]) -> Option<[u8; 32]> {
         }
     }
     None
+}
+
+/// Decodes raw `CFData` bytes returned directly by `SecItemCopyMatching` (never strips trailing
+/// newlines from raw binary blobs so corrupted 33/34-byte blobs are rejected while 32-byte keys
+/// ending in `0x0a`/`0x0d` are preserved intact).
+#[cfg(target_os = "macos")]
+fn decode_raw_keychain_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
+    if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        return Some(out);
+    }
+    decode_hex_key_bytes(raw)
+}
+
+/// Decodes stdout from `/usr/bin/security find-generic-password -w` (which appends a single `\n`
+/// and hex-encodes non-printable binary keys). Checks length 32 after stripping `\n` BEFORE
+/// stripping `\r` so a valid 32-byte key ending in `0x0d` is never truncated to 31 bytes.
+#[cfg(target_os = "macos")]
+fn decode_macos_keychain_key_bytes(stdout: &[u8]) -> Option<[u8; 32]> {
+    let mut trimmed = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    if trimmed.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(trimmed);
+        return Some(out);
+    }
+    if let Some(stripped) = trimmed.strip_suffix(b"\r") {
+        trimmed = stripped;
+    }
+    if trimmed.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(trimmed);
+        return Some(out);
+    }
+    decode_hex_key_bytes(trimmed)
 }
 
 #[derive(Debug, Deserialize)]
