@@ -175,6 +175,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "aztec-action-graph"
+    },
+    {
+      "domainId": "visa",
+      "prefixes": ["cloak_visa_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "visa-cli-work"
     }
   ]
 }

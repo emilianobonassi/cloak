@@ -913,6 +913,8 @@ function ArtifactPreviewStudio({ preview, loading, error, onCopy }: {
 }
 
 export interface TaskmarketWorkbenchProps {
+  onPreviewVisa?: (task: TaskmarketRichTaskSummaryDto) => void;
+  onTempoPreviews?: (tasks: TaskmarketRichTaskSummaryDto[]) => void;
   state: AppStateSnapshot;
   phase3Status: Phase3RuntimeStatusDto | null;
   chatAvailable?: boolean;
@@ -927,6 +929,7 @@ export interface TaskmarketWorkbenchProps {
 }
 
 export function TaskmarketWorkbench({
+  onPreviewVisa, onTempoPreviews,
   state, phase3Status, chatAvailable = true, onOpenGeneral, onOpenFunds,
   onOpenLocalModels, onDisableOfflineSession, onSwitchToCloudAllowed, onOpenInChat, onStartTor, onAnnounce,
 }: TaskmarketWorkbenchProps) {
@@ -1561,6 +1564,17 @@ export function TaskmarketWorkbench({
       current = false;
     };
   }, [canBrowse, chainId, walletAddr, modeFilter, submittedQuery, earnRefresh, manualRefreshGen]);
+
+  useEffect(() => {
+    if (!onTempoPreviews) return;
+    const seen = new Set<string>();
+    const previews = [...(live?.tasks ?? []), ...(highlights?.tasks ?? [])].filter((task) => {
+      if (task.chainId !== 4217 || task.hasAccessPassword || seen.has(task.id)) return false;
+      seen.add(task.id);
+      return true;
+    });
+    onTempoPreviews(previews);
+  }, [live, highlights, onTempoPreviews]);
 
   const rawTasks = live?.tasks ?? [];
   const filteredTasks = useMemo(
@@ -3311,6 +3325,10 @@ export function TaskmarketWorkbench({
               <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5" />Back to tasks
             </Btn>
           </div>
+
+          {t.chainId === 4217 && !t.hasAccessPassword && onPreviewVisa && (
+            <Btn sm disabled={busy} onClick={() => onPreviewVisa(t)}>Preview in Visa</Btn>
+          )}
 
           {/* Title & Reward Header */}
           <div className="flex flex-wrap items-start justify-between gap-3">

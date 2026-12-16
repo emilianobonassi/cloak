@@ -12,6 +12,7 @@ import SwiftUI
 /// Top-level Work sphere: collapsible enabled-integrations sidebar + Catalog Gallery overview.
 struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor, door: Door; @Bindable var selection: MainWindowSelection
+    @State private var visa = VisaWorkspace()
     @State private var imd = IMDStore()
     @State private var poidh: PoidhStore
     @State private var yukon = YukonStore()
@@ -216,8 +217,24 @@ struct LocalWorkWorkspaceView: View {
                 supervisor: supervisor,
                 store: taskmarket,
                 isVisible: isVisible,
-                onExternalURL: { confirmExternalURL = $0 }
+                onExternalURL: { confirmExternalURL = $0 },
+                openVisa: { task in
+                    visa.show(task, project: settings.activeProjectProfileID)
+                    selection.localWorkTab = .visa
+                }
             )
+        case .visa:
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.isActive {
+                VisaBreakPreview(settings: settings, mode: BreakUIStore.shared.mode)
+                    .id(BreakUIStore.shared.mode)
+                    .id(settings.activeProjectProfileID)
+            } else {
+                visaTab(isVisible: isVisible)
+            }
+            #else
+            visaTab(isVisible: isVisible)
+            #endif
         case .poidh:
             let liveSettings = settings
             let liveSupervisor = supervisor
@@ -340,6 +357,20 @@ struct LocalWorkWorkspaceView: View {
         case .pearl:
             PearlWorkspaceView(settings: settings, supervisor: supervisor)
         }
+    }
+
+    private func visaTab(isVisible: Bool) -> some View {
+        VisaTab(
+            settings: settings,
+            workspace: visa,
+            isVisible: isVisible,
+            compose: chatAvailable ? { text in
+                openDraft(text, from: LocalWorkTab.visa.rawValue, tab: .visa)
+            } : nil,
+            previews: (taskmarket.browseResult?.tasks ?? []) + taskmarket.highlightedTasks,
+            openTaskmarket: { selection.localWorkTab = .taskmarket },
+            onExternalURL: { confirmExternalURL = $0 }
+        )
     }
 
     private var chatAvailable: Bool { AppDelegate.current?.conversations.isOpen == true }

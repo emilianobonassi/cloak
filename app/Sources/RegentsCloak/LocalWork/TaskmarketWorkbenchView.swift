@@ -12,19 +12,22 @@ struct TaskmarketWorkbenchView: View {
     @Bindable var store: TaskmarketStore
     let isVisible: Bool
     var onExternalURL: (URL) -> Void
+    var openVisa: ((TMRichTaskSummary?) -> Void)?
 
     init(
         settings: AppSettings,
         supervisor: Supervisor,
         store: TaskmarketStore,
         isVisible: Bool = true,
-        onExternalURL: @escaping (URL) -> Void = { _ in }
+        onExternalURL: @escaping (URL) -> Void = { _ in },
+        openVisa: ((TMRichTaskSummary?) -> Void)? = nil
     ) {
         self.settings = settings
         self.supervisor = supervisor
         self.store = store
         self.isVisible = isVisible
         self.onExternalURL = onExternalURL
+        self.openVisa = openVisa
     }
 
     @State private var showActionQueue = false
@@ -750,6 +753,11 @@ struct TaskmarketWorkbenchView: View {
                 }
             } trailing: {
                 TMFlowLayout(spacing: 8) {
+                    if let openVisa {
+                        Button("Visa tasks and drafts") { openVisa(nil) }
+                            .buttonStyle(.cloakPush)
+                            .controlSize(.small)
+                    }
                     Picker("Sort", selection: $store.browseSort) {
                         ForEach(TaskmarketSortOption.allCases) { opt in
                             Text(opt.rawValue).tag(opt)
@@ -1550,6 +1558,12 @@ struct TaskmarketWorkbenchView: View {
             : (entryBlocked ? (TaskmarketHelpers.nonEmpty(bundle.entryCheck?.reason) ?? "Entry requirements not yet met for this task.")
             : (!effElig.eligible ? (effElig.reasons.first ?? "This task is not eligible for your wallet.") : nil)))))))))
 
+        if s.network == .tempo, !s.isProtected, let openVisa {
+            Button("Preview in Visa") { openVisa(s) }
+                .buttonStyle(.cloakPush)
+                .controlSize(.small)
+                .disabled(store.isBusy)
+        }
         if isElsewhere, let elsewhere = s.network {
             Button("Switch to \(elsewhere.name)") { Task { await store.switchNetwork(to: elsewhere) } }
                 .tmPrimaryButton()

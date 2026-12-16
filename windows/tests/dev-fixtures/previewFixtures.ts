@@ -780,7 +780,79 @@ function handleYukon(cmd: string, args: Record<string, unknown> = {}): unknown {
   throw new Error(`Unsupported Yukon preview command: ${cmd}`);
 }
 
+function handleVisa(action: string, dataset: BreakDataset, os: PreviewOs) {
+  const isEmpty = dataset === "empty";
+  const count = dataset === "huge" ? 120 : isEmpty ? 0 : 2;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const results = Array.from({ length: count }, (_, idx) => {
+    const id = `visa-preview-${idx + 1}`;
+    return {
+      task: {
+        id,
+        title: idx === 0 ? "Summarize public Tempo OUSD settlement guide" : `Sample Visa bounty #${idx + 1}`,
+        description: "Draft a concise public Markdown summary using zero-fee submission.",
+        flagged: false,
+        reward: (idx + 1) * 5_000_000,
+        source: "Visa",
+        due: nowSec + 86_400,
+        reviewSeconds: 3_600,
+      },
+      deposit: 0,
+      feeCap: 0,
+      visibility: "public",
+      verifiedWorker: true,
+      terms: `sha256:${"a".repeat(64)}`,
+      eligible: true,
+    };
+  });
+  const firstTask = results[0]?.task;
+  return {
+    enabled: false,
+    disclosure: null,
+    account: null,
+    workspace: {
+      drafts: firstTask
+        ? {
+            [firstTask.id]: {
+              task: firstTask,
+              text: "Draft summary ready for local secret & PII scan.",
+              files: [],
+              revision: 1,
+              updated: nowSec,
+            },
+          }
+        : {},
+      results,
+      partial: false,
+      searched: count > 0 ? nowSec : null,
+      query: "",
+      alternative: false,
+      unrestricted: false,
+    },
+    activity: [{ project: "personal", time: nowSec, title: `Visa preview loaded (${action}).` }],
+    submissions: [],
+    proposals: [],
+    policyEpoch: 1,
+    postureHash: "sha256:preview0000000000000000",
+    settingUp: false,
+    link: null,
+    inspection: {
+      version: "5.0.1",
+      fingerprint: null,
+      ready: false,
+      detail: `Visa preview mode (${os}) — local drafting, leak scanning, and approvals stay active.`,
+    },
+    reviewClean: null,
+    message: null,
+  };
+}
+
 export function previewRpc<TRes>(cmd: string, args?: Record<string, unknown>): TRes {
+  if (cmd === "visa_stop" || cmd === "open_visa_url") return undefined as TRes;
+  if (cmd === "visa_action") {
+    const cfg = getPreviewConfig();
+    return handleVisa(String(args?.action ?? "snapshot"), cfg.dataset, cfg.os) as TRes;
+  }
   if (cmd === "regents_companion") return "idle" as TRes;
   if (cmd === "regents_work" || cmd === "regents_agent" || cmd === "open_regents_url") throw new Error("Open Regents in the Cloak desktop app.");
   const yukonCmds = ["yukon_read", "yukon_preflight_scan", "yukon_inspect_checkout", "yukon_ops", "open_yukon_url"];

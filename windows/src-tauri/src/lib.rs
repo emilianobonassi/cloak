@@ -68,6 +68,7 @@ mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_h
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
+mod visa;
 
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use chrono::Utc;
@@ -1737,6 +1738,7 @@ async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
 
 fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntime) {
     if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
+    cloak_core::visa::stop();
     runtime.phone_companion.shutdown();
     runtime.regents_account.clear_pending();
 }
@@ -5861,6 +5863,7 @@ pub fn run() {
             yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
             agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            visa::visa_action, visa::visa_stop, visa::open_visa_url,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

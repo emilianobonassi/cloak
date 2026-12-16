@@ -19,10 +19,12 @@ import { AlertBanner, CopyButton, FormRow, MetricStrip, SectionCard, SubtlePanel
 export function AgentHomeView({
   state,
   onOpenTaskmarket,
+  onOpenVisa,
   onAnnounce,
 }: {
   state: AppStateSnapshot;
   onOpenTaskmarket?: () => void;
+  onOpenVisa?: () => void;
   onAnnounce: (msg: string) => void;
 }) {
   const [policy, setPolicy] = useState<AgentHomePolicySnapshotDto | null>(null);
@@ -397,6 +399,11 @@ export function AgentHomeView({
                 </div>
                 {item.domainId === "taskmarket" && onOpenTaskmarket && (
                   <button type="button" className="cloak-btn-primary shrink-0" onClick={onOpenTaskmarket}>Review in Taskmarket</button>
+                )}
+                {item.domainId === "visa" && onOpenVisa && (
+                  <button type="button" className="cloak-btn-primary shrink-0" onClick={onOpenVisa}>
+                    Review in Visa
+                  </button>
                 )}
               </SubtlePanel>
             ))}

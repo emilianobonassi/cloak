@@ -198,6 +198,13 @@ Repository references: [README.md](README.md), [docs/tech-stack.md](docs/tech-st
   - *Fix triggers:* Legal document version/hash rotations (`/legal/current`), EIP-191 auth string changes, upload-URL schema changes (`/submissions/request-upload-url`, `/from-keys`), Tempo `OUSD`/MPP facilitator updates, or hook registry schema changes.
 - **Boundary:** Never execute financial writes or key signing from `cloak_tm_*` MCP tools without explicit human UI + OS biometric confirmation (`TaskmarketSupervisionGate.tla`). Keep private holdout tests, clean-room alias dictionaries, and local paths strictly inside encrypted local storage — never uploaded to Taskmarket or leaked in error messages. Keep XMTP excluded (`HTTP` market events + `/wakeup-filters` only).
 
+### Visa CLI (0.11.6 candidate, unreleased)
+
+- **Work → Visa** supports local drafts and file review on Mac, Windows and Linux. A Taskmarket preview carries no verified deadline or submission permission. Password-protected tasks stay in Taskmarket.
+- **Live connection** requires an Apple silicon Mac, a matching Visa CLI 5.0.1 and Node.js installation, online access in All modes, and accepted terms. Use **Check installation** before **Enable Visa** and **Connect Visa**. Review the agent in Visa’s browser flow. Return to Cloak and refresh status.
+- **Free submissions** require a current screened open Tempo bounty with no deposit, an exact draft and owner review. Check Activity before retrying an uncertain result. Purchases are off. Agents can propose a submission for review.
+- **Evidence** [Runtime checks](core/crates/cloak-core/src/visa/runtime.rs) and [submission rules](core/crates/cloak-core/src/visa/tasks.rs) describe the source. Live connection, search and submission need separate verification on the release candidate.
+
 ### OpenFace, ModelTorrent & librqbit (Unified Model Sharing / Model Swarm)
 - **ID:** `model-sharing`
 - **Status:** Active on `0.11.0` Beta (`Local → Swarm`: Wave B1 Pirate Face Spotlight + **OpenFace `v0.4.0` Wave B2** adding Hugging Face cache export, CoW cross-seeding, official-org verification & typosquat guard, and Windows/Linux parity). HTTPS remains the default. Optional confined P2P transfers use macOS Seatbelt, Linux packaged helper + Landlock ABI 4+ (Linux 6.7+), and Windows **`cloak-win-sandbox` AppContainer** (`ModelShareDownload` `P2pOutboundOnly` / `ModelShareSeed` `P2pClientAndServer` with kernel token self-audit; real-kernel breakout + WFP UDP drop tested in `cloak-win-sandbox/tests/appcontainer_breakout.rs`).
