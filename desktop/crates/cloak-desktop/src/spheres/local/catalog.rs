@@ -1,5 +1,5 @@
 //! Local Models 4-category catalog (`cloak-core`), hardware-matched recommendations,
-//! categorized Offline Packs, loopback server probing, and offline-first Local PQC Audit.
+//! categorized Offline Packs, and offline-first Local PQC Audit.
 
 use crate::runtime_packs::{
     PackCardMeta, RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus,
@@ -16,9 +16,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum ModelCategoryTab {
@@ -389,49 +387,6 @@ pub(crate) fn append_adopted_local_models(
             highlight_tag: Some("Swarm / Local Adopted".into()),
         });
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LoopbackServerEntry {
-    pub name: &'static str,
-    pub endpoint: &'static str,
-    pub port: u16,
-    pub reachable: bool,
-    pub note: String,
-}
-
-pub(crate) const LOOPBACK_SERVER_TARGETS: &[(&str, u16, &str)] = &[
-    ("Ollama", 11434, "http://127.0.0.1:11434"),
-    ("LM Studio", 1234, "http://127.0.0.1:1234"),
-    ("llama-server", 8080, "http://127.0.0.1:8080"),
-    ("vLLM", 8000, "http://127.0.0.1:8000"),
-    ("SGLang", 30000, "http://127.0.0.1:30000"),
-    ("Splash", 8088, "http://127.0.0.1:8088"),
-    ("Jan", 1337, "http://127.0.0.1:1337"),
-];
-
-pub(crate) fn scan_loopback_servers_sync() -> Vec<LoopbackServerEntry> {
-    let timeout = Duration::from_millis(90);
-    LOOPBACK_SERVER_TARGETS
-        .iter()
-        .map(|&(name, port, endpoint)| {
-            let reachable =
-                TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout)
-                    .is_ok();
-            let note = if reachable {
-                format!("Listening on 127.0.0.1:{port} (loopback only)")
-            } else {
-                format!("Not listening on 127.0.0.1:{port}")
-            };
-            LoopbackServerEntry {
-                name,
-                endpoint,
-                port,
-                reachable,
-                note,
-            }
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

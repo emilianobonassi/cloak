@@ -3,7 +3,7 @@
 use crate::spheres::local::break_ui::{apply_models_break_ui, swarm_rows_for_mode};
 use crate::spheres::local::catalog::{
     LocalModelEntry, ModelCategoryTab, append_adopted_local_models, build_local_model_catalog,
-    detect_host_hardware, inspect_kv_cache_readonly, scan_loopback_servers_sync,
+    detect_host_hardware, inspect_kv_cache_readonly,
 };
 use crate::spheres::local::content_tools::{read_input_trimmed, ws_cb};
 use crate::spheres::local::model_download::{
@@ -450,9 +450,9 @@ impl WorkspaceWindow {
                     .into_any_element()
             })
             .child(section_sub(
-                "Model Studio, KV Cache & Local Servers",
-                "Inspect local GGUF/HF repos, configure adapters & speculative draft \
-                 heads, shred KV cache, or scan loopback servers.",
+                "Model Studio, KV Cache & Local Engines",
+                "Inspect local GGUF/HF repos, fine-tune LoRA adapters, shred KV cache, manage \
+                 Apple Silicon MLX runtimes, or scan loopback servers.",
                 cx,
             ))
             .child(
@@ -465,7 +465,7 @@ impl WorkspaceWindow {
                             tab.label(),
                             tab == active_studio,
                             cx.listener(move |this, _, _, cx| {
-                                this.update_local_ui(cx, |s| s.studio_tab = tab);
+                                this.select_models_studio_tab(tab, cx);
                             }),
                         )
                     })),
@@ -499,14 +499,12 @@ impl WorkspaceWindow {
             .observed_model_statuses
             .values()
             .any(|st| st.installed && st.spec.id.to_ascii_lowercase().contains("nemotron"));
-        let (scanning_servers, discovered_servers, last_scan) = (
-            ui.scanning_servers,
-            ui.discovered_servers.clone(),
-            ui.last_server_scan.clone(),
-        );
 
         if active_studio == StudioToolTab::StudioInspector {
             return self.render_studio_inspector_panel(online_ok, &sess, cx);
+        }
+        if active_studio == StudioToolTab::LocalServers {
+            return self.render_local_engines_panel(cx);
         }
 
         let (gid, rows): (&'static str, Vec<AnyElement>) = match active_studio {
@@ -770,37 +768,17 @@ impl WorkspaceWindow {
                     cx,
                 )],
             ),
-            StudioToolTab::LocalServers => {
-                let mut r = vec![action_row(
-                    "Loopback Inference Servers Scanner",
-                    format!(
-                        "Probes 127.0.0.1 for Ollama, LM Studio, llama-server, vLLM, SGLang, Splash, Jan. {}",
-                        last_scan.as_deref().unwrap_or("Not scanned yet.")
-                    ),
-                    (
-                        "local-servers-scan-btn",
-                        pick(scanning_servers, "Scanning…", "Scan Loopback"),
-                        Btn::Primary,
-                        scanning_servers,
-                    ),
-                    cx.listener(|this, _, _, cx| this.trigger_loopback_server_scan(cx)),
-                    cx,
-                )];
-                r.extend(discovered_servers.into_iter().map(|srv| {
-                    div()
-                        .id(format!("loopback-srv-{}", srv.port))
-                        .child(kv_sub(
-                            format!("{} · {}", srv.name, srv.endpoint),
-                            srv.note,
-                            pick(srv.reachable, "Reachable", "Not running"),
-                            cx,
-                        ))
-                        .into_any_element()
-                }));
-                ("studio-local-servers-group", r)
-            }
+            StudioToolTab::LocalServers => unreachable!(),
         };
-        grouped_rows(gid, rows, cx).into_any_element()
+        let group = grouped_rows(gid, rows, cx);
+        if active_studio == StudioToolTab::LoraSpeculative {
+            col()
+                .child(group)
+                .child(self.render_lora_studio_panel(cx))
+                .into_any_element()
+        } else {
+            group.into_any_element()
+        }
     }
 
     /// Pillar 2, Page 3: `Local -> Swarm` (OpenFace 10x Hub / PirateFace).
@@ -1278,6 +1256,8 @@ impl WorkspaceWindow {
         if ent.read(cx)._session_policy_sub.is_some() {
             return;
         }
+        let initial_svc_gen = self.session.read(cx).service_generation;
+        let ws_entity = cx.entity();
         let sub = cx.observe(&self.session, |this, session, cx| {
             let live = session.read(cx).clone();
             let ui_ent = local_ui_entity(&this.window_id, cx);
@@ -1287,9 +1267,13 @@ impl WorkspaceWindow {
                     live.security_profile,
                     live.offline_session_enforced,
                 );
+                let prev_gen = s.engines.last_service_generation;
                 if live.locked {
                     s.on_session_locked();
+                } else if prev_gen != 0 && prev_gen != live.service_generation {
+                    s.engines.cancel_all(true);
                 }
+                s.engines.last_service_generation = live.service_generation;
                 cx.notify();
                 aborted
             });
@@ -1360,9 +1344,20 @@ impl WorkspaceWindow {
             }
             cx.notify();
         });
-        ent.update(cx, |s, _| {
+        ent.update(cx, |s, ent_cx| {
             if s._session_policy_sub.is_none() {
                 s._session_policy_sub = Some(sub);
+                s.engines.last_service_generation = initial_svc_gen;
+                if s.engines._workspace_sphere_sub.is_none() {
+                    s.engines._workspace_sphere_sub =
+                        Some(ent_cx.observe(&ws_entity, |st, ws, cx| {
+                            if ws.read(cx).active_sphere != CloakSphere::Local
+                                && st.engines.scanning_servers
+                            {
+                                st.engines.cancel_server_scan();
+                            }
+                        }));
+                }
             }
         });
     }
@@ -2004,41 +1999,6 @@ impl WorkspaceWindow {
                     .timer(Duration::from_millis(50))
                     .await;
             }
-        })
-        .detach();
-    }
-
-    /// Generation-token guarded strictly-loopback (`127.0.0.1`) server scan on background executor.
-    pub(crate) fn trigger_loopback_server_scan(&mut self, cx: &mut Context<Self>) {
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.scan_gen = s.scan_gen.saturating_add(1);
-            s.scanning_servers = true;
-            cx.notify();
-            s.scan_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move { scan_loopback_servers_sync() })
-                .await;
-            let reachable = results.iter().filter(|s| s.reachable).count();
-            let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-            let _ = weak_ent.update(cx, |s, cx| {
-                // Generation check (Invariant #2): drop stale scan results cleanly.
-                if s.scan_gen != captured_gen {
-                    return;
-                }
-                s.scanning_servers = false;
-                s.discovered_servers = results;
-                s.last_server_scan = Some(format!(
-                    "Scanned 7 loopback ports at {ts} ({} reachable).",
-                    reachable
-                ));
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }

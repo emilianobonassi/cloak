@@ -4,6 +4,7 @@ mod benchmarks;
 mod break_ui;
 mod catalog;
 mod content_tools;
+mod engines;
 mod library;
 mod model_download;
 mod models_swarm;
@@ -22,6 +23,7 @@ pub(crate) use state::{ensure_local_inputs, local_ui_entity};
 use crate::spheres::local::registry::{
     LOCAL_PILLARS, LocalPage, LocalPillar, page_spec, pillar_spec, resolve_page_from_route_alias,
 };
+use crate::spheres::local::state::StudioToolTab;
 use crate::state::LocalSubTab;
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
@@ -87,22 +89,34 @@ impl WorkspaceWindow {
             h.local_sub_tab = coarse;
             cx.notify();
         });
-        let (kick_pqc, scan_models) = local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
-            s.active_page = target;
-            s.last_synced_sub_tab = coarse;
-            cx.notify();
-            (
-                target == LocalPage::SecretsBroker
-                    && s.pqc_audit_report.is_none()
-                    && !s.pqc_audit_running,
-                matches!(target, LocalPage::Models | LocalPage::Overview),
-            )
-        });
+        let (kick_pqc, scan_models, enter_studio) =
+            local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+                let prev = s.active_page;
+                s.active_page = target;
+                s.last_synced_sub_tab = coarse;
+                if prev == LocalPage::Models && target != LocalPage::Models {
+                    s.engines.cancel_server_scan();
+                }
+                cx.notify();
+                (
+                    target == LocalPage::SecretsBroker
+                        && s.pqc_audit_report.is_none()
+                        && !s.pqc_audit_running,
+                    matches!(target, LocalPage::Models | LocalPage::Overview),
+                    (target == LocalPage::Models && prev != LocalPage::Models)
+                        .then_some(s.studio_tab),
+                )
+            });
         if kick_pqc {
             self.trigger_offline_pqc_audit(cx);
         }
         if scan_models {
             self.refresh_local_models_disk_status(cx);
+        }
+        match enter_studio {
+            Some(StudioToolTab::LocalServers) => self.maybe_auto_refresh_local_engines(cx),
+            Some(StudioToolTab::LoraSpeculative) => self.maybe_probe_lora_studio(cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -172,12 +186,14 @@ impl WorkspaceWindow {
             inbox_n,
             aborted_model,
             scan_models_now,
+            enter_studio,
         ) = local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
             let aborted = st.enforce_policy_teardown(
                 sess.policy_epoch,
                 sess.security_profile,
                 sess.offline_session_enforced,
             );
+            let prev_page = st.active_page;
             let mut scan_models = false;
             if let Some(page) = routed_page {
                 st.active_page = page;
@@ -196,6 +212,9 @@ impl WorkspaceWindow {
                 st.last_synced_sub_tab = host_store.local_sub_tab;
                 scan_models = matches!(st.active_page, LocalPage::Models | LocalPage::Overview);
             }
+            if prev_page == LocalPage::Models && st.active_page != LocalPage::Models {
+                st.engines.cancel_server_scan();
+            }
             if host_store.last_deep_link != st.last_synced_deep_link {
                 st.last_synced_deep_link = host_store.last_deep_link.clone();
             }
@@ -213,10 +232,17 @@ impl WorkspaceWindow {
                 inbox_n,
                 aborted,
                 scan_models,
+                (st.active_page == LocalPage::Models && prev_page != LocalPage::Models)
+                    .then_some(st.studio_tab),
             )
         });
         if scan_models_now {
             self.refresh_local_models_disk_status(cx);
+        }
+        match enter_studio {
+            Some(StudioToolTab::LocalServers) => self.maybe_auto_refresh_local_engines(cx),
+            Some(StudioToolTab::LoraSpeculative) => self.maybe_probe_lora_studio(cx),
+            _ => {}
         }
         if let Some((spec, models_dir)) = aborted_model {
             self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
@@ -399,7 +425,29 @@ impl WorkspaceWindow {
                 move |mode, _, cx| {
                     let m = *mode;
                     let _ = entity.update(cx, |this, cx| {
-                        this.update_local_ui(cx, |s| s.break_ui_mode = m)
+                        let resume_studio =
+                            local_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
+                                let prev = s.break_ui_mode;
+                                s.break_ui_mode = m;
+                                if m != BreakUiMode::Normal {
+                                    s.engines.on_enter_break_ui();
+                                }
+                                cx.notify();
+                                (prev != BreakUiMode::Normal
+                                    && m == BreakUiMode::Normal
+                                    && s.active_page == LocalPage::Models)
+                                    .then_some(s.studio_tab)
+                            });
+                        match resume_studio {
+                            Some(StudioToolTab::LocalServers) => {
+                                this.maybe_auto_refresh_local_engines(cx);
+                            }
+                            Some(StudioToolTab::LoraSpeculative) => {
+                                this.maybe_probe_lora_studio(cx);
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
                     });
                 },
                 cx,
