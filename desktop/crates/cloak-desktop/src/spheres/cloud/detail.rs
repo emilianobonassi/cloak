@@ -15,13 +15,15 @@ use super::state::{
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
-use cloak_core::provider_registry::{EvaluatedPrivacyTaxonomy, PaymentVisibility};
+use cloak_core::provider_registry::{
+    EvaluatedPrivacyTaxonomy, PaymentVisibility, ProviderAuthType, ProviderDefinition,
+};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, check_row, choice_btn,
     choice_strip, col, empty_group, end_truncate, format_thousands, format_usd_micros,
-    grouped_rows, human_plural, kv_row, kv_sub, metrics_rows, middle_truncate, notice_banner, pick,
-    quiet_value, row_wrap, scroll_pane, section_header, switch_row,
+    grouped_rows, human_plural, kv_row, kv_sub, metrics_rows, middle_truncate, notice_banner,
+    padded_quiet, pick, quiet_value, row_wrap, scroll_pane, section_header, switch_row,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -33,14 +35,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 struct StaticKv(&'static str, &'static str, &'static str);
-
-fn padded_note(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div()
-        .px_3()
-        .py_2()
-        .child(quiet_value(text, cx))
-        .into_any_element()
-}
 
 fn attested_shell(
     provider: &str,
@@ -135,21 +129,6 @@ fn static_provider_rows(
                 "Transient inputs carry up to a 30-day error-log retention exception (not strict ZDR). No AKT wallet required.",
                 "Direct HTTPS",
             )],
-        ),
-        K::Antseed => (
-            "antseed-panel",
-            vec![
-                StaticKv(
-                    "Antseed P2P Buyer Loopback Proxy (http://127.0.0.1:8377/v1)",
-                    "authType: none · Optional headers: x-antseed-peer, x-antseed-service · Serving peers read plaintext.",
-                    "Loopback Proxy",
-                ),
-                StaticKv(
-                    "Tor & Settlement Boundary",
-                    "Tor is blocked by P2P transport; settlement uses a self-custodial Base wallet managed in Work -> Antseed.",
-                    "Direct P2P Only",
-                ),
-            ],
         ),
         _ => return None,
     })
@@ -329,7 +308,7 @@ impl WorkspaceWindow {
                 ))
             })
             .child(self.render_provider_modes_group(schema, taxonomy, dark, cx))
-            .child(self.render_provider_specific_panel(schema, ui, stamp, cx))
+            .child(self.render_provider_specific_panel(schema, def_opt, ui, stamp, cx))
             .when_some(def_opt, |el, def| {
                 let (pm, cap) = (&def.privacy_matrix, &def.capabilities);
                 let payment = match &pm.payment_visibility {
@@ -466,12 +445,57 @@ impl WorkspaceWindow {
     fn render_provider_specific_panel(
         &self,
         schema: &CloudProviderSchema,
+        def_opt: Option<&ProviderDefinition>,
         ui: &CloudUiState,
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use CloudProviderKey as K;
         match schema.key {
+            K::Antseed => {
+                let Some(def) = def_opt else {
+                    return empty_group(
+                        "antseed-panel",
+                        "Antseed route is unavailable in the bundled provider registry.",
+                        cx,
+                    )
+                    .into_any_element();
+                };
+                let auth_lbl = match def.auth_type {
+                    ProviderAuthType::None => "none",
+                    ProviderAuthType::BearerApiKey => "bearerApiKey",
+                    ProviderAuthType::Wallet => "wallet",
+                    ProviderAuthType::KeyOrWallet => "keyOrWallet",
+                    ProviderAuthType::ZkTicket => "zkTicket",
+                    ProviderAuthType::OAuthPkceRotating => "oauthPkceRotating",
+                };
+                return grouped_rows(
+                    "antseed-panel",
+                    [
+                        kv_sub(
+                            format!("{} ({})", def.display_name, def.base_url),
+                            format!(
+                                "route_id: {} · authType: {auth_lbl} · Optional headers: x-antseed-peer, x-antseed-service · {}",
+                                def.id,
+                                plaintext_access_label(def.privacy_matrix.plaintext_access)
+                            ),
+                            "Loopback Proxy",
+                            cx,
+                        ),
+                        kv_sub(
+                            "Tor & Settlement Boundary",
+                            format!(
+                                "{} · Self-custodial Base wallet managed in Work → Antseed.",
+                                tor_support_label(def.tor_support)
+                            ),
+                            "Direct P2P Only",
+                            cx,
+                        ),
+                    ],
+                    cx,
+                )
+                .into_any_element();
+            }
             K::Near => return self.render_near_panel(ui, stamp, cx).into_any_element(),
             K::Venice => return self.render_venice_panel(ui, cx).into_any_element(),
             K::Pearl => return self.render_pearl_panel(ui, stamp, cx).into_any_element(),
@@ -936,7 +960,7 @@ impl WorkspaceWindow {
             )
         }));
         if ui.venice_topup_open {
-            rows.push(padded_note(
+            rows.push(padded_quiet(
                 "Top up Base USDC on-chain for x402 or stake VVV -> DIEM at venice.ai/token (requires Terms Gate).",
                 cx,
             ));
@@ -1071,7 +1095,7 @@ impl WorkspaceWindow {
             res_rows.push(
                 div()
                     .id("pearl-local-egress-preview-box")
-                    .child(padded_note(prev, cx))
+                    .child(padded_quiet(prev, cx))
                     .into_any_element(),
             );
         }
@@ -1125,7 +1149,7 @@ impl WorkspaceWindow {
             .into_any_element(),
         ];
         if ui.pearl_receipts.is_empty() {
-            rcpt_rows.push(padded_note("No Pearl turns recorded yet.", cx));
+            rcpt_rows.push(padded_quiet("No Pearl turns recorded yet.", cx));
         } else {
             rcpt_rows.extend(ui.pearl_receipts.iter().take(6).map(|r| {
                 kv_sub(

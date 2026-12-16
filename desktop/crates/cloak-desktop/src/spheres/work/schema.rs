@@ -537,8 +537,13 @@ impl WorkItemRow {
             } else {
                 sum.status.clone().unwrap_or_else(|| "Live Task".into())
             },
-            amount_micro_usd: (!sum.net_reward_unknown && sum.reward_micro_usd > 0)
-                .then_some(sum.net_reward_micro_usd.max(sum.reward_micro_usd)),
+            amount_micro_usd: (!sum.net_reward_unknown
+                && (sum.net_reward_micro_usd > 0 || sum.reward_micro_usd > 0))
+                .then_some(if sum.net_reward_micro_usd > 0 {
+                    sum.net_reward_micro_usd
+                } else {
+                    sum.reward_micro_usd
+                }),
             amount_display: sum.net_reward_unknown.then(|| "Open auction".into()),
             chain_id: Some(chain_id),
             needs_reconcile: false,
@@ -932,8 +937,13 @@ fn preview_one_row(tab: WorkTabId) -> WorkItemRow {
             None,
         ),
     };
+    let row_id = if id == "preview-01" {
+        format!("{}-{id}", sp.slug)
+    } else {
+        id.to_owned()
+    };
     WorkItemRow {
-        id: format!("{}-{id}", sp.slug),
+        id: row_id,
         tab,
         title: title.into(),
         subtitle: sp.subtitle.into(),
@@ -969,7 +979,11 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
     );
     vec![
         WorkItemRow {
-            id: format!("{s}-wc-1"),
+            id: if matches!(tab, WorkTabId::Taskmarket | WorkTabId::Visa) {
+                "tm-tempo-4217-01".into()
+            } else {
+                format!("{s}-wc-1")
+            },
             tab,
             title: format!("{WORST_NAME} · Verification (Phase 2C+2D)"),
             subtitle: format!("{WORST_EMAIL} · https://registry.arkhai.io/escrows/0x91e4"),

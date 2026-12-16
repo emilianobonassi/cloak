@@ -11,53 +11,39 @@ mod shell;
 mod state;
 
 use crate::workspace::WorkspaceWindow;
+use cloak_ui_kit::SphereViewRegistry;
 use gpui_kit::*;
 use state::WorkWorkbenchView;
-use std::collections::HashMap;
-
-#[derive(Default)]
-struct WorkSphereRegistry {
-    views: HashMap<EntityId, Entity<WorkWorkbenchView>>,
-}
-
-impl Global for WorkSphereRegistry {}
 
 pub(crate) fn remove_work_view(ws_id: EntityId, cx: &mut App) {
-    if !cx.has_global::<WorkSphereRegistry>() {
-        return;
-    }
-    cx.update_global::<WorkSphereRegistry, _>(|reg, _| {
-        reg.views.remove(&ws_id);
-    });
+    SphereViewRegistry::<WorkWorkbenchView>::remove(ws_id, cx);
 }
 
 impl WorkspaceWindow {
+    fn work_view(&self, cx: &mut Context<Self>) -> Entity<WorkWorkbenchView> {
+        let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
+        let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());
+        let initial_sess = self.session.read(cx).clone();
+        SphereViewRegistry::get_or_insert(ws_id, cx, |cx| {
+            WorkWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
+        })
+    }
+
+    pub fn apply_work_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.work_view(cx);
+        view.update(cx, |v, cx| {
+            v.apply_sub_route(sub, item_id);
+            cx.notify();
+        });
+    }
+
     pub(crate) fn render_work_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ws_id = cx.entity_id();
-        let existing = cx
-            .try_global::<WorkSphereRegistry>()
-            .and_then(|reg| reg.views.get(&ws_id).cloned());
-
-        let view = if let Some(v) = existing {
-            v
-        } else {
-            let ws_entity = cx.entity();
-            let svc = self.service.clone();
-            let sess_ent = self.session.clone();
-            let host_ent = self.host_readonly.clone();
-            let initial_sess = self.session.read(cx).clone();
-            let created = cx.new(|cx| {
-                WorkWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
-            });
-            if !cx.has_global::<WorkSphereRegistry>() {
-                cx.set_global(WorkSphereRegistry::default());
-            }
-            cx.update_global::<WorkSphereRegistry, _>(|reg, _| {
-                reg.views.insert(ws_id, created.clone());
-            });
-            created
-        };
-
+        let view = self.work_view(cx);
         div()
             .id("work-sphere-surface")
             .size_full()

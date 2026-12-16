@@ -12,8 +12,8 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateClearSignRequest, PrivateFundsRailId,
 };
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, break_ui_toolbar, dev_preview_banner, notice_banner,
-    parse_deep_link_sub_route, window_mount_hook,
+    BreakUiMode, NoticeTone, break_ui_toolbar, dev_preview_banner, mark_deep_link_consumed,
+    notice_banner, parse_deep_link_sub_route, window_mount_hook,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -84,25 +84,86 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    pub fn apply_private_funds_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let win_id = self.window_id.clone();
+        let switched = with_window_state(cx, &win_id, |s| s.apply_sub_route(sub, item_id));
+        if let Some(target) = switched {
+            self.apply_rail_change_lifecycle(target, cx);
+            ensure_window_inputs(window, cx, &win_id);
+            sync_inputs_for_rail(window, cx, &win_id, target);
+            update_window_state(cx, &win_id, |s| s.pending_input_sync = None);
+            self.active_review = None;
+        }
+        cx.notify();
+    }
+
+    fn apply_rail_change_lifecycle(&self, target: PrivateFundsRailId, cx: &mut Context<Self>) {
+        let _ = self
+            .service
+            .handle_lifecycle_event(LifecycleEvent::RailChanged {
+                new_rail: target.key().into(),
+            });
+        let snap = self.service.snapshot().ok();
+        if let Some(ref s) = snap {
+            self.session.update(cx, |sess, _| sess.apply_snapshot(s));
+        }
+        self.funds.update(cx, |f, _| {
+            if let Some(ref s) = snap {
+                f.apply_snapshot(s);
+            }
+            f.selected_rail = target.key().into();
+            f.deactivated_message = Some(format!(
+                "Previous rail deactivated and owned clipboard cleared on switch to {}.",
+                target.spec().short_label
+            ));
+        });
+    }
+
     pub(crate) fn render_private_funds_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sess = self.session.read(cx).clone();
-        let funds = self.funds.read(cx).clone();
         let last_dl = self.host_readonly.read(cx).last_deep_link.clone();
         let win_id = self.window_id.clone();
 
+        let pending_dl = last_dl.as_deref().and_then(|dl| {
+            let (sub, item_id) =
+                parse_deep_link_sub_route(dl, &["Deep link routed to Private Funds ("])?;
+            Some((dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
+        });
+        let switched_rail = if let Some((raw_dl, sub, item_id)) = pending_dl {
+            let marked = mark_deep_link_consumed(&raw_dl);
+            self.host_readonly.update(cx, |h, _| {
+                h.last_deep_link = Some(marked);
+            });
+            with_window_state(cx, &win_id, |s| {
+                s.apply_sub_route(Some(&sub), item_id.as_deref())
+            })
+        } else {
+            None
+        };
+        if let Some(target) = switched_rail {
+            self.apply_rail_change_lifecycle(target, cx);
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.active_review = None;
+                    cx.notify();
+                });
+            });
+        }
+
+        let sess = self.session.read(cx).clone();
+        let funds = self.funds.read(cx).clone();
         let st = with_window_state(cx, &win_id, |s| {
-            if let Some(ref dl) = last_dl
-                && s.last_consumed_deep_link.as_deref() != Some(dl.as_str())
-                && let Some((sub, item_id)) =
-                    parse_deep_link_sub_route(dl, &["Deep link routed to Private Funds ("])
-            {
-                s.apply_sub_route(Some(sub), item_id);
-                s.last_consumed_deep_link = Some(dl.clone());
-            }
             s.sync_with_session(&sess);
             s.clone()
         });
         let win_hook = win_id.clone();
+        let weak_ws = cx.weak_entity();
 
         if !st.terms_accepted {
             return div()
@@ -110,6 +171,14 @@ impl WorkspaceWindow {
                 .size_full()
                 .child(window_mount_hook(move |w, cx| {
                     ensure_window_eviction(&win_hook, w, cx);
+                    if let Some(rail) =
+                        with_window_state(cx, &win_hook, |s| s.pending_input_sync.take())
+                    {
+                        let _ = weak_ws.update(cx, |_, cx| {
+                            ensure_window_inputs(w, cx, &win_hook);
+                            sync_inputs_for_rail(w, cx, &win_hook, rail);
+                        });
+                    }
                 }))
                 .child(self.render_terms_gate(cx))
                 .into_any_element();
@@ -149,6 +218,14 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .child(window_mount_hook(move |w, cx| {
                 ensure_window_eviction(&win_hook, w, cx);
+                if let Some(rail) =
+                    with_window_state(cx, &win_hook, |s| s.pending_input_sync.take())
+                {
+                    let _ = weak_ws.update(cx, |_, cx| {
+                        ensure_window_inputs(w, cx, &win_hook);
+                        sync_inputs_for_rail(w, cx, &win_hook, rail);
+                    });
+                }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape"

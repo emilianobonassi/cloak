@@ -143,7 +143,6 @@ pub struct CloudUiState {
     pub blackthorn_verify_details_open: bool,
     pub blackthorn_rekor_index: i64,
     pub selected_item_id: Option<String>,
-    pub last_consumed_deep_link: Option<String>,
     pub status_notice: Option<StampedNote>,
 }
 
@@ -213,7 +212,6 @@ impl Default for CloudUiState {
             blackthorn_verify_details_open: false,
             blackthorn_rekor_index: 4_123_639_605,
             selected_item_id: None,
-            last_consumed_deep_link: None,
             status_notice: None,
         }
     }
@@ -372,6 +370,7 @@ impl CloudUiState {
         let clear = offline || profile == SecurityProfile::LocalOnly;
         if clear || !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             self.active_tab = CloudTab::Overview;
+            self.selected_item_id = None;
         }
         if clear || self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor) {
             self.near_proof_verified_stamp = None;

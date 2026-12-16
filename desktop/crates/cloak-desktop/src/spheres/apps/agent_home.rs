@@ -9,13 +9,15 @@ use super::break_ui::{
 use super::state::{AppsPostureStamp, AppsUiState};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agent_home::{CapabilityScope, JobState};
+use cloak_core::antseed_mcp::collect_antseed_pending_proposals;
 use cloak_core::app_platform::{PendingProposalStatus, compute_posture_hash};
 use cloak_core::approval_contract::{APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS};
+use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, choice_btn, empty_group,
     end_truncate, format_usd_micros, grouped_rows, header_bar, human_plural, kv_sub,
     middle_truncate, notice_banner, pick, quiet_value, row_divider, section_header, settings_group,
-    virtual_list_frame, vlist_row,
+    v_scroll, virtual_list_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -59,6 +61,31 @@ impl WorkspaceWindow {
                     wallet_proposal_id: Some(w.proposal_id.clone()),
                 });
             }
+            if let Some(data_dir) = self.service.db_path().parent()
+                && data_dir.join("antseed").join("journal.json").exists()
+            {
+                let blocked =
+                    stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud;
+                for p in collect_antseed_pending_proposals(
+                    data_dir,
+                    blocked,
+                    sess.policy_epoch,
+                    chrono::Utc::now(),
+                ) {
+                    all_proposals.push(UnifiedProposalRow {
+                        id: p.id,
+                        domain_id: p.domain_id,
+                        domain_title: p.domain_title,
+                        title: p.title,
+                        exact_effect: p.exact_effect,
+                        proposed_by: p.proposed_by,
+                        status: p.status,
+                        stale_reason: p.stale_reason,
+                        cost_micro_usd: p.cost_micro_usd,
+                        wallet_proposal_id: None,
+                    });
+                }
+            }
         }
         all_proposals.extend(build_unified_proposals(
             ui.break_ui_mode,
@@ -82,12 +109,7 @@ impl WorkspaceWindow {
         let packs = build_context_packs(ui.break_ui_mode);
         let jobs = build_job_journal_rows(ui.break_ui_mode);
 
-        v_flex()
-            .id("agent-home-tab-scroll")
-            .size_full()
-            .min_w_0()
-            .gap_3()
-            .overflow_y_scroll()
+        v_scroll("agent-home-tab-scroll")
             .child(
                 settings_group("agent-home-policy-epoch-group", cx)
                     .child(adaptive_row(

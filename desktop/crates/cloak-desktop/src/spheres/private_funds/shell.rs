@@ -10,7 +10,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
 use cloak_ui_kit::{
     Btn, NoticeTone, PrivacyBadgeTone, act_btn, adaptive_row, choice_btn, choice_strip, col,
     end_truncate, header_bar, human_plural, kv_group, notice_banner, pick, privacy_pill,
-    quiet_value, row_wrap, scroll_pane, virtual_list_frame, vlist_row, wrap_bar,
+    quiet_value, row_wrap, scroll_pane, sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -140,18 +140,8 @@ impl WorkspaceWindow {
             ("Fiat & Mixnet", &[R::Monerium, R::GnosisVpn]),
             ("Signer & DeFi", &[R::NativeSignerDefi]),
         ];
-        v_flex()
-            .id("private-rail-sidebar")
-            .w(px(164.))
-            .flex_shrink_0()
-            .h_full()
-            .p_2()
-            .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .overflow_y_scroll()
-            .children(GROUPS.iter().flat_map(|(grp, rails)| {
+        sidebar_rail("private-rail-sidebar", 164.0, cx).children(GROUPS.iter().flat_map(
+            |(grp, rails)| {
                 let mut els: Vec<AnyElement> = vec![
                     div()
                         .px_2()
@@ -178,7 +168,8 @@ impl WorkspaceWindow {
                     );
                 }
                 els
-            }))
+            },
+        ))
     }
 
     pub(super) fn render_shared_toolbar(

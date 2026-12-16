@@ -23,7 +23,7 @@ use cloak_core::taskmarket::{
 };
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
-use cloak_ui_kit::{BreakUiMode, human_plural, parse_deep_link_sub_route};
+use cloak_ui_kit::{BreakUiMode, human_plural, mark_deep_link_consumed, parse_deep_link_sub_route};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -175,7 +175,6 @@ pub struct WorkWorkbenchView {
     pub(crate) last_profile: SecurityProfile,
     pub(crate) last_offline: bool,
     pub(crate) last_tor_available: bool,
-    pub(crate) last_consumed_deep_link: Option<String>,
     pub(crate) pending_sync_search: Option<String>,
     pub(crate) scroll_handle: VirtualListScrollHandle,
     pub(crate) search_input: Option<Entity<InputState>>,
@@ -364,15 +363,23 @@ async fn execute_taskmarket_op(
             let main_res = if let Some((api_base, _)) = task_link_target(&query) {
                 fetch_tm_link(&mut ctrl, &data_dir, query.clone(), api_base)
                     .await
-                    .map(|r| (vec![r.clone()], Some(r.id)))
+                    .map(|r| {
+                        let warn = r.flagged_untrusted.then(|| {
+                            format!(
+                                "Loaded {}, but safety checks flagged prompt-injection or secret patterns. Chat handoff blocked.",
+                                r.id
+                            )
+                        });
+                        (vec![r.clone()], Some(r.id), warn)
+                    })
             } else {
                 fetch_tm_browse(&mut ctrl, &data_dir, &query)
                     .await
-                    .map(|rows| (rows, None))
+                    .map(|rows| (rows, None, None))
             };
             let hl_res = fetch_tm_highlighted(&mut ctrl, &data_dir).await;
             let (rows, select_id, mut err_parts) = match main_res {
-                Ok((r, sel)) => (Some(r), sel, Vec::new()),
+                Ok((r, sel, warn)) => (Some(r), sel, warn.into_iter().collect()),
                 Err(e) => (None, None, vec![format!("Browse failed: {e}")]),
             };
             let (highlighted, partial_err) = match hl_res {
@@ -474,7 +481,6 @@ impl WorkWorkbenchView {
             last_profile: initial_sess.security_profile,
             last_offline: initial_sess.offline_session_enforced,
             last_tor_available: initial_sess.tor_available,
-            last_consumed_deep_link: None,
             pending_sync_search: None,
             scroll_handle: VirtualListScrollHandle::new(),
             search_input: None,
@@ -577,21 +583,29 @@ impl WorkWorkbenchView {
         self.proposal_drawer = None;
     }
 
-    pub(crate) fn sync_deep_link(&mut self, cx: &App) -> bool {
+    pub(crate) fn sync_deep_link(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(dl) = self.host_readonly.read(cx).last_deep_link.clone() else {
             return false;
         };
-        if self.last_consumed_deep_link.as_deref() == Some(dl.as_str()) {
-            return false;
-        }
         let Some((sub, item_id)) =
             parse_deep_link_sub_route(&dl, &["Deep link routed to Local Work ("])
         else {
             return false;
         };
         self.apply_sub_route(Some(sub), item_id);
-        self.last_consumed_deep_link = Some(dl);
+        let consumed = mark_deep_link_consumed(&dl);
+        self.host_readonly.update(cx, |h, _| {
+            h.last_deep_link = Some(consumed);
+        });
         true
+    }
+
+    pub(crate) fn select_row_id(&mut self, id: String, cx: &mut Context<Self>) {
+        self.selected_item_id = Some(id.clone());
+        if self.active_tab == WorkTabId::Taskmarket {
+            self.last_taskmarket_selected_id = Some(id);
+        }
+        cx.notify();
     }
 
     pub(crate) fn reset_scroll(&self) {
@@ -653,6 +667,9 @@ impl WorkWorkbenchView {
         self.fetch_token.generation = self.fetch_token.generation.saturating_add(1);
         self.fetch_token.revision = self.fetch_token.revision.saturating_add(1);
         self.refresh_busy = false;
+        if self.status_notice.as_deref() == Some("Loading live Taskmarket data…") {
+            self.status_notice = None;
+        }
         self.fetch_token
     }
 
@@ -991,6 +1008,11 @@ impl WorkWorkbenchView {
                 }
                 let Ok(live) = this.service.snapshot() else {
                     this.refresh_busy = false;
+                    this.in_flight_abort = None;
+                    if this.status_notice.as_deref() == Some("Loading live Taskmarket data…") {
+                        this.status_notice = None;
+                    }
+                    cx.notify();
                     return;
                 };
                 if live.locked
@@ -1001,6 +1023,10 @@ impl WorkWorkbenchView {
                 {
                     this.refresh_busy = false;
                     this.in_flight_abort = None;
+                    if this.status_notice.as_deref() == Some("Loading live Taskmarket data…") {
+                        this.status_notice = None;
+                    }
+                    cx.notify();
                     return;
                 }
                 this.refresh_busy = false;
@@ -1180,7 +1206,50 @@ impl WorkWorkbenchView {
         if let Some(reason) = self.proposal_block_reason(&drawer_snapshot, &live_sess) {
             return self.fail(reason, cx);
         }
-        let op_id = drawer_snapshot.operation_id;
+        let op_id = drawer_snapshot.operation_id.clone();
+        if let Some(action_name) = op_id.strip_prefix("cloak_antseed_propose_action:") {
+            let db = self.service.db_path();
+            let Some(data_dir) = db.parent() else {
+                return self.fail("Profile data directory unavailable.", cx);
+            };
+            let args = serde_json::json!({
+                "action": action_name,
+                "destination": "antseed://base/8453",
+                "summary": drawer_snapshot.summary,
+                "arguments": {
+                    "proposalId": drawer_snapshot.proposal_id,
+                    "effectDigestSha256": drawer_snapshot.effect_digest_sha256,
+                },
+                "maxCostMicroUsd": 0,
+            });
+            let ctx = self.antseed_mcp_ctx(&live_sess);
+            match dispatch_antseed_mcp_tool(data_dir, "cloak_antseed_propose_action", &args, &ctx) {
+                Ok(val) => {
+                    let pid = val
+                        .get("proposalId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("staged");
+                    let sha = val
+                        .get("argsSha256")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if let Some(drawer) = self.proposal_drawer.as_mut() {
+                        drawer.outcome_status = Some(format!(
+                            "Staged in Proposals Inbox ({pid} · {sha}) awaiting owner authorization."
+                        ));
+                    }
+                    self.status_notice = Some(format!(
+                        "Antseed proposal {pid} staged via cloak_antseed_propose_action ({action_name})."
+                    ));
+                    self.error_notice = None;
+                    cx.notify();
+                }
+                Err((_, code, msg)) => {
+                    self.fail(format!("Antseed proposal rejected ({code}): {msg}"), cx);
+                }
+            }
+            return;
+        }
         if let Some(drawer) = self.proposal_drawer.as_mut() {
             drawer.outcome_status = Some(format!(
                 "Preview staged with verified ApprovalBindingV3 JCS SHA-256 (epoch {}, gen {}).",
@@ -1382,7 +1451,11 @@ impl WorkWorkbenchView {
     }
 
     fn antseed_mcp_ctx(&self, sess: &AppSession) -> DomainMcpCallContext {
-        let (tor_socks_port, tor_socks_unix_path) = self.live_managed_tor_endpoint();
+        let (tor_socks_port, tor_socks_unix_path) = if sess.tor_available {
+            self.live_managed_tor_endpoint()
+        } else {
+            (None, None)
+        };
         DomainMcpCallContext {
             caller_label: Some("cloak-desktop-work-antseed".into()),
             is_remote: false,
@@ -1461,7 +1534,8 @@ impl WorkWorkbenchView {
             ) {
                 Ok(val) => {
                     let has_cache = val
-                        .get("hasMarketCache")
+                        .get("cached")
+                        .or_else(|| val.get("hasMarketCache"))
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
                     let parsed = val
@@ -1536,6 +1610,21 @@ impl WorkWorkbenchView {
     }
 }
 
+fn usd_per_million_to_micros(val: &serde_json::Value, key: &str) -> Option<u64> {
+    let f = val.get(key)?.as_f64()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    let scaled = (f * 1_000_000.0).round();
+    if !scaled.is_finite() || scaled < 0.0 {
+        return None;
+    }
+    format!("{scaled:.0}")
+        .parse::<u64>()
+        .ok()
+        .or(Some(u64::MAX))
+}
+
 fn parse_antseed_offer((ix, val): (usize, &serde_json::Value)) -> AntseedOfferSelection {
     let s = |keys: &[&str], fallback: &str| {
         keys.iter()
@@ -1545,32 +1634,81 @@ fn parse_antseed_offer((ix, val): (usize, &serde_json::Value)) -> AntseedOfferSe
             .unwrap_or(fallback)
             .to_owned()
     };
-    let price_micro = val
+    let in_usd = usd_per_million_to_micros(val, "inputUsdPerMillion");
+    let out_usd = usd_per_million_to_micros(val, "outputUsdPerMillion");
+    let (price_micro, is_free, price_label) = if in_usd.is_some() || out_usd.is_some() {
+        let (im, om) = (in_usd.unwrap_or(0), out_usd.unwrap_or(0));
+        let total = im.saturating_add(om);
+        let has_priced = val
+            .get("hasPricedUnits")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let free = val
+            .get("isFree")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(total == 0);
+        let lbl = if free {
+            "Free ($0.00)".into()
+        } else if !has_priced {
+            "Unpriced".into()
+        } else {
+            format!(
+                "{} / {} per 1M",
+                cloak_ui_kit::format_usd_micros(im),
+                cloak_ui_kit::format_usd_micros(om)
+            )
+        };
+        (total, free, lbl)
+    } else if let Some(micro) = val
         .get("priceMicroUsd")
         .or_else(|| val.get("inputPriceMicroUsd"))
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or_else(|| {
-            val.get("isFree")
-                .and_then(serde_json::Value::as_bool)
-                .map_or(100_000, |free| if free { 0 } else { 100_000 })
-        });
-    let is_free = val
-        .get("isFree")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(price_micro == 0);
+    {
+        let free = val
+            .get("isFree")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(micro == 0);
+        let lbl = if free {
+            "Free ($0.00)".into()
+        } else {
+            cloak_ui_kit::format_usd_micros(micro)
+        };
+        (micro, free, lbl)
+    } else if let Some(free) = val.get("isFree").and_then(serde_json::Value::as_bool) {
+        let micro = if free { 0 } else { 100_000 };
+        let lbl = if free {
+            "Free ($0.00)".into()
+        } else {
+            cloak_ui_kit::format_usd_micros(micro)
+        };
+        (micro, free, lbl)
+    } else {
+        (0, false, "Price unavailable".into())
+    };
     let latency_ms = val
         .get("latencyMs")
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
-    let offer_id = s(&["offerId", "id"], &format!("offer-{}", ix + 1));
-    let provider_id = s(&["peerId", "providerId", "provider"], "antseed-peer");
-    let model_id = s(&["modelId", "service", "model"], "unknown-model");
-    let label = s(&["label", "name", "displayName"], &model_id);
-    let price_label = if is_free {
-        "Free ($0.00)".into()
-    } else {
-        cloak_ui_kit::format_usd_micros(price_micro)
-    };
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let provider_id = s(
+        &[
+            "sellerName",
+            "peerId",
+            "sellerAddress",
+            "providerId",
+            "provider",
+        ],
+        "antseed-peer",
+    );
+    let model_id = s(&["service", "modelId", "model"], "unknown-model");
+    let offer_id = s(
+        &["offerId", "id"],
+        &format!("{provider_id}:{model_id}:{}", ix + 1),
+    );
+    let label = s(
+        &["serviceDisplayName", "label", "name", "displayName"],
+        &model_id,
+    );
     AntseedOfferSelection {
         offer_id,
         provider_id,

@@ -13,7 +13,7 @@ use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
     choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate,
     human_plural, middle_truncate, notice_banner, pick, quiet_value, row_wrap, section_header,
-    selectable_vlist_row, virtual_list_frame, wrap_bar,
+    selectable_vlist_row, sidebar_rail, virtual_list_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -140,17 +140,8 @@ impl RegentsWorkbenchView {
     }
 
     fn render_product_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("regents-product-rail")
-            .w(px(196.))
-            .flex_shrink_0()
-            .h_full()
+        sidebar_rail("regents-product-rail", 196.0, cx)
             .p_2p5()
-            .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .overflow_y_scroll()
             .child(
                 h_flex()
                     .px_2()

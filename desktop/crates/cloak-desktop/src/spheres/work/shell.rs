@@ -13,7 +13,8 @@ use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, break_ui_toolbar, btn, choice_btn,
     compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate, grouped_rows,
     human_plural, kv_row, middle_truncate, modal_frame, notice_banner, page_header, pick,
-    quiet_value, row_wrap, selectable_vlist_row, virtual_list_frame, vlist_flex_frame, wrap_bar,
+    quiet_value, selectable_vlist_row, sidebar_rail, virtual_list_frame, vlist_flex_frame,
+    wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -39,26 +40,31 @@ impl Render for WorkWorkbenchView {
         let vp = window.viewport_size();
         let (compact, short) = (vp.width < px(960.), vp.height < px(700.));
 
-        let header_actions = row_wrap()
+        let header_actions = h_flex()
+            .id("work-header-actions")
             .min_w_0()
             .max_w_full()
-            .child(btn(
+            .gap_1()
+            .items_center()
+            .when(compact, |r| r.overflow_x_scroll())
+            .when(!compact, |r| r.flex_wrap())
+            .child(div().flex_shrink_0().child(btn(
                 "work-refresh-btn",
                 pick(self.refresh_busy, "Refreshing...", "Refresh"),
                 Btn::Ghost,
                 self.refresh_busy
                     || (spec.requires_private_cloud_online && !self.is_network_allowed(&sess)),
                 cx.listener(|this, _, _, cx| this.trigger_refresh(cx)),
-            ))
-            .when(show_break_ui && !short, |row| {
-                row.child(break_ui_toolbar(
+            )))
+            .when(show_break_ui, |row| {
+                row.child(div().flex_shrink_0().child(break_ui_toolbar(
                     "work",
                     self.break_ui_mode,
                     cx.listener(|this, mode: &BreakUiMode, _, cx| {
                         this.set_break_ui_mode(*mode, cx)
                     }),
                     cx,
-                ))
+                )))
             })
             .into_any_element();
 
@@ -78,17 +84,26 @@ impl Render for WorkWorkbenchView {
                 cx,
             ))
             .when(self.break_ui_mode != BreakUiMode::Normal, |el| {
-                el.child(dev_preview_banner(
-                    self.break_ui_mode,
-                    "Showing synthetic preview rows — switch to Live for real workspace state.",
-                    cx,
-                ))
+                el.child(if short {
+                    notice_banner(
+                        NoticeTone::InfoBlue,
+                        format!("BreakUI Preview ({})", self.break_ui_mode.label()),
+                        None,
+                        cx,
+                    )
+                } else {
+                    dev_preview_banner(
+                        self.break_ui_mode,
+                        "Showing synthetic preview rows — switch to Live for real workspace state.",
+                        cx,
+                    )
+                })
             })
             .when_some(honesty_banner, |el, (title, body)| {
                 el.child(notice_banner(
                     NoticeTone::Neutral,
                     title,
-                    Some(body.into()),
+                    (!short).then(|| body.into()),
                     cx,
                 ))
             })
@@ -96,6 +111,7 @@ impl Render for WorkWorkbenchView {
                 el.child(self.render_action_graph_strip(
                     &primary,
                     blockers.len().saturating_sub(1),
+                    short,
                     &sess,
                     cx,
                 ))
@@ -121,15 +137,25 @@ impl Render for WorkWorkbenchView {
                         c.child(self.render_selected_row_detail(&r, cx))
                     })
                     .child(self.render_domain_panel(&sess, cx))
-                    .when(show_break_ui && short, |c| {
-                        c.child(break_ui_toolbar(
-                            "work",
-                            self.break_ui_mode,
-                            cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                this.set_break_ui_mode(*mode, cx)
-                            }),
-                            cx,
-                        ))
+                    .into_any_element()
+            } else if filtered.is_empty() {
+                v_flex()
+                    .id("work-split-body")
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .when_some(self.proposal_drawer.clone(), |c, d| {
+                        c.child(self.render_proposal_drawer(&d, &sess, cx))
+                    })
+                    .when_some(self.selected_row(), |c, r| {
+                        c.child(self.render_selected_row_detail(&r, cx))
+                    })
+                    .when(self.active_tab == WorkTabId::Taskmarket, |c| {
+                        c.child(self.render_virtualized_list(Vec::new(), compact, 0.0, cx))
+                    })
+                    .child(self.render_domain_panel(&sess, cx))
+                    .when(self.active_tab != WorkTabId::Taskmarket, |c| {
+                        c.child(self.render_virtualized_list(Vec::new(), compact, 0.0, cx))
                     })
                     .into_any_element()
             } else {
@@ -144,8 +170,9 @@ impl Render for WorkWorkbenchView {
                     .child(
                         v_flex()
                             .id("work-detail-column")
-                            .w(px(320.))
-                            .min_w(px(240.))
+                            .flex_1()
+                            .min_w(px(340.))
+                            .max_w(px(520.))
                             .h_full()
                             .gap_3()
                             .overflow_y_scroll()
@@ -199,18 +226,8 @@ impl WorkWorkbenchView {
     }
 
     fn render_tab_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("work-tab-rail")
-            .w(px(184.))
-            .flex_shrink_0()
-            .h_full()
-            .p_2p5()
-            .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .overflow_y_scroll()
-            .children(WorkCategory::ALL.iter().copied().map(|cat| {
+        sidebar_rail("work-tab-rail", 184.0, cx).p_2p5().children(
+            WorkCategory::ALL.iter().copied().map(|cat| {
                 v_flex()
                     .w_full()
                     .gap_0p5()
@@ -247,13 +264,15 @@ impl WorkWorkbenchView {
                                 .w_full()
                             }),
                     )
-            }))
+            }),
+        )
     }
 
     fn render_action_graph_strip(
         &self,
         blocker: &ActionBlocker,
         remaining: usize,
+        short: bool,
         sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -288,7 +307,7 @@ impl WorkWorkbenchView {
                     .min_w_0()
                     .gap_0p5()
                     .child(div().text_xs().font_semibold().child(title))
-                    .child(quiet_value(blocker.detail.clone(), cx)),
+                    .when(!short, |c| c.child(quiet_value(blocker.detail.clone(), cx))),
             )
             .when_some(blocker.cta_label, |el, label| {
                 el.child(btn(
@@ -348,7 +367,7 @@ impl WorkWorkbenchView {
             .id("work-facet-strip")
             .min_w_0()
             .gap_1()
-            .when(compact, |row| row.overflow_x_scroll())
+            .when(compact, |row| row.w_full().overflow_x_scroll())
             .when(!compact, |row| row.flex_wrap())
             .children(spec.facets_pipe.split('|').map(|facet| {
                 let f_owned = facet.to_owned();
@@ -363,20 +382,16 @@ impl WorkWorkbenchView {
                     }),
                 ))
             }));
-        h_flex()
+        wrap_bar()
             .id("work-filter-bar")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .items_center()
-            .when(!compact, |row| row.flex_wrap())
+            .gap_1p5()
             .when_some(self.search_input.as_ref(), |el, input| {
                 el.child(
                     Input::new(input)
                         .id("work-inline-search")
                         .flex_1()
-                        .min_w(px(110.))
-                        .max_w(px(280.)),
+                        .min_w(px(100.))
+                        .max_w(px(260.)),
                 )
             })
             .when(is_tm, |row| {
@@ -398,12 +413,7 @@ impl WorkWorkbenchView {
                 ))
             })
             .child(facets)
-            .child(
-                div()
-                    .ml_auto()
-                    .flex_shrink_0()
-                    .child(quiet_value(count_text, cx)),
-            )
+            .child(div().flex_shrink_0().child(quiet_value(count_text, cx)))
     }
 
     fn render_virtualized_list(
@@ -435,6 +445,9 @@ impl WorkWorkbenchView {
                     cx.listener(|this, _, window, cx| {
                         this.filter_query.clear();
                         this.submitted_query.clear();
+                        if this.active_tab == WorkTabId::Antseed {
+                            this.antseed_nav_mut().network_query.clear();
+                        }
                         this.active_facet = "All".into();
                         this.reset_scroll();
                         if let Some(inp) = &this.search_input {
@@ -485,8 +498,7 @@ impl WorkWorkbenchView {
                                         pick(is_sel, "Selected", "Inspect"),
                                         Btn::Ghost,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.selected_item_id = Some(rid_btn.clone());
-                                            cx.notify();
+                                            this.select_row_id(rid_btn.clone(), cx);
                                         }),
                                     ))
                                     .when(row.proposal_operation_id.is_some(), |r| {
@@ -495,7 +507,7 @@ impl WorkWorkbenchView {
                                             "Review…",
                                             Btn::Ghost,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.selected_item_id = Some(row_rev.id.clone());
+                                                this.select_row_id(row_rev.id.clone(), cx);
                                                 this.open_proposal_for_row(&row_rev, cx);
                                             }),
                                         ))
@@ -520,8 +532,7 @@ impl WorkWorkbenchView {
                             ),
                             right,
                             cx.listener(move |this, _, _, cx| {
-                                this.selected_item_id = Some(rid.clone());
-                                cx.notify();
+                                this.select_row_id(rid.clone(), cx);
                             }),
                             cx,
                         ))

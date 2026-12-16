@@ -11,8 +11,8 @@ use crate::spheres::local::catalog::{
 };
 use crate::spheres::local::registry::{
     LocalPage, adaptive_row, direct_downloads_allowed, local_boundary_pill, local_page_shell,
-    render_empty_state, render_inline_mode_switch_bar, render_virtual_rows, render_wrapped_url_row,
-    vrow_line,
+    render_empty_state, render_inline_mode_switch_bar, render_virtual_or_empty,
+    render_virtual_rows, render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::local_ui_entity;
 use crate::workspace::WorkspaceWindow;
@@ -82,54 +82,44 @@ impl WorkspaceWindow {
             .when_some(refused_notice, |el, msg| {
                 el.child(notice_banner(NoticeTone::SecurityOrange, "Automatic Secret-File Refusal Guard", Some(msg.into()), cx))
             })
-            .child(if items.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                items,
+                (
                     "inbox-empty-state",
                     "Private Inbox is clear",
                     "Capture voice transcripts, clipboard notes, or local markdown files here before promoting them into your Library.",
                     None,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(items);
-                let count = rows.len();
-                render_virtual_rows(
-                    "local-inbox-virtual",
-                    count,
-                    if narrow_320 { 114.0 } else { 82.0 },
-                    340.0,
-                    &inbox_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let item = &rows[ix];
-                        let (item_id, slug, promoted) = (item.id.clone(), safe_library_slug(&item.title), item.promoted);
-                        vrow_line(
-                            format!("inbox-row-{item_id}"),
-                            format!("{} · {}", end_truncate(&item.title, 48), item.status),
-                            format!("{} · {}", end_truncate(&item.preview, 96), item.source_label),
-                            btn(
-                                format!("inbox-promote-{item_id}"),
-                                if promoted { "Promoted" } else { "Promote to Library" },
-                                Btn::Primary,
-                                promoted,
-                                cx.listener(move |this, _, _, cx| {
-                                    let (id_c, slug_c) = (item_id.clone(), slug.clone());
-                                    this.update_local_ui(cx, |s| {
-                                        if let Some(slot) = s.inbox_items.iter_mut().find(|i| i.id == id_c) {
-                                            slot.promoted = true;
-                                            slot.status = "Triaged";
-                                        }
-                                        s.status_notice = Some(format!("Promoted note to approved Library as '{slug_c}'."));
-                                    });
-                                }),
-                            ),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                ),
+                "local-inbox-virtual",
+                (if narrow_320 { 114.0 } else { 82.0 }, 340.0),
+                &inbox_scroll,
+                cx,
+                |_this, item, _ix, _win, cx| {
+                    let (item_id, slug, promoted) = (item.id.clone(), safe_library_slug(&item.title), item.promoted);
+                    vrow_line(
+                        format!("inbox-row-{item_id}"),
+                        format!("{} · {}", end_truncate(&item.title, 48), item.status),
+                        format!("{} · {}", end_truncate(&item.preview, 96), item.source_label),
+                        btn(
+                            format!("inbox-promote-{item_id}"),
+                            if promoted { "Promoted" } else { "Promote to Library" },
+                            Btn::Primary,
+                            promoted,
+                            cx.listener(move |this, _, _, cx| {
+                                let (id_c, slug_c) = (item_id.clone(), slug.clone());
+                                this.update_local_ui(cx, |s| {
+                                    if let Some(slot) = s.inbox_items.iter_mut().find(|i| i.id == id_c) {
+                                        slot.promoted = true;
+                                        slot.status = "Triaged";
+                                    }
+                                    s.status_notice = Some(format!("Promoted note to approved Library as '{slug_c}'."));
+                                });
+                            }),
+                        ),
+                        cx,
+                    )
+                },
+            ))
     }
 
     pub(crate) fn render_local_memory_and_projects(
@@ -260,62 +250,52 @@ impl WorkspaceWindow {
                 Some("Versioned SHA-256 checkpoints (owner-only 0600, capped at 50) for Profile, Memory, Inbox, and Projects.".into()),
                 cx,
             ))
-            .child(if snaps.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                snaps,
+                (
                     "snapshots-empty",
                     "No Knowledge Snapshots saved",
                     "Click Capture Snapshot above to save a rollback checkpoint.",
                     None,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(snaps);
-                let count = rows.len();
-                render_virtual_rows(
-                    "local-snapshots-virtual",
-                    count,
-                    if narrow_320 { 110.0 } else { 76.0 },
-                    260.0,
-                    &snaps_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let s = &rows[ix];
-                        let (sid, lbl) = (s.id.clone(), s.label.clone());
-                        vrow_line(
-                            format!("snapshot-row-{sid}"),
-                            format!("[{}] {}", s.kind, end_truncate(&s.label, 48)),
-                            format!("{} · sha256:{} · {}", s.created_at, middle_truncate(&s.sha256_short, 16), format_bytes(s.bytes)),
-                            act_btn(
-                                format!("snapshot-rollback-{sid}"),
-                                "Rollback",
-                                Btn::Ghost,
-                                cx.listener(move |this, _, _, cx| {
-                                    let detail = uuid::Uuid::parse_str(&sid)
-                                        .ok()
-                                        .and_then(|uid| {
-                                            this.service
-                                                .db_path()
-                                                .parent()
-                                                .and_then(|d| KnowledgeHistoryStore::open(d).get(uid).ok())
-                                        })
-                                        .map(|snap| {
-                                            format!(
-                                                "Verified on-disk rollback preview for '{lbl}' ({}, sha256:{}).",
-                                                format_bytes(snap.meta.byte_len as u64),
-                                                snap.meta.sha256.chars().take(16).collect::<String>()
-                                            )
-                                        })
-                                        .unwrap_or_else(|| format!("Prepared non-destructive rollback preview for snapshot '{lbl}'."));
-                                    this.set_local_status_notice(detail, cx);
-                                }),
-                            ),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                ),
+                "local-snapshots-virtual",
+                (if narrow_320 { 110.0 } else { 76.0 }, 260.0),
+                &snaps_scroll,
+                cx,
+                |_this, s, _ix, _win, cx| {
+                    let (sid, lbl) = (s.id.clone(), s.label.clone());
+                    vrow_line(
+                        format!("snapshot-row-{sid}"),
+                        format!("[{}] {}", s.kind, end_truncate(&s.label, 48)),
+                        format!("{} · sha256:{} · {}", s.created_at, middle_truncate(&s.sha256_short, 16), format_bytes(s.bytes)),
+                        act_btn(
+                            format!("snapshot-rollback-{sid}"),
+                            "Rollback",
+                            Btn::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                let detail = uuid::Uuid::parse_str(&sid)
+                                    .ok()
+                                    .and_then(|uid| {
+                                        this.service
+                                            .db_path()
+                                            .parent()
+                                            .and_then(|d| KnowledgeHistoryStore::open(d).get(uid).ok())
+                                    })
+                                    .map(|snap| {
+                                        format!(
+                                            "Verified on-disk rollback preview for '{lbl}' ({}, sha256:{}).",
+                                            format_bytes(snap.meta.byte_len as u64),
+                                            snap.meta.sha256.chars().take(16).collect::<String>()
+                                        )
+                                    })
+                                    .unwrap_or_else(|| format!("Prepared non-destructive rollback preview for snapshot '{lbl}'."));
+                                this.set_local_status_notice(detail, cx);
+                            }),
+                        ),
+                        cx,
+                    )
+                },
+            ))
     }
 
     pub(crate) fn render_local_secrets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {

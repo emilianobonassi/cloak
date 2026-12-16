@@ -14,8 +14,8 @@ use crate::spheres::local::model_download::{
 };
 use crate::spheres::local::registry::{
     adaptive_row, blocked_download_reason, direct_downloads_allowed, local_boundary_pill,
-    local_page_shell, render_empty_state, render_inline_mode_switch_bar, render_virtual_rows,
-    render_wrapped_url_row, vrow_line,
+    local_page_shell, render_empty_state, render_inline_mode_switch_bar, render_virtual_or_empty,
+    render_virtual_rows, render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::{StudioToolTab, SwarmTransportMode, local_ui_entity};
 use crate::workspace::WorkspaceWindow;
@@ -610,52 +610,42 @@ impl WorkspaceWindow {
                 Some("Canonical JCS payloads verified with SHA-256 + Ed25519 before any opt-in upload.".into()),
                 cx,
             ))
-            .child(if receipts.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                receipts,
+                (
                     "bench-receipts-empty",
                     "No benchmark receipts recorded yet",
                     "Run speed-mem-v1 or tool-call-v1 against a local model to generate a signed offline receipt.",
                     None,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(receipts);
-                let count = rows.len();
-                render_virtual_rows(
-                    "bench-receipts-virtual",
-                    count,
-                    if narrow_320 { 112.0 } else { 78.0 },
-                    320.0,
-                    &bench_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let r = &rows[ix];
-                        let (rid, submitted) = (r.id.clone(), r.submitted);
-                        vrow_line(
-                            format!("bench-row-{rid}"),
-                            format!("{} · {}", end_truncate(&r.model_name, 56), r.suite),
-                            format!("{} · {}", r.headline, middle_truncate(&r.sha256_short, 24)),
-                            btn(
-                                format!("bench-submit-{rid}"),
-                                if submitted { "Submitted" } else { "Submit (Opt-in)" },
-                                Btn::Ghost,
-                                submitted || !submit_allowed,
-                                cx.listener(move |this, _, _, cx| {
-                                    if this.require_local_downloads_allowed(cx) {
-                                        this.set_local_status_notice(
-                                            format!("Preview — opt-in Ed25519 receipt submit for {rid} not wired yet."),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            ),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                ),
+                "bench-receipts-virtual",
+                (if narrow_320 { 112.0 } else { 78.0 }, 320.0),
+                &bench_scroll,
+                cx,
+                move |_this, r, _ix, _win, cx| {
+                    let (rid, submitted) = (r.id.clone(), r.submitted);
+                    vrow_line(
+                        format!("bench-row-{rid}"),
+                        format!("{} · {}", end_truncate(&r.model_name, 56), r.suite),
+                        format!("{} · {}", r.headline, middle_truncate(&r.sha256_short, 24)),
+                        btn(
+                            format!("bench-submit-{rid}"),
+                            if submitted { "Submitted" } else { "Submit (Opt-in)" },
+                            Btn::Ghost,
+                            submitted || !submit_allowed,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.require_local_downloads_allowed(cx) {
+                                    this.set_local_status_notice(
+                                        format!("Preview — opt-in Ed25519 receipt submit for {rid} not wired yet."),
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                        cx,
+                    )
+                },
+            ))
     }
 
     /// Pillar 2, Page 3: `Local -> Swarm` (OpenFace 10x Hub / PirateFace).
@@ -931,72 +921,62 @@ impl WorkspaceWindow {
                 )
             })
             .when_some(filter_input, |el, inp| el.child(Input::new(&inp).id("swarm-catalog-search").w_full()))
-            .child(if filtered.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                filtered,
+                (
                     "swarm-empty-state",
                     "No OpenFace witness entries match",
                     "Clear the search filter or inspect a local .torrent / magnet link offline.",
                     None,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(filtered);
-                let count = rows.len();
-                render_virtual_rows(
-                    "swarm-catalog-virtual",
-                    count,
-                    if narrow_320 { 116.0 } else { 86.0 },
-                    340.0,
-                    &swarm_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let item = &rows[ix];
-                        let (repo_for_dl, witness_ok) = (item.repo_id.clone(), item.witness_verified);
-                        vrow_line(
-                            format!("swarm-row-{}", item.id),
-                            middle_truncate(&item.repo_id, 64),
-                            format!(
-                                "rev {} · {} · {} · {} · {} · {}",
-                                middle_truncate(&item.revision, 14),
-                                item.size_label,
-                                human_plural(item.seeders as usize, "peer", "peers"),
-                                item.health_label,
-                                if witness_ok { "OpenFace Ed25519 verified" } else { "Unverified witness (P2P blocked)" },
-                                middle_truncate(&item.source_url, 48)
-                            ),
-                            btn(
-                                format!("swarm-dl-{}", item.id),
-                                if transport == SwarmTransportMode::ConfinedP2p { "P2P" } else { "HTTPS 8x" },
-                                Btn::Primary,
-                                !online_ok || (transport == SwarmTransportMode::ConfinedP2p && !witness_ok),
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.require_local_downloads_allowed(cx) {
-                                        return;
-                                    }
-                                    let repo_c = repo_for_dl.clone();
-                                    this.update_local_ui(cx, |s| {
-                                        if s.swarm_transport == SwarmTransportMode::ConfinedP2p {
-                                            if !witness_ok {
-                                                s.status_notice = Some("Refused P2P: OpenFace Ed25519 witness missing.".into());
-                                            } else {
-                                                s.swarm_pending_p2p_repo = Some(repo_c);
-                                            }
+                ),
+                "swarm-catalog-virtual",
+                (if narrow_320 { 116.0 } else { 86.0 }, 340.0),
+                &swarm_scroll,
+                cx,
+                move |_this, item, _ix, _win, cx| {
+                    let (repo_for_dl, witness_ok) = (item.repo_id.clone(), item.witness_verified);
+                    vrow_line(
+                        format!("swarm-row-{}", item.id),
+                        middle_truncate(&item.repo_id, 64),
+                        format!(
+                            "rev {} · {} · {} · {} · {} · {}",
+                            middle_truncate(&item.revision, 14),
+                            item.size_label,
+                            human_plural(item.seeders as usize, "peer", "peers"),
+                            item.health_label,
+                            if witness_ok { "OpenFace Ed25519 verified" } else { "Unverified witness (P2P blocked)" },
+                            middle_truncate(&item.source_url, 48)
+                        ),
+                        btn(
+                            format!("swarm-dl-{}", item.id),
+                            if transport == SwarmTransportMode::ConfinedP2p { "P2P" } else { "HTTPS 8x" },
+                            Btn::Primary,
+                            !online_ok || (transport == SwarmTransportMode::ConfinedP2p && !witness_ok),
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.require_local_downloads_allowed(cx) {
+                                    return;
+                                }
+                                let repo_c = repo_for_dl.clone();
+                                this.update_local_ui(cx, |s| {
+                                    if s.swarm_transport == SwarmTransportMode::ConfinedP2p {
+                                        if !witness_ok {
+                                            s.status_notice = Some("Refused P2P: OpenFace Ed25519 witness missing.".into());
                                         } else {
-                                            s.download_gen = s.download_gen.saturating_add(1);
-                                            s.status_notice = Some(format!(
-                                                "Staged 8x HTTPS download for {repo_c} (preview — no bytes downloaded)."
-                                            ));
+                                            s.swarm_pending_p2p_repo = Some(repo_c);
                                         }
-                                    });
-                                }),
-                            ),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                                    } else {
+                                        s.download_gen = s.download_gen.saturating_add(1);
+                                        s.status_notice = Some(format!(
+                                            "Staged 8x HTTPS download for {repo_c} (preview — no bytes downloaded)."
+                                        ));
+                                    }
+                                });
+                            }),
+                        ),
+                        cx,
+                    )
+                },
+            ))
     }
 
     /// Resolves the isolated writable `models/` directory for this desktop service instance

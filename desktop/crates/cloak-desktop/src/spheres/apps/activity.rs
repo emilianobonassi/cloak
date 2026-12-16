@@ -9,7 +9,7 @@ use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, choice_strip, empty_group,
     end_truncate, grouped_rows, header_bar, human_plural, kv_sub, notice_banner, pick, quiet_value,
-    row_wrap, section_header, vlist_flex_frame, vlist_row,
+    row_wrap, section_header, v_scroll, vlist_flex_frame, vlist_row,
 };
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
@@ -274,12 +274,8 @@ impl WorkspaceWindow {
             display_grants.extend(ui.perm_grants.iter().cloned());
         }
 
-        v_flex()
-            .id("apps-permissions-scroll")
-            .size_full()
-            .min_w_0()
+        v_scroll("apps-permissions-scroll")
             .gap_4()
-            .overflow_y_scroll()
             .child(section_header(
                 format!(
                     "Context Permission Grants ({})",

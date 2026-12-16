@@ -13,8 +13,9 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, empty_group,
-    end_truncate, grouped_rows, header_bar, human_plural, middle_truncate, notice_banner, pick,
-    quiet_value, row_divider, row_wrap, section_header, settings_group, status_pill, switch_row,
+    end_truncate, grouped_rows, header_bar, human_plural, middle_truncate, notice_banner,
+    padded_quiet, pick, quiet_value, row_divider, row_wrap, section_header, settings_group,
+    status_pill, switch_row, v_scroll,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{Disableable as _, checkbox::Checkbox, h_flex, switch::Switch, v_flex};
@@ -82,12 +83,7 @@ impl WorkspaceWindow {
             !offline && stamp.effective_profile == SecurityProfile::PrivateCloud;
         let neural_offline_locked = offline && !ui.neural_pii_installed;
 
-        v_flex()
-            .id("apps-rules-scroll")
-            .size_full()
-            .min_w_0()
-            .gap_3()
-            .overflow_y_scroll()
+        v_scroll("apps-rules-scroll")
             .child(
                 settings_group("apps-incognito-hero", cx)
                     .child(adaptive_row(
@@ -323,23 +319,17 @@ impl WorkspaceWindow {
         );
 
         if let Some(audit) = ui.hermes_cloud_audit.as_ref() {
-            rows.push(
-                div()
-                    .px_3()
-                    .py_2()
-                    .child(quiet_value(
-                        format!(
-                            "Audit ({} · {} files): {} secret(s), {} PII item(s) — {}",
-                            audit.profile_name,
-                            audit.scanned_files,
-                            audit.secret_count,
-                            audit.pii_count,
-                            audit.summary
-                        ),
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
+            rows.push(padded_quiet(
+                format!(
+                    "Audit ({} · {} files): {} secret(s), {} PII item(s) — {}",
+                    audit.profile_name,
+                    audit.scanned_files,
+                    audit.secret_count,
+                    audit.pii_count,
+                    audit.summary
+                ),
+                cx,
+            ));
         }
 
         rows.push(action_row(
@@ -388,13 +378,7 @@ impl WorkspaceWindow {
         ));
 
         if p.display_leases.is_empty() {
-            rows.push(
-                div()
-                    .px_3()
-                    .py_2()
-                    .child(quiet_value("No active Remote MCP leases.", cx))
-                    .into_any_element(),
-            );
+            rows.push(padded_quiet("No active Remote MCP leases.", cx));
         } else {
             for lease in p.display_leases {
                 let lid = lease.id.clone();

@@ -695,6 +695,43 @@ where
     virtual_list_frame(frame_id, clamped_h, list_el, cx)
 }
 
+pub(crate) fn render_virtual_or_empty<T, R, F>(
+    rows: Vec<T>,
+    empty: (
+        &'static str,
+        impl Into<SharedString>,
+        impl Into<SharedString>,
+        Option<AnyElement>,
+    ),
+    list_id: &'static str,
+    heights: (f32, f32),
+    scroll_handle: &VirtualListScrollHandle,
+    cx: &mut Context<WorkspaceWindow>,
+    render_item: F,
+) -> AnyElement
+where
+    T: 'static,
+    R: IntoElement + Styled,
+    F: 'static
+        + Fn(&mut WorkspaceWindow, &T, usize, &mut Window, &mut Context<WorkspaceWindow>) -> R,
+{
+    if rows.is_empty() {
+        return render_empty_state(empty.0, empty.1, empty.2, empty.3, cx).into_any_element();
+    }
+    let count = rows.len();
+    let shared = std::sync::Arc::new(rows);
+    render_virtual_rows(
+        list_id,
+        count,
+        heights.0,
+        heights.1,
+        scroll_handle,
+        cx,
+        move |this, ix, win, cx| render_item(this, &shared[ix], ix, win, cx),
+    )
+    .into_any_element()
+}
+
 pub(crate) fn local_boundary_pill(label: &str, tone: PrivacyBadgeTone, cx: &App) -> Div {
     privacy_pill(label.to_owned(), tone, cx)
 }

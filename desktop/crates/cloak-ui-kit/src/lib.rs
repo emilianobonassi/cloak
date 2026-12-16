@@ -9,12 +9,13 @@ extern crate gpui_kit as gpui;
 
 mod widgets;
 pub use widgets::{
-    Btn, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME, WORST_URL, WindowStateStore,
-    WindowStoreGlobal, act_btn, action_row, adaptive_row, break_ui_toolbar, btn, card_box,
-    check_row, choice_btn, choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_group,
-    empty_state_card, ensure_global_window_eviction, grouped_rows, header_bar, kv_group, kv_row,
-    kv_sub, metrics_rows, modal_frame, parse_deep_link_sub_route, pick, pipe_parse, row_wrap,
-    scroll_pane, selectable_vlist_row, status_pill, switch_row, virtual_list_frame,
+    Btn, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME, WORST_URL,
+    WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row, adaptive_row,
+    break_ui_toolbar, btn, card_box, check_row, choice_btn, choice_strip, col, compact_scroll_tabs,
+    dev_preview_banner, empty_group, empty_state_card, ensure_global_window_eviction, grouped_rows,
+    header_bar, kv_group, kv_row, kv_sub, mark_deep_link_consumed, metrics_rows, modal_frame,
+    padded_quiet, parse_deep_link_sub_route, pick, pipe_parse, row_wrap, scroll_pane, section_kv,
+    selectable_vlist_row, sidebar_rail, status_pill, switch_row, v_scroll, virtual_list_frame,
     vlist_flex_frame, vlist_row, window_mount_hook, wrap_bar,
 };
 

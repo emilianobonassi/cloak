@@ -20,32 +20,33 @@ use cloak_core::science::{
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, choice_strip, col,
-    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
-    notice_banner, pick, section_header,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_group, action_row, adaptive_row, btn,
+    choice_strip, col, end_truncate, format_usd_micros, grouped_rows, human_plural, kv_sub,
+    metrics_rows, notice_banner, pick, section_header, section_kv,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-fn section_kv<K, S, V>(
-    id: &'static str,
-    title: &'static str,
-    sub: &'static str,
-    rows: impl IntoIterator<Item = (K, S, V)>,
-    cx: &App,
-) -> Div
-where
-    K: Into<SharedString>,
-    S: Into<SharedString>,
-    V: Into<SharedString>,
-{
-    col()
-        .child(section_header(title, Some(sub.into()), cx))
-        .child(kv_group(id, rows, cx))
-}
-
 impl WorkWorkbenchView {
+    fn antseed_propose_row(
+        &self,
+        title: &'static str,
+        sub: &'static str,
+        btn_spec: (&'static str, &'static str, bool),
+        proposal: (&'static str, &'static str, &'static str),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        action_row(
+            title,
+            sub,
+            (btn_spec.0, btn_spec.1, Btn::Primary, btn_spec.2),
+            cx.listener(move |this, _, _, cx| {
+                this.stage_antseed_owner_proposal(proposal.0, proposal.1, proposal.2.into(), cx);
+            }),
+            cx,
+        )
+    }
     pub(crate) fn render_domain_panel(
         &self,
         sess: &AppSession,
@@ -168,7 +169,7 @@ impl WorkWorkbenchView {
         section_kv(
             "darkbloom-status-group",
             "Darkbloom Host Console & MemoryGovernor Lease",
-            "Loopback control API (127.0.0.1) via O_NOFOLLOW connection.json.",
+            Some("Loopback control API (127.0.0.1) via O_NOFOLLOW connection.json.".into()),
             [
                 (
                     "Apple Silicon Host",
@@ -230,16 +231,36 @@ impl WorkWorkbenchView {
                     .join(", ")
             )
         };
-        let applied_mode = match (
+        let buyer_on = matches!(
             h.buyer_state.as_str(),
+            "on" | "outside" | "running" | "starting"
+        );
+        let seller_on = matches!(
             h.seller_state.as_str(),
-            h.colony_phase.as_str(),
-        ) {
-            ("off", "off", "idle") => "Off (no service mode applied)",
-            (_, "running", _) if h.buyer_state == "running" => "Buyer + Seller active",
-            ("running", _, _) => "Buyer (Use) active",
-            (_, "running", _) => "P2P Seller active",
-            (_, _, phase) if phase != "idle" => "Colony worker active",
+            "on" | "outside" | "running" | "starting"
+        );
+        let colony_on = h.external_colony_running
+            || matches!(
+                h.colony_phase.as_str(),
+                "sharing" | "starting" | "connecting" | "waiting" | "retrying"
+            );
+        let any_failed =
+            h.buyer_state == "failed" || h.seller_state == "failed" || h.colony_phase == "failed";
+        let applied_mode = match (buyer_on, seller_on, colony_on) {
+            (true, true, _) => "Buyer + Seller active",
+            (true, false, true) => "Buyer + Colony active",
+            (true, false, false) => "Buyer (Use) active",
+            (false, true, _) => "P2P Seller active",
+            (false, false, true) => "Colony worker active",
+            (false, false, false) if h.colony_phase == "paused" => "Colony paused",
+            (false, false, false) if any_failed => "Faulted (check Plane-A health)",
+            (false, false, false)
+                if h.buyer_state == "off"
+                    && h.seller_state == "off"
+                    && matches!(h.colony_phase.as_str(), "idle" | "stopped") =>
+            {
+                "Off (no service mode applied)"
+            }
             _ => "Configured (standby)",
         };
         let running_state = format!(
@@ -272,23 +293,15 @@ impl WorkWorkbenchView {
                         cx.listener(|this, _, w, cx| this.open_local_models_from_antseed(w, cx)),
                         cx,
                     ),
-                    action_row(
+                    self.antseed_propose_row(
                         "Colony Worker Lifecycle",
                         "Starting paid Colony serving requires explicit owner approval.",
+                        ("antseed-propose-colony", "Propose Colony Start…", !online || sess.locked),
                         (
-                            "antseed-propose-colony",
-                            "Propose Colony Start…",
-                            Btn::Primary,
-                            !online || sess.locked,
+                            "colony_start_paid",
+                            "Start Antseed Colony Serving",
+                            "Request owner approval via cloak_antseed_propose_action (colony_start_paid).",
                         ),
-                        cx.listener(|this, _, _, cx| {
-                            this.stage_antseed_owner_proposal(
-                                "colony_start_paid",
-                                "Start Antseed Colony Serving",
-                                "Request owner approval via cloak_antseed_propose_action (colony_start_paid).".into(),
-                                cx,
-                            );
-                        }),
                         cx,
                     ),
                 ],
@@ -474,23 +487,15 @@ impl WorkWorkbenchView {
                         cx.listener(|this, _, w, cx| this.open_local_models_from_antseed(w, cx)),
                         cx,
                     ),
-                    action_row(
+                    self.antseed_propose_row(
                         "P2P Seller Registration",
                         "Requires explicit owner approval via cloak_antseed_propose_action.",
+                        ("antseed-propose-seller", "Propose Seller Start…", !online || sess.locked),
                         (
-                            "antseed-propose-seller",
-                            "Propose Seller Start…",
-                            Btn::Primary,
-                            !online || sess.locked,
+                            "seller_start",
+                            "Start Antseed P2P Seller",
+                            "Request owner approval via cloak_antseed_propose_action (seller_start).",
                         ),
-                        cx.listener(|this, _, _, cx| {
-                            this.stage_antseed_owner_proposal(
-                                "seller_start",
-                                "Start Antseed P2P Seller",
-                                "Request owner approval via cloak_antseed_propose_action (seller_start).".into(),
-                                cx,
-                            );
-                        }),
                         cx,
                     ),
                 ],
@@ -506,23 +511,15 @@ impl WorkWorkbenchView {
                         format!("{} pending", health_ro.pending_proposals),
                         cx,
                     ),
-                    action_row(
+                    self.antseed_propose_row(
                         "Stake ANTS (Owner Approval)",
                         "Stages an ApprovalBindingV3 confirmation via cloak_antseed_propose_action.",
+                        ("antseed-propose-stake", "Propose ANTS Stake…", !online || sess.locked),
                         (
-                            "antseed-propose-stake",
-                            "Propose ANTS Stake…",
-                            Btn::Primary,
-                            !online || sess.locked,
+                            "stake",
+                            "Stake ANTS on Base",
+                            "Request explicit owner approval via cloak_antseed_propose_action (stake).",
                         ),
-                        cx.listener(|this, _, _, cx| {
-                            this.stage_antseed_owner_proposal(
-                                "stake",
-                                "Stake ANTS on Base",
-                                "Request explicit owner approval via cloak_antseed_propose_action (stake).".into(),
-                                cx,
-                            );
-                        }),
                         cx,
                     ),
                 ],
@@ -581,7 +578,9 @@ impl WorkWorkbenchView {
         section_kv(
             "malibu-route-group",
             "Malibu 10x · Live Pool, HF Alias Bridge & Cloak Incognito Route",
-            "Serving hosts see masked prompt text; Privacy Shield scrubs locally first.",
+            Some(
+                "Serving hosts see masked prompt text; Privacy Shield scrubs locally first.".into(),
+            ),
             [
                 (
                     "Cloak Incognito Agent Route Plan",
@@ -765,7 +764,9 @@ impl WorkWorkbenchView {
         section_kv(
             "poidh-group",
             "POIDH · EXIF Preflight, IPFS Pinning & Tor Step-1 Shield",
-            "Local EXIF/GPS scrub runs before IPFS pinning; Step-1 shield requires Tor.",
+            Some(
+                "Local EXIF/GPS scrub runs before IPFS pinning; Step-1 shield requires Tor.".into(),
+            ),
             [
                 (
                     "Canonical POIDH v3 Networks",
@@ -826,48 +827,43 @@ impl WorkWorkbenchView {
                 )
             });
 
-        col()
-            .child(section_header(
-                "Arkhai SCM 10x · Pinned Registry & Batch Reconcile",
-                Some(
-                    format!("{DEFAULT_ARKHAI_REGISTRY_URL} · ERC-7730 clear-sign lock/reclaim.")
-                        .into(),
+        action_group(
+            "arkhai-registry-group",
+            "Arkhai SCM 10x · Pinned Registry & Batch Reconcile",
+            Some(
+                format!("{DEFAULT_ARKHAI_REGISTRY_URL} · ERC-7730 clear-sign lock/reclaim.").into(),
+            ),
+            [
+                kv_sub(
+                    "Compiled Contract Registry",
+                    reg_sub,
+                    format!("{} pinned", contracts.len()),
+                    cx,
                 ),
-                cx,
-            ))
-            .child(grouped_rows(
-                "arkhai-registry-group",
-                [
-                    kv_sub(
-                        "Compiled Contract Registry",
-                        reg_sub,
-                        format!("{} pinned", contracts.len()),
-                        cx,
+                kv_sub(
+                    "Live Network Posture",
+                    posture.block_reason.unwrap_or(posture.summary),
+                    pick(posture.allowed, "Allowed", "Paused"),
+                    cx,
+                ),
+                action_row(
+                    "Batch Reconcile Pending Escrows",
+                    format!(
+                        "{} awaiting on-chain lock/reclaim check.",
+                        human_plural(pending, "escrow", "escrows")
                     ),
-                    kv_sub(
-                        "Live Network Posture",
-                        posture.block_reason.unwrap_or(posture.summary),
-                        pick(posture.allowed, "Allowed", "Paused"),
-                        cx,
+                    (
+                        "arkhai-batch-reconcile",
+                        "Inspect Reconcile",
+                        Btn::Primary,
+                        !posture.allowed || sess.locked || pending == 0,
                     ),
-                    action_row(
-                        "Batch Reconcile Pending Escrows",
-                        format!(
-                            "{} awaiting on-chain lock/reclaim check.",
-                            human_plural(pending, "escrow", "escrows")
-                        ),
-                        (
-                            "arkhai-batch-reconcile",
-                            "Inspect Reconcile",
-                            Btn::Primary,
-                            !posture.allowed || sess.locked || pending == 0,
-                        ),
-                        cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx)),
-                        cx,
-                    ),
-                ],
-                cx,
-            ))
+                    cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx)),
+                    cx,
+                ),
+            ],
+            cx,
+        )
     }
 
     fn render_yukon_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1106,7 +1102,7 @@ impl WorkWorkbenchView {
         section_kv(
             "imd-group",
             "IMD Phase 2C+2D · Offline Cache, Quarantine & Permit2 Checkout",
-            "Offline cache stays readable; checkout runs preflight -> quote -> approve -> reconcile.",
+            Some("Offline cache stays readable; checkout runs preflight -> quote -> approve -> reconcile.".into()),
             [
                 (
                     "Offline Disk Cache",

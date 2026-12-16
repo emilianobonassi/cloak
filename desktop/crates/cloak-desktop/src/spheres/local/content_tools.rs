@@ -5,7 +5,7 @@ use crate::spheres::local::break_ui::{media_items_for_mode, rag_hits_for_mode, w
 use crate::spheres::local::catalog::friendly_os_name;
 use crate::spheres::local::registry::{
     LocalPage, direct_downloads_allowed, local_boundary_pill, local_page_shell, render_empty_state,
-    render_inline_mode_switch_bar, render_virtual_rows, vrow_line,
+    render_inline_mode_switch_bar, render_virtual_or_empty, render_virtual_rows, vrow_line,
 };
 use crate::spheres::local::state::local_ui_entity;
 use crate::workspace::WorkspaceWindow;
@@ -121,8 +121,9 @@ impl WorkspaceWindow {
             .when_some(filter_input, |el, inp| {
                 el.child(Input::new(&inp).id("library-rag-search-input").w_full())
             })
-            .child(if hits.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                hits,
+                (
                     "library-rag-empty",
                     "No matching citations in approved local folders",
                     "Grant a project folder in Memory & Projects or clear your search filter.",
@@ -137,53 +138,42 @@ impl WorkspaceWindow {
                         )
                         .into_any_element(),
                     ),
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(hits);
-                let count = rows.len();
-                render_virtual_rows(
-                    "library-rag-virtual",
-                    count,
-                    if narrow_320 { 114.0 } else { 84.0 },
-                    340.0,
-                    &rag_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let hit = &rows[ix];
-                        let cite = hit.citation.clone();
-                        let tag_sfx = if hit.tags.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", end_truncate(&hit.tags, 36))
-                        };
-                        vrow_line(
-                            format!("rag-row-{}", hit.id),
-                            middle_truncate(&hit.rel_path, 62),
-                            format!(
-                                "[{}] {}{tag_sfx}",
-                                hit.citation,
-                                end_truncate(&hit.snippet, 120)
-                            ),
-                            act_btn(
-                                format!("rag-copy-cite-{}", hit.id),
-                                "Copy Citation",
-                                Btn::Ghost,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(cite.clone()));
-                                    this.set_local_status_notice(
-                                        format!("Copied citation {cite} to clipboard."),
-                                        cx,
-                                    );
-                                }),
-                            ),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                ),
+                "library-rag-virtual",
+                (if narrow_320 { 114.0 } else { 84.0 }, 340.0),
+                &rag_scroll,
+                cx,
+                |_this, hit, _ix, _win, cx| {
+                    let cite = hit.citation.clone();
+                    let tag_sfx = if hit.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", end_truncate(&hit.tags, 36))
+                    };
+                    vrow_line(
+                        format!("rag-row-{}", hit.id),
+                        middle_truncate(&hit.rel_path, 62),
+                        format!(
+                            "[{}] {}{tag_sfx}",
+                            hit.citation,
+                            end_truncate(&hit.snippet, 120)
+                        ),
+                        act_btn(
+                            format!("rag-copy-cite-{}", hit.id),
+                            "Copy Citation",
+                            Btn::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(cite.clone()));
+                                this.set_local_status_notice(
+                                    format!("Copied citation {cite} to clipboard."),
+                                    cx,
+                                );
+                            }),
+                        ),
+                        cx,
+                    )
+                },
+            ))
     }
 
     pub(crate) fn render_local_websites_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -609,38 +599,28 @@ impl WorkspaceWindow {
                 Some(count_pill.into_any_element()),
                 cx,
             ))
-            .child(if items.is_empty() {
-                render_empty_state(
+            .child(render_virtual_or_empty(
+                items,
+                (
                     "media-empty",
                     "No indexed local media files",
                     "Approve a media folder in Local Access to search OCR text, captions, and audio transcripts offline.",
                     None,
-                    cx,
-                )
-                .into_any_element()
-            } else {
-                let rows = Arc::new(items);
-                let count = rows.len();
-                render_virtual_rows(
-                    "local-media-virtual",
-                    count,
-                    if narrow_320 { 112.0 } else { 78.0 },
-                    340.0,
-                    &media_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let m = &rows[ix];
-                        vrow_line(
-                            format!("media-row-{}", m.id),
-                            middle_truncate(&m.filename, 56),
-                            end_truncate(&m.summary, 120),
-                            quiet_value(format!("{} · {}", m.kind, format_bytes(m.size_bytes)), cx),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
-            })
+                ),
+                "local-media-virtual",
+                (if narrow_320 { 112.0 } else { 78.0 }, 340.0),
+                &media_scroll,
+                cx,
+                |_this, m, _ix, _win, cx| {
+                    vrow_line(
+                        format!("media-row-{}", m.id),
+                        middle_truncate(&m.filename, 56),
+                        end_truncate(&m.summary, 120),
+                        quiet_value(format!("{} · {}", m.kind, format_bytes(m.size_bytes)), cx),
+                        cx,
+                    )
+                },
+            ))
     }
 }
 

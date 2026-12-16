@@ -545,6 +545,119 @@ pub fn window_mount_hook(on_mount: impl FnOnce(&mut Window, &mut App) + 'static)
     WindowMountHook { cb: on_mount }.into_any_element()
 }
 
+pub fn v_scroll(id: impl Into<ElementId>) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .size_full()
+        .min_w_0()
+        .gap_3()
+        .overflow_y_scroll()
+}
+
+pub fn padded_quiet(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    div()
+        .px_3()
+        .py_2()
+        .child(quiet_value(text, cx))
+        .into_any_element()
+}
+
+pub fn action_group(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sub: Option<SharedString>,
+    rows: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> Div {
+    col()
+        .child(section_header(title, sub, cx))
+        .child(grouped_rows(id, rows, cx))
+}
+
+pub fn section_kv<K, S, V>(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sub: Option<SharedString>,
+    rows: impl IntoIterator<Item = (K, S, V)>,
+    cx: &App,
+) -> Div
+where
+    K: Into<SharedString>,
+    S: Into<SharedString>,
+    V: Into<SharedString>,
+{
+    action_group(
+        id,
+        title,
+        sub,
+        rows.into_iter().map(|(k, s, v)| kv_sub(k, s, v, cx)),
+        cx,
+    )
+}
+
+pub struct SphereViewRegistry<V: 'static> {
+    pub views: BTreeMap<EntityId, Entity<V>>,
+}
+
+impl<V: 'static> Default for SphereViewRegistry<V> {
+    fn default() -> Self {
+        Self {
+            views: BTreeMap::new(),
+        }
+    }
+}
+
+impl<V: 'static> Global for SphereViewRegistry<V> {}
+
+impl<V: 'static> SphereViewRegistry<V> {
+    pub fn get_or_insert(
+        ws_id: EntityId,
+        cx: &mut App,
+        build: impl FnOnce(&mut Context<V>) -> V,
+    ) -> Entity<V> {
+        if let Some(existing) = cx
+            .try_global::<Self>()
+            .and_then(|reg| reg.views.get(&ws_id).cloned())
+        {
+            return existing;
+        }
+        let created = cx.new(build);
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        cx.update_global::<Self, _>(|reg, _| {
+            reg.views.insert(ws_id, created.clone());
+        });
+        created
+    }
+
+    pub fn remove(ws_id: EntityId, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|reg, _| {
+                reg.views.remove(&ws_id);
+            });
+        }
+    }
+}
+
+pub fn sidebar_rail(id: impl Into<ElementId>, width_px: f32, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w(px(width_px))
+        .flex_shrink_0()
+        .h_full()
+        .p_2()
+        .gap_1()
+        .border_r_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .overflow_y_scroll()
+}
+
+pub fn mark_deep_link_consumed(dl: &str) -> String {
+    format!("{dl} · opened")
+}
+
 pub fn parse_deep_link_sub_route<'a>(
     dl: &'a str,
     prefixes: &[&str],

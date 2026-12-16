@@ -19,8 +19,8 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{DispatchFaultInjector, LifecycleEvent, PresenceEvidence};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
-    dev_preview_banner, end_truncate, middle_truncate, notice_banner, parse_deep_link_sub_route,
-    quiet_value, window_mount_hook,
+    dev_preview_banner, end_truncate, mark_deep_link_consumed, middle_truncate, notice_banner,
+    parse_deep_link_sub_route, quiet_value, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -243,6 +243,15 @@ impl WorkspaceWindow {
         }
     }
 
+    pub fn apply_apps_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_apps_ui(cx, |st| st.apply_sub_route(sub, item_id));
+    }
+
     pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host_store = self.host_readonly.read(cx);
@@ -271,12 +280,7 @@ impl WorkspaceWindow {
                     "Deep link routed to Agent Home (",
                 ],
             )?;
-            let consumed = cx
-                .try_global::<AppsSphereGlobal>()
-                .and_then(|g| g.0.windows.get(&self.window_id))
-                .and_then(|st| st.last_consumed_deep_link.as_deref())
-                == Some(dl);
-            (!consumed).then(|| (dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
+            Some((dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
         });
         let needs_write = pending_apps_dl.is_some()
             || cx
@@ -284,16 +288,24 @@ impl WorkspaceWindow {
                 .and_then(|g| g.0.windows.get(&self.window_id))
                 .is_some_and(|st| st.needs_reconcile(stamp));
         let ui = if needs_write {
+            let consumed_dl = pending_apps_dl
+                .as_ref()
+                .map(|(raw, _, _)| mark_deep_link_consumed(raw));
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
-            if let Some((raw_dl, sub, item_id)) = pending_apps_dl {
+            if let Some((_, sub, item_id)) = pending_apps_dl {
                 st.apply_sub_route(Some(&sub), item_id.as_deref());
-                st.last_consumed_deep_link = Some(raw_dl);
             }
             st.reconcile_posture_persistent(stamp);
-            st.clone()
+            let out = st.clone();
+            if let Some(marked) = consumed_dl {
+                self.host_readonly.update(cx, |h, _| {
+                    h.last_deep_link = Some(marked);
+                });
+            }
+            out
         } else {
             cx.try_global::<AppsSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))

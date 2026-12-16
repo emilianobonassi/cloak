@@ -18,7 +18,8 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, break_ui_toolbar, card_box, choice_btn, dev_preview_banner,
-    notice_banner, parse_deep_link_sub_route, quiet_value, window_mount_hook,
+    mark_deep_link_consumed, notice_banner, parse_deep_link_sub_route, quiet_value,
+    window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -34,6 +35,15 @@ impl WorkspaceWindow {
         f(cx.default_global::<CloudSphereGlobal>()
             .entry_mut(&self.window_id));
         cx.notify();
+    }
+
+    pub fn apply_cloud_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_cloud_ui(cx, |st| st.apply_sub_route(sub, item_id));
     }
 
     pub(crate) fn render_cloud_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -56,12 +66,7 @@ impl WorkspaceWindow {
                     "Deep link routed to Cloud (",
                 ],
             )?;
-            let consumed = cx
-                .try_global::<CloudSphereGlobal>()
-                .and_then(|g| g.0.windows.get(&self.window_id))
-                .and_then(|st| st.last_consumed_deep_link.as_deref())
-                == Some(dl);
-            (!consumed).then(|| (dl.to_owned(), sub.to_owned(), item.map(str::to_owned)))
+            Some((dl.to_owned(), sub.to_owned(), item.map(str::to_owned)))
         });
         let needs_write = pending_dl.is_some()
             || cx
@@ -78,12 +83,14 @@ impl WorkspaceWindow {
                 });
 
         let (ui, stamp) = if needs_write {
+            let consumed_dl = pending_dl
+                .as_ref()
+                .map(|(raw, _, _)| mark_deep_link_consumed(raw));
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
-            if let Some((raw_dl, sub, item)) = pending_dl {
+            if let Some((_, sub, item)) = pending_dl {
                 st.apply_sub_route(Some(&sub), item.as_deref());
-                st.last_consumed_deep_link = Some(raw_dl);
             }
             let stamp = st.reconcile_posture_persistent(
                 sess.policy_epoch,
@@ -92,7 +99,13 @@ impl WorkspaceWindow {
                 offline,
                 sess.tor_available,
             );
-            (st.clone(), stamp)
+            let out = (st.clone(), stamp);
+            if let Some(marked) = consumed_dl {
+                self.host_readonly.update(cx, |h, _| {
+                    h.last_deep_link = Some(marked);
+                });
+            }
+            out
         } else {
             let st = cx
                 .try_global::<CloudSphereGlobal>()
@@ -253,6 +266,9 @@ impl WorkspaceWindow {
                                 ui.active_tab == tab,
                                 cx.listener(move |this, _, _, cx| {
                                     this.update_cloud_ui(cx, |st| {
+                                        if st.active_tab != tab {
+                                            st.selected_item_id = None;
+                                        }
                                         st.active_tab = tab;
                                         st.status_notice = None;
                                     });

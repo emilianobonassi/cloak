@@ -117,7 +117,6 @@ pub struct AppsUiState {
     pub expanded_mcp_domain: Option<String>,
     pub dismissed_preview_ids: BTreeSet<String>,
     pub selected_item_id: Option<String>,
-    pub last_consumed_deep_link: Option<String>,
     pub status_notice: Option<String>,
 }
 
@@ -161,7 +160,6 @@ impl Default for AppsUiState {
             expanded_mcp_domain: None,
             dismissed_preview_ids: BTreeSet::new(),
             selected_item_id: None,
-            last_consumed_deep_link: None,
             status_notice: None,
         }
     }

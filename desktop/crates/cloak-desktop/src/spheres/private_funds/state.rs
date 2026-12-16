@@ -239,7 +239,7 @@ pub struct PrivateFundsUiState {
     pub safe_zodiac_cap_micro_usd: u64,
     pub allowances: Vec<AllowanceItem>,
     pub selected_item_id: Option<String>,
-    pub last_consumed_deep_link: Option<String>,
+    pub pending_input_sync: Option<PrivateFundsRailId>,
 }
 
 impl Default for PrivateFundsUiState {
@@ -331,13 +331,17 @@ impl Default for PrivateFundsUiState {
             safe_zodiac_cap_micro_usd: 500_000_000,
             allowances: Vec::new(),
             selected_item_id: None,
-            last_consumed_deep_link: None,
+            pending_input_sync: None,
         }
     }
 }
 
 impl PrivateFundsUiState {
-    pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
+    pub fn apply_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+    ) -> Option<PrivateFundsRailId> {
         let lower = sub.map(|s| s.trim().to_ascii_lowercase());
         let target_rail = match lower.as_deref() {
             Some("overview" | "summary" | "") => Some(PrivateFundsRailId::Overview),
@@ -378,22 +382,24 @@ impl PrivateFundsUiState {
             }
             _ => None,
         };
-        let mut rail_changed = false;
+        let mut switched_to = None;
         if let Some(target) = target_rail
             && self.active_rail != target
         {
-            rail_changed = true;
+            switched_to = Some(target);
             self.force_volatile_teardown(None, false);
             self.filter_query.clear();
             self.active_modal = ActivePrivateModal::None;
             self.error_banner = None;
             self.active_rail = target;
+            self.pending_input_sync = Some(target);
         }
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_item_id = Some(id.to_owned());
-        } else if rail_changed {
+        } else if switched_to.is_some() {
             self.selected_item_id = None;
         }
+        switched_to
     }
 
     pub fn bump_generation(&mut self) -> u64 {

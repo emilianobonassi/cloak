@@ -16,7 +16,7 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
 use cloak_desktop_service::DesktopService;
-use cloak_ui_kit::{BreakUiMode, human_plural, parse_deep_link_sub_route};
+use cloak_ui_kit::{BreakUiMode, human_plural, mark_deep_link_consumed, parse_deep_link_sub_route};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -72,7 +72,6 @@ pub struct RegentsWorkbenchView {
     pub(crate) last_offline: bool,
     pub(crate) pending_clear_secrets: bool,
     pub(crate) pending_clear_search: bool,
-    pub(crate) last_consumed_deep_link: Option<String>,
     pub(crate) scroll_handle: VirtualListScrollHandle,
     pub(crate) search_input: Option<Entity<InputState>>,
     pub(crate) draft_title_input: Option<Entity<InputState>>,
@@ -180,7 +179,6 @@ impl RegentsWorkbenchView {
             last_offline: initial_sess.offline_session_enforced,
             pending_clear_secrets: false,
             pending_clear_search: false,
-            last_consumed_deep_link: None,
             scroll_handle: VirtualListScrollHandle::new(),
             search_input: None,
             draft_title_input: None,
@@ -248,20 +246,20 @@ impl RegentsWorkbenchView {
         self.staged_ask_prompt = None;
     }
 
-    pub(crate) fn sync_deep_link(&mut self, cx: &App) -> bool {
+    pub(crate) fn sync_deep_link(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(dl) = self.host_readonly.read(cx).last_deep_link.clone() else {
             return false;
         };
-        if self.last_consumed_deep_link.as_deref() == Some(dl.as_str()) {
-            return false;
-        }
         let Some((sub, item_id)) =
             parse_deep_link_sub_route(&dl, &["Deep link routed to Regents ("])
         else {
             return false;
         };
         self.apply_sub_route(Some(sub), item_id);
-        self.last_consumed_deep_link = Some(dl);
+        let consumed = mark_deep_link_consumed(&dl);
+        self.host_readonly.update(cx, |h, _| {
+            h.last_deep_link = Some(consumed);
+        });
         true
     }
 
