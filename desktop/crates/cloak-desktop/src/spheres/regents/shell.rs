@@ -1,15 +1,12 @@
 //! Main Regents sphere UI shell:
-//! - Left product rail with distinct colored **13-block Crown logos** for `All Apps` + all 11
-//!   Regents slugs (NEVER displaying `"Today"` in primary header — preserves `tauri.regents.today`
-//!   alias cleanly as `"Activity & Overview"`!)
-//! - `All Apps` gallery grid, product detail workbench, native `v_virtual_list` (ZERO pagination
-//!   footers!), local session-only drafts, Ask Agent drawer, External Browser confirmation bar,
-//!   Regents Account + Techtree, Regents Agents modal, Phone Companion + `aztec-zktls` queue, and
-//!   dev-only `/break-ui` toggle.
+//! - Accessible `Button`-based product rail with distinct colored **13-block Crown logos** for
+//!   `All Apps` + all 11 Regents slugs (NEVER displaying `"Today"` in primary headers)
+//! - `All Apps` gallery grid with keyboard-accessible buttons, editable session-only drafts,
+//!   native `v_virtual_list` (ZERO pagination footers), `cloak_core::regents_work::valid_url`
+//!   external link validation bar, Ask Agent footer, and dev-only `/break-ui` toggle.
 
 use super::schema::{
-    REGENTS_PRODUCTS, RegentsLocalDraft, RegentsResultItem, RegentsSlug, regents_crown_logo,
-    regents_online_allowed,
+    REGENTS_PRODUCTS, RegentsResultItem, RegentsSlug, regents_crown_logo, regents_online_allowed,
 };
 use super::state::RegentsWorkbenchView;
 use crate::state::AppSession;
@@ -31,15 +28,16 @@ use std::rc::Rc;
 
 impl Render for RegentsWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_mounted(window, cx);
         let sess = self.session.read(cx).clone();
+        self.sync_session_posture(&sess);
+        self.ensure_mounted(window, cx);
+        self.sync_deep_link(cx);
         let spec = self.active_slug.spec();
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let results = self.filtered_results();
         let total = self.total_slug_results();
         let show_break_ui = cfg!(any(debug_assertions, feature = "fixture-pilot"));
-        let compact = window.viewport_size().width < px(820.);
-        let door_port = self.host_readonly.read(cx).host.door_port;
+        let compact = window.viewport_size().width < px(900.);
 
         h_flex()
             .id("regents-workbench-shell")
@@ -53,21 +51,18 @@ impl Render for RegentsWorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p_4()
-                    .gap_3()
+                    .when(compact, |el| el.p_2p5().gap_2())
+                    .when(!compact, |el| el.p_4().gap_3())
                     .overflow_y_scroll()
                     .when(compact, |col| col.child(self.render_compact_slug_bar(cx)))
-                    .child(self.render_product_header(online, show_break_ui, door_port, cx))
+                    .child(self.render_product_header(&sess, online, show_break_ui, cx))
                     .when(!online, |el| {
                         el.child(notice_banner(
                             NoticeTone::SecurityOrange,
                             "Offline or Local only active — public Regents lookups and web links are paused",
                             Some(
-                                concat!(
-                                    "Local SIWA identities, Defend repair records, session ",
-                                    "drafts, and offline Phone Companion stay available."
-                                )
-                                .into(),
+                                "Local SIWA identities, Defend repair records, session drafts, and offline Phone Companion stay available."
+                                    .into(),
                             ),
                             cx,
                         ))
@@ -87,7 +82,7 @@ impl Render for RegentsWorkbenchView {
                         ))
                     })
                     .when_some(self.pending_external_url.clone(), |el, url| {
-                        el.child(self.render_external_browser_confirm(&url, online, cx))
+                        el.child(self.render_external_browser_confirm(&url, &sess, online, cx))
                     })
                     .when(self.agents_modal_open, |el| {
                         el.child(self.render_agents_modal(&sess, cx))
@@ -130,14 +125,17 @@ impl RegentsWorkbenchView {
             .flex_wrap()
             .children(REGENTS_PRODUCTS.iter().map(|spec| {
                 let target = spec.slug;
-                let active = self.active_slug == target;
-                let mut btn = Button::new(format!("regents-cslug-{}", spec.slug.slug()))
+                let mut btn = Button::new(format!("regents-cslug-{}", spec.slug_str))
                     .xsmall()
                     .label(spec.display_title)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_slug(target, window, cx);
                     }));
-                btn = if active { btn.primary() } else { btn.ghost() };
+                btn = if self.active_slug == target {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
                 btn
             }))
     }
@@ -179,49 +177,39 @@ impl RegentsWorkbenchView {
                             .child(group),
                     );
                 }
-                col.child(
-                    h_flex()
-                        .id(format!("regents-slug-{}", spec.slug.slug()))
-                        .w_full()
-                        .px_2()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .bg(if active {
-                            rgba((spec.accent_hex << 8) | 0x24)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            rgb(spec.accent_hex)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_slug(target, window, cx);
-                        }))
-                        .child(regents_crown_logo(spec.accent_hex, 18.0, false))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(spec.display_title),
-                        ),
-                )
+                let mut btn = Button::new(format!("regents-slug-{}", spec.slug_str))
+                    .xsmall()
+                    .w_full()
+                    .justify_start()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_slug(target, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(regents_crown_logo(spec.accent_hex, 18.0, false))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_medium()
+                                    .child(spec.display_title),
+                            ),
+                    );
+                btn = if active { btn.primary() } else { btn.ghost() };
+                col.child(btn)
             }))
     }
 
     fn render_product_header(
         &self,
+        sess: &AppSession,
         online: bool,
         show_break_ui: bool,
-        door_port: u16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let spec = self.active_slug.spec();
@@ -247,18 +235,13 @@ impl RegentsWorkbenchView {
                             .min_w_0()
                             .gap_0p5()
                             .child(div().text_lg().font_semibold().child(spec.display_title))
-                            .child(quiet_value(
-                                format!(
-                                    "{} · {} · Door 127.0.0.1:{door_port}",
-                                    spec.detail, spec.parity_id
-                                ),
-                                cx,
-                            )),
+                            .child(quiet_value(spec.detail, cx)),
                     ),
             )
             .child(
                 h_flex()
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .max_w_full()
                     .gap_1p5()
                     .items_center()
                     .flex_wrap()
@@ -267,8 +250,13 @@ impl RegentsWorkbenchView {
                             .xsmall()
                             .primary()
                             .label("Regents Agents…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agents_modal_open = !this.agents_modal_open;
+                            .disabled(sess.locked && !self.agents_modal_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.agents_modal_open {
+                                    this.close_agents_modal(window, cx);
+                                } else {
+                                    this.agents_modal_open = true;
+                                }
                                 cx.notify();
                             })),
                     )
@@ -277,7 +265,7 @@ impl RegentsWorkbenchView {
                             .xsmall()
                             .ghost()
                             .label(format!("Open {} ↗", spec.display_title))
-                            .disabled(!online)
+                            .disabled(!online || sess.locked)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pending_external_url = Some(web_url.to_owned());
                                 cx.notify();
@@ -290,6 +278,8 @@ impl RegentsWorkbenchView {
     fn render_break_ui_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .id("regents-break-ui-toggle")
+            .max_w_full()
+            .flex_wrap()
             .gap_0p5()
             .p_0p5()
             .rounded(px(8.))
@@ -297,14 +287,15 @@ impl RegentsWorkbenchView {
             .border_1()
             .border_color(cx.theme().border)
             .children(BreakUiMode::ALL.iter().copied().map(|mode| {
-                let active = self.break_ui_mode == mode;
                 let mut btn = Button::new(format!("regents-{}", mode.id()))
                     .xsmall()
                     .label(mode.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_break_ui_mode(mode, cx);
-                    }));
-                btn = if active { btn.primary() } else { btn.ghost() };
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_break_ui_mode(mode, cx)));
+                btn = if self.break_ui_mode == mode {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
                 btn
             }))
     }
@@ -312,6 +303,7 @@ impl RegentsWorkbenchView {
     fn render_external_browser_confirm(
         &self,
         url: &str,
+        sess: &AppSession,
         online: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -329,20 +321,13 @@ impl RegentsWorkbenchView {
             .rounded(px(10.))
             .bg(cx.theme().secondary)
             .border_1()
-            .border_color(rgb(
-                NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark())
-            ))
+            .border_color(rgb(NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark())))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("Confirm External Browser Link"),
-                    )
+                    .child(div().text_xs().font_semibold().child("Confirm External Browser Link"))
                     .child(quiet_value(middle_truncate(url, 64), cx)),
             )
             .child(
@@ -363,16 +348,25 @@ impl RegentsWorkbenchView {
                             .xsmall()
                             .primary()
                             .label("Validate Link")
-                            .disabled(!online)
+                            .disabled(!online || sess.locked)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pending_external_url = None;
-                                if cloak_core::regents_work::valid_url(&url_owned) {
+                                let Ok(snap) = this.service.snapshot() else {
+                                    return;
+                                };
+                                let live_ok = !snap.locked
+                                    && regents_online_allowed(
+                                        snap.security_profile,
+                                        snap.offline_session_enforced,
+                                    );
+                                if !live_ok {
+                                    this.error_notice = Some(
+                                        "External links are blocked while locked, offline, or in Local only mode."
+                                            .into(),
+                                    );
+                                } else if cloak_core::regents_work::valid_url(&url_owned) {
                                     this.status_notice = Some(format!(
-                                        concat!(
-                                            "Validated Regents destination via ",
-                                            "cloak_core::regents_work::valid_url ",
-                                            "({}; OS browser handoff wires in Wave 2)."
-                                        ),
+                                        "Validated Regents destination ({}; OS browser handoff wires in Wave 2).",
                                         middle_truncate(&url_owned, 48)
                                     ));
                                     this.error_notice = None;
@@ -388,8 +382,6 @@ impl RegentsWorkbenchView {
             )
     }
 
-    /// Renders `All Apps` gallery grid with colored 13-block Crown tiles, Account card,
-    /// and Phone Companion (`cloak-handoff` + `aztec-zktls`).
     fn render_all_apps_gallery(
         &self,
         sess: &AppSession,
@@ -423,8 +415,7 @@ impl RegentsWorkbenchView {
                                 ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_slug(target, window, cx);
-                                    this.editing_draft = true;
-                                    cx.notify();
+                                    this.open_draft_editor(window, cx);
                                 }))
                         })),
                 )
@@ -437,9 +428,9 @@ impl RegentsWorkbenchView {
                         .map(|spec| {
                             let target = spec.slug;
                             v_flex()
-                                .id(format!("regents-card-{}", spec.slug.slug()))
+                                .id(format!("regents-card-box-{}", spec.slug_str))
                                 .w(px(236.))
-                                .min_w(px(200.))
+                                .min_w(px(180.))
                                 .flex_grow(1.0)
                                 .p_3()
                                 .gap_2()
@@ -447,10 +438,6 @@ impl RegentsWorkbenchView {
                                 .bg(cx.theme().secondary)
                                 .border_1()
                                 .border_color(cx.theme().border)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_slug(target, window, cx);
-                                }))
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -479,6 +466,15 @@ impl RegentsWorkbenchView {
                                         ),
                                 )
                                 .child(quiet_value(end_truncate(spec.detail, 88), cx))
+                                .child(
+                                    Button::new(format!("regents-card-{}", spec.slug_str))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("Open {}", spec.display_title))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_slug(target, window, cx);
+                                        })),
+                                )
                         }),
                 ),
             )
@@ -507,9 +503,9 @@ impl RegentsWorkbenchView {
                     .primary()
                     .label(primary_label)
                     .disabled(self.busy_label.is_some() || !can_run)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_lookup(primary_label, cx);
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.run_lookup(primary_label, cx)),
+                    ),
             )
             .when_some(spec.alt_op, |el, (_op, alt_label)| {
                 el.child(
@@ -518,9 +514,9 @@ impl RegentsWorkbenchView {
                         .ghost()
                         .label(alt_label)
                         .disabled(self.busy_label.is_some() || !can_run)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_lookup(alt_label, cx);
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.run_lookup(alt_label, cx)),
+                        ),
                 )
             })
             .when(self.active_slug == RegentsSlug::Techtree, |el| {
@@ -528,15 +524,19 @@ impl RegentsWorkbenchView {
                     ["All lanes", "Skills", "Models", "Environments", "Evals"]
                         .into_iter()
                         .map(|lane| {
-                            let active = self.techtree_lane == lane;
                             let mut b = Button::new(format!("tt-lane-{lane}"))
                                 .xsmall()
                                 .label(lane)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.techtree_lane = lane;
+                                    this.reset_scroll();
                                     cx.notify();
                                 }));
-                            b = if active { b.primary() } else { b.ghost() };
+                            b = if self.techtree_lane == lane {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
                             b
                         }),
                 )
@@ -551,19 +551,13 @@ impl RegentsWorkbenchView {
                         } else {
                             label
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.drafts
-                                .entry(draft_slug)
-                                .or_insert_with(|| RegentsLocalDraft {
-                                    slug: draft_slug,
-                                    title: format!(
-                                        "{} session note",
-                                        draft_slug.spec().display_title
-                                    ),
-                                    body: "What I observed\n\nNext safe step\n".into(),
-                                });
-                            this.editing_draft = !this.editing_draft;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.editing_draft {
+                                this.editing_draft = false;
+                                cx.notify();
+                            } else {
+                                this.open_draft_editor(window, cx);
+                            }
                         })),
                 )
             })
@@ -584,7 +578,6 @@ impl RegentsWorkbenchView {
 
     fn render_local_draft_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let slug = self.active_slug;
-        let draft = self.drafts.get(&slug);
         v_flex()
             .id("regents-local-draft-card")
             .w_full()
@@ -605,13 +598,16 @@ impl RegentsWorkbenchView {
                 "Nothing has been sent. Opening a website leaves your draft safely on this device.",
                 cx,
             ))
-            .when_some(draft, |el, d| {
-                el.child(div().text_sm().font_medium().child(d.title.clone()))
-                    .child(quiet_value(d.body.clone(), cx))
+            .when_some(self.draft_title_input.as_ref(), |el, inp| {
+                el.child(Input::new(inp).id("regents-draft-title-input").w_full())
+            })
+            .when_some(self.draft_body_input.as_ref(), |el, inp| {
+                el.child(Input::new(inp).id("regents-draft-body-input").w_full())
             })
             .child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         Button::new("regents-draft-done")
                             .xsmall()
@@ -623,6 +619,13 @@ impl RegentsWorkbenchView {
                                     Some("Draft saved for this session only.".into());
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        Button::new("regents-draft-copy")
+                            .xsmall()
+                            .ghost()
+                            .label("Copy Reviewed Text")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_active_draft(cx))),
                     )
                     .child(
                         Button::new("regents-draft-discard")
@@ -638,7 +641,6 @@ impl RegentsWorkbenchView {
             )
     }
 
-    /// Native virtualized results list via `v_virtual_list` (ZERO pagination footers!).
     fn render_product_results_section(
         &self,
         results: Vec<RegentsResultItem>,
@@ -724,8 +726,9 @@ impl RegentsWorkbenchView {
                         el.child(
                             Input::new(inp)
                                 .id("regents-inline-search")
-                                .w(px(260.))
-                                .min_w(px(160.)),
+                                .flex_1()
+                                .min_w(px(140.))
+                                .max_w(px(280.)),
                         )
                     })
                     .child(
@@ -758,12 +761,12 @@ impl RegentsWorkbenchView {
                 }
 
                 let item_sizes: Rc<Vec<Size<Pixels>>> =
-                    Rc::new(vec![size(px(1000.), px(80.)); results.len()]);
-                let list_height = (results.len().min(6) as f32 * 80.0).max(160.0);
+                    Rc::new(vec![size(px(0.), px(84.)); results.len()]);
+                let list_height = (results.len().min(6) as f32 * 84.0).max(168.0);
                 let results_rc = Rc::new(results);
                 let selected_id = self.selected_result_id.clone();
-                let title_cap = if compact { 38 } else { 80 };
-                let detail_cap = if compact { 46 } else { 92 };
+                let title_cap = if compact { 32 } else { 76 };
+                let detail_cap = if compact { 38 } else { 88 };
 
                 col.child(
                     v_flex()
@@ -788,15 +791,16 @@ impl RegentsWorkbenchView {
                                             let active =
                                                 selected_id.as_deref() == Some(item.id.as_str());
                                             let iid = item.id.clone();
+                                            let iid_btn = item.id.clone();
                                             Some(
                                                 h_flex()
                                                     .id(format!("regents-row-{ix}-{}", item.id))
                                                     .w_full()
-                                                    .h(px(76.))
+                                                    .h(px(80.))
                                                     .min_w_0()
                                                     .px_3()
                                                     .py_2()
-                                                    .gap_3()
+                                                    .gap_2()
                                                     .items_start()
                                                     .justify_between()
                                                     .overflow_hidden()
@@ -841,12 +845,34 @@ impl RegentsWorkbenchView {
                                                         v_flex()
                                                             .flex_shrink_0()
                                                             .items_end()
-                                                            .gap_0p5()
-                                                            .child(quiet_value(item.kind, cx))
+                                                            .gap_1()
                                                             .child(quiet_value(
-                                                                item.updated_label,
+                                                                format!(
+                                                                    "{} · {}",
+                                                                    item.kind, item.updated_label
+                                                                ),
                                                                 cx,
-                                                            )),
+                                                            ))
+                                                            .child(
+                                                                Button::new(format!(
+                                                                    "regents-select-{ix}-{}",
+                                                                    item.id
+                                                                ))
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label(if active {
+                                                                    "Selected"
+                                                                } else {
+                                                                    "Inspect"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.selected_result_id =
+                                                                            Some(iid_btn.clone());
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
                                                     ),
                                             )
                                         })

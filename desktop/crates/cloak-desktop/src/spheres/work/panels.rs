@@ -1,9 +1,14 @@
 //! Thin domain-specific detail panels plugged cleanly into the shared `WorkWorkbenchShell`
-//! for all 12 Local Work tabs. Zero copy-pasted screens; zero competing network dropdowns.
+//! for all 12 Local Work tabs. Uses real `cloak_core` registries and honest Wave 2 labels.
 
 use super::schema::{PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS, WorkTabId};
 use super::state::WorkWorkbenchView;
 use crate::state::AppSession;
+use cloak_core::arkhai::{DEFAULT_ARKHAI_REGISTRY_URL, compiled_arkhai_contracts};
+use cloak_core::pearl::{PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency};
+use cloak_core::poidh::PoidhNetwork;
+use cloak_core::science::{LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED};
+use cloak_core::taskmarket::HIGHLIGHTED_TASK_LINKS;
 use cloak_ui_kit::{
     NoticeTone, end_truncate, format_usd_micros, human_plural, metric_tile, middle_truncate,
     notice_banner, quiet_value, row_divider, section_header, settings_group, settings_row,
@@ -11,8 +16,11 @@ use cloak_ui_kit::{
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::Input,
+    v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 fn grouped_rows(id: impl Into<ElementId>, rows: Vec<AnyElement>, cx: &App) -> Stateful<Div> {
@@ -69,7 +77,7 @@ impl WorkWorkbenchView {
             WorkTabId::Arkhai => self.render_arkhai_panel(sess, cx).into_any_element(),
             WorkTabId::Yukon => self.render_yukon_panel(cx).into_any_element(),
             WorkTabId::Bio => self.render_bio_panel(cx).into_any_element(),
-            WorkTabId::Pearl => self.render_pearl_panel(cx).into_any_element(),
+            WorkTabId::Pearl => self.render_pearl_panel(sess, cx).into_any_element(),
             WorkTabId::Imd => self.render_imd_panel(cx).into_any_element(),
             WorkTabId::Visa => self.render_visa_panel(sess, cx).into_any_element(),
         }
@@ -154,7 +162,7 @@ impl WorkWorkbenchView {
                                 PlatformSupportKind::MacOsAppleSiliconHostOnly => "macOS Host",
                                 PlatformSupportKind::ClientAllOsHostMacSilicon => "3-OS / MLX",
                             };
-                            Button::new(format!("work-quick-{}", spec.id.slug()))
+                            Button::new(format!("work-quick-{}", spec.slug))
                                 .xsmall()
                                 .ghost()
                                 .label(format!("{} · {suffix}", spec.label))
@@ -173,14 +181,6 @@ impl WorkWorkbenchView {
     ) -> impl IntoElement {
         let caps = self.service.platform_capabilities();
         let capable = caps.os == "macos" && caps.arch == "aarch64";
-        let host_note = if capable {
-            "Apple Silicon detected · Idle compute host supported".into()
-        } else {
-            format!(
-                "Host requires macOS Apple Silicon (current: {}/{})",
-                caps.os, caps.arch
-            )
-        };
         kv_panel(
             "darkbloom-status-group",
             "Darkbloom Host Console & MemoryGovernor Lease",
@@ -188,20 +188,27 @@ impl WorkWorkbenchView {
             &[
                 (
                     "Apple Silicon Host",
-                    host_note,
+                    if capable {
+                        "Apple Silicon detected · Idle compute host supported".into()
+                    } else {
+                        format!(
+                            "Host requires macOS Apple Silicon (current: {}/{})",
+                            caps.os, caps.arch
+                        )
+                    },
                     if capable { "Capable" } else { "Host-only" }.into(),
                 ),
                 (
                     "MemoryGovernor Lease",
-                    "Heavy serving lease yields immediately to foreground Local Chat.".into(),
-                    "8.0 GiB · Preemptible".into(),
+                    "Preemptible serving lease yields immediately to foreground Local Chat.".into(),
+                    "Awaiting daemon".into(),
                 ),
                 (
                     "Darkbloom MCP Domain",
                     "cloak_darkbloom_status, models, hardware, earnings, switch_model, autopilot"
                         .into(),
                     if self.is_network_allowed(sess) {
-                        "Network ready"
+                        "Network allowed"
                     } else {
                         "Loopback only"
                     }
@@ -242,9 +249,7 @@ impl WorkWorkbenchView {
             .gap_2()
             .child(section_header(
                 "Antseed 10x · Buyer Compare, Colony & Plane-A Health",
-                Some(
-                    "3-OS peerId@service pricing, thermal/battery lease guard, model reuse.".into(),
-                ),
+                Some("3-OS peerId@service pricing, thermal/battery lease guard, model reuse.".into()),
                 cx,
             ))
             .child(
@@ -257,16 +262,17 @@ impl WorkWorkbenchView {
                     ]
                     .into_iter()
                     .map(|mode| {
-                        let active = self.antseed_mode == mode;
                         let mut b = Button::new(format!("antseed-mode-{mode}"))
                             .xsmall()
                             .label(mode)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.antseed_mode = mode;
-                                this.status_notice = Some(format!("Antseed mode: {mode}."));
+                                this.status_notice = Some(format!(
+                                    "Antseed preview mode set to {mode} (live Colony wiring in Wave 2)."
+                                ));
                                 cx.notify();
                             }));
-                        b = if active { b.primary() } else { b.ghost() };
+                        b = if self.antseed_mode == mode { b.primary() } else { b.ghost() };
                         b
                     }),
                 ),
@@ -275,12 +281,9 @@ impl WorkWorkbenchView {
                 "antseed-health-group",
                 vec![
                     settings_row(
-                        "Plane-A Hardware & Lease Health",
-                        Some(
-                            "Thermal nominal · Battery/AC verified · MemoryGovernor lease open"
-                                .into(),
-                        ),
-                        quiet_value("Plane-A OK", cx),
+                        "Plane-A Thermal, Battery & Lease Health",
+                        Some("Reads live host thermal/AC posture and MemoryGovernor lease in Wave 2.".into()),
+                        quiet_value("Probe pending", cx),
                         cx,
                     )
                     .into_any_element(),
@@ -309,7 +312,7 @@ impl WorkWorkbenchView {
                     "Cloak Incognito Agent Route Plan",
                     format!("127.0.0.1:{port} -> Privacy Shield -> api.malibu.tech/v1"),
                     if self.is_network_allowed(sess) {
-                        "Route ready"
+                        "Route allowed"
                     } else {
                         "Paused"
                     }
@@ -344,18 +347,48 @@ impl WorkWorkbenchView {
     ) -> impl IntoElement {
         let selected = self.selected_row();
         let online = self.is_network_allowed(sess);
+        let featured = HIGHLIGHTED_TASK_LINKS.first().copied().unwrap_or_default();
         v_flex()
             .w_full()
             .min_w_0()
             .gap_2()
             .child(section_header(
-                "Taskmarket 10x · Isolated Local Chat Drafts, Holdout & Reconciliation",
+                "Taskmarket 10x · Link Lookup, Isolated Drafts & Holdout Staging",
                 Some("Isolated drafts exclude personal AI Profile, Memory & Projects, and private terms.".into()),
                 cx,
             ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .when_some(self.task_link_input.as_ref(), |el, inp| {
+                        el.child(Input::new(inp).id("tm-link-lookup-input").flex_1().min_w(px(120.)))
+                    })
+                    .child(
+                        Button::new("tm-link-lookup-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Validate Link")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.validate_taskmarket_link(cx);
+                            })),
+                    ),
+            )
+            .when_some(self.taskmarket_link_result.clone(), |el, msg| {
+                el.child(notice_banner(NoticeTone::Neutral, msg, None, cx))
+            })
             .child(grouped_rows(
                 "taskmarket-workflow-group",
                 vec![
+                    settings_row(
+                        "Highlighted Task Link",
+                        Some(middle_truncate(featured, 52).into()),
+                        quiet_value("Base 8453", cx),
+                        cx,
+                    )
+                    .into_any_element(),
                     settings_row(
                         "Isolated Local Chat Draft Launcher",
                         Some(match &self.last_isolated_draft {
@@ -387,8 +420,8 @@ impl WorkWorkbenchView {
                         Button::new("tm-reconcile-ops")
                             .xsmall()
                             .ghost()
-                            .label("Reconcile Ops")
-                            .disabled(!online)
+                            .label("Inspect Reconcile")
+                            .disabled(!online || sess.locked)
                             .on_click(cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx))),
                         cx,
                     )
@@ -400,15 +433,21 @@ impl WorkWorkbenchView {
 
     fn render_poidh_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
         let tor_ready = sess.tor_available && self.is_network_allowed(sess);
+        let nets = PoidhNetwork::ALL.len();
         kv_panel(
             "poidh-group",
             "POIDH · EXIF Preflight, IPFS Pinning & Tor Step-1 Shield",
             "Local EXIF/GPS scrub runs before IPFS pinning; Step-1 shield requires Tor.",
             &[
                 (
+                    "Canonical POIDH v3 Networks",
+                    format!("{nets} chains registered in cloak-core (Ethereum, Base, Arbitrum)."),
+                    "Registry pinned".into(),
+                ),
+                (
                     "EXIF & Media Local Preflight",
-                    "Strips GPS, device tags, and timestamps before proof upload.".into(),
-                    "Active locally".into(),
+                    "Strips GPS, device tags, and timestamps locally before proof pinning.".into(),
+                    "Local scrubber ready".into(),
                 ),
                 (
                     "IPFS Proof Pinning",
@@ -416,7 +455,7 @@ impl WorkWorkbenchView {
                     if self.poidh_ipfs_configured {
                         "Configured"
                     } else {
-                        "Unconfigured"
+                        "Not configured"
                     }
                     .into(),
                 ),
@@ -438,6 +477,7 @@ impl WorkWorkbenchView {
     fn render_arkhai_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
         let online = self.is_network_allowed(sess);
         let pending = self.pending_reconcile_count(WorkTabId::Arkhai);
+        let pinned_count = compiled_arkhai_contracts().len();
         v_flex()
             .w_full()
             .min_w_0()
@@ -455,43 +495,15 @@ impl WorkWorkbenchView {
                 vec![
                     settings_row(
                         "Dedicated Arkhai Wallet",
-                        Some(
-                            middle_truncate("0x71c9a04e2b8f55d1c0a3e49f881122334455aa90", 24)
-                                .into(),
-                        ),
-                        quiet_value("Isolated from Private Funds", cx),
+                        Some("Isolated from Private Funds; live address loads in Wave 2.".into()),
+                        quiet_value(format!("{pinned_count} pinned contracts"), cx),
                         cx,
                     )
                     .into_any_element(),
                     settings_row(
-                        "Live SCM Registry · https://registry.arkhai.io",
-                        Some(
-                            "TLS-pinned registry; auto-disconnects under Local only or Offline."
-                                .into(),
-                        ),
-                        Button::new("arkhai-toggle-registry")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.arkhai_registry_connected {
-                                "Disconnect"
-                            } else {
-                                "Connect Registry"
-                            })
-                            .disabled(!online && !self.arkhai_registry_connected)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let live = this.session.read(cx).clone();
-                                if this.arkhai_registry_connected {
-                                    this.arkhai_registry_connected = false;
-                                    this.status_notice = Some(
-                                        "Disconnected from https://registry.arkhai.io.".into(),
-                                    );
-                                } else if this.is_network_allowed(&live) {
-                                    this.arkhai_registry_connected = true;
-                                    this.status_notice =
-                                        Some("Connected to https://registry.arkhai.io.".into());
-                                }
-                                cx.notify();
-                            })),
+                        format!("SCM Registry · {DEFAULT_ARKHAI_REGISTRY_URL}"),
+                        Some("TLS-pinned registry; live orderbook sync wires in Wave 2.".into()),
+                        quiet_value(if online { "Online allowed" } else { "Paused" }, cx),
                         cx,
                     )
                     .into_any_element(),
@@ -507,8 +519,8 @@ impl WorkWorkbenchView {
                         Button::new("arkhai-batch-reconcile")
                             .xsmall()
                             .primary()
-                            .label("Reconcile All Pending")
-                            .disabled(!online || pending == 0)
+                            .label("Inspect Reconcile")
+                            .disabled(!online || sess.locked || pending == 0)
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.batch_reconcile_active_tab(cx)),
                             ),
@@ -539,21 +551,21 @@ impl WorkWorkbenchView {
                     .gap_2()
                     .flex_wrap()
                     .child(metric_tile(
-                        "Frontier Record",
+                        "Frontier Sample",
                         "1.82 ms",
-                        Some("arm-matmul-q4 · Promoted".into()),
+                        Some("arm-matmul-q4".into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "Pareto Frontier",
                         "6 / 19",
-                        Some("Non-dominated accuracy vs memory".into()),
+                        Some("Accuracy vs memory".into()),
                         cx,
                     ))
                     .child(metric_tile(
-                        "Checkout Inspector",
+                        "Checkout Guard",
                         "O_NOFOLLOW",
-                        Some("0 symlink escapes · Clean".into()),
+                        Some("0 symlink escapes".into()),
                         cx,
                     )),
             )
@@ -566,11 +578,8 @@ impl WorkWorkbenchView {
             .gap_2()
             .child(notice_banner(
                 NoticeTone::SecurityOrange,
-                "Rights interpretation: Not computed by Cloak",
-                Some(
-                    "Molecule uploads use Molecule's key service (not zero-knowledge). Unscanned files stay Local Confidential."
-                        .into(),
-                ),
+                RIGHTS_INTERPRETATION_NOT_COMPUTED,
+                Some(format!("{LEGAL_OWNERSHIP_WARNING} Unscanned files stay Local Confidential.").into()),
                 cx,
             ))
             .child(grouped_rows(
@@ -579,7 +588,7 @@ impl WorkWorkbenchView {
                     settings_row(
                         "IP X-Ray Airlock",
                         Some("Scans local files for secrets and disclosures before Molecule upload.".into()),
-                        quiet_value(if self.bio_ip_xray_clean { "Airlock Clean" } else { "Review Needed" }, cx),
+                        quiet_value(if self.bio_ip_xray_clean { "Airlock Ready" } else { "Review Needed" }, cx),
                         cx,
                     )
                     .into_any_element(),
@@ -591,7 +600,10 @@ impl WorkWorkbenchView {
                             .ghost()
                             .label("Stage BioEmu2 Notebook")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_notice = Some("Staged local BioEmu2 marimo notebook preview.".into());
+                                this.status_notice = Some(
+                                    "Staged local BioEmu2 marimo notebook preview (live launch wires in Wave 2)."
+                                        .into(),
+                                );
                                 cx.notify();
                             })),
                         cx,
@@ -602,12 +614,17 @@ impl WorkWorkbenchView {
             ))
     }
 
-    fn render_pearl_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_pearl_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
         let spend = &self.pearl_spend;
+        let endpoint = match self.pearl_residency {
+            PearlResidency::Global => PEARL_GLOBAL_BASE_URL,
+            PearlResidency::EnterpriseEu => PEARL_EU_BASE_URL,
+            PearlResidency::EnterpriseCustom => "Validated HTTPS custom endpoint",
+        };
         let agent_rows = PEARL_FLAGSHIP_AGENTS
             .iter()
             .map(|&(id, label, detail)| {
-                let wired = self.pearl_wired_agents.contains(id);
+                let staged = self.pearl_staged_agents.contains(id);
                 let id_owned = id.to_owned();
                 settings_row(
                     label,
@@ -615,11 +632,16 @@ impl WorkWorkbenchView {
                     Button::new(format!("pearl-wire-{id}"))
                         .xsmall()
                         .ghost()
-                        .label(if wired { "Wired" } else { "Wire" })
+                        .label(if staged { "Staged" } else { "Stage Wire" })
+                        .disabled(sess.locked)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.pearl_wired_agents.remove(&id_owned) {
-                                this.pearl_wired_agents.insert(id_owned.clone());
+                            if !this.pearl_staged_agents.remove(&id_owned) {
+                                this.pearl_staged_agents.insert(id_owned.clone());
                             }
+                            this.status_notice = Some(
+                                "Updated Pearl coding-agent wiring plan (live config write wires in Wave 2)."
+                                    .into(),
+                            );
                             cx.notify();
                         })),
                     cx,
@@ -653,15 +675,15 @@ impl WorkWorkbenchView {
                         format_usd_micros(spend.durable_session_spent_micro_usd),
                         Some(
                             format!(
-                                "of {} · {} UI receipts",
+                                "of {} · {}",
                                 format_usd_micros(spend.session_cap_micro_usd),
-                                spend.ui_receipt_count
+                                human_plural(spend.ui_receipt_count, "UI receipt", "UI receipts")
                             )
                             .into(),
                         ),
                         cx,
                     ))
-                    .child(metric_tile("Residency", self.pearl_residency, Some("TLS host verified".into()), cx)),
+                    .child(metric_tile("Residency", self.pearl_residency.label(), Some(endpoint.into()), cx)),
             )
             .child(
                 h_flex()
@@ -669,21 +691,25 @@ impl WorkWorkbenchView {
                     .gap_1p5()
                     .flex_wrap()
                     .children(
-                        ["Global (US/Global)", "Enterprise EU", "Enterprise Custom HTTPS"]
-                            .into_iter()
-                            .map(|res| {
-                                let active = self.pearl_residency == res;
-                                let mut b = Button::new(format!("pearl-res-{res}"))
-                                    .xsmall()
-                                    .label(res)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pearl_residency = res;
-                                        this.status_notice = Some(format!("Pearl residency set to {res}."));
-                                        cx.notify();
-                                    }));
-                                b = if active { b.primary() } else { b.ghost() };
-                                b
-                            }),
+                        [
+                            PearlResidency::Global,
+                            PearlResidency::EnterpriseEu,
+                            PearlResidency::EnterpriseCustom,
+                        ]
+                        .into_iter()
+                        .map(|res| {
+                            let mut b = Button::new(format!("pearl-res-{}", res.as_str()))
+                                .xsmall()
+                                .label(res.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pearl_residency = res;
+                                    this.status_notice =
+                                        Some(format!("Pearl residency set to {}.", res.label()));
+                                    cx.notify();
+                                }));
+                            b = if self.pearl_residency == res { b.primary() } else { b.ghost() };
+                            b
+                        }),
                     )
                     .child(
                         Button::new("pearl-zero-egress-preview")
@@ -694,6 +720,23 @@ impl WorkWorkbenchView {
                                 this.run_pearl_zero_dollar_egress_preview(cx);
                             })),
                     )
+                    .when(cfg!(any(debug_assertions, feature = "fixture-pilot")), |row| {
+                        row.child(
+                            Button::new("pearl-add-preview-usage")
+                                .xsmall()
+                                .ghost()
+                                .label("+$0.25 Preview Usage")
+                                .disabled(sess.locked)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pearl_spend.record_preview_usage(250_000);
+                                    this.status_notice = Some(
+                                        "Recorded $0.25 local preview usage (durable UTC spend)."
+                                            .into(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("pearl-clear-ui-receipts")
                             .xsmall()
@@ -721,7 +764,7 @@ impl WorkWorkbenchView {
                     "Offline Disk Cache",
                     "Cached snapshots remain inspectable in Local only and Offline Session.".into(),
                     if self.imd_cache_offline_ready {
-                        "Fresh"
+                        "Cache Ready"
                     } else {
                         "Stale"
                     }
@@ -739,7 +782,7 @@ impl WorkWorkbenchView {
 
     fn render_visa_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
         let online = self.is_network_allowed(sess);
-        let locked = self.visa_active_tempo_tasks.len();
+        let locked_count = self.visa_active_tempo_tasks.len();
         v_flex()
             .w_full()
             .min_w_0()
@@ -755,7 +798,7 @@ impl WorkWorkbenchView {
                     settings_row(
                         "Verified Runtime Inspector",
                         Some("@visa/cli@5.0.1 stdio MCP · Chain 4217 wallet lock · O_NOFOLLOW visa/work.seal".into()),
-                        quiet_value(if online { "Online Ready" } else { "Local Sealed Only" }, cx),
+                        quiet_value(if online { "Online allowed" } else { "Local Sealed Only" }, cx),
                         cx,
                     )
                     .into_any_element(),
@@ -764,14 +807,15 @@ impl WorkWorkbenchView {
                         Some(
                             format!(
                                 "{} active on Tempo 4217 (Base 8453 unaffected).",
-                                human_plural(locked, "guarded submission", "guarded submissions")
+                                human_plural(locked_count, "guarded submission", "guarded submissions")
                             )
                             .into(),
                         ),
                         Button::new("visa-toggle-collision-sample")
                             .xsmall()
                             .ghost()
-                            .label(if locked > 0 { "Release Guard Lock" } else { "Simulate Tempo Lock" })
+                            .label(if locked_count > 0 { "Release Guard Lock" } else { "Enable Tempo Guard" })
+                            .disabled(sess.locked)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.visa_active_tempo_tasks.is_empty() {
                                     this.visa_active_tempo_tasks.insert("tm-tempo-4217-01".into());
@@ -786,7 +830,7 @@ impl WorkWorkbenchView {
                     )
                     .into_any_element(),
                     settings_row(
-                        "Visa MCP Tools (`cloak_visa_*`)",
+                        "Visa MCP Tools (cloak_visa_*)",
                         Some("status, list_tasks, draft_save, review_draft, propose_submission".into()),
                         quiet_value("Local-only scoped", cx),
                         cx,

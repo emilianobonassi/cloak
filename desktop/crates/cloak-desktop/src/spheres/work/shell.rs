@@ -28,8 +28,10 @@ use std::rc::Rc;
 
 impl Render for WorkWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_mounted(window, cx);
         let sess = self.session.read(cx).clone();
+        self.sync_session_posture(&sess);
+        self.ensure_mounted(window, cx);
+        self.sync_deep_link(cx);
         let spec = self.active_tab.spec();
         let caps = self.service.platform_capabilities();
         let blockers = self.active_blockers(&sess);
@@ -37,15 +39,15 @@ impl Render for WorkWorkbenchView {
         let total_rows = self.total_tab_row_count();
         let honesty_banner = platform_honesty_notice(self.active_tab, caps);
         let show_break_ui = cfg!(any(debug_assertions, feature = "fixture-pilot"));
-        let compact = window.viewport_size().width < px(860.);
+        let compact = window.viewport_size().width < px(960.);
 
         let main_pane = v_flex()
             .id("work-main-pane")
             .flex_1()
             .min_w_0()
             .h_full()
-            .p_4()
-            .gap_3()
+            .when(compact, |el| el.p_2p5().gap_2())
+            .when(!compact, |el| el.p_4().gap_3())
             .overflow_y_scroll()
             .when(compact, |col| col.child(self.render_compact_tab_bar(cx)))
             .child(page_header(
@@ -53,6 +55,8 @@ impl Render for WorkWorkbenchView {
                 Some(spec.subtitle.into()),
                 Some(
                     h_flex()
+                        .min_w_0()
+                        .max_w_full()
                         .gap_1p5()
                         .items_center()
                         .flex_wrap()
@@ -70,9 +74,7 @@ impl Render for WorkWorkbenchView {
                                         || (spec.requires_private_cloud_online
                                             && !self.is_network_allowed(&sess)),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_refresh(cx);
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
                         )
                         .when(show_break_ui, |row| row.child(self.render_break_ui_bar(cx)))
                         .into_any_element(),
@@ -89,7 +91,7 @@ impl Render for WorkWorkbenchView {
             })
             .when_some(blockers.first().cloned(), |el, primary| {
                 let remaining = blockers.len().saturating_sub(1);
-                el.child(self.render_action_graph_strip(&primary, remaining, cx))
+                el.child(self.render_action_graph_strip(&primary, remaining, &sess, cx))
             })
             .when_some(self.error_notice.clone(), |el, err| {
                 el.child(notice_banner(NoticeTone::ErrorRed, err, None, cx))
@@ -131,8 +133,8 @@ impl Render for WorkWorkbenchView {
                     .child(
                         v_flex()
                             .id("work-detail-column")
-                            .w(px(360.))
-                            .min_w(px(260.))
+                            .w(px(320.))
+                            .min_w(px(240.))
                             .h_full()
                             .gap_3()
                             .overflow_y_scroll()
@@ -179,17 +181,21 @@ impl WorkWorkbenchView {
             .flex_wrap()
             .children(WORK_TAB_SPECS.iter().map(|spec| {
                 let tab = spec.id;
-                let selected = self.active_tab == tab;
-                let mut btn = Button::new(format!("work-ctab-{}", tab.slug()))
+                let mut btn = Button::new(format!("work-ctab-{}", spec.slug))
                     .xsmall()
                     .label(spec.label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tab, window, cx);
                     }));
-                btn = if selected { btn.primary() } else { btn.ghost() };
+                btn = if self.active_tab == tab {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
                 btn
             }))
     }
+
     fn render_tab_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("work-tab-rail")
@@ -222,21 +228,24 @@ impl WorkWorkbenchView {
                     )
                     .children(tabs.into_iter().map(|spec| {
                         let tab = spec.id;
-                        let selected = self.active_tab == tab;
                         let pending = self.pending_reconcile_count(tab);
                         let label = if pending > 0 {
                             format!("{} ({pending})", spec.label)
                         } else {
                             spec.label.to_owned()
                         };
-                        let mut btn = Button::new(format!("work-tab-{}", tab.slug()))
+                        let mut btn = Button::new(format!("work-tab-{}", spec.slug))
                             .xsmall()
                             .w_full()
                             .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_tab(tab, window, cx);
                             }));
-                        btn = if selected { btn.primary() } else { btn.ghost() };
+                        btn = if self.active_tab == tab {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
                         btn
                     }))
             }))
@@ -245,6 +254,8 @@ impl WorkWorkbenchView {
     fn render_break_ui_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .id("work-break-ui-toggle")
+            .max_w_full()
+            .flex_wrap()
             .gap_0p5()
             .p_0p5()
             .rounded(px(8.))
@@ -252,14 +263,15 @@ impl WorkWorkbenchView {
             .border_1()
             .border_color(cx.theme().border)
             .children(BreakUiMode::ALL.iter().copied().map(|mode| {
-                let active = self.break_ui_mode == mode;
                 let mut btn = Button::new(format!("work-{}", mode.id()))
                     .xsmall()
                     .label(mode.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_break_ui_mode(mode, cx);
-                    }));
-                btn = if active { btn.primary() } else { btn.ghost() };
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_break_ui_mode(mode, cx)));
+                btn = if self.break_ui_mode == mode {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
                 btn
             }))
     }
@@ -268,6 +280,7 @@ impl WorkWorkbenchView {
         &self,
         blocker: &ActionBlocker,
         remaining: usize,
+        sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let prefix = match blocker.severity {
@@ -280,6 +293,10 @@ impl WorkWorkbenchView {
             format!("{prefix} · {}", blocker.title)
         };
         let cta_kind = blocker.cta_kind;
+        let cta_disabled = match cta_kind {
+            ReadinessActionKind::ClearCollision | ReadinessActionKind::ReconcileAll => sess.locked,
+            _ => false,
+        };
         h_flex()
             .id("work-action-graph-strip")
             .w_full()
@@ -313,6 +330,7 @@ impl WorkWorkbenchView {
                         .xsmall()
                         .primary()
                         .label(label)
+                        .disabled(cta_disabled)
                         .on_click(cx.listener(move |this, _, window, cx| match cta_kind {
                             ReadinessActionKind::OpenSettings => {
                                 this.open_global_settings(window, cx);
@@ -321,10 +339,12 @@ impl WorkWorkbenchView {
                                 this.batch_reconcile_active_tab(cx);
                             }
                             ReadinessActionKind::ClearCollision => {
-                                this.visa_active_tempo_tasks.clear();
-                                this.status_notice =
-                                    Some("Cleared Tempo (4217) collision lock.".into());
-                                cx.notify();
+                                if !this.session.read(cx).locked {
+                                    this.visa_active_tempo_tasks.clear();
+                                    this.status_notice =
+                                        Some("Cleared Tempo (4217) collision lock.".into());
+                                    cx.notify();
+                                }
                             }
                             ReadinessActionKind::ReviewProposal => {
                                 if this.proposal_drawer.is_none()
@@ -372,21 +392,26 @@ impl WorkWorkbenchView {
                 el.child(
                     Input::new(input)
                         .id("work-inline-search")
-                        .w(px(240.))
-                        .min_w(px(160.)),
+                        .flex_1()
+                        .min_w(px(140.))
+                        .max_w(px(280.)),
                 )
             })
             .children(spec.facets.iter().map(|&facet| {
-                let active = self.active_facet == facet;
                 let facet_owned = facet.to_owned();
-                let mut btn = Button::new(format!("work-facet-{}-{facet}", spec.id.slug()))
+                let mut btn = Button::new(format!("work-facet-{}-{facet}", spec.slug))
                     .xsmall()
                     .label(facet)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_facet = facet_owned.clone();
+                        this.reset_scroll();
                         cx.notify();
                     }));
-                btn = if active { btn.primary() } else { btn.ghost() };
+                btn = if self.active_facet == facet {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
                 btn
             }))
             .child(
@@ -399,8 +424,7 @@ impl WorkWorkbenchView {
             )
     }
 
-    /// Native virtualized scroll list via GPUI Kit `v_virtual_list`.
-    /// Renders 1,000+ rows smoothly with ZERO `"Show N more"` or pagination footers.
+    /// Native virtualized scroll list via `v_virtual_list` (ZERO pagination footers).
     fn render_virtualized_list(
         &self,
         rows: Vec<WorkItemRow>,
@@ -445,6 +469,7 @@ impl WorkWorkbenchView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.filter_query.clear();
                                 this.active_facet = "All".into();
+                                this.reset_scroll();
                                 if let Some(inp) = &this.search_input {
                                     inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
                                 }
@@ -455,12 +480,12 @@ impl WorkWorkbenchView {
                 .into_any_element();
         }
 
-        let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(1000.), px(84.)); rows.len()]);
+        let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(vec![size(px(0.), px(88.)); rows.len()]);
         let rows_rc = Rc::new(rows);
         let selected_id = self.selected_item_id.clone();
-        let title_cap = if compact { 36 } else { 76 };
-        let sub_cap = if compact { 44 } else { 88 };
-        let id_cap = if compact { 20 } else { 34 };
+        let title_cap = if compact { 32 } else { 72 };
+        let sub_cap = if compact { 38 } else { 84 };
+        let id_cap = if compact { 18 } else { 32 };
 
         v_flex()
             .id("work-virtual-list-shell")
@@ -483,6 +508,7 @@ impl WorkWorkbenchView {
                                 let row = rows_rc.get(ix)?.clone();
                                 let is_selected = selected_id.as_deref() == Some(row.id.as_str());
                                 let row_id = row.id.clone();
+                                let row_id_btn = row.id.clone();
                                 let row_for_review = row.clone();
                                 let value_text = row.formatted_value();
                                 let border_col: Hsla = if is_selected {
@@ -495,11 +521,11 @@ impl WorkWorkbenchView {
                                     h_flex()
                                         .id(format!("work-row-{ix}-{}", row.id))
                                         .w_full()
-                                        .h(px(80.))
+                                        .h(px(84.))
                                         .min_w_0()
                                         .px_3()
                                         .py_2()
-                                        .gap_3()
+                                        .gap_2()
                                         .items_start()
                                         .justify_between()
                                         .overflow_hidden()
@@ -528,10 +554,7 @@ impl WorkWorkbenchView {
                                                         div()
                                                             .text_xs()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child(end_truncate(
-                                                                &row.subtitle,
-                                                                sub_cap,
-                                                            )),
+                                                            .child(end_truncate(&row.subtitle, sub_cap)),
                                                     )
                                                 })
                                                 .child(
@@ -540,10 +563,7 @@ impl WorkWorkbenchView {
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child(format!(
                                                             "{} · {}",
-                                                            middle_truncate(
-                                                                &row.identifier,
-                                                                id_cap
-                                                            ),
+                                                            middle_truncate(&row.identifier, id_cap),
                                                             row.status_label
                                                         )),
                                                 ),
@@ -562,27 +582,47 @@ impl WorkWorkbenchView {
                                                             .child(val),
                                                     )
                                                 })
-                                                .when(row.proposal_operation_id.is_some(), |col| {
-                                                    col.child(
-                                                        Button::new(format!(
-                                                            "work-review-{ix}-{}",
-                                                            row_for_review.id
-                                                        ))
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .label("Review…")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.selected_item_id =
-                                                                    Some(row_for_review.id.clone());
-                                                                this.open_proposal_for_row(
-                                                                    &row_for_review,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    )
-                                                }),
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new(format!(
+                                                                "work-select-{ix}-{}",
+                                                                row.id
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(if is_selected { "Selected" } else { "Inspect" })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.selected_item_id =
+                                                                        Some(row_id_btn.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                        .when(row.proposal_operation_id.is_some(), |r| {
+                                                            r.child(
+                                                                Button::new(format!(
+                                                                    "work-review-{ix}-{}",
+                                                                    row_for_review.id
+                                                                ))
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label("Review…")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.selected_item_id =
+                                                                            Some(row_for_review.id.clone());
+                                                                        this.open_proposal_for_row(
+                                                                            &row_for_review,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                ),
                                         ),
                                 )
                             })
@@ -655,10 +695,8 @@ impl WorkWorkbenchView {
         sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let can_approve = drawer.ack_checked
-            && drawer.stale_reason.is_none()
-            && !sess.locked
-            && drawer.outcome_status.is_none();
+        let block_reason = self.proposal_block_reason(drawer, sess);
+        let can_approve = block_reason.is_none();
 
         v_flex()
             .id("work-proposal-drawer")
@@ -691,7 +729,7 @@ impl WorkWorkbenchView {
                 el.child(notice_banner(NoticeTone::SecurityOrange, reason, None, cx))
             })
             .when_some(drawer.outcome_status.clone(), |el, outcome| {
-                el.child(notice_banner(NoticeTone::LiveGreen, outcome, None, cx))
+                el.child(notice_banner(NoticeTone::InfoBlue, outcome, None, cx))
             })
             .child(
                 v_flex()

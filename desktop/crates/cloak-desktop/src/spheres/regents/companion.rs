@@ -1,5 +1,5 @@
 //! Regents Account (OAuth PKCE + Techtree deliveries), Regents Agents (SIWA) modal,
-//! and Phone Companion (`cloak-handoff` + live `aztec-zktls` Revolut handoff queue).
+//! and Phone Companion (cloak-handoff + aztec-zktls Revolut handoff queue).
 
 use super::schema::{
     AztecZkTlsStatus, CLOAK_HANDOFF_BONJOUR_SERVICE, CLOAK_HANDOFF_CAPABILITIES,
@@ -7,6 +7,7 @@ use super::schema::{
 };
 use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
+use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
     NoticeTone, end_truncate, human_plural, middle_truncate, notice_banner, quiet_value,
     row_divider, section_header, settings_group, settings_row,
@@ -23,25 +24,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 impl RegentsWorkbenchView {
-    /// Renders Regents Account (OAuth PKCE device-link + Techtree orders & SHA-256 downloads).
     pub(crate) fn render_regents_account_card(
         &self,
         sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let allowed = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
-        let status_label = match &self.account_state {
-            PkceDeviceLinkState::Connected { .. } => {
-                if allowed {
-                    "Connected"
-                } else {
-                    "Paused in this mode"
-                }
-            }
-            PkceDeviceLinkState::Pending { .. } => "Awaiting PKCE approval",
-            PkceDeviceLinkState::Disconnected => "Not connected",
-        };
-
         v_flex()
             .id("regents-account-card")
             .w_full()
@@ -50,11 +38,9 @@ impl RegentsWorkbenchView {
             .child(section_header(
                 "Regents Account & Techtree Deliveries",
                 Some(
-                    concat!(
-                        "OAuth PKCE device link across web and Regents Mobile. ",
-                        "Local AI, Library, Anonymous Cloud, and local wallets need no account."
-                    )
-                    .into(),
+                    "OAuth PKCE device link across web and Regents Mobile. \
+                     Local AI, Library, Anonymous Cloud, and local wallets need no account."
+                        .into(),
                 ),
                 cx,
             ))
@@ -63,11 +49,9 @@ impl RegentsWorkbenchView {
                     NoticeTone::SecurityOrange,
                     "Regents Account network sync paused by global privacy mode",
                     Some(
-                        concat!(
-                            "Switch global Settings to Cloud allowed (with Offline Session off) ",
-                            "to link an account or download Techtree packages."
-                        )
-                        .into(),
+                        "Switch global Settings to Cloud allowed (with Offline Session off) \
+                         to link an account or download Techtree packages."
+                            .into(),
                     ),
                     cx,
                 ))
@@ -78,16 +62,13 @@ impl RegentsWorkbenchView {
                         .child(settings_row(
                             "Link Regents Account",
                             Some(
-                                format!(
-                                    "Status: {status_label} · Single-use PKCE S256 device code"
-                                )
-                                .into(),
+                                "Not connected · Single-use RFC 7636 PKCE S256 device code".into(),
                             ),
                             Button::new("regents-start-pkce")
                                 .xsmall()
                                 .primary()
-                                .label("Link Account (PKCE)…")
-                                .disabled(!allowed)
+                                .label("Prepare PKCE Link…")
+                                .disabled(!allowed || sess.locked)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_pkce_device_link(cx);
                                 })),
@@ -96,105 +77,37 @@ impl RegentsWorkbenchView {
                         .into_any_element()
                 }
                 PkceDeviceLinkState::Pending {
-                    short_code,
-                    qr_url,
                     code_challenge_s256,
                     poll_interval_secs,
                     ..
                 } => settings_group("regents-acct-pending", cx)
                     .child(settings_row(
-                        format!("Device Code: {short_code}"),
+                        "PKCE S256 Challenge Prepared",
                         Some(
                             format!(
-                                "PKCE {} · Poll {}s · {}",
-                                middle_truncate(code_challenge_s256, 20),
-                                poll_interval_secs,
-                                middle_truncate(qr_url, 42)
+                                "S256 {} · Poll {}s · Live device-link RPC wires in Wave 2",
+                                middle_truncate(code_challenge_s256, 24),
+                                poll_interval_secs
                             )
                             .into(),
                         ),
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("regents-complete-pkce")
-                                    .xsmall()
-                                    .primary()
-                                    .label("Preview Connected")
-                                    .disabled(!allowed)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.complete_pkce_preview_link(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("regents-cancel-pkce")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.account_state = PkceDeviceLinkState::Disconnected;
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("regents-cancel-pkce")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_pkce_device_link(cx);
+                            })),
                         cx,
                     ))
                     .into_any_element(),
-                PkceDeviceLinkState::Connected {
-                    handle,
-                    privy_user_id,
-                    linked_devices,
-                    linked_wallets,
-                } => {
-                    let devices_summary = linked_devices
-                        .iter()
-                        .map(|(n, p)| format!("{n} ({p})"))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    let wallet_summary = linked_wallets
-                        .first()
-                        .map(|(label, addr)| format!("{label}: {}", middle_truncate(addr, 18)))
-                        .unwrap_or_else(|| "None".into());
-                    settings_group("regents-acct-connected", cx)
-                        .child(settings_row(
-                            format!("@{handle}"),
-                            Some(
-                                format!("{} · {status_label}", middle_truncate(privy_user_id, 28))
-                                    .into(),
-                            ),
-                            Button::new("regents-disconnect-acct")
-                                .xsmall()
-                                .ghost()
-                                .label("Disconnect")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.disconnect_regents_account(cx);
-                                })),
-                            cx,
-                        ))
-                        .child(row_divider(cx))
-                        .child(settings_row(
-                            "Paired Devices",
-                            Some(end_truncate(&devices_summary, 76).into()),
-                            quiet_value(
-                                human_plural(linked_devices.len(), "device", "devices"),
-                                cx,
-                            ),
-                            cx,
-                        ))
-                        .child(row_divider(cx))
-                        .child(settings_row(
-                            "Linked Wallets (Read-Only)",
-                            Some(wallet_summary.into()),
-                            quiet_value("Keys never leave Cloak", cx),
-                            cx,
-                        ))
-                        .into_any_element()
-                }
             })
-            .child(self.render_techtree_orders_group(allowed, cx))
+            .child(self.render_techtree_orders_group(allowed && !sess.locked, cx))
     }
 
     fn render_techtree_orders_group(
         &self,
-        allowed: bool,
+        can_download: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         settings_group("regents-techtree-orders", cx)
@@ -226,12 +139,8 @@ impl RegentsWorkbenchView {
                     Button::new(format!("tt-download-{}", order.id))
                         .xsmall()
                         .primary()
-                        .label(if order.verified_saved_path.is_some() {
-                            "Download again"
-                        } else {
-                            "Verify & Download .tar.gz"
-                        })
-                        .disabled(!allowed)
+                        .label("Verify Digest")
+                        .disabled(!can_download)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.verify_and_download_techtree_order(&oid, cx);
                         }))
@@ -247,8 +156,6 @@ impl RegentsWorkbenchView {
             }))
     }
 
-    /// Renders Phone Companion (`cloak-handoff`): Pairing QR, Guardian Vault, Mesh peers,
-    /// AND the live `aztec-zktls` Revolut handoff queue aligned with iOS (`29229ad8`) & Android (`75f398ec`).
     pub(crate) fn render_phone_companion_card(
         &self,
         sess: &AppSession,
@@ -257,7 +164,12 @@ impl RegentsWorkbenchView {
         let caps = self.service.platform_capabilities();
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let aztec_summary = self.aztec_companion_summary(sess);
+        let aztec_list = self.aztec_handoff_list_response(sess);
         let now_unix = chrono::Utc::now().timestamp();
+        let can_aztec_net = !sess.locked
+            && !sess.offline_session_enforced
+            && sess.security_profile != SecurityProfile::LocalOnly
+            && sess.tor_available;
 
         v_flex()
             .id("regents-phone-companion-card")
@@ -265,7 +177,7 @@ impl RegentsWorkbenchView {
             .min_w_0()
             .gap_2()
             .child(section_header(
-                "Phone Companion (`cloak-handoff`) & `aztec-zktls` Revolut Queue",
+                "Phone Companion (cloak-handoff) & aztec-zktls Revolut Queue",
                 Some(
                     format!(
                         "Bonjour {CLOAK_HANDOFF_BONJOUR_SERVICE} (port \
@@ -299,98 +211,41 @@ impl RegentsWorkbenchView {
                             format!(
                                 "LAN {} · Failover {} · Capabilities: {}",
                                 self.companion_lan_origin,
-                                self.companion_tailscale_origin
-                                    .as_deref()
-                                    .unwrap_or("none"),
+                                self.companion_tailscale_origin.as_deref().unwrap_or("none"),
                                 end_truncate(CLOAK_HANDOFF_CAPABILITIES, 52)
                             )
                             .into(),
                         ),
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("phone-create-qr")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("5m Pairing QR")
-                                    .disabled(!online)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.companion_invite_url = Some(format!(
-                                            "cloak-handoff://pair?origin={}&caps=aztec-zktls&ttl=300",
-                                            this.companion_lan_origin
-                                        ));
-                                        this.status_notice = Some(
-                                            "Created 5-minute Phone Companion pairing QR invite."
-                                                .into(),
-                                        );
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(self.companion_paired_device.is_some(), |row| {
-                                row.child(
-                                    Button::new("phone-disconnect")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Disconnect")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.companion_paired_device = None;
-                                            this.companion_invite_url = None;
-                                            this.status_notice =
-                                                Some("Disconnected Phone Companion.".into());
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                        Button::new("phone-create-qr")
+                            .xsmall()
+                            .ghost()
+                            .label("Prepare 5m QR")
+                            .disabled(!online || sess.locked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.companion_invite_url = Some(format!(
+                                    "cloak-handoff://pair?origin={}&caps=aztec-zktls&ttl=300",
+                                    this.companion_lan_origin
+                                ));
+                                this.status_notice = Some(
+                                    "Prepared Phone Companion pairing QR preview (live cloak-handoff daemon wires in Wave 2)."
+                                        .into(),
+                                );
+                                cx.notify();
+                            })),
                         cx,
                     ))
                     .when_some(self.companion_invite_url.clone(), |grp, url| {
                         grp.child(row_divider(cx)).child(settings_row(
-                            "Active 5-Minute Pairing Invite",
+                            "Pairing QR Preview (Daemon Pending Wave 2)",
                             Some(middle_truncate(&url, 56).into()),
-                            Button::new("phone-sim-scan")
+                            Button::new("phone-clear-qr")
                                 .xsmall()
                                 .ghost()
-                                .label("Simulate Scan")
+                                .label("Clear")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.companion_pending_device = Some(
-                                        "Regents Mobile (Pending Owner Approval)".into(),
-                                    );
+                                    this.companion_invite_url = None;
                                     cx.notify();
                                 })),
-                            cx,
-                        ))
-                    })
-                    .when_some(self.companion_pending_device.clone(), |grp, dev| {
-                        grp.child(row_divider(cx)).child(settings_row(
-                            format!("Allow {dev}?"),
-                            Some("Confirm owner consent on desktop before granting Phone Companion access.".into()),
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("phone-decline-pending")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Decline")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.companion_pending_device = None;
-                                            this.companion_invite_url = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("phone-sim-approve")
-                                        .xsmall()
-                                        .primary()
-                                        .label("Allow Phone")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.companion_paired_device =
-                                                this.companion_pending_device.take();
-                                            this.companion_invite_url = None;
-                                            this.status_notice =
-                                                Some("Approved Phone Companion pairing.".into());
-                                            cx.notify();
-                                        })),
-                                ),
                             cx,
                         ))
                     })
@@ -401,45 +256,23 @@ impl RegentsWorkbenchView {
                             "Encrypted wallet backup staged for paired phone (plaintext keys stay local)."
                                 .into()
                         } else {
-                            "No encrypted backup staged yet.".into()
+                            "No encrypted backup staged yet (plaintext keys never leave desktop)."
+                                .into()
                         }),
-                        h_flex()
-                            .gap_1()
-                            .when(self.guardian_vault_staged, |row| {
-                                row.child(
-                                    Button::new("phone-guardian-clear")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.guardian_vault_staged = false;
-                                            this.status_notice =
-                                                Some("Cleared staged Guardian Vault backup.".into());
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("phone-guardian-open")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if self.guardian_vault_staged {
-                                        "Update Backup…"
-                                    } else {
-                                        "Stage Backup…"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.guardian_modal_open = !this.guardian_modal_open;
-                                        if !this.guardian_modal_open
-                                            && let Some(inp) = &this.guardian_pass_input
-                                        {
-                                            inp.update(cx, |s, cx| {
-                                                s.set_value(String::new(), window, cx)
-                                            });
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("phone-guardian-open")
+                            .xsmall()
+                            .ghost()
+                            .label("Stage Backup…")
+                            .disabled(sess.locked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.guardian_modal_open = !this.guardian_modal_open;
+                                if !this.guardian_modal_open
+                                    && let Some(inp) = &this.guardian_pass_input
+                                {
+                                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                }
+                                cx.notify();
+                            })),
                         cx,
                     ))
                     .when(self.guardian_modal_open, |grp| {
@@ -457,7 +290,8 @@ impl RegentsWorkbenchView {
                                     Button::new("guardian-stage-confirm")
                                         .xsmall()
                                         .primary()
-                                        .label("Encrypt & Stage")
+                                        .label("Validate Passphrase")
+                                        .disabled(sess.locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.stage_guardian_vault_backup(window, cx);
                                         })),
@@ -468,15 +302,18 @@ impl RegentsWorkbenchView {
                     .child(settings_row(
                         "Cloak Mesh Peers (Pinned TLS SPKI + Ed25519)",
                         Some("Remote GPU hosts pinned via 64-hex SPKI SHA-256 and Ed25519 public key.".into()),
-                        quiet_value(
-                            human_plural(self.mesh_peers.len(), "mesh peer", "mesh peers"),
-                            cx,
-                        ),
+                        quiet_value(human_plural(self.mesh_peers.len(), "mesh peer", "mesh peers"), cx),
                         cx,
                     ))
                     .children(self.mesh_peers.iter().flat_map(|peer| {
                         let pid = peer.id.clone();
-                        let state = if peer.enabled { "Connected" } else { "Disabled" };
+                        let state = if !online {
+                            "Paused"
+                        } else if peer.enabled {
+                            "Preview Ready"
+                        } else {
+                            "Disabled"
+                        };
                         let sub = format!(
                             "{} · spki:{}… · ed25519:{}… · {state}",
                             peer.base_url,
@@ -491,7 +328,8 @@ impl RegentsWorkbenchView {
                                 Button::new(format!("mesh-unpair-{}", peer.id))
                                     .xsmall()
                                     .ghost()
-                                    .label("Unpair")
+                                    .label("Remove")
+                                    .disabled(sess.locked)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.unpair_mesh_peer(&pid, cx);
                                     })),
@@ -505,19 +343,25 @@ impl RegentsWorkbenchView {
                 settings_group("aztec-zktls-queue-group", cx)
                     .child(settings_row(
                         format!(
-                            "Live `aztec-zktls` Revolut Handoff Queue ({})",
-                            aztec_summary.network
+                            "Live aztec-zktls Revolut Handoff Queue ({}{})",
+                            aztec_list.network,
+                            if aztec_list.is_preview_network {
+                                " · Preview"
+                            } else {
+                                ""
+                            }
                         ),
                         Some(
                             format!(
-                                "Status: {} · Tor: {} · PXE ready: {} · {}",
+                                "Status: {} · Tor: {} · PXE ready: {} · Revolut rail: {} · {}",
                                 aztec_summary.status,
-                                aztec_summary.tor_posture,
-                                aztec_summary.pxe_ready,
+                                aztec_list.tor_posture,
+                                aztec_list.pxe_ready,
+                                aztec_list.revolut_rail_enabled,
                                 aztec_summary
                                     .shielded_balance_text
                                     .as_deref()
-                                    .unwrap_or("No shielded notes")
+                                    .unwrap_or("Preview balance pending PXE sync")
                             )
                             .into(),
                         ),
@@ -536,31 +380,26 @@ impl RegentsWorkbenchView {
                                     .xsmall()
                                     .ghost()
                                     .label("New Intent")
-                                    .disabled(
-                                        sess.locked
-                                            || sess.offline_session_enforced
-                                            || sess.security_profile
-                                                == cloak_core::security_profile::SecurityProfile::LocalOnly
-                                            || !sess.tor_available,
-                                    )
+                                    .disabled(!can_aztec_net)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.create_aztec_zktls_handoff(cx);
                                     })),
                             ),
                         cx,
                     ))
-                    .children(self.aztec_handoffs.iter().flat_map(|h| {
+                    .children(aztec_list.handoffs.iter().flat_map(|h| {
                         let eff = h.effective_status(now_unix);
                         let sid = h.session_id.clone();
                         let sid_proof = h.session_id.clone();
                         let sid_dec = h.session_id.clone();
+                        let already_staged = self.staged_aztec_ids.contains(&h.session_id);
+                        let can_stage_proof = eff == AztecZkTlsStatus::IntentReady
+                            && !h.local_proof_verified
+                            && can_aztec_net;
                         let can_approve = eff == AztecZkTlsStatus::AwaitingDesktopApproval
                             && h.local_proof_verified
-                            && sess.tor_available
-                            && !sess.locked
-                            && !sess.offline_session_enforced
-                            && sess.security_profile
-                                != cloak_core::security_profile::SecurityProfile::LocalOnly
+                            && !already_staged
+                            && can_aztec_net
                             && caps.os == "macos";
                         let proof_note = h
                             .proof_commitment
@@ -570,7 +409,7 @@ impl RegentsWorkbenchView {
                         let sub = format!(
                             "{} · {} · rev {} · {} · {}",
                             h.zk_tls_scheme.display_label(),
-                            eff.display_label(),
+                            if already_staged { "Preview Staged" } else { eff.display_label() },
                             h.revision,
                             proof_note,
                             h.aztec_recipient_short.as_deref().unwrap_or("no recipient")
@@ -583,7 +422,8 @@ impl RegentsWorkbenchView {
                                         Button::new(format!("aztec-proof-{}", h.session_id))
                                             .xsmall()
                                             .ghost()
-                                            .label("Verify Proof")
+                                            .label("Stage Proof")
+                                            .disabled(!can_stage_proof)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.submit_aztec_zktls_proof(&sid_proof, cx);
                                             })),
@@ -593,7 +433,7 @@ impl RegentsWorkbenchView {
                                     Button::new(format!("aztec-approve-{}", h.session_id))
                                         .xsmall()
                                         .primary()
-                                        .label("Stage Settlement")
+                                        .label(if already_staged { "Staged" } else { "Stage Settlement" })
                                         .disabled(!can_approve)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.reconcile_aztec_handoff(&sid, true, cx);
@@ -604,6 +444,7 @@ impl RegentsWorkbenchView {
                                         .xsmall()
                                         .ghost()
                                         .label("Decline")
+                                        .disabled(sess.locked)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.reconcile_aztec_handoff(&sid_dec, false, cx);
                                         })),
@@ -630,13 +471,16 @@ impl RegentsWorkbenchView {
             )
     }
 
-    /// Renders the Regents Agents (SIWA) modal panel (local creation + gated remote pairing).
     pub(crate) fn render_agents_modal(
         &self,
         sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
+        let has_pairing_code = self
+            .siwa_code_input
+            .as_ref()
+            .is_some_and(|i| !i.read(cx).value().trim().is_empty());
         let selected = self
             .selected_siwa_id
             .as_deref()
@@ -672,12 +516,7 @@ impl RegentsWorkbenchView {
                             .primary()
                             .label("Done")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                // Clear any entered one-time pairing code when closing modal!
-                                if let Some(inp) = &this.siwa_code_input {
-                                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                }
-                                this.pending_pairing_code_entered = false;
-                                this.agents_modal_open = false;
+                                this.close_agents_modal(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -689,11 +528,11 @@ impl RegentsWorkbenchView {
                         let aid = a.agent_id.clone();
                         let mut b = Button::new(format!("siwa-select-{}", a.agent_id))
                             .xsmall()
-                            .label(format!(
-                                "{}{}",
-                                a.name,
-                                if a.paired { " · Paired" } else { "" }
-                            ))
+                            .label(if a.paired {
+                                format!("{} · Paired", a.name)
+                            } else {
+                                a.name.clone()
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_siwa_id = Some(aid.clone());
                                 cx.notify();
@@ -716,11 +555,7 @@ impl RegentsWorkbenchView {
                             "{} · {} · {}",
                             agent.name,
                             agent.status,
-                            if agent.paired {
-                                "Pairing recorded"
-                            } else {
-                                "On this device"
-                            }
+                            if agent.paired { "Pairing recorded" } else { "On this device" }
                         )))
                         .child(quiet_value(
                             format!(
@@ -745,6 +580,7 @@ impl RegentsWorkbenchView {
                             .xsmall()
                             .ghost()
                             .label("Create Local Agent")
+                            .disabled(sess.locked)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_local_siwa_agent(window, cx);
                             })),
@@ -763,7 +599,7 @@ impl RegentsWorkbenchView {
                             .xsmall()
                             .primary()
                             .label("Pair Agent")
-                            .disabled(!online || !self.pending_pairing_code_entered)
+                            .disabled(!online || sess.locked || !has_pairing_code)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pair_selected_siwa_agent(window, cx);
                             })),
@@ -780,11 +616,7 @@ impl RegentsWorkbenchView {
                             .ghost()
                             .label("Open Cloak Incognito")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(inp) = &this.siwa_code_input {
-                                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                }
-                                this.pending_pairing_code_entered = false;
-                                this.agents_modal_open = false;
+                                this.close_agents_modal(window, cx);
                                 this.open_sphere(CloakSphere::Apps, window, cx);
                             })),
                     )
@@ -794,11 +626,7 @@ impl RegentsWorkbenchView {
                             .ghost()
                             .label("Global Connection Settings")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(inp) = &this.siwa_code_input {
-                                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                }
-                                this.pending_pairing_code_entered = false;
-                                this.agents_modal_open = false;
+                                this.close_agents_modal(window, cx);
                                 this.open_sphere(CloakSphere::Settings, window, cx);
                             })),
                     ),

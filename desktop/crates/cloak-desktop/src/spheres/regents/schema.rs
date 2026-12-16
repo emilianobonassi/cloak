@@ -5,7 +5,7 @@
 //! - Regents Account OAuth PKCE + Techtree orders & verified SHA-256 downloads
 //! - Regents Agents (SIWA) modal state
 //! - Phone Companion (`cloak-handoff`) + byte-for-byte `aztec-zktls` Revolut handoff wire types
-//!   matching landed Regents Mobile iOS (`29229ad8`) & Android (`75f398ec`)
+//!   and `AztecHandoffQRCodec` matching landed Regents Mobile iOS (`29229ad8`) & Android (`75f398ec`)
 //! - Dev-only `/break-ui` (`BreakUiMode`) stress datasets.
 
 use cloak_core::security_profile::SecurityProfile;
@@ -77,14 +77,14 @@ pub enum RegentsSlug {
     #[default]
     Gallery,
     Today,
+    Techtree,
     Keyfleet,
     Patchbay,
-    Siwa,
     Autolaunch,
-    Techtree,
     Chainagent,
-    Defend,
+    Siwa,
     Protocol,
+    Defend,
     Mobile,
 }
 
@@ -92,36 +92,35 @@ impl RegentsSlug {
     pub const ALL: &'static [Self] = &[
         Self::Gallery,
         Self::Today,
+        Self::Techtree,
         Self::Keyfleet,
         Self::Patchbay,
-        Self::Siwa,
         Self::Autolaunch,
-        Self::Techtree,
         Self::Chainagent,
-        Self::Defend,
+        Self::Siwa,
         Self::Protocol,
+        Self::Defend,
         Self::Mobile,
     ];
 
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Gallery => "gallery",
-            Self::Today => "today",
-            Self::Keyfleet => "keyfleet",
-            Self::Patchbay => "patchbay",
-            Self::Siwa => "siwa",
-            Self::Autolaunch => "autolaunch",
-            Self::Techtree => "techtree",
-            Self::Chainagent => "chainagent",
-            Self::Defend => "defend",
-            Self::Protocol => "protocol",
-            Self::Mobile => "mobile",
-        }
+        REGENTS_PRODUCTS[self.index()].slug_str
     }
 
     pub fn from_slug(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "gallery" | "all-apps" | "all_apps" | "" => Self::Gallery,
+        let norm = raw.trim().to_ascii_lowercase();
+        if let Some(found) = REGENTS_PRODUCTS
+            .iter()
+            .find(|p| p.parity_id.eq_ignore_ascii_case(&norm))
+        {
+            return found.slug;
+        }
+        match norm.as_str() {
+            "gallery" | "all-apps" | "all_apps" | "default" | "" => Self::Gallery,
             "today" | "activity" | "overview" => Self::Today,
             "keyfleet" => Self::Keyfleet,
             "patchbay" => Self::Patchbay,
@@ -136,17 +135,15 @@ impl RegentsSlug {
         }
     }
 
-    pub fn spec(self) -> &'static RegentsProductSpec {
-        REGENTS_PRODUCTS
-            .iter()
-            .find(|p| p.slug == self)
-            .expect("every RegentsSlug has a declarative spec")
+    pub const fn spec(self) -> &'static RegentsProductSpec {
+        &REGENTS_PRODUCTS[self.index()]
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct RegentsProductSpec {
     pub slug: RegentsSlug,
+    pub slug_str: &'static str,
     pub parity_id: &'static str,
     pub display_title: &'static str,
     pub sidebar_group: Option<&'static str>,
@@ -162,11 +159,12 @@ pub struct RegentsProductSpec {
 
 macro_rules! regents_spec {
     (
-        $slug:ident, $pid:expr, $title:expr, $grp:expr, $detail:expr,
+        $slug:ident, $s:expr, $pid:expr, $title:expr, $grp:expr, $detail:expr,
         $hex:expr, $op:expr, $act:expr, $alt:expr, $local:expr, $draft:expr, $url:expr
     ) => {
         RegentsProductSpec {
             slug: RegentsSlug::$slug,
+            slug_str: $s,
             parity_id: $pid,
             display_title: $title,
             sidebar_group: $grp,
@@ -182,9 +180,11 @@ macro_rules! regents_spec {
     };
 }
 
-pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
+/// Every `web_url` below is an official `cloak_core::regents_work::valid_url` destination.
+pub const REGENTS_PRODUCTS: [RegentsProductSpec; 11] = [
     regents_spec!(
         Gallery,
+        "gallery",
         "tauri.regents.gallery",
         "All Apps",
         None,
@@ -195,10 +195,11 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
         None,
         true,
         None,
-        "https://regents.sh"
+        "https://regents.sh/cloak"
     ),
     regents_spec!(
         Today,
+        "today",
         "tauri.regents.today",
         "Activity & Overview",
         Some("Overview"),
@@ -209,10 +210,11 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
         None,
         true,
         None,
-        "https://regents.sh"
+        "https://regents.sh/cloak"
     ),
     regents_spec!(
         Techtree,
+        "techtree",
         "tauri.regents.techtree",
         "Techtree",
         Some("Apps"),
@@ -227,6 +229,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Keyfleet,
+        "keyfleet",
         "tauri.regents.keyfleet",
         "Keyfleet",
         None,
@@ -241,6 +244,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Patchbay,
+        "patchbay",
         "tauri.regents.patchbay",
         "Patchbay",
         None,
@@ -255,6 +259,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Autolaunch,
+        "autolaunch",
         "tauri.regents.autolaunch",
         "Autolaunch",
         None,
@@ -269,6 +274,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Chainagent,
+        "chainagent",
         "tauri.regents.chainagent",
         "Chainagent",
         None,
@@ -283,6 +289,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Siwa,
+        "siwa",
         "tauri.regents.siwa",
         "SIWA",
         Some("Account"),
@@ -297,6 +304,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Protocol,
+        "protocol",
         "tauri.regents.protocol",
         "Protocol",
         None,
@@ -311,6 +319,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Defend,
+        "defend",
         "tauri.regents.defend",
         "Defend",
         Some("On your devices"),
@@ -325,6 +334,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
     ),
     regents_spec!(
         Mobile,
+        "mobile",
         "tauri.regents.mobile",
         "Mobile",
         None,
@@ -343,6 +353,7 @@ pub const REGENTS_PRODUCTS: &[RegentsProductSpec] = &[
 pub struct RegentsResultItem {
     pub id: String,
     pub kind: String,
+    pub lane: String,
     pub title: String,
     pub detail: String,
     pub url: String,
@@ -361,17 +372,9 @@ pub struct RegentsLocalDraft {
 pub enum PkceDeviceLinkState {
     Disconnected,
     Pending {
-        short_code: String,
-        qr_url: String,
         code_challenge_s256: String,
         expires_at_unix: i64,
         poll_interval_secs: u64,
-    },
-    Connected {
-        handle: String,
-        privy_user_id: String,
-        linked_devices: Vec<(String, String)>,
-        linked_wallets: Vec<(String, String)>,
     },
 }
 
@@ -407,14 +410,15 @@ pub struct MeshPeerItem {
     pub enabled: bool,
 }
 
+/// Exact `cloak-handoff` Bonjour & capability allowlist matching `c800d6b6:handoff/companion.go`.
 pub const CLOAK_HANDOFF_BONJOUR_SERVICE: &str = "_cloak-handoff._tcp.";
 pub const CLOAK_HANDOFF_DEFAULT_PORT: u16 = 17654;
-pub const CLOAK_HANDOFF_CAPABILITIES: &str =
-    "wallets,approvals,guardian,chat,screenshots,transfers,control,earn,aztec-zktls";
+pub const CLOAK_HANDOFF_CAPABILITIES: &str = "\
+chat,stream,models,embeddings,decisions,wallets,approvals,control,screenshots,transfers,aztec-zktls";
 
 // ---------------------------------------------------------------------------
-// Byte-for-byte `aztec-zktls` Revolut Handoff wire schema matching landed
-// Regents Mobile iOS (`29229ad8`), Android (`75f398ec`), and `c800d6b6`.
+// Byte-for-byte `aztec-zktls` Revolut Handoff wire schema & QR codec matching
+// landed Regents Mobile iOS (`29229ad8`), Android (`75f398ec`), and `c800d6b6`.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +427,25 @@ pub enum AztecZkTlsAction {
     Fund,
     Claim,
     Status,
+}
+
+impl AztecZkTlsAction {
+    pub const fn wire_str(self) -> &'static str {
+        match self {
+            Self::Fund => "fund",
+            Self::Claim => "claim",
+            Self::Status => "status",
+        }
+    }
+
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fund" => Some(Self::Fund),
+            "claim" => Some(Self::Claim),
+            "status" => Some(Self::Status),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,6 +501,15 @@ impl AztecZkTlsScheme {
             Self::ZkEmailDkimV1 => "zkEmail DKIM",
         }
     }
+
+    pub const fn default_notary_label(self) -> &'static str {
+        match self {
+            Self::PeerTeeNitroV3 => "Peer AWS Nitro Attester (Preview)",
+            Self::ZkTlsNotaryV1 => "TLSNotary MPC Verifier (Preview)",
+            Self::ZkTlsPrimusV1 => "Primus zkTLS Attester (Preview)",
+            Self::ZkEmailDkimV1 => "Revolut DKIM Verifier (Preview)",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +522,24 @@ pub enum AztecFiatCurrency {
     Usd,
 }
 
+impl AztecFiatCurrency {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Eur => "EUR",
+            Self::Gbp => "GBP",
+            Self::Usd => "USD",
+        }
+    }
+
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eur => "€",
+            Self::Gbp => "£",
+            Self::Usd => "$",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AztecTargetAsset {
     #[serde(rename = "OXDAI")]
@@ -498,6 +548,33 @@ pub enum AztecTargetAsset {
     Dai,
     #[serde(rename = "USDC")]
     Usdc,
+}
+
+impl AztecTargetAsset {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Oxdai => "OXDAI",
+            Self::Dai => "DAI",
+            Self::Usdc => "USDC",
+        }
+    }
+}
+
+pub fn format_aztec_amount(
+    currency: AztecFiatCurrency,
+    amount_minor: i64,
+    target: AztecTargetAsset,
+) -> String {
+    let abs = amount_minor.unsigned_abs();
+    let sign = if amount_minor < 0 { "-" } else { "" };
+    format!(
+        "{sign}{}{}.{:02} {} -> {}",
+        currency.symbol(),
+        abs / 100,
+        abs % 100,
+        currency.code(),
+        target.code()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +591,24 @@ pub struct AztecCompanionSummary {
     pub aztec_address_short: Option<String>,
     pub revolut_rail_enabled: bool,
     pub pending_handoff_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AztecZkTlsApprovalMetadata {
+    pub protocol_badge: String,
+    pub network: String,
+    pub is_preview_network: bool,
+    pub fiat_rail: String,
+    pub fiat_amount_display: String,
+    pub zk_tls_scheme: String,
+    pub notary_label: String,
+    pub proof_commitment: String,
+    pub nullifier_hash: String,
+    pub aztec_recipient_short: Option<String>,
+    pub tor_routed: bool,
+    pub local_proof_verified: bool,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,115 +698,200 @@ impl AztecZkTlsHandoffSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AztecZkTlsHandoffListResponse {
+    pub handoffs: Vec<AztecZkTlsHandoffSession>,
+    pub network: String,
+    pub is_preview_network: bool,
+    pub pxe_ready: bool,
+    pub tor_posture: String,
+    pub revolut_rail_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AztecHandoffQRPointer {
+    pub v: u32,
+    pub session_id: String,
+    pub action: AztecZkTlsAction,
+    pub network: String,
+    #[serde(rename = "fp")]
+    pub fingerprint: String,
+    pub expires_at: String,
+}
+
+/// Authoritative QR codec matching `c800d6b6:AztecHandoffQRCodec` (iOS `29229ad8` & Android `75f398ec`).
+pub struct AztecHandoffQRCodec;
+
+impl AztecHandoffQRCodec {
+    pub fn is_valid_fingerprint(fp: &str) -> bool {
+        fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn is_preview_network(network: &str) -> bool {
+        matches!(network, "aztec-testnet" | "aztec-devnet" | "aztec-sandbox")
+    }
+
+    pub fn encode_url(
+        session_id: &str,
+        action: AztecZkTlsAction,
+        network: &str,
+        fingerprint: &str,
+        expires_at: &str,
+    ) -> Option<String> {
+        uuid::Uuid::parse_str(session_id).ok()?;
+        if !Self::is_preview_network(network)
+            || !Self::is_valid_fingerprint(fingerprint)
+            || chrono::DateTime::parse_from_rfc3339(expires_at).is_err()
+        {
+            return None;
+        }
+        let exp_encoded = expires_at.replace(':', "%3A").replace('+', "%2B");
+        Some(format!(
+            "regentsmobile://aztec-handoff?v=1&sessionId={}&action={}&network={network}&fp={}&expiresAt={exp_encoded}",
+            session_id.to_ascii_lowercase(),
+            action.wire_str(),
+            fingerprint.to_ascii_lowercase(),
+        ))
+    }
+
+    pub fn parse_url(raw: &str) -> Option<AztecHandoffQRPointer> {
+        let rest = raw.trim().strip_prefix("regentsmobile://aztec-handoff?")?;
+        let mut v = None;
+        let mut sid = None;
+        let mut act = None;
+        let mut net = None;
+        let mut fp = None;
+        let mut exp = None;
+        for pair in rest.split('&') {
+            let (k, val) = pair.split_once('=')?;
+            match k {
+                "v" => v = val.parse::<u32>().ok(),
+                "sessionId" => sid = Some(val.to_ascii_lowercase()),
+                "action" => act = AztecZkTlsAction::parse_wire(val),
+                "network" => net = Some(val.to_owned()),
+                "fp" => fp = Some(val.to_ascii_lowercase()),
+                "expiresAt" => exp = Some(val.replace("%3A", ":").replace("%2B", "+")),
+                _ => {}
+            }
+        }
+        let (v, session_id, action, network, fingerprint, expires_at) =
+            (v?, sid?, act?, net?, fp?, exp?);
+        if v != 1
+            || uuid::Uuid::parse_str(&session_id).is_err()
+            || !Self::is_preview_network(&network)
+            || !Self::is_valid_fingerprint(&fingerprint)
+            || chrono::DateTime::parse_from_rfc3339(&expires_at).is_err()
+        {
+            return None;
+        }
+        Some(AztecHandoffQRPointer {
+            v,
+            session_id,
+            action,
+            network,
+            fingerprint,
+            expires_at,
+        })
+    }
+}
+
 pub fn regents_online_allowed(profile: SecurityProfile, offline: bool) -> bool {
     !offline && profile == SecurityProfile::PrivateCloud
 }
 
-/// Compact declarative Regents seeds (`id|kind|title|detail|url|drill|updated`).
+/// Compact declarative Regents seeds (`id|kind|lane|title|detail|url|drill|updated`).
 const REGENTS_SEED_LINES: &[(RegentsSlug, &str)] = &[
     (
         RegentsSlug::Today,
-        concat!(
-            "act-techtree-1|Techtree|Skill uplift eval · Rust state-machine audit (+18.4%)|",
-            "Independently reproduced · Receipt sha256:9f2a4c1d8801e5a3.|",
-            "https://regents.sh/techtree/results|publication|5m ago"
-        ),
+        "act-techtree-1|Techtree|Skills|Skill uplift eval · Rust state-machine audit (+18.4%)|\
+         Independently reproduced · Receipt sha256:9f2a4c1d8801e5a3.|\
+         https://regents.sh/techtree/results|publication|5m ago",
     ),
     (
         RegentsSlug::Today,
-        concat!(
-            "act-keyfleet-2|Keyfleet|Fleet pulse · 42 agents checked in over 24 hours|",
-            "Public read-only snapshot · Zero account details transmitted.|",
-            "https://regents.sh/keyfleet/app|pulse|14m ago"
-        ),
+        "act-keyfleet-2|Keyfleet||Fleet pulse · 42 agents checked in over 24 hours|\
+         Public read-only snapshot · Zero account details transmitted.|\
+         https://regents.sh/keyfleet/app|pulse|14m ago",
     ),
     (
         RegentsSlug::Today,
-        concat!(
-            "act-mobile-3|Mobile Companion|Phone Companion on _cloak-handoff._tcp. (17654)|",
-            "Capabilities: wallets, approvals, guardian, chat, transfers, aztec-zktls.|",
-            "https://regents.sh/mobile||Local"
-        ),
+        "act-mobile-3|Mobile Companion||Phone Companion on _cloak-handoff._tcp. (17654)|\
+         Capabilities: wallets, approvals, chat, transfers, aztec-zktls.|\
+         https://regents.sh/mobile||Local",
     ),
     (
         RegentsSlug::Techtree,
-        concat!(
-            "tt-exp-1|Factory experiment|Skill uplift · gpui-kit-virtual-list (71% -> 94%)|",
-            "64 holdout tasks · Independently reproduced · Base x402 verified.|",
-            "https://regents.sh/techtree/results|publication|Recent"
-        ),
+        "tt-exp-1|Factory experiment|Skills|Skill uplift · gpui-kit-virtual-list (71% -> 94%)|\
+         64 holdout tasks · Independently reproduced · Base x402 verified.|\
+         https://regents.sh/techtree/results|publication|Recent",
     ),
     (
         RegentsSlug::Techtree,
-        concat!(
-            "tt-pub-2|Publication|Environment uplift · clear-sign-adversarial-suite v2|",
-            "Receipt sha256:41bc8d90e7a1 · Accepted · Tempo MPP package ready.|",
-            "https://regents.sh/techtree/results|publication|Yesterday"
-        ),
+        "tt-pub-2|Publication|Environments|Environment uplift · clear-sign-adversarial-suite v2|\
+         Receipt sha256:41bc8d90e7a1 · Accepted · Tempo MPP package ready.|\
+         https://regents.sh/techtree/results|publication|Yesterday",
+    ),
+    (
+        RegentsSlug::Techtree,
+        "tt-mod-3|Factory experiment|Models|Model climb · Qwen3-32B tool-call precision (+9.2%)|\
+         Evaluated locally · Verifiable benchmark receipt.|\
+         https://regents.sh/techtree/results|publication|2d ago",
+    ),
+    (
+        RegentsSlug::Techtree,
+        "tt-eval-4|Publication|Evals|Eval suite · zero-network offline manual gate|\
+         100% deterministic checks across 3 desktop OSes.|\
+         https://regents.sh/techtree/results|publication|3d ago",
     ),
     (
         RegentsSlug::Keyfleet,
-        concat!(
-            "kf-1|Fleet|Classic Fleet · 18 active rooms · 42 check-ins (24h)|",
-            "Public fleet directory · Select to inspect recent pulse activity.|",
-            "https://regents.sh/keyfleet/app|pulse|Live"
-        ),
+        "kf-1|Fleet||Classic Fleet · 18 active rooms · 42 check-ins (24h)|\
+         Public fleet directory · Select to inspect recent pulse activity.|\
+         https://regents.sh/keyfleet/app|pulse|Live",
     ),
     (
         RegentsSlug::Patchbay,
-        concat!(
-            "pb-fix-1|Known fix|Wayland fractional scaling crisp fonts on GPUI Kit 1.0|",
-            "Applies when Vulkan Wayland surface uses 150% scale · Code caution checked.|",
-            "https://regents.sh/patchbay/app|fix|Verified"
-        ),
+        "pb-fix-1|Known fix||Wayland fractional scaling crisp fonts on GPUI Kit 1.0|\
+         Applies when Vulkan Wayland surface uses 150% scale · Code caution checked.|\
+         https://regents.sh/patchbay/app|fix|Verified",
     ),
     (
         RegentsSlug::Autolaunch,
-        concat!(
-            "al-auc-1|Auction|Base USDC Liquidity Auction · Active|",
-            "Chain · Base · Quote asset · USDC · Verify live terms on regents.sh.|",
-            "https://regents.sh/autolaunch/auctions||Snapshot"
-        ),
+        "al-auc-1|Auction||Base USDC Liquidity Auction · Snapshot|\
+         Chain · Base · Quote asset · USDC · Verify live terms on regents.sh.|\
+         https://regents.sh/autolaunch/auctions||Snapshot",
     ),
     (
         RegentsSlug::Chainagent,
-        concat!(
-            "ca-1|Public claim|EIP-7730 clear-sign descriptor registry checksum verification|",
-            "ChainAgent is a separate service · 6 citations · Revision 4.|",
-            "https://chainagent.ai/||Public"
-        ),
+        "ca-1|Public claim||EIP-7730 clear-sign descriptor registry checksum verification|\
+         ChainAgent is a separate service · 6 citations · Revision 4.|\
+         https://chainagent.ai/||Public",
     ),
     (
         RegentsSlug::Siwa,
-        concat!(
-            "siwa-local-1|On this device|local-builder-agent|",
-            "0x4a2f…91c8 · Active · Scoped grants: 12 calls left|",
-            "https://regents.sh/account/agents||Local"
-        ),
+        "siwa-local-1|On this device||local-builder-agent|\
+         0x4a2f…91c8 · Active · Scoped grants: 12 calls left|\
+         https://regents.sh/account/agents||Local",
     ),
     (
         RegentsSlug::Protocol,
-        concat!(
-            "proto-stake-1|Staking|Base Mainnet · REGENT Staking Summary|",
-            "Paused · No · Public read-only snapshot (no wallet key touched).|",
-            "https://regents.sh/stake||Public"
-        ),
+        "proto-stake-1|Staking||Base Mainnet · REGENT Staking Summary|\
+         Paused · No · Public read-only snapshot (no wallet key touched).|\
+         https://regents.sh/stake||Public",
     ),
     (
         RegentsSlug::Defend,
-        concat!(
-            "def-rec-1|Repair record|regents.repair-record.v1 · recipe: ssh-known-hosts-pin|",
-            "Before · fail, After · pass · Local JSON view without running checks.|",
-            "https://regents.sh/docs/cli||Local JSON"
-        ),
+        "def-rec-1|Repair record||regents.repair-record.v1 · recipe: ssh-known-hosts-pin|\
+         Before · fail, After · pass · Local JSON view without running checks.|\
+         https://regents.sh/docs/cli||Local JSON",
     ),
     (
         RegentsSlug::Mobile,
-        concat!(
-            "mob-status-1|Local Companion|cloak-handoff · _cloak-handoff._tcp. (port 17654)|",
-            "Aligned with iOS (29229ad8) & Android (75f398ec) incl. aztec-zktls queue.|",
-            "https://regents.sh/mobile||Local"
-        ),
+        "mob-status-1|Local Companion||cloak-handoff · _cloak-handoff._tcp. (port 17654)|\
+         Aligned with iOS (29229ad8) & Android (75f398ec) incl. aztec-zktls queue.|\
+         https://regents.sh/mobile||Local",
     ),
 ];
 
@@ -736,17 +916,18 @@ fn seed_results_for(slug: RegentsSlug) -> Vec<RegentsResultItem> {
         .filter(|&&(s, _)| s == target)
         .filter_map(|&(_, raw)| {
             let p: Vec<&str> = raw.split('|').collect();
-            if p.len() < 7 {
+            if p.len() < 8 {
                 return None;
             }
             Some(RegentsResultItem {
                 id: p[0].into(),
                 kind: p[1].into(),
-                title: p[2].into(),
-                detail: p[3].into(),
-                url: p[4].into(),
-                drill_op: (!p[5].is_empty()).then(|| p[5].into()),
-                updated_label: p[6].into(),
+                lane: p[2].into(),
+                title: p[3].into(),
+                detail: p[4].into(),
+                url: p[5].into(),
+                drill_op: (!p[6].is_empty()).then(|| p[6].into()),
+                updated_label: p[7].into(),
             })
         })
         .collect()
@@ -757,27 +938,20 @@ fn worst_case_results(slug: RegentsSlug) -> Vec<RegentsResultItem> {
         RegentsResultItem {
             id: format!("{}-wc-1", slug.slug()),
             kind: "Long Unbreakable".into(),
-            title: concat!(
-                "Aleksandra Wiśniewska-Kowalczyk · Multi-Region Verification ",
-                "Record Testing Wrapping and Truncation at 320px Width"
-            )
-            .into(),
-            detail: concat!(
-                "bartholomew.fitzgerald@northwind-industries-holdings.example.com · ",
-                "sha256:9f2a4c1d8801e5a39f2a4c1d8801e5a3 · <b>literal-html</b>"
-            )
-            .into(),
-            url: concat!(
-                "https://regents.sh/techtree/results/",
-                "sha256:9f2a4c1d8801e5a39f2a4c1d8801e5a39f2a4c1d8801e5a39f2a4c1d8801e5a3"
-            )
-            .into(),
+            lane: "Skills".into(),
+            title: "Aleksandra Wiśniewska-Kowalczyk · Multi-Region Verification Record at 320px Width"
+                .into(),
+            detail: "bartholomew.fitzgerald@northwind-industries-holdings.example.com · sha256:9f2a4c1d8801e5a3 · <b>literal-html</b>"
+                .into(),
+            url: "https://regents.sh/techtree/results/sha256:9f2a4c1d8801e5a39f2a4c1d8801e5a39f2a4c1d8801e5a39f2a4c1d8801e5a3"
+                .into(),
             drill_op: Some("publication".into()),
             updated_label: "2026-12-16".into(),
         },
         RegentsResultItem {
             id: format!("{}-wc-2", slug.slug()),
             kind: "1 item".into(),
+            lane: "Models".into(),
             title: "Jo".into(),
             detail: String::new(),
             url: String::new(),
@@ -787,9 +961,10 @@ fn worst_case_results(slug: RegentsSlug) -> Vec<RegentsResultItem> {
         RegentsResultItem {
             id: format!("{}-wc-3", slug.slug()),
             kind: "CJK / RTL".into(),
+            lane: "Environments".into(),
             title: "日本語・한국어・Tiếng Việt Kiểm Tra · مرحبا بالعالم".into(),
             detail: "Non-Latin diacritics & RTL alignment across Light & Dark themes.".into(),
-            url: "https://regents.sh/".into(),
+            url: "https://regents.sh/cloak".into(),
             drill_op: None,
             updated_label: "Local".into(),
         },
@@ -798,10 +973,12 @@ fn worst_case_results(slug: RegentsSlug) -> Vec<RegentsResultItem> {
 
 fn huge_results(slug: RegentsSlug, count: usize) -> Vec<RegentsResultItem> {
     let prefix = slug.spec().display_title;
+    const LANES: &[&str] = &["Skills", "Models", "Environments", "Evals"];
     (0..count)
         .map(|idx| RegentsResultItem {
             id: format!("{}-h-{:04}", slug.slug(), idx + 1),
             kind: prefix.into(),
+            lane: LANES[idx % LANES.len()].into(),
             title: format!("{prefix} record #{:04} · verified snapshot", idx + 1),
             detail: format!(
                 "Virtualized item {} of {count} · sha256:{:016x}",
@@ -847,9 +1024,12 @@ pub fn default_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
     let created = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let expires =
         (now + chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fp = "a1b2c3d4e5f60718";
+    let sid1 = "7a1d4f90-8c3b-4e1a-9f22-112233445566";
+    let sid2 = "3e9b1c22-4a7f-4d19-8a01-aabbccddeeff";
     vec![
         AztecZkTlsHandoffSession {
-            session_id: "7a1d4f90-8c3b-4e1a-9f22-112233445566".into(),
+            session_id: sid1.into(),
             status: AztecZkTlsStatus::AwaitingDesktopApproval,
             action: AztecZkTlsAction::Fund,
             network: "aztec-testnet".into(),
@@ -857,18 +1037,30 @@ pub fn default_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
             fiat_rail: "revolut".into(),
             revolut_revtag: Some("@revolut-preview-escrow".into()),
             revolut_pay_url: Some("https://revolut.me/revolut-preview-escrow".into()),
-            expected_amount_display: "€25.00 EUR -> OXDAI".into(),
+            expected_amount_display: format_aztec_amount(
+                AztecFiatCurrency::Eur,
+                2500,
+                AztecTargetAsset::Oxdai,
+            ),
             fiat_currency: AztecFiatCurrency::Eur,
             fiat_amount_minor: 2500,
             target_asset: AztecTargetAsset::Oxdai,
             zk_tls_scheme: AztecZkTlsScheme::PeerTeeNitroV3,
-            notary_label: "Peer AWS Nitro Attester (Preview)".into(),
+            notary_label: AztecZkTlsScheme::PeerTeeNitroV3
+                .default_notary_label()
+                .into(),
             intent_hash: "sha256:88f1c2d3e4a5b6c7d8e9f00112233445566778899aabbccddeeff0011223344"
                 .into(),
             recipient_commitment:
                 "0x2a7b9c4d1e0f8877665544332211aabbccddeeff00112233445566778899aa11".into(),
             aztec_recipient_short: Some("0x2a7b…aa11".into()),
-            qr_url: Some("cloak-handoff://aztec-zktls/7a1d4f90-8c3b-4e1a-9f22-112233445566".into()),
+            qr_url: AztecHandoffQRCodec::encode_url(
+                sid1,
+                AztecZkTlsAction::Fund,
+                "aztec-testnet",
+                fp,
+                &expires,
+            ),
             tor_routed: true,
             local_proof_verified: true,
             proof_commitment: Some(
@@ -888,7 +1080,7 @@ pub fn default_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
             error_message: None,
         },
         AztecZkTlsHandoffSession {
-            session_id: "3e9b1c22-4a7f-4d19-8a01-aabbccddeeff".into(),
+            session_id: sid2.into(),
             status: AztecZkTlsStatus::IntentReady,
             action: AztecZkTlsAction::Claim,
             network: "aztec-testnet".into(),
@@ -896,18 +1088,30 @@ pub fn default_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
             fiat_rail: "revolut".into(),
             revolut_revtag: Some("@revolut-preview-claim".into()),
             revolut_pay_url: None,
-            expected_amount_display: "£15.00 GBP -> OXDAI".into(),
+            expected_amount_display: format_aztec_amount(
+                AztecFiatCurrency::Gbp,
+                1500,
+                AztecTargetAsset::Oxdai,
+            ),
             fiat_currency: AztecFiatCurrency::Gbp,
             fiat_amount_minor: 1500,
             target_asset: AztecTargetAsset::Oxdai,
             zk_tls_scheme: AztecZkTlsScheme::ZkTlsNotaryV1,
-            notary_label: "TLSNotary MPC Verifier (Preview)".into(),
+            notary_label: AztecZkTlsScheme::ZkTlsNotaryV1
+                .default_notary_label()
+                .into(),
             intent_hash: "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
                 .into(),
             recipient_commitment:
                 "0x7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d".into(),
             aztec_recipient_short: Some("0x7c8d…7c8d".into()),
-            qr_url: Some("cloak-handoff://aztec-zktls/3e9b1c22-4a7f-4d19-8a01-aabbccddeeff".into()),
+            qr_url: AztecHandoffQRCodec::encode_url(
+                sid2,
+                AztecZkTlsAction::Claim,
+                "aztec-testnet",
+                fp,
+                &expires,
+            ),
             tor_routed: true,
             local_proof_verified: false,
             proof_commitment: None,

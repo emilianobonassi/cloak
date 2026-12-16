@@ -1,5 +1,5 @@
 //! Declarative schema for all 12 Local Work tabs, Action-Graph readiness engine,
-//! `ApprovalBindingV3` clear-sign review, isolated Taskmarket chat drafts, Visa Tempo
+//! `ApprovalBindingV3` review model, isolated Taskmarket chat drafts, Visa Tempo
 //! collision guard, Pearl durable UTC spend ledger, and `/break-ui` stress datasets.
 
 use cloak_core::security_profile::SecurityProfile;
@@ -42,28 +42,34 @@ impl WorkTabId {
         Self::Visa,
     ];
 
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Overview => "overview",
-            Self::Darkbloom => "darkbloom",
-            Self::Antseed => "antseed",
-            Self::Malibu => "malibu",
-            Self::Taskmarket => "taskmarket",
-            Self::Poidh => "poidh",
-            Self::Arkhai => "arkhai",
-            Self::Yukon => "yukon",
-            Self::Bio => "bio",
-            Self::Pearl => "pearl",
-            Self::Imd => "imd",
-            Self::Visa => "visa",
+        WORK_TAB_SPECS[self.index()].slug
+    }
+
+    pub fn from_slug(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "overview" | "work" | "local-work" => Self::Overview,
+            "darkbloom" => Self::Darkbloom,
+            "antseed" => Self::Antseed,
+            "malibu" => Self::Malibu,
+            "taskmarket" => Self::Taskmarket,
+            "poidh" => Self::Poidh,
+            "arkhai" | "arkhai-scm" => Self::Arkhai,
+            "yukon" => Self::Yukon,
+            "bio" | "molecule" | "bio-molecule" => Self::Bio,
+            "pearl" => Self::Pearl,
+            "imd" => Self::Imd,
+            "visa" | "visa-cli" => Self::Visa,
+            _ => Self::Overview,
         }
     }
 
-    pub fn spec(self) -> &'static WorkTabSpec {
-        WORK_TAB_SPECS
-            .iter()
-            .find(|s| s.id == self)
-            .expect("every WorkTabId has a declarative spec")
+    pub const fn spec(self) -> &'static WorkTabSpec {
+        &WORK_TAB_SPECS[self.index()]
     }
 }
 
@@ -106,6 +112,7 @@ pub enum PlatformSupportKind {
 #[derive(Debug, Clone, Copy)]
 pub struct WorkTabSpec {
     pub id: WorkTabId,
+    pub slug: &'static str,
     pub label: &'static str,
     pub subtitle: &'static str,
     pub category: WorkCategory,
@@ -119,46 +126,24 @@ pub struct WorkTabSpec {
     pub facets: &'static [&'static str],
 }
 
-struct TabMeta {
-    id: WorkTabId,
-    label: &'static str,
-    subtitle: &'static str,
-    category: WorkCategory,
-    support: PlatformSupportKind,
-    requires_private_cloud_online: bool,
-    requires_tor_for_shielded_step: bool,
-    mcp_domain: &'static str,
-    mcp_tools: &'static [&'static str],
-    filter_hint: &'static str,
-    item_nouns: (&'static str, &'static str),
-    facets: &'static [&'static str],
-}
+use PlatformSupportKind::{
+    ClientAllOsHostMacSilicon as ClientAllHostMac, CrossPlatform as AllOs,
+    MacOsAppleSiliconHostOnly as MacHostOnly,
+};
+use WorkCategory::{
+    EarnCompute as Earn, MarketsBounties as Mkt, MonitoringQuotes as Mon, ScienceBio as Sci,
+    Summary as Sum,
+};
 
-const fn into_spec(m: TabMeta) -> WorkTabSpec {
-    WorkTabSpec {
-        id: m.id,
-        label: m.label,
-        subtitle: m.subtitle,
-        category: m.category,
-        support: m.support,
-        requires_private_cloud_online: m.requires_private_cloud_online,
-        requires_tor_for_shielded_step: m.requires_tor_for_shielded_step,
-        mcp_domain: m.mcp_domain,
-        mcp_tools: m.mcp_tools,
-        filter_hint: m.filter_hint,
-        item_nouns: m.item_nouns,
-        facets: m.facets,
-    }
-}
-
-macro_rules! tab {
+macro_rules! tab_spec {
     (
-        $id:expr, $label:expr, $sub:expr, $cat:expr, $sup:expr,
-        ($net:expr, $tor:expr), ($dom:expr, $tools:expr $(,)?), $hint:expr,
-        $nouns:expr, $facets:expr $(,)?
+        $id:ident, $slug:expr, $label:expr, $sub:expr, $cat:expr, $sup:expr,
+        ($net:expr, $tor:expr), ($dom:expr, $tools:expr), $hint:expr,
+        $nouns:expr, $facets:expr
     ) => {
-        into_spec(TabMeta {
-            id: $id,
+        WorkTabSpec {
+            id: WorkTabId::$id,
+            slug: $slug,
             label: $label,
             subtitle: $sub,
             category: $cat,
@@ -170,22 +155,14 @@ macro_rules! tab {
             filter_hint: $hint,
             item_nouns: $nouns,
             facets: $facets,
-        })
+        }
     };
 }
 
-use PlatformSupportKind::{
-    ClientAllOsHostMacSilicon as ClientAllHostMac, CrossPlatform as AllOs,
-    MacOsAppleSiliconHostOnly as MacHostOnly,
-};
-use WorkCategory::{
-    EarnCompute as Earn, MarketsBounties as Mkt, MonitoringQuotes as Mon, ScienceBio as Sci,
-    Summary as Sum,
-};
-
-pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
-    tab!(
-        WorkTabId::Overview,
+pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
+    tab_spec!(
+        Overview,
+        "overview",
         "Overview",
         "Cross-Work activity, active earnings, platform capabilities, and quick launch.",
         Sum,
@@ -194,10 +171,11 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
         ("work.overview", &[]),
         "activity or integration",
         ("activity record", "activity records"),
-        &["All", "Ready", "Needs Review", "Local"],
+        &["All", "Ready", "Needs Review", "Local"]
     ),
-    tab!(
-        WorkTabId::Darkbloom,
+    tab_spec!(
+        Darkbloom,
+        "darkbloom",
         "Darkbloom",
         "Apple Silicon host console, MemoryGovernor lease, and loopback MCP.",
         Earn,
@@ -212,14 +190,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_darkbloom_earnings",
                 "cloak_darkbloom_switch_model",
                 "cloak_darkbloom_autopilot",
-            ],
+            ]
         ),
         "model or telemetry",
         ("serving model", "serving models"),
-        &["All", "Downloaded", "Autopilot", "Hardware"],
+        &["All", "Downloaded", "Autopilot", "Hardware"]
     ),
-    tab!(
-        WorkTabId::Antseed,
+    tab_spec!(
+        Antseed,
+        "antseed",
         "Antseed",
         "Buyer offer compare (peerId@service), Colony Serve/Use/ANTS, Plane-A health.",
         Earn,
@@ -231,14 +210,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_antseed_status",
                 "cloak_antseed_offers",
                 "cloak_antseed_colony_health",
-            ],
+            ]
         ),
         "peerId@service or model",
         ("peer offer", "peer offers"),
-        &["All", "Lowest Cost", "Reuse Ready", "Colony"],
+        &["All", "Lowest Cost", "Reuse Ready", "Colony"]
     ),
-    tab!(
-        WorkTabId::Malibu,
+    tab_spec!(
+        Malibu,
+        "malibu",
         "Malibu",
         "Live pool status, HF-repo alias bridge, Incognito route plan, MLX host.",
         Earn,
@@ -250,16 +230,17 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_malibu_pool_status",
                 "cloak_malibu_models",
                 "cloak_malibu_route_plan",
-            ],
+            ]
         ),
         "pool model or HF alias",
         ("pool model", "pool models"),
-        &["All", "Online", "HF Aliased", "MLX Host"],
+        &["All", "Online", "HF Aliased", "MLX Host"]
     ),
-    tab!(
-        WorkTabId::Taskmarket,
+    tab_spec!(
+        Taskmarket,
+        "taskmarket",
         "Taskmarket",
-        "Highlighted tasks, isolated Local Chat drafts, holdout staging, reconcile.",
+        "Highlighted tasks, link lookup, isolated Local Chat drafts, holdout staging.",
         Mkt,
         AllOs,
         (true, false),
@@ -270,14 +251,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_taskmarket_stage_artifact",
                 "cloak_taskmarket_prepare_op",
                 "cloak_taskmarket_reconcile",
-            ],
+            ]
         ),
         "task ID, link, or chain",
         ("task", "tasks"),
-        &["All", "Base 8453", "Tempo 4217", "Holdout", "Reconcile"],
+        &["All", "Base 8453", "Tempo 4217", "Holdout", "Reconcile"]
     ),
-    tab!(
-        WorkTabId::Poidh,
+    tab_spec!(
+        Poidh,
+        "poidh",
         "POIDH",
         "Multi-chain proof bounties, EXIF preflight, IPFS pinning, Tor Step-1 shield.",
         Mkt,
@@ -290,14 +272,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_poidh_preflight_proof",
                 "cloak_poidh_pin_proof",
                 "cloak_poidh_prepare_tx",
-            ],
+            ]
         ),
         "bounty, claim, or chain",
         ("bounty claim", "bounty claims"),
-        &["All", "Open", "Voting", "Withdrawable"],
+        &["All", "Open", "Voting", "Withdrawable"]
     ),
-    tab!(
-        WorkTabId::Arkhai,
+    tab_spec!(
+        Arkhai,
+        "arkhai",
         "Arkhai SCM",
         "Dedicated wallet, SCM inventory, Local LLM diff, ERC-7730 lock/reclaim.",
         Mkt,
@@ -310,14 +293,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_arkhai_compare_local",
                 "cloak_arkhai_prepare_lock",
                 "cloak_arkhai_reconcile_all_pending",
-            ],
+            ]
         ),
         "escrow hash or counterparty",
         ("SCM deal", "SCM deals"),
-        &["All", "Lockable", "Pending Reconcile", "Reclaimable"],
+        &["All", "Lockable", "Pending Reconcile", "Reclaimable"]
     ),
-    tab!(
-        WorkTabId::Yukon,
+    tab_spec!(
+        Yukon,
+        "yukon",
         "Yukon",
         "Research Workbench, frontier/Pareto, O_NOFOLLOW inspector, Privacy Shield.",
         Mkt,
@@ -330,14 +314,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_yukon_inspect_checkout",
                 "cloak_yukon_preflight_scan",
                 "cloak_yukon_ops",
-            ],
+            ]
         ),
         "track, receipt, or run",
         ("research run", "research runs"),
-        &["All", "Frontier", "Pareto", "Staged Op"],
+        &["All", "Frontier", "Pareto", "Staged Op"]
     ),
-    tab!(
-        WorkTabId::Bio,
+    tab_spec!(
+        Bio,
+        "bio",
         "Bio & Molecule",
         "3-OS local-first evidence, IP X-Ray airlock, Molecule provenance, BioEmu2.",
         Sci,
@@ -350,14 +335,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_mol_list_files",
                 "cloak_mol_stage_upload",
                 "cloak_notebooks_create_bioemu2",
-            ],
+            ]
         ),
         "claim, lab file, or notebook",
         ("science record", "science records"),
-        &["All", "IP X-Ray", "Evidence", "Molecule Lab", "BioEmu2"],
+        &["All", "IP X-Ray", "Evidence", "Molecule Lab", "BioEmu2"]
     ),
-    tab!(
-        WorkTabId::Pearl,
+    tab_spec!(
+        Pearl,
+        "pearl",
         "Pearl",
         "8 flagship coding agents, residency telemetry, $0 preview, UTC daily cap.",
         Earn,
@@ -370,14 +356,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_pearl_models",
                 "cloak_pearl_spend_summary",
                 "cloak_pearl_gate_tool_call",
-            ],
+            ]
         ),
         "model, agent, or residency",
         ("Pearl entry", "Pearl entries"),
-        &["All", "Coding Agents", "EU Residency", "Verified"],
+        &["All", "Coding Agents", "EU Residency", "Verified"]
     ),
-    tab!(
-        WorkTabId::Imd,
+    tab_spec!(
+        Imd,
+        "imd",
         "IMD",
         "Offline disk cache, quarantine preview, wallet/Permit2 cap, paid checkout.",
         Mon,
@@ -390,14 +377,15 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_imd_quarantine_preview",
                 "cloak_imd_quote",
                 "cloak_imd_reconcile_order",
-            ],
+            ]
         ),
         "worker, quote, or draft",
         ("IMD item", "IMD items"),
-        &["All", "Cached", "Quarantined", "Quote Ready"],
+        &["All", "Cached", "Quarantined", "Quote Ready"]
     ),
-    tab!(
-        WorkTabId::Visa,
+    tab_spec!(
+        Visa,
+        "visa",
         "Visa CLI Work",
         "Workspace/runtime inspector, zero-fee ApprovalBindingV3, Tempo guard.",
         Mkt,
@@ -411,22 +399,18 @@ pub const WORK_TAB_SPECS: &[WorkTabSpec] = &[
                 "cloak_visa_draft_save",
                 "cloak_visa_review_draft",
                 "cloak_visa_propose_submission",
-            ],
+            ]
         ),
         "zero-fee bounty or local draft",
         ("Visa bounty", "Visa bounties"),
-        &["All", "Zero-Fee Eligible", "Local Draft", "Tempo Guard"],
+        &["All", "Zero-Fee Eligible", "Local Draft", "Tempo Guard"]
     ),
 ];
 
 /// Canonical 8 flagship coding agents for Pearl 10x wiring (`PEARL_CODING_AGENTS`).
 pub const PEARL_FLAGSHIP_AGENTS: &[(&str, &str, &str)] = &[
-    (
-        "claude-code",
-        "Claude Code",
-        "Anthropic CLI via Cloak localhost pass",
-    ),
-    ("codex", "Codex CLI", "OpenAI CLI routed via Cloak Door"),
+    ("claude-code", "Claude Code", "Anthropic CLI via Cloak Door"),
+    ("codex", "Codex CLI", "OpenAI CLI via Cloak Door"),
     (
         "hermes",
         "Hermes",
@@ -435,7 +419,7 @@ pub const PEARL_FLAGSHIP_AGENTS: &[(&str, &str, &str)] = &[
     (
         "grok-build",
         "Cursor / Grok Build",
-        "Editor agent routed via Cloak Door",
+        "Editor agent via Cloak Door",
     ),
     (
         "opencode",
@@ -538,7 +522,9 @@ impl WorkItemRow {
 #[derive(Debug, Clone)]
 pub struct WorkProposalDrawer {
     pub proposal_id: String,
+    pub row_id: String,
     pub tab: WorkTabId,
+    pub chain_id: Option<u64>,
     pub operation_id: String,
     pub title: String,
     pub summary: String,
@@ -550,36 +536,43 @@ pub struct WorkProposalDrawer {
     pub bound_revision: u64,
     pub bound_profile: SecurityProfile,
     pub bound_offline: bool,
+    pub bound_tor_available: bool,
     pub posture_hash: String,
     pub effect_digest_sha256: String,
     pub stale_reason: Option<String>,
     pub outcome_status: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LivePosture {
+    pub policy_epoch: u64,
+    pub service_generation: u64,
+    pub revision: u64,
+    pub profile: SecurityProfile,
+    pub offline: bool,
+    pub tor_available: bool,
+}
+
 impl WorkProposalDrawer {
-    pub fn revalidate(
-        &mut self,
-        live_epoch: u64,
-        live_gen: u64,
-        live_rev: u64,
-        live_profile: SecurityProfile,
-        live_offline: bool,
-    ) -> bool {
-        if self.bound_policy_epoch != live_epoch
-            || self.bound_service_generation != live_gen
-            || self.bound_revision != live_rev
-            || self.bound_profile != live_profile
-            || self.bound_offline != live_offline
+    pub fn revalidate(&mut self, live: LivePosture) -> bool {
+        if self.bound_policy_epoch != live.policy_epoch
+            || self.bound_service_generation != live.service_generation
+            || self.bound_revision != live.revision
+            || self.bound_profile != live.profile
+            || self.bound_offline != live.offline
+            || self.bound_tor_available != live.tor_available
         {
             self.ack_checked = false;
             self.stale_reason = Some(format!(
-                "Posture drifted (epoch {}->{}, gen {}->{}, rev {}->{}). Re-review required.",
+                "Posture drifted (epoch {}->{}, gen {}->{}, rev {}->{}, tor {}->{}). Re-review required.",
                 self.bound_policy_epoch,
-                live_epoch,
+                live.policy_epoch,
                 self.bound_service_generation,
-                live_gen,
+                live.service_generation,
                 self.bound_revision,
-                live_rev
+                live.revision,
+                self.bound_tor_available,
+                live.tor_available
             ));
             return false;
         }
@@ -610,6 +603,12 @@ impl IsolatedTaskmarketDraft {
             .collect::<String>();
         if !cloak_core::PrivacyShield::detect_secrets(&clean).is_empty() {
             return Err("Task title contains secret-like text and was blocked from Chat.".into());
+        }
+        if !cloak_core::taskmarket::scan_brief_for_prompt_injection(&clean)
+            .reasons
+            .is_empty()
+        {
+            return Err("Task brief triggered prompt-injection checks and was blocked.".into());
         }
         let prompt_body = format!(
             "[Isolated Taskmarket Draft · Return ID: {task_id} · Chain {chain_id}]\n\
@@ -654,15 +653,24 @@ impl Default for PearlDurableSpendLedger {
             utc_day: chrono::Utc::now().format("%Y-%m-%d").to_string(),
             daily_cap_micro_usd: 5_000_000,
             session_cap_micro_usd: 1_500_000,
-            durable_daily_spent_micro_usd: 420_000,
-            durable_session_spent_micro_usd: 180_000,
+            durable_daily_spent_micro_usd: 0,
+            durable_session_spent_micro_usd: 0,
             in_flight_reserved_micro_usd: 0,
-            ui_receipt_count: 12,
+            ui_receipt_count: 0,
         }
     }
 }
 
 impl PearlDurableSpendLedger {
+    pub fn record_preview_usage(&mut self, micro_usd: u64) {
+        self.durable_daily_spent_micro_usd =
+            self.durable_daily_spent_micro_usd.saturating_add(micro_usd);
+        self.durable_session_spent_micro_usd = self
+            .durable_session_spent_micro_usd
+            .saturating_add(micro_usd);
+        self.ui_receipt_count = self.ui_receipt_count.saturating_add(1);
+    }
+
     pub fn clear_ui_receipts_preserving_spend(&mut self) {
         self.ui_receipt_count = 0;
     }
@@ -713,7 +721,7 @@ pub fn platform_honesty_notice(
             "Client mode on this OS (MLX host is macOS Apple Silicon only)",
             format!(
                 "Malibu pool, HF alias bridge, and Incognito routing work on {}/{}. \
-                 Local MLX hosting (`macprovider-cli`) requires macOS Apple Silicon.",
+                 Local MLX hosting (macprovider-cli) requires macOS Apple Silicon.",
                 caps.os, caps.arch
             ),
         )),
@@ -724,16 +732,15 @@ pub fn platform_honesty_notice(
 pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
     let spec = input.tab.spec();
     let mut out = Vec::new();
-    let push = |out: &mut Vec<ActionBlocker>,
-                code: &'static str,
-                sev: BlockerSeverity,
-                title: String,
-                detail: String,
-                cta: Option<(&'static str, ReadinessActionKind)>,
-                tone: NoticeTone| {
+    let mut add = |code: &'static str,
+                   severity: BlockerSeverity,
+                   title: String,
+                   detail: String,
+                   cta: Option<(&'static str, ReadinessActionKind)>,
+                   tone: NoticeTone| {
         out.push(ActionBlocker {
             code,
-            severity: sev,
+            severity,
             title,
             detail,
             cta_label: cta.map(|(l, _)| l),
@@ -743,8 +750,7 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
     };
 
     if input.locked {
-        push(
-            &mut out,
+        add(
             "WORK_SURFACE_LOCKED",
             BlockerSeverity::Blocking,
             "Session locked".into(),
@@ -767,8 +773,7 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
                 spec.label
             )
         };
-        push(
-            &mut out,
+        add(
             "WORK_NETWORK_PAUSED",
             BlockerSeverity::Blocking,
             "Network actions paused by global privacy mode".into(),
@@ -778,8 +783,7 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
         );
     }
     if spec.requires_tor_for_shielded_step && !input.tor_available {
-        push(
-            &mut out,
+        add(
             "WORK_TOR_REQUIRED_STEP1",
             BlockerSeverity::Advisory,
             "Tor required for Step-1 shield transfer".into(),
@@ -790,8 +794,7 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
         );
     }
     if let Some((title, detail)) = platform_honesty_notice(input.tab, input.caps) {
-        push(
-            &mut out,
+        add(
             "WORK_OS_CAPABILITY_BOUNDARY",
             BlockerSeverity::Advisory,
             title.into(),
@@ -801,20 +804,18 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
         );
     }
     if input.has_tempo_collision && matches!(input.tab, WorkTabId::Visa | WorkTabId::Taskmarket) {
-        push(
-            &mut out,
+        add(
             "VISA_TEMPO_COLLISION_GUARD",
             BlockerSeverity::Blocking,
             "Tempo (4217) collision guard active".into(),
             "Task tm-tempo-4217-01 has an active Visa CLI submission; Tempo Taskmarket ops blocked."
                 .into(),
-            Some(("Clear test lock", ReadinessActionKind::ClearCollision)),
+            Some(("Release guard", ReadinessActionKind::ClearCollision)),
             NoticeTone::ErrorRed,
         );
     }
     if input.pearl_cap_reached && input.tab == WorkTabId::Pearl {
-        push(
-            &mut out,
+        add(
             "PEARL_DURABLE_SPEND_CAP",
             BlockerSeverity::Blocking,
             "Pearl UTC daily or session spend cap reached".into(),
@@ -825,8 +826,7 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
         );
     }
     if input.pending_reconcile_count > 0 {
-        push(
-            &mut out,
+        add(
             "WORK_PENDING_RECONCILE",
             BlockerSeverity::Advisory,
             format!(
@@ -834,13 +834,12 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
                 human_plural(input.pending_reconcile_count, "operation", "operations")
             ),
             "Reconcile uncertain chain or API operations before submitting new writes.".into(),
-            Some(("Reconcile now", ReadinessActionKind::ReconcileAll)),
+            Some(("Inspect reconcile", ReadinessActionKind::ReconcileAll)),
             NoticeTone::InfoBlue,
         );
     }
     if input.has_open_proposal {
-        push(
-            &mut out,
+        add(
             "WORK_APPROVAL_READY",
             BlockerSeverity::Advisory,
             "ApprovalBindingV3 review staged".into(),
@@ -856,194 +855,154 @@ pub fn evaluate_action_graph(input: ActionGraphInput) -> Vec<ActionBlocker> {
 const WORK_SEED_LINES: &[(WorkTabId, &str)] = &[
     (
         WorkTabId::Overview,
-        concat!(
-            "ov-taskmarket|Taskmarket · Isolated draft ready for Base 8453|",
-            "Clean-room verified · 0 private terms leaked|tm-base-8453-042|",
-            "Ready|Ready|18500000||8453|4||Isolation|Personal AI Profile & Memory excluded"
-        ),
+        "ov-taskmarket|Taskmarket · Highlighted Base 8453 task|\
+         Isolated draft excludes personal AI Profile & Memory|\
+         https://taskmarket.dev/tasks/\
+         0xfea6e38bafdd556e898c68eeae96668d506dcd87e74967382bbbceefe949f234|\
+         Ready|Preview|18500000||8453|4||Isolation|Personal AI Profile & Memory excluded",
     ),
     (
         WorkTabId::Overview,
-        concat!(
-            "ov-arkhai|Arkhai SCM · Escrow lock awaiting ERC-7730 clear-sign|",
-            "https://registry.arkhai.io · ApprovalBindingV3 prepared|ark-scm-0x91e4f2|",
-            "Needs Review|Awaiting Approval|42000000||8453|1|arkhai.lock_escrow.v3|",
-            "Clear-sign|ERC-7730 lock/reclaim digest verified"
-        ),
+        "ov-arkhai|Arkhai SCM · Escrow lock clear-sign preview|\
+         https://registry.arkhai.io · ApprovalBindingV3 prepared|ark-scm-0x91e4f2|\
+         Needs Review|Awaiting Approval|42000000||8453|1|arkhai.lock_escrow.v3|\
+         Clear-sign|ERC-7730 lock/reclaim digest verified",
     ),
     (
         WorkTabId::Overview,
-        concat!(
-            "ov-bio|Bio & Molecule · BioEmu2 conformational notebook staged|",
-            "Local Confidential · IP X-Ray clean · marimo reactive|bio-mol-lab-009|",
-            "Local|Local Clean||$0 local||0||Rights|Rights interpretation: Not computed by Cloak"
-        ),
+        "ov-bio|Bio & Molecule · BioEmu2 conformational notebook|\
+         Local Confidential · IP X-Ray clean · marimo reactive|bio-mol-lab-009|\
+         Local|Local Clean||$0 local||0||Rights|Rights interpretation: Not computed by Cloak",
     ),
     (
         WorkTabId::Overview,
-        concat!(
-            "ov-visa|Visa CLI Work · Zero-fee bounty draft verified|",
-            "0.000000 OUSD stake · Tempo 4217 collision guard active|tm-tempo-4217-01|",
-            "Needs Review|Free Submission|4250000|4.250000 OUSD|4217|0|",
-            "visa.submit_free_bounty.v3|Runtime|@visa/cli@5.0.1 stdio MCP verified"
-        ),
+        "ov-visa|Visa CLI Work · Zero-fee bounty draft preview|\
+         0.000000 OUSD stake · Tempo 4217 collision guard active|tm-tempo-4217-01|\
+         Needs Review|Free Submission|4250000|4.250000 OUSD|4217|0|\
+         visa.submit_free_bounty.v3|Runtime|@visa/cli@5.0.1 stdio MCP contract",
     ),
     (
         WorkTabId::Darkbloom,
-        concat!(
-            "db-qwen3|Qwen3-32B-MLX-4bit · Autopilot pinned|",
-            "19.8 GiB unified RAM · MemoryGovernor preemptible lease|",
-            "mlx-community/Qwen3-32B-4bit|Autopilot|Downloaded|3400000|$3.40 / 24h median||0|",
-            "darkbloom.switch_model|Control|127.0.0.1 loopback · O_NOFOLLOW connection.json"
-        ),
+        "db-qwen3|Qwen3-32B-MLX-4bit · Autopilot catalog entry|\
+         19.8 GiB unified RAM · MemoryGovernor preemptible lease|\
+         mlx-community/Qwen3-32B-4bit|Autopilot|Catalog Preview|3400000|$3.40 / 24h median||0|\
+         darkbloom.switch_model|Control|127.0.0.1 loopback · O_NOFOLLOW connection.json",
     ),
     (
         WorkTabId::Antseed,
-        concat!(
-            "ant-peer-1|qwen3-32b-instruct · 38 tok/s · p50 420 ms|",
-            "peerId@service · Base USDC P2P · Downloaded model reusable|",
-            "12D3KooWR8f4mK9xQ2vP7nL3@qwen3-32b-instruct|Reuse Ready|Lowest Cost|140000|",
-            "$0.14 / 1M tok|8453|0||Plane-A|Thermal nominal · AC power · Reuse ready"
-        ),
+        "ant-peer-1|qwen3-32b-instruct · peerId@service offer|\
+         Base USDC P2P · Downloaded model reuse eligible|\
+         12D3KooWR8f4mK9xQ2vP7nL3@qwen3-32b-instruct|Reuse Ready|Lowest Cost|140000|\
+         $0.14 / 1M tok|8453|0||Plane-A|Thermal/battery/lease probe wires in Wave 2",
     ),
     (
         WorkTabId::Malibu,
-        concat!(
-            "mal-qwen|Qwen/Qwen3-Coder-30B-A3B-Instruct · 14 providers online|",
-            "HF alias bridged -> canonical 24h pool stats|",
-            "hf:Qwen/Qwen3-Coder-30B-A3B-Instruct|HF Aliased|Online|210000|$0.21 / 1M tok||0||",
-            "Incognito|127.0.0.1:8742 -> Privacy Shield -> Malibu"
-        ),
+        "mal-qwen|Qwen/Qwen3-Coder-30B-A3B-Instruct · HF alias bridge|\
+         HF repo bridged -> canonical pool catalog|hf:Qwen/Qwen3-Coder-30B-A3B-Instruct|\
+         HF Aliased|Catalog Preview|210000|$0.21 / 1M tok||0||Incognito|\
+         127.0.0.1:8742 -> Privacy Shield -> Malibu",
     ),
     (
         WorkTabId::Taskmarket,
-        concat!(
-            "tm-base-8453-042|Audit Rust RFC 8785 JCS serializer edge cases|",
-            "Base Mainnet (8453) · Holdout sealed · Clean-room ready|",
-            "https://taskmarket.sh/tasks/tm-base-8453-042|Base 8453|Highlighted|18500000||8453|4|",
-            "taskmarket.claim_and_stage.v3|Isolated Draft|Excludes personal AI Profile & Memory"
-        ),
+        "tm-base-8453-042|Highlighted Base 8453 task · RFC 8785 JCS audit|\
+         Base Mainnet (8453) · Holdout sealed · Clean-room ready|\
+         https://taskmarket.dev/tasks/\
+         0xfea6e38bafdd556e898c68eeae96668d506dcd87e74967382bbbceefe949f234|\
+         Base 8453|Highlighted|18500000||8453|4|taskmarket.claim_and_stage.v3|\
+         Isolated Draft|Excludes personal AI Profile & Memory",
     ),
     (
         WorkTabId::Taskmarket,
-        concat!(
-            "tm-tempo-4217-01|Verify zero-copy GGUF header parser fuzz corpus|",
-            "Tempo Mainnet (4217) · Active Visa CLI collision guard|",
-            "https://taskmarket.sh/tasks/tm-tempo-4217-01|Tempo 4217|Tempo Guarded|4250000|",
-            "4.250000 OUSD|4217|5|taskmarket.submit_work.v3|",
-            "Tempo Guard|Blocked while Visa owns Tempo 4217 submission"
-        ),
+        "tm-tempo-4217-01|Tempo 4217 task · Zero-copy GGUF header parser corpus|\
+         Tempo Mainnet (4217) · Active Visa CLI collision guard|\
+         https://taskmarket.dev/tasks/tm-tempo-4217-01|Tempo 4217|Tempo Guarded|4250000|\
+         4.250000 OUSD|4217|5|taskmarket.submit_work.v3|\
+         Tempo Guard|Blocked while Visa owns Tempo 4217 submission",
     ),
     (
         WorkTabId::Poidh,
-        concat!(
-            "poidh-base-412|Base #412 · Community solar microgrid telemetry proof|",
-            "EXIF GPS stripped locally · IPFS pinning ready|base:8453:bounty:412|",
-            "Open|EXIF Clean|65000000|0.0250 ETH (~$65.00)|8453|0|",
-            "poidh.submit_claim.v3|Tor Step-1|Shield transfer enforces Tor-only transport"
-        ),
+        "poidh-base-412|Base #412 · Community solar microgrid telemetry proof|\
+         EXIF GPS stripped locally · IPFS pinning preview|base:8453:bounty:412|\
+         Open|EXIF Clean|65000000|0.0250 ETH (~$65.00)|8453|0|poidh.submit_claim.v3|\
+         Tor Step-1|Shield transfer enforces Tor-only transport",
     ),
     (
         WorkTabId::Poidh,
-        concat!(
-            "poidh-arb-198|Arbitrum #198 · Pending withdrawal ready to claim|",
-            "On-chain vote closed · Verified POIDH v3 contract|arbitrum:42161:withdraw:198|",
-            "Withdrawable|Withdrawable|31200000|0.0120 ETH (~$31.20)|42161|1|",
-            "poidh.withdraw_pending.v3|Contract|POIDH v3 verified registry address"
-        ),
+        "poidh-arb-198|Arbitrum #198 · Pending withdrawal preview|\
+         Verified POIDH v3 contract · Claim after review|arbitrum:42161:withdraw:198|\
+         Withdrawable|Withdrawable|31200000|0.0120 ETH (~$31.20)|42161|1|\
+         poidh.withdraw_pending.v3|Contract|POIDH v3 canonical contract registry",
     ),
     (
         WorkTabId::Arkhai,
-        concat!(
-            "ark-deal-01|SCM Escrow #91e4 · Deterministic GPU eval fulfillment|",
-            "Dedicated Arkhai Wallet · ERC-7730 clear-sign lock ready|",
-            "0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0|Lockable|Clear-Sign Ready|42000000|",
-            "42.00 USDC|8453|0|arkhai.erc7730_lock.v3|",
-            "Registry|https://registry.arkhai.io · Local LLM checked"
-        ),
+        "ark-deal-01|SCM Escrow #91e4 · Deterministic GPU eval fulfillment|\
+         Dedicated Arkhai Wallet · ERC-7730 clear-sign lock preview|\
+         0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0|Lockable|Clear-Sign Preview|42000000|\
+         42.00 USDC|8453|0|arkhai.erc7730_lock.v3|Registry|\
+         https://registry.arkhai.io · Local LLM diff",
     ),
     (
         WorkTabId::Arkhai,
-        concat!(
-            "ark-deal-02|SCM Escrow #54a9 · Expired delivery eligible for reclaim|",
-            "Past deadline · Batch reconcile checks on-chain state|",
-            "0x54a9d7c3e2b1f089112233445566778899aabbcc|Pending Reconcile|Reclaimable|15000000|",
-            "15.00 USDC|8453|1|arkhai.erc7730_reclaim.v3|",
-            "Binding|ApprovalBindingV3 binds chain, deadline, epoch"
-        ),
+        "ark-deal-02|SCM Escrow #54a9 · Expired delivery reclaim preview|\
+         Past deadline · Batch reconcile checks on-chain state|\
+         0x54a9d7c3e2b1f089112233445566778899aabbcc|Pending Reconcile|Reclaimable|15000000|\
+         15.00 USDC|8453|1|arkhai.erc7730_reclaim.v3|Binding|\
+         ApprovalBindingV3 binds chain, deadline, epoch",
     ),
     (
         WorkTabId::Yukon,
-        concat!(
-            "yuk-track-arm|arm-matmul-q4 · Frontier 1.82 ms (promoted)|",
-            "Pareto non-dominated · O_NOFOLLOW checkout · 0 secrets|",
-            "track:arm-matmul-q4:eval:a8f2c1|Frontier|Promoted||1.82 ms p50||0||",
-            "Checkout|O_NOFOLLOW verified · Privacy Shield clean"
-        ),
+        "yuk-track-arm|arm-matmul-q4 · Frontier 1.82 ms (promoted)|\
+         Pareto non-dominated · O_NOFOLLOW checkout · 0 secrets|track:arm-matmul-q4:eval:a8f2c1|\
+         Frontier|Promoted||1.82 ms p50||0||Checkout|O_NOFOLLOW verified · Privacy Shield clean",
     ),
     (
         WorkTabId::Yukon,
-        concat!(
-            "yuk-track-pareto|kv-quant-pareto · 98.4% accuracy at 0.34x memory|",
-            "Staged submission awaiting explicit owner confirmation|",
-            "track:kv-quant-pareto:op:77b1|Staged Op|Staged Op||98.4% / 0.34x||1|",
-            "yukon.submit_receipt.v3|MCP|cloak_yukon_challenges, preflight_scan, ops"
-        ),
+        "yuk-track-pareto|kv-quant-pareto · 98.4% accuracy at 0.34x memory|\
+         Staged submission awaiting explicit owner confirmation|track:kv-quant-pareto:op:77b1|\
+         Staged Op|Staged Op||98.4% / 0.34x||1|yukon.submit_receipt.v3|\
+         MCP|cloak_yukon_challenges, preflight_scan, ops",
     ),
     (
         WorkTabId::Bio,
-        concat!(
-            "bio-ipxray-01|Molecule Lab · kinase-ensemble-v2.pdb (IP X-Ray Airlock)|",
-            "Local Confidential · 0 credentials · Ready for review|",
-            "lab:mol-009:file:kinase-ensemble-v2.pdb|IP X-Ray|Airlock Clean||Local Confidential||0|",
-            "molecule.propose_upload.v3|Rights|Rights interpretation: Not computed by Cloak"
-        ),
+        "bio-ipxray-01|Molecule Lab · kinase-ensemble-v2.pdb (IP X-Ray Airlock)|\
+         Local confidential · Not uploaded · Ready for review|\
+         lab:mol-009:file:kinase-ensemble-v2.pdb|IP X-Ray|Airlock Clean||Local Confidential||0|\
+         molecule.propose_upload.v3|Rights|Rights interpretation: Not computed by Cloak",
     ),
     (
         WorkTabId::Bio,
-        concat!(
-            "bio-emu2-02|BioEmu2 + marimo · Conformational sampling notebook|",
-            "3-OS reactive Python notebook · Offline preview ready|",
-            "notebook:bioemu2-conformations.py|BioEmu2|Notebook Ready||3-OS Local||0||",
-            "Evidence|Linked to local Evidence Workbench"
-        ),
+        "bio-emu2-02|BioEmu2 + marimo · Conformational sampling notebook|\
+         3-OS reactive Python notebook · Offline preview ready|\
+         notebook:bioemu2-conformations.py|BioEmu2|Notebook Ready||3-OS Local||0||\
+         Evidence|Linked to local Evidence Workbench",
     ),
     (
         WorkTabId::Pearl,
-        concat!(
-            "pearl-eu-model|pearl-coder-large · Enterprise EU Residency Verified|",
-            "inference-eu.pearlresearch.ai · Cache hit 74% · $0 preview|",
-            "pearl:enterprise-eu:pearl-coder-large|EU Residency|Residency Verified|250000|",
-            "$0.25 in / $0.90 out||0||Residency|TLS host verified · $0 local JSON preview"
-        ),
+        "pearl-eu-model|pearl-coder-large · Enterprise EU Residency|\
+         inference-eu.pearlresearch.ai · $0 local JSON preview|\
+         pearl:enterprise-eu:pearl-coder-large|EU Residency|Catalog Preview|250000|\
+         $0.25 in / $0.90 out||0||Residency|TLS host pinned · $0 local JSON preview",
     ),
     (
         WorkTabId::Imd,
-        concat!(
-            "imd-quote-01|IMD Worker Report · Cached offline quote #imd-8841|",
-            "Offline disk cache fresh · Permit2 cap · Quarantine clean|",
-            "imd:order:8841:permit2|Quote Ready|Quote Ready|1250000||8453|1|",
-            "imd.checkout_paid_order.v3|Permit2|Exact micro-USD cap bound to quote digest"
-        ),
+        "imd-quote-01|IMD Worker Report · Cached offline quote #imd-8841|\
+         Offline disk cache · Permit2 cap · Quarantine clean|imd:order:8841:permit2|\
+         Quote Ready|Quote Ready|1250000||8453|1|imd.checkout_paid_order.v3|\
+         Permit2|Exact micro-USD cap bound to quote digest",
     ),
     (
         WorkTabId::Imd,
-        concat!(
-            "imd-quar-02|Quarantined Draft · Held pending private-term scrub|",
-            "Blocked before quote creation: local folder term matched|",
-            "imd:quarantine:draft-02|Quarantined|Quarantined||Held locally||2||",
-            "Boundary|Zero bytes transmitted while quarantined"
-        ),
+        "imd-quar-02|Quarantined Draft · Held pending private-term scrub|\
+         Blocked before quote creation: local folder term matched|imd:quarantine:draft-02|\
+         Quarantined|Quarantined||Held locally||2||Boundary|\
+         Zero bytes transmitted while quarantined",
     ),
     (
         WorkTabId::Visa,
-        concat!(
-            "tm-tempo-4217-01|Summarize verified release changelog (0.000000 OUSD stake)|",
-            "Visa screened bounty · Tempo 4217 · ApprovalBindingV3|",
-            "visa:tempo:4217:tm-tempo-4217-01|Zero-Fee Eligible|0 OUSD Stake|4250000|",
-            "4.250000 OUSD|4217|0|visa.submit_free_bounty.v3|",
-            "Tempo Guard|Blocks duplicate Taskmarket Tempo 4217 op"
-        ),
+        "tm-tempo-4217-01|Summarize verified release changelog (0.000000 OUSD stake)|\
+         Visa screened bounty · Tempo 4217 · ApprovalBindingV3|visa:tempo:4217:tm-tempo-4217-01|\
+         Zero-Fee Eligible|0 OUSD Stake|4250000|4.250000 OUSD|4217|0|\
+         visa.submit_free_bounty.v3|Tempo Guard|Blocks duplicate Taskmarket Tempo 4217 op",
     ),
 ];
 
@@ -1095,16 +1054,10 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
         WorkItemRow {
             id: format!("{}-wc-1", tab.slug()),
             tab,
-            title: concat!(
-                "Aleksandra Wiśniewska-Kowalczyk · Reproducible Multi-Region ",
-                "Enterprise Verification Workflow (Phase 2C+2D Stress Check)"
-            )
-            .into(),
-            subtitle: concat!(
-                "bartholomew.fitzgerald@northwind-industries-holdings.example.com · ",
-                "https://registry.arkhai.io/escrows/0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6"
-            )
-            .into(),
+            title: "Aleksandra Wiśniewska-Kowalczyk · Multi-Region Verification Workflow (Phase 2C+2D)"
+                .into(),
+            subtitle: "bartholomew.fitzgerald@northwind-industries-holdings.example.com · https://registry.arkhai.io/escrows/0x91e4f2b8"
+                .into(),
             identifier: "0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0ff112233445566778899aabb".into(),
             facet: f1.into(),
             status_label: "Awaiting Approval".into(),
@@ -1141,11 +1094,8 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
             id: format!("{}-wc-3", tab.slug()),
             tab,
             title: "日本語・한국어・Tiếng Việt Kiểm Tra · مرحبا بالعالم RTL Check".into(),
-            subtitle: concat!(
-                "12D3KooWR8f4mK9xQ2vP7nL3VeryLongPeerIdWithoutBreakSpaces",
-                "@qwen3-235b-a22b-instruct-fp8-quantized"
-            )
-            .into(),
+            subtitle: "12D3KooWR8f4mK9xQ2vP7nL3VeryLongPeerIdWithoutBreakSpaces@qwen3-235b-a22b-fp8"
+                .into(),
             identifier: "peer:non-latin:rtl:diacritics-03".into(),
             facet: f1.into(),
             status_label: "Quarantined".into(),
