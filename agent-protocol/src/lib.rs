@@ -148,6 +148,8 @@ pub enum HostMessage {
         context_notes: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passages: Option<Vec<NumberedPassage>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passage_count: Option<usize>,
     },
     ModelResult {
         request_id: String,
@@ -566,6 +568,7 @@ mod tests {
                     prompt: "Read README.md and package.json.".into(),
                     context_notes: vec![],
                     passages: None,
+                    passage_count: None,
                 },
             },
             HostEnvelope {
@@ -796,6 +799,7 @@ mod tests {
                 prompt: "hi".into(),
                 context_notes: vec![],
                 passages: None,
+                passage_count: None,
             },
         };
         validator.validate_host(&ok_turn).unwrap();
@@ -852,10 +856,8 @@ mod tests {
                 request_id: "pt_1".into(),
                 prompt: "Which passage answers notice?".into(),
                 context_notes: vec![],
-                passages: Some(vec![NumberedPassage {
-                    index: 1,
-                    text: "Notice arrives 47 days ahead.".into(),
-                }]),
+                passages: None,
+                passage_count: Some(1),
             },
         };
         let bytes = encode_frame(&env).unwrap();

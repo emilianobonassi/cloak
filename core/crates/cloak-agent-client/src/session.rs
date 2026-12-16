@@ -825,6 +825,7 @@ impl AgentService {
             st.progress_detail = None;
             st.last_error = None;
             st.last_error_code = None;
+            st.staged_proposal = None;
             st.messages.push(AgentMessage {
                 id: Uuid::new_v4(),
                 role: "user".into(),
@@ -878,6 +879,7 @@ impl AgentService {
                     prompt: prompt_text,
                     context_notes,
                     passages: None,
+                    passage_count: None,
                 },
             )
             .await
@@ -1038,6 +1040,7 @@ impl AgentService {
                                         Some(ProtocolError::new(err.code(), err.to_string())),
                                     )
                                     .await;
+                                reset_worker = true;
                                 fatal_err = Some(err);
                                 break;
                             }
@@ -1073,6 +1076,7 @@ impl AgentService {
                                     Some(ProtocolError::new(err.code(), err.to_string())),
                                 )
                                 .await;
+                            reset_worker = true;
                             fatal_err = Some(err);
                             break;
                         }
@@ -1106,6 +1110,7 @@ impl AgentService {
                                 false,
                             )
                             .await;
+                        reset_worker = true;
                         fatal_err = Some(err);
                         break;
                     }
@@ -1473,6 +1478,7 @@ impl AgentService {
         st.active_run_id = None;
         st.progress_stage = None;
         st.progress_detail = None;
+        st.staged_proposal = None;
         if matches!(err, AgentClientError::Cancelled) {
             st.phase = if st.grant.is_some() {
                 SessionPhase::Ready
@@ -1554,6 +1560,16 @@ fn correlate_tool_call<'a>(
     Ok(found)
 }
 
+/// Parameters for one isolated passage-selection run in `cloak-agent --profile select_passages`.
+pub struct PassageSelectionRequest<'a> {
+    pub worker_binary: &'a Path,
+    pub question: &'a str,
+    pub pinned_model: &'a str,
+    pub passage_count: usize,
+    pub transport: Arc<dyn HostModelTransport>,
+    pub deadline: Duration,
+}
+
 /// Runs one isolated passage-selection request in a fresh confined `cloak-agent --profile select_passages`
 /// process with zero project tools and strict revocation + ID range validation.
 pub async fn select_passages_with_worker<F>(
@@ -1568,7 +1584,38 @@ pub async fn select_passages_with_worker<F>(
 where
     F: Fn() -> Result<(), AgentClientError>,
 {
-    if passages.is_empty() || passages.len() > 24 || question.trim().is_empty() {
+    let owned = passages.to_vec();
+    let req = PassageSelectionRequest {
+        worker_binary,
+        question,
+        pinned_model,
+        passage_count: owned.len(),
+        transport,
+        deadline,
+    };
+    select_passages_lazy_with_worker(req, is_valid, move || Ok(owned.clone())).await
+}
+
+/// Runs one isolated passage-selection request, fetching authorized passage text lazily only
+/// after the model emits a verified structured `read_passages` tool call.
+pub async fn select_passages_lazy_with_worker<F, P>(
+    req: PassageSelectionRequest<'_>,
+    is_valid: F,
+    fetch_passages: P,
+) -> Result<Vec<usize>, AgentClientError>
+where
+    F: Fn() -> Result<(), AgentClientError>,
+    P: Fn() -> Result<Vec<NumberedPassage>, AgentClientError>,
+{
+    let PassageSelectionRequest {
+        worker_binary,
+        question,
+        pinned_model,
+        passage_count,
+        transport,
+        deadline,
+    } = req;
+    if passage_count == 0 || passage_count > 24 || question.trim().is_empty() {
         return Err(AgentClientError::Protocol(
             "Passage selection requires 1..=24 passages and a non-empty question.".into(),
         ));
@@ -1620,7 +1667,8 @@ where
                     request_id: format!("pturn_{}", Uuid::new_v4().simple()),
                     prompt: question.to_owned(),
                     context_notes: Vec::new(),
-                    passages: Some(passages.to_vec()),
+                    passages: None,
+                    passage_count: Some(passage_count),
                 },
             )
             .await?;
@@ -1683,7 +1731,12 @@ where
                         &arguments,
                     )?;
                     is_valid()?;
-                    let payload = serde_json::to_string(passages)
+                    let fetched = fetch_passages()?;
+                    if fetched.len() != passage_count {
+                        return Err(AgentClientError::GrantRevoked);
+                    }
+                    is_valid()?;
+                    let payload = serde_json::to_string(&fetched)
                         .map_err(|e| AgentClientError::Protocol(e.to_string()))?;
                     supplied_passages = true;
                     worker
@@ -1710,7 +1763,7 @@ where
                     }
                     let mut uniq = HashSet::new();
                     for &id in &ids {
-                        if id == 0 || id > passages.len() || !uniq.insert(id) {
+                        if id == 0 || id > passage_count || !uniq.insert(id) {
                             return Err(AgentClientError::InvalidToolCall(
                                 "Model returned invalid passage IDs.".into(),
                             ));

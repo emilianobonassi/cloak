@@ -8,6 +8,7 @@ pub mod patch;
 pub mod session;
 pub mod transport;
 
+pub use agent_protocol::NumberedPassage;
 pub use confinement::{
     ConfinedWorkerProcess, locate_agent_worker_binary, macos_seatbelt_profile,
     spawn_confined_worker,
@@ -21,7 +22,8 @@ pub use patch::{
 };
 pub use session::{
     AgentCapabilities, AgentMessage, AgentService, AgentServiceConfig, AgentSessionSnapshot,
-    SessionPhase, TurnTimings, select_passages_with_worker,
+    PassageSelectionRequest, SessionPhase, TurnTimings, select_passages_lazy_with_worker,
+    select_passages_with_worker,
 };
 pub use transport::{
     DoorHttpTransport, HostModelTransport, HostResponsesReply, HostResponsesRequest,

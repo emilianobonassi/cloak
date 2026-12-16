@@ -627,15 +627,11 @@ pub fn apply_staged_proposal(
         });
     }
 
-    let orig_meta =
-        fs::symlink_metadata(&target).map_err(|e| AgentClientError::Io(e.to_string()))?;
-    if orig_meta.file_type().is_symlink() || !orig_meta.file_type().is_file() {
-        return Err(AgentClientError::FileAccessDenied {
-            path: proposal.relative_path.clone(),
-            reason: "Target is no longer a regular file.".into(),
-        });
-    }
-    let live_bytes = fs::read(&target).map_err(|e| AgentClientError::Io(e.to_string()))?;
+    let (orig_meta, live_bytes) = crate::files::read_regular_file_bounded(
+        &target,
+        &proposal.relative_path,
+        agent_protocol::DEFAULT_MAX_FILE_BYTES,
+    )?;
     if sha256_hex(&live_bytes) != proposal.base_sha256 {
         return Err(AgentClientError::StaleFile {
             path: proposal.relative_path.clone(),
@@ -714,8 +710,12 @@ pub fn reconcile_target_bytes(
     proposal: &StagedProposal,
     error_detail: &str,
 ) -> ApplyOutcome {
-    match fs::read(target) {
-        Ok(actual) => {
+    match crate::files::read_regular_file_bounded(
+        target,
+        &proposal.relative_path,
+        agent_protocol::DEFAULT_MAX_FILE_BYTES,
+    ) {
+        Ok((_, actual)) => {
             let hash = sha256_hex(&actual);
             if hash == proposal.result_sha256 {
                 ApplyOutcome::Applied {

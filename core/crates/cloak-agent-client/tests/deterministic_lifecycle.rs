@@ -464,6 +464,71 @@ async fn end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture() {
     .await;
     assert!(bad_res.is_err());
 
+    // 10. Retry recovery in the SAME session after HTTP 502 and LimitExceeded (Watchdog P0-2 / P1-1).
+    let retry_cfg = AgentServiceConfig {
+        worker_binary: Some(worker.clone()),
+        max_tool_calls: 1,
+        ..AgentServiceConfig::default()
+    };
+    let retry_svc = AgentService::new(retry_cfg);
+    retry_svc
+        .choose_project(dir.path(), "qwen4-local", "Qwen4")
+        .unwrap();
+    let retry_policy: Arc<dyn Fn() -> PolicySnapshot + Send + Sync> = Arc::new(|| policy(1));
+    // 10a. Non-2xx model HTTP error leaves phase Failed, staged_proposal None, and resets worker cleanly.
+    let err_502 = ScriptedTransport::new(|_, _| {
+        (502, r#"{"error":"upstream_down"}"#.to_owned(), Duration::ZERO)
+    });
+    let res_502 = retry_svc
+        .start_turn("First try fails with 502", err_502, Arc::clone(&retry_policy))
+        .await;
+    assert!(matches!(res_502, Err(AgentClientError::ModelTransport { .. })));
+    let snap_502 = retry_svc.observe();
+    assert_eq!(snap_502.phase, SessionPhase::Failed);
+    assert!(snap_502.staged_proposal.is_none());
+
+    // 10b. Immediate retry in the SAME session succeeds with zero FrameError::RunMismatch or "busy".
+    let ok_retry = ScriptedTransport::new(|round, _| match round {
+        1 => (
+            200,
+            sse_function_call("cr_1", "read_file", &json!({"path": "package.json"})),
+            Duration::ZERO,
+        ),
+        _ => (200, sse_answer("Recovered cleanly after 502."), Duration::ZERO),
+    });
+    let snap_ok = retry_svc
+        .start_turn("Retry after 502", ok_retry, Arc::clone(&retry_policy))
+        .await
+        .unwrap();
+    assert_eq!(snap_ok.phase, SessionPhase::Ready);
+
+    // 10c. Exceeding max_tool_calls (1) fails with LimitExceeded and resets worker cleanly for next turn.
+    let limit_transport = ScriptedTransport::new(|round, _| match round {
+        1 => (
+            200,
+            sse_function_call("cl_1", "read_file", &json!({"path": "README.md"})),
+            Duration::ZERO,
+        ),
+        _ => (
+            200,
+            sse_function_call("cl_2", "read_file", &json!({"path": "package.json"})),
+            Duration::ZERO,
+        ),
+    });
+    let res_lim = retry_svc
+        .start_turn("Trigger tool limit", limit_transport, Arc::clone(&retry_policy))
+        .await;
+    assert!(matches!(res_lim, Err(AgentClientError::LimitExceeded(_))));
+    let ok_after_limit = ScriptedTransport::new(|_, _| {
+        (200, sse_answer("Recovered cleanly after tool limit."), Duration::ZERO)
+    });
+    let snap_after_limit = retry_svc
+        .start_turn("Retry after limit", ok_after_limit, Arc::clone(&retry_policy))
+        .await
+        .unwrap();
+    assert_eq!(snap_after_limit.phase, SessionPhase::Ready);
+    retry_svc.clear().await;
+
     let _unused: Option<ObservedToolCall> = None;
     })
     .await

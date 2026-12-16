@@ -25,7 +25,7 @@ pub fn locate_agent_worker_binary() -> Option<PathBuf> {
         "CLOAK_AGENT_WORKER_BIN",
         names,
         &["../Helpers", "Helpers", "agent-worker", "binaries", ""],
-        &["agent-worker", "helpers", ""],
+        &["agent-worker", "binaries", "helpers", ""],
         &["agent-worker/target/release", "agent-worker/target/debug"],
         false,
     )
@@ -194,22 +194,21 @@ pub fn spawn_confined_worker(
             include_system_runtime_ro: true,
         };
         let args = vec!["--profile".to_owned(), profile.as_str().to_owned()];
-        let mut cmd = if caps.bwrap_path.is_some()
-            && caps.unprivileged_userns_allowed != Some(false)
-        {
-            let std_cmd = cloak_core::wrap_command_with_bwrap(&policy, &canonical, &args)
-                .map_err(|e| AgentClientError::ConfinementFailed(e.to_string()))?;
-            tokio::process::Command::from(std_cmd)
-        } else {
-            let mut c = tokio::process::Command::new(&canonical);
-            c.args(&args);
-            cloak_core::configure_command_landlock(c.as_std_mut(), &policy).map_err(|e| {
+        if caps.bwrap_path.is_none() || caps.unprivileged_userns_allowed == Some(false) {
+            return Err(AgentClientError::ConfinementFailed(format!(
+                "Linux zero-network worker confinement requires bubblewrap (`bwrap --unshare-net`) \
+                 with unprivileged user namespaces ({summary}). Install `bubblewrap` and enable \
+                 `/etc/apparmor.d/regents-cloak` on Ubuntu 24.04+ before starting Cloak Agent.",
+                summary = caps.summary,
+            )));
+        }
+        let std_cmd =
+            cloak_core::wrap_command_with_bwrap(&policy, &canonical, &args).map_err(|e| {
                 AgentClientError::ConfinementFailed(format!(
-                    "Linux sandbox confinement unavailable ({e}). Install bubblewrap or enable Landlock."
+                    "Linux bubblewrap zero-network confinement refused startup: {e}"
                 ))
             })?;
-            c
-        };
+        let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.current_dir(&parent)
             .env_clear()
             .env("LANG", "C.UTF-8")

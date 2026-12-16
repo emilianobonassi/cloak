@@ -8,9 +8,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use agent_protocol::{
-    FrameValidator, HostMessage, MAX_FRAME_BYTES, NumberedPassage, ProtocolError, TurnEndStatus,
-    UsageSummary, WORKER_INTERNAL_MODEL_ID, WorkerCapabilities, WorkerEnvelope, WorkerMessage,
-    WorkerProfile,
+    FrameValidator, HostMessage, MAX_FRAME_BYTES, ProtocolError, TurnEndStatus, UsageSummary,
+    WORKER_INTERNAL_MODEL_ID, WorkerCapabilities, WorkerEnvelope, WorkerMessage, WorkerProfile,
 };
 use nanocode::agent::PromptRequest;
 use nanocode::agent::events::AgentEvent;
@@ -60,7 +59,7 @@ fn format_turn_prompt(
     profile: WorkerProfile,
     prompt: &str,
     context_notes: &[String],
-    passages: Option<&[NumberedPassage]>,
+    passage_count: usize,
 ) -> String {
     let mut sections = Vec::new();
     if !context_notes.is_empty() {
@@ -74,9 +73,8 @@ fn format_turn_prompt(
             sections.push(prompt.to_owned());
         }
         WorkerProfile::SelectPassages => {
-            let count = passages.map_or(0, <[NumberedPassage]>::len);
             sections.push(format!(
-                "Question: {prompt}\nThere are {count} numbered source passages available via `read_passages`."
+                "Question: {prompt}\nThere are {passage_count} numbered source passages available via `read_passages`."
             ));
         }
     }
@@ -258,6 +256,7 @@ where
                 prompt,
                 context_notes,
                 passages,
+                passage_count,
             } => {
                 if active_task.as_ref().is_some_and(|h| !h.is_finished()) {
                     let _ = bridge.emit(
@@ -274,9 +273,11 @@ where
                 validator.set_active_run(Some(run_id.clone()));
                 bridge.start_run(run_id.clone());
 
+                let resolved_passage_count =
+                    passage_count.unwrap_or_else(|| passages.as_ref().map_or(0, Vec::len));
                 let prompt_text =
-                    format_turn_prompt(profile, &prompt, &context_notes, passages.as_deref());
-                let passage_count = passages.as_ref().map_or(0, Vec::len);
+                    format_turn_prompt(profile, &prompt, &context_notes, resolved_passage_count);
+                let passage_count = resolved_passage_count;
                 let agent_clone = agent.clone();
                 let bridge_clone = Arc::clone(&bridge);
                 let staged_notify = Arc::clone(&on_staged);
@@ -757,6 +758,7 @@ mod tests {
                     prompt: "Read README.md and package.json.".into(),
                     context_notes: vec![],
                     passages: None,
+                    passage_count: None,
                 },
             },
         )
@@ -844,6 +846,7 @@ mod tests {
                     prompt: "Propose a fix to README.md.".into(),
                     context_notes: vec![],
                     passages: None,
+                    passage_count: None,
                 },
             },
         )

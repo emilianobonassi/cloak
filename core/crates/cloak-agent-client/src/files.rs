@@ -239,6 +239,61 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Opens `path` without following symlinks on Unix (`O_NOFOLLOW`), verifies it is a regular
+/// file via descriptor metadata, and reads at most `max_bytes` bytes via `Read::take` to prevent
+/// symlink-swap TOCTOU races and unbounded memory spikes.
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    display_path: &str,
+    max_bytes: usize,
+) -> Result<(fs::Metadata, Vec<u8>), AgentClientError> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return AgentClientError::FileAccessDenied {
+                path: display_path.to_owned(),
+                reason: "Symlinks and reparse points are not allowed.".into(),
+            };
+        }
+        AgentClientError::Io(e.to_string())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| AgentClientError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(AgentClientError::FileAccessDenied {
+            path: display_path.to_owned(),
+            reason: "Target is no longer a regular file.".into(),
+        });
+    }
+    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if file_len > max_bytes {
+        return Err(AgentClientError::LimitExceeded(format!(
+            "'{display_path}' is {file_len} bytes, exceeding the {max_bytes} byte per-file limit."
+        )));
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity(file_len.min(max_bytes));
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| AgentClientError::Io(e.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Err(AgentClientError::LimitExceeded(format!(
+            "'{display_path}' grew past the {max_bytes} byte per-file limit."
+        )));
+    }
+    Ok((meta, bytes))
+}
+
 /// Reads one bounded UTF-8 text file, rechecking grant validity before and after the read.
 pub fn read_project_file<F>(
     grant: &ProjectGrant,
@@ -255,34 +310,8 @@ where
     recheck_policy()?;
 
     let (normalized_rel, target) = resolve_project_relative_path(grant, rel_path)?;
-    let meta = fs::symlink_metadata(&target).map_err(|e| AgentClientError::Io(e.to_string()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(AgentClientError::FileAccessDenied {
-            path: normalized_rel,
-            reason: "Target is no longer a regular file.".into(),
-        });
-    }
-    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if file_len > limits.max_file_bytes {
-        return Err(AgentClientError::LimitExceeded(format!(
-            "'{normalized_rel}' is {file_len} bytes, exceeding the {} byte per-file limit.",
-            limits.max_file_bytes
-        )));
-    }
-    if cumulative_bytes_so_far.saturating_add(file_len) > limits.max_cumulative_turn_bytes {
-        return Err(AgentClientError::LimitExceeded(format!(
-            "Reading '{normalized_rel}' exceeds the {} byte per-turn read limit.",
-            limits.max_cumulative_turn_bytes
-        )));
-    }
-
-    let bytes = fs::read(&target).map_err(|e| AgentClientError::Io(e.to_string()))?;
-    if bytes.len() > limits.max_file_bytes {
-        return Err(AgentClientError::LimitExceeded(format!(
-            "'{normalized_rel}' grew past the {} byte per-file limit.",
-            limits.max_file_bytes
-        )));
-    }
+    let (_meta, bytes) =
+        read_regular_file_bounded(&target, &normalized_rel, limits.max_file_bytes)?;
     if cumulative_bytes_so_far.saturating_add(bytes.len()) > limits.max_cumulative_turn_bytes {
         return Err(AgentClientError::LimitExceeded(format!(
             "Reading '{normalized_rel}' exceeds the {} byte per-turn read limit.",

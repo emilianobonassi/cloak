@@ -863,7 +863,11 @@ public final class Door {
             if candidateRoutes(primary: route, for: app, from: side).allSatisfy({ parts.routeAllowed($0) != nil }) {
                 let isCompletion = request.method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" || path == "/v1/responses")
                 let peekModel = isCompletion ? ((try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])?["model"] as? String ?? "") : ""
-                let allowLocalOrEconomy = isCompletion && parts.routeAllowed(.local) == nil && (Self.requestsProjectAgentPolicy(headers: request.headers) || Self.requestsLocalOnly(headers: request.headers, model: peekModel) || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
+                let allowLocalOrEconomy = isCompletion
+                    && parts.routeAllowed(.local) == nil
+                    && (Self.requestsProjectAgentPolicy(headers: request.headers)
+                        || Self.requestsLocalOnly(headers: request.headers, model: peekModel)
+                        || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
                 if !allowLocalOrEconomy {
                     throw Failure(403, "security_profile_blocked", parts.routeAllowed(route) ?? "Route is blocked by Allowed connections.")
                 }
@@ -1062,7 +1066,9 @@ public final class Door {
         }
         let appForced = appRecord?.policy.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), globalForced = parts.forcedModel()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawForced = (appForced?.isEmpty == false ? appForced : nil) ?? (globalForced?.isEmpty == false ? globalForced : nil)
-        let forced = (strictProjectAgent || ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local)) ? nil : rawForced
+        let clearForcedForLocal = strictProjectAgent
+            || ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local)
+        let forced = clearForcedForLocal ? nil : rawForced
         let effectiveModel: String
         do throws(Failure) {
             effectiveModel = try resolveModel(
@@ -1229,7 +1235,8 @@ public final class Door {
         }
         return Ready(app: app, sessionKey: sessionKey, listed: listed, body: outboundBody, identity: identity, streaming: asked.streaming, wire: readyWire, reservationID: resID, permissionHoldID: holdID,
                      estimatedMaxMicroUSD: estMax, pricing: pricing, restoreMap: restoreMap, degradedPrivacyReason: degradedReason, way: way,
-                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets, strictProjectAgent: strictProjectAgent, taskID: taskID, appName: appRecord?.name,
+                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets,
+                     strictProjectAgent: strictProjectAgent, taskID: taskID, appName: appRecord?.name,
                      economyDecision: economyDecisionHeader, economyReason: economyReasonHeader)
     }
 
