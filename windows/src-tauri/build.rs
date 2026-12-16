@@ -3,8 +3,32 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const PINNED: [(&str, &str); 3] = [("target/installer-guest", "guest"), ("target/cloud-binaries", "binaries"), ("target/llama-runtime", "llama-runtime")];
-const WINDOWS_PROGRAMS: [&str; 9] = ["Image", "initrd.gz", "tor.exe", "cloak-near.exe", "cloak-sender.exe", "cloak-handoff.exe", "cloak-wallet.exe", "cloak-zcash-wallet.exe", "llama-server.exe"];
-const LINUX_PROGRAMS: [&str; 11] = ["Image", "vmlinux", "initrd.gz", "tor", "cloak-near", "cloak-sender", "cloak-handoff", "cloak-wallet", "cloak-zcash-wallet", "llama-server", "firecracker"];
+const WINDOWS_PROGRAMS: [&str; 10] = [
+    "Image",
+    "initrd.gz",
+    "tor.exe",
+    "cloak-near.exe",
+    "cloak-sender.exe",
+    "cloak-handoff.exe",
+    "cloak-wallet.exe",
+    "cloak-zcash-wallet.exe",
+    "cloak-agent.exe",
+    "llama-server.exe",
+];
+const LINUX_PROGRAMS: [&str; 12] = [
+    "Image",
+    "vmlinux",
+    "initrd.gz",
+    "tor",
+    "cloak-near",
+    "cloak-sender",
+    "cloak-handoff",
+    "cloak-wallet",
+    "cloak-zcash-wallet",
+    "cloak-agent",
+    "llama-server",
+    "firecracker",
+];
 
 fn is_shared_library(file: &str, target_os: &str) -> bool {
     let path = Path::new(file);
@@ -18,7 +42,7 @@ fn is_shared_library(file: &str, target_os: &str) -> bool {
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if matches!(target_os.as_str(), "windows" | "linux") {
-        for dir in ["target/workspace-agent", "target/web-tools", "target/cloak-cli"] { std::fs::create_dir_all(dir).expect("create helper resource directory"); }
+        for dir in ["target/web-tools", "target/cloak-cli"] { std::fs::create_dir_all(dir).expect("create helper resource directory"); }
     }
     let programs: &[&str] = if target_os == "windows" { &WINDOWS_PROGRAMS } else { &LINUX_PROGRAMS };
     let mut pins = String::from("&[\n");

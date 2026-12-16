@@ -247,6 +247,7 @@ struct DoorInner {
     boxes: HashMap<Uuid, AgentBox>,
     memories: SessionLruMap<Arc<tokio::sync::Mutex<Memory>>>,
     live_paranoid_readiness: LiveParanoidReadiness,
+    internal_agent_fingerprints: Vec<[u8; 32]>,
 }
 
 impl DoorInner {
@@ -280,6 +281,7 @@ impl DoorState {
                 activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES), models_cache: HashMap::new(),
                 provider_health: ProviderHealth::default(), boxes: HashMap::new(), memories: SessionLruMap::default(),
                 live_paranoid_readiness: LiveParanoidReadiness::default(),
+                internal_agent_fingerprints: Vec::new(),
             })),
             upstream, reworder: Arc::default(), context_backend: Arc::default(), neural_pii: Arc::default(),
             decision_engine: Arc::new(DecisionEngine::default()),
@@ -327,6 +329,19 @@ impl DoorState {
     }
     pub fn live_paranoid_readiness(&self) -> LiveParanoidReadiness {
         self.lock_inner().live_paranoid_readiness
+    }
+    /// Registers an ephemeral in-memory bearer token usable exclusively for
+    /// local `POST /v1/responses` calls carrying `x-cloak-agent-policy: project_agent`.
+    pub fn register_internal_project_agent_token(&self) -> String {
+        let token = format!("cloak-agent-{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let fp = hash_api_key(&token);
+        let mut g = self.lock_inner();
+        g.internal_agent_fingerprints.push(fp);
+        if g.internal_agent_fingerprints.len() > 8 {
+            let excess = g.internal_agent_fingerprints.len() - 8;
+            g.internal_agent_fingerprints.drain(0..excess);
+        }
+        token
     }
     pub fn config(&self) -> CloakConfig { self.lock_inner().config.clone() }
     pub fn update_config(&self, f: impl FnOnce(&mut CloakConfig)) -> CloakConfig {
@@ -446,7 +461,13 @@ impl DoorState {
             .unwrap_or_else(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "route_unavailable", "No configured route is available for this app.")))
     }
     async fn resolve_route_and_model(
-        &self, app: &AdmittedApp, cfg: &CloakConfig, requested_model: &str, req: &ExecutionRequirements, anthropic: bool,
+        &self,
+        app: &AdmittedApp,
+        cfg: &CloakConfig,
+        requested_model: &str,
+        req: &ExecutionRequirements,
+        anthropic: bool,
+        strict_exact_model: bool,
     ) -> Result<(DoorRoute, Vec<u8>, String), DoorFailure> {
         let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (mut first_refusal, mut first_failure, mut first_incompat, mut first_busy) = (None, None, None, None);
@@ -457,14 +478,22 @@ impl DoorState {
                 Err(Ok(e)) => { first_failure.get_or_insert(e); continue; }
                 Err(Err(r)) => { first_refusal.get_or_insert(r); continue; }
             };
-            let (list, model) = match effective_model(route, &ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
+            let pref = preferred_model(cfg, route);
+            let forced = app.model_override.as_deref();
+            let resolved_model = effective_model(
+                route, &ordered, forced, requested_model, pref, anthropic, strict_exact_model,
+            );
+            let (list, model) = match resolved_model {
                 Ok(m) => (list, m),
                 Err(e) if route == DoorRoute::Pearl && e.status == StatusCode::NOT_FOUND => {
                     // Watchdog Caveat #1 & SM-04: refresh Pearl GET /models once on miss, never fall back to ordered.first().
                     self.invalidate_models_cache(Some(DoorRoute::Pearl));
                     match self.load_candidate_models(app, route, idx + 1 < app.candidates.len()).await {
                         Ok(Some((fresh_list, fresh_ordered))) => {
-                            match effective_model(route, &fresh_ordered, app.model_override.as_deref(), requested_model, preferred_model(cfg, route), anthropic) {
+                            let retry_model = effective_model(
+                                route, &fresh_ordered, forced, requested_model, pref, anthropic, strict_exact_model,
+                            );
+                            match retry_model {
                                 Ok(m) => (fresh_list, m),
                                 Err(e2) => { first_failure.get_or_insert(e2); continue; }
                             }
@@ -587,8 +616,21 @@ fn preferred_model(cfg: &CloakConfig, route: DoorRoute) -> Option<&str> {
     }
 }
 
-fn effective_model(route: DoorRoute, ordered: &[String], forced: Option<&str>, asked: &str, preferred: Option<&str>, anthropic: bool) -> Result<String, DoorFailure> {
+fn effective_model(
+    route: DoorRoute, ordered: &[String], forced: Option<&str>, asked: &str,
+    preferred: Option<&str>, anthropic: bool, strict_exact_model: bool,
+) -> Result<String, DoorFailure> {
     let listed = |m: &&str| ordered.iter().any(|id| id == m);
+    if strict_exact_model {
+        if listed(&asked) {
+            return Ok(asked.into());
+        }
+        return Err(DoorFailure::new(
+            StatusCode::NOT_FOUND,
+            "local_model_not_found",
+            format!("Selected local model '{asked}' is unavailable. Choose an installed model in Local Models."),
+        ));
+    }
     // SM-03 & Watchdog Caveat #1: Never silently substitute a missing pinned/asked model on Pearl.
     if route == DoorRoute::Pearl {
         if let Some(f) = forced {
@@ -893,10 +935,20 @@ impl AdmittedApp {
 }
 
 fn admit_request(state: &DoorState, headers: &HeaderMap, side: Side) -> Result<AdmittedApp, DoorFailure> {
-    admit_request_with_usage(state, headers, side, true)
+    admit_request_scoped(state, headers, side, true, false)
 }
 
 fn admit_request_with_usage(state: &DoorState, headers: &HeaderMap, side: Side, count_usage: bool) -> Result<AdmittedApp, DoorFailure> {
+    admit_request_scoped(state, headers, side, count_usage, false)
+}
+
+fn admit_request_scoped(
+    state: &DoorState,
+    headers: &HeaderMap,
+    side: Side,
+    count_usage: bool,
+    allow_internal_project_agent: bool,
+) -> Result<AdmittedApp, DoorFailure> {
     check_browser_origin(headers)?;
     let presented = extract_bearer_or_api_key(headers)?;
     if side == Side::Host && presented.starts_with(cloak_core::HERMES_REMOTE_MCP_TOKEN_PREFIX) {
@@ -907,6 +959,33 @@ fn admit_request_with_usage(state: &DoorState, headers: &HeaderMap, side: Side, 
         ));
     }
     let mut g = state.try_lock_inner()?;
+    if side == Side::Host && presented.starts_with("cloak-agent-") {
+        let fp = hash_api_key(&presented);
+        let matches_internal = g
+            .internal_agent_fingerprints
+            .iter()
+            .any(|expected| constant_time_eq(expected, &fp));
+        let wants_project_agent = header_str(headers, "x-cloak-agent-policy")
+            .is_some_and(|v| v.eq_ignore_ascii_case("project_agent"));
+        if matches_internal && allow_internal_project_agent && wants_project_agent {
+            return Ok(AdmittedApp {
+                id: Uuid::nil(),
+                name: "Cloak Agent".into(),
+                agent: true,
+                primary: DoorRoute::Local,
+                candidates: vec![DoorRoute::Local],
+                model_override: None,
+                project_id: None,
+                app_daily_limit: None,
+                app_monthly_limit: None,
+                app_per_call_limit: None,
+                lean_local_mode: false,
+                thinking_budget_tokens: None,
+                repetition_guard_enabled: true,
+            });
+        }
+        return Err(DoorFailure::unauthorized());
+    }
     if side == Side::Guest {
         let fp = hash_api_key(&presented);
         let mut found = None;
@@ -1323,7 +1402,16 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let started = Instant::now();
     let anthropic = wire.is_anthropic();
     let endpoint = wire.endpoint();
-    let admitted = match admit_request(&state, &headers, side) { Ok(a) => a, Err(e) => return e.into_http_response(anthropic) };
+    let admitted = match admit_request_scoped(
+        &state,
+        &headers,
+        side,
+        true,
+        wire == WireFormat::Responses,
+    ) {
+        Ok(a) => a,
+        Err(e) => return e.into_http_response(anthropic),
+    };
     if let Err(e) = check_json_content_type(&headers) { return e.into_http_response(anthropic); }
     let raw_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
@@ -1334,8 +1422,12 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         }
     };
     let cfg = state.config();
+    let strict_project_agent = header_str(&headers, "x-cloak-agent-policy")
+        .is_some_and(|v| v.eq_ignore_ascii_case("project_agent"));
     let may_reroute_local = {
-        let hdr_local_or_eco = is_economy_route_header(&headers) || header_str(&headers, "x-cloak-route").is_some_and(|v| v.eq_ignore_ascii_case("local"));
+        let hdr_local_or_eco = strict_project_agent
+            || is_economy_route_header(&headers)
+            || header_str(&headers, "x-cloak-route").is_some_and(|v| v.eq_ignore_ascii_case("local"));
         let model_local_or_eco = serde_json::from_slice::<Value>(&raw_bytes).ok()
             .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
             .is_some_and(|m| requests_local_only(&headers, &m) || cloak_core::is_economy_auto_model(&m));
@@ -1401,9 +1493,9 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     }
     let session_key: SessionKey = (admitted.id, extract_session_id(&headers));
     let mut admitted = admitted;
-    let force_local_req = requests_local_only(&headers, &requested_model);
+    let force_local_req = strict_project_agent || requests_local_only(&headers, &requested_model);
     if force_local_req {
-        if admitted.primary.is_cloud() {
+        if strict_project_agent || admitted.primary.is_cloud() {
             admitted.model_override = None;
         }
         admitted.primary = DoorRoute::Local;
@@ -1450,7 +1542,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let exec_req = serde_json::from_slice::<Value>(&openai_bytes)
         .map(|v| extract_execution_requirements(&v, endpoint, false))
         .unwrap_or_default();
-    let chosen = state.resolve_route_and_model(&admitted, &cfg, &requested_model, &exec_req, anthropic).await;
+    let chosen = state.resolve_route_and_model(&admitted, &cfg, &requested_model, &exec_req, anthropic, strict_project_agent).await;
     let (route, list, model) = match chosen {
         Ok(c) => c,
         Err(err) => {
@@ -1860,7 +1952,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await;
             }
         };
-        let mut out = if route == DoorRoute::Local && !declared_tools.is_empty() {
+        let mut out = if route == DoorRoute::Local && !strict_project_agent && !declared_tools.is_empty() {
             let healed = cloak_core::heal_local_completion_tool_calls(&raw, &declared_tools, shield_policy.block_secrets);
             if healed.healed_count > 0 || healed.stripped_markup_count > 0 {
                 healed.data_utf8.into_bytes()

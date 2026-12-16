@@ -57,6 +57,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_params, parse_timestamp, val};
 
+#[path = "dispatch/agent.rs"]
+mod agent;
+
 fn ffi_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -572,6 +575,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
         "agent_home" => dispatch_agent_home(op, params),
+        "agent" => agent::dispatch_agent(op, params),
         "imd" => dispatch_imd(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),

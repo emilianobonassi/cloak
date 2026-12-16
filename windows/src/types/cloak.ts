@@ -811,3 +811,99 @@ export const formatRelativeTime = (iso: string): string => {
   if (abs < 7 * 86400) return RTF.format(Math.trunc(diffSec / 86400), "day");
   return DATE_MED.format(new Date(parsed));
 };
+
+export interface AgentCapabilitiesDto {
+  available: boolean;
+  workerFound: boolean;
+  workerPath: string | null;
+  confinementSummary: string;
+  memoryOnly: boolean;
+  conversationSaved: boolean;
+  maxToolCalls: number;
+  maxFileBytes: number;
+  maxCumulativeReadBytes: number;
+  modelDeadlineSecs: number;
+}
+export interface AgentSourceExcerptDto {
+  relativePath: string;
+  fileName: string;
+  lineCount: number;
+  content: string;
+}
+export interface AgentReviewChangeRowDto {
+  lineNumber: number;
+  currentLine: string;
+  proposedLine: string;
+}
+export interface AgentStagedProposalDto {
+  operationId: string;
+  sessionId: string;
+  fileRef: string;
+  relativePath: string;
+  fileName: string;
+  baseSha256: string;
+  patchSha256: string;
+  resultSha256: string;
+  previewDiff: string;
+  changeRows: AgentReviewChangeRowDto[];
+  addedLines: number;
+  removedLines: number;
+}
+export interface AgentMessageDto {
+  id: string;
+  role: string;
+  text: string;
+  sourcesRead: string[];
+  createdAt: string;
+}
+export interface AgentApplyOutcomeDto {
+  status: "applied" | "unchanged" | "needs_inspection";
+  operationId: string;
+  relativePath: string;
+  resultSha256?: string;
+  idempotentReplay?: boolean;
+  reason?: string;
+}
+export interface AgentSessionSnapshotDto {
+  sessionId: string;
+  generation: number;
+  revision: number;
+  phase:
+    | "empty"
+    | "ready"
+    | "running"
+    | "review"
+    | "applying"
+    | "applied"
+    | "stopping"
+    | "stop_unconfirmed"
+    | "finishing_save"
+    | "failed";
+  projectRoot: string | null;
+  projectName: string | null;
+  isSampleProject: boolean;
+  sampleFiles: string[];
+  suggestedPrompt: string | null;
+  pinnedModel: string | null;
+  pinnedModelLabel: string | null;
+  progressStage:
+    | "starting_model"
+    | "waiting_for_model"
+    | "reading_file"
+    | "proposing_patch"
+    | "selecting_passages"
+    | "answering"
+    | null;
+  progressDetail: string | null;
+  messages: AgentMessageDto[];
+  sourcesRead: string[];
+  sourceExcerpts: AgentSourceExcerptDto[];
+  stagedProposal: AgentStagedProposalDto | null;
+  lastApply: AgentApplyOutcomeDto | null;
+  lastError: string | null;
+  lastErrorCode: string | null;
+}
+export interface AgentPickedFolderDto {
+  path: string;
+  name: string;
+}
