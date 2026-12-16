@@ -169,18 +169,17 @@ fn is_valid_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
-        return false;
-    }
+    let is_regular = !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
-        if (mode & 0o002) != 0 || (mode & 0o111) == 0 {
-            return false;
-        }
+        is_regular && (mode & 0o002) == 0 && (mode & 0o111) != 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        is_regular
+    }
 }
 
 fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Option<PathBuf> {
