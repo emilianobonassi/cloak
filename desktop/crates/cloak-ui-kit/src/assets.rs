@@ -5,6 +5,8 @@ use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 macro_rules! logo_entry {
     ($file:literal) => {
@@ -250,26 +252,166 @@ pub fn lucide_icon(icon: LucideIcon, size_px: f32) -> Icon {
         .flex_shrink_0()
 }
 
+fn raw_logo_bytes(path: &str) -> Option<&'static [u8]> {
+    BRAND_LOGO_ASSETS
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map(|(_, bytes)| *bytes)
+}
+
+fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_ieee(&[tag, payload]).to_be_bytes());
+}
+
+/// Encodes an 8-bit RGBA image into a valid PNG using uncompressed DEFLATE stored blocks
+/// (RFC 1950/1951/2083) so template PNGs tint cleanly with zero extra crate dependencies.
+fn encode_rgba_png_stored(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = (width as usize) * 4;
+    let mut scanlines = Vec::with_capacity((height as usize) * (row_bytes + 1));
+    for row in rgba.chunks_exact(row_bytes) {
+        scanlines.push(0u8);
+        scanlines.extend_from_slice(row);
+    }
+    let total_chunks = scanlines.len().div_ceil(65_535).max(1);
+    let mut zlib = Vec::with_capacity(2 + scanlines.len() + total_chunks * 5 + 4);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    for (idx, chunk) in scanlines.chunks(65_535).enumerate() {
+        let is_last = u8::from(idx + 1 == total_chunks);
+        let len = chunk.len() as u16;
+        zlib.push(is_last);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+type TintedLogoMap = HashMap<(BrandLogo, bool), Arc<Image>>;
+
+fn template_tinted_image(
+    logo: BrandLogo,
+    is_dark: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<Image>> {
+    static CACHE: OnceLock<Mutex<TintedLogoMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&(logo, is_dark))
+    {
+        return Some(Arc::clone(hit));
+    }
+    let raw = raw_logo_bytes(logo.asset_path(is_dark))?;
+    let decoded = Image::from_bytes(ImageFormat::Png, raw.to_vec())
+        .to_image_data(svg_renderer)
+        .ok()?;
+    let dims = decoded.size(0);
+    let w = u32::try_from(dims.width.0).ok()?;
+    let h = u32::try_from(dims.height.0).ok()?;
+    let bgra = decoded.as_bytes(0)?;
+    if w == 0 || h == 0 || bgra.len() != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let (r, g, b) = if is_dark {
+        (0xF5u8, 0xF5u8, 0xF7u8)
+    } else {
+        (0x1Cu8, 0x1Cu8, 0x1Eu8)
+    };
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for &[_, _, _, a] in bgra.as_chunks::<4>().0 {
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let encoded = encode_rgba_png_stored(w, h, &rgba);
+    let tinted = Arc::new(Image::from_bytes(ImageFormat::Png, encoded));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((logo, is_dark), Arc::clone(&tinted));
+    }
+    Some(tinted)
+}
+
 /// Renders an official Cloak brand PNG mark matching `ProviderMarks.swift` (`BrandLogoView`).
 pub fn brand_logo(logo: BrandLogo, size_px: f32, is_dark: bool) -> AnyElement {
+    brand_logo_sized(logo, size_px, size_px, is_dark)
+}
+
+/// Renders an official Cloak brand PNG mark with explicit width and height (for wide wordmarks
+/// such as `DarkbloomWordmark` and `ThinkingMachines`, matching `BrandLogoView(size:width:)`).
+pub fn brand_logo_sized(
+    logo: BrandLogo,
+    width_px: f32,
+    height_px: f32,
+    is_dark: bool,
+) -> AnyElement {
     let fallback = logo.fallback_icon();
-    let corner = (size_px * 0.22).max(3.0);
-    let inner_size = if is_dark && logo.is_template() {
-        (size_px - 3.0).max(10.0)
+    let fallback_px = width_px.min(height_px);
+    let corner = (height_px * 0.22).max(3.0);
+    let source: ImageSource = if logo.is_template() {
+        ImageSource::Custom(Arc::new(move |window, cx| {
+            let Some(img_data) = template_tinted_image(logo, is_dark, cx.svg_renderer()) else {
+                return Some(Err(ImageCacheError::Io(Arc::new(std::io::Error::other(
+                    "failed to recolor template brand logo",
+                )))));
+            };
+            img_data.use_render_image(window, cx).map(Ok)
+        }))
     } else {
-        size_px
+        logo.asset_path(is_dark).into()
     };
-    let pic = img(logo.asset_path(is_dark))
-        .w(px(inner_size))
-        .h(px(inner_size))
+    let pic = img(source)
+        .w(px(width_px))
+        .h(px(height_px))
         .flex_shrink_0()
         .object_fit(ObjectFit::Contain)
-        .with_fallback(move || lucide_icon(fallback, inner_size).into_any_element());
+        .with_fallback(move || lucide_icon(fallback, fallback_px).into_any_element());
 
     if logo.clips_tile() {
         let mut tile = div()
-            .w(px(size_px))
-            .h(px(size_px))
+            .w(px(width_px))
+            .h(px(height_px))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -286,20 +428,6 @@ pub fn brand_logo(logo: BrandLogo, size_px: f32, is_dark: bool) -> AnyElement {
             tile = tile.border_1().border_color(border);
         }
         return tile.into_any_element();
-    }
-
-    if is_dark && logo.is_template() {
-        return div()
-            .w(px(size_px))
-            .h(px(size_px))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .rounded(px(corner))
-            .bg(rgba(0xF5F5F7E8))
-            .child(pic)
-            .into_any_element();
     }
 
     pic.into_any_element()

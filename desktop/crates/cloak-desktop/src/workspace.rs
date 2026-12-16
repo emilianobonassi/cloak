@@ -179,6 +179,7 @@ pub struct WorkspaceWindow {
     pub(crate) rail_peek_open: bool,
     pub(crate) return_link: Option<(String, CloakDestination)>,
     pub(crate) chat_sidebar_toggle_seq: u64,
+    last_seen_chat_chunks: u64,
     entered_chat_on_first_click: bool,
     traffic_inspector_open: bool,
     agents_popover_open: bool,
@@ -333,6 +334,7 @@ impl WorkspaceWindow {
         let review_heading_focus = cx.focus_handle();
         window.focus(&window_focus, cx);
 
+        let initial_chat_chunks = chat.read(cx).replay.total_chunks_emitted;
         Self {
             service,
             window_id: window_id.into(),
@@ -368,6 +370,7 @@ impl WorkspaceWindow {
             rail_peek_open: false,
             return_link: None,
             chat_sidebar_toggle_seq: 0,
+            last_seen_chat_chunks: initial_chat_chunks,
             entered_chat_on_first_click: false,
             traffic_inspector_open: false,
             agents_popover_open: false,
@@ -682,6 +685,7 @@ impl WorkspaceWindow {
                 });
                 self.reconcile_active_review_on_resync(&snapshot, cx);
                 if snapshot.locked {
+                    self.evict_private_funds_qr_slot(cx);
                     self.purge_shell_overlays_on_lock_event(cx);
                 }
                 self.clamp_overlays_for_posture(cx);
@@ -768,11 +772,13 @@ impl WorkspaceWindow {
                     self.refresh_host_readonly_store(cx);
                     if snap.locked || (locked && live_gen >= snap.service_generation) {
                         self.active_review = None;
+                        self.evict_private_funds_qr_slot(cx);
                         self.purge_shell_overlays_on_lock_event(cx);
                     }
                 } else {
                     if locked {
                         self.active_review = None;
+                        self.evict_private_funds_qr_slot(cx);
                         self.purge_shell_overlays_on_lock_event(cx);
                     }
                     self.session.update(cx, |s, cx| {
@@ -907,15 +913,16 @@ impl WorkspaceWindow {
         let rail_w = if compact { px(64.) } else { px(72.) };
 
         let (profile_label, profile_dot_hex) = if sess.offline_session_enforced {
-            ("Offline", 0x8E8E93u32)
+            ("Offline", 0xFF9500u32)
         } else {
             match sess.security_profile {
                 SecurityProfile::LocalOnly => ("Local", 0x34C759u32),
-                SecurityProfile::AnonCloud => ("Anon", 0x56B4E9u32),
-                SecurityProfile::PrivateCloud => ("All", 0xFF9500u32),
+                SecurityProfile::AnonCloud => ("Anon", 0xAF52DEu32),
+                SecurityProfile::PrivateCloud => ("All", 0x007AFFu32),
             }
         };
-        let profile_pill_bg = cx.theme().foreground.opacity(0.06);
+        // ButtonCustomVariant fills at 20% of `.color(...)`; 0.30 * 0.20 = 0.06 matching Stable.
+        let profile_pill_base = cx.theme().foreground.opacity(0.30);
         let profile_pill_hover = cx.theme().foreground.opacity(0.11);
 
         let top_items: Vec<AnyElement> = TOP_SPHERES
@@ -936,7 +943,7 @@ impl WorkspaceWindow {
                 let badge =
                     (sphere == CloakSphere::Apps && pending > 0).then_some((pending, 0xFF9500u32));
                 let unread_dot = sphere == CloakSphere::Chat
-                    && chat_chunks > 0
+                    && chat_chunks > self.last_seen_chat_chunks
                     && self.active_sphere != CloakSphere::Chat;
                 rail_item_button(
                     RailItemSpec {
@@ -1021,13 +1028,14 @@ impl WorkspaceWindow {
                         Button::new("rail-security-profile-pill")
                             .xsmall()
                             .h_auto()
-                            .px(px(7.))
+                            .max_w_full()
+                            .px(px(if compact { 5. } else { 7. }))
                             .py(px(3.))
                             .rounded(px(999.))
                             .accessibility_label(format!("Security Profile: {profile_label}"))
                             .custom(
                                 ButtonCustomVariant::new(cx)
-                                    .color(profile_pill_bg)
+                                    .color(profile_pill_base)
                                     .foreground(cx.theme().muted_foreground)
                                     .hover(profile_pill_hover)
                                     .active(profile_pill_hover),
@@ -1054,18 +1062,23 @@ impl WorkspaceWindow {
                             }))
                             .child(
                                 h_flex()
+                                    .max_w_full()
                                     .gap_1()
                                     .items_center()
                                     .justify_center()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .w(px(6.))
                                             .h(px(6.))
+                                            .flex_shrink_0()
                                             .rounded_full()
                                             .bg(rgb(profile_dot_hex)),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(9.5))
                                             .font_medium()
                                             .text_color(cx.theme().muted_foreground)
@@ -1104,11 +1117,8 @@ impl WorkspaceWindow {
                             unread_dot: false,
                         },
                         cx.listener(move |this, _, window, cx| {
-                            let prev = this.active_sphere;
-                            if prev != CloakSphere::Settings {
-                                let from = this.current_sphere_return_dest();
-                                this.return_link = Some((prev.rail_label().to_owned(), from));
-                            }
+                            this.entered_chat_on_first_click = false;
+                            this.return_link = None;
                             this.select_sphere(CloakSphere::Settings, window, cx);
                             if narrow_collapse {
                                 this.rail_peek_open = false;
@@ -1139,6 +1149,7 @@ impl WorkspaceWindow {
                     Button::new("return-breadcrumb-go")
                         .xsmall()
                         .ghost()
+                        .accessibility_label(text.clone())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.follow_return_link(window, cx);
                         }))
@@ -1154,6 +1165,7 @@ impl WorkspaceWindow {
                     Button::new("return-breadcrumb-dismiss")
                         .xsmall()
                         .ghost()
+                        .accessibility_label("Dismiss return bar")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.return_link = None;
                             cx.notify();
@@ -1269,7 +1281,13 @@ impl WorkspaceWindow {
                     .hover(cx.theme().primary.opacity(0.22)),
             )
         } else {
-            b.outline().ghost()
+            b.custom(
+                ButtonCustomVariant::new(cx)
+                    .color(cx.theme().foreground.opacity(0.30))
+                    .foreground(cx.theme().foreground)
+                    .hover(cx.theme().foreground.opacity(0.11))
+                    .active(cx.theme().foreground.opacity(0.15)),
+            )
         }
     }
 
@@ -1358,6 +1376,7 @@ impl WorkspaceWindow {
                                 Button::new("traffic-close")
                                     .xsmall()
                                     .ghost()
+                                    .accessibility_label("Close network inspector")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.traffic_inspector_open = false;
                                         cx.notify();
@@ -1454,6 +1473,7 @@ impl WorkspaceWindow {
                                 Button::new("agents-pop-close")
                                     .xsmall()
                                     .ghost()
+                                    .accessibility_label("Close agents popover")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.agents_popover_open = false;
                                         cx.notify();
@@ -1483,6 +1503,7 @@ impl WorkspaceWindow {
         let quick_bar_btn = {
             let b = Button::new("topbar-quick-bar")
                 .xsmall()
+                .accessibility_label("Toggle Quick Bar")
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ = this.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
                 }))
@@ -1502,6 +1523,7 @@ impl WorkspaceWindow {
         let wheel_btn = {
             let b = Button::new("topbar-command-wheel")
                 .xsmall()
+                .accessibility_label("Toggle Command Wheel")
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ =
                         this.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
@@ -1515,9 +1537,15 @@ impl WorkspaceWindow {
                 );
             if wheel_open { b.primary() } else { b.ghost() }
         };
+        let agents_crown_color = if self.agents_popover_open {
+            cx.theme().primary_foreground
+        } else {
+            cx.theme().foreground
+        };
         let agents_btn = {
             let b = Button::new("topbar-regents-agents")
                 .xsmall()
+                .accessibility_label("Regents Agents")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.agents_popover_open = !this.agents_popover_open;
                     this.traffic_inspector_open = false;
@@ -1527,7 +1555,7 @@ impl WorkspaceWindow {
                     h_flex()
                         .items_center()
                         .gap_1p5()
-                        .child(regents_crown_mark(13.0, cx.theme().foreground))
+                        .child(regents_crown_mark(13.0, agents_crown_color))
                         .when(!compact_bar, |el| el.child(div().text_xs().child("Agents"))),
                 );
             if self.agents_popover_open {
@@ -1559,6 +1587,11 @@ impl WorkspaceWindow {
                             Button::new("topbar-rail-peek")
                                 .xsmall()
                                 .ghost()
+                                .accessibility_label(if self.rail_peek_open {
+                                    "Hide sidebar"
+                                } else {
+                                    "Show sidebar"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.rail_peek_open = !this.rail_peek_open;
                                     cx.notify();
@@ -1621,6 +1654,9 @@ impl Render for WorkspaceWindow {
         if self.active_sphere == CloakSphere::Local {
             self.sync_candidate_input(window, cx);
         }
+        if self.active_sphere == CloakSphere::Chat && !self.help_open {
+            self.last_seen_chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
+        }
         self.frame_count = self.frame_count.saturating_add(1);
         if self.frame_count == 1
             && let Some((start, slot)) = self.first_frame_probe.take()
@@ -1638,6 +1674,14 @@ impl Render for WorkspaceWindow {
         }
         let show_rail = !narrow_collapse || self.rail_peek_open;
         let sess_snap = self.session.read(cx).clone();
+        if self.active_sphere != CloakSphere::PrivateFunds
+            || self.help_open
+            || sess_snap.locked
+            || sess_snap.offline_session_enforced
+            || sess_snap.security_profile == SecurityProfile::LocalOnly
+        {
+            self.evict_private_funds_qr_slot(cx);
+        }
         let door_port = self.settings_door_port(cx);
         let pending_proposals = self.inbox.read(cx).pending_count();
         let breadcrumb = self.render_return_breadcrumb_bar(cx);
@@ -1680,15 +1724,24 @@ impl Render for WorkspaceWindow {
                     if this.traffic_inspector_open || this.agents_popover_open {
                         this.traffic_inspector_open = false;
                         this.agents_popover_open = false;
+                        cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.active_sphere == CloakSphere::Cloud
+                        && this.close_cloud_providers_menu(cx)
+                    {
+                        cx.stop_propagation();
                         return;
                     }
                     if this.help_open {
                         this.close_help_guide(window, cx);
+                        cx.stop_propagation();
                         return;
                     }
                     if this.active_review.is_some() {
                         this.close_review(window, cx);
+                        cx.stop_propagation();
                         return;
                     }
                 }
@@ -1698,12 +1751,18 @@ impl Render for WorkspaceWindow {
                     && !mods.shift
                     && ev.keystroke.key == "["
                 {
+                    if this.follow_return_link(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.active_sphere == CloakSphere::Cloud && this.cloud_back_to_overview(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.active_sphere == CloakSphere::PrivateFunds
                         && this.private_funds_back_to_overview(window, cx)
                     {
-                        return;
-                    }
-                    if this.follow_return_link(window, cx) {
+                        cx.stop_propagation();
                         return;
                     }
                 }

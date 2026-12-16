@@ -110,6 +110,58 @@ const ADV_PRIVACY_TOGGLES: &[BoolPrefRow] = &[
     },
 ];
 
+const DEV_HELPER_SPECS: &[(&str, &str)] = &[
+    ("cloak-agent", "Confined local project agent worker"),
+    ("cloak-share-worker", "Local share & export helper"),
+    ("cloak-dictate", "On-device speech dictation helper"),
+    ("cloak-handoff", "Phone Companion pairing & handoff sidecar"),
+    ("cloak-web", "Offline website Markdown capture helper"),
+];
+
+#[derive(Default)]
+struct DevHelperProbeGlobal {
+    probed: bool,
+    entries: Vec<(&'static str, &'static str, Option<String>)>,
+}
+
+impl Global for DevHelperProbeGlobal {}
+
+fn run_dev_helper_probe() -> Vec<(&'static str, &'static str, Option<String>)> {
+    let exe = std::env::current_exe().ok();
+    DEV_HELPER_SPECS
+        .iter()
+        .map(|&(bin_name, desc)| {
+            let platform_name = if cfg!(windows) {
+                format!("{bin_name}.exe")
+            } else {
+                bin_name.to_owned()
+            };
+            let found = exe.as_ref().and_then(|e| {
+                cloak_core::sidecar_integrity::resolve_sidecar_path(
+                    Some(e),
+                    None,
+                    None,
+                    None,
+                    &[platform_name.as_str()],
+                    &[
+                        ".",
+                        "../Helpers",
+                        "../Resources/web-tools",
+                        "binaries",
+                        "web-tools",
+                        "../lib/regents-cloak",
+                        "../lib/regents-cloak/web-tools",
+                    ],
+                    &[],
+                    false,
+                    false,
+                )
+            });
+            (bin_name, desc, found.map(|p| p.display().to_string()))
+        })
+        .collect()
+}
+
 impl WorkspaceWindow {
     pub(crate) const fn runtime_pack_catalog() -> &'static [SharedPackSpec] {
         &SHARED_RUNTIME_PACK_CATALOG
@@ -211,8 +263,14 @@ impl WorkspaceWindow {
         settings_pane("settings-pane-status-proofs")
             .child(settings_pane_squircle_header(
                 "settings-tab-status-proofs",
-                "Status & Proofs",
-                "Live posture, canonical Trust & Proofs verification, and formal verification catalog.",
+                "Verification & Confinement",
+                format!(
+                    "{} · {} · {}",
+                    confinement.vm_hypervisor_label,
+                    receipt_schema_version_label(),
+                    pick(sess.apps_paused, "Loopback paused", "Loopback active"),
+                ),
+                Some(pick(confinement.available, "Ready", "Degraded").into()),
                 cx,
             ))
             .child(metrics_rows(
@@ -423,6 +481,7 @@ impl WorkspaceWindow {
                         let (_, saved) = this
                             .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
                         if saved {
+                            this.set_sidebar_auto_collapse(true, cx);
                             Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
                         }
                     },
@@ -500,8 +559,14 @@ impl WorkspaceWindow {
         settings_pane("settings-pane-advanced")
             .child(settings_pane_squircle_header(
                 "settings-tab-advanced",
-                "Advanced",
-                "CloakDoor port, spend caps, Cover Traffic, Agent Tooltips, runtime packs, and diagnostics.",
+                "Engine & Privacy Controls",
+                format!(
+                    "Port {} · Spend guard {} · Cover traffic {}",
+                    prefs.door_port,
+                    pick(prefs.spend_guard_enabled, "on", "off"),
+                    pick(cover_configured, "configured on", "off"),
+                ),
+                None,
                 cx,
             ))
             .child(settings_section(
@@ -1089,43 +1154,49 @@ impl WorkspaceWindow {
             ),
         ];
 
-        let helper_rows: Vec<AnyElement> = [
-            ("cloak-agent", "Confined local project agent worker"),
-            ("cloak-share-worker", "Local share & export helper"),
-            ("cloak-dictate", "On-device speech dictation helper"),
-            ("cloak-handoff", "Phone Companion pairing & handoff sidecar"),
-            ("cloak-web", "Offline website Markdown capture helper"),
-        ]
-        .into_iter()
-        .map(|(bin_name, desc)| {
-            let found = std::env::current_exe().ok().and_then(|e| {
-                cloak_core::sidecar_integrity::resolve_sidecar_path(
-                    Some(&e),
-                    None,
-                    None,
-                    None,
-                    &[bin_name],
-                    &[
-                        ".",
-                        "../Helpers",
-                        "../Resources/web-tools",
-                        "binaries",
-                        "web-tools",
-                        "../lib/regents-cloak",
-                        "../lib/regents-cloak/web-tools",
-                    ],
-                    &[],
-                    false,
-                    false,
-                )
-            });
+        let probed_helpers = {
+            let g = cx.default_global::<DevHelperProbeGlobal>();
+            if !g.probed {
+                g.entries = run_dev_helper_probe();
+                g.probed = true;
+            }
+            g.entries.clone()
+        };
+        let staged_count = probed_helpers
+            .iter()
+            .filter(|(_, _, p)| p.is_some())
+            .count();
+        let mut helper_rows: Vec<AnyElement> = vec![row(
+            narrow,
+            "Bundled Helper Probe",
+            &format!(
+                "{staged_count}/{} local helper binaries staged",
+                probed_helpers.len()
+            ),
+            self.action_btn(
+                "dev-reprobe-helpers",
+                "Re-probe Helpers",
+                BtnStyle::Ghost,
+                false,
+                |_, _, cx| {
+                    let entries = run_dev_helper_probe();
+                    cx.set_global(DevHelperProbeGlobal {
+                        probed: true,
+                        entries,
+                    });
+                    cx.notify();
+                },
+                cx,
+            ),
+            cx,
+        )];
+        helper_rows.extend(probed_helpers.into_iter().map(|(bin_name, desc, found)| {
             let status_txt = match found {
-                Some(p) => format!("Staged ({})", middle_truncate(&p.display().to_string(), 34)),
+                Some(p) => format!("Staged ({})", middle_truncate(&p, 34)),
                 None => "Not staged in this build".into(),
             };
             row(narrow, bin_name, desc, quiet_value(status_txt, cx), cx)
-        })
-        .collect();
+        }));
 
         let mut session_log_lines = vec![format!(
             "posture={} offline={} locked={} tor={} door=127.0.0.1:{} epoch={} gen={} rev={}",
@@ -1181,8 +1252,15 @@ impl WorkspaceWindow {
         settings_pane("settings-pane-developer")
             .child(settings_pane_squircle_header(
                 "settings-tab-developer",
-                "Developer",
-                "Live diagnostics, spawned helper inventory, session log, BreakUI, and migration tools.",
+                "Runtime Diagnostics",
+                format!(
+                    "Epoch {} · Gen {} · Rev {} · {chat_chunks} chunks · {staged_count}/{} helpers",
+                    sess.policy_epoch,
+                    sess.service_generation,
+                    sess.accounting_revision,
+                    DEV_HELPER_SPECS.len(),
+                ),
+                Some(break_mode.label().into()),
                 cx,
             ))
             .child(settings_section(
@@ -1366,8 +1444,9 @@ impl WorkspaceWindow {
         settings_pane("settings-pane-feedback")
             .child(settings_pane_squircle_header(
                 "settings-tab-feedback",
-                "Feedback",
-                "Secret-scrubbed bug reports, redacted diagnostics, and external support links.",
+                "Local Privacy Scrubbing",
+                "Reports stay on your device until you explicitly scrub, copy, and post them.",
+                None,
                 cx,
             ))
             .child(settings_section(

@@ -28,7 +28,7 @@ use cloak_ui_kit::{
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::Input,
     v_flex,
@@ -185,6 +185,7 @@ impl WorkspaceWindow {
         if !on_rail {
             return false;
         }
+        self.evict_private_funds_qr_slot(cx);
         self.switch_private_rail(PrivateFundsRailId::Overview, window, cx);
         true
     }
@@ -315,7 +316,16 @@ impl WorkspaceWindow {
                                     )
                                 }),
                         );
-                    b = if selected { b.primary() } else { b.ghost() };
+                    let active_variant = ButtonCustomVariant::new(cx)
+                        .color(cx.theme().primary)
+                        .foreground(cx.theme().foreground)
+                        .hover(cx.theme().primary.opacity(0.22))
+                        .active(cx.theme().primary.opacity(0.26));
+                    b = if selected {
+                        b.custom(active_variant)
+                    } else {
+                        b.ghost()
+                    };
                     els.push(b.into_any_element());
                 }
                 els
@@ -406,25 +416,43 @@ impl WorkspaceWindow {
                         row_wrap()
                             .min_w_0()
                             .gap_2()
-                            .child(act_btn(
-                                "private-toggle-sidebar",
-                                pick(st.rail_sidebar_open, "Hide Rails", "Rails (11)"),
-                                Btn::Ghost,
-                                cx.listener(|this, _, window, cx| {
-                                    let wid = this.window_id.clone();
-                                    update_window_state(cx, &wid, |s| {
-                                        s.rail_sidebar_open = !s.rail_sidebar_open;
-                                    });
-                                    ensure_window_inputs(window, cx, &wid);
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                Button::new("private-toggle-sidebar")
+                                    .xsmall()
+                                    .ghost()
+                                    .accessibility_label(pick(
+                                        st.rail_sidebar_open,
+                                        "Hide Private Funds rail sidebar",
+                                        "Show Private Funds rail sidebar",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let wid = this.window_id.clone();
+                                        update_window_state(cx, &wid, |s| {
+                                            s.rail_sidebar_open = !s.rail_sidebar_open;
+                                        });
+                                        ensure_window_inputs(window, cx, &wid);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(lucide_icon(LucideIcon::PanelLeft, 13.0))
+                                            .child(div().text_xs().font_medium().child(pick(
+                                                st.rail_sidebar_open,
+                                                "Hide Rails",
+                                                "Rails (11)",
+                                            ))),
+                                    ),
+                            )
                             .when(st.active_rail != PrivateFundsRailId::Overview, |el| {
                                 el.child(
                                     Button::new("private-back-overview")
                                         .xsmall()
                                         .ghost()
+                                        .accessibility_label("Return to Private Funds Overview")
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            this.evict_private_funds_qr_slot(cx);
                                             this.switch_private_rail(
                                                 PrivateFundsRailId::Overview,
                                                 window,
@@ -459,6 +487,7 @@ impl WorkspaceWindow {
                                 pick(st.privacy_shield_hidden, "Show Balances", "Hide Balances"),
                                 Btn::Ghost,
                                 cx.listener(|this, _, _, cx| {
+                                    this.evict_private_funds_qr_slot(cx);
                                     this.pf_update(cx, |s| {
                                         s.privacy_shield_hidden = !s.privacy_shield_hidden
                                     });
@@ -470,6 +499,7 @@ impl WorkspaceWindow {
                                 "Lock & Wipe",
                                 Btn::Danger,
                                 cx.listener(|this, _, window, cx| {
+                                    this.evict_private_funds_qr_slot(cx);
                                     this.lock_and_wipe_private_funds(window, cx);
                                 }),
                             )),

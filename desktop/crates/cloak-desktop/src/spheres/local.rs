@@ -152,56 +152,72 @@ impl WorkspaceWindow {
             _ => None,
         });
 
-        let first_open_default_models = !self.service.is_fixture_mode()
-            && routed_page.is_none()
+        let was_first_visit = !self.service.is_fixture_mode()
             && !cx
                 .try_global::<LocalDefaultPageInitGlobal>()
                 .is_some_and(|g| g.initialized.contains(&self.window_id));
-        if first_open_default_models {
+        if was_first_visit {
             cx.default_global::<LocalDefaultPageInitGlobal>()
                 .initialized
                 .insert(self.window_id.clone());
         }
+        let first_open_default_models = was_first_visit && routed_page.is_none();
 
-        let (active_page, notice, break_mode, narrow_320, show_spec, inbox_n, aborted_model) =
-            local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
-                let aborted = st.enforce_policy_teardown(
-                    sess.policy_epoch,
-                    sess.security_profile,
-                    sess.offline_session_enforced,
-                );
-                if let Some(page) = routed_page {
-                    st.active_page = page;
-                    st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
-                } else if first_open_default_models && st.active_page == LocalPage::AiProfile {
-                    st.active_page = LocalPage::Models;
-                    st.last_synced_sub_tab = host_store.local_sub_tab;
-                } else if host_store.local_sub_tab != st.last_synced_sub_tab {
-                    st.active_page = match host_store.local_sub_tab {
-                        LocalSubTab::AiProfile => LocalPage::AiProfile,
-                        LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
-                        LocalSubTab::ModelsAndPacks => LocalPage::Models,
-                    };
-                    st.last_synced_sub_tab = host_store.local_sub_tab;
-                }
-                if host_store.last_deep_link != st.last_synced_deep_link {
-                    st.last_synced_deep_link = host_store.last_deep_link.clone();
-                }
-                let inbox_n = st
-                    .inbox_items
-                    .iter()
-                    .filter(|i| i.status == "Inbox")
-                    .count();
-                (
-                    st.active_page,
-                    st.status_notice.clone(),
-                    st.break_ui_mode,
-                    st.narrow_320_preview,
-                    st.show_agent_details,
-                    inbox_n,
-                    aborted,
-                )
-            });
+        let (
+            active_page,
+            notice,
+            break_mode,
+            narrow_320,
+            show_spec,
+            inbox_n,
+            aborted_model,
+            scan_models_now,
+        ) = local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
+            let aborted = st.enforce_policy_teardown(
+                sess.policy_epoch,
+                sess.security_profile,
+                sess.offline_session_enforced,
+            );
+            let mut scan_models = false;
+            if let Some(page) = routed_page {
+                st.active_page = page;
+                st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
+                scan_models = matches!(page, LocalPage::Models | LocalPage::Overview);
+            } else if first_open_default_models && st.active_page == LocalPage::AiProfile {
+                st.active_page = LocalPage::Models;
+                st.last_synced_sub_tab = host_store.local_sub_tab;
+                scan_models = true;
+            } else if host_store.local_sub_tab != st.last_synced_sub_tab {
+                st.active_page = match host_store.local_sub_tab {
+                    LocalSubTab::AiProfile => LocalPage::AiProfile,
+                    LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
+                    LocalSubTab::ModelsAndPacks => LocalPage::Models,
+                };
+                st.last_synced_sub_tab = host_store.local_sub_tab;
+                scan_models = matches!(st.active_page, LocalPage::Models | LocalPage::Overview);
+            }
+            if host_store.last_deep_link != st.last_synced_deep_link {
+                st.last_synced_deep_link = host_store.last_deep_link.clone();
+            }
+            let inbox_n = st
+                .inbox_items
+                .iter()
+                .filter(|i| i.status == "Inbox")
+                .count();
+            (
+                st.active_page,
+                st.status_notice.clone(),
+                st.break_ui_mode,
+                st.narrow_320_preview,
+                st.show_agent_details,
+                inbox_n,
+                aborted,
+                scan_models,
+            )
+        });
+        if scan_models_now {
+            self.refresh_local_models_disk_status(cx);
+        }
         if let Some((spec, models_dir)) = aborted_model {
             self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
         }

@@ -25,7 +25,7 @@ use cloak_ui_kit::{
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -145,6 +145,35 @@ impl WorkspaceWindow {
         self.update_cloud_ui(cx, |st| {
             st.apply_sub_route(Some(sub.canonical_slug()), None)
         });
+        true
+    }
+
+    pub(crate) fn cloud_back_to_overview(&self, cx: &mut Context<Self>) -> bool {
+        let on_sub = cx
+            .try_global::<CloudSphereGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .is_some_and(|st| st.active_tab != CloudTab::Overview);
+        if !on_sub {
+            return false;
+        }
+        self.update_cloud_ui(cx, |st| {
+            st.active_tab = CloudTab::Overview;
+            st.providers_menu_open = false;
+            st.selected_item_id = None;
+            st.status_notice = None;
+        });
+        true
+    }
+
+    pub(crate) fn close_cloud_providers_menu(&self, cx: &mut Context<Self>) -> bool {
+        let open = cx
+            .try_global::<CloudSphereGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .is_some_and(|st| st.providers_menu_open);
+        if !open {
+            return false;
+        }
+        self.update_cloud_ui(cx, |st| st.providers_menu_open = false);
         true
     }
 
@@ -314,6 +343,10 @@ impl WorkspaceWindow {
             };
             let b = Button::new("cloud-providers-menu-toggle")
                 .xsmall()
+                .accessibility_label(match active_provider {
+                    Some(key) => format!("Provider: {}", cloud_provider_display_label(key)),
+                    None => "Providers".to_owned(),
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_cloud_ui(cx, |st| {
                         st.providers_menu_open = !st.providers_menu_open;
@@ -328,7 +361,14 @@ impl WorkspaceWindow {
                         .child(lucide_icon(LucideIcon::ChevronDown, 12.0)),
                 );
             if active_provider.is_some() || ui.providers_menu_open {
-                b.primary()
+                let accent = cx.theme().primary;
+                b.outline().custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(accent)
+                        .foreground(cx.theme().foreground)
+                        .hover(accent.opacity(0.22))
+                        .active(accent.opacity(0.28)),
+                )
             } else {
                 b.ghost()
             }
@@ -476,7 +516,18 @@ impl WorkspaceWindow {
                                                 .child(cloud_provider_display_label(key)),
                                         ),
                                 );
-                            if selected { b.primary() } else { b.ghost() }
+                            if selected {
+                                let accent = cx.theme().primary;
+                                b.outline().custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(accent)
+                                        .foreground(cx.theme().foreground)
+                                        .hover(accent.opacity(0.22))
+                                        .active(accent.opacity(0.28)),
+                                )
+                            } else {
+                                b.ghost()
+                            }
                         }),
                     ))
                     .into_any_element(),

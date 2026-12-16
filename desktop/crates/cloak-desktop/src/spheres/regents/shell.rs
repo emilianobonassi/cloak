@@ -1,6 +1,6 @@
 //! Main Regents sphere UI shell:
 //! - Accessible `Button`-based product rail with distinct colored **13-block Crown logos** for
-//!   `All Apps` + all 11 Regents slugs (NEVER displaying `"Today"` in primary headers)
+//!   `All Apps` + all 10 Regents slugs (`"today"` redirects cleanly to `"gallery"`)
 //! - `All Apps` gallery grid, editable session-only drafts, native `v_virtual_list`,
 //!   `cloak_core::regents_work::valid_url` external link validation bar, and Ask Agent footer.
 
@@ -17,7 +17,7 @@ use cloak_ui_kit::{
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::Input,
     v_flex, v_virtual_list,
@@ -188,7 +188,12 @@ impl RegentsWorkbenchView {
                         )
                     })
                     .child(if self.active_slug == target {
-                        b.primary()
+                        let active_variant = ButtonCustomVariant::new(cx)
+                            .color(cx.theme().primary)
+                            .foreground(cx.theme().foreground)
+                            .hover(cx.theme().primary.opacity(0.22))
+                            .active(cx.theme().primary.opacity(0.26));
+                        b.custom(active_variant)
                     } else {
                         b.ghost()
                     })

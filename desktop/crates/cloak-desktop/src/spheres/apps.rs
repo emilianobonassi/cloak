@@ -593,14 +593,19 @@ impl WorkspaceWindow {
                     .items_center()
                     .flex_wrap()
                     .child(quiet_value(format!("127.0.0.1:{door_port}"), cx))
-                    .child(break_ui_toolbar(
-                        "apps",
-                        ui.break_ui_mode,
-                        cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                            this.update_apps_ui(cx, |st| st.break_ui_mode = *mode);
-                        }),
-                        cx,
-                    )),
+                    .when(
+                        cfg!(any(debug_assertions, test, feature = "fixture-pilot")),
+                        |row| {
+                            row.child(break_ui_toolbar(
+                                "apps",
+                                ui.break_ui_mode,
+                                cx.listener(|this, mode: &BreakUiMode, _, cx| {
+                                    this.update_apps_ui(cx, |st| st.break_ui_mode = *mode);
+                                }),
+                                cx,
+                            ))
+                        },
+                    ),
             )
     }
 

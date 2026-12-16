@@ -33,28 +33,49 @@ const MAIN_WINDOW_MIN_H: f32 = 540.0;
 const MAIN_WINDOW_DEFAULT_W: f32 = 1080.0;
 const MAIN_WINDOW_DEFAULT_H: f32 = 680.0;
 const WINDOW_FRAME_FILE: &str = "window-frame.json";
+const MACOS_TITLEBAR_CHROME_H: f32 = 32.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+static WINDOW_FRAME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedWindowFrame {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_uuid: Option<String>,
 }
 
 impl PersistedWindowFrame {
-    fn from_bounds(bounds: Bounds<Pixels>) -> Option<Self> {
+    /// Captures the windowed origin + content size (matching `WindowOptions::window_bounds`
+    /// `initWithContentRect:` on macOS and client bounds on Windows/Linux). Returns `None` while
+    /// fullscreen or maximized so restore bounds are never clobbered.
+    fn capture_windowed(window: &Window, cx: &App) -> Option<Self> {
+        if window.is_fullscreen()
+            || window.is_maximized()
+            || !matches!(window.window_bounds(), WindowBounds::Windowed(_))
+        {
+            return None;
+        }
+        let origin = window.bounds().origin;
+        let content = window.viewport_size();
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
         let frame = Self {
-            x: f32::from(bounds.origin.x),
-            y: f32::from(bounds.origin.y),
-            width: f32::from(bounds.size.width),
-            height: f32::from(bounds.size.height),
+            x: f32::from(origin.x),
+            y: f32::from(origin.y),
+            width: f32::from(content.width),
+            height: f32::from(content.height),
+            display_uuid,
         };
         frame.is_sane().then_some(frame)
     }
 
-    fn is_sane(self) -> bool {
+    fn is_sane(&self) -> bool {
         self.x.is_finite()
             && self.y.is_finite()
             && self.width.is_finite()
@@ -64,12 +85,15 @@ impl PersistedWindowFrame {
     }
 }
 
-fn default_main_window_bounds(cx: &App) -> WindowBounds {
-    WindowBounds::Windowed(Bounds::centered(
+fn default_main_window_bounds(cx: &App) -> (Option<DisplayId>, WindowBounds) {
+    (
         None,
-        size(px(MAIN_WINDOW_DEFAULT_W), px(MAIN_WINDOW_DEFAULT_H)),
-        cx,
-    ))
+        WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(MAIN_WINDOW_DEFAULT_W), px(MAIN_WINDOW_DEFAULT_H)),
+            cx,
+        )),
+    )
 }
 
 fn rect_overlap_area(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
@@ -80,7 +104,24 @@ fn rect_overlap_area(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
     (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
 }
 
-fn load_clamped_window_bounds(data_dir: &Path, cx: &App) -> WindowBounds {
+fn display_visible_rect(display: &dyn PlatformDisplay) -> Option<(f32, f32, f32, f32)> {
+    let vis = display.visible_bounds();
+    let (vx, vy, vw, vh) = (
+        f32::from(vis.origin.x),
+        f32::from(vis.origin.y),
+        f32::from(vis.size.width),
+        f32::from(vis.size.height),
+    );
+    (vx.is_finite()
+        && vy.is_finite()
+        && vw.is_finite()
+        && vh.is_finite()
+        && vw >= 200.0
+        && vh >= 200.0)
+        .then_some((vx, vy, vw, vh))
+}
+
+fn load_clamped_window_bounds(data_dir: &Path, cx: &App) -> (Option<DisplayId>, WindowBounds) {
     let path = data_dir.join(WINDOW_FRAME_FILE);
     let Ok(raw) = std::fs::read(&path) else {
         return default_main_window_bounds(cx);
@@ -94,91 +135,85 @@ fn load_clamped_window_bounds(data_dir: &Path, cx: &App) -> WindowBounds {
 
     let displays = cx.displays();
     let saved_rect = (saved.x, saved.y, saved.width, saved.height);
-    let Some(display) = displays
-        .iter()
-        .max_by(|a, b| {
-            let va = a.visible_bounds();
-            let vb = b.visible_bounds();
-            let oa = rect_overlap_area(
-                saved_rect,
-                (
-                    f32::from(va.origin.x),
-                    f32::from(va.origin.y),
-                    f32::from(va.size.width),
-                    f32::from(va.size.height),
-                ),
-            );
-            let ob = rect_overlap_area(
-                saved_rect,
-                (
-                    f32::from(vb.origin.x),
-                    f32::from(vb.origin.y),
-                    f32::from(vb.size.width),
-                    f32::from(vb.size.height),
-                ),
-            );
-            oa.total_cmp(&ob)
-        })
-        .filter(|d| {
-            let v = d.visible_bounds();
-            rect_overlap_area(
-                saved_rect,
-                (
-                    f32::from(v.origin.x),
-                    f32::from(v.origin.y),
-                    f32::from(v.size.width),
-                    f32::from(v.size.height),
-                ),
-            ) > 0.0
-        })
-        .cloned()
-    else {
+    let target_display = if let Some(ref want_uuid) = saved.display_uuid {
+        displays
+            .iter()
+            .find(|d| d.uuid().ok().map(|u| u.to_string()).as_deref() == Some(want_uuid.as_str()))
+            .cloned()
+    } else {
+        cx.primary_display()
+            .filter(|d| {
+                display_visible_rect(d.as_ref())
+                    .is_some_and(|r| rect_overlap_area(saved_rect, r) > 0.0)
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .max_by(|a, b| {
+                        let oa = display_visible_rect(a.as_ref())
+                            .map_or(0.0, |r| rect_overlap_area(saved_rect, r));
+                        let ob = display_visible_rect(b.as_ref())
+                            .map_or(0.0, |r| rect_overlap_area(saved_rect, r));
+                        oa.total_cmp(&ob)
+                    })
+                    .filter(|d| {
+                        display_visible_rect(d.as_ref())
+                            .is_some_and(|r| rect_overlap_area(saved_rect, r) > 0.0)
+                    })
+                    .cloned()
+            })
+    };
+    let Some(display) = target_display else {
         return default_main_window_bounds(cx);
     };
-    let vis = display.visible_bounds();
-    let (vx, vy, vw, vh) = (
-        f32::from(vis.origin.x),
-        f32::from(vis.origin.y),
-        f32::from(vis.size.width),
-        f32::from(vis.size.height),
-    );
-    if !vx.is_finite()
-        || !vy.is_finite()
-        || !vw.is_finite()
-        || !vh.is_finite()
-        || vw < 200.0
-        || vh < 200.0
-    {
+    let Some((vx, vy, vw, vh)) = display_visible_rect(display.as_ref()) else {
+        return default_main_window_bounds(cx);
+    };
+    if saved.display_uuid.is_some() && rect_overlap_area(saved_rect, (vx, vy, vw, vh)) <= 0.0 {
         return default_main_window_bounds(cx);
     }
+    let chrome_h = if cfg!(target_os = "macos") {
+        MACOS_TITLEBAR_CHROME_H
+    } else {
+        0.0
+    };
+    let max_content_h = (vh - chrome_h).max(MAIN_WINDOW_MIN_H).min(vh);
     let w = saved.width.max(MAIN_WINDOW_MIN_W).min(vw);
-    let h = saved.height.max(MAIN_WINDOW_MIN_H).min(vh);
+    let h = saved.height.max(MAIN_WINDOW_MIN_H).min(max_content_h);
+    let outer_h = (h + chrome_h).min(vh);
     let max_x = (vx + vw - w).max(vx);
-    let max_y = (vy + vh - h).max(vy);
+    let max_y = (vy + vh - outer_h).max(vy);
     let x = saved.x.clamp(vx, max_x);
     let y = saved.y.clamp(vy, max_y);
-    WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))
+    (
+        Some(display.id()),
+        WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h)))),
+    )
 }
 
-fn save_window_frame_atomic(data_dir: &Path, frame: PersistedWindowFrame) {
+fn save_window_frame_atomic(data_dir: &Path, frame: &PersistedWindowFrame) -> bool {
     if !frame.is_sane() {
-        return;
+        return false;
     }
-    let Ok(json) = serde_json::to_vec_pretty(&frame) else {
-        return;
+    let Ok(json) = serde_json::to_vec_pretty(frame) else {
+        return false;
     };
     if std::fs::create_dir_all(data_dir).is_err() {
-        return;
+        return false;
     }
+    let seq = WINDOW_FRAME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let final_path = data_dir.join(WINDOW_FRAME_FILE);
-    let tmp_path = data_dir.join(format!("{WINDOW_FRAME_FILE}.tmp.{}", std::process::id()));
+    let tmp_path = data_dir.join(format!(
+        "{WINDOW_FRAME_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
     let write_ok = std::fs::File::create(&tmp_path).and_then(|mut f| {
         f.write_all(&json)?;
         f.sync_all()
     });
     if write_ok.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
-        return;
+        return false;
     }
     #[cfg(unix)]
     {
@@ -189,7 +224,25 @@ fn save_window_frame_atomic(data_dir: &Path, frame: PersistedWindowFrame) {
         let _ = std::fs::remove_file(&final_path);
         if std::fs::rename(&tmp_path, &final_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
+            return false;
         }
+    }
+    true
+}
+
+fn persist_window_frame_if_changed(
+    data_dir: &Path,
+    frame: &PersistedWindowFrame,
+    last_saved: &Mutex<Option<PersistedWindowFrame>>,
+) {
+    let Ok(mut guard) = last_saved.lock() else {
+        return;
+    };
+    if guard.as_ref() == Some(frame) {
+        return;
+    }
+    if save_window_frame_atomic(data_dir, frame) {
+        *guard = Some(frame.clone());
     }
 }
 
@@ -814,7 +867,7 @@ fn main() {
         let activation_path = wait_activation_path.clone();
         let initial_url = open_url.clone();
         let frame_slot = Arc::clone(&first_frame_slot);
-        let initial_bounds = if persist_window_frame {
+        let (initial_display_id, initial_bounds) = if persist_window_frame {
             load_clamped_window_bounds(&frame_data_dir, cx)
         } else {
             default_main_window_bounds(cx)
@@ -823,6 +876,7 @@ fn main() {
 
         let open_task = gpui_kit::open_window(
             WindowOptions {
+                display_id: initial_display_id,
                 window_bounds: Some(initial_bounds),
                 window_min_size: Some(size(px(MAIN_WINDOW_MIN_W), px(MAIN_WINDOW_MIN_H))),
                 titlebar: Some(TitlebarOptions {
@@ -850,9 +904,9 @@ fn main() {
                     )
                 });
                 if persist_window_frame {
-                    let latest_frame = Arc::new(Mutex::new(PersistedWindowFrame::from_bounds(
-                        window.bounds(),
-                    )));
+                    let latest_frame = Arc::new(Mutex::new(
+                        PersistedWindowFrame::capture_windowed(window, cx),
+                    ));
                     let last_saved = Arc::new(Mutex::new(None::<PersistedWindowFrame>));
                     let save_seq = Arc::new(AtomicU64::new(0));
                     let dir_obs = frame_dir_for_win.clone();
@@ -861,10 +915,10 @@ fn main() {
                     let seq_obs = Arc::clone(&save_seq);
                     entity.update(cx, |_, cx| {
                         cx.observe_window_bounds(window, move |_, window, cx| {
-                            if let Some(frame) = PersistedWindowFrame::from_bounds(window.bounds())
+                            if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
                             {
                                 if let Ok(mut g) = latest_obs.lock() {
-                                    *g = Some(frame);
+                                    *g = Some(frame.clone());
                                 }
                                 let my_seq = seq_obs.fetch_add(1, Ordering::SeqCst) + 1;
                                 let dir_t = dir_obs.clone();
@@ -876,14 +930,7 @@ fn main() {
                                         if seq_t.load(Ordering::SeqCst) != my_seq {
                                             return;
                                         }
-                                        let already =
-                                            saved_t.lock().ok().and_then(|g| *g) == Some(frame);
-                                        if !already {
-                                            save_window_frame_atomic(&dir_t, frame);
-                                            if let Ok(mut g) = saved_t.lock() {
-                                                *g = Some(frame);
-                                            }
-                                        }
+                                        persist_window_frame_if_changed(&dir_t, &frame, &saved_t);
                                     })
                                     .detach();
                             }
@@ -892,30 +939,44 @@ fn main() {
                     });
                     let dir_close = frame_dir_for_win.clone();
                     let saved_close = Arc::clone(&last_saved);
-                    window.on_window_should_close(cx, move |window, _| {
-                        if let Some(frame) = PersistedWindowFrame::from_bounds(window.bounds()) {
-                            let already = saved_close.lock().ok().and_then(|g| *g) == Some(frame);
-                            if !already {
-                                save_window_frame_atomic(&dir_close, frame);
-                                if let Ok(mut g) = saved_close.lock() {
-                                    *g = Some(frame);
-                                }
-                            }
+                    let latest_close = Arc::clone(&latest_frame);
+                    let seq_close = Arc::clone(&save_seq);
+                    window.on_window_should_close(cx, move |window, cx| {
+                        seq_close.fetch_add(1, Ordering::SeqCst);
+                        let frame = PersistedWindowFrame::capture_windowed(window, cx)
+                            .or_else(|| latest_close.lock().ok().and_then(|g| g.clone()));
+                        if let Some(frame) = frame {
+                            persist_window_frame_if_changed(&dir_close, &frame, &saved_close);
                         }
                         true
                     });
+                    let latest_settled = Arc::clone(&latest_frame);
+                    window.on_next_frame(move |window, cx| {
+                        if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
+                            && let Ok(mut g) = latest_settled.lock()
+                        {
+                            *g = Some(frame);
+                        }
+                    });
+                    let dir_quit = frame_dir_for_win.clone();
+                    let latest_quit = Arc::clone(&latest_frame);
+                    let saved_quit = Arc::clone(&last_saved);
+                    let seq_quit = Arc::clone(&save_seq);
+                    cx.on_app_quit(move |_| {
+                        seq_quit.fetch_add(1, Ordering::SeqCst);
+                        if let Some(frame) = latest_quit.lock().ok().and_then(|g| g.clone()) {
+                            persist_window_frame_if_changed(&dir_quit, &frame, &saved_quit);
+                        }
+                        async {}
+                    })
+                    .detach();
                     let win_id = window.window_handle().window_id();
                     let dir_closed = frame_dir_for_win.clone();
                     cx.on_window_closed(move |_, closed_id| {
-                        if closed_id == win_id
-                            && let Some(frame) = latest_frame.lock().ok().and_then(|g| *g)
-                        {
-                            let already = last_saved.lock().ok().and_then(|g| *g) == Some(frame);
-                            if !already {
-                                save_window_frame_atomic(&dir_closed, frame);
-                                if let Ok(mut g) = last_saved.lock() {
-                                    *g = Some(frame);
-                                }
+                        if closed_id == win_id {
+                            save_seq.fetch_add(1, Ordering::SeqCst);
+                            if let Some(frame) = latest_frame.lock().ok().and_then(|g| g.clone()) {
+                                persist_window_frame_if_changed(&dir_closed, &frame, &last_saved);
                             }
                         }
                     })

@@ -10,8 +10,9 @@ extern crate gpui_kit as gpui;
 mod assets;
 mod widgets;
 pub use assets::{
-    BrandLogo, CROWN_13_BLOCKS, CloakAssets, brand_logo, lucide_icon, regents_crown_mark,
-    regents_crown_tile, settings_squircle_spec, squircle_icon, zk_api_circle_mark,
+    BrandLogo, CROWN_13_BLOCKS, CloakAssets, brand_logo, brand_logo_sized, lucide_icon,
+    regents_crown_mark, regents_crown_tile, settings_squircle_spec, squircle_icon,
+    zk_api_circle_mark,
 };
 pub use gpui_kit::assets::IconName as LucideIcon;
 pub use widgets::{

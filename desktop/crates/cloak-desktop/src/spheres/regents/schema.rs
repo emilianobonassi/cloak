@@ -1,5 +1,5 @@
 //! Declarative schema for the Regents Sphere:
-//! `All Apps` + 11 Regents slugs (`tauri.regents.today` -> `"Activity & Overview"`),
+//! `All Apps` + 10 Regents slugs (`"today"` / `"tauri.regents.today"` redirects to `"gallery"`),
 //! 13-block Crown logos, OAuth PKCE, Techtree, SIWA, Phone Companion, frozen `aztec-zktls`
 //! Revolut wire types & `AztecHandoffQRCodec`, and dev-only `/break-ui` fixtures.
 

@@ -34,11 +34,22 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PrivateFundsQrSlot {
     card_key: String,
     payload: String,
+    rail: PrivateFundsRailId,
+    ui_generation: u64,
+    service_generation: u64,
+    policy_epoch: u64,
     matrix: Option<Arc<QrMatrix>>,
+}
+
+fn qr_display_blocked(st: &PrivateFundsUiState, sess: &AppSession) -> bool {
+    sess.locked
+        || st.privacy_shield_hidden
+        || sess.offline_session_enforced
+        || sess.security_profile == SecurityProfile::LocalOnly
 }
 
 #[derive(Default)]
@@ -107,36 +118,93 @@ fn rail_stack(
 }
 
 impl WorkspaceWindow {
+    /// Evicts any cached Private Funds receive QR matrix for this window immediately on lock,
+    /// teardown, privacy shield toggle, or leaving Private Funds.
+    pub(crate) fn evict_private_funds_qr_slot(&self, cx: &mut App) {
+        let has_slot = cx
+            .try_global::<PrivateFundsQrGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .is_some_and(Option::is_some);
+        if has_slot {
+            *cx.default_global::<PrivateFundsQrGlobal>()
+                .0
+                .entry_mut(&self.window_id) = None;
+        }
+    }
+
     /// Renders a toggleable receive/deposit QR card backed strictly by a pre-encoded `Arc<QrMatrix>`
-    /// cached on user click (zero per-render QR encoding).
+    /// cached on user click (zero per-render QR encoding) and evicted on rail/generation/posture changes.
     fn render_receive_qr_row(
         &self,
         key: &'static str,
         title: impl Into<SharedString>,
         payload: &str,
+        st: &PrivateFundsUiState,
+        sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cached = cx
-            .try_global::<PrivateFundsQrGlobal>()
-            .and_then(|g| g.0.windows.get(&self.window_id))
-            .and_then(|opt| opt.as_ref())
-            .filter(|slot| slot.card_key == key && slot.payload == payload)
-            .map(|slot| slot.matrix.clone());
+        let blocked = qr_display_blocked(st, sess);
+        let masked_display = if st.privacy_shield_hidden || sess.locked {
+            mask_if_shielded(payload, true)
+        } else {
+            payload.to_owned()
+        };
+        let rail = st.active_rail;
+        let ui_gen = st.ui_generation;
+        let svc_gen = sess.service_generation;
+        let policy_epoch = sess.policy_epoch;
+        let cached = if blocked {
+            None
+        } else {
+            cx.try_global::<PrivateFundsQrGlobal>()
+                .and_then(|g| g.0.windows.get(&self.window_id))
+                .and_then(|opt| opt.as_ref())
+                .filter(|slot| {
+                    slot.card_key == key
+                        && slot.payload == payload
+                        && slot.rail == rail
+                        && slot.ui_generation == ui_gen
+                        && slot.service_generation == svc_gen
+                        && slot.policy_epoch == policy_epoch
+                })
+                .map(|slot| slot.matrix.clone())
+        };
         let is_open = cached.is_some();
         let payload_owned = payload.to_owned();
         let copy_payload = payload.to_owned();
         let win_hook = self.window_id.clone();
-        let toggle = act_btn(
+        let toggle = btn(
             format!("pf-qr-toggle-{key}"),
             pick(is_open, "Hide QR", "Show Receive QR"),
             Btn::Ghost,
+            blocked,
             cx.listener(move |this, _, _, cx| {
                 let win_id = this.window_id.clone();
+                let live_sess = this.session.read(cx).clone();
+                let (live_rail, live_ui_gen, shielded) = with_window_state(cx, &win_id, |s| {
+                    (s.active_rail, s.ui_generation, s.privacy_shield_hidden)
+                });
+                if live_sess.locked
+                    || shielded
+                    || live_sess.offline_session_enforced
+                    || live_sess.security_profile == SecurityProfile::LocalOnly
+                {
+                    this.evict_private_funds_qr_slot(cx);
+                    cx.notify();
+                    return;
+                }
                 let already = cx
                     .try_global::<PrivateFundsQrGlobal>()
                     .and_then(|g| g.0.windows.get(&win_id))
                     .and_then(|opt| opt.as_ref())
-                    .is_some_and(|slot| slot.card_key == key && slot.payload == payload_owned);
+                    .is_some_and(|slot| {
+                        slot.card_key == key
+                            && slot.payload == payload_owned
+                            && slot.rail == live_rail
+                            && slot.ui_generation == live_ui_gen
+                            && slot.service_generation == live_sess.service_generation
+                            && slot.policy_epoch == live_sess.policy_epoch
+                    });
                 let slot = cx
                     .default_global::<PrivateFundsQrGlobal>()
                     .0
@@ -148,6 +216,10 @@ impl WorkspaceWindow {
                     *slot = Some(PrivateFundsQrSlot {
                         card_key: key.to_owned(),
                         payload: payload_owned.clone(),
+                        rail: live_rail,
+                        ui_generation: live_ui_gen,
+                        service_generation: live_sess.service_generation,
+                        policy_epoch: live_sess.policy_epoch,
                         matrix,
                     });
                 }
@@ -165,15 +237,29 @@ impl WorkspaceWindow {
             .child(selectable_row(
                 format!("pf-qr-addr-{key}"),
                 title,
-                payload.to_owned(),
+                masked_display,
                 true,
                 btn_pair(
-                    act_btn(
+                    btn(
                         format!("pf-qr-copy-{key}"),
                         "Copy",
                         Btn::Ghost,
-                        cx.listener(move |_, _, _, cx| {
+                        blocked,
+                        cx.listener(move |this, _, _, cx| {
+                            let live_sess = this.session.read(cx).clone();
+                            let shielded =
+                                with_window_state(cx, &this.window_id, |s| s.privacy_shield_hidden);
+                            if live_sess.locked
+                                || shielded
+                                || live_sess.offline_session_enforced
+                                || live_sess.security_profile == SecurityProfile::LocalOnly
+                            {
+                                return;
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                            let _ = this
+                                .service
+                                .set_owned_clipboard_secret(Some(copy_payload.clone()));
                         }),
                     ),
                     toggle,
@@ -207,16 +293,30 @@ impl WorkspaceWindow {
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let stale_qr = cx
+            .try_global::<PrivateFundsQrGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|slot| {
+                qr_display_blocked(st, sess)
+                    || slot.rail != st.active_rail
+                    || slot.ui_generation != st.ui_generation
+                    || slot.service_generation != sess.service_generation
+                    || slot.policy_epoch != sess.policy_epoch
+            });
+        if stale_qr {
+            self.evict_private_funds_qr_slot(cx);
+        }
         use PrivateFundsRailId as R;
         match st.active_rail {
             R::Overview => self.panel_overview(st, sess, funds, cx).into_any_element(),
-            R::PrivacyPoolsV2 => self.panel_ppv2(st, p, cx).into_any_element(),
+            R::PrivacyPoolsV2 => self.panel_ppv2(st, sess, p, cx).into_any_element(),
             R::Railgun => self.panel_railgun(st, sess, p, cx).into_any_element(),
             R::Zcash => self.panel_zcash(st, p, cx).into_any_element(),
             R::PqaiEthereum => self.panel_pqai(st, cx).into_any_element(),
             R::Tacit => self.panel_tacit(st, sess, p, cx).into_any_element(),
-            R::Seal => self.panel_seal(st, p, cx).into_any_element(),
-            R::Aztec => self.panel_aztec(st, p, cx).into_any_element(),
+            R::Seal => self.panel_seal(st, sess, p, cx).into_any_element(),
+            R::Aztec => self.panel_aztec(st, sess, p, cx).into_any_element(),
             R::Zama => self.panel_zama(st, p, cx).into_any_element(),
             R::Monerium => self.panel_monerium(st, p, cx).into_any_element(),
             R::GnosisVpn => self.panel_gnosis_vpn(st, sess, p, cx).into_any_element(),
@@ -469,6 +569,8 @@ impl WorkspaceWindow {
                 "overview-receive",
                 "Observed Receive Address QR",
                 first_pos.account_id.trim(),
+                st,
+                sess,
                 cx,
             ));
         }
@@ -558,6 +660,7 @@ impl WorkspaceWindow {
     fn panel_ppv2(
         &self,
         st: &PrivateFundsUiState,
+        sess: &AppSession,
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -680,6 +783,8 @@ impl WorkspaceWindow {
                 "ppv2-target",
                 format!("Target Address QR ({chain})"),
                 valid_addr,
+                st,
+                sess,
                 cx,
             ));
         }
@@ -1121,6 +1226,7 @@ impl WorkspaceWindow {
     fn panel_seal(
         &self,
         st: &PrivateFundsUiState,
+        sess: &AppSession,
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1192,6 +1298,8 @@ impl WorkspaceWindow {
                     "seal-sepolia-pool",
                     "Sepolia Pool Deposit Address QR",
                     SEPOLIA_POOL,
+                    st,
+                    sess,
                     cx,
                 ),
                 selectable_row(
@@ -1267,6 +1375,7 @@ impl WorkspaceWindow {
     fn panel_aztec(
         &self,
         st: &PrivateFundsUiState,
+        sess: &AppSession,
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1361,6 +1470,8 @@ impl WorkspaceWindow {
                 "aztec-handoff",
                 "Signed Aztec Revolut Handoff QR",
                 qr_payload,
+                st,
+                sess,
                 cx,
             ));
         }
