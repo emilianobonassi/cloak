@@ -841,11 +841,50 @@ pub async fn handle_mcp_jsonrpc_scoped(
                 Ok(Some(mut data)) => {
                     let mut redacted = 0usize;
                     if redact_secrets_on_response {
-                        let raw = serde_json::to_vec(&data).unwrap_or_default();
-                        let (clean, n) = cloak_core::redact_remote_mcp_json_secrets(&raw);
-                        if n > 0 && let Ok(v) = serde_json::from_slice::<Value>(&clean) {
-                            data = v;
-                            redacted = n;
+                        let Ok(raw) = serde_json::to_vec(&data) else {
+                            return (
+                                rpc_err(
+                                    id,
+                                    -32003,
+                                    "Blocked Remote MCP response: payload serialization failed before redaction.",
+                                    Some(json!({"code": "remote_mcp_redaction_failed"})),
+                                ),
+                                0,
+                            );
+                        };
+                        match cloak_core::redact_remote_mcp_json_secrets_strict(&raw) {
+                            Ok((clean, n)) => {
+                                if n > 0 {
+                                    match serde_json::from_slice::<Value>(&clean) {
+                                        Ok(v) => {
+                                            data = v;
+                                            redacted = n;
+                                        }
+                                        Err(_) => {
+                                            return (
+                                                rpc_err(
+                                                    id,
+                                                    -32003,
+                                                    "Blocked Remote MCP response: redacted payload could not be verified.",
+                                                    Some(json!({"code": "remote_mcp_redaction_failed"})),
+                                                ),
+                                                0,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                return (
+                                    rpc_err(
+                                        id,
+                                        -32003,
+                                        msg,
+                                        Some(json!({"code": "remote_mcp_redaction_failed"})),
+                                    ),
+                                    0,
+                                );
+                            }
                         }
                     }
                     let text = serde_json::to_string_pretty(&data).unwrap_or_default();

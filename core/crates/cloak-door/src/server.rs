@@ -1537,7 +1537,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         Ok(mut g) => g.touch_redaction_map(&session_key).clone(),
         Err(e) => return e.into_http_response(anthropic),
     };
-    let policy_in = shield_policy.clone();
+    let mut policy_in = shield_policy.clone();
+    if route == DoorRoute::Local {
+        policy_in.neural_pii = false;
+    }
     let protect_res = tokio::task::spawn_blocking(move || {
         let mut map = map_in;
         let res = PrivacyShield::protect_request_json_with_neural(&shield_input, &mut map, &policy_in, neural.as_deref());

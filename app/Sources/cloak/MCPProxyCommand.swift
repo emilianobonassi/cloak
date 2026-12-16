@@ -2,6 +2,7 @@ import ArgumentParser
 import CloakDoor
 import Darwin
 import Foundation
+import Synchronization
 
 /// `cloak mcp-proxy`: Localhost stdio MCP Privacy Firewall (`stdout` carries JSON-RPC 2.0 only; diagnostics go to `stderr`).
 struct MCPProxyCommand: ParsableCommand {
@@ -68,6 +69,7 @@ struct MCPProxyCommand: ParsableCommand {
         }
 
         let stdoutLock = NSLock()
+        let childExited = Mutex<Bool>(false)
         let writeLine: @Sendable (FileHandle, Data, Bool) -> Void = { handle, line, lock in
             if lock { stdoutLock.lock() }
             defer { if lock { stdoutLock.unlock() } }
@@ -75,61 +77,75 @@ struct MCPProxyCommand: ParsableCommand {
             try? handle.write(contentsOf: packet)
         }
 
-        let group = DispatchGroup()
-        group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { try? childIn.fileHandleForWriting.close(); group.leave() }
-            Self.pumpLines(from: FileHandle.standardInput, maxBytes: policy.maxMessageBytes) { line in
-                switch engine.inspectClientMessage(line) {
-                case .forward(let payload, let audit):
-                    if let audit { logger?.append(audit) }
-                    writeLine(childIn.fileHandleForWriting, payload, false)
-                case .blockWithResponse(let errResp, let audit):
-                    logger?.append(audit); fputs("cloak mcp-proxy: blocked \(audit.verdict) on \(audit.toolName ?? audit.method)\n", stderr)
-                    writeLine(FileHandle.standardOutput, errResp, true)
-                case .drop(let audit):
-                    logger?.append(audit); fputs("cloak mcp-proxy: dropped \(audit.verdict) on \(audit.toolName ?? audit.method)\n", stderr)
+            defer { try? childIn.fileHandleForWriting.close() }
+            MCPFirewallEngine.pumpBoundedLines(
+                from: FileHandle.standardInput,
+                maxBytes: policy.maxMessageBytes,
+                shouldStop: { childExited.withLock { $0 } },
+                onLine: { line in
+                    guard !childExited.withLock({ $0 }) else { return }
+                    switch engine.inspectClientMessage(line) {
+                    case .forward(let payload, let audit):
+                        if let audit { logger?.append(audit) }
+                        writeLine(childIn.fileHandleForWriting, payload, false)
+                    case .blockWithResponse(let errResp, let audit):
+                        logger?.append(audit)
+                        let target = audit.toolName ?? audit.method
+                        fputs("cloak mcp-proxy: blocked \(audit.verdict) on \(target)\n", stderr)
+                        writeLine(FileHandle.standardOutput, errResp, true)
+                    case .drop(let audit):
+                        logger?.append(audit)
+                        let target = audit.toolName ?? audit.method
+                        fputs("cloak mcp-proxy: dropped \(audit.verdict) on \(target)\n", stderr)
+                    }
+                },
+                onOversized: {
+                    if case .drop(let audit) = engine.dropOversized(direction: "request") {
+                        logger?.append(audit)
+                    }
+                    fputs("cloak mcp-proxy: dropped oversized request (> \(policy.maxMessageBytes) bytes)\n", stderr)
                 }
-            }
+            )
         }
-        group.enter()
+        let stdoutGroup = DispatchGroup()
+        stdoutGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            Self.pumpLines(from: childOut.fileHandleForReading, maxBytes: policy.maxMessageBytes) { line in
-                switch engine.inspectServerMessage(line) {
-                case .forward(let payload, let audit):
-                    if let audit { logger?.append(audit); fputs("cloak mcp-proxy: \(audit.verdict) (\(audit.redactionCount) redactions)\n", stderr) }
-                    writeLine(FileHandle.standardOutput, payload, true)
-                case .blockWithResponse(let errResp, let audit):
-                    logger?.append(audit); fputs("cloak mcp-proxy: blocked response \(audit.verdict)\n", stderr)
-                    writeLine(FileHandle.standardOutput, errResp, true)
-                case .drop(let audit): logger?.append(audit)
+            defer { stdoutGroup.leave() }
+            MCPFirewallEngine.pumpBoundedLines(
+                from: childOut.fileHandleForReading,
+                maxBytes: policy.maxMessageBytes,
+                onLine: { line in
+                    switch engine.inspectServerMessage(line) {
+                    case .forward(let payload, let audit):
+                        if let audit {
+                            logger?.append(audit)
+                            fputs("cloak mcp-proxy: \(audit.verdict) (\(audit.redactionCount) redactions)\n", stderr)
+                        }
+                        writeLine(FileHandle.standardOutput, payload, true)
+                    case .blockWithResponse(let errResp, let audit):
+                        logger?.append(audit)
+                        fputs("cloak mcp-proxy: blocked response \(audit.verdict)\n", stderr)
+                        writeLine(FileHandle.standardOutput, errResp, true)
+                    case .drop(let audit): logger?.append(audit)
+                    }
+                },
+                onOversized: {
+                    if case .drop(let audit) = engine.dropOversized(direction: "response") {
+                        logger?.append(audit)
+                    }
+                    fputs("cloak mcp-proxy: dropped oversized response (> \(policy.maxMessageBytes) bytes)\n", stderr)
                 }
-            }
+            )
         }
-        child.waitUntilExit(); group.wait()
+        child.waitUntilExit()
+        childExited.withLock { $0 = true }
+        // Wait only for the child's stdout pump (closes promptly on child exit) so an open stdin never deadlocks exit.
+        stdoutGroup.wait()
         if child.terminationStatus != 0 { throw ExitCode(child.terminationStatus) }
     }
 
     private func parseList(_ values: [String]) -> [String] {
         values.flatMap { $0.split(separator: ",").map(String.init) }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    }
-
-    private static func pumpLines(from handle: FileHandle, maxBytes: Int, onLine: (Data) -> Void) {
-        var buffer = Data()
-        while let chunk = (try? handle.read(upToCount: 64 * 1024)), !chunk.isEmpty {
-            buffer.append(chunk)
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                var slice = buffer[..<nl]
-                if slice.last == 0x0D { slice = slice.dropLast() }
-                let line = Data(slice); buffer.removeSubrange(...nl)
-                if !line.isEmpty { onLine(line) }
-            }
-            if buffer.count > maxBytes + 1024 { buffer.removeAll(keepingCapacity: false) }
-        }
-        if !buffer.isEmpty {
-            let trimmed = buffer.last == 0x0D ? Data(buffer.dropLast()) : buffer
-            if !trimmed.isEmpty { onLine(trimmed) }
-        }
     }
 }

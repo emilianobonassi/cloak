@@ -1107,7 +1107,7 @@ impl CloakRuntime {
         let detected = LocalToolDetector::detect_installed(&self.home_dir, &base_url, &openai_base_url, None, true).into_iter().find(|t| t.id == spec.id)
             .unwrap_or_else(|| DetectedCodingTool { id: spec.id.into(), name: spec.name.into(), path: spec.binaries.first().copied().unwrap_or(spec.id).into(), wired: false, wsl: false });
         let one_time_api_key = generate_app_api_key();
-        let record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
+        let mut record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
         let prime_profile = (spec.id == "prime-agent").then(|| self.current_prime_model_profile(&self.door_state.config()));
@@ -1116,6 +1116,9 @@ impl CloakRuntime {
         let linked = self.tool_app_links.lock().ok().and_then(|m| m.get(spec.id).copied());
         let old_ids: Vec<Uuid> = {
             let mut g = lock_state(&self.persisted_apps)?;
+            if let Some(prev) = g.iter().find(|r| Some(r.id) == linked || r.name == spec.name) {
+                record.policy = prev.policy.clone();
+            }
             let mut old: Vec<Uuid> = g.iter().filter(|r| r.name == spec.name || Some(r.id) == linked).map(|r| r.id).collect();
             for a in self.door_state.list_apps() { if a.name == spec.name && !old.contains(&a.id) { old.push(a.id); } }
             let mut next = g.clone();
@@ -1173,24 +1176,59 @@ impl CloakRuntime {
     pub fn wire_hermes_privacy_internal(&self, options: cloak_core::HermesWireOptions) -> Result<cloak_core::HermesWireOutcome, AppError> {
         let port = self.door_port();
         let (base_url, openai_base_url, mcp_url) = (format!("http://127.0.0.1:{port}"), format!("http://127.0.0.1:{port}/v1"), format!("http://127.0.0.1:{port}/v1/context/mcp"));
-        let existing_key = cloak_core::wired_hermes_api_key(&self.home_dir).filter(|k| self.door_state.list_apps().iter().any(|a| a.name == "Hermes") && !k.is_empty());
+        let existing_key = cloak_core::wired_hermes_api_key_for_profile(options.profile_name.as_deref(), &self.home_dir)
+            .or_else(|| cloak_core::wired_hermes_api_key(&self.home_dir))
+            .filter(|k| {
+                !k.is_empty()
+                    && self
+                        .persisted_apps
+                        .lock()
+                        .ok()
+                        .is_some_and(|apps| apps.iter().any(|r| r.name == "Hermes" && r.matches_key(k)))
+            });
         let api_key = match existing_key {
             Some(k) => k,
             None => {
+                let prev_policy = self
+                    .persisted_apps
+                    .lock()
+                    .ok()
+                    .and_then(|apps| apps.iter().find(|r| r.name == "Hermes").map(|r| r.policy.clone()));
                 let _ = self.remove_apps_matching_tool("hermes", "Hermes")?;
                 let created = self.create_connected_app_internal("Hermes".into())?;
-                if let Ok(id) = Uuid::parse_str(&created.app.id) && let Ok(mut links) = self.tool_app_links.lock() { links.insert("hermes".into(), id); }
+                if let Ok(id) = Uuid::parse_str(&created.app.id) {
+                    if let Some(policy) = prev_policy {
+                        let _ = self.update_app_policy(id, |p| *p = policy);
+                    }
+                    if let Ok(mut links) = self.tool_app_links.lock() {
+                        links.insert("hermes".into(), id);
+                    }
+                }
                 created.one_time_api_key
             }
         };
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
-        cloak_core::wire_hermes(&options, &base_url, &openai_base_url, &mcp_url, &api_key, &self.home_dir, Some(&self.backups_dir()), cloak_core::TargetShell::current(), active_spec.as_ref())
-            .map_err(logged("apps", AppError::AgentWire))
+        let out = cloak_core::wire_hermes(
+            &options,
+            &base_url,
+            &openai_base_url,
+            &mcp_url,
+            &api_key,
+            &self.home_dir,
+            Some(&self.backups_dir()),
+            cloak_core::TargetShell::current(),
+            active_spec.as_ref(),
+        )
+        .map_err(logged("apps", AppError::AgentWire))?;
+        self.emit_apps_changed();
+        Ok(out)
     }
     pub fn unwire_hermes_privacy_internal(&self, profile_name: Option<String>) -> Result<bool, AppError> {
         let restored = cloak_core::unwire_hermes(profile_name.as_deref(), &self.home_dir, Some(&self.backups_dir())).map_err(logged("apps", AppError::AgentWire))?;
-        let removed = self.remove_apps_matching_tool("hermes", "Hermes")?;
+        let still_wired_elsewhere = cloak_core::wired_hermes_api_key(&self.home_dir).is_some();
+        let removed = if still_wired_elsewhere { false } else { self.remove_apps_matching_tool("hermes", "Hermes")? };
+        self.emit_apps_changed();
         Ok(restored || removed)
     }
     pub fn audit_hermes_cloud_migration_internal(&self, profile_name: Option<String>) -> cloak_core::HermesCloudAuditReport {
@@ -1854,12 +1892,17 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
 tauri_rt_cmd!(get_neural_pii_status() -> NeuralPiiStatusSnapshot, |rt| Ok(rt.neural_pii.snapshot()));
 tauri_emit_cmd!(download_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
     require_clearnet_session(&rt.door_state.config(), "Smart masking model download")?;
-    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
-    rt.neural_pii.download_and_load().await.map_err(AppError::Model)
+    let snap = rt.neural_pii.download_and_load().await.map_err(AppError::Model)?;
+    if matches!(snap.status, cloak_core::NeuralPiiStatus::Ready) {
+        update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
+    }
+    Ok(snap)
 });
-tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |_app, rt| {
-    rt.update_and_save_cfg(|cfg| cfg.neural_pii = false)?;
-    let _ = rt.neural_pii.remove_model();
+tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
+    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = false)?;
+    if let cloak_core::NeuralPiiStatus::Failed { message } = rt.neural_pii.remove_model() {
+        return Err(AppError::Model(message));
+    }
     Ok(rt.neural_pii.snapshot())
 });
 tauri_emit_cmd!(update_spend_policy(patch: SpendPolicyPatch) -> AppStateSnapshot, |_app, rt| {
@@ -2135,16 +2178,35 @@ rt_cmds! { async
         if cfg.door_paused || app_uuid.is_some_and(|id| rt.door_state.list_apps().iter().any(|a| a.id == id && a.policy.is_paused)) {
             return Ok(DoorConnectionCheck { ok: false, status_code: 503, latency_ms: 0, model_count: 0, summary: "Paused · requests blocked".into() });
         }
-        let wired_key = if let Some(tid) = tool_id.filter(|s| !s.trim().is_empty()) {
+        let tool_id_clean = tool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let wired_key = if let Some(tid) = tool_id_clean.clone() {
             let home = rt.home_dir.clone();
-            tokio::task::spawn_blocking(move || AgentAutoWirer::wired_api_key(&tid, &home)).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                if tid == "hermes" { cloak_core::wired_hermes_api_key(&home) } else { AgentAutoWirer::wired_api_key(&tid, &home) }
+            }).await.ok().flatten()
         } else { None };
+        if tool_id_clean.is_some() && wired_key.is_none() {
+            return Ok(DoorConnectionCheck {
+                ok: false,
+                status_code: 401,
+                latency_ms: 0,
+                model_count: 0,
+                summary: "Key missing in tool config · click Reconnect".into(),
+            });
+        }
         let live = verify_door_connection(port, wired_key.as_deref()).await;
         if !live.ok { return Ok(live); }
         let fw = &cfg.firewall_snapshot;
         let shield = if fw.block_secrets && fw.mask_entities { "Firewall on" } else if fw.block_secrets { "Secrets blocked" } else { "Firewall custom" };
         let models = if live.model_count > 0 { format!(" · {} models", live.model_count) } else { String::new() };
-        Ok(DoorConnectionCheck { ok: true, status_code: live.status_code, latency_ms: live.latency_ms, model_count: live.model_count, summary: format!("Working · {}ms{models} · {shield}", live.latency_ms) })
+        let label = if wired_key.is_some() { "Working" } else { "Reachable (key stored in app)" };
+        Ok(DoorConnectionCheck {
+            ok: true,
+            status_code: live.status_code,
+            latency_ms: live.latency_ms,
+            model_count: live.model_count,
+            summary: format!("{label} · {}ms{models} · {shield}", live.latency_ms),
+        })
     };
 }
 

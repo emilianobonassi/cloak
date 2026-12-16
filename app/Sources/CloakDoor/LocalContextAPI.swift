@@ -465,8 +465,22 @@ enum LocalContextAPI {
             case .success(let payload):
                 var text = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 if let remoteLease {
-                    if let scrubbed = try? CloakFFI.scrubAndRecordHermesRemoteMCP(dataDir: remoteLease.dataDir, leaseID: remoteLease.leaseID, jsonUTF8: text) {
+                    do {
+                        let scrubbed = try CloakFFI.scrubAndRecordHermesRemoteMCP(
+                            dataDir: remoteLease.dataDir,
+                            leaseID: remoteLease.leaseID,
+                            jsonUTF8: text
+                        )
+                        if let blockReason = scrubbedRemoteMCPBlockReason(scrubbed.jsonUTF8) {
+                            return mcpError(id: id, code: -32003, message: blockReason)
+                        }
                         text = scrubbed.jsonUTF8
+                    } catch {
+                        return mcpError(
+                            id: id,
+                            code: -32003,
+                            message: "Blocked Remote MCP response: secret redaction failed closed."
+                        )
                     }
                     return mcpResult(id: id, result: ["content": [["type": "text", "text": text]], "isError": false])
                 }
@@ -478,6 +492,18 @@ enum LocalContextAPI {
         default:
             return mcpError(id: id, code: -32601, message: "Unsupported MCP method: \(method)")
         }
+    }
+
+    static func scrubbedRemoteMCPBlockReason(_ jsonUTF8: String) -> String? {
+        guard let data = jsonUTF8.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return "Blocked Remote MCP response: redacted payload could not be verified."
+        }
+        if let obj = parsed as? [String: Any],
+           (obj["error"] as? String) == "remote_mcp_redaction_failed" {
+            return "Blocked Remote MCP response: unredactable secret pattern detected."
+        }
+        return nil
     }
 
     private static func mcpTool(_ name: String, _ desc: String, required: [String] = [], props: [String: Any] = [:]) -> [String: Any] {

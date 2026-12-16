@@ -12,8 +12,8 @@ struct Cloak: ParsableCommand {
         abstract: "Control Cloak.",
         subcommands: [
             StatusCommand.self, Start.self, Pause.self, Resume.self, Stop.self, Verify.self, Doctor.self,
-            VerifyRelease.self, CryptoStatus.self, ScrubCommand.self, MCPProxyCommand.self, TaskmarketCLI.self,
-            RecordCommand.self,
+            VerifyRelease.self, CryptoStatus.self, ScrubCommand.self, MCPProxyCommand.self, MCPBridgeCommand.self,
+            TaskmarketCLI.self, RecordCommand.self,
         ])
 }
 

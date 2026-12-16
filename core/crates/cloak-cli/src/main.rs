@@ -210,6 +210,9 @@ struct McpBridgeArgs {
     #[arg(long)] task: Option<String>,
     /// Optional TaskGrant ID forwarded as X-Cloak-Grant-Id.
     #[arg(long)] grant: Option<String>,
+    /// Optional path to Cloak config.json used to enforce SecurityProfile and Offline Session on remote URLs.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Explicitly allow forwarding to a non-loopback HTTPS URL (e.g., Tailscale Serve).
     #[arg(long)] allow_remote_url: bool,
 }
@@ -736,8 +739,18 @@ fn run_serve(args: ServeArgs) -> CliRes {
         Err(_) => local,
     };
     let data_dir = storage::default_data_dir();
+    let neural_enabled = cfg.neural_pii;
     let state = DoorState::new(cfg, SpendLedger::open_live(Some(data_dir.join("spend-ledger.json")), 200), upstream)
         .with_apps_path(data_dir.join("connected-apps.json"));
+    let neural_mgr = Arc::new(cloak_core::NeuralPiiManager::new(
+        data_dir.join("models").join("newmean-pii"),
+    ));
+    if neural_enabled && neural_mgr.is_installed_on_disk() {
+        let _ = neural_mgr.refresh_install_state(true);
+    }
+    state.set_neural_pii(
+        Arc::new(CliAutoReloadNeuralPii(neural_mgr)) as Arc<dyn cloak_core::NeuralSpanDetector>,
+    );
     let created = state.create_app("Cloak CLI Session");
 
     rt.block_on(async move {
@@ -957,16 +970,113 @@ fn run_mcp_proxy(args: McpProxyArgs) -> CliRes {
     })
 }
 
+struct CliAutoReloadNeuralPii(Arc<cloak_core::NeuralPiiManager>);
+
+impl CliAutoReloadNeuralPii {
+    fn ensure_loaded(&self) {
+        if matches!(self.0.status(), cloak_core::NeuralPiiStatus::Installed) {
+            let _ = self.0.refresh_install_state(true);
+        }
+    }
+}
+
+impl cloak_core::NeuralSpanDetector for CliAutoReloadNeuralPii {
+    fn check_ready(&self) -> Result<(), cloak_core::NeuralDetectionError> {
+        self.ensure_loaded();
+        cloak_core::NeuralSpanDetector::check_ready(self.0.as_ref())
+    }
+
+    fn detect_spans(
+        &self,
+        text: &str,
+    ) -> Result<Vec<cloak_core::NeuralSpan>, cloak_core::NeuralDetectionError> {
+        self.ensure_loaded();
+        cloak_core::NeuralSpanDetector::detect_spans(self.0.as_ref(), text)
+    }
+}
+
+fn check_mcp_bridge_target_policy(
+    url: &str,
+    allow_remote_url: bool,
+    config_path: Option<&Path>,
+) -> Result<bool, String> {
+    let trimmed = url.trim();
+    let is_loopback = cloak_core::remote_mcp::is_loopback_http_url(trimmed);
+    if is_loopback {
+        return Ok(true);
+    }
+    if !allow_remote_url {
+        return Err(format!(
+            "cloak mcp-bridge: refusing non-loopback MCP URL '{trimmed}' without --allow-remote-url."
+        ));
+    }
+    if !cloak_core::remote_mcp::is_https_url(trimmed) {
+        return Err(format!(
+            "cloak mcp-bridge: refusing non-HTTPS remote MCP URL '{trimmed}'; remote targets require https://."
+        ));
+    }
+    let cfg = CloakConfig::load_or_default(
+        &config_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(CloakConfig::default_path),
+    );
+    if cfg.offline_session_enforced {
+        return Err(
+            "cloak mcp-bridge: Offline Session is active — remote MCP forwarding is blocked."
+                .into(),
+        );
+    }
+    if cfg.security_profile() != SecurityProfile::PrivateCloud {
+        return Err(format!(
+            "cloak mcp-bridge: remote MCP forwarding requires PrivateCloud (All modes); blocked under {}.",
+            cfg.security_profile().as_str()
+        ));
+    }
+    Ok(false)
+}
+
 fn run_mcp_bridge(args: McpBridgeArgs) -> CliRes {
-    let home = storage::user_home_dir().ok_or_else(|| CliErr::fail("cloak mcp-bridge: could not determine home directory"))?;
-    let url = args.url.unwrap_or_else(|| format!("http://127.0.0.1:{}/v1/context/mcp", args.port));
-    let token = args.api_key
-        .or_else(|| args.api_key_env.as_deref().and_then(|k| std::env::var(k).ok()))
+    let home = storage::user_home_dir()
+        .ok_or_else(|| CliErr::fail("cloak mcp-bridge: could not determine home directory"))?;
+    let url = args
+        .url
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/v1/context/mcp", args.port));
+    let is_loopback =
+        check_mcp_bridge_target_policy(&url, args.allow_remote_url, args.config.as_deref())
+            .map_err(CliErr::fail)?;
+    let token = args
+        .api_key
+        .or_else(|| {
+            args.api_key_env
+                .as_deref()
+                .and_then(|k| std::env::var(k).ok())
+        })
         .or_else(|| std::env::var("CLOAK_API_KEY").ok())
-        .or_else(|| args.app.as_deref().and_then(|id| AgentAutoWirer::wired_api_key(id, &home)))
+        .or_else(|| {
+            is_loopback
+                .then(|| {
+                    args.app
+                        .as_deref()
+                        .and_then(|id| AgentAutoWirer::wired_api_key(id, &home))
+                })
+                .flatten()
+        })
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| CliErr::fail("cloak mcp-bridge: no Cloak API key found. Wire the agent with `cloak agents wire <tool>` or set CLOAK_API_KEY."))?;
+        .ok_or_else(|| {
+            if is_loopback {
+                CliErr::fail(concat!(
+                    "cloak mcp-bridge: no Cloak API key found. ",
+                    "Wire the agent with `cloak agents wire <tool>` or set CLOAK_API_KEY."
+                ))
+            } else {
+                CliErr::fail(concat!(
+                    "cloak mcp-bridge: remote MCP URLs require an explicit remote lease token ",
+                    "via --api-key-env, CLOAK_API_KEY, or --api-key ",
+                    "(local app keys are never forwarded off-device)."
+                ))
+            }
+        })?;
     let task_id = args.task.or_else(|| std::env::var("CLOAK_TASK_ID").ok());
     let grant_id = args.grant.or_else(|| std::env::var("CLOAK_GRANT_ID").ok());
     let rt = new_current_thread_rt("cloak mcp-bridge: runtime")?;
@@ -1030,6 +1140,7 @@ fn run_agents(action: AgentsAction, json: bool) -> CliRes {
                 name: LocalToolDetector::spec_by_id(&tool_id).map(|s| s.name.to_string()).unwrap_or_else(|| tool_id.clone()),
                 path: tool_id, wired: false, wsl: false,
             };
+            let generated_key = api_key.is_none();
             let key = api_key.unwrap_or_else(generate_app_api_key);
             register_wired_app_key(&storage::default_data_dir(), &tool.name, &key).ctx("cloak agents wire")?;
             let prime_profile = (tool.id == "prime-agent").then(|| {
@@ -1044,6 +1155,16 @@ fn run_agents(action: AgentsAction, json: bool) -> CliRes {
             Ok(emit_json_or(json, &out, |o| {
                 println!("Wired {} ({})\n{}", o.tool_name, o.config_path, o.summary);
                 if let Some(hint) = &o.launch_hint { println!("Next: {hint}"); }
+                #[cfg(target_os = "macos")]
+                if generated_key {
+                    eprintln!(concat!(
+                        "Note: key registered in connected-apps.json for `cloak serve`. ",
+                        "If using the native macOS Cloak.app, pass an API key from Cloak.app ",
+                        "via --api-key or click Connect in Cloak → Connected Apps."
+                    ));
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = generated_key;
             }))
         }
         AgentsAction::Unwire { tool_id } => {
@@ -2821,5 +2942,91 @@ mod tests {
         assert_eq!(run_home(Some(data.clone()), HomeAction::Deny { proposal_id: p2.proposal_id.to_string(), reason: Some("no".into()) }, true).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run_home(Some(data.clone()), HomeAction::Jobs, true).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run_home(Some(data), HomeAction::Receipts { limit: 10 }, true).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn mcp_bridge_target_policy_enforces_loopback_profile_and_offline_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+
+        // Loopback targets are always allowed even without --allow-remote-url and under LocalOnly + offline.
+        let mut local_offline = CloakConfig::default();
+        local_offline.set_security_profile(SecurityProfile::LocalOnly);
+        local_offline.offline_session_enforced = true;
+        local_offline.save(&cfg_path).unwrap();
+        for url in [
+            "http://127.0.0.1:8742/v1/context/mcp",
+            "http://localhost:8742/v1/context/mcp",
+            "http://[::1]:8742/v1/context/mcp",
+        ] {
+            assert!(
+                check_mcp_bridge_target_policy(url, false, Some(&cfg_path)).unwrap(),
+                "loopback URL should be allowed: {url}"
+            );
+        }
+
+        // Non-loopback without --allow-remote-url is refused.
+        let remote = "https://remote.example.ts.net/v1/context/mcp";
+        let err_flag =
+            check_mcp_bridge_target_policy(remote, false, Some(&cfg_path)).unwrap_err();
+        assert!(
+            err_flag.contains("--allow-remote-url"),
+            "unexpected error: {err_flag}"
+        );
+
+        // Non-loopback with --allow-remote-url under LocalOnly is refused.
+        let mut local_only = CloakConfig::default();
+        local_only.set_security_profile(SecurityProfile::LocalOnly);
+        local_only.save(&cfg_path).unwrap();
+        let err_local =
+            check_mcp_bridge_target_policy(remote, true, Some(&cfg_path)).unwrap_err();
+        assert!(
+            err_local.contains("PrivateCloud"),
+            "unexpected error: {err_local}"
+        );
+
+        // Non-loopback under AnonCloud is refused.
+        let mut anon = CloakConfig::default();
+        anon.set_security_profile(SecurityProfile::AnonCloud);
+        anon.save(&cfg_path).unwrap();
+        let err_anon =
+            check_mcp_bridge_target_policy(remote, true, Some(&cfg_path)).unwrap_err();
+        assert!(
+            err_anon.contains("PrivateCloud"),
+            "unexpected error: {err_anon}"
+        );
+
+        // Non-loopback under PrivateCloud + Offline Session is refused.
+        let mut priv_offline = CloakConfig::default();
+        priv_offline.set_security_profile(SecurityProfile::PrivateCloud);
+        priv_offline.offline_session_enforced = true;
+        priv_offline.save(&cfg_path).unwrap();
+        let err_off =
+            check_mcp_bridge_target_policy(remote, true, Some(&cfg_path)).unwrap_err();
+        assert!(
+            err_off.contains("Offline Session"),
+            "unexpected error: {err_off}"
+        );
+
+        // Non-loopback under PrivateCloud + online succeeds with is_loopback = false.
+        let mut priv_online = CloakConfig::default();
+        priv_online.set_security_profile(SecurityProfile::PrivateCloud);
+        priv_online.offline_session_enforced = false;
+        priv_online.save(&cfg_path).unwrap();
+        assert!(
+            !check_mcp_bridge_target_policy(remote, true, Some(&cfg_path)).unwrap()
+        );
+
+        // Plaintext http:// non-loopback URL MUST be refused even with --allow-remote-url under PrivateCloud.
+        let err_http = check_mcp_bridge_target_policy(
+            "http://remote.example.ts.net/v1/context/mcp",
+            true,
+            Some(&cfg_path),
+        )
+        .unwrap_err();
+        assert!(
+            err_http.contains("https://"),
+            "expected https:// refusal, got: {err_http}"
+        );
     }
 }

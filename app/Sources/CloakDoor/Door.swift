@@ -614,6 +614,40 @@ public final class Door {
         } catch { return ConnectionCheck(ok: false, summary: error.localizedDescription) }
     }
 
+    /// Probes the actual configured route and security policy for a specific Connected App (zero spend).
+    public func verifyAppRoute(_ appID: UUID) async -> ConnectionCheck {
+        guard state == .open else {
+            return ConnectionCheck(ok: false, summary: "Cloak Incognito is closed. Start Cloak to open 127.0.0.1:\(port).")
+        }
+        guard !isPaused else {
+            return ConnectionCheck(ok: false, summary: "All Connected Apps are paused.")
+        }
+        guard let app = apps.first(where: { $0.id == appID }) else {
+            return ConnectionCheck(ok: false, summary: "This app is no longer registered in Cloak.")
+        }
+        guard !app.policy.isPaused else {
+            return ConnectionCheck(ok: false, summary: "Paused · requests blocked")
+        }
+        let started = ContinuousClock.now
+        let primary = effectiveRoute(for: app)
+        do {
+            let resolved = try await resolveRouteAndModels(primary: primary, for: app.id, from: .mac)
+            let elapsed = started.duration(to: .now)
+            let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            let count = resolved.ordered.count
+            return ConnectionCheck(
+                ok: true,
+                summary: "Connected on \(resolved.route.providerName) · \(count) \(count == 1 ? "model" : "models") ready",
+                modelCount: count,
+                latencyMs: ms
+            )
+        } catch {
+            let elapsed = started.duration(to: .now)
+            let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            return ConnectionCheck(ok: false, summary: error.message, latencyMs: ms)
+        }
+    }
+
     private func accept(_ connection: some Link, from side: Side) { let id = UUID(); serving[id] = Task { await serve(connection, from: side); serving[id] = nil } }
 
     private func serve(_ connection: some Link, from side: Side) async {
@@ -881,7 +915,7 @@ public final class Door {
                 if let r = parts.routeAllowed(.local) { throw Failure(403, "security_profile_blocked", r) }
                 let (policy, _) = parts.privacyPolicyForProject(side == .mac ? apps.first(where: { $0.id == app })?.policy.projectID : nil)
                 if policy.blockSecrets {
-                    let hits = PrivacyShield.scanRequestJSONForSecrets(Data(body))
+                    let hits = try PrivacyShield.scanRequestJSONForSecretsStrict(Data(body))
                     if !hits.isEmpty { throw Failure(400, "secret_blocked", CloudRequestInspector.secretBlockedMessage(kinds: hits.map(\.kind))) }
                 }
                 do { return .answer(HTTPResponse(status: 200, body: try await parts.localEmbeddings(Data(body)))) }
@@ -1012,8 +1046,11 @@ public final class Door {
             }
         }
         if policy.blockSecrets {
-            var findings = PrivacyShield.scanRequestJSONForSecrets(Data(openAIBytes))
-            if wire != .chatCompletions { let seen = Set(findings.map(\.kind)); findings += PrivacyShield.scanRequestJSONForSecrets(Data(body)).filter { !seen.contains($0.kind) } }
+            var findings = try PrivacyShield.scanRequestJSONForSecretsStrict(Data(openAIBytes))
+            if wire != .chatCompletions {
+                let seen = Set(findings.map(\.kind))
+                findings += try PrivacyShield.scanRequestJSONForSecretsStrict(Data(body)).filter { !seen.contains($0.kind) }
+            }
             if !findings.isEmpty {
                 let kinds = findings.map(\.kind), summary = kinds.joined(separator: ", ")
                 func block() throws(Failure) -> Never { note(listed) { $0.blockedSecret = summary }; throw Failure(400, "secret_blocked", CloudRequestInspector.secretBlockedMessage(kinds: kinds)) }
