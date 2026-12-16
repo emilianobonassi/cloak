@@ -124,15 +124,19 @@ struct ShellOverlayWindowState {
     chat_input_subscribed: bool,
     pending_chat_input: Option<PendingChatInputOwner>,
     quick_bar_poll_task: Option<Task<()>>,
+    native_hotkey_started: bool,
     pending_quick_bar_input_clear: bool,
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
+    window_handle: Option<AnyWindowHandle>,
+    workspace_entity: Option<WeakEntity<WorkspaceWindow>>,
     _subs: Vec<Subscription>,
 }
 
 #[derive(Default)]
 struct ShellOverlayGlobal {
     windows: BTreeMap<String, ShellOverlayWindowState>,
+    native_hotkey_task: Option<Task<()>>,
 }
 
 impl Global for ShellOverlayGlobal {}
@@ -162,9 +166,12 @@ impl ShellOverlayGlobal {
                         chat_input_subscribed: false,
                         pending_chat_input: None,
                         quick_bar_poll_task: None,
+                        native_hotkey_started: false,
                         pending_quick_bar_input_clear: false,
                         wheel_canvas_bounds: Rc::new(Cell::new(None)),
                         bound_window_id: None,
+                        window_handle: None,
+                        workspace_entity: None,
                         _subs: Vec::new(),
                     });
             });
@@ -250,6 +257,9 @@ pub fn render_overlays(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<AnyElement> {
+    if !cfg!(test) && !win.service.is_fixture_mode() {
+        win.ensure_native_global_hotkeys_mounted(window, cx);
+    }
     let (wheel_visible, qb_visible, pending_clear_input) = cx
         .try_global::<ShellOverlayGlobal>()
         .and_then(|g| g.windows.get(&win.window_id))
@@ -357,10 +367,102 @@ impl WorkspaceWindow {
         });
     }
 
+    pub(crate) fn is_chat_sphere_visited(&self, cx: &App) -> bool {
+        cx.try_global::<ShellOverlayGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id))
+            .is_some_and(|st| st.chat_sphere_visited)
+    }
+
+    fn ensure_native_global_hotkeys_mounted(&self, window: &mut Window, cx: &mut Context<Self>) {
+        ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
+        let live_handle = window.window_handle();
+        let weak_ent = cx.weak_entity();
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.window_handle = Some(live_handle);
+            st.workspace_entity = Some(weak_ent);
+        });
+        let already_started = cx
+            .global::<ShellOverlayGlobal>()
+            .windows
+            .get(&self.window_id)
+            .is_some_and(|st| st.native_hotkey_started);
+        if already_started {
+            return;
+        }
+        let db_path = self.service.db_path();
+        let rx_opt = crate::spheres::settings::init_native_hotkeys(&self.window_id, &db_path, cx);
+        let task = rx_opt.map(|rx| {
+            cx.spawn(async move |_weak_self, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let action_id = ev.action_id;
+                    let keep_going = cx.update(|cx| {
+                        if crate::spheres::settings::handle_native_hotkey_while_recording(
+                            &action_id, cx,
+                        ) {
+                            return true;
+                        }
+                        if action_id == "pop_out_chat"
+                            && crate::spheres::chat::popout::dock_focused_popout_if_active(cx)
+                        {
+                            return true;
+                        }
+                        if !cx.has_global::<ShellOverlayGlobal>() {
+                            return false;
+                        }
+                        let targets: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = cx
+                            .global::<ShellOverlayGlobal>()
+                            .windows
+                            .values()
+                            .filter_map(|st| {
+                                Some((st.window_handle?, st.workspace_entity.clone()?))
+                            })
+                            .collect();
+                        if targets.is_empty() {
+                            return false;
+                        }
+                        let chosen = targets
+                            .iter()
+                            .find(|(h, _)| {
+                                cx.update_window(*h, |_, w, _| w.is_window_active())
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| targets.first())
+                            .cloned();
+                        let Some((target_handle, target_ent)) = chosen else {
+                            return false;
+                        };
+                        let _ = cx.update_window(target_handle, |_, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                            let _ = target_ent.update(cx, |this, cx| {
+                                if !this.session.read(cx).locked {
+                                    let _ = this.dispatch_shortcut_action(&action_id, window, cx);
+                                }
+                            });
+                        });
+                        true
+                    });
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+        });
+        cx.update_global::<ShellOverlayGlobal, _>(|g, _| {
+            if let Some(st) = g.windows.get_mut(&self.window_id) {
+                st.native_hotkey_started = true;
+            }
+            if task.is_some() {
+                g.native_hotkey_task = task;
+            }
+        });
+    }
+
     /// Unconditionally dismisses Command Wheel and purges Quick Bar model/run state when a
     /// background lock event (`SystemSleep`, `SessionLock`, `SnapshotResync`) arrives without a
     /// `&mut Window` handle; the native `InputState` buffer is cleared on the next frame or open.
     pub(crate) fn purge_shell_overlays_on_lock_event(&mut self, cx: &mut Context<Self>) {
+        crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
         if !cx.has_global::<ShellOverlayGlobal>() {
             return;
         }
@@ -388,6 +490,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
         if !cx.has_global::<ShellOverlayGlobal>() {
             return;
         }
@@ -413,41 +516,59 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Returns true strictly for explicit global overlay chords (`⌥⇧Space` Command Wheel,
-    /// `⌘⇧Space` / `Ctrl+Shift+Space` / `⌥Space` Quick Bar) so capture-phase handling never
-    /// intercepts normal typing in focused text inputs.
+    /// Returns true strictly for chords currently bound in `prefs.shortcuts` (`quick_bar`,
+    /// `command_wheel`, `pop_out_chat`) so capture-phase handling recognizes user rebindings
+    /// without ever intercepting normal typing in focused text inputs.
     pub(crate) fn is_explicit_shell_overlay_chord(keystroke: &Keystroke) -> bool {
-        let key = keystroke.key.to_ascii_lowercase();
-        let mods = keystroke.modifiers;
-        let is_space = key == "space" || key == " ";
-        is_space
-            && ((mods.alt && mods.shift && !mods.platform && !mods.control)
-                || ((mods.platform || mods.control) && mods.shift && !mods.alt)
-                || (mods.alt && !mods.shift && !mods.platform && !mods.control))
+        crate::spheres::settings::mirror_matches_any_shortcut(keystroke)
     }
 
-    /// Handles global shell overlay chords (`⌥⇧Space` / `Alt+Shift+Space` Command Wheel,
-    /// `⌘⇧Space` / `Ctrl+Shift+Space` and `⌥Space` / `Alt+Space` Quick Bar) plus all overlay keys
-    /// when an overlay is open.
+    /// Dispatches a bound global shortcut action (`quick_bar`, `command_wheel`, `pop_out_chat`).
+    pub(crate) fn dispatch_shortcut_action(
+        &mut self,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action_id {
+            "command_wheel" => {
+                self.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx)
+            }
+            "quick_bar" => self.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx),
+            "pop_out_chat" => crate::spheres::chat::popout::execute_popout_command(
+                self,
+                crate::spheres::chat::popout::PopOutCommand::ToggleActive,
+                window,
+                cx,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Handles global shell shortcuts driven strictly from persisted `prefs.shortcuts`
+    /// (`quick_bar`, `command_wheel`, `pop_out_chat`), bypassing capture while Settings is
+    /// recording a new chord, plus all overlay keys when an overlay is open.
     pub fn handle_shell_shortcut(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if crate::spheres::settings::is_recording_shortcut(&self.window_id, cx) {
+            return false;
+        }
+        let db_path = self.service.db_path();
+        if let Some(action_id) = crate::spheres::settings::match_shortcut_action(
+            &self.window_id,
+            &db_path,
+            keystroke,
+            cx,
+        ) {
+            return self.dispatch_shortcut_action(&action_id, window, cx);
+        }
+
         let key = keystroke.key.to_ascii_lowercase();
         let mods = keystroke.modifiers;
-        let is_space = key == "space" || key == " ";
-
-        if is_space && mods.alt && mods.shift && !mods.platform && !mods.control {
-            return self.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
-        }
-        if is_space
-            && (((mods.platform || mods.control) && mods.shift && !mods.alt)
-                || (mods.alt && !mods.shift && !mods.platform && !mods.control))
-        {
-            return self.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
-        }
 
         if self.is_command_wheel_open(cx) {
             return self.handle_command_wheel_keystroke(keystroke, window, cx);
@@ -655,7 +776,9 @@ impl WorkspaceWindow {
                     (!cur_active.is_empty()).then(|| cur_active.clone())
                 }
             });
-        if let Some(ref owner_id) = owner_opt {
+        if let Some(ref owner_id) = owner_opt
+            && !crate::spheres::chat::popout::is_thread_popped_out(owner_id, cx)
+        {
             self.service
                 .workspace_save_thread_draft(owner_id, &live_draft);
         }
@@ -2272,6 +2395,12 @@ fn render_command_wheel_overlay(
         .child(hub_el)
         .test_support();
 
+    let wheel_hotkey = crate::spheres::settings::shortcut_display_for(
+        &win.window_id,
+        &win.service.db_path(),
+        "command_wheel",
+        cx,
+    );
     v_flex()
         .id("command-wheel-backdrop")
         .key_context(COMMAND_WHEEL_KEY_CONTEXT)
@@ -2319,7 +2448,9 @@ fn render_command_wheel_overlay(
                 .text_xs()
                 .text_color(muted_col)
                 .text_center()
-                .child("A/L/C/P/W/R · 1–6 · ↑↓←→ · Backspace · Enter · Esc"),
+                .child(format!(
+                    "{wheel_hotkey} · A/L/C/P/W/R · 1–6 · ↑↓←→ · Backspace · Enter · Esc"
+                )),
         )
         .test_support()
         .into_any_element()
@@ -2353,6 +2484,12 @@ fn render_quick_bar_overlay(
         }
     };
 
+    let qb_hotkey = crate::spheres::settings::shortcut_display_for(
+        &win.window_id,
+        &win.service.db_path(),
+        "quick_bar",
+        cx,
+    );
     let route_buttons = [
         ("quick-bar-route-local", "local", "Local"),
         ("quick-bar-route-zkapi", "zkapi", "Anon"),
@@ -2600,7 +2737,9 @@ fn render_quick_bar_overlay(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Main chat draft stays untouched · Enter to send"),
+                        .child(format!(
+                            "{qb_hotkey} · Main chat draft stays untouched · Enter to send"
+                        )),
                 )
                 .child(
                     h_flex()

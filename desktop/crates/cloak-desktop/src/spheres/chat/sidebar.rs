@@ -2,7 +2,9 @@
 //! scroll offset), inline rename, pin, fork with fresh permissions, compact, export Markdown,
 //! tombstoned delete, and clear saved vs unsaved badges (`PRD §4.1, §11.1`).
 
+use super::popout::{self, PopOutCommand};
 use super::state::ChatViewCtx;
+use cloak_desktop_service::domains::workspace_agent::normalize_search_text;
 use cloak_desktop_service::{ChatMode, ConversationThread, ThreadSidebarSummary};
 use cloak_ui_kit::{end_truncate, human_plural};
 use gpui_kit::base::StyledExt as _;
@@ -29,11 +31,7 @@ pub(crate) fn render_thread_sidebar(
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
     let query = ui_read.search_input.read(cx).value().to_string();
-    let q_norm: String = query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let q_norm = normalize_search_text(&query);
     let renaming_id = ui_read.renaming_thread_id.clone();
     let search_input = ui_read.search_input.clone();
     let rename_input = ui_read.rename_input.clone();
@@ -50,13 +48,7 @@ pub(crate) fn render_thread_sidebar(
             if let Some(ids) = cached_match_ids {
                 return ids.contains(&t.id);
             }
-            let matches_text = |s: &str| {
-                s.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_lowercase()
-                    .contains(&q_norm)
-            };
+            let matches_text = |s: &str| normalize_search_text(s).contains(&q_norm);
             matches_text(&t.title)
                 || matches_text(&t.selected_model)
                 || matches_text(&t.search_preview)
@@ -111,8 +103,10 @@ pub(crate) fn render_thread_sidebar(
                         .primary()
                         .label("+ New")
                         .on_click(move |_, window, cx| {
-                            let cur_draft = inp.read(cx).value().to_string();
-                            svc.workspace_save_thread_draft(&cur_id, &cur_draft);
+                            if !cur_id.is_empty() && !popout::is_thread_popped_out(&cur_id, cx) {
+                                let cur_draft = inp.read(cx).value().to_string();
+                                svc.workspace_save_thread_draft(&cur_id, &cur_draft);
+                            }
                             let next = svc.workspace_new_thread(ChatMode::Ask, None);
                             inp.update(cx, |s, cx| s.set_value("", window, cx));
                             ui_c.update(cx, |u, _| {
@@ -200,14 +194,18 @@ pub(crate) fn render_thread_sidebar(
                     let is_active = t.id == active_id;
                     let tid = t.id.clone();
                     let tid_pin = t.id.clone();
+                    let tid_pop = t.id.clone();
                     let tid_ren = t.id.clone();
                     let tid_fork = t.id.clone();
                     let tid_del = t.id.clone();
                     let prev_id = active_id.to_owned();
+                    let is_popped_out = popout::is_thread_popped_out(&t.id, cx);
                     let is_renaming = renaming_id.as_deref() == Some(t.id.as_str());
                     let title_display = end_truncate(&t.title, 28);
                     let badge = if t.persistence_error.is_some() {
                         "Save error"
+                    } else if is_popped_out {
+                        "Popped out"
                     } else if t.saved {
                         "Saved"
                     } else {
@@ -255,8 +253,14 @@ pub(crate) fn render_thread_sidebar(
                                             if tid == prev_id {
                                                 return;
                                             }
-                                            let cur_draft = inp.read(cx).value().to_string();
-                                            svc.workspace_save_thread_draft(&prev_id, &cur_draft);
+                                            if !prev_id.is_empty()
+                                                && !popout::is_thread_popped_out(&prev_id, cx)
+                                            {
+                                                let cur_draft = inp.read(cx).value().to_string();
+                                                svc.workspace_save_thread_draft(
+                                                    &prev_id, &cur_draft,
+                                                );
+                                            }
                                             let next = svc.workspace_select_thread(&tid);
                                             let fresh_draft = next
                                                 .active_thread
@@ -352,6 +356,33 @@ pub(crate) fn render_thread_sidebar(
                                     .w_full()
                                     .gap_1()
                                     .flex_wrap()
+                                    .child({
+                                        let par_pop = parent.clone();
+                                        let mut btn = Button::new(format!("chat-thread-popout-{tid_pop}"))
+                                            .xsmall()
+                                            .label(if is_popped_out {
+                                                "Focus Window"
+                                            } else {
+                                                "Pop Out"
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let tid_c = tid_pop.clone();
+                                                par_pop.update(cx, |ws, cx| {
+                                                    let _ = popout::execute_popout_command(
+                                                        ws,
+                                                        PopOutCommand::PopOutOrFocus(tid_c),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            });
+                                        btn = if is_popped_out {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn
+                                    })
                                     .child(
                                         Button::new("chat-thread-pin")
                                             .xsmall()
@@ -386,10 +417,15 @@ pub(crate) fn render_thread_sidebar(
                                             .ghost()
                                             .label("Fork")
                                             .on_click(move |_, window, cx| {
-                                                let cur_draft = inp_f.read(cx).value().to_string();
-                                                svc_f.workspace_save_thread_draft(
-                                                    &cur_f, &cur_draft,
-                                                );
+                                                if !cur_f.is_empty()
+                                                    && !popout::is_thread_popped_out(&cur_f, cx)
+                                                {
+                                                    let cur_draft =
+                                                        inp_f.read(cx).value().to_string();
+                                                    svc_f.workspace_save_thread_draft(
+                                                        &cur_f, &cur_draft,
+                                                    );
+                                                }
                                                 let next =
                                                     svc_f.workspace_fork_thread(&tid_fork, None);
                                                 inp_f.update(cx, |s, cx| {
@@ -456,6 +492,7 @@ pub(crate) fn render_thread_sidebar(
                                                         cx.notify();
                                                     });
                                                 } else {
+                                                    popout::close_popout_for_thread(&tid_del, cx);
                                                     let next_draft = next
                                                         .active_thread
                                                         .as_deref()

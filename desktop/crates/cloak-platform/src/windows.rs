@@ -4,8 +4,8 @@
 
 use crate::{
     ClipboardGuard, ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
-    OwnerPresenceAuth, OwnerPresenceResult, PlatformError, SandboxBackend, SecretVault,
-    SystemLifecycleTrigger,
+    GlobalHotkeySpec, OwnerPresenceAuth, OwnerPresenceResult, PlatformError, SandboxBackend,
+    SecretVault, SystemLifecycleTrigger, normalize_hotkey_key_name,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -975,3 +975,460 @@ pub fn map_win32_lifecycle_message(wm_code: u32, wparam: usize) -> Option<System
         _ => None,
     }
 }
+
+/// Converts a validated `GlobalHotkeySpec` into Win32 `(fsModifiers, vk)`.
+pub fn windows_virtual_key_for_spec(spec: &GlobalHotkeySpec) -> Result<(u32, u32), PlatformError> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+
+    spec.validate()?;
+    let mut mods = 0u32;
+    for m in spec.normalized_modifiers() {
+        match m.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "cmd" | "super" | "meta" => mods |= MOD_WIN,
+            other => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "unsupported Windows shortcut modifier '{other}'"
+                )));
+            }
+        }
+    }
+    let key = normalize_hotkey_key_name(&spec.key);
+    let vk: u32 = if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        match b {
+            b'a'..=b'z' => u32::from(b.to_ascii_uppercase()),
+            b'0'..=b'9' => u32::from(b),
+            b';' => 0xBA,
+            b'=' => 0xBB,
+            b',' => 0xBC,
+            b'-' => 0xBD,
+            b'.' => 0xBE,
+            b'/' => 0xBF,
+            b'`' => 0xC0,
+            b'[' => 0xDB,
+            b'\\' => 0xDC,
+            b']' => 0xDD,
+            b'\'' => 0xDE,
+            _ => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "key '{key}' cannot be bound as a Windows global hotkey"
+                )));
+            }
+        }
+    } else if let Some(num) = key
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        0x70 + (num - 1)
+    } else {
+        match key.as_str() {
+            "space" => 0x20,
+            "enter" => 0x0D,
+            "tab" => 0x09,
+            "escape" => 0x1B,
+            "backspace" => 0x08,
+            "delete" => 0x2E,
+            "left" => 0x25,
+            "up" => 0x26,
+            "right" => 0x27,
+            "down" => 0x28,
+            other => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "key '{other}' cannot be bound as a Windows global hotkey"
+                )));
+            }
+        }
+    };
+    Ok((mods, vk))
+}
+
+#[cfg(target_os = "windows")]
+mod windows_hotkeys {
+    use super::windows_virtual_key_for_spec;
+    use crate::{
+        GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyRegistry, GlobalHotkeyScope,
+        GlobalHotkeySpec, HotkeyEventCallback, PlatformError,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_APP_CMD: u32 = 0x8001;
+    const PM_NOREMOVE: u32 = 0x0000;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+
+    #[repr(C)]
+    struct WinPoint {
+        _x: i32,
+        _y: i32,
+    }
+
+    #[repr(C)]
+    struct WinMsg {
+        _hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        _l_param: isize,
+        _time: u32,
+        _pt: WinPoint,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    enum WinHotkeyCmd {
+        Register {
+            spec: GlobalHotkeySpec,
+            mods: u32,
+            vk: u32,
+            reply: mpsc::SyncSender<Result<(), PlatformError>>,
+        },
+        Unregister {
+            action_id: String,
+            reply: mpsc::SyncSender<Result<bool, PlatformError>>,
+        },
+        Shutdown,
+    }
+
+    struct RegisteredWinHotkey {
+        id: i32,
+        mods: u32,
+        vk: u32,
+        spec: GlobalHotkeySpec,
+    }
+
+    /// Native Win32 `RegisterHotKey` / `UnregisterHotKey` backend running on a clean
+    /// message-pump thread woken via `PostThreadMessageW` (zero polling, clean shutdown on drop).
+    pub struct WindowsGlobalHotkeyBackend {
+        thread_id: u32,
+        queue: Arc<Mutex<VecDeque<WinHotkeyCmd>>>,
+        snapshot: Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl WindowsGlobalHotkeyBackend {
+        pub fn new(callback: HotkeyEventCallback) -> Self {
+            let queue = Arc::new(Mutex::new(VecDeque::new()));
+            let snapshot = Arc::new(Mutex::new(BTreeMap::new()));
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
+            let q_worker = Arc::clone(&queue);
+            let snap_worker = Arc::clone(&snapshot);
+            let worker = std::thread::Builder::new()
+                .name("cloak-win32-hotkeys".into())
+                .spawn(move || {
+                    run_win32_hotkey_pump(q_worker, snap_worker, callback, ready_tx);
+                })
+                .ok();
+            let thread_id = if worker.is_some() {
+                ready_rx.recv().unwrap_or(0)
+            } else {
+                0
+            };
+            Self {
+                thread_id,
+                queue,
+                snapshot,
+                worker: Mutex::new(worker),
+            }
+        }
+
+        pub fn status(&self) -> GlobalHotkeyBackendStatus {
+            if self.thread_id == 0 {
+                GlobalHotkeyBackendStatus {
+                    scope: GlobalHotkeyScope::InAppOnly,
+                    backend_label: "Win32 RegisterHotKey".into(),
+                    status_label: "In-app only (Win32 pump unavailable)".into(),
+                    detail: "Windows global hotkey thread could not start; shortcuts work inside Cloak windows only.".into(),
+                }
+            } else {
+                GlobalHotkeyBackendStatus {
+                    scope: GlobalHotkeyScope::Global,
+                    backend_label: "Win32 RegisterHotKey".into(),
+                    status_label: "Global (Windows Win32)".into(),
+                    detail: "Active across all desktop windows via Win32 RegisterHotKey.".into(),
+                }
+            }
+        }
+
+        fn enqueue_and_wake(&self, cmd: WinHotkeyCmd) -> Result<(), PlatformError> {
+            if self.thread_id == 0 {
+                return Err(PlatformError::Unavailable(
+                    "Windows global hotkey message loop is unavailable".into(),
+                ));
+            }
+            {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .map_err(|_| PlatformError::Storage("Windows hotkey queue poisoned".into()))?;
+                q.push_back(cmd);
+            }
+            let ok = unsafe { PostThreadMessageW(self.thread_id, WM_APP_CMD, 0, 0) };
+            if ok == 0 {
+                return Err(PlatformError::Unavailable(
+                    "Failed to signal Windows global hotkey message loop".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn run_win32_hotkey_pump(
+        queue: Arc<Mutex<VecDeque<WinHotkeyCmd>>>,
+        snapshot: Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+        callback: HotkeyEventCallback,
+        ready_tx: mpsc::SyncSender<u32>,
+    ) {
+        let mut msg = WinMsg {
+            _hwnd: ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            _l_param: 0,
+            _time: 0,
+            _pt: WinPoint { _x: 0, _y: 0 },
+        };
+        // Force creation of this thread's Win32 message queue before advertising `thread_id`.
+        unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send(tid);
+
+        let mut ctx = WinRegCtx {
+            next_id: 1,
+            bindings: BTreeMap::new(),
+            id_to_action: BTreeMap::new(),
+            snapshot: &snapshot,
+        };
+
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+            if msg.message == WM_HOTKEY {
+                let id = msg.w_param as i32;
+                if let Some(action_id) = ctx.id_to_action.get(&id).cloned() {
+                    callback(GlobalHotkeyEvent { action_id });
+                }
+                continue;
+            }
+            if msg.message != WM_APP_CMD {
+                continue;
+            }
+            let mut should_exit = false;
+            loop {
+                let next_cmd = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(cmd) = next_cmd else {
+                    break;
+                };
+                match cmd {
+                    WinHotkeyCmd::Register {
+                        spec,
+                        mods,
+                        vk,
+                        reply,
+                    } => {
+                        let res = handle_win_register(&mut ctx, spec, mods, vk);
+                        let _ = reply.send(res);
+                    }
+                    WinHotkeyCmd::Unregister { action_id, reply } => {
+                        let removed = if let Some(prev) = ctx.bindings.remove(&action_id) {
+                            ctx.id_to_action.remove(&prev.id);
+                            unsafe { UnregisterHotKey(ptr::null_mut(), prev.id) };
+                            if let Ok(mut s) = ctx.snapshot.lock() {
+                                s.remove(&action_id);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        let _ = reply.send(Ok(removed));
+                    }
+                    WinHotkeyCmd::Shutdown => {
+                        should_exit = true;
+                        break;
+                    }
+                }
+            }
+            if should_exit {
+                break;
+            }
+        }
+
+        for (_, entry) in ctx.bindings {
+            unsafe { UnregisterHotKey(ptr::null_mut(), entry.id) };
+        }
+        if let Ok(mut s) = snapshot.lock() {
+            s.clear();
+        }
+    }
+
+    struct WinRegCtx<'a> {
+        next_id: i32,
+        bindings: BTreeMap<String, RegisteredWinHotkey>,
+        id_to_action: BTreeMap<i32, String>,
+        snapshot: &'a Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+    }
+
+    fn handle_win_register(
+        ctx: &mut WinRegCtx<'_>,
+        spec: GlobalHotkeySpec,
+        mods: u32,
+        vk: u32,
+    ) -> Result<(), PlatformError> {
+        let chord = spec.canonical_chord();
+        for (existing_id, existing) in &ctx.bindings {
+            if existing_id != &spec.action_id && existing.spec.canonical_chord() == chord {
+                return Err(PlatformError::InvalidInput(format!(
+                    "shortcut '{}' is already bound to '{}'",
+                    spec.display_keys, existing_id
+                )));
+            }
+        }
+        if let Some(cur) = ctx.bindings.get_mut(&spec.action_id)
+            && cur.mods == mods
+            && cur.vk == vk
+        {
+            cur.spec = spec.clone();
+            if let Ok(mut s) = ctx.snapshot.lock() {
+                s.insert(spec.action_id.clone(), spec);
+            }
+            return Ok(());
+        }
+        let mut fresh_id = None;
+        for _ in 0..0xBFFE {
+            let cand = ctx.next_id;
+            ctx.next_id = if ctx.next_id >= 0xBFFE {
+                1
+            } else {
+                ctx.next_id + 1
+            };
+            if !ctx.id_to_action.contains_key(&cand) {
+                fresh_id = Some(cand);
+                break;
+            }
+        }
+        let Some(fresh_id) = fresh_id else {
+            return Err(PlatformError::Unavailable(
+                "Windows global hotkey ID table exhausted".into(),
+            ));
+        };
+        let ok = unsafe { RegisterHotKey(ptr::null_mut(), fresh_id, mods | MOD_NOREPEAT, vk) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            let msg = if code == ERROR_HOTKEY_ALREADY_REGISTERED {
+                format!(
+                    "Shortcut '{}' is already registered by Windows or another app (error {code}).",
+                    spec.display_keys
+                )
+            } else {
+                format!(
+                    "Windows refused global shortcut '{}' (Win32 error {code}).",
+                    spec.display_keys
+                )
+            };
+            return Err(PlatformError::InvalidInput(msg));
+        }
+        if let Some(prev) = ctx.bindings.insert(
+            spec.action_id.clone(),
+            RegisteredWinHotkey {
+                id: fresh_id,
+                mods,
+                vk,
+                spec: spec.clone(),
+            },
+        ) {
+            ctx.id_to_action.remove(&prev.id);
+            unsafe { UnregisterHotKey(ptr::null_mut(), prev.id) };
+        }
+        ctx.id_to_action.insert(fresh_id, spec.action_id.clone());
+        if let Ok(mut s) = ctx.snapshot.lock() {
+            s.insert(spec.action_id.clone(), spec);
+        }
+        Ok(())
+    }
+
+    impl GlobalHotkeyRegistry for WindowsGlobalHotkeyBackend {
+        fn register(&self, mut spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
+            spec.modifiers = spec.normalized_modifiers();
+            let (mods, vk) = windows_virtual_key_for_spec(&spec)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.enqueue_and_wake(WinHotkeyCmd::Register {
+                spec,
+                mods,
+                vk,
+                reply: tx,
+            })?;
+            rx.recv().map_err(|_| {
+                PlatformError::Unavailable("Windows hotkey worker disconnected".into())
+            })?
+        }
+
+        fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.enqueue_and_wake(WinHotkeyCmd::Unregister {
+                action_id: action_id.to_owned(),
+                reply: tx,
+            })?;
+            rx.recv().map_err(|_| {
+                PlatformError::Unavailable("Windows hotkey worker disconnected".into())
+            })?
+        }
+
+        fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
+            self.snapshot
+                .lock()
+                .map(|g| g.values().cloned().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for WindowsGlobalHotkeyBackend {
+        fn drop(&mut self) {
+            if self.thread_id != 0 {
+                let _ = self.enqueue_and_wake(WinHotkeyCmd::Shutdown);
+            }
+            if let Ok(mut guard) = self.worker.lock()
+                && let Some(handle) = guard.take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_hotkeys::WindowsGlobalHotkeyBackend;

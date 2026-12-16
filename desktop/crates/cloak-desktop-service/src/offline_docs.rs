@@ -82,6 +82,38 @@ pub struct GuideSearchHit {
     pub title: String,
     pub path: String,
     pub score: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedLine {
+    raw: String,
+    lower: String,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSection {
+    anchor: Option<String>,
+    heading_raw: Option<String>,
+    heading_lower: String,
+    lines: Vec<PreparedLine>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSearchEntry {
+    key: String,
+    group: String,
+    title: String,
+    path: String,
+    title_lower: String,
+    aliases_lower: String,
+    headings_lower: String,
+    excerpt_lower: String,
+    body_lower: String,
+    sections: Vec<PreparedSection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +133,7 @@ pub struct OfflineGuideCatalog {
     pub degraded_manifest: bool,
     pub degraded_index: bool,
     bodies: BTreeMap<String, String>,
-    index_entries: Vec<SearchIndexEntry>,
+    prepared_entries: Vec<PreparedSearchEntry>,
 }
 
 impl OfflineGuideCatalog {
@@ -135,13 +167,14 @@ impl OfflineGuideCatalog {
                 Ok(idx) if !idx.entries.is_empty() => (idx.entries, false),
                 _ => (Vec::new(), true),
             };
+        let prepared_entries = build_prepared_entries(&manifest.pages, &index_entries, &bodies);
         Self {
             source_commit: manifest.source_commit,
             pages: manifest.pages,
             degraded_manifest: false,
             degraded_index,
             bodies,
-            index_entries,
+            prepared_entries,
         }
     }
 
@@ -151,26 +184,28 @@ impl OfflineGuideCatalog {
             RECOVERY_GUIDE_KEY.to_owned(),
             RECOVERY_GUIDE_MARKDOWN.to_owned(),
         );
+        let pages = vec![GuidePageMeta {
+            key: RECOVERY_GUIDE_KEY.into(),
+            group: "Recovery".into(),
+            title: "Cloak Offline Recovery Guide".into(),
+            description: "Compiled-in fallback when guide metadata is damaged.".into(),
+            path: "/docs/cloak/recovery".into(),
+            canonical_url: "https://regents.sh/docs/cloak".into(),
+            relative_file: "recovery.md".into(),
+            sha256: String::new(),
+            source_commit: "recovery-builtin".into(),
+            supplement: true,
+            aliases: vec!["recovery".into(), "help".into()],
+            headings: Vec::new(),
+        }];
+        let prepared_entries = build_prepared_entries(&pages, &[], &bodies);
         Self {
             source_commit: "recovery-builtin".into(),
-            pages: vec![GuidePageMeta {
-                key: RECOVERY_GUIDE_KEY.into(),
-                group: "Recovery".into(),
-                title: "Cloak Offline Recovery Guide".into(),
-                description: "Compiled-in fallback when guide metadata is damaged.".into(),
-                path: "/docs/cloak/recovery".into(),
-                canonical_url: "https://regents.sh/docs/cloak".into(),
-                relative_file: "recovery.md".into(),
-                sha256: String::new(),
-                source_commit: "recovery-builtin".into(),
-                supplement: true,
-                aliases: vec!["recovery".into(), "help".into()],
-                headings: Vec::new(),
-            }],
+            pages,
             degraded_manifest: true,
             degraded_index: true,
             bodies,
-            index_entries: Vec::new(),
+            prepared_entries,
         }
     }
 
@@ -205,9 +240,14 @@ impl OfflineGuideCatalog {
         self.bodies.get(key).map(String::as_str)
     }
 
-    /// Searches bundled offline guide pages (falls back cleanly to title scan if index is damaged).
+    /// Searches bundled offline guide pages against pre-normalized title, aliases, headings,
+    /// excerpt, and full bundled Markdown (zero per-call full-body lowercasing).
     pub fn search(&self, query: &str) -> Vec<GuideSearchHit> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         if q.is_empty() {
             return self
                 .pages
@@ -218,75 +258,68 @@ impl OfflineGuideCatalog {
                     title: p.title.clone(),
                     path: p.path.clone(),
                     score: 1,
+                    matched_anchor: None,
+                    matched_snippet: None,
                 })
                 .collect();
         }
         let terms: Vec<&str> = q
-            .split(|c: char| !c.is_ascii_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
 
-        let mut scored: Vec<GuideSearchHit> = if !self.index_entries.is_empty() {
-            self.index_entries
-                .iter()
-                .filter_map(|e| {
-                    let mut score = 0u32;
-                    let title = e.title.to_ascii_lowercase();
-                    let aliases = e.aliases.join(" ").to_ascii_lowercase();
-                    let headings = e.headings.join(" ").to_ascii_lowercase();
-                    let body = e.body_excerpt.to_ascii_lowercase();
-                    if aliases.contains(&q) {
-                        score += 100;
+        let mut scored: Vec<GuideSearchHit> = self
+            .prepared_entries
+            .iter()
+            .filter_map(|e| {
+                let mut score = 0u32;
+                if e.aliases_lower.contains(&q) {
+                    score += 100;
+                }
+                if e.title_lower.contains(&q) {
+                    score += 80;
+                }
+                if e.headings_lower.contains(&q) {
+                    score += 60;
+                }
+                if e.excerpt_lower.contains(&q) {
+                    score += 40;
+                }
+                if e.body_lower.contains(&q) {
+                    score += 24;
+                }
+                for t in &terms {
+                    if e.title_lower.contains(t) {
+                        score += 10;
                     }
-                    if title.contains(&q) {
-                        score += 80;
+                    if e.aliases_lower.contains(t) {
+                        score += 10;
                     }
-                    if headings.contains(&q) {
-                        score += 60;
+                    if e.headings_lower.contains(t) {
+                        score += 6;
                     }
-                    if body.contains(&q) {
-                        score += 40;
+                    if e.excerpt_lower.contains(t) {
+                        score += 3;
                     }
-                    for t in &terms {
-                        if title.contains(t) {
-                            score += 10;
-                        }
-                        if aliases.contains(t) {
-                            score += 10;
-                        }
-                        if headings.contains(t) {
-                            score += 6;
-                        }
-                        if body.contains(t) {
-                            score += 3;
-                        }
+                    if e.body_lower.contains(t) {
+                        score += 2;
                     }
-                    (score > 0).then(|| GuideSearchHit {
-                        key: e.key.clone(),
-                        group: e.group.clone(),
-                        title: e.title.clone(),
-                        path: e.path.clone(),
-                        score,
-                    })
+                }
+                if score == 0 {
+                    return None;
+                }
+                let (matched_anchor, matched_snippet) = find_best_passage(&e.sections, &q, &terms);
+                Some(GuideSearchHit {
+                    key: e.key.clone(),
+                    group: e.group.clone(),
+                    title: e.title.clone(),
+                    path: e.path.clone(),
+                    score,
+                    matched_anchor,
+                    matched_snippet,
                 })
-                .collect()
-        } else {
-            // Degraded-index fallback: browse and filter by page title/description cleanly.
-            self.pages
-                .iter()
-                .filter_map(|p| {
-                    let hay = format!("{} {}", p.title, p.description).to_ascii_lowercase();
-                    let score: u32 = terms.iter().filter(|t| hay.contains(**t)).count() as u32 * 10;
-                    (score > 0).then(|| GuideSearchHit {
-                        key: p.key.clone(),
-                        group: p.group.clone(),
-                        title: p.title.clone(),
-                        path: p.path.clone(),
-                        score,
-                    })
-                })
-                .collect()
-        };
+            })
+            .collect();
 
         scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
         scored
@@ -451,4 +484,334 @@ fn is_bare_cloak_key(s: &str) -> bool {
         return false;
     };
     tail.is_empty() || tail.starts_with('/') || tail.starts_with('#') || tail.starts_with('?')
+}
+
+fn build_prepared_entries(
+    pages: &[GuidePageMeta],
+    index_entries: &[SearchIndexEntry],
+    bodies: &BTreeMap<String, String>,
+) -> Vec<PreparedSearchEntry> {
+    if !index_entries.is_empty() {
+        let mut out: Vec<PreparedSearchEntry> = index_entries
+            .iter()
+            .map(|e| {
+                let md = bodies.get(&e.key).map(String::as_str).unwrap_or("");
+                PreparedSearchEntry {
+                    key: e.key.clone(),
+                    group: e.group.clone(),
+                    title: e.title.clone(),
+                    path: e.path.clone(),
+                    title_lower: e.title.to_lowercase(),
+                    aliases_lower: e.aliases.join(" ").to_lowercase(),
+                    headings_lower: e.headings.join(" ").to_lowercase(),
+                    excerpt_lower: e.body_excerpt.to_lowercase(),
+                    body_lower: md.to_lowercase(),
+                    sections: parse_prepared_sections(md),
+                }
+            })
+            .collect();
+        // Ensure any page present in manifest but missing from index is still searchable.
+        for p in pages {
+            if out.iter().any(|e| e.key == p.key) {
+                continue;
+            }
+            let md = bodies.get(&p.key).map(String::as_str).unwrap_or("");
+            let headings_joined = p
+                .headings
+                .iter()
+                .map(|h| h.title.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(PreparedSearchEntry {
+                key: p.key.clone(),
+                group: p.group.clone(),
+                title: p.title.clone(),
+                path: p.path.clone(),
+                title_lower: p.title.to_lowercase(),
+                aliases_lower: p.aliases.join(" ").to_lowercase(),
+                headings_lower: headings_joined.to_lowercase(),
+                excerpt_lower: p.description.to_lowercase(),
+                body_lower: md.to_lowercase(),
+                sections: parse_prepared_sections(md),
+            });
+        }
+        return out;
+    }
+
+    // Degraded-index fallback: pre-normalize directly from manifest metadata + bundled Markdown.
+    pages
+        .iter()
+        .map(|p| {
+            let md = bodies.get(&p.key).map(String::as_str).unwrap_or("");
+            let headings_joined = p
+                .headings
+                .iter()
+                .map(|h| h.title.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            PreparedSearchEntry {
+                key: p.key.clone(),
+                group: p.group.clone(),
+                title: p.title.clone(),
+                path: p.path.clone(),
+                title_lower: p.title.to_lowercase(),
+                aliases_lower: p.aliases.join(" ").to_lowercase(),
+                headings_lower: headings_joined.to_lowercase(),
+                excerpt_lower: p.description.to_lowercase(),
+                body_lower: md.to_lowercase(),
+                sections: parse_prepared_sections(md),
+            }
+        })
+        .collect()
+}
+
+/// Computes a GitHub / offline-manifest compatible heading slug shared with the Help reader.
+pub fn guide_heading_anchor_slug(raw_heading: &str) -> String {
+    let mut cleaned = String::with_capacity(raw_heading.len());
+    for ch in raw_heading.trim().chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() || low == '-' || low.is_whitespace() {
+            cleaned.push(low);
+        }
+    }
+    let mut slug = String::with_capacity(cleaned.len());
+    let mut prev_dash = false;
+    for ch in cleaned.chars() {
+        if ch.is_whitespace() || ch == '-' {
+            if !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        } else {
+            slug.push(ch);
+            prev_dash = false;
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
+}
+
+/// Parses an ATX Markdown heading line (`# .. ######`) and extracts `(clean_line, title, explicit_anchor)`.
+/// Shared between offline guide full-text indexing and the F1 Help reader so section anchors never drift.
+pub fn parse_guide_heading_line(trimmed: &str) -> Option<(String, String, Option<String>)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let raw_title = rest.trim().trim_end_matches('#').trim();
+    if raw_title.is_empty() {
+        return None;
+    }
+    let (title, explicit) = if let Some(start) = raw_title.rfind("{#")
+        && raw_title.ends_with('}')
+    {
+        let cand = raw_title[start + 2..raw_title.len() - 1].trim();
+        let valid = !cand.is_empty()
+            && cand
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if valid {
+            (
+                raw_title[..start].trim().to_owned(),
+                Some(cand.to_ascii_lowercase()),
+            )
+        } else {
+            (raw_title.to_owned(), None)
+        }
+    } else {
+        (raw_title.to_owned(), None)
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let clean_line = format!("{} {title}", &trimmed[..hashes]);
+    Some((clean_line, title, explicit))
+}
+
+fn parse_prepared_sections(md: &str) -> Vec<PreparedSection> {
+    let mut sections: Vec<PreparedSection> = Vec::new();
+    let mut cur_anchor: Option<String> = None;
+    let mut cur_heading_raw: Option<String> = None;
+    let mut cur_heading_lower = String::new();
+    let mut cur_lines: Vec<PreparedLine> = Vec::new();
+    let mut seen_slugs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut in_fence: Option<&str> = None;
+
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence) = in_fence {
+            if trimmed.starts_with(fence) {
+                in_fence = None;
+            } else if !trimmed.is_empty() {
+                cur_lines.push(PreparedLine {
+                    raw: trimmed.to_owned(),
+                    lower: trimmed.to_lowercase(),
+                });
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some("~~~");
+            continue;
+        }
+        if let Some((_, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
+            if !cur_lines.is_empty() || cur_heading_raw.is_some() {
+                sections.push(PreparedSection {
+                    anchor: cur_anchor.take(),
+                    heading_raw: cur_heading_raw.take(),
+                    heading_lower: std::mem::take(&mut cur_heading_lower),
+                    lines: std::mem::take(&mut cur_lines),
+                });
+            }
+            let base = explicit_anchor.unwrap_or_else(|| guide_heading_anchor_slug(&title));
+            let unique_slug = if base.is_empty() {
+                None
+            } else {
+                let count = seen_slugs.entry(base.clone()).or_insert(0);
+                let out = if *count == 0 {
+                    base
+                } else {
+                    format!("{base}-{}", *count)
+                };
+                *count += 1;
+                Some(out)
+            };
+            cur_anchor = unique_slug;
+            cur_heading_lower = title.to_lowercase();
+            cur_heading_raw = Some(title);
+            continue;
+        }
+        let cleaned = trimmed.trim();
+        if is_substantive_markdown_line(cleaned) {
+            cur_lines.push(PreparedLine {
+                raw: cleaned.to_owned(),
+                lower: cleaned.to_lowercase(),
+            });
+        }
+    }
+
+    if !cur_lines.is_empty() || cur_heading_raw.is_some() {
+        sections.push(PreparedSection {
+            anchor: cur_anchor,
+            heading_raw: cur_heading_raw,
+            heading_lower: cur_heading_lower,
+            lines: cur_lines,
+        });
+    }
+    sections
+}
+
+fn is_substantive_markdown_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .all(|c| matches!(c, '-' | '_' | '*' | '=' | '|' | ':' | ' '))
+    {
+        return false;
+    }
+    true
+}
+
+fn find_best_passage(
+    sections: &[PreparedSection],
+    q: &str,
+    terms: &[&str],
+) -> (Option<String>, Option<String>) {
+    let mut best_score = 0u32;
+    let mut best_anchor: Option<String> = None;
+    let mut best_snippet: Option<String> = None;
+
+    for sec in sections {
+        let mut head_score = 0u32;
+        if !sec.heading_lower.is_empty() {
+            if sec.heading_lower.contains(q) {
+                head_score += 40;
+            }
+            for t in terms {
+                if sec.heading_lower.contains(t) {
+                    head_score += 8;
+                }
+            }
+        }
+        if head_score > best_score {
+            best_score = head_score;
+            best_anchor = sec.anchor.clone();
+            let preview = sec
+                .lines
+                .first()
+                .map(|l| clean_snippet(&l.raw))
+                .or_else(|| sec.heading_raw.as_deref().map(clean_snippet));
+            best_snippet = preview;
+        }
+        for line in &sec.lines {
+            let mut line_score = 0u32;
+            if line.lower.contains(q) {
+                line_score += 36;
+            }
+            for t in terms {
+                if line.lower.contains(t) {
+                    line_score += 7;
+                }
+            }
+            if line_score > 0 && head_score > 0 {
+                line_score += 4;
+            }
+            if line_score > best_score {
+                best_score = line_score;
+                best_anchor = sec.anchor.clone();
+                best_snippet = Some(clean_snippet(&line.raw));
+            }
+        }
+    }
+    (best_anchor, best_snippet)
+}
+
+fn strip_markdown_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_open = &rest[open_br + 1..];
+        let Some(close_br) = after_open.find("](") else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close_br];
+        let after_paren = &after_open[close_br + 2..];
+        if let Some(close_paren) = after_paren.find(')') {
+            out.push_str(label);
+            rest = &after_paren[close_paren + 1..];
+        } else {
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_snippet(raw: &str) -> String {
+    let delinked = strip_markdown_links(raw);
+    let stripped = delinked
+        .trim()
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .replace("**", "")
+        .replace('`', "");
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed.chars().take(112).collect();
+    if collapsed.chars().count() > 112 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
 }

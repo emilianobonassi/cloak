@@ -5,8 +5,9 @@
 
 use crate::{
     ClipboardGuard, ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
-    OwnerPresenceAuth, OwnerPresenceResult, PlatformError, SandboxBackend, SecretVault,
-    SystemLifecycleTrigger,
+    GlobalHotkeyBackendStatus, GlobalHotkeyScope, GlobalHotkeySpec, OwnerPresenceAuth,
+    OwnerPresenceResult, PlatformError, SandboxBackend, SecretVault, SystemLifecycleTrigger,
+    normalize_hotkey_key_name,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -634,3 +635,726 @@ pub fn map_linux_dbus_signal(
         _ => None,
     }
 }
+
+/// Honestly classifies Linux global hotkey availability from session environment variables.
+/// Wayland is checked FIRST so XWayland's `DISPLAY` never pretends global key grabs work.
+pub fn detect_linux_hotkey_status_from_env(
+    xdg_session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> GlobalHotkeyBackendStatus {
+    let is_wayland = xdg_session_type
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
+        || wayland_display
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if is_wayland {
+        return GlobalHotkeyBackendStatus {
+            scope: GlobalHotkeyScope::InAppOnly,
+            backend_label: "Wayland compositor".into(),
+            status_label: "In-app only (Wayland session)".into(),
+            detail: concat!(
+                "Wayland blocks background global key grabs by design; shortcuts remain active ",
+                "whenever a Cloak window has focus."
+            )
+            .into(),
+        };
+    }
+    if x11_display.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return GlobalHotkeyBackendStatus {
+            scope: GlobalHotkeyScope::Global,
+            backend_label: "X11 (libX11 XGrabKey)".into(),
+            status_label: "Global".into(),
+            detail: "X11 global key grabs active across desktop windows.".into(),
+        };
+    }
+    GlobalHotkeyBackendStatus {
+        scope: GlobalHotkeyScope::InAppOnly,
+        backend_label: "Headless Linux session".into(),
+        status_label: "In-app only (no X11 display)".into(),
+        detail: "No X11 DISPLAY detected; shortcuts remain active inside Cloak windows.".into(),
+    }
+}
+
+/// Converts a validated `GlobalHotkeySpec` into X11 `(KeySym, modifier_mask)`.
+pub fn linux_x11_keysym_and_mods(spec: &GlobalHotkeySpec) -> Result<(u64, u32), PlatformError> {
+    const SHIFT_MASK: u32 = 1 << 0;
+    const CONTROL_MASK: u32 = 1 << 2;
+    const MOD1_MASK: u32 = 1 << 3;
+    const MOD4_MASK: u32 = 1 << 6;
+
+    spec.validate()?;
+    let mut mods = 0u32;
+    for m in spec.normalized_modifiers() {
+        match m.as_str() {
+            "shift" => mods |= SHIFT_MASK,
+            "ctrl" => mods |= CONTROL_MASK,
+            "alt" => mods |= MOD1_MASK,
+            "cmd" | "super" | "meta" => mods |= MOD4_MASK,
+            other => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "unsupported Linux shortcut modifier '{other}'"
+                )));
+            }
+        }
+    }
+    let key = normalize_hotkey_key_name(&spec.key);
+    let keysym: u64 = if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if b.is_ascii_graphic() {
+            u64::from(b)
+        } else {
+            return Err(PlatformError::InvalidInput(format!(
+                "key '{key}' cannot be bound as an X11 global hotkey"
+            )));
+        }
+    } else if let Some(num) = key
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        0xFFBE + (num - 1)
+    } else {
+        match key.as_str() {
+            "space" => 0x0020,
+            "enter" => 0xFF0D,
+            "tab" => 0xFF09,
+            "escape" => 0xFF1B,
+            "backspace" => 0xFF08,
+            "delete" => 0xFFFF,
+            "left" => 0xFF51,
+            "up" => 0xFF52,
+            "right" => 0xFF53,
+            "down" => 0xFF54,
+            other => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "key '{other}' cannot be bound as an X11 global hotkey"
+                )));
+            }
+        }
+    };
+    Ok((keysym, mods))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_hotkeys {
+    use super::{detect_linux_hotkey_status_from_env, linux_x11_keysym_and_mods};
+    use crate::{
+        GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyRegistry, GlobalHotkeyScope,
+        GlobalHotkeySpec, HotkeyEventCallback, InMemoryHotkeyRegistry, PlatformError,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+    use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ptr;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+    const KEY_PRESS: c_int = 2;
+    const GRAB_MODE_ASYNC: c_int = 1;
+    const LOCK_MASK: u32 = 1 << 1;
+    const MOD2_MASK: u32 = 1 << 4;
+    const RELEVANT_MOD_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6);
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+    const POLL_FATAL: i16 = POLLERR | POLLHUP | POLLNVAL;
+    const BAD_ACCESS: c_int = 10;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[repr(C)]
+    struct XErrorEvent {
+        _type: c_int,
+        _display: *mut c_void,
+        _resourceid: c_ulong,
+        _serial: c_ulong,
+        error_code: u8,
+        _request_code: u8,
+        _minor_code: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XKeyEvent {
+        _event_type: c_int,
+        _serial: c_ulong,
+        _send_event: c_int,
+        _display: *mut c_void,
+        _window: c_ulong,
+        _root: c_ulong,
+        _subwindow: c_ulong,
+        _time: c_ulong,
+        _x: c_int,
+        _y: c_int,
+        _x_root: c_int,
+        _y_root: c_int,
+        state: c_uint,
+        keycode: c_uint,
+        _same_screen: c_int,
+    }
+
+    #[repr(C)]
+    union XEvent {
+        event_type: c_int,
+        xkey: XKeyEvent,
+        _pad: [c_long; 24],
+    }
+
+    type XErrorHandler = unsafe extern "C" fn(*mut c_void, *mut XErrorEvent) -> c_int;
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XConnectionNumberFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XKeysymToKeycodeFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> u8;
+    type XGrabKeyFn =
+        unsafe extern "C" fn(*mut c_void, c_int, c_uint, c_ulong, c_int, c_int, c_int) -> c_int;
+    type XUngrabKeyFn = unsafe extern "C" fn(*mut c_void, c_int, c_uint, c_ulong) -> c_int;
+    type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
+    type XSetErrorHandlerFn = unsafe extern "C" fn(Option<XErrorHandler>) -> Option<XErrorHandler>;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: c_int) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    }
+
+    static LAST_X11_ERROR: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn capture_x11_error(_dpy: *mut c_void, ev: *mut XErrorEvent) -> c_int {
+        if !ev.is_null() {
+            let code = unsafe { (*ev).error_code };
+            LAST_X11_ERROR.store(i32::from(code), Ordering::SeqCst);
+        }
+        0
+    }
+
+    struct LibX11 {
+        dl_handle: *mut c_void,
+        open_display: XOpenDisplayFn,
+        close_display: XCloseDisplayFn,
+        default_root_window: XDefaultRootWindowFn,
+        connection_number: XConnectionNumberFn,
+        keysym_to_keycode: XKeysymToKeycodeFn,
+        grab_key: XGrabKeyFn,
+        ungrab_key: XUngrabKeyFn,
+        sync: XSyncFn,
+        pending: XPendingFn,
+        next_event: XNextEventFn,
+        set_error_handler: XSetErrorHandlerFn,
+    }
+
+    impl LibX11 {
+        fn load() -> Option<Self> {
+            let handle = unsafe { dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+            if handle.is_null() {
+                return None;
+            }
+            let sym = |name: &CStr| -> Option<*mut c_void> {
+                let p = unsafe { dlsym(handle, name.as_ptr()) };
+                (!p.is_null()).then_some(p)
+            };
+            let loaded = (|| unsafe {
+                Some(Self {
+                    dl_handle: handle,
+                    open_display: std::mem::transmute::<*mut c_void, XOpenDisplayFn>(sym(
+                        c"XOpenDisplay",
+                    )?),
+                    close_display: std::mem::transmute::<*mut c_void, XCloseDisplayFn>(sym(
+                        c"XCloseDisplay",
+                    )?),
+                    default_root_window: std::mem::transmute::<*mut c_void, XDefaultRootWindowFn>(
+                        sym(c"XDefaultRootWindow")?,
+                    ),
+                    connection_number: std::mem::transmute::<*mut c_void, XConnectionNumberFn>(
+                        sym(c"XConnectionNumber")?,
+                    ),
+                    keysym_to_keycode: std::mem::transmute::<*mut c_void, XKeysymToKeycodeFn>(sym(
+                        c"XKeysymToKeycode",
+                    )?),
+                    grab_key: std::mem::transmute::<*mut c_void, XGrabKeyFn>(sym(c"XGrabKey")?),
+                    ungrab_key: std::mem::transmute::<*mut c_void, XUngrabKeyFn>(sym(
+                        c"XUngrabKey",
+                    )?),
+                    sync: std::mem::transmute::<*mut c_void, XSyncFn>(sym(c"XSync")?),
+                    pending: std::mem::transmute::<*mut c_void, XPendingFn>(sym(c"XPending")?),
+                    next_event: std::mem::transmute::<*mut c_void, XNextEventFn>(sym(
+                        c"XNextEvent",
+                    )?),
+                    set_error_handler: std::mem::transmute::<*mut c_void, XSetErrorHandlerFn>(sym(
+                        c"XSetErrorHandler",
+                    )?),
+                })
+            })();
+            if loaded.is_none() {
+                unsafe { dlclose(handle) };
+            }
+            loaded
+        }
+    }
+
+    impl Drop for LibX11 {
+        fn drop(&mut self) {
+            if !self.dl_handle.is_null() {
+                unsafe { dlclose(self.dl_handle) };
+                self.dl_handle = ptr::null_mut();
+            }
+        }
+    }
+
+    enum X11Cmd {
+        Register {
+            spec: GlobalHotkeySpec,
+            keysym: u64,
+            mods: u32,
+            reply: mpsc::SyncSender<Result<(), PlatformError>>,
+        },
+        Unregister {
+            action_id: String,
+            reply: mpsc::SyncSender<Result<bool, PlatformError>>,
+        },
+        Shutdown,
+    }
+
+    struct GrabbedX11Key {
+        keycode: c_int,
+        mods: u32,
+        spec: GlobalHotkeySpec,
+    }
+
+    struct X11Worker {
+        wake_tx_fd: c_int,
+        queue: Arc<Mutex<VecDeque<X11Cmd>>>,
+        snapshot: Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+        handle: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl X11Worker {
+        fn try_start(callback: HotkeyEventCallback) -> Option<Self> {
+            let mut fds: [c_int; 2] = [-1, -1];
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let (rx_fd, tx_fd) = (fds[0], fds[1]);
+            let queue = Arc::new(Mutex::new(VecDeque::new()));
+            let snapshot = Arc::new(Mutex::new(BTreeMap::new()));
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+            let q_w = Arc::clone(&queue);
+            let s_w = Arc::clone(&snapshot);
+            let handle = std::thread::Builder::new()
+                .name("cloak-x11-hotkeys".into())
+                .spawn(move || {
+                    run_x11_worker(rx_fd, q_w, s_w, callback, ready_tx);
+                    unsafe { close(rx_fd) };
+                })
+                .ok();
+            let started = handle.is_some() && ready_rx.recv().unwrap_or(false);
+            if !started {
+                unsafe { close(tx_fd) };
+                if let Some(h) = handle {
+                    let _ = h.join();
+                } else {
+                    unsafe { close(rx_fd) };
+                }
+                return None;
+            }
+            Some(Self {
+                wake_tx_fd: tx_fd,
+                queue,
+                snapshot,
+                handle: Mutex::new(handle),
+            })
+        }
+
+        fn send_cmd(&self, cmd: X11Cmd) -> Result<(), PlatformError> {
+            {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .map_err(|_| PlatformError::Storage("X11 hotkey queue poisoned".into()))?;
+                q.push_back(cmd);
+            }
+            let byte: u8 = 1;
+            let _ = unsafe { write(self.wake_tx_fd, ptr::from_ref(&byte).cast::<c_void>(), 1) };
+            Ok(())
+        }
+    }
+
+    impl Drop for X11Worker {
+        fn drop(&mut self) {
+            let _ = self.send_cmd(X11Cmd::Shutdown);
+            if let Ok(mut g) = self.handle.lock()
+                && let Some(h) = g.take()
+            {
+                let _ = h.join();
+            }
+            unsafe { close(self.wake_tx_fd) };
+        }
+    }
+
+    fn run_x11_worker(
+        wake_rx_fd: c_int,
+        queue: Arc<Mutex<VecDeque<X11Cmd>>>,
+        snapshot: Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+        callback: HotkeyEventCallback,
+        ready_tx: mpsc::SyncSender<bool>,
+    ) {
+        let Some(x11) = LibX11::load() else {
+            let _ = ready_tx.send(false);
+            return;
+        };
+        let dpy = unsafe { (x11.open_display)(ptr::null()) };
+        if dpy.is_null() {
+            let _ = ready_tx.send(false);
+            return;
+        }
+        let root = unsafe { (x11.default_root_window)(dpy) };
+        let x_fd = unsafe { (x11.connection_number)(dpy) };
+        let _ = ready_tx.send(true);
+
+        let mut bindings: BTreeMap<String, GrabbedX11Key> = BTreeMap::new();
+        let mut ctx = X11RegCtx {
+            x11: &x11,
+            dpy,
+            root,
+            bindings: &mut bindings,
+            snapshot: &snapshot,
+        };
+        let mut should_exit = false;
+        let mut x_disconnected = false;
+
+        while !should_exit {
+            let mut pfds = [
+                PollFd {
+                    fd: x_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: wake_rx_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+            if pr < 0 {
+                continue;
+            }
+            if (pfds[0].revents & POLL_FATAL) != 0 {
+                x_disconnected = true;
+                break;
+            }
+            if (pfds[1].revents & POLL_FATAL) != 0 {
+                break;
+            }
+            if (pfds[1].revents & POLLIN) != 0 {
+                let mut drain = [0u8; 32];
+                let _ = unsafe { read(wake_rx_fd, drain.as_mut_ptr().cast::<c_void>(), 32) };
+                loop {
+                    let next_cmd = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(cmd) = next_cmd else {
+                        break;
+                    };
+                    match cmd {
+                        X11Cmd::Register {
+                            spec,
+                            keysym,
+                            mods,
+                            reply,
+                        } => {
+                            let res = handle_x11_register(&mut ctx, spec, keysym, mods);
+                            let _ = reply.send(res);
+                        }
+                        X11Cmd::Unregister { action_id, reply } => {
+                            let removed = if let Some(prev) = ctx.bindings.remove(&action_id) {
+                                ungrab_variants(
+                                    ctx.x11,
+                                    ctx.dpy,
+                                    ctx.root,
+                                    prev.keycode,
+                                    prev.mods,
+                                );
+                                unsafe { (ctx.x11.sync)(ctx.dpy, 0) };
+                                if let Ok(mut s) = ctx.snapshot.lock() {
+                                    s.remove(&action_id);
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            let _ = reply.send(Ok(removed));
+                        }
+                        X11Cmd::Shutdown => {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            while !should_exit && unsafe { (ctx.x11.pending)(ctx.dpy) } > 0 {
+                let mut ev = XEvent { event_type: 0 };
+                unsafe { (ctx.x11.next_event)(ctx.dpy, &mut ev) };
+                if unsafe { ev.event_type } == KEY_PRESS {
+                    let xkey = unsafe { ev.xkey };
+                    let clean_mods = xkey.state & RELEVANT_MOD_MASK;
+                    let matched = ctx.bindings.iter().find_map(|(aid, b)| {
+                        (b.keycode == xkey.keycode as c_int && b.mods == clean_mods)
+                            .then(|| aid.clone())
+                    });
+                    if let Some(action_id) = matched {
+                        callback(GlobalHotkeyEvent { action_id });
+                    }
+                }
+            }
+        }
+
+        if !x_disconnected {
+            for (_, prev) in bindings {
+                ungrab_variants(&x11, dpy, root, prev.keycode, prev.mods);
+            }
+            unsafe { (x11.sync)(dpy, 0) };
+            unsafe { (x11.close_display)(dpy) };
+        }
+        if let Ok(mut s) = snapshot.lock() {
+            s.clear();
+        }
+    }
+
+    const LOCK_VARIANTS: [u32; 4] = [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK];
+
+    struct X11RegCtx<'a> {
+        x11: &'a LibX11,
+        dpy: *mut c_void,
+        root: c_ulong,
+        bindings: &'a mut BTreeMap<String, GrabbedX11Key>,
+        snapshot: &'a Arc<Mutex<BTreeMap<String, GlobalHotkeySpec>>>,
+    }
+
+    fn ungrab_variants(x11: &LibX11, dpy: *mut c_void, root: c_ulong, keycode: c_int, mods: u32) {
+        for mask in LOCK_VARIANTS {
+            unsafe { (x11.ungrab_key)(dpy, keycode, mods | mask, root) };
+        }
+    }
+
+    fn handle_x11_register(
+        ctx: &mut X11RegCtx<'_>,
+        spec: GlobalHotkeySpec,
+        keysym: u64,
+        mods: u32,
+    ) -> Result<(), PlatformError> {
+        let chord = spec.canonical_chord();
+        for (existing_id, existing) in ctx.bindings.iter() {
+            if existing_id != &spec.action_id && existing.spec.canonical_chord() == chord {
+                return Err(PlatformError::InvalidInput(format!(
+                    "shortcut '{}' is already bound to '{}'",
+                    spec.display_keys, existing_id
+                )));
+            }
+        }
+        let keysym_native = c_ulong::try_from(keysym).unwrap_or(0);
+        let keycode = c_int::from(unsafe { (ctx.x11.keysym_to_keycode)(ctx.dpy, keysym_native) });
+        if keycode == 0 {
+            return Err(PlatformError::InvalidInput(format!(
+                "key '{}' is not mapped on the current X11 keyboard layout",
+                spec.key
+            )));
+        }
+        if let Some(cur) = ctx.bindings.get_mut(&spec.action_id)
+            && cur.keycode == keycode
+            && cur.mods == mods
+        {
+            cur.spec = spec.clone();
+            if let Ok(mut s) = ctx.snapshot.lock() {
+                s.insert(spec.action_id.clone(), spec);
+            }
+            return Ok(());
+        }
+        let prev_handler = unsafe { (ctx.x11.set_error_handler)(Some(capture_x11_error)) };
+        LAST_X11_ERROR.store(0, Ordering::SeqCst);
+        let mut grabbed = Vec::with_capacity(LOCK_VARIANTS.len());
+        let mut err_code = 0;
+        for mask in LOCK_VARIANTS {
+            unsafe {
+                (ctx.x11.grab_key)(
+                    ctx.dpy,
+                    keycode,
+                    mods | mask,
+                    ctx.root,
+                    0,
+                    GRAB_MODE_ASYNC,
+                    GRAB_MODE_ASYNC,
+                );
+                (ctx.x11.sync)(ctx.dpy, 0);
+            }
+            let code = LAST_X11_ERROR.swap(0, Ordering::SeqCst);
+            if code != 0 {
+                err_code = code;
+                break;
+            }
+            grabbed.push(mask);
+        }
+        if err_code != 0 {
+            for mask in grabbed {
+                unsafe { (ctx.x11.ungrab_key)(ctx.dpy, keycode, mods | mask, ctx.root) };
+            }
+            unsafe {
+                (ctx.x11.sync)(ctx.dpy, 0);
+                (ctx.x11.set_error_handler)(prev_handler);
+            }
+            let msg = if err_code == BAD_ACCESS {
+                format!(
+                    "Shortcut '{}' is already grabbed by X11 or another application (BadAccess).",
+                    spec.display_keys
+                )
+            } else {
+                format!(
+                    "X11 refused global shortcut '{}' (X11 error {err_code}).",
+                    spec.display_keys
+                )
+            };
+            return Err(PlatformError::InvalidInput(msg));
+        }
+        unsafe { (ctx.x11.set_error_handler)(prev_handler) };
+        if let Some(prev) = ctx.bindings.insert(
+            spec.action_id.clone(),
+            GrabbedX11Key {
+                keycode,
+                mods,
+                spec: spec.clone(),
+            },
+        ) {
+            ungrab_variants(ctx.x11, ctx.dpy, ctx.root, prev.keycode, prev.mods);
+            unsafe { (ctx.x11.sync)(ctx.dpy, 0) };
+        }
+        if let Ok(mut s) = ctx.snapshot.lock() {
+            s.insert(spec.action_id.clone(), spec);
+        }
+        Ok(())
+    }
+
+    enum LinuxHotkeyMode {
+        X11Global(X11Worker),
+        InAppOnly(InMemoryHotkeyRegistry),
+    }
+
+    /// Honest Linux global hotkey backend: uses X11 `XGrabKey` on pure X11 sessions and
+    /// explicitly reports `In-app only (Wayland session)` on Wayland (never pretending grabs work).
+    pub struct LinuxGlobalHotkeyBackend {
+        status: GlobalHotkeyBackendStatus,
+        mode: LinuxHotkeyMode,
+    }
+
+    impl LinuxGlobalHotkeyBackend {
+        pub fn new(callback: HotkeyEventCallback) -> Self {
+            let xdg = std::env::var("XDG_SESSION_TYPE").ok();
+            let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+            let x11_disp = std::env::var("DISPLAY").ok();
+            let detected = detect_linux_hotkey_status_from_env(
+                xdg.as_deref(),
+                wayland.as_deref(),
+                x11_disp.as_deref(),
+            );
+            if detected.scope == GlobalHotkeyScope::Global {
+                if let Some(worker) = X11Worker::try_start(callback) {
+                    return Self {
+                        status: detected,
+                        mode: LinuxHotkeyMode::X11Global(worker),
+                    };
+                }
+                return Self {
+                    status: GlobalHotkeyBackendStatus {
+                        scope: GlobalHotkeyScope::InAppOnly,
+                        backend_label: "X11 (libX11 unavailable)".into(),
+                        status_label: "In-app only (X11 display unavailable)".into(),
+                        detail: concat!(
+                            "Could not open X11 display via libX11.so.6; shortcuts remain active ",
+                            "inside Cloak windows."
+                        )
+                        .into(),
+                    },
+                    mode: LinuxHotkeyMode::InAppOnly(InMemoryHotkeyRegistry::default()),
+                };
+            }
+            Self {
+                status: detected,
+                mode: LinuxHotkeyMode::InAppOnly(InMemoryHotkeyRegistry::default()),
+            }
+        }
+
+        pub fn status(&self) -> GlobalHotkeyBackendStatus {
+            self.status.clone()
+        }
+    }
+
+    impl GlobalHotkeyRegistry for LinuxGlobalHotkeyBackend {
+        fn register(&self, mut spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
+            spec.modifiers = spec.normalized_modifiers();
+            match &self.mode {
+                LinuxHotkeyMode::X11Global(worker) => {
+                    let (keysym, mods) = linux_x11_keysym_and_mods(&spec)?;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    worker.send_cmd(X11Cmd::Register {
+                        spec,
+                        keysym,
+                        mods,
+                        reply: tx,
+                    })?;
+                    rx.recv().map_err(|_| {
+                        PlatformError::Unavailable("Linux X11 hotkey worker disconnected".into())
+                    })?
+                }
+                LinuxHotkeyMode::InAppOnly(mem) => mem.register(spec),
+            }
+        }
+
+        fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
+            match &self.mode {
+                LinuxHotkeyMode::X11Global(worker) => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    worker.send_cmd(X11Cmd::Unregister {
+                        action_id: action_id.to_owned(),
+                        reply: tx,
+                    })?;
+                    rx.recv().map_err(|_| {
+                        PlatformError::Unavailable("Linux X11 hotkey worker disconnected".into())
+                    })?
+                }
+                LinuxHotkeyMode::InAppOnly(mem) => mem.unregister(action_id),
+            }
+        }
+
+        fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
+            match &self.mode {
+                LinuxHotkeyMode::X11Global(worker) => worker
+                    .snapshot
+                    .lock()
+                    .map(|g| g.values().cloned().collect())
+                    .unwrap_or_default(),
+                LinuxHotkeyMode::InAppOnly(mem) => mem.active_hotkeys(),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_hotkeys::LinuxGlobalHotkeyBackend;

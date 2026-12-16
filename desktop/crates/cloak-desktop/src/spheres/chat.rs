@@ -3,6 +3,7 @@
 mod break_ui;
 mod details;
 mod picker;
+pub(crate) mod popout;
 mod review;
 mod sidebar;
 mod state;
@@ -12,6 +13,7 @@ use self::details::render_details_drawer;
 use self::picker::{
     render_missing_model_card, render_route_lock_banner, render_two_part_route_picker,
 };
+use self::popout::PopOutCommand;
 use self::review::render_review_card;
 use self::sidebar::render_thread_sidebar;
 use self::state::{ChatUiState, ChatViewCtx};
@@ -22,6 +24,7 @@ use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, Voice
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     CheckOutcome, CheckRecipe, CheckReport, format_command_line, is_javascript,
 };
+use cloak_desktop_service::domains::workspace_agent::normalize_search_text;
 use cloak_desktop_service::domains::workspace_agent::project_commit::{
     FileDiskState, FileRecoveryStatus, ReviewState,
 };
@@ -29,6 +32,7 @@ use cloak_desktop_service::{
     AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, StagedPatch,
     TurnSubmissionOutcome, WorkspaceMessage,
 };
+use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
     format_usd_micros, middle_truncate, notice_banner, privacy_pill,
@@ -145,13 +149,15 @@ impl RenderOnce for ChatSphereSurface {
                     )
                 })
         });
-        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff)
-        // AND restore any draft rolled back by an async `NotSent` runtime failure.
+        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff),
+        // resync composer after a bound pop-out closes/docks, AND restore any draft rolled back
+        // by an async `NotSent` runtime failure.
         if break_mode == BreakUiMode::Normal {
             let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
             let restored_gen = ui.read(cx).restored_draft_run_gen;
             let live_draft = self.chat_input.read(cx).value().to_string();
             let active_srv = ws.active_thread.as_deref();
+            let popout_returned = popout::take_returned_draft_resync(&ws.active_thread_id, cx);
             if prev_draft_tid != ws.active_thread_id {
                 if ui.read(cx).dictation_generation.is_some() {
                     let _ = self.service.voice_stop_dictation();
@@ -162,22 +168,24 @@ impl RenderOnce for ChatSphereSurface {
                 }
                 let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
                 if !prev_draft_tid.is_empty() {
-                    self.service
-                        .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    if !popout::is_thread_popped_out(&prev_draft_tid, cx) {
+                        self.service
+                            .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    }
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
                 } else if let Some(prev_srv_tid) = ws.previous_active_thread_id.as_deref()
                     && prev_srv_tid != ws.active_thread_id
                 {
-                    if !live_draft.is_empty() {
+                    if !live_draft.is_empty() && !popout::is_thread_popped_out(prev_srv_tid, cx) {
                         self.service
                             .workspace_save_thread_draft(prev_srv_tid, &live_draft);
                     }
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
-                } else if live_draft.is_empty() && !next_draft.is_empty() {
+                } else if (live_draft.is_empty() && !next_draft.is_empty()) || popout_returned {
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
@@ -186,6 +194,13 @@ impl RenderOnce for ChatSphereSurface {
                     u.active_draft_thread_id = ws.active_thread_id.clone();
                     u.restored_draft_run_gen = active_srv.map_or(0, |t| t.active_run_generation);
                 });
+            } else if popout_returned {
+                let fresh_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
+                if live_draft != fresh_draft {
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(fresh_draft, window, cx);
+                    });
+                }
             } else if let Some(t) = active_srv
                 && t.active_run_generation != restored_gen
                 && live_draft.is_empty()
@@ -205,39 +220,41 @@ impl RenderOnce for ChatSphereSurface {
                 });
             }
             // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
-            // or live active composer draft changes (zero per-render full-thread scans!).
+            // active thread ID, pop-out ownership, or live active composer draft changes (off-lock
+            // scan with live draft override so erasing a saved draft eliminates ghost matches).
             let search_raw = ui.read(cx).search_input.read(cx).value().to_string();
             let draft_now = self.chat_input.read(cx).value().to_string();
+            let active_popped_out = !ws.active_thread_id.is_empty()
+                && popout::is_thread_popped_out(&ws.active_thread_id, cx);
             let needs_search_refresh = {
                 let u = ui.read(cx);
                 u.search_cache_query != search_raw
                     || u.search_cache_revision != ws.search_revision
-                    || (!search_raw.trim().is_empty() && u.search_cache_live_draft != draft_now)
+                    || (!search_raw.trim().is_empty()
+                        && (u.search_cache_live_draft != draft_now
+                            || u.search_cache_active_thread_id != ws.active_thread_id
+                            || u.search_cache_active_popped_out != active_popped_out))
             };
             if needs_search_refresh {
-                let q_norm: String = search_raw
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_lowercase();
+                let q_norm = normalize_search_text(&search_raw);
                 let matched = if q_norm.is_empty() {
                     None
                 } else {
-                    let mut ids = self.service.workspace_search_thread_ids(&search_raw);
-                    let draft_norm: String = draft_now
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase();
-                    if !draft_norm.is_empty() && draft_norm.contains(&q_norm) {
-                        ids.insert(ws.active_thread_id.clone());
-                    }
-                    Some(ids)
+                    // When the active thread is popped out, its live draft lives in the pop-out
+                    // window (synced into service `t.draft`), NOT in the hidden main `chat_input`.
+                    let active_override = (!ws.active_thread_id.is_empty() && !active_popped_out)
+                        .then_some((ws.active_thread_id.as_str(), draft_now.as_str()));
+                    Some(
+                        self.service
+                            .workspace_search_thread_ids_with_draft(&search_raw, active_override),
+                    )
                 };
                 ui.update(cx, |u, _| {
                     u.search_cache_query = search_raw;
                     u.search_cache_revision = ws.search_revision;
                     u.search_cache_live_draft = draft_now;
+                    u.search_cache_active_thread_id = ws.active_thread_id.clone();
+                    u.search_cache_active_popped_out = active_popped_out;
                     u.search_cache_matched_ids = matched;
                 });
             }
@@ -320,12 +337,19 @@ impl RenderOnce for ChatSphereSurface {
                 }
             }
         }
+        let returned_scroll = (break_mode == BreakUiMode::Normal)
+            .then(|| popout::take_returned_scroll_top(&ws.active_thread_id, cx))
+            .flatten();
         ui.update(cx, |u, cx| {
-            u.sync_scroller(&scroller_key, scroller_count, cx);
+            u.sync_scroller(&scroller_key, scroller_count, returned_scroll, cx);
             if let Some((pid, dig, diff_txt)) = diff_sync_args {
                 u.sync_diff(&pid, &dig, &diff_txt, cx);
             }
         });
+        if break_mode == BreakUiMode::Normal && !ws.active_thread_id.is_empty() {
+            let live_top = ui.read(cx).scroller.read(cx).logical_scroll_top();
+            popout::record_main_scroll_top(&ws.active_thread_id, live_top, cx);
+        }
 
         let active_thread_arc = render_data.active_thread.clone();
         let active_thread = active_thread_arc.as_deref();
@@ -359,7 +383,8 @@ impl RenderOnce for ChatSphereSurface {
                     .size_0()
                     .overflow_hidden(),
             )
-            // Top workspace bar: posture, model picker button, 1-Click Paranoid, Details, BreakUI
+            // Top workspace bar: drawer, project pill, posture, model picker, usage, credits,
+            // Phone Handoff, Pop-Out/Dock, Mode Settings, 1-Click Paranoid, Details, BreakUI
             .child(render_top_workspace_bar(
                 active_thread,
                 active_grant,
@@ -472,7 +497,7 @@ fn render_top_workspace_bar(
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
     view_ctx: &ChatViewCtx<'_>,
-    cx: &App,
+    cx: &mut App,
 ) -> Stateful<Div> {
     let ws = view_ctx.ws;
     let sess = view_ctx.sess;
@@ -496,6 +521,27 @@ fn render_top_workspace_bar(
     let sidebar_open = ui_read.sidebar_open;
     let break_mode = ui_read.break_ui_mode;
     let paranoid_on = ws.paranoid_mode;
+    let active_tid = thread.map(|t| t.id.clone()).unwrap_or_default();
+    let is_popped_out = !active_tid.is_empty() && popout::is_thread_popped_out(&active_tid, cx);
+    let win_id = parent.read(cx).window_id.clone();
+    let popout_hotkey = crate::spheres::settings::shortcut_display_for(
+        &win_id,
+        &service.db_path(),
+        "pop_out_chat",
+        cx,
+    );
+    let effective_route = thread
+        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
+        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
+        .unwrap_or("local")
+        .to_owned();
+    let is_cloud_route = effective_route != "local" && effective_route != "external_local";
+    let cloud_allowed = !sess.offline_session_enforced && sess.security_profile.allows_any_cloud();
+    let project_label = match grant.filter(|g| !g.revoked) {
+        Some(g) => format!("Project: {}", end_truncate(&g.name, 16)),
+        None => "No Project".to_owned(),
+    };
+    let (usage_label, credits_label) = build_toolbar_usage_and_credits(thread, cloud_allowed);
 
     h_flex()
         .id("chat-top-workspace-bar")
@@ -511,7 +557,7 @@ fn render_top_workspace_bar(
         .border_color(cx.theme().border)
         .child(
             h_flex()
-                .gap_2()
+                .gap_1p5()
                 .items_center()
                 .flex_wrap()
                 .min_w_0()
@@ -525,6 +571,25 @@ fn render_top_workspace_bar(
                             ui_c.update(cx, |u, cx| {
                                 u.sidebar_open = !u.sidebar_open;
                                 cx.notify();
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-project-pill")
+                        .xsmall()
+                        .ghost()
+                        .label(project_label)
+                        .tooltip("Manage project scopes and memory in Local -> Projects")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Local {
+                                        sub: LocalSubRoute::MemoryProjects,
+                                    },
+                                    window,
+                                    cx,
+                                );
                             });
                         })
                 })
@@ -553,6 +618,137 @@ fn render_top_workspace_bar(
                 .gap_1p5()
                 .items_center()
                 .flex_wrap()
+                .child({
+                    let par = parent.clone();
+                    let ui_c = ui.clone();
+                    Button::new("chat-toolbar-usage-pill")
+                        .xsmall()
+                        .ghost()
+                        .label(usage_label)
+                        .tooltip(if is_cloud_route && cloud_allowed {
+                            "Inspect thread token usage and Cloud Activity"
+                        } else {
+                            "Inspect thread turn receipts in Details"
+                        })
+                        .on_click(move |_, window, cx| {
+                            if is_cloud_route && cloud_allowed {
+                                par.update(cx, |v, cx| {
+                                    let _ = v.navigate_destination(
+                                        CloakDestination::Cloud {
+                                            sub: CloudSubRoute::Activity,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            } else {
+                                ui_c.update(cx, |u, cx| {
+                                    u.details_open = true;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-credits-readout")
+                        .xsmall()
+                        .ghost()
+                        .label(credits_label)
+                        .tooltip("Open Cloud & Credits balances and spend caps")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Cloud {
+                                        sub: CloudSubRoute::Overview,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-phone-handoff")
+                        .xsmall()
+                        .ghost()
+                        .label("Phone Handoff")
+                        .tooltip("Pair Regents Mobile or hand off conversations to your phone")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Regents {
+                                        sub: RegentsSubRoute::Companion,
+                                        item_id: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    let tid = active_tid.clone();
+                    let mut btn = Button::new("chat-toolbar-popout-toggle")
+                        .xsmall()
+                        .disabled(tid.is_empty())
+                        .label(if is_popped_out {
+                            format!("Dock ({popout_hotkey})")
+                        } else {
+                            format!("Pop Out ({popout_hotkey})")
+                        })
+                        .tooltip(if is_popped_out {
+                            format!("Return conversation to Main Window ({popout_hotkey})")
+                        } else {
+                            format!("Open conversation in a separate window ({popout_hotkey})")
+                        })
+                        .on_click(move |_, window, cx| {
+                            let cmd = if is_popped_out {
+                                PopOutCommand::Dock(tid.clone())
+                            } else {
+                                PopOutCommand::PopOutOrFocus(tid.clone())
+                            };
+                            par.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(v, cmd, window, cx);
+                            });
+                        });
+                    btn = if is_popped_out {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                })
+                .child({
+                    let par = parent.clone();
+                    let route_copy = effective_route.clone();
+                    Button::new("chat-toolbar-mode-settings")
+                        .xsmall()
+                        .ghost()
+                        .label("Mode Settings")
+                        .tooltip(if is_cloud_route {
+                            "Manage Cloud route settings and credentials"
+                        } else {
+                            "Manage Local Models and on-device engines"
+                        })
+                        .on_click(move |_, window, cx| {
+                            let dest = if is_cloud_route {
+                                CloakDestination::Cloud {
+                                    sub: CloudSubRoute::from_alias(&route_copy)
+                                        .unwrap_or(CloudSubRoute::Overview),
+                                }
+                            } else {
+                                CloakDestination::Local {
+                                    sub: LocalSubRoute::Models,
+                                }
+                            };
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(dest, window, cx);
+                            });
+                        })
+                })
                 .child({
                     let svc = service.clone();
                     let par = parent.clone();
@@ -601,6 +797,36 @@ fn render_top_workspace_bar(
                     |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, cx)),
                 ),
         )
+}
+
+fn build_toolbar_usage_and_credits(
+    thread: Option<&ConversationThread>,
+    cloud_allowed: bool,
+) -> (String, String) {
+    let Some(t) = thread else {
+        return ("0 turns".into(), "Credits".into());
+    };
+    let total_tokens: u64 = t
+        .turn_receipts
+        .iter()
+        .map(|r| r.input_tokens.unwrap_or(0) + r.output_tokens.unwrap_or(0))
+        .sum();
+    let turns = t.turn_receipts.len();
+    let usage = if total_tokens > 0 {
+        format!("{} tok", format_thousands(total_tokens))
+    } else if turns > 0 {
+        format!("{turns} {}", if turns == 1 { "turn" } else { "turns" })
+    } else {
+        "Usage: 0".into()
+    };
+    let credits = if !cloud_allowed {
+        "Credits · Local".into()
+    } else if t.estimated_cost_micros > 0 {
+        format!("Credits · {}", format_usd_micros(t.estimated_cost_micros))
+    } else {
+        "Credits · $0.00".into()
+    };
+    (usage, credits)
 }
 
 fn build_posture_summary(
@@ -709,6 +935,12 @@ fn render_center_column(
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
+    if view_ctx.ui.read(cx).break_ui_mode == BreakUiMode::Normal
+        && let Some(t) = thread
+        && popout::is_thread_popped_out(&t.id, cx)
+    {
+        return render_popped_out_placeholder_card(t, view_ctx.parent, cx);
+    }
     let ws = view_ctx.ws;
     let ui = view_ctx.ui;
     let picker_open = ui.read(cx).picker_open;
@@ -1092,6 +1324,86 @@ fn render_center_column(
             view_ctx,
             cx,
         ))
+}
+
+fn render_popped_out_placeholder_card(
+    thread: &ConversationThread,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let tid_focus = thread.id.clone();
+    let tid_dock = thread.id.clone();
+    let par_focus = parent.clone();
+    let par_dock = parent.clone();
+    let title = end_truncate(&thread.title, 48);
+
+    v_flex()
+        .id("chat-center-column")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .p_6()
+        .gap_3()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_base()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("Open in Separate Window"),
+        )
+        .child(
+            div()
+                .max_w(px(460.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .text_center()
+                .child(format!(
+                    "“{title}” is popped out with single-stream Stop authority, draft sync, \
+                     and scroll preservation. Focus its window or return it here."
+                )),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .justify_center()
+                .child(
+                    Button::new("chat-popout-focus-btn")
+                        .small()
+                        .primary()
+                        .label("Focus Window")
+                        .on_click(move |_, window, cx| {
+                            let tid = tid_focus.clone();
+                            par_focus.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(
+                                    v,
+                                    PopOutCommand::PopOutOrFocus(tid),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("chat-popout-dock-btn")
+                        .small()
+                        .ghost()
+                        .label("Return to Main Window")
+                        .on_click(move |_, window, cx| {
+                            let tid = tid_dock.clone();
+                            par_dock.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(
+                                    v,
+                                    PopOutCommand::Dock(tid),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                ),
+        )
 }
 
 fn render_running_activity_bar(
