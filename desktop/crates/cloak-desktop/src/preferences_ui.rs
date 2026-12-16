@@ -241,14 +241,22 @@ impl WorkspaceWindow {
         self.finish_proposal_save(res, false, window, cx);
     }
 
-    pub fn run_juniper_check_action(&mut self, cx: &mut Context<Self>) {
+    fn run_juniper_check_inner(&mut self, cx: &mut Context<Self>) -> bool {
         match self.service.run_juniper_pottery_check(None) {
             Ok(run) => {
                 self.update_prefs(cx, |p| p.last_juniper_run = Some(run));
                 self.refresh_preferences_store(cx);
+                true
             }
-            Err(err) => self.set_pref_notice(err.to_string(), cx),
+            Err(err) => {
+                self.set_pref_notice(err.to_string(), cx);
+                false
+            }
         }
+    }
+
+    pub fn run_juniper_check_action(&mut self, cx: &mut Context<Self>) {
+        let _ = self.run_juniper_check_inner(cx);
     }
 
     pub fn apply_juniper_patch_action(&mut self, cx: &mut Context<Self>) {
@@ -431,7 +439,8 @@ impl WorkspaceWindow {
                     format!("{chars} chars · Separate protected guide (zero truncation)")
                 };
                 let (id_s, id_c, id_d) = (pg.id.clone(), pg.id.clone(), pg.id.clone());
-                let (inp_s, inp_c) = (edit_inp.clone(), edit_inp.clone());
+                let (inp_s, inp_c, pg_body_chat) =
+                    (edit_inp.clone(), edit_inp.clone(), pg.body.clone());
                 el.child(self.render_proposal_review_card(
                     ProposalCardSpec {
                         card_id: "pref-pending-guide-card",
@@ -451,7 +460,7 @@ impl WorkspaceWindow {
                         let edited = inp_c
                             .as_ref()
                             .map(|i| i.read(cx).value().to_string())
-                            .unwrap_or_default();
+                            .unwrap_or_else(|| pg_body_chat.clone());
                         this.save_pending_guide_just_this_chat(&id_c, &edited, w, cx);
                     },
                     move |this, w, cx| {
@@ -1404,11 +1413,12 @@ impl WorkspaceWindow {
                             "Use updated preferences in a new chat",
                             Btn::Primary,
                             cx.listener(|this, _, _, cx| {
-                                this.run_juniper_check_action(cx);
-                                this.set_pref_notice(
-                                    "Started a fresh conversation with updated preferences.",
-                                    cx,
-                                );
+                                if this.run_juniper_check_inner(cx) {
+                                    this.set_pref_notice(
+                                        "Started a fresh conversation with updated preferences.",
+                                        cx,
+                                    );
+                                }
                             }),
                         )),
                 )

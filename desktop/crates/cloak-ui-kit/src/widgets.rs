@@ -515,17 +515,21 @@ pub fn maybe_group_rows(
     }
 }
 
-pub fn list_or_notice(
+pub fn list_or_notice<C, E>(
     empty: bool,
     title: impl Into<SharedString>,
     body: impl Into<SharedString>,
-    list: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
+    cx: &mut C,
+    build_list: impl FnOnce(&mut C) -> E,
+) -> AnyElement
+where
+    C: std::ops::Deref<Target = App>,
+    E: IntoElement,
+{
     if empty {
         banner(NoticeTone::Neutral, title, body, cx).into_any_element()
     } else {
-        list.into_any_element()
+        build_list(cx).into_any_element()
     }
 }
 

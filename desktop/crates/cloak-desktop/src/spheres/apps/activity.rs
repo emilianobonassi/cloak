@@ -217,46 +217,52 @@ impl WorkspaceWindow {
                 count == 0,
                 "No matching activity events",
                 "Clear filters or trigger a Connected App or review action to record events.",
-                vlist_flex_frame(
-                    "apps-activity-virtual-frame",
-                    260.0,
-                    uniform_list(
-                        "apps-activity-uniform-list",
-                        count,
-                        cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|ix| {
-                                    let row = &rows_ref[ix];
-                                    let right = h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(quiet_value(row.outcome, cx))
-                                        .child(quiet_value(row.timestamp_label.clone(), cx));
-                                    vlist_row(
-                                        ("apps-act-row", ix),
-                                        48.0,
-                                        cx.theme().border,
-                                        format!("[{}] {}", row.category, end_truncate(&row.title, 60)),
-                                        Some(
-                                            format!(
-                                                "{} · {}",
-                                                end_truncate(&row.source, 32),
-                                                end_truncate(&row.detail, 52)
-                                            )
-                                            .into(),
-                                        ),
-                                        right,
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                })
-                                .collect()
-                        }),
-                    )
-                    .size_full(),
-                    cx,
-                ),
                 cx,
+                |cx| {
+                    vlist_flex_frame(
+                        "apps-activity-virtual-frame",
+                        260.0,
+                        uniform_list(
+                            "apps-activity-uniform-list",
+                            count,
+                            cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|ix| {
+                                        let row = &rows_ref[ix];
+                                        let right = h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(quiet_value(row.outcome, cx))
+                                            .child(quiet_value(row.timestamp_label.clone(), cx));
+                                        vlist_row(
+                                            ("apps-act-row", ix),
+                                            48.0,
+                                            cx.theme().border,
+                                            format!(
+                                                "[{}] {}",
+                                                row.category,
+                                                end_truncate(&row.title, 60)
+                                            ),
+                                            Some(
+                                                format!(
+                                                    "{} · {}",
+                                                    end_truncate(&row.source, 32),
+                                                    end_truncate(&row.detail, 52)
+                                                )
+                                                .into(),
+                                            ),
+                                            right,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .size_full(),
+                        cx,
+                    )
+                },
             ))
     }
 

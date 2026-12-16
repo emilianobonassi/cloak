@@ -67,19 +67,24 @@ fn finish_benchmark_run(
     notice: String,
     cx: &mut AsyncApp,
 ) {
-    let _ = weak_ent.update(cx, |s, cx| {
-        if s.benchmark_gen != next_gen {
-            return;
-        }
-        if let Some(mut h) = s.active_benchmark.take() {
-            h.mark_finished();
-        }
-        s.bench_running = false;
-        s.bench_progress = None;
-        s.status_notice = Some(notice);
-        cx.notify();
-    });
-    let _ = weak_self.update(cx, |_, cx| cx.notify());
+    let matched = weak_ent
+        .update(cx, |s, cx| {
+            if s.benchmark_gen != next_gen {
+                return false;
+            }
+            if let Some(mut h) = s.active_benchmark.take() {
+                h.mark_finished();
+            }
+            s.bench_running = false;
+            s.bench_progress = None;
+            s.status_notice = Some(notice);
+            cx.notify();
+            true
+        })
+        .unwrap_or(false);
+    if matched {
+        let _ = weak_self.update(cx, |_, cx| cx.notify());
+    }
 }
 
 impl WorkspaceWindow {

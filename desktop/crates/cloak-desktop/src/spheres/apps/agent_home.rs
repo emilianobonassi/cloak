@@ -214,73 +214,80 @@ impl WorkspaceWindow {
                 filtered_len == 0,
                 "No proposals in this domain",
                 "Staged agent proposals across all 19 MCP domains appear here for owner review.",
-                virtual_list_frame(
-                    "agent-home-proposals-virtual-box",
-                    230.0,
-                    uniform_list(
-                        "agent-home-proposals-uniform-list",
-                        filtered_len,
-                        cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|ix| {
-                                    let prop = &filtered_for_list[ix];
-                                    let wallet_pid = prop.wallet_proposal_id.clone();
-                                    let cost = prop
-                                        .cost_micro_usd
-                                        .map(format_usd_micros)
-                                        .unwrap_or_else(|| "No spend".into());
-                                    let status = match prop.status {
-                                        PendingProposalStatus::Pending => "Pending review",
-                                        PendingProposalStatus::Approved => "Approved",
-                                        PendingProposalStatus::Denied => "Declined",
-                                        PendingProposalStatus::Stale => "Stale",
-                                    };
-                                    let sub = prop.stale_reason.as_deref().unwrap_or(&prop.exact_effect);
-                                    let right = h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(quiet_value(format!("{status} · {cost}"), cx))
-                                        .when_some(wallet_pid, |h, pid| {
-                                            h.child(btn(
-                                                format!("ah-open-wallet-{pid}"),
-                                                "Review",
-                                                Btn::Primary,
-                                                locked,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.open_proposal_review(&pid, window, cx);
-                                                }),
-                                            ))
-                                        });
-                                    vlist_row(
-                                        ("ah-prop-row", ix),
-                                        54.0,
-                                        cx.theme().border,
-                                        format!(
-                                            "[{}] {} ({})",
-                                            prop.domain_title,
-                                            end_truncate(&prop.title, 46),
-                                            prop.id
-                                        ),
-                                        Some(
-                                            format!(
-                                                "{} · {}",
-                                                end_truncate(&prop.proposed_by, 22),
-                                                end_truncate(sub, 52)
-                                            )
-                                            .into(),
-                                        ),
-                                        right,
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                })
-                                .collect()
-                        }),
-                    )
-                    .size_full(),
-                    cx,
-                ),
                 cx,
+                |cx| {
+                    virtual_list_frame(
+                        "agent-home-proposals-virtual-box",
+                        230.0,
+                        uniform_list(
+                            "agent-home-proposals-uniform-list",
+                            filtered_len,
+                            cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|ix| {
+                                        let prop = &filtered_for_list[ix];
+                                        let wallet_pid = prop.wallet_proposal_id.clone();
+                                        let cost = prop
+                                            .cost_micro_usd
+                                            .map(format_usd_micros)
+                                            .unwrap_or_else(|| "No spend".into());
+                                        let status = match prop.status {
+                                            PendingProposalStatus::Pending => "Pending review",
+                                            PendingProposalStatus::Approved => "Approved",
+                                            PendingProposalStatus::Denied => "Declined",
+                                            PendingProposalStatus::Stale => "Stale",
+                                        };
+                                        let sub = prop
+                                            .stale_reason
+                                            .as_deref()
+                                            .unwrap_or(&prop.exact_effect);
+                                        let right = h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(quiet_value(format!("{status} · {cost}"), cx))
+                                            .when_some(wallet_pid, |h, pid| {
+                                                h.child(btn(
+                                                    format!("ah-open-wallet-{pid}"),
+                                                    "Review",
+                                                    Btn::Primary,
+                                                    locked,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.open_proposal_review(
+                                                            &pid, window, cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            });
+                                        vlist_row(
+                                            ("ah-prop-row", ix),
+                                            54.0,
+                                            cx.theme().border,
+                                            format!(
+                                                "[{}] {} ({})",
+                                                prop.domain_title,
+                                                end_truncate(&prop.title, 46),
+                                                prop.id
+                                            ),
+                                            Some(
+                                                format!(
+                                                    "{} · {}",
+                                                    end_truncate(&prop.proposed_by, 22),
+                                                    end_truncate(sub, 52)
+                                                )
+                                                .into(),
+                                            ),
+                                            right,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .size_full(),
+                        cx,
+                    )
+                },
             ))
             .child(section_sub(
                 format!(
