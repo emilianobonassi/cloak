@@ -5,7 +5,7 @@ use cloak_core::models::{
     DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
     TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
-use cloak_desktop_service::{ModelInventoryEntry, OfflinePackStatus};
+use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
 use cloak_ui_kit::human_plural;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -339,6 +339,60 @@ pub(crate) fn build_local_model_catalog(
         e.recommended_for_host = true;
     }
     entries
+}
+
+/// Appends Swarm-adopted and locally imported models from Wave 2A's off-lock
+/// `Arc<[LocalPickerModel]>` cache into the `Local -> Models` catalog with zero disk I/O.
+pub(crate) fn append_adopted_local_models(
+    entries: &mut Vec<LocalModelEntry>,
+    picker_models: &[LocalPickerModel],
+) {
+    let mut existing: BTreeSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+    for m in picker_models.iter().filter(|m| m.imported && m.installed) {
+        if !existing.insert(m.model_id.clone()) {
+            continue;
+        }
+        let dl_gb = (m.total_bytes as f64) / 1_000_000_000.0;
+        let summary = if m.runnable_on_host {
+            format!(
+                "Verified local/Swarm bundle ({}) ready for on-device Local Chat.",
+                m.manifest_name
+            )
+        } else {
+            format!(
+                "Verified local/Swarm bundle ({}) — {} weights are not runnable on this host.",
+                m.manifest_name, m.engine
+            )
+        };
+        entries.push(LocalModelEntry {
+            id: m.model_id.clone(),
+            display_name: m.display_name.clone(),
+            category: ModelCategoryTab::EverydayAgentic,
+            engine: m.engine.clone(),
+            repo: format!("local/{}", m.manifest_name),
+            revision: "sha256-verified".into(),
+            download_url: format!("local://{}", m.manifest_name),
+            license: "Verified local / Swarm".into(),
+            summary,
+            download_gb: dl_gb,
+            working_memory_gb: (dl_gb * 1.2).max(1.0),
+            min_ram_gib: 8,
+            context_tokens: if m.context_tokens > 0 {
+                m.context_tokens
+            } else {
+                8_192
+            },
+            installed: true,
+            has_partials: false,
+            partial_bytes: 0,
+            pinned_catalog_id: None,
+            opt_in_large: false,
+            supports_vision: false,
+            supports_tools: true,
+            recommended_for_host: false,
+            highlight_tag: Some("Swarm / Local Adopted".into()),
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
