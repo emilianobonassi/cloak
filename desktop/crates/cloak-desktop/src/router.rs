@@ -5,7 +5,7 @@ pub mod command_wheel;
 pub use command_wheel::{CommandWheelOverlayState, QuickBarOverlayState};
 
 use crate::spheres::settings::ExternalConfirmOrigin;
-use crate::state::{CloakSphere, HostReadOnlyStore, LocalSubTab};
+use crate::state::{CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
@@ -13,6 +13,7 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
     RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
 };
+use cloak_ui_kit::mark_deep_link_consumed;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 
@@ -34,6 +35,7 @@ pub fn from_core_profile(profile: SecurityProfile) -> ShellSecurityProfile {
 
 struct RouterWindowState {
     last_destination: Option<(u64, CloakDestination)>,
+    consumed_nav_seq: u64,
     bound_window_id: Option<WindowId>,
     _close_sub: Option<Subscription>,
 }
@@ -59,6 +61,30 @@ pub fn latest_destination_for_window(window_id: &str, cx: &App) -> Option<(u64, 
     cx.try_global::<RouterGlobal>()
         .and_then(|g| g.windows.get(window_id))
         .and_then(|st| st.last_destination.clone())
+}
+
+/// Consumes the latest typed destination for `window_id` at most once per monotonic `nav_seq`
+/// when `matches_sphere` returns `true` (preserving side-effect-free reads on
+/// `latest_destination_for_window` while allowing repeated identical deep links to re-apply).
+pub(crate) fn consume_destination_for_window(
+    window_id: &str,
+    cx: &mut App,
+    matches_sphere: impl FnOnce(&CloakDestination) -> bool,
+) -> Option<CloakDestination> {
+    let (seq, dest) = latest_destination_for_window(window_id, cx)?;
+    let already_consumed = cx
+        .try_global::<RouterGlobal>()
+        .and_then(|g| g.windows.get(window_id))
+        .is_some_and(|st| seq <= st.consumed_nav_seq);
+    if already_consumed || !matches_sphere(&dest) {
+        return None;
+    }
+    cx.update_global::<RouterGlobal, _>(|g, _| {
+        if let Some(st) = g.windows.get_mut(window_id) {
+            st.consumed_nav_seq = st.consumed_nav_seq.max(seq);
+        }
+    });
+    Some(dest)
 }
 
 impl RouterGlobal {
@@ -119,6 +145,7 @@ impl RouterGlobal {
                     .entry(window_id.to_owned())
                     .or_insert_with(|| RouterWindowState {
                         last_destination: None,
+                        consumed_nav_seq: 0,
                         bound_window_id: None,
                         _close_sub: None,
                     });
@@ -237,7 +264,7 @@ impl WorkspaceWindow {
             cx.notify();
             return false;
         }
-        let dest = match parsed {
+        let mut dest = match parsed {
             ShellCommand::Navigate(d) => d,
             cmd => {
                 let _ = self.service.handle_deep_link(raw_url);
@@ -248,6 +275,12 @@ impl WorkspaceWindow {
                 return self.dispatch_shell_command(cmd, window, cx);
             }
         };
+        if let CloakDestination::Work { item_id, .. } | CloakDestination::Regents { item_id, .. } =
+            &mut dest
+            && item_id.is_none()
+        {
+            *item_id = extract_safe_query_item_id(raw_url);
+        }
         if matches!(dest, CloakDestination::OAuthCallbackRedacted { .. }) {
             // Capture in-memory PKCE parameters + redacted audit record in `DesktopService`.
             if let Err(err) = self.service.handle_deep_link(raw_url) {
@@ -288,35 +321,24 @@ impl WorkspaceWindow {
                 true
             }
             CloakDestination::Local { sub } => {
-                let coarse = match sub {
-                    LocalSubRoute::Models | LocalSubRoute::OfflinePacks => {
-                        LocalSubTab::ModelsAndPacks
-                    }
-                    LocalSubRoute::MemoryProjects => LocalSubTab::MemoryAndProjects,
-                    _ => LocalSubTab::AiProfile,
-                };
                 let slug = sub.canonical_slug();
-                self.host_readonly.update(cx, |h, cx| {
-                    h.local_sub_tab = coarse;
-                    h.last_deep_link = Some(format!(
-                        "Deep link routed to {} ({slug})",
-                        CloakSphere::Local.full_title()
-                    ));
-                    cx.notify();
-                });
+                self.record_deep_link_summary(CloakSphere::Local, slug, cx);
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_local_from_router(cx);
                 self.select_sphere(CloakSphere::Local, window, cx);
                 true
             }
             CloakDestination::Cloud { sub } => {
                 self.record_deep_link_summary(CloakSphere::Cloud, sub.canonical_slug(), cx);
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_cloud_from_router(cx);
                 self.select_sphere(CloakSphere::Cloud, window, cx);
                 true
             }
             CloakDestination::Apps { sub } => {
                 self.record_deep_link_summary(CloakSphere::Apps, sub.canonical_slug(), cx);
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_apps_from_router(cx);
                 self.select_sphere(CloakSphere::Apps, window, cx);
                 true
             }
@@ -328,15 +350,17 @@ impl WorkspaceWindow {
                 });
                 self.record_deep_link_summary(CloakSphere::PrivateFunds, slug, cx);
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_private_funds_from_router(window, cx);
                 self.select_sphere(CloakSphere::PrivateFunds, window, cx);
                 true
             }
             CloakDestination::Work { sub, item_id } => {
                 let slug = sub.canonical_slug();
-                // Keep canonical `Deep link routed to Local Work (<slug>)` format for
-                // `WorkWorkbenchView::sync_deep_link`, while preserving lossless `item_id`
-                // in `RouterGlobal` and surfacing the requested item notice.
-                self.record_deep_link_summary(CloakSphere::Work, slug, cx);
+                let summary_sub = match item_id.as_deref() {
+                    Some(id) => format!("{slug}/{id}"),
+                    None => slug.to_owned(),
+                };
+                self.record_deep_link_summary(CloakSphere::Work, &summary_sub, cx);
                 if let Some(id) = item_id.as_deref() {
                     let notice = format!("Opened Local Work ({slug}) item {id}.");
                     self.session.update(cx, |s, cx| {
@@ -345,12 +369,17 @@ impl WorkspaceWindow {
                     });
                 }
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_work_from_router(cx);
                 self.select_sphere(CloakSphere::Work, window, cx);
                 true
             }
             CloakDestination::Regents { sub, item_id } => {
                 let slug = sub.canonical_slug();
-                self.record_deep_link_summary(CloakSphere::Regents, slug, cx);
+                let summary_sub = match item_id.as_deref() {
+                    Some(id) => format!("{slug}/{id}"),
+                    None => slug.to_owned(),
+                };
+                self.record_consumed_deep_link_summary(CloakSphere::Regents, &summary_sub, cx);
                 if let Some(id) = item_id.as_deref() {
                     let notice = format!("Opened Regents ({slug}) item {id}.");
                     self.session.update(cx, |s, cx| {
@@ -359,6 +388,7 @@ impl WorkspaceWindow {
                     });
                 }
                 RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                self.sync_regents_from_router(cx);
                 self.select_sphere(CloakSphere::Regents, window, cx);
                 true
             }
@@ -543,6 +573,22 @@ impl WorkspaceWindow {
         });
     }
 
+    fn record_consumed_deep_link_summary(
+        &mut self,
+        sphere: CloakSphere,
+        sub: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = mark_deep_link_consumed(&format!(
+            "Deep link routed to {} ({sub})",
+            sphere.full_title()
+        ));
+        self.host_readonly.update(cx, |h, cx| {
+            h.last_deep_link = Some(summary);
+            cx.notify();
+        });
+    }
+
     /// Executes a platform-agnostic Tray / Menu action model command.
     pub fn execute_tray_action(
         &mut self,
@@ -665,6 +711,28 @@ impl WorkspaceWindow {
         }
         false
     }
+}
+
+fn extract_safe_query_item_id(raw_url: &str) -> Option<String> {
+    let before_frag = raw_url.split('#').next().unwrap_or(raw_url);
+    let (_, query) = before_frag.split_once('?')?;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if matches!(k.trim().to_ascii_lowercase().as_str(), "task" | "item") {
+            let clean: String = v
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(64)
+                .collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
 }
 
 fn tray_nav_destination(action: TrayMenuAction) -> Option<CloakDestination> {

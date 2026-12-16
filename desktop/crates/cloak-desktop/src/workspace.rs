@@ -10,6 +10,7 @@ use cloak_desktop_service::{
     DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
     SingleInstanceLock,
 };
+use cloak_platform::chrome::ShellCommand;
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{PrivacyBadgeTone, privacy_pill};
 use gpui_kit::base::StyledExt as _;
@@ -206,6 +207,7 @@ impl WorkspaceWindow {
 
         let window_focus = cx.focus_handle();
         let review_heading_focus = cx.focus_handle();
+        window.focus(&window_focus, cx);
 
         Self {
             service,
@@ -388,6 +390,10 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
                 self.reconcile_active_review_on_resync(&snapshot, cx);
+                if snapshot.locked {
+                    self.purge_shell_overlays_on_lock_event(cx);
+                }
+                self.clamp_overlays_for_posture(cx);
                 self.refresh_host_readonly_store(cx);
             }
             ServiceEventKind::InboxUpdated { .. } => {
@@ -441,6 +447,7 @@ impl WorkspaceWindow {
                 self.refresh_all_stores(cx);
                 if locked {
                     self.active_review = None;
+                    self.purge_shell_overlays_on_lock_event(cx);
                 }
                 self.session.update(cx, |s, cx| {
                     s.locked = locked;
@@ -448,6 +455,7 @@ impl WorkspaceWindow {
                     s.os_auth_in_progress = os_auth_in_progress;
                     cx.notify();
                 });
+                self.clamp_overlays_for_posture(cx);
             }
             ServiceEventKind::WorkspaceUpdated { .. } => {
                 cx.notify();
@@ -554,9 +562,18 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.inbox.read(cx).pending_count();
         let sess = self.session.read(cx).clone();
+        let viewport_w = window.viewport_size().width;
+        let ultra_narrow = viewport_w < px(460.);
+        let rail_w = if ultra_narrow {
+            px(100.)
+        } else if viewport_w < px(640.) {
+            px(148.)
+        } else {
+            px(196.)
+        };
         let profile_label = if sess.offline_session_enforced {
             "Offline"
         } else {
@@ -569,10 +586,13 @@ impl WorkspaceWindow {
 
         v_flex()
             .id("cloak-sphere-rail")
-            .w(px(196.))
+            .w(rail_w)
+            .flex_shrink_0()
             .h_full()
-            .p_3()
+            .when(ultra_narrow, |el| el.p_1p5())
+            .when(!ultra_narrow, |el| el.p_3())
             .gap_1()
+            .overflow_hidden()
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
@@ -582,12 +602,27 @@ impl WorkspaceWindow {
                     .mb_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().text_sm().font_semibold().child("Regents Cloak"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .child(if ultra_narrow {
+                                "Cloak"
+                            } else {
+                                "Regents Cloak"
+                            }),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("GPUI 1.0 · {profile_label}")),
+                            .truncate()
+                            .child(if ultra_narrow {
+                                profile_label.to_owned()
+                            } else {
+                                format!("GPUI 1.0 · {profile_label}")
+                            }),
                     ),
             )
             .children(CloakSphere::ALL.iter().copied().map(|sphere| {
@@ -619,7 +654,11 @@ impl WorkspaceWindow {
                             .xsmall()
                             .w_full()
                             .ghost()
-                            .label("Help · Cloak Guide (F1)")
+                            .label(if ultra_narrow {
+                                "Help (F1)"
+                            } else {
+                                "Help · Cloak Guide (F1)"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_help_guide(None, window, cx);
                             })),
@@ -628,19 +667,32 @@ impl WorkspaceWindow {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Epoch {} · Gen {} · Rev {}",
-                                sess.policy_epoch,
-                                sess.service_generation,
-                                sess.accounting_revision
-                            )),
+                            .truncate()
+                            .child(if ultra_narrow {
+                                format!(
+                                    "E{}·G{}·R{}",
+                                    sess.policy_epoch,
+                                    sess.service_generation,
+                                    sess.accounting_revision
+                                )
+                            } else {
+                                format!(
+                                    "Epoch {} · Gen {} · Rev {}",
+                                    sess.policy_epoch,
+                                    sess.service_generation,
+                                    sess.accounting_revision
+                                )
+                            }),
                     ),
             )
     }
 
-    fn render_top_status_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_status_strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
+        let wheel_open = self.is_command_wheel_open(cx);
+        let quick_bar_open = self.is_quick_bar_open(cx);
+        let compact_bar = window.viewport_size().width < px(560.);
         let (pill_label, pill_tone) = if sess.offline_session_enforced {
             ("Strict Offline", PrivacyBadgeTone::LocalOnly)
         } else {
@@ -650,23 +702,57 @@ impl WorkspaceWindow {
                 SecurityProfile::PrivateCloud => ("Cloud allowed", PrivacyBadgeTone::PrivateCloud),
             }
         };
+        let quick_bar_btn = {
+            let b = Button::new("topbar-quick-bar")
+                .xsmall()
+                .label(if compact_bar { "Quick" } else { "Quick Bar" })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let _ = this.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
+                }));
+            if quick_bar_open {
+                b.primary()
+            } else {
+                b.ghost()
+            }
+        };
+        let wheel_btn = {
+            let b = Button::new("topbar-command-wheel")
+                .xsmall()
+                .label(if compact_bar {
+                    "Wheel"
+                } else {
+                    "Command Wheel"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let _ =
+                        this.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
+                }));
+            if wheel_open { b.primary() } else { b.ghost() }
+        };
         h_flex()
             .id("cloak-top-status-bar")
             .w_full()
-            .px_4()
-            .py_2()
-            .gap_3()
+            .min_w_0()
+            .when(compact_bar, |el| el.px_2().py_1p5())
+            .when(!compact_bar, |el| el.px_4().py_2())
+            .gap_2()
             .items_center()
             .justify_between()
+            .flex_wrap()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .min_w_0()
+                    .gap_1p5()
                     .items_center()
+                    .flex_wrap()
                     .child(
                         div()
-                            .text_base()
+                            .min_w_0()
+                            .truncate()
+                            .when(compact_bar, |el| el.text_sm())
+                            .when(!compact_bar, |el| el.text_base())
                             .font_semibold()
                             .child(self.active_sphere.full_title()),
                     )
@@ -674,8 +760,12 @@ impl WorkspaceWindow {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .min_w_0()
+                    .gap_1p5()
                     .items_center()
+                    .flex_wrap()
+                    .child(quick_bar_btn)
+                    .child(wheel_btn)
                     .when(self.service.is_fixture_mode(), |el| {
                         el.child(
                             div()
@@ -726,11 +816,23 @@ impl Render for WorkspaceWindow {
 
         div()
             .id("cloak-desktop-root")
+            .relative()
             .track_focus(&self.window_focus)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if Self::is_explicit_shell_overlay_chord(&ev.keystroke)
+                    && this.handle_shell_shortcut(&ev.keystroke, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "f1" {
                     if this.help_open {
                         this.close_help_guide(window, cx);
@@ -750,37 +852,45 @@ impl Render for WorkspaceWindow {
                 let _ = this.try_handle_sphere_shortcut(ev, window, cx);
             }))
             .child(
-                h_flex().size_full().child(self.render_sidebar(cx)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_top_status_strip(cx))
-                        .child(div().flex_1().overflow_hidden().map(|el| {
-                            if self.help_open {
-                                el.child(self.render_help_guide_surface(cx))
-                            } else {
-                                match self.active_sphere {
-                                    CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
-                                    CloakSphere::Local => {
-                                        el.child(self.render_local_sphere_with_tabs(cx))
-                                    }
-                                    CloakSphere::Cloud => el.child(self.render_cloud_sphere(cx)),
-                                    CloakSphere::Apps => el.child(self.render_apps_and_review(cx)),
-                                    CloakSphere::PrivateFunds => {
-                                        el.child(self.render_private_funds_sphere(cx))
-                                    }
-                                    CloakSphere::Work => el.child(self.render_work_sphere(cx)),
-                                    CloakSphere::Regents => {
-                                        el.child(self.render_regents_sphere(cx))
-                                    }
-                                    CloakSphere::Settings => {
-                                        el.child(self.render_settings_sphere(cx))
+                h_flex()
+                    .size_full()
+                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_top_status_strip(window, cx))
+                            .child(div().flex_1().overflow_hidden().map(|el| {
+                                if self.help_open {
+                                    el.child(self.render_help_guide_surface(cx))
+                                } else {
+                                    match self.active_sphere {
+                                        CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
+                                        CloakSphere::Local => {
+                                            el.child(self.render_local_sphere_with_tabs(cx))
+                                        }
+                                        CloakSphere::Cloud => {
+                                            el.child(self.render_cloud_sphere(cx))
+                                        }
+                                        CloakSphere::Apps => {
+                                            el.child(self.render_apps_and_review(cx))
+                                        }
+                                        CloakSphere::PrivateFunds => {
+                                            el.child(self.render_private_funds_sphere(cx))
+                                        }
+                                        CloakSphere::Work => el.child(self.render_work_sphere(cx)),
+                                        CloakSphere::Regents => {
+                                            el.child(self.render_regents_sphere(cx))
+                                        }
+                                        CloakSphere::Settings => {
+                                            el.child(self.render_settings_sphere(cx))
+                                        }
                                     }
                                 }
-                            }
-                        })),
-                ),
+                            })),
+                    ),
             )
+            .children(self.render_shell_overlays(window, cx))
     }
 }

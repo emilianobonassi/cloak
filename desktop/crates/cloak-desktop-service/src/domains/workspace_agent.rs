@@ -314,7 +314,10 @@ impl StagedPatch {
     }
 
     pub fn selected_count(&self) -> usize {
-        self.edits.iter().filter(|e| e.selected).count()
+        self.edits
+            .iter()
+            .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+            .count()
     }
 }
 
@@ -663,7 +666,7 @@ impl PersistedThreadMeta {
         t.title = self.title;
         t.mode = self.mode;
         t.pinned = self.pinned;
-        t.parent_thread_id = self.parent_thread_id;
+        t.parent_thread_id = self.parent_thread_id.or_else(|| t.parent_thread_id.take());
         t.selected_route_id = self.selected_route_id;
         t.selected_model_id = self.selected_model_id;
         t.selected_model = self.selected_model;
@@ -676,6 +679,68 @@ impl PersistedThreadMeta {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PersistedContinuedFrom {
+    pub legacy_id: String,
+    pub deterministic_thread_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PersistedAttachmentRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(alias = "filename")]
+    pub name: String,
+    #[serde(default)]
+    pub byte_len: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default = "default_true")]
+    pub supported: bool,
+}
+
+impl PersistedAttachmentRecord {
+    fn from_chat_attachment(a: &ChatAttachment) -> Self {
+        Self {
+            id: a.id.clone(),
+            name: a.filename.clone(),
+            byte_len: a.byte_len,
+            truncated: a
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Truncated")),
+            supported: a.supported,
+        }
+    }
+
+    fn into_chat_attachment(self, fallback_id: String) -> ChatAttachment {
+        let id = if self.id.trim().is_empty() {
+            fallback_id
+        } else {
+            self.id
+        };
+        let warning = if self.truncated {
+            Some("Truncated in legacy conversation".into())
+        } else if !self.supported {
+            is_supported_attachment(&self.name).1
+        } else {
+            None
+        };
+        ChatAttachment {
+            id,
+            filename: self.name,
+            byte_len: self.byte_len,
+            supported: self.supported,
+            warning,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedThreadSnapshot {
     id: String,
@@ -685,6 +750,12 @@ struct PersistedThreadSnapshot {
     compacted_summary: Option<String>,
     turn_receipts: Vec<TurnReceipt>,
     estimated_cost_micros: u64,
+    #[serde(default)]
+    draft: Option<String>,
+    #[serde(default)]
+    continued_from: Option<PersistedContinuedFrom>,
+    #[serde(default)]
+    attachments: Vec<PersistedAttachmentRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,7 +781,7 @@ struct PersistedSummaryEvent {
     updated_at: String,
 }
 
-fn reconstruct_thread_from_records(
+pub(crate) fn reconstruct_thread_from_records(
     session_id: &str,
     last_seq: u64,
     epoch: u64,
@@ -741,6 +812,24 @@ fn reconstruct_thread_from_records(
                     t.compacted_summary = snap.compacted_summary;
                     t.turn_receipts = snap.turn_receipts;
                     t.estimated_cost_micros = snap.estimated_cost_micros;
+                    t.draft = snap.draft.unwrap_or_default();
+                    if let Some(cf) = snap.continued_from {
+                        if t.parent_thread_id.is_none() && !cf.deterministic_thread_id.is_empty() {
+                            t.parent_thread_id = Some(cf.deterministic_thread_id);
+                        }
+                        t.log_event(
+                            "legacy_continued_from",
+                            format!("Continued from '{}' ({})", cf.title, cf.legacy_id),
+                        );
+                    }
+                    t.attachments.clear();
+                    for (ix, att) in snap.attachments.into_iter().enumerate() {
+                        let chat_att =
+                            att.into_chat_attachment(format!("att-snap-{}-{ix}", rec.seq));
+                        if !t.attachments.iter().any(|e| e.id == chat_att.id) {
+                            t.attachments.push(chat_att);
+                        }
+                    }
                     hydrated = true;
                 }
             }
@@ -777,7 +866,17 @@ fn reconstruct_thread_from_records(
                     hydrated = true;
                 }
             }
-            _ => {}
+            GateRecordKind::Attachment => {
+                if let Ok(att) =
+                    serde_json::from_str::<PersistedAttachmentRecord>(&rec.payload_json)
+                {
+                    let chat_att = att.into_chat_attachment(format!("att-seq-{}", rec.seq));
+                    if !t.attachments.iter().any(|e| e.id == chat_att.id) {
+                        t.attachments.push(chat_att);
+                    }
+                    hydrated = true;
+                }
+            }
         }
     }
     hydrated.then_some(t)
@@ -1414,6 +1513,13 @@ impl WorkspaceAgentState {
                 compacted_summary: t.compacted_summary.clone(),
                 turn_receipts: t.turn_receipts.clone(),
                 estimated_cost_micros: t.estimated_cost_micros,
+                draft: (!t.draft.is_empty()).then(|| t.draft.clone()),
+                continued_from: None,
+                attachments: t
+                    .attachments
+                    .iter()
+                    .map(PersistedAttachmentRecord::from_chat_attachment)
+                    .collect(),
             })
         else {
             return;
@@ -1689,7 +1795,10 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn compute_candidate_digest(edits: &[StagedFileEdit]) -> String {
     let mut h = Sha256::new();
-    let mut sorted: Vec<&StagedFileEdit> = edits.iter().filter(|e| e.selected).collect();
+    let mut sorted: Vec<&StagedFileEdit> = edits
+        .iter()
+        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+        .collect();
     sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     for edit in sorted {
         h.update(edit.rel_path.as_bytes());
@@ -2003,8 +2112,10 @@ fn sanitize_work_return_link(work_domain: &str, task_id: &str) -> String {
         .collect();
     if clean_task.is_empty() {
         base
+    } else if segs.is_empty() {
+        format!("{base}/overview/{clean_task}")
     } else {
-        format!("{base}?task={clean_task}")
+        format!("{base}/{clean_task}")
     }
 }
 
@@ -2835,6 +2946,7 @@ impl DesktopService {
         let trimmed = filename.trim();
         if !trimmed.is_empty() {
             let active_id = g.workspace_agent.active_thread_id.clone();
+            let att_id = format!("att-{}", &Uuid::new_v4().simple().to_string()[..8]);
             let blob_ref = g
                 .workspace_agent
                 .gate_store
@@ -2842,7 +2954,7 @@ impl DesktopService {
             let (supported, warning) = is_supported_attachment(trimmed);
             if let Some(t) = g.workspace_agent.active_thread_mut() {
                 t.attachments.push(ChatAttachment {
-                    id: format!("att-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    id: att_id.clone(),
                     filename: trimmed.to_owned(),
                     byte_len,
                     supported,
@@ -2850,10 +2962,19 @@ impl DesktopService {
                 });
                 t.updated_at = short_now();
             }
+            let payload = serde_json::json!({
+                "id": att_id,
+                "name": trimmed,
+                "byte_len": byte_len,
+                "truncated": false,
+                "supported": supported,
+                "blob_ref": blob_ref,
+            })
+            .to_string();
             g.workspace_agent.record_gate_event_with_blobs(
                 &active_id,
                 GateRecordKind::Attachment,
-                serde_json::json!({ "filename": trimmed, "blob_ref": blob_ref }).to_string(),
+                payload,
                 vec![blob_ref],
             );
         }
@@ -2862,9 +2983,18 @@ impl DesktopService {
 
     pub fn workspace_remove_attachment(&self, att_id: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
+        let active_id = g.workspace_agent.active_thread_id.clone();
+        let mut removed = false;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
+            let before = t.attachments.len();
             t.attachments.retain(|a| a.id != att_id);
-            t.updated_at = short_now();
+            if t.attachments.len() != before {
+                t.updated_at = short_now();
+                removed = true;
+            }
+        }
+        if removed {
+            g.workspace_agent.persist_thread_snapshot(&active_id);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -4058,17 +4188,22 @@ impl DesktopService {
         }
     }
 
-    /// Re-reads live disk bytes for the existing staged patch without holding `self.inner.lock()`,
-    /// rebuilding fresh base hashes, unified diffs, and `ApprovalBindingV3` without overwriting
-    /// external edits or fabricating any synthetic comments.
+    /// Re-reads live disk bytes for pending/un-applied staged edits without holding
+    /// `self.inner.lock()`, rebuilding fresh base hashes, unified diffs, and `ApprovalBindingV3`
+    /// while strictly preserving already-saved `StagedFileStatus::Applied` entries,
+    /// `undo_records`, and `applied_operation_id`.
     pub fn workspace_review_again(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (active_id, grant, existing_edits, existing_citations, is_fixture) = {
+        let (active_id, grant, existing_patch, is_fixture) = {
             let g = self.inner.lock().expect("service lock");
+            let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
             let t = g
                 .workspace_agent
                 .thread_by_id(&active_id)
                 .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
+            if t.run_state.is_active() {
+                return Ok(g.workspace_agent.snapshot(policy_epoch));
+            }
             let gid = t
                 .project_grant_id
                 .as_ref()
@@ -4079,31 +4214,72 @@ impl DesktopService {
                 .get(gid)
                 .cloned()
                 .ok_or_else(|| ServiceError::NotFound("project grant".into()))?;
-            let (edits, cites) = t
-                .staged_patch
-                .as_ref()
-                .map(|p| (p.edits.clone(), p.citations.clone()))
-                .unwrap_or_default();
             (
                 active_id,
                 grant,
-                edits,
-                cites,
+                t.staged_patch.clone(),
                 g.workspace_agent.fixture_mode,
             )
         };
         if grant.revoked {
             return Err(ServiceError::GrantRevoked);
         }
+        let existing_edits = existing_patch
+            .as_ref()
+            .map(|p| p.edits.clone())
+            .unwrap_or_default();
+        let existing_citations = existing_patch
+            .as_ref()
+            .map(|p| p.citations.clone())
+            .unwrap_or_default();
+        let applied_paths: BTreeSet<String> = existing_patch
+            .as_ref()
+            .map(|p| {
+                p.edits
+                    .iter()
+                    .filter(|e| e.status == StagedFileStatus::Applied)
+                    .map(|e| e.rel_path.clone())
+                    .chain(p.undo_records.iter().map(|u| u.rel_path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prev_selected: BTreeMap<String, bool> = existing_edits
+            .iter()
+            .map(|e| (e.rel_path.clone(), e.selected))
+            .collect();
+
         let (refreshed, refreshed_citations) = if grant.disposable_sample && is_fixture {
-            let (edits, cites, _) = stage_disposable_juniper_sample(&grant)?;
-            (edits, cites)
+            let (sample_edits, cites, _) = stage_disposable_juniper_sample(&grant)?;
+            let pending = sample_edits
+                .into_iter()
+                .filter(|e| !applied_paths.contains(&e.rel_path))
+                .map(|mut e| {
+                    if let Some(&sel) = prev_selected.get(&e.rel_path) {
+                        e.selected = sel;
+                    }
+                    e
+                })
+                .collect();
+            (pending, cites)
         } else {
             let mut list = Vec::new();
             for edit in existing_edits {
+                if !matches!(
+                    edit.status,
+                    StagedFileStatus::Pending | StagedFileStatus::ConflictStale
+                ) || applied_paths.contains(&edit.rel_path)
+                {
+                    continue;
+                }
                 let target = validate_scoped_rel_path(&grant.root_path, &edit.rel_path)
                     .map_err(ServiceError::Runtime)?;
-                let live_text = fs::read_to_string(&target).unwrap_or_default();
+                let live_text = if target.exists() {
+                    fs::read_to_string(&target).map_err(|e| {
+                        ServiceError::Runtime(format!("Cannot read {}: {e}", edit.rel_path))
+                    })?
+                } else {
+                    String::new()
+                };
                 if live_text == edit.proposed_text {
                     continue;
                 }
@@ -4138,44 +4314,111 @@ impl DesktopService {
             return Err(ServiceError::GrantRevoked);
         }
         if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-            if refreshed.is_empty() {
+            let (live_patch_id, live_headline, preserved_edits, live_undo, live_op_id) = t
+                .staged_patch
+                .as_ref()
+                .map(|p| {
+                    let kept: Vec<StagedFileEdit> = p
+                        .edits
+                        .iter()
+                        .filter(|e| {
+                            matches!(
+                                e.status,
+                                StagedFileStatus::Applied | StagedFileStatus::Reverted
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    (
+                        p.patch_id.clone(),
+                        p.headline.clone(),
+                        kept,
+                        p.undo_records.clone(),
+                        p.applied_operation_id.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            let live_applied_paths: BTreeSet<String> = preserved_edits
+                .iter()
+                .filter(|e| e.status == StagedFileStatus::Applied)
+                .map(|e| e.rel_path.clone())
+                .chain(live_undo.iter().map(|u| u.rel_path.clone()))
+                .collect();
+            let pending: Vec<StagedFileEdit> = refreshed
+                .into_iter()
+                .filter(|e| !live_applied_paths.contains(&e.rel_path))
+                .collect();
+            let pending_paths: BTreeSet<String> =
+                pending.iter().map(|e| e.rel_path.clone()).collect();
+            let has_pending = !pending.is_empty();
+            let has_undo = !live_undo.is_empty();
+
+            if !has_pending && !has_undo {
                 t.staged_patch = None;
                 t.run_state = AgentRunState::Ready;
             } else {
-                let candidate_digest = compute_candidate_digest(&refreshed);
-                let headline = refreshed
+                let mut combined_edits: Vec<StagedFileEdit> = preserved_edits
+                    .into_iter()
+                    .filter(|e| {
+                        e.status == StagedFileStatus::Applied
+                            || !pending_paths.contains(&e.rel_path)
+                    })
+                    .collect();
+                combined_edits.extend(pending.iter().cloned());
+                let candidate_digest = compute_candidate_digest(&combined_edits);
+                let headline = pending
                     .first()
                     .map(|e| e.summary.clone())
+                    .or_else(|| (!live_headline.is_empty()).then_some(live_headline))
                     .unwrap_or_else(|| format!("{} · refreshed diff", grant.name));
-                let binding = build_workspace_approval_binding(
-                    "cloak_project_apply_changes",
-                    &grant.root_path.display().to_string(),
-                    &candidate_digest,
-                    0,
-                    &policy_snap,
-                );
+                let approval_binding = has_pending.then(|| {
+                    build_workspace_approval_binding(
+                        "cloak_project_apply_changes",
+                        &grant.root_path.display().to_string(),
+                        &candidate_digest,
+                        0,
+                        &policy_snap,
+                    )
+                });
+                let patch_id = if has_pending || live_patch_id.is_empty() {
+                    format!("patch-{}", &Uuid::new_v4().simple().to_string()[..8])
+                } else {
+                    live_patch_id
+                };
+                let undo_paths: Vec<String> =
+                    live_undo.iter().map(|u| u.rel_path.clone()).collect();
                 t.staged_patch = Some(StagedPatch {
-                    patch_id: format!("patch-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    patch_id,
                     grant_id: grant.id.clone(),
                     grant_generation: grant.generation,
                     preference_revision: t.preference_audit.preference_revision,
                     headline,
                     citations: refreshed_citations,
-                    edits: refreshed,
+                    edits: combined_edits,
                     candidate_digest,
                     guest_check: GuestCheckState::NotRun,
-                    undo_records: Vec::new(),
-                    applied_operation_id: None,
-                    approval_binding: Some(binding),
+                    undo_records: live_undo,
+                    applied_operation_id: live_op_id,
+                    approval_binding,
                 });
-                t.run_state = AgentRunState::ReviewReady;
+                t.run_state = if has_pending {
+                    AgentRunState::ReviewReady
+                } else {
+                    AgentRunState::Verified {
+                        summary: format!(
+                            "No remaining pending edits. Already saved & verified (Undo available): {}.",
+                            undo_paths.join(", ")
+                        ),
+                    }
+                };
             }
             t.log_event(
                 "refresh",
-                "Re-read live disk bytes and rebuilt staged diff preserving external edits.",
+                "Re-read live disk bytes for pending edits while preserving saved Undo records.",
             );
             t.updated_at = short_now();
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
@@ -4318,7 +4561,7 @@ impl DesktopService {
             let files_copied: Vec<String> = patch
                 .edits
                 .iter()
-                .filter(|e| e.selected)
+                .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
                 .map(|e| e.rel_path.clone())
                 .collect();
             if files_copied.is_empty() {
@@ -4357,7 +4600,7 @@ impl DesktopService {
                     let map = patch
                         .edits
                         .iter()
-                        .filter(|e| e.selected)
+                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
                         .map(|e| (e.rel_path.clone(), e.proposed_text.clone()))
                         .collect::<BTreeMap<_, _>>();
                     Some((
@@ -4543,7 +4786,12 @@ impl DesktopService {
             if is_active {
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
-            if let Some(prior_op) = &patch_clone.applied_operation_id
+            let has_pending_selected = patch_clone
+                .edits
+                .iter()
+                .any(|e| e.selected && e.status == StagedFileStatus::Pending);
+            if !has_pending_selected
+                && let Some(prior_op) = &patch_clone.applied_operation_id
                 && let Some(prior_summary) = g
                     .workspace_agent
                     .applied_patch_outcomes
@@ -4635,10 +4883,19 @@ impl DesktopService {
                 Err(err_msg) => {
                     let mut g = self.inner.lock().expect("service lock");
                     if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                        let prior_undo = t
+                            .staged_patch
+                            .as_ref()
+                            .is_some_and(|p| !p.undo_records.is_empty());
+                        let tail = if prior_undo {
+                            "No additional files were saved (earlier saved files still have Undo)."
+                        } else {
+                            "Nothing was saved."
+                        };
                         if t.run_state == AgentRunState::Applying {
                             t.run_state = AgentRunState::NeedsReview {
                                 reason: format!(
-                                    "Apply refused before first write: {err_msg}. Nothing was saved."
+                                    "Apply refused before first write: {err_msg}. {tail}"
                                 ),
                             };
                         }
@@ -4654,16 +4911,23 @@ impl DesktopService {
         if !stale_files.is_empty() {
             let mut g = self.inner.lock().expect("service lock");
             if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                let mut prior_undo = false;
                 if let Some(patch) = t.staged_patch.as_mut() {
+                    prior_undo = !patch.undo_records.is_empty();
                     for edit in &mut patch.edits {
                         if stale_files.contains(&edit.rel_path) {
                             edit.status = StagedFileStatus::ConflictStale;
                         }
                     }
                 }
+                let save_note = if prior_undo {
+                    "No additional files were saved (earlier saved files still have Undo)"
+                } else {
+                    "Nothing was saved"
+                };
                 t.run_state = AgentRunState::NeedsReview {
                     reason: format!(
-                        "Another editor changed {} during review. Nothing was saved — click Review again to refresh.",
+                        "Another editor changed {} during review. {save_note} — click Review again to refresh.",
                         stale_files.join(", ")
                     ),
                 };
@@ -4741,8 +5005,31 @@ impl DesktopService {
                 Err(err_msg) => {
                     let mut g = self.inner.lock().expect("service lock");
                     if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                        if let Some(patch) = t.staged_patch.as_mut()
+                            && patch.patch_id == patch_id
+                        {
+                            patch.approval_binding = None;
+                            if err_msg.contains("changed externally") {
+                                for e in &mut patch.edits {
+                                    if e.rel_path == edit.rel_path
+                                        && e.status == StagedFileStatus::Pending
+                                    {
+                                        e.status = StagedFileStatus::ConflictStale;
+                                    }
+                                }
+                            }
+                        }
+                        let has_prior_undo = t
+                            .staged_patch
+                            .as_ref()
+                            .is_some_and(|p| !p.undo_records.is_empty());
                         let saved_prefix = if applied_names.is_empty() {
-                            "Nothing was saved.".to_owned()
+                            if has_prior_undo {
+                                "No additional files were saved; earlier saved files still have Undo available."
+                                    .to_owned()
+                            } else {
+                                "Nothing was saved.".to_owned()
+                            }
                         } else {
                             format!(
                                 "Saved & verified {} (Undo available): {}.",

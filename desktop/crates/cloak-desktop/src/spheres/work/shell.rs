@@ -7,7 +7,7 @@ use super::schema::{
     ActionBlocker, BlockerSeverity, ReadinessActionKind, WORK_TAB_SPECS, WorkCategory, WorkItemRow,
     WorkProposalDrawer, WorkTabId, platform_honesty_notice,
 };
-use super::state::WorkWorkbenchView;
+use super::state::{TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, break_ui_toolbar, btn, choice_btn,
@@ -483,7 +483,7 @@ impl WorkWorkbenchView {
                     .filter_map(|ix| {
                         let row = rows_rc.get(ix)?.clone();
                         let is_sel = selected_id.as_deref() == Some(row.id.as_str());
-                        let (rid, rid_btn, row_rev) = (row.id.clone(), row.id.clone(), row.clone());
+                        let (row_sel, row_btn, row_rev) = (row.clone(), row.clone(), row.clone());
                         let right = v_flex()
                             .items_end()
                             .gap_1()
@@ -497,8 +497,13 @@ impl WorkWorkbenchView {
                                         format!("work-select-{ix}-{}", row.id),
                                         pick(is_sel, "Selected", "Inspect"),
                                         Btn::Ghost,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.select_row_id(rid_btn.clone(), cx);
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_taskmarket_row(
+                                                row_btn.clone(),
+                                                TaskDetailIntent::Inspect,
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                     ))
                                     .when(row.proposal_operation_id.is_some(), |r| {
@@ -531,8 +536,13 @@ impl WorkWorkbenchView {
                                 ),
                             ),
                             right,
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_row_id(rid.clone(), cx);
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_taskmarket_row(
+                                    row_sel.clone(),
+                                    TaskDetailIntent::Inspect,
+                                    window,
+                                    cx,
+                                );
                             }),
                             cx,
                         ))
@@ -559,6 +569,10 @@ impl WorkWorkbenchView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (row_draft, row_rev) = (row.clone(), row.clone());
+        let has_retry_for_row = self
+            .pending_detail_retry
+            .as_ref()
+            .is_some_and(|r| r.row.id == row.id);
         let mut items = vec![
             kv_row(
                 row.title.clone(),
@@ -582,6 +596,16 @@ impl WorkWorkbenchView {
                         ))
                     },
                 )
+                .when(has_retry_for_row, |el| {
+                    el.child(act_btn(
+                        "detail-tm-retry-btn",
+                        "Retry",
+                        Btn::Primary,
+                        cx.listener(|this, _, window, cx| {
+                            this.retry_pending_taskmarket_detail(window, cx)
+                        }),
+                    ))
+                })
                 .when(row.proposal_operation_id.is_some(), |el| {
                     el.child(act_btn(
                         "detail-open-proposal",

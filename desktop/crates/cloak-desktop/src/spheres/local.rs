@@ -25,6 +25,7 @@ use crate::spheres::local::registry::{
 };
 use crate::state::LocalSubTab;
 use crate::workspace::WorkspaceWindow;
+use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
 use cloak_ui_kit::{BreakUiMode, NoticeTone, agent_details_strip, notice_banner};
 use gpui_kit::base::StyledExt as _;
@@ -69,6 +70,26 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    pub fn apply_local_sub_route(&mut self, sub: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(page) = sub.and_then(resolve_page_from_route_alias) {
+            self.navigate_local_page(page, cx);
+        }
+    }
+
+    pub(crate) fn sync_local_from_router(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(CloakDestination::Local { sub }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::Local { .. })
+            })
+        else {
+            return false;
+        };
+        let target = resolve_page_from_route_alias(sub.canonical_slug())
+            .unwrap_or_else(|| local_page_for_sub_route(sub));
+        self.navigate_local_page(target, cx);
+        true
+    }
+
     pub(crate) fn set_local_status_notice(&mut self, msg: String, cx: &mut Context<Self>) {
         let ent = local_ui_entity(&self.window_id, cx);
         ent.update(cx, |s, cx| {
@@ -91,6 +112,13 @@ impl WorkspaceWindow {
             .filter(|i| i.status == PreferenceStatus::Pending)
             .count();
 
+        let routed_page = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+            matches!(d, CloakDestination::Local { .. })
+        })
+        .and_then(|d| match d {
+            CloakDestination::Local { sub } => Some(local_page_for_sub_route(sub)),
+            _ => None,
+        });
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let (
             active_page,
@@ -107,29 +135,19 @@ impl WorkspaceWindow {
                 sess.security_profile,
                 sess.offline_session_enforced,
             );
-            // Reconcile external deep-link / sub-tab navigation from `router.rs`
-            // ONLY for genuine Local deep links (never hijacked by Settings/Chat/OAuth links!).
-            let sub_changed = host_store.local_sub_tab != st.last_synced_sub_tab;
-            let link_changed = host_store.last_deep_link != st.last_synced_deep_link;
-            if sub_changed || link_changed {
-                let from_local_link = host_store
-                    .last_deep_link
-                    .as_deref()
-                    .and_then(extract_local_deep_link_sub_route)
-                    .and_then(resolve_page_from_route_alias);
-                if let Some(p) = from_local_link
-                    && (link_changed
-                        || sub_changed && router_sub_tab_for_page(p) == host_store.local_sub_tab)
-                {
-                    st.active_page = p;
-                } else if sub_changed {
-                    st.active_page = match host_store.local_sub_tab {
-                        LocalSubTab::AiProfile => LocalPage::AiProfile,
-                        LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
-                        LocalSubTab::ModelsAndPacks => LocalPage::Models,
-                    };
-                }
+            // Reconcile typed `CloakDestination::Local` fallback (or legacy `local_sub_tab` switch).
+            if let Some(page) = routed_page {
+                st.active_page = page;
+                st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
+            } else if host_store.local_sub_tab != st.last_synced_sub_tab {
+                st.active_page = match host_store.local_sub_tab {
+                    LocalSubTab::AiProfile => LocalPage::AiProfile,
+                    LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
+                    LocalSubTab::ModelsAndPacks => LocalPage::Models,
+                };
                 st.last_synced_sub_tab = host_store.local_sub_tab;
+            }
+            if host_store.last_deep_link != st.last_synced_deep_link {
                 st.last_synced_deep_link = host_store.last_deep_link.clone();
             }
             let inbox_n = st
@@ -439,17 +457,24 @@ fn coarse_sub_tab_for_page(target: LocalPage) -> LocalSubTab {
     }
 }
 
-/// Mirrors `router.rs`'s `LocalSubTab` bucket so repeated `cloak://local/<subroute>` links resolve accurately.
-fn router_sub_tab_for_page(target: LocalPage) -> LocalSubTab {
-    match target {
-        LocalPage::Models | LocalPage::Datasets => LocalSubTab::ModelsAndPacks,
-        LocalPage::MemoryProjects => LocalSubTab::MemoryAndProjects,
-        _ => LocalSubTab::AiProfile,
+const fn local_page_for_sub_route(sub: LocalSubRoute) -> LocalPage {
+    match sub {
+        LocalSubRoute::Overview => LocalPage::Overview,
+        LocalSubRoute::Models => LocalPage::Models,
+        LocalSubRoute::Benchmarks => LocalPage::Benchmarks,
+        LocalSubRoute::Swarm => LocalPage::Swarm,
+        LocalSubRoute::Files => LocalPage::Library,
+        LocalSubRoute::Websites => LocalPage::Websites,
+        LocalSubRoute::Notebooks => LocalPage::Notebooks,
+        LocalSubRoute::Recipes => LocalPage::Recipes,
+        LocalSubRoute::Voice => LocalPage::Voice,
+        LocalSubRoute::Media => LocalPage::Media,
+        LocalSubRoute::Inbox => LocalPage::Inbox,
+        LocalSubRoute::AiProfile => LocalPage::AiProfile,
+        LocalSubRoute::MemoryProjects => LocalPage::MemoryProjects,
+        LocalSubRoute::SecretsBroker => LocalPage::SecretsBroker,
+        LocalSubRoute::OfflinePacks => LocalPage::Datasets,
+        LocalSubRoute::Archive => LocalPage::Archive,
+        LocalSubRoute::LocalAccess => LocalPage::LocalAccess,
     }
-}
-
-fn extract_local_deep_link_sub_route(summary: &str) -> Option<&str> {
-    let rest = summary.strip_prefix("Deep link routed to Local (")?;
-    let sub = rest.strip_suffix(')')?;
-    if sub.is_empty() { None } else { Some(sub) }
 }

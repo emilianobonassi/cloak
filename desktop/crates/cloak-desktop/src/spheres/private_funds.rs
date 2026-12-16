@@ -11,9 +11,9 @@ use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateClearSignRequest, PrivateFundsRailId,
 };
+use cloak_platform::chrome::{CloakDestination, PrivateFundsSubRoute};
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, break_ui_toolbar, dev_preview_banner, mark_deep_link_consumed,
-    notice_banner, parse_deep_link_sub_route, window_mount_hook,
+    BreakUiMode, NoticeTone, break_ui_toolbar, dev_preview_banner, notice_banner, window_mount_hook,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -92,7 +92,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let win_id = self.window_id.clone();
-        let switched = with_window_state(cx, &win_id, |s| s.apply_sub_route(sub, item_id));
+        let norm_sub = sub.map(normalize_private_funds_slug);
+        let switched = with_window_state(cx, &win_id, |s| s.apply_sub_route(norm_sub, item_id));
         if let Some(target) = switched {
             self.apply_rail_change_lifecycle(target, cx);
             ensure_window_inputs(window, cx, &win_id);
@@ -101,6 +102,22 @@ impl WorkspaceWindow {
             self.active_review = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn sync_private_funds_from_router(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(CloakDestination::PrivateFunds { sub }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::PrivateFunds { .. })
+            })
+        else {
+            return false;
+        };
+        self.apply_private_funds_sub_route(Some(private_funds_state_slug(sub)), None, window, cx);
+        true
     }
 
     fn apply_rail_change_lifecycle(&self, target: PrivateFundsRailId, cx: &mut Context<Self>) {
@@ -126,25 +143,16 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn render_private_funds_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let last_dl = self.host_readonly.read(cx).last_deep_link.clone();
         let win_id = self.window_id.clone();
-
-        let pending_dl = last_dl.as_deref().and_then(|dl| {
-            let (sub, item_id) =
-                parse_deep_link_sub_route(dl, &["Deep link routed to Private Funds ("])?;
-            Some((dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
+        let pending_sub = crate::router::consume_destination_for_window(&win_id, cx, |d| {
+            matches!(d, CloakDestination::PrivateFunds { .. })
+        })
+        .and_then(|d| match d {
+            CloakDestination::PrivateFunds { sub } => Some(private_funds_state_slug(sub)),
+            _ => None,
         });
-        let switched_rail = if let Some((raw_dl, sub, item_id)) = pending_dl {
-            let marked = mark_deep_link_consumed(&raw_dl);
-            self.host_readonly.update(cx, |h, _| {
-                h.last_deep_link = Some(marked);
-            });
-            with_window_state(cx, &win_id, |s| {
-                s.apply_sub_route(Some(&sub), item_id.as_deref())
-            })
-        } else {
-            None
-        };
+        let switched_rail = pending_sub
+            .and_then(|sub| with_window_state(cx, &win_id, |s| s.apply_sub_route(Some(sub), None)));
         if let Some(target) = switched_rail {
             self.apply_rail_change_lifecycle(target, cx);
             let weak = cx.weak_entity();
@@ -235,6 +243,7 @@ impl WorkspaceWindow {
                         open
                     })
                 {
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }))
@@ -477,5 +486,34 @@ impl WorkspaceWindow {
                 ));
             }
         });
+    }
+}
+
+const fn private_funds_state_slug(sub: PrivateFundsSubRoute) -> &'static str {
+    match sub {
+        PrivateFundsSubRoute::Overview => "overview",
+        PrivateFundsSubRoute::PrivacyPools => "privacy-pools",
+        PrivateFundsSubRoute::Railgun => "railgun",
+        PrivateFundsSubRoute::Zcash => "zcash",
+        PrivateFundsSubRoute::PqaiEthereum => "pqai-ethereum",
+        PrivateFundsSubRoute::Aztec => "aztec-zkmoney",
+        PrivateFundsSubRoute::Tacit => "tacit",
+        PrivateFundsSubRoute::Seal => "seal",
+        PrivateFundsSubRoute::Zama => "zama",
+        PrivateFundsSubRoute::Monerium => "monerium",
+        PrivateFundsSubRoute::GnosisVpn => "gnosis-vpn",
+        PrivateFundsSubRoute::HardwareCustody => "native-signer",
+    }
+}
+
+fn normalize_private_funds_slug(raw: &str) -> &str {
+    match raw.trim() {
+        "privacy-pools-v2" => "privacy-pools",
+        "seal-sepolia" => "seal",
+        "zama-sepolia" => "zama",
+        "monerium-sepa" => "monerium",
+        "gnosis-vpn-hopr" => "gnosis-vpn",
+        "native-signer-defi" => "native-signer",
+        other => other,
     }
 }

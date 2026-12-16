@@ -47,12 +47,18 @@ pub(crate) fn render_review_card(
         .edits
         .iter()
         .any(|e| e.status == StagedFileStatus::ConflictStale);
-    let has_pending = patch
+    let has_any_pending = patch
+        .edits
+        .iter()
+        .any(|e| e.status == StagedFileStatus::Pending);
+    let has_selected_pending = patch
         .edits
         .iter()
         .any(|e| e.status == StagedFileStatus::Pending && e.selected);
-    let can_apply =
-        has_pending && !has_conflict && selected_count > 0 && patch.approval_binding.is_some();
+    let can_apply = has_selected_pending
+        && !has_conflict
+        && selected_count > 0
+        && patch.approval_binding.is_some();
     let can_undo = !patch.undo_records.is_empty();
     let is_sample = grant.is_some_and(|g| g.disposable_sample);
 
@@ -69,11 +75,33 @@ pub(crate) fn render_review_card(
         ),
         _ if has_conflict => (
             NoticeTone::SecurityOrange,
-            "File changed externally — nothing was saved",
+            if can_undo {
+                "File changed externally — earlier saved files still have Undo"
+            } else {
+                "File changed externally — nothing was saved"
+            },
             Some(
-                "Click Review again to re-read disk files without overwriting external edits."
+                "Click Review again to re-read remaining disk files without overwriting external edits."
                     .into(),
             ),
+        ),
+        _ if can_undo && has_any_pending => (
+            NoticeTone::InfoBlue,
+            "Partial save active — review remaining changes",
+            Some(format!(
+                "{} already saved (Undo available) · {} remaining selected · digest {}.",
+                human_plural(patch.undo_records.len(), "file", "files"),
+                human_plural(selected_count, "file", "files"),
+                middle_truncate(&patch.candidate_digest, 16)
+            )),
+        ),
+        _ if can_undo => (
+            NoticeTone::LiveGreen,
+            "Saved & verified on disk",
+            Some(format!(
+                "{} saved (Undo available) · no pending edits remain.",
+                human_plural(patch.undo_records.len(), "file", "files")
+            )),
         ),
         _ => (
             NoticeTone::Neutral,
@@ -526,7 +554,9 @@ pub(crate) fn render_review_card(
                     )
                 })
                 .when(
-                    has_conflict || matches!(thread.run_state, AgentRunState::NeedsReview { .. }),
+                    has_conflict
+                        || matches!(thread.run_state, AgentRunState::NeedsReview { .. })
+                        || (has_any_pending && patch.approval_binding.is_none()),
                     |el| {
                         let svc = service.clone();
                         let par = parent.clone();
@@ -542,7 +572,7 @@ pub(crate) fn render_review_card(
                         )
                     },
                 )
-                .when(is_sample && has_pending && !has_conflict, |el| {
+                .when(is_sample && has_any_pending && !has_conflict, |el| {
                     let svc = service.clone();
                     let par = parent.clone();
                     let ui_c = ui.clone();

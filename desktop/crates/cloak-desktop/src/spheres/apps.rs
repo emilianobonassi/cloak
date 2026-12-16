@@ -17,10 +17,11 @@ use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{DispatchFaultInjector, LifecycleEvent, PresenceEvidence};
+use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
-    dev_preview_banner, end_truncate, mark_deep_link_consumed, middle_truncate, notice_banner,
-    parse_deep_link_sub_route, quiet_value, window_mount_hook,
+    dev_preview_banner, end_truncate, middle_truncate, notice_banner, quiet_value,
+    window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -252,11 +253,23 @@ impl WorkspaceWindow {
         self.update_apps_ui(cx, |st| st.apply_sub_route(sub, item_id));
     }
 
+    pub(crate) fn sync_apps_from_router(&self, cx: &mut Context<Self>) -> bool {
+        let Some(CloakDestination::Apps { sub }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::Apps { .. })
+            })
+        else {
+            return false;
+        };
+        self.update_apps_ui(cx, |st| {
+            st.apply_sub_route(Some(sub.canonical_slug()), None)
+        });
+        true
+    }
+
     pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let host_store = self.host_readonly.read(cx);
-        let host = host_store.host.clone();
-        let last_dl = host_store.last_deep_link.clone();
+        let host = self.host_readonly.read(cx).host.clone();
         let items = self.inbox.read(cx).items.clone();
         let offline = sess.offline_session_enforced;
         let effective_profile = if offline {
@@ -271,41 +284,28 @@ impl WorkspaceWindow {
             offline,
         };
 
-        let pending_apps_dl = last_dl.as_deref().and_then(|dl| {
-            let (sub, item_id) = parse_deep_link_sub_route(
-                dl,
-                &[
-                    "Deep link routed to Connected Apps & Agent Home (",
-                    "Deep link routed to Connected Apps (",
-                    "Deep link routed to Agent Home (",
-                ],
-            )?;
-            Some((dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
+        let pending_sub = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+            matches!(d, CloakDestination::Apps { .. })
+        })
+        .and_then(|d| match d {
+            CloakDestination::Apps { sub } => Some(sub.canonical_slug()),
+            _ => None,
         });
-        let needs_write = pending_apps_dl.is_some()
+        let needs_write = pending_sub.is_some()
             || cx
                 .try_global::<AppsSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))
                 .is_some_and(|st| st.needs_reconcile(stamp));
         let ui = if needs_write {
-            let consumed_dl = pending_apps_dl
-                .as_ref()
-                .map(|(raw, _, _)| mark_deep_link_consumed(raw));
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
-            if let Some((_, sub, item_id)) = pending_apps_dl {
-                st.apply_sub_route(Some(&sub), item_id.as_deref());
+            if let Some(sub) = pending_sub {
+                st.apply_sub_route(Some(sub), None);
             }
             st.reconcile_posture_persistent(stamp);
-            let out = st.clone();
-            if let Some(marked) = consumed_dl {
-                self.host_readonly.update(cx, |h, _| {
-                    h.last_deep_link = Some(marked);
-                });
-            }
-            out
+            st.clone()
         } else {
             cx.try_global::<AppsSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))

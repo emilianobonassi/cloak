@@ -16,10 +16,10 @@ use self::schema::{
 use self::state::CloudSphereGlobal;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, break_ui_toolbar, card_box, choice_btn, dev_preview_banner,
-    mark_deep_link_consumed, notice_banner, parse_deep_link_sub_route, quiet_value,
-    window_mount_hook,
+    notice_banner, quiet_value, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -46,10 +46,23 @@ impl WorkspaceWindow {
         self.update_cloud_ui(cx, |st| st.apply_sub_route(sub, item_id));
     }
 
+    pub(crate) fn sync_cloud_from_router(&self, cx: &mut Context<Self>) -> bool {
+        let Some(CloakDestination::Cloud { sub }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::Cloud { .. })
+            })
+        else {
+            return false;
+        };
+        self.update_cloud_ui(cx, |st| {
+            st.apply_sub_route(Some(sub.canonical_slug()), None)
+        });
+        true
+    }
+
     pub(crate) fn render_cloud_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let host_store = self.host_readonly.read(cx);
-        let (host, last_dl) = (host_store.host.clone(), host_store.last_deep_link.clone());
+        let host = self.host_readonly.read(cx).host.clone();
         let offline = sess.offline_session_enforced;
         let effective_profile = if offline {
             SecurityProfile::LocalOnly
@@ -57,18 +70,14 @@ impl WorkspaceWindow {
             sess.security_profile
         };
 
-        let pending_dl = last_dl.as_deref().and_then(|dl| {
-            let (sub, item) = parse_deep_link_sub_route(
-                dl,
-                &[
-                    "Deep link routed to Cloud & Credits (",
-                    "Deep link routed to Private Cloud (",
-                    "Deep link routed to Cloud (",
-                ],
-            )?;
-            Some((dl.to_owned(), sub.to_owned(), item.map(str::to_owned)))
+        let pending_sub = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+            matches!(d, CloakDestination::Cloud { .. })
+        })
+        .and_then(|d| match d {
+            CloakDestination::Cloud { sub } => Some(sub.canonical_slug()),
+            _ => None,
         });
-        let needs_write = pending_dl.is_some()
+        let needs_write = pending_sub.is_some()
             || cx
                 .try_global::<CloudSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))
@@ -83,14 +92,11 @@ impl WorkspaceWindow {
                 });
 
         let (ui, stamp) = if needs_write {
-            let consumed_dl = pending_dl
-                .as_ref()
-                .map(|(raw, _, _)| mark_deep_link_consumed(raw));
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
-            if let Some((_, sub, item)) = pending_dl {
-                st.apply_sub_route(Some(&sub), item.as_deref());
+            if let Some(sub) = pending_sub {
+                st.apply_sub_route(Some(sub), None);
             }
             let stamp = st.reconcile_posture_persistent(
                 sess.policy_epoch,
@@ -99,13 +105,7 @@ impl WorkspaceWindow {
                 offline,
                 sess.tor_available,
             );
-            let out = (st.clone(), stamp);
-            if let Some(marked) = consumed_dl {
-                self.host_readonly.update(cx, |h, _| {
-                    h.last_deep_link = Some(marked);
-                });
-            }
-            out
+            (st.clone(), stamp)
         } else {
             let st = cx
                 .try_global::<CloudSphereGlobal>()
