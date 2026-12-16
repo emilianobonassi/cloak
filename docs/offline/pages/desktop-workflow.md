@@ -26,7 +26,7 @@ If you are wondering *"where did my files go?"* or *"my changes disappeared"*:
 2. **If you clicked Discard or closed an unsaved session:** Your original files were intentionally left untouched. Nothing was written or deleted.
 3. **If another editor saved the file mid-review:** Cloak stops before writing, preserves your external edit, and offers **Review again** against the latest disk bytes.
 4. **Undo a saved change:** While the saved files still match what Cloak wrote, click **Undo** to review and apply the reverse patch.
-5. Open [Local → Memory & Projects](cloak://local/profile) to inspect active folder grants and project paths.
+5. Open [Local → Memory & Projects](cloak://local/projects) to inspect active folder grants, project paths, and revocation controls.
 
 ## Isolated Linux checks unavailable {#linux-checks-unavailable}
 

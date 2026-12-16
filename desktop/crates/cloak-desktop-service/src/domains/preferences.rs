@@ -247,6 +247,8 @@ impl DesktopService {
         }
         g.preferences.revoke_revision(run.pinned_revision.clone());
         g.preferences.agent_personalization_enabled = false;
+        let new_rev = g.preferences.revision_counter;
+        g.workspace_agent.enforce_preference_revocation(new_rev);
         g.ledger.save_preferences(&g.preferences)?;
         run.patch_invalidated = true;
         run.revoked = true;

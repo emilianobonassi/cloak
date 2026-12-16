@@ -321,11 +321,12 @@ impl PreferencesStore {
     }
 }
 
-/// Sub-tab selector inside `CloakSphere::Local` (`AI Profile` vs. read-only `Models & Packs`).
+/// Sub-tab selector inside `CloakSphere::Local`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LocalSubTab {
     #[default]
     AiProfile,
+    MemoryAndProjects,
     ModelsAndPacks,
 }
 

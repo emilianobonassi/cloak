@@ -2,7 +2,7 @@
 
 Hardware-matched MLX and llama.cpp GGUF models (Qwen4-35B-A3B, Inkling 2 Mini, Qwen 3.8 Flash Next), Local Model Studio, models.user.toml, and loopback server discovery.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 Open **Local → Models** to choose a model for **Local Chat**. If you already run a model in Ollama or LM Studio, look under **Local Servers** first. You may be able to use it without downloading another copy.
 

@@ -2,7 +2,7 @@
 
 Encrypted local threads, 2-part Cloud Provider + Model picker, hover local downloads, startup Suggestions, attachments, Voice Dictation, Pop-Out Windows, and Phone Handoff.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 Open **Chat** with `⌘⌥1` on Mac or `Ctrl+Alt+1` on Windows and Linux. Check the selected model and where it runs before sending a message.
 

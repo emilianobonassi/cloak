@@ -2,7 +2,7 @@
 
 Offline speech transcription, Supertonic 3 neural TTS playback, and private local audio summarization with zero cloud upload.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **Voice Notes** (**Local → Voice & Media → Voice Notes**, plus inline **Voice** dictation in **Chat** and **Quick Bar**) turns spoken thoughts, meetings, and imported audio or video files into searchable transcripts, structured summaries, and action items **100% offline**. Zero audio bytes and zero transcript bytes ever touch a cloud server unless you explicitly copy text into a cloud thread yourself.
 

@@ -6,3 +6,4 @@ pub mod lifecycle;
 pub mod preferences;
 pub mod types;
 pub mod wallet_review;
+pub mod workspace_agent;

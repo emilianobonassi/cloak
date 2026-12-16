@@ -18,6 +18,12 @@ pub mod preferences;
 pub mod runtime_bridge;
 pub mod service;
 
+pub use domains::workspace_agent::{
+    AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,
+    RouteLock, StagedFileEdit, StagedFileStatus, StagedPatch, ToolChronologyItem,
+    TurnPreferenceAudit, WorkspaceAgentSnapshot, WorkspaceMessage, build_unified_diff,
+    validate_scoped_rel_path,
+};
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};
 pub use host_readonly::{

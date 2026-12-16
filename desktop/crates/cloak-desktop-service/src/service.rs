@@ -21,6 +21,7 @@ pub use crate::domains::types::{
     EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ProverLeaseHandle,
     STREAM_CHUNKS, ServiceError, ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck,
 };
+use crate::domains::workspace_agent::WorkspaceAgentState;
 #[cfg(any(test, feature = "fixture-pilot"))]
 use crate::fake_worker::FakeCustodyWorker;
 use crate::host_readonly::{OAuthCallbackParams, ReadOnlyHostSnapshot, inspect_readonly_host_dir};
@@ -54,6 +55,7 @@ pub(crate) struct ServiceInner {
     pub(crate) readonly_host_dir: Option<PathBuf>,
     pub(crate) readonly_host_snapshot: ReadOnlyHostSnapshot,
     pub(crate) pending_oauth_callbacks: BTreeMap<String, OAuthCallbackParams>,
+    pub(crate) workspace_agent: WorkspaceAgentState,
 }
 
 /// Shared UI-agnostic desktop application service.
@@ -114,6 +116,7 @@ impl DesktopService {
             readonly_host_dir: readonly_host_dir.map(Path::to_path_buf),
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
+            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf()),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -207,6 +210,7 @@ impl DesktopService {
             readonly_host_dir: None,
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
+            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf()),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),

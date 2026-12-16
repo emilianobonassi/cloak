@@ -2,7 +2,7 @@
 
 Localhost gateway (127.0.0.1:8742) with unified app cards, 14+ coding tools, Context MCP, Hermes Remote MCP Bridge, Smart Failover, and Shielded Grant Ledger.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **Connected Apps (Cloak Incognito)** is Regents Cloak's localhost-only AI gateway at **`http://127.0.0.1:8742`** (`acceptLocalOnly = true`, cross-origin browser `Origin` requests rejected). Instead of scattering raw cloud API keys across fourteen IDE configs, shell profiles, and `.env` files, you wire every coding agent and SDK once to Cloak Incognito—and keep your keys, privacy firewall, Tor transport, and spend limits under one inspectable switchboard.
 

@@ -94,6 +94,9 @@ impl WorkspaceWindow {
                 if target == CloakSphere::Local {
                     let sub = match sub_route.as_deref() {
                         Some("local-models" | "offline" | "models") => LocalSubTab::ModelsAndPacks,
+                        Some("projects" | "memory" | "memory-projects") => {
+                            LocalSubTab::MemoryAndProjects
+                        }
                         _ => LocalSubTab::AiProfile,
                     };
                     self.host_readonly.update(cx, |h, cx| {

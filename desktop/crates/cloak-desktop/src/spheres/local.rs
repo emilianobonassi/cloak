@@ -44,6 +44,24 @@ impl WorkspaceWindow {
                         btn
                     })
                     .child({
+                        let mut btn = Button::new("local-tab-projects")
+                            .xsmall()
+                            .label("Memory & Projects")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.host_readonly.update(cx, |h, cx| {
+                                    h.local_sub_tab = LocalSubTab::MemoryAndProjects;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }));
+                        btn = if sub_tab == LocalSubTab::MemoryAndProjects {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn
+                    })
+                    .child({
                         let mut btn = Button::new("local-tab-models-packs")
                             .xsmall()
                             .label("Models & Offline Packs")
@@ -70,11 +88,123 @@ impl WorkspaceWindow {
                     .overflow_hidden()
                     .map(|el| match sub_tab {
                         LocalSubTab::AiProfile => el.child(self.render_local_ai_profile_sphere(cx)),
+                        LocalSubTab::MemoryAndProjects => {
+                            el.child(self.render_local_memory_and_projects(cx))
+                        }
                         LocalSubTab::ModelsAndPacks => {
                             el.child(self.render_local_models_and_packs(cx))
                         }
                     }),
             )
+    }
+
+    fn render_local_memory_and_projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.service.workspace_agent_snapshot();
+        v_flex()
+            .id("local-memory-projects-surface")
+            .size_full()
+            .p_4()
+            .gap_3()
+            .overflow_y_scroll()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_sm().font_semibold().child("Memory & Projects"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Inspect active folder grants, scoped paths, and revoke project access at any time.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("local-projects-try-sample")
+                            .xsmall()
+                            .primary()
+                            .label("Try sample (Juniper Pottery)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.service.workspace_try_juniper_sample();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(ws.grants.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "No project folders granted yet. Use Try sample above or grant a folder in Chat Agent mode.",
+                        ),
+                )
+            })
+            .children(ws.grants.into_iter().map(|grant| {
+                let grant_id = grant.id.clone();
+                let state_label = if grant.revoked {
+                    "Revoked"
+                } else if grant.disposable_sample {
+                    "Active · Disposable sample"
+                } else {
+                    "Active · Scoped folder"
+                };
+                h_flex()
+                    .id(format!("project-grant-{}", grant.id))
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(format!("{} · {state_label}", grant.name)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · gen {} · excluded: {}",
+                                        grant.root_path.display(),
+                                        grant.generation,
+                                        grant.excluded_patterns.join(", ")
+                                    )),
+                            ),
+                    )
+                    .when(!grant.revoked, |row| {
+                        row.child(
+                            Button::new(format!("revoke-grant-{grant_id}"))
+                                .xsmall()
+                                .danger()
+                                .label("Revoke access")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.service.workspace_revoke_grant(&grant_id);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }))
     }
 
     fn render_local_models_and_packs(&self, cx: &mut Context<Self>) -> impl IntoElement {

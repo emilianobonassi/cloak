@@ -2,7 +2,7 @@
 
 Enforceable Security Profiles (Local only, Anon only, All modes), Offline Session locks, bundled Tor 0.4.9.16, Cover Traffic, and macOS/Windows/Linux sandboxing.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 Every privacy feature inside Cloak is only as trustworthy as the master switchboard enforcing what is allowed to touch the network—and the sandbox isolating what runs inside it. In Cloak `0.11.3` Stable, **1-Click Paranoid Mode Phase 2**, **`PolicyEpoch`** + strict **Security Profiles** (`Local only`, `Anon only` Tor-only, `All modes`), **`Strict Offline Session`**, mandatory **sidecar SHA-256/Authenticode verification** (`sidecar_integrity.rs`), **per-session 256-bit authenticated & zeroized custody IPC** (`CLOAK_SENDER_AUTH_TOKEN` + peer UID checks + macOS `OwnerAuth` Touch ID signing), the bundled **Tor `0.4.9.16` engine + bounded Cover Traffic**, and per-OS **Sealed Sandboxing** govern Chat, Connected Apps (Cloak Incognito), Personal Agent Home, Wallets, Private Funds, PhoneHandoff, and Work simultaneously.
 

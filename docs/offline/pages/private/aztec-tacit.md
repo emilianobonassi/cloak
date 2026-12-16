@@ -2,7 +2,7 @@
 
 Sandboxed, testnet-only Aztec Stage 1 adapter and dev-preview Tacit & STARFISH V2 archive verifier / ERC-8810 PQ (both excluded from production bundles).
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 Cloak's **Private** workspace includes four public testnet/preview rails in **Mac `0.11.3 (1474)` Stable & Beta**—**Aztec Private preview (`zk.money`)**, **Zama Confidential Tokens (Sepolia)**, **SEAL (Sepolia)**, and **Tacit & STARFISH V2**—while keeping **mainnet execution compile-locked off** across every preview rail and keeping optional Aztec/SEAL/PQ runtime-pack binaries strictly excluded from production `Cloak.app` bundles (`scripts/verify_prod_exclusion.py`).
 

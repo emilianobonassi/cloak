@@ -2,7 +2,7 @@
 
 Connect opt-in Library RAG folders, Portable AI Profile, USER.md/MEMORY.md, Private Inbox, and Permission Center strictly inside offline Local AI.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **Local Access** (**Local → Offline Packs → Local Access** and **Local → Files / Inbox & Profile**) gives your offline Local AI chat rich context from your own folders, PDFs, codebases, personal memory, Apple PIM connectors, and **Portable AI Profile**—while building a **hard code-level wall** between your private files and every external network rail.
 

@@ -2,7 +2,7 @@
 
 How Private Cloud AI complements Local AI across 14 core providers (+ Pearl Inference & Malibu in 0.11.0 Beta), Local Rewriter, Tor vs Direct routing, offline EVM wallets, Arc/CCTP bridging, and 30-day spend charts.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **Cloud AI** (`⌘⌥3` / `Ctrl+Alt+3`) lets you compare remote providers and choose how to connect. Each provider has its own billing, account and privacy terms.
 

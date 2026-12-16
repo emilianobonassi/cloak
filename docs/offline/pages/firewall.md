@@ -2,7 +2,7 @@
 
 3-layer Two-Way Disclosure Firewall, pre-send secret blocking (0 bytes sent), reversible PII masking, opt-in NewmeanPII protection (blocks on error), Firewall Test Sheet, and Spend Guardrails.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 In Cloak **0.10.6**, Secret Tripwire has been unified and renamed **Private Data Mask**—paired with a **3-Layer Two-Way Disclosure Firewall** and automatic **Spend Guardrails (`SpendLedger`)** across Cloud Chat, Connected Apps (Cloak Incognito), Guest Agent microVMs, and Taskmarket deliverables.
 

@@ -2,7 +2,7 @@
 
 Managed Akash decentralized GPU credits with OpenAI-compatible tooling and explicit 30-day error-log exception disclosure.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **[AkashML](https://akashml.com/docs)** (`api.akashml.com/v1`) brings managed decentralized GPU inference from the Akash compute network into Regents Cloak with clean OpenAI compatibility and simple prepaid credits—no AKT wallet, node leases, or deployment SDL manifests required.
 

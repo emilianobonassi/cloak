@@ -2,7 +2,7 @@
 
 Direct-host serverless open-weight inference with documented in-memory zero retention behind Cloak's Privacy Shield.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.3 Win/Linux Beta)**
+> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
 
 **[DeepInfra](https://deepinfra.com/privacy)** (`api.deepinfra.com/v1/openai`) gives developers fast, low-latency serverless inference for frontier open-weight models directly from DeepInfra's own compute stack—eliminating intermediate multi-hop API gateways while offering a straightforward **zero-retention privacy policy** on serverless open model calls.
 

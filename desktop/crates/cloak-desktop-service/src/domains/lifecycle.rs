@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::domains::types::{
     LifecycleEvent, ProverLeaseHandle, ServiceError, ServiceEvent, ServiceEventKind, TeardownAck,
 };
-use crate::service::{DesktopService, broadcast_event, profile_to_wire};
+use crate::service::{DesktopService, broadcast_event, profile_to_wire, wire_to_profile};
 
 impl DesktopService {
     pub fn set_owned_clipboard_secret(&self, token: Option<String>) -> Result<(), ServiceError> {
@@ -266,6 +266,10 @@ impl DesktopService {
                 }
                 let live_gen = g.meta.service_generation;
                 let live_epoch = g.meta.policy_epoch;
+                let cur_prof = wire_to_profile(&g.meta.security_profile);
+                let cur_off = g.meta.offline_session_enforced;
+                g.workspace_agent
+                    .enforce_lifecycle_boundary(true, cur_prof, cur_off);
                 let lock_msg = format!("Hard lock teardown at gen {live_gen} epoch {live_epoch}.");
                 let _ = g
                     .ledger
