@@ -3,6 +3,7 @@
 //! `on_window_closed` eviction, and `/break-ui` worst-case data boundary fixtures.
 
 use crate::workspace::WorkspaceWindow;
+use cloak_core::FirewallRewriteMode;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
@@ -287,6 +288,13 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "security profile local tor anon offline cloud",
     ),
     (
+        "search.paranoid",
+        "Paranoid Mode",
+        "One-click posture locking Anonymous cloud (Tor), Cover Traffic, and Prompt Rewriting",
+        SettingsTab::General,
+        "paranoid mode tor cover rewrite ephemeral high security",
+    ),
+    (
         "search.updates",
         "Signed Software Updates",
         "Paused automatically under Local only, Anonymous cloud, and Offline Session",
@@ -355,6 +363,20 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "Configure the loopback port used by Connected Apps (default 8742)",
         SettingsTab::Advanced,
         "port 8742 localhost door incognito",
+    ),
+    (
+        "search.cover",
+        "Tor Cover Traffic",
+        "Bounded random public page fetches over isolated Tor circuits",
+        SettingsTab::Advanced,
+        "cover traffic tor decoy circuit noise",
+    ),
+    (
+        "search.rewriter",
+        "Prompt Rewriter",
+        "Local grammar-constrained prompt rewording before cloud dispatch",
+        SettingsTab::Advanced,
+        "prompt rewriter reword grammar stylometry review automatic",
     ),
     (
         "search.spend",
@@ -691,6 +713,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_rewrite_mode() -> FirewallRewriteMode {
+    FirewallRewriteMode::Review
+}
+
 /// Canonical persisted settings shared across all windows backed by the same DB directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -722,6 +748,8 @@ pub struct PersistedSettings {
     pub per_call_cap_micro_usd: u64,
     pub show_agent_tooltips: bool,
     pub cover_traffic: bool,
+    #[serde(default = "default_rewrite_mode")]
+    pub rewrite_mode: FirewallRewriteMode,
     pub persist_kv_cache: bool,
     pub free_memory_minutes: u16,
     pub remote_hosts: Vec<RemoteHostEntry>,
@@ -757,6 +785,7 @@ impl Default for PersistedSettings {
             per_call_cap_micro_usd: 2_000_000,
             show_agent_tooltips: false,
             cover_traffic: true,
+            rewrite_mode: FirewallRewriteMode::Review,
             persist_kv_cache: false,
             free_memory_minutes: 2,
             remote_hosts: Vec::new(),
@@ -1139,7 +1168,7 @@ impl SettingsUiState {
                 self.commit_field_draft(
                     SettingsInputField::DoorPort,
                     port.to_string(),
-                    format!("Saved CloakDoor port localhost:{port}. Restart listener to apply."),
+                    format!("Applying CloakDoor port localhost:{port} (loopback only)…"),
                 );
                 true
             }
@@ -1855,10 +1884,36 @@ impl SettingsGlobal {
                             _ => None,
                         };
                         if let Some(save) = save_fn {
-                            let _ = Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
-                                ((), save(ui, prefs))
-                            });
-                            let _ = weak.update(cx, |_, cx| cx.notify());
+                            if field == SettingsInputField::DoorPort {
+                                let in_break = Self::ensure(&wid, &db, cx).0.break_ui_mode
+                                    != BreakUiMode::Normal;
+                                if in_break {
+                                    Self::mutate_ui(&wid, &db, cx, |ui| {
+                                        ui.d.status_banner = Some(
+                                            "BreakUI preview active — real CloakDoor port unchanged."
+                                                .into(),
+                                        );
+                                    });
+                                    let _ = weak.update(cx, |_, cx| cx.notify());
+                                    return;
+                                }
+                                let (applied, saved) =
+                                    Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
+                                        let ok = save(ui, prefs);
+                                        (ok.then_some(prefs.door_port), ok)
+                                    });
+                                if saved && let Some(port) = applied {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.apply_door_port_from_settings(port, cx);
+                                    });
+                                }
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            } else {
+                                let _ = Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
+                                    ((), save(ui, prefs))
+                                });
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            }
                         }
                     }
                     _ => {}

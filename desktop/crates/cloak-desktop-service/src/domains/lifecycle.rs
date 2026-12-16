@@ -5,6 +5,7 @@ use cloak_core::memory_governor::{LeasePriority, Preemptibility, WorkLeaseKind};
 use cloak_core::security_profile::SecurityProfile;
 use std::time::Instant;
 
+use crate::domains::door_gateway::DoorLifecycleAction;
 use crate::domains::types::{
     LifecycleEvent, PresenceEvidence, ProverLeaseHandle, ServiceError, ServiceEvent,
     ServiceEventKind, TeardownAck,
@@ -256,6 +257,7 @@ impl DesktopService {
         let mut clipboard_cleared = false;
         let mut cancelled_unclaimed = Vec::new();
         let mut preserved_claimed = Vec::new();
+        let mut door_action: Option<DoorLifecycleAction> = None;
         let message: String;
 
         match event {
@@ -311,6 +313,7 @@ impl DesktopService {
                 let _ = g
                     .ledger
                     .record_audit("system", 0, "session_unlocked", &unlock_msg);
+                door_action = Some(DoorLifecycleAction::Unlocked);
                 message = "Unlocked with fresh authorized snapshot.".into();
             }
             LifecycleEvent::UnlockWithVerifiedPresence(presence) => {
@@ -347,12 +350,14 @@ impl DesktopService {
                 let _ = g
                     .ledger
                     .record_audit("system", 0, "session_unlocked", &unlock_msg);
+                door_action = Some(DoorLifecycleAction::Unlocked);
                 message = "Unlocked with verified owner presence.".into();
             }
             LifecycleEvent::DoorPaused(paused) => {
                 g.meta.apps_paused = paused;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
+                door_action = Some(DoorLifecycleAction::DoorPaused(paused));
                 message = if paused {
                     "Connected Apps paused.".into()
                 } else {
@@ -362,6 +367,7 @@ impl DesktopService {
             LifecycleEvent::TorAvailabilityChanged(avail) => {
                 g.meta.tor_available = avail;
                 g.ledger.save_meta(&g.meta)?;
+                door_action = Some(DoorLifecycleAction::TorChanged(avail));
                 message = if avail {
                     "Tor route available.".into()
                 } else {
@@ -480,6 +486,14 @@ impl DesktopService {
             | LifecycleEvent::EmergencyLockdown
             | LifecycleEvent::OfflineEnforced(true)
             | LifecycleEvent::SecurityProfileChanged(_) => {
+                if let LifecycleEvent::SecurityProfileChanged(prof) = event
+                    && g.door_gateway.is_paranoid_locked_against(prof)
+                {
+                    return Err(ServiceError::ExecutionBlocked(
+                        "Connections are locked to Anonymous cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first."
+                            .into(),
+                    ));
+                }
                 hard_locked = true;
                 g.pending_oauth_callbacks.clear();
                 if g.meta.owned_clipboard_token.take().is_some() {
@@ -487,17 +501,37 @@ impl DesktopService {
                 }
                 let reason = match event {
                     LifecycleEvent::SystemSleep | LifecycleEvent::ScreenSleep => {
+                        door_action = Some(DoorLifecycleAction::HardSuspend(
+                            "CloakDoor stopped on system sleep. Unlock or resume to restart.",
+                        ));
                         "Locked when system went to sleep".to_owned()
                     }
-                    LifecycleEvent::SessionLock => "Locked on OS session lock".to_owned(),
-                    LifecycleEvent::UserSwitch => "Locked on OS user switch".to_owned(),
-                    LifecycleEvent::EmergencyLockdown => "Locked by Emergency Lockdown".to_owned(),
+                    LifecycleEvent::SessionLock => {
+                        door_action = Some(DoorLifecycleAction::HardSuspend(
+                            "CloakDoor stopped on OS session lock. Unlock or resume to restart.",
+                        ));
+                        "Locked on OS session lock".to_owned()
+                    }
+                    LifecycleEvent::UserSwitch => {
+                        door_action = Some(DoorLifecycleAction::HardSuspend(
+                            "CloakDoor stopped on OS user switch. Unlock or resume to restart.",
+                        ));
+                        "Locked on OS user switch".to_owned()
+                    }
+                    LifecycleEvent::EmergencyLockdown => {
+                        door_action = Some(DoorLifecycleAction::HardSuspend(
+                            "CloakDoor stopped by Emergency Lockdown. Unlock or resume to restart.",
+                        ));
+                        "Locked by Emergency Lockdown".to_owned()
+                    }
                     LifecycleEvent::OfflineEnforced(true) => {
                         g.meta.offline_session_enforced = true;
+                        door_action = Some(DoorLifecycleAction::OfflineChanged(true));
                         "Locked because Offline Session is enforced".to_owned()
                     }
                     LifecycleEvent::SecurityProfileChanged(prof) => {
                         g.meta.security_profile = profile_to_wire(prof).to_owned();
+                        door_action = Some(DoorLifecycleAction::ProfileChanged(prof));
                         if prof == SecurityProfile::LocalOnly {
                             "Locked in Local only security profile".to_owned()
                         } else {
@@ -544,6 +578,7 @@ impl DesktopService {
                 g.meta.offline_session_enforced = false;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
+                door_action = Some(DoorLifecycleAction::OfflineChanged(false));
                 message = "Offline Session disabled.".into();
             }
         }
@@ -564,9 +599,19 @@ impl DesktopService {
             preserved_claimed_attempts: preserved_claimed,
             message,
         };
-        if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
+        if locked
+            || cur_profile == SecurityProfile::LocalOnly
+            || cur_offline
+            || door_action.is_some()
+        {
             drop(g);
-            let _ = self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);
+            if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
+                let _ =
+                    self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);
+            }
+            if let Some(action) = door_action {
+                self.door_gateway_handle_lifecycle(action);
+            }
             g = self.inner.lock().expect("service lock");
             seq = g.ledger.last_audit_seq().unwrap_or(seq);
             os_auth = g.os_auth_in_progress;

@@ -6,6 +6,7 @@ use crate::state::{
     PreferencesStore, ReviewSession,
 };
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
 use cloak_desktop_service::{
     DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
     SingleInstanceLock,
@@ -193,6 +194,7 @@ pub struct WorkspaceWindow {
     entered_chat_on_first_click: bool,
     traffic_inspector_open: bool,
     agents_popover_open: bool,
+    door_action_gen: u64,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
 }
@@ -359,6 +361,35 @@ impl WorkspaceWindow {
                 });
             }
         }
+        if !cfg!(test)
+            && !service.is_fixture_mode()
+            && first_frame_probe.is_none()
+            && !service.has_external_readonly_host()
+            && std::env::var_os("CLOAK_DISABLE_DOOR_AUTOSTART").is_none()
+        {
+            let db_path = service.db_path();
+            let (boot_port, spend_enabled, daily_cap, rewrite_mode) =
+                Self::settings_door_bootstrap_prefs(&window_id, &db_path, cx);
+            let svc_boot = service.clone();
+            cx.spawn(async move |weak, cx| {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        svc_boot.door_gateway_bootstrap(
+                            boot_port,
+                            spend_enabled,
+                            daily_cap,
+                            rewrite_mode,
+                        )
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.refresh_all_stores(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let weak_close = cx.weak_entity();
         let close_win_key = window_id.clone();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -454,6 +485,7 @@ impl WorkspaceWindow {
             entered_chat_on_first_click: false,
             traffic_inspector_open: false,
             agents_popover_open: false,
+            door_action_gen: 0,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
         }
@@ -1048,6 +1080,126 @@ impl WorkspaceWindow {
         }
     }
 
+    pub(crate) fn bump_door_action_gen(&mut self) -> u64 {
+        self.door_action_gen = self.door_action_gen.saturating_add(1);
+        self.door_action_gen
+    }
+
+    pub(crate) fn finish_door_action_from_ui(
+        &mut self,
+        my_gen: u64,
+        snap: DoorGatewaySnapshot,
+        success_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.door_action_gen != my_gen {
+            return;
+        }
+        Self::notify_settings_posture_change(
+            snap.security_profile,
+            snap.offline_session_enforced,
+            cx,
+        );
+        if let Some(err) = snap.last_error.or(snap.policy_error) {
+            self.sync_settings_door_banner(err, cx);
+        } else if let Some(msg) = success_notice {
+            self.sync_settings_door_banner(msg, cx);
+        }
+        self.refresh_all_stores(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_door_config_from_ui(
+        &mut self,
+        cfg: DoorGatewayConfig,
+        success_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_settings_break_ui_active(cx) {
+            self.sync_settings_door_banner(
+                "BreakUI preview active — real CloakDoor state unchanged.".into(),
+                cx,
+            );
+            return;
+        }
+        let my_gen = self.bump_door_action_gen();
+        let svc = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { svc.door_gateway_apply_config(cfg) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.finish_door_action_from_ui(my_gen, snap, success_notice, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_paranoid_mode_from_ui(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if self.is_settings_break_ui_active(cx) {
+            self.sync_settings_door_banner(
+                "BreakUI preview active — Paranoid Mode unchanged.".into(),
+                cx,
+            );
+            return;
+        }
+        self.door_action_gen = self.door_action_gen.saturating_add(1);
+        let my_gen = self.door_action_gen;
+        let svc = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { svc.door_gateway_set_paranoid_mode(enable) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.door_action_gen != my_gen {
+                    return;
+                }
+                Self::notify_settings_posture_change(
+                    snap.security_profile,
+                    snap.offline_session_enforced,
+                    cx,
+                );
+                if let Some(note) = snap.paranoid.last_notice {
+                    this.sync_settings_door_banner(note, cx);
+                }
+                this.refresh_all_stores(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_security_profile_from_ui(
+        &mut self,
+        prof: SecurityProfile,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_settings_break_ui_active(cx) {
+            self.sync_settings_door_banner(
+                "BreakUI preview active — Security Profile unchanged.".into(),
+                cx,
+            );
+            return;
+        }
+        match self
+            .service
+            .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(prof))
+        {
+            Ok(_) => {
+                let offline = self.session.read(cx).offline_session_enforced;
+                Self::notify_settings_posture_change(prof, offline, cx);
+                self.refresh_all_stores(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.sync_settings_door_banner(err.to_string(), cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn render_sidebar(&self, narrow_collapse: bool, cx: &mut Context<Self>) -> impl IntoElement {
         const TOP_SPHERES: &[CloakSphere] = &[
             CloakSphere::Chat,
@@ -1064,7 +1216,19 @@ impl WorkspaceWindow {
         let compact = self.settings_pane_density_compact(cx);
         let rail_w = if compact { px(64.) } else { px(72.) };
 
-        let (profile_label, profile_dot_hex) = if sess.offline_session_enforced {
+        let door = self.service.door_gateway_snapshot();
+        let (profile_label, profile_dot_hex) = if door.paranoid.enabled {
+            (
+                "Paranoid",
+                if door.paranoid.status.missing_prerequisite.is_some()
+                    || sess.offline_session_enforced
+                {
+                    0xFF9500u32
+                } else {
+                    0xAF52DEu32
+                },
+            )
+        } else if sess.offline_session_enforced {
             ("Offline", 0xFF9500u32)
         } else {
             match sess.security_profile {
@@ -1339,45 +1503,89 @@ impl WorkspaceWindow {
     fn render_network_traffic_sigil(
         &self,
         sess: &crate::state::AppSession,
-        door_port: u16,
+        door: &DoorGatewaySnapshot,
         compact_bar: bool,
         cx: &mut Context<Self>,
     ) -> Button {
+        let door_port = door.bound_port.unwrap_or(door.configured_port);
+        let tor_live = door.cover_traffic.tor_available;
         let (icon, label, dot_hex, up_active, down_active) = if sess.offline_session_enforced {
-            (LucideIcon::WifiOff, "Offline", 0x8E8E93u32, false, false)
+            (
+                LucideIcon::WifiOff,
+                if door.paranoid.enabled {
+                    "Paranoid · Off"
+                } else {
+                    "Offline"
+                },
+                0x8E8E93u32,
+                false,
+                false,
+            )
+        } else if door.paranoid.enabled {
+            (
+                LucideIcon::Shield,
+                "Paranoid",
+                if door.paranoid.status.missing_prerequisite.is_some() {
+                    0xFF9500u32
+                } else {
+                    0xAF52DEu32
+                },
+                tor_live,
+                door.running,
+            )
         } else {
             match sess.security_profile {
                 SecurityProfile::LocalOnly => (
                     LucideIcon::Lock,
                     "Local",
-                    0x34C759u32,
+                    if door.last_error.is_some() {
+                        0xFF3B30u32
+                    } else if door.running {
+                        0x34C759u32
+                    } else {
+                        0x8E8E93u32
+                    },
                     false,
-                    !sess.apps_paused,
+                    door.running,
                 ),
                 SecurityProfile::AnonCloud => (
                     LucideIcon::Shield,
-                    if sess.tor_available { "Tor" } else { "Tor off" },
-                    if sess.tor_available {
-                        0x56B4E9u32
-                    } else {
-                        0xFF9500u32
-                    },
-                    sess.tor_available,
-                    !sess.apps_paused,
+                    if tor_live { "Tor" } else { "Tor off" },
+                    if tor_live { 0x56B4E9u32 } else { 0xFF9500u32 },
+                    tor_live,
+                    door.running,
                 ),
                 SecurityProfile::PrivateCloud => (
                     LucideIcon::Radio,
                     "Cloud",
-                    0x0A84FFu32,
+                    if door.last_error.is_some() {
+                        0xFF3B30u32
+                    } else {
+                        0x0A84FFu32
+                    },
                     true,
-                    !sess.apps_paused,
+                    door.running,
                 ),
             }
+        };
+        let port_text = if door.running {
+            format!("localhost:{door_port}")
+        } else if door.last_error.is_some() {
+            format!("localhost:{door_port} · err")
+        } else if door.paused {
+            format!("localhost:{door_port} · paused")
+        } else {
+            format!("localhost:{door_port} · off")
+        };
+        let port_color = if door.last_error.is_some() {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
         };
         let b = Button::new("topbar-network-traffic-sigil")
             .xsmall()
             .rounded(px(999.))
-            .accessibility_label(format!("Network posture: {label}"))
+            .accessibility_label(format!("Network posture: {label}, {port_text}"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.traffic_inspector_open = !this.traffic_inspector_open;
                 this.agents_popover_open = false;
@@ -1428,8 +1636,8 @@ impl WorkspaceWindow {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(":{door_port}")),
+                                .text_color(port_color)
+                                .child(port_text),
                         )
                     }),
             );
@@ -1454,96 +1662,244 @@ impl WorkspaceWindow {
     fn render_topbar_popovers(
         &self,
         sess: &crate::state::AppSession,
-        door_port: u16,
+        door: &DoorGatewaySnapshot,
         pending_proposals: usize,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.traffic_inspector_open {
-            let profile_name = if sess.offline_session_enforced {
+            let door_port = door.bound_port.unwrap_or(door.configured_port);
+            let in_break_ui = self.is_settings_break_ui_active(cx);
+            let profile_name = if door.paranoid.enabled && sess.offline_session_enforced {
+                "Paranoid Mode armed · Strict Offline Session (zero network egress)"
+            } else if door.paranoid.enabled {
+                "Paranoid Mode · Anonymous cloud (Tor), Cover Traffic & Review Rewriter locked on"
+            } else if sess.offline_session_enforced {
                 "Strict Offline Session (zero network egress)"
             } else {
                 match sess.security_profile {
-                    SecurityProfile::LocalOnly => "Local only (127.0.0.1 loopback only)",
+                    SecurityProfile::LocalOnly => "Local only (localhost loopback only)",
                     SecurityProfile::AnonCloud => {
                         "Anonymous cloud (Tor-routed anonymous inference)"
                     }
                     SecurityProfile::PrivateCloud => "Private cloud (configured providers allowed)",
                 }
             };
+            let door_state_str = if door.running {
+                format!("listening · {} req", door.requests_handled)
+            } else if door.offline_session_enforced {
+                "stopped (offline)".to_owned()
+            } else if door.paused {
+                "paused".to_owned()
+            } else if door.last_error.is_some() {
+                "bind error".to_owned()
+            } else {
+                "stopped".to_owned()
+            };
+            let tor_str = if door.cover_traffic.tor_available {
+                "SOCKS5 connected"
+            } else {
+                "not running"
+            };
+            let profile_locked =
+                door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
+            let paranoid_on = door.paranoid.enabled;
+            let door_btn_label = if door.running {
+                "Pause Door"
+            } else if door.paused {
+                "Resume Door"
+            } else {
+                "Start Door"
+            };
+            let posture_footer = h_flex()
+                .w_full()
+                .gap_2()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    h_flex().gap_1().flex_wrap().children(
+                        [
+                            (
+                                SecurityProfile::LocalOnly,
+                                "traffic-prof-local",
+                                "Local only",
+                            ),
+                            (SecurityProfile::AnonCloud, "traffic-prof-anon", "Anon only"),
+                            (
+                                SecurityProfile::PrivateCloud,
+                                "traffic-prof-private",
+                                "Private",
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(prof, id, lbl)| {
+                            let btn = Button::new(id)
+                                .xsmall()
+                                .disabled(profile_locked)
+                                .label(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_security_profile_from_ui(prof, cx);
+                                }));
+                            if sess.security_profile == prof {
+                                btn.primary()
+                            } else {
+                                btn.ghost()
+                            }
+                        }),
+                    ),
+                )
+                .child({
+                    let mut btn = Button::new("traffic-paranoid-toggle")
+                        .xsmall()
+                        .disabled(in_break_ui)
+                        .label(if paranoid_on {
+                            "Paranoid Mode: ON"
+                        } else {
+                            "Paranoid Mode"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_paranoid_mode_from_ui(!paranoid_on, cx);
+                        }));
+                    btn = if paranoid_on {
+                        btn.danger()
+                    } else {
+                        btn.outline()
+                    };
+                    btn
+                });
             return Some(
-                h_flex()
+                v_flex()
                     .id("network-traffic-inspector-bar")
                     .w_full()
                     .min_w_0()
                     .px_4()
                     .py_2()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
+                    .gap_1p5()
                     .bg(cx.theme().secondary)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_xs().font_semibold().child(profile_name))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "CloakDoor 127.0.0.1:{door_port} ({}) · Tor {}",
-                                        if sess.apps_paused {
-                                            "paused"
-                                        } else {
-                                            "listening"
-                                        },
-                                        if sess.tor_available {
-                                            "available"
-                                        } else {
-                                            "not running"
-                                        }
-                                    )),
-                            ),
-                    )
-                    .child(
                         h_flex()
-                            .gap_1p5()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
                             .items_center()
+                            .justify_between()
+                            .flex_wrap()
                             .child(
-                                Button::new("traffic-open-proofs")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Status & Proofs ›")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let label = this.active_sphere.rail_label().to_owned();
-                                        let from = this.current_sphere_return_dest();
-                                        this.navigate_with_return(
-                                            label,
-                                            from,
-                                            CloakDestination::Settings {
-                                                sub: SettingsSubRoute::StatusAndProofs,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_xs().font_semibold().child(profile_name))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                concat!(
+                                                    "CloakDoor localhost:{} ({}) · ",
+                                                    "Tor {} · Cover: {} · Rewriter: {}",
+                                                ),
+                                                door_port,
+                                                door_state_str,
+                                                tor_str,
+                                                door.cover_traffic.status_label,
+                                                door.rewrite.status_label,
+                                            )),
+                                    )
+                                    .when_some(door.last_error.clone(), |el, err| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(err),
+                                        )
+                                    })
+                                    .when_some(
+                                        door.paranoid
+                                            .enabled
+                                            .then(|| {
+                                                door.paranoid.status.missing_prerequisite.clone()
+                                            })
+                                            .flatten(),
+                                        |el, prereq| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().warning)
+                                                    .child(format!(
+                                                        "{}: {prereq}",
+                                                        door.paranoid.status.pill_label
+                                                    )),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
-                                Button::new("traffic-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .accessibility_label("Close network inspector")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.traffic_inspector_open = false;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(LucideIcon::X, 12.0)),
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new("traffic-door-toggle")
+                                            .xsmall()
+                                            .disabled(in_break_ui || sess.offline_session_enforced)
+                                            .label(door_btn_label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let snap = this.service.door_gateway_snapshot();
+                                                let cfg = if snap.running {
+                                                    DoorGatewayConfig {
+                                                        paused: Some(true),
+                                                        ..DoorGatewayConfig::default()
+                                                    }
+                                                } else {
+                                                    DoorGatewayConfig {
+                                                        enabled: Some(true),
+                                                        paused: Some(false),
+                                                        port: Some(this.settings_door_port(cx)),
+                                                        ..DoorGatewayConfig::default()
+                                                    }
+                                                };
+                                                this.apply_door_config_from_ui(cfg, None, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("traffic-open-proofs")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Status & Proofs ›")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let label =
+                                                    this.active_sphere.rail_label().to_owned();
+                                                let from = this.current_sphere_return_dest();
+                                                this.navigate_with_return(
+                                                    label,
+                                                    from,
+                                                    CloakDestination::Settings {
+                                                        sub: SettingsSubRoute::StatusAndProofs,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("traffic-close")
+                                            .xsmall()
+                                            .ghost()
+                                            .accessibility_label("Close network inspector")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.traffic_inspector_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(LucideIcon::X, 12.0)),
+                                    ),
                             ),
                     )
+                    .child(posture_footer)
                     .into_any_element(),
             );
         }
@@ -1655,7 +2011,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let door_port = self.settings_door_port(cx);
+        let door = self.service.door_gateway_snapshot();
         let wheel_open = self.is_command_wheel_open(cx);
         let quick_bar_open = self.is_quick_bar_open(cx);
         let compact_bar = window.viewport_size().width < px(640.);
@@ -1782,7 +2138,7 @@ impl WorkspaceWindow {
                     .child(quick_bar_btn)
                     .child(wheel_btn)
                     .child(agents_btn)
-                    .child(self.render_network_traffic_sigil(&sess, door_port, compact_bar, cx))
+                    .child(self.render_network_traffic_sigil(&sess, &door, compact_bar, cx))
                     .when(sess.locked, |el| {
                         el.child(
                             Button::new("topbar-unlock")
@@ -1840,10 +2196,10 @@ impl Render for WorkspaceWindow {
         {
             self.evict_private_funds_qr_slot(cx);
         }
-        let door_port = self.settings_door_port(cx);
+        let door_snap = self.service.door_gateway_snapshot();
         let pending_proposals = self.inbox.read(cx).pending_count();
         let breadcrumb = self.render_return_breadcrumb_bar(cx);
-        let popover = self.render_topbar_popovers(&sess_snap, door_port, pending_proposals, cx);
+        let popover = self.render_topbar_popovers(&sess_snap, &door_snap, pending_proposals, cx);
 
         div()
             .id("cloak-desktop-root")

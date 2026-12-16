@@ -11,7 +11,9 @@ use super::{
 };
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
+use cloak_core::FirewallRewriteMode;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
 use cloak_desktop_service::domains::voice::VoicePackState;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
 use cloak_platform::chrome::{
@@ -302,6 +304,20 @@ const NOTIF_CATEGORIES: &[BoolPrefRow] = &[
     },
 ];
 
+pub(super) fn door_gateway_short_status(door: &DoorGatewaySnapshot) -> &'static str {
+    if door.running {
+        "Listening"
+    } else if door.offline_session_enforced {
+        "Stopped · Offline"
+    } else if door.paused {
+        "Paused"
+    } else if door.last_error.is_some() {
+        "Bind error"
+    } else {
+        "Stopped"
+    }
+}
+
 pub(super) fn settings_section(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
@@ -393,6 +409,58 @@ impl WorkspaceWindow {
             .door_port
     }
 
+    pub(crate) fn is_settings_break_ui_active(&self, cx: &mut App) -> bool {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .0
+            .break_ui_mode
+            != BreakUiMode::Normal
+    }
+
+    pub(crate) fn settings_door_bootstrap_prefs(
+        window_id: &str,
+        db_path: &std::path::Path,
+        cx: &mut App,
+    ) -> (u16, bool, u64, FirewallRewriteMode) {
+        let prefs = SettingsGlobal::ensure(window_id, db_path, cx).1;
+        (
+            prefs.door_port,
+            prefs.spend_guard_enabled,
+            prefs.daily_cap_micro_usd,
+            prefs.rewrite_mode,
+        )
+    }
+
+    pub(crate) fn notify_settings_posture_change(
+        profile: SecurityProfile,
+        offline: bool,
+        cx: &mut App,
+    ) {
+        SettingsGlobal::on_posture_change(profile_wire_str(profile), offline, cx);
+    }
+
+    pub(crate) fn sync_settings_door_banner(&self, msg: String, cx: &mut Context<Self>) {
+        self.update_settings_ui(cx, |ui| ui.d.status_banner = Some(msg));
+    }
+
+    pub(crate) fn apply_door_port_from_settings(&mut self, port: u16, cx: &mut Context<Self>) {
+        if self.is_settings_break_ui_active(cx) {
+            self.sync_settings_door_banner(
+                "BreakUI preview active — real CloakDoor port unchanged.".into(),
+                cx,
+            );
+            return;
+        }
+        self.apply_door_config_from_ui(
+            DoorGatewayConfig {
+                port: Some(port),
+                ..DoorGatewayConfig::default()
+            },
+            Some(format!("CloakDoor port updated to localhost:{port}.")),
+            cx,
+        );
+    }
+
     pub(crate) fn settings_sidebar_auto_collapse(&self, cx: &mut App) -> bool {
         let db_path = self.service.db_path();
         SettingsGlobal::ensure(&self.window_id, &db_path, cx)
@@ -451,35 +519,42 @@ impl WorkspaceWindow {
             sess.offline_session_enforced,
             prefs.auto_check_updates,
         );
-        let profile_btns = seg_btns(
+        let door = self.service.door_gateway_snapshot();
+        let in_break_ui = break_mode != BreakUiMode::Normal;
+        let profile_locked = door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
+        let profile_btns = h_flex().gap_1().flex_wrap().children(
             [
                 (
                     SecurityProfile::LocalOnly,
-                    "settings-prof-local".into(),
+                    "settings-prof-local",
                     "Local only",
                 ),
                 (
                     SecurityProfile::AnonCloud,
-                    "settings-prof-anon".into(),
+                    "settings-prof-anon",
                     "Anonymous cloud",
                 ),
                 (
                     SecurityProfile::PrivateCloud,
-                    "settings-prof-private".into(),
+                    "settings-prof-private",
                     "Private cloud",
                 ),
-            ],
-            sess.security_profile,
-            cx,
-            |this, prof, _, cx| {
-                let _ = this
-                    .service
-                    .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(prof));
-                let offline = this.session.read(cx).offline_session_enforced;
-                SettingsGlobal::on_posture_change(profile_wire_str(prof), offline, cx);
-                this.refresh_all_stores(cx);
-                cx.notify();
-            },
+            ]
+            .into_iter()
+            .map(|(prof, id, label)| {
+                let btn = Button::new(id)
+                    .xsmall()
+                    .disabled(profile_locked)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_security_profile_from_ui(prof, cx);
+                    }));
+                if sess.security_profile == prof {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                }
+            }),
         );
         let locale_btns = seg_btns(
             [
@@ -633,7 +708,35 @@ impl WorkspaceWindow {
                 cx,
             ),
         ];
-        device_rows.extend(self.toggle_rows(GENERAL_TOGGLES, &prefs, narrow, false, cx));
+        for spec in GENERAL_TOGGLES {
+            if spec.id == "settings-save-history" && door.paranoid.enabled {
+                device_rows.push(row(
+                    narrow,
+                    spec.title,
+                    "Locked off while Paranoid Mode is on (new chats stay ephemeral).",
+                    Switch::new(spec.id)
+                        .checked(false)
+                        .disabled(true)
+                        .accessibility_label(spec.a11y),
+                    cx,
+                ));
+            } else {
+                device_rows.push(row(
+                    narrow,
+                    spec.title,
+                    spec.subtitle,
+                    self.pref_switch(
+                        spec.id,
+                        (spec.get)(&prefs),
+                        in_break_ui,
+                        spec.a11y,
+                        spec.set,
+                        cx,
+                    ),
+                    cx,
+                ));
+            }
+        }
 
         let caps = PlatformCapabilities::current();
         let voice_snap = self.service.voice_snapshot();
@@ -709,7 +812,11 @@ impl WorkspaceWindow {
             })
             .collect();
 
-        let engine_posture = if sess.offline_session_enforced {
+        let engine_posture = if door.paranoid.enabled && sess.offline_session_enforced {
+            "Paranoid · Offline"
+        } else if door.paranoid.enabled {
+            "Paranoid"
+        } else if sess.offline_session_enforced {
             "Offline"
         } else {
             match eff {
@@ -718,14 +825,238 @@ impl WorkspaceWindow {
                 SecurityProfile::PrivateCloud => "All",
             }
         };
+        let active_port = door.bound_port.unwrap_or(door.configured_port);
+        let door_label = door_gateway_short_status(&door);
+        let door_toggle_label = if door.running {
+            "Pause Connected Apps"
+        } else if door.paused {
+            "Resume Connected Apps"
+        } else {
+            "Start CloakDoor"
+        };
+        let mut profile_rows = vec![wide_row(
+            narrow,
+            "Security Profile",
+            profile_summary(eff, sess.offline_session_enforced),
+            profile_btns,
+            cx,
+        )];
+        if door.paranoid.enabled {
+            profile_rows.push(text_note_row(
+                "settings-paranoid-lock-note",
+                if sess.offline_session_enforced {
+                    "Strict Offline Session is active — network connections stay off while Paranoid Mode is armed."
+                        .into()
+                } else {
+                    "Locked to Anonymous cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first to switch."
+                        .into()
+                },
+                true,
+                cx,
+            ));
+        }
+        profile_rows.push(row(
+            narrow,
+            "Paranoid Mode",
+            concat!(
+                "One-click posture locking Anonymous cloud (Tor), Cover Traffic, ",
+                "Prompt Rewriting (Review), and ephemeral chat history. ",
+                "Restores previous settings when turned off.",
+            ),
+            Switch::new("settings-paranoid-mode")
+                .checked(door.paranoid.enabled)
+                .disabled(in_break_ui)
+                .accessibility_label("Paranoid Mode")
+                .on_click(cx.listener(|this, val: &bool, _, cx| {
+                    this.toggle_paranoid_mode_from_ui(*val, cx);
+                })),
+            cx,
+        ));
+        if door.paranoid.enabled {
+            let prereq_detail = door
+                .paranoid
+                .status
+                .missing_prerequisite
+                .as_deref()
+                .unwrap_or(&door.paranoid.status.reason);
+            let checks = format!(
+                "{} · Local model: {} · Tor SOCKS5: {} · Rewriter: {} · zkAPI: {} — {}",
+                door.paranoid.status.pill_label,
+                pick(door.paranoid.local_model_ready, "ready", "missing"),
+                pick(door.paranoid.tor_ready, "connected", "not running"),
+                pick(door.paranoid.rewriter_ready, "ready", "not installed"),
+                pick(door.paranoid.zkapi_ready, "ready", "not connected"),
+                prereq_detail,
+            );
+            profile_rows.push(text_note_row(
+                "settings-paranoid-prereqs",
+                checks,
+                false,
+                cx,
+            ));
+        }
+        profile_rows.extend([
+            row(
+                narrow,
+                "Offline Session",
+                "Pauses all cloud routes, signed updates, CloakDoor, and remote hosts immediately.",
+                self.action_btn(
+                    "settings-toggle-offline",
+                    pick(
+                        sess.offline_session_enforced,
+                        "Disable Offline Session",
+                        "Enforce Offline Session",
+                    ),
+                    BtnStyle::Default,
+                    in_break_ui,
+                    |this, _, cx| {
+                        let cur = this.session.read(cx).clone();
+                        let next = !cur.offline_session_enforced;
+                        let _ = this
+                            .service
+                            .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(next));
+                        SettingsGlobal::on_posture_change(
+                            profile_wire_str(cur.security_profile),
+                            next,
+                            cx,
+                        );
+                        this.refresh_all_stores(cx);
+                        this.refresh_host_readonly_store(cx);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            wide_row(
+                narrow,
+                "Connected Apps & Sleep Teardown",
+                &format!(
+                    "CloakDoor on localhost:{active_port} · {door_label} · {} handled",
+                    human_plural(door.requests_handled as usize, "request", "requests"),
+                ),
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(self.action_btn(
+                        "settings-toggle-pause",
+                        door_toggle_label,
+                        BtnStyle::Default,
+                        in_break_ui || sess.offline_session_enforced,
+                        |this, _, cx| {
+                            let snap = this.service.door_gateway_snapshot();
+                            let cfg = if snap.running {
+                                DoorGatewayConfig {
+                                    paused: Some(true),
+                                    ..DoorGatewayConfig::default()
+                                }
+                            } else {
+                                DoorGatewayConfig {
+                                    enabled: Some(true),
+                                    paused: Some(false),
+                                    port: Some(this.settings_door_port(cx)),
+                                    ..DoorGatewayConfig::default()
+                                }
+                            };
+                            this.apply_door_config_from_ui(cfg, None, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "settings-door-restart",
+                        "Restart",
+                        BtnStyle::Ghost,
+                        in_break_ui || sess.offline_session_enforced,
+                        |this, _, cx| {
+                            let port = this.settings_door_port(cx);
+                            this.apply_door_config_from_ui(
+                                DoorGatewayConfig {
+                                    enabled: Some(true),
+                                    paused: Some(false),
+                                    port: Some(port),
+                                    restart: true,
+                                    ..DoorGatewayConfig::default()
+                                },
+                                Some(format!("Restarted CloakDoor on localhost:{port}.")),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "settings-sim-sleep",
+                        "Simulate Sleep / Hard Lock",
+                        BtnStyle::Danger,
+                        in_break_ui,
+                        |this, _, cx| {
+                            let _ = this
+                                .service
+                                .handle_lifecycle_event(LifecycleEvent::SystemSleep);
+                            this.active_review = None;
+                            SettingsGlobal::on_hard_lock(cx);
+                            this.refresh_all_stores(cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+                cx,
+            ),
+            row(
+                narrow,
+                "Firewall & Connected Apps",
+                "Inspect per-app routing, secret masking rules, and pending Agent Home requests.",
+                self.action_btn(
+                    "settings-jump-firewall",
+                    "Apps & Rules ›",
+                    BtnStyle::Ghost,
+                    false,
+                    |this, w, cx| {
+                        this.navigate_with_return(
+                            "Settings",
+                            CloakDestination::Settings {
+                                sub: SettingsSubRoute::General,
+                            },
+                            CloakDestination::Apps {
+                                sub: AppsSubRoute::AppsAndRules,
+                            },
+                            w,
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            responsive_row(
+                narrow,
+                false,
+                "Client Info",
+                Some(
+                    format!(
+                        "OS {}/{} · Loopback localhost:{active_port} · Catalog rev {}",
+                        caps.os, caps.arch, store.host.catalog_revision
+                    )
+                    .into(),
+                ),
+                quiet_value("GPUI 1.0", cx),
+                cx,
+            ),
+        ]);
+        if let Some(err) = door.last_error.as_ref().or(door.policy_error.as_ref()) {
+            profile_rows.push(text_note_row(
+                "settings-general-door-error",
+                format!("CloakDoor error: {err}"),
+                false,
+                cx,
+            ));
+        }
+
         settings_pane("settings-pane-general")
             .child(settings_pane_squircle_header(
                 "settings-tab-general",
                 "Cloak Engine",
                 format!(
-                    "127.0.0.1:{} · {} · {} installed",
-                    prefs.door_port,
-                    pick(sess.apps_paused, "Apps paused", "Listening locally"),
+                    "localhost:{active_port} · {door_label} · {} installed",
                     human_plural(store.tray.installed_model_count, "model", "models"),
                 ),
                 Some(engine_posture.into()),
@@ -735,131 +1066,7 @@ impl WorkspaceWindow {
                 "settings-group-profile",
                 "Connections & Global Security Profile",
                 Some("One global control governs every workspace, download, and update check.".into()),
-                [
-                    wide_row(
-                        narrow,
-                        "Security Profile",
-                        profile_summary(eff, sess.offline_session_enforced),
-                        profile_btns,
-                        cx,
-                    ),
-                    row(
-                        narrow,
-                        "Offline Session",
-                        "Pauses all cloud routes, signed updates, and remote hosts immediately.",
-                        self.action_btn(
-                            "settings-toggle-offline",
-                            pick(
-                                sess.offline_session_enforced,
-                                "Disable Offline Session",
-                                "Enforce Offline Session",
-                            ),
-                            BtnStyle::Default,
-                            false,
-                            |this, _, cx| {
-                                let cur = this.session.read(cx).clone();
-                                let next = !cur.offline_session_enforced;
-                                let _ = this
-                                    .service
-                                    .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(next));
-                                SettingsGlobal::on_posture_change(
-                                    profile_wire_str(cur.security_profile),
-                                    next,
-                                    cx,
-                                );
-                                this.refresh_all_stores(cx);
-                                this.refresh_host_readonly_store(cx);
-                                cx.notify();
-                            },
-                            cx,
-                        ),
-                        cx,
-                    ),
-                    wide_row(
-                        narrow,
-                        "Connected Apps & Sleep Teardown",
-                        &format!(
-                            "Cloak Incognito on localhost:{} · {}",
-                            prefs.door_port,
-                            pick(sess.apps_paused, "Apps paused", "Listening locally")
-                        ),
-                        btn_pair(
-                            self.action_btn(
-                                "settings-toggle-pause",
-                                pick(sess.apps_paused, "Resume Connected Apps", "Pause Connected Apps"),
-                                BtnStyle::Default,
-                                false,
-                                |this, _, cx| {
-                                    let next = !this.session.read(cx).apps_paused;
-                                    let _ = this
-                                        .service
-                                        .handle_lifecycle_event(LifecycleEvent::DoorPaused(next));
-                                    this.refresh_all_stores(cx);
-                                    cx.notify();
-                                },
-                                cx,
-                            ),
-                            self.action_btn(
-                                "settings-sim-sleep",
-                                "Simulate Sleep / Hard Lock",
-                                BtnStyle::Danger,
-                                false,
-                                |this, _, cx| {
-                                    let _ = this
-                                        .service
-                                        .handle_lifecycle_event(LifecycleEvent::SystemSleep);
-                                    this.active_review = None;
-                                    SettingsGlobal::on_hard_lock(cx);
-                                    this.refresh_all_stores(cx);
-                                    cx.notify();
-                                },
-                                cx,
-                            ),
-                        )
-                        .gap_1(),
-                        cx,
-                    ),
-                    row(
-                        narrow,
-                        "Firewall & Connected Apps",
-                        "Inspect per-app routing, secret masking rules, and pending Agent Home requests.",
-                        self.action_btn(
-                            "settings-jump-firewall",
-                            "Apps & Rules ›",
-                            BtnStyle::Ghost,
-                            false,
-                            |this, w, cx| {
-                                this.navigate_with_return(
-                                    "Settings",
-                                    CloakDestination::Settings {
-                                        sub: SettingsSubRoute::General,
-                                    },
-                                    CloakDestination::Apps {
-                                        sub: AppsSubRoute::AppsAndRules,
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            },
-                            cx,
-                        ),
-                        cx,
-                    ),
-                    responsive_row(
-                        narrow,
-                        false,
-                        "Client Info",
-                        Some(
-                            format!(
-                                "OS {}/{} · Loopback 127.0.0.1:{} · Catalog rev {}",
-                                caps.os, caps.arch, prefs.door_port, store.host.catalog_revision
-                            )
-                            .into(),
-                        ),
-                        quiet_value("GPUI 1.0", cx),
-                        cx,
-                    ),
-                ],
+                profile_rows,
                 cx,
             ))
             .child(settings_section(

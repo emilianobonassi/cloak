@@ -4,9 +4,11 @@ use super::schema::{
     RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
     effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
 };
-use super::tabs_primary::{settings_pane_squircle_header, settings_section};
+use super::tabs_primary::{
+    door_gateway_short_status, settings_pane_squircle_header, settings_section,
+};
 use super::{
-    BoolPrefRow, BtnStyle, InputSubmitSpec, enum_seg_btns, md_preview_row, row, seg_btns,
+    BoolPrefRow, BtnStyle, enum_seg_btns, md_preview_row, responsive_row, row, seg_btns,
     settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
 use crate::router::from_core_profile;
@@ -15,9 +17,11 @@ use crate::runtime_packs::{
     RuntimePackStatus, RuntimePacksGlobal, pack_action_view,
 };
 use crate::workspace::WorkspaceWindow;
+use cloak_core::FirewallRewriteMode;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::trust_bundle::formal_verification_catalog;
+use cloak_desktop_service::domains::door_gateway::DoorGatewayConfig;
 use cloak_desktop_service::domains::kv_cache::{KvCacheMode, KvCacheRuntimeSnapshot};
 use cloak_platform::chrome::{
     CommandWheelContext, DoorStatusKind, LocalModelTraySlot, RadialCommandWheelSnapshot,
@@ -37,7 +41,11 @@ use cloak_ui_kit::{
     section_sub, settings_group, wrap_bar,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Theme, ThemeMode, h_flex, switch::Switch, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    switch::Switch,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -285,12 +293,11 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
-        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (break_mode, port, bundle) = (
-            st.break_ui_mode,
-            prefs.door_port,
-            st.d.verified_bundle.clone(),
-        );
+        let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let (break_mode, bundle) = (st.break_ui_mode, st.d.verified_bundle.clone());
+        let door = self.service.door_gateway_snapshot();
+        let port = door.bound_port.unwrap_or(door.configured_port);
+        let door_label = door_gateway_short_status(&door);
         let caps = PlatformCapabilities::current();
         let catalog = formal_verification_catalog();
         let (formal_headline, spec_rows) = effective_formal_spec_rows(break_mode);
@@ -379,7 +386,7 @@ impl WorkspaceWindow {
                     "{} · {} · {}",
                     confinement.vm_hypervisor_label,
                     receipt_schema_version_label(),
-                    pick(sess.apps_paused, "Loopback paused", "Loopback active"),
+                    door_label,
                 ),
                 Some(pick(confinement.available, "Ready", "Degraded").into()),
                 cx,
@@ -389,7 +396,7 @@ impl WorkspaceWindow {
                     (
                         "CloakDoor Loopback",
                         format!("localhost:{port}"),
-                        pick(sess.apps_paused, "Paused", "Active").to_owned(),
+                        door_label.to_owned(),
                     ),
                     (
                         "Policy Epoch / Gen",
@@ -529,6 +536,10 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let (prefs, inputs, break_mode) = (prefs.clone(), st.inputs.clone(), st.break_ui_mode);
+        let in_break_ui = break_mode != BreakUiMode::Normal;
+        let door = self.service.door_gateway_snapshot();
+        let active_port = door.bound_port.unwrap_or(door.configured_port);
+        let door_label = door_gateway_short_status(&door);
         let (port_err, spend_err, restore_open, diag_snap, legacy_notice) = (
             st.d.door_port_error.clone(),
             st.d.spend_error.clone(),
@@ -589,6 +600,13 @@ impl WorkspaceWindow {
                     BtnStyle::Danger,
                     false,
                     |this, window, cx| {
+                        if this.is_settings_break_ui_active(cx) {
+                            this.sync_settings_door_banner(
+                                "BreakUI preview active — defaults reset skipped.".into(),
+                                cx,
+                            );
+                            return;
+                        }
                         let (_, saved) = this
                             .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
                         if saved {
@@ -597,6 +615,30 @@ impl WorkspaceWindow {
                             {
                                 this.set_kv_cache_persist_from_settings(false, cx);
                             }
+                            let svc_reset = this.service.clone();
+                            let win_gen = this.bump_door_action_gen();
+                            cx.spawn(async move |weak, cx| {
+                                let snap = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        if svc_reset.door_gateway_snapshot().paranoid.enabled {
+                                            let _ = svc_reset.door_gateway_set_paranoid_mode(false);
+                                        }
+                                        svc_reset.door_gateway_apply_config(DoorGatewayConfig {
+                                            port: Some(cloak_core::DEFAULT_DOOR_PORT),
+                                            cover_traffic: Some(true),
+                                            rewrite_mode: Some(FirewallRewriteMode::Review),
+                                            spend_guard_enabled: Some(true),
+                                            daily_cap_micro_usd: Some(10_000_000),
+                                            ..DoorGatewayConfig::default()
+                                        })
+                                    })
+                                    .await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.finish_door_action_from_ui(win_gen, snap, None, cx);
+                                });
+                            })
+                            .detach();
                             Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
                         }
                     },
@@ -667,55 +709,392 @@ impl WorkspaceWindow {
                 })),
             cx,
         ));
-        let cover_configured = !policy.offline
-            && (sess.security_profile == SecurityProfile::AnonCloud
-                || (prefs.cover_traffic && sess.security_profile == SecurityProfile::PrivateCloud));
-        let cover_sub = match (policy.offline, sess.security_profile) {
-            (true, _) => "Paused while Offline Session is active.",
-            (_, SecurityProfile::LocalOnly) => "Off while Local only is active.",
-            (_, SecurityProfile::AnonCloud) => "Required under Anonymous cloud.",
-            _ => {
-                "Saves your Tor cover-traffic preference for public page fetches over isolated circuits."
+        let cover = &door.cover_traffic;
+        let cover_locked = in_break_ui
+            || door.paranoid.enabled
+            || policy.offline
+            || sess.security_profile != SecurityProfile::PrivateCloud;
+        let cover_sub = if door.paranoid.enabled {
+            "Locked on while Paranoid Mode is on."
+        } else if policy.offline {
+            "Paused while Offline Session is active."
+        } else {
+            match sess.security_profile {
+                SecurityProfile::LocalOnly => "Off while Local only is active.",
+                SecurityProfile::AnonCloud => "Required under Anonymous cloud (Tor).",
+                SecurityProfile::PrivateCloud => {
+                    "Periodically fetches allow-listed public web pages over isolated Tor circuits."
+                }
             }
         };
+        let cover_checked = !policy.offline
+            && (door.paranoid.enabled
+                || sess.security_profile == SecurityProfile::AnonCloud
+                || (cover.configured_enabled
+                    && sess.security_profile == SecurityProfile::PrivateCloud));
+        let cover_stats = format!(
+            "Status: {} · Tor SOCKS5: {} · Session: {}/{} requests ({} / {}, {} failed) — {}",
+            cover.status_label,
+            pick(cover.tor_available, "connected", "not running"),
+            cover.total_requests,
+            cover.max_requests_per_session,
+            format_bytes(cover.total_bytes),
+            format_bytes(cover.max_bytes_per_session),
+            cover.failed_requests,
+            cover.detail,
+        );
         let cover_rows = vec![
             row(
                 narrow,
                 "Tor Cover Traffic",
                 cover_sub,
-                self.pref_switch(
-                    "settings-cover-traffic",
-                    cover_configured,
-                    sess.security_profile != SecurityProfile::PrivateCloud || policy.offline,
-                    "Tor cover traffic",
-                    |p, v| p.cover_traffic = v,
-                    cx,
+                Switch::new("settings-cover-traffic")
+                    .checked(cover_checked)
+                    .disabled(cover_locked)
+                    .accessibility_label("Tor cover traffic")
+                    .on_click(cx.listener(|this, val: &bool, _, cx| {
+                        let next = *val;
+                        if this.is_settings_break_ui_active(cx) {
+                            return;
+                        }
+                        this.update_settings_prefs(cx, |p| p.cover_traffic = next);
+                        this.apply_door_config_from_ui(
+                            DoorGatewayConfig {
+                                cover_traffic: Some(next),
+                                ..DoorGatewayConfig::default()
+                            },
+                            None,
+                            cx,
+                        );
+                    })),
+                cx,
+            ),
+            text_note_row("settings-cover-traffic-honesty", cover_stats, false, cx),
+        ];
+
+        let rw = &door.rewrite;
+        let rw_toggle_disabled = in_break_ui
+            || rw.locked_by_paranoid
+            || sess.security_profile.enforces_prompt_rewriting();
+        let rw_mode_btns = h_flex().gap_1().flex_wrap().children(
+            [
+                (
+                    FirewallRewriteMode::Review,
+                    "settings-rewrite-review",
+                    "Review",
                 ),
+                (
+                    FirewallRewriteMode::Automatic,
+                    "settings-rewrite-auto",
+                    "Automatic",
+                ),
+                (FirewallRewriteMode::Off, "settings-rewrite-off", "Off"),
+            ]
+            .into_iter()
+            .map(|(mode, id, label)| {
+                let dis = in_break_ui
+                    || (rw.locked_by_paranoid && mode != FirewallRewriteMode::Review)
+                    || (sess.security_profile.enforces_prompt_rewriting()
+                        && mode == FirewallRewriteMode::Off);
+                let btn = Button::new(id)
+                    .xsmall()
+                    .disabled(dis)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.is_settings_break_ui_active(cx) {
+                            return;
+                        }
+                        this.update_settings_prefs(cx, |p| p.rewrite_mode = mode);
+                        this.apply_door_config_from_ui(
+                            DoorGatewayConfig {
+                                rewrite_mode: Some(mode),
+                                ..DoorGatewayConfig::default()
+                            },
+                            None,
+                            cx,
+                        );
+                    }));
+                if rw.mode == mode {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                }
+            }),
+        );
+        let rw_sub = if rw.locked_by_paranoid {
+            "Locked to Review before sending while Paranoid Mode is on."
+        } else if sess.security_profile.enforces_prompt_rewriting() {
+            "Required under Anonymous cloud (Tor); choose Review or Automatic."
+        } else {
+            "Rewords outbound cloud prompts locally with a grammar-constrained model."
+        };
+        let rewriter_rows = vec![
+            row(
+                narrow,
+                "Enable Prompt Rewriter",
+                rw_sub,
+                Switch::new("settings-rewrite-toggle")
+                    .checked(rw.enabled)
+                    .disabled(rw_toggle_disabled)
+                    .accessibility_label("Enable prompt rewriter")
+                    .on_click(cx.listener(|this, val: &bool, _, cx| {
+                        if this.is_settings_break_ui_active(cx) {
+                            return;
+                        }
+                        let mode = if *val {
+                            FirewallRewriteMode::Review
+                        } else {
+                            FirewallRewriteMode::Off
+                        };
+                        this.update_settings_prefs(cx, |p| p.rewrite_mode = mode);
+                        this.apply_door_config_from_ui(
+                            DoorGatewayConfig {
+                                rewrite_mode: Some(mode),
+                                ..DoorGatewayConfig::default()
+                            },
+                            None,
+                            cx,
+                        );
+                    })),
+                cx,
+            ),
+            wide_row(
+                narrow,
+                "Rewriting Mode",
+                "Review lets you inspect the reworded prompt before sending; Automatic rewords inline.",
+                rw_mode_btns,
                 cx,
             ),
             text_note_row(
-                "settings-cover-traffic-honesty",
+                "settings-rewrite-status",
                 format!(
-                    concat!(
-                        "Preference: {} · Live background cover-traffic scheduler wiring follows ",
-                        "in Wave 8 (no background cover requests are emitted yet)."
-                    ),
-                    pick(cover_configured, "Configured ON", "Configured OFF")
+                    "Status: {} · Model: {} ({}) · llama-server: {} — {}",
+                    rw.status_label,
+                    rw.model_label,
+                    pick(rw.model_installed, "installed", "not installed"),
+                    pick(rw.binary_available, "available", "missing"),
+                    rw.detail,
                 ),
                 false,
                 cx,
             ),
         ];
 
+        let door_toggle_label = if door.running {
+            "Pause"
+        } else if door.paused {
+            "Resume"
+        } else {
+            "Start"
+        };
+        let mut door_spend_rows = vec![
+            wide_row(
+                narrow,
+                "CloakDoor Gateway",
+                &format!(
+                    "localhost:{active_port} · {door_label} · {} handled (loopback 127.0.0.1 only).",
+                    human_plural(door.requests_handled as usize, "request", "requests"),
+                ),
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(self.action_btn(
+                        "settings-adv-door-toggle",
+                        door_toggle_label,
+                        if door.running {
+                            BtnStyle::Default
+                        } else {
+                            BtnStyle::Primary
+                        },
+                        in_break_ui || policy.offline,
+                        |this, _, cx| {
+                            let snap = this.service.door_gateway_snapshot();
+                            let cfg = if snap.running {
+                                DoorGatewayConfig {
+                                    paused: Some(true),
+                                    ..DoorGatewayConfig::default()
+                                }
+                            } else {
+                                DoorGatewayConfig {
+                                    enabled: Some(true),
+                                    paused: Some(false),
+                                    port: Some(this.settings_door_port(cx)),
+                                    ..DoorGatewayConfig::default()
+                                }
+                            };
+                            this.apply_door_config_from_ui(cfg, None, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "settings-adv-door-restart",
+                        "Restart",
+                        BtnStyle::Ghost,
+                        in_break_ui || policy.offline,
+                        |this, _, cx| {
+                            let port = this.settings_door_port(cx);
+                            this.apply_door_config_from_ui(
+                                DoorGatewayConfig {
+                                    enabled: Some(true),
+                                    paused: Some(false),
+                                    port: Some(port),
+                                    restart: true,
+                                    ..DoorGatewayConfig::default()
+                                },
+                                Some(format!("Restarted CloakDoor on localhost:{port}.")),
+                                cx,
+                            );
+                        },
+                        cx,
+                    )),
+                cx,
+            ),
+            responsive_row(
+                narrow,
+                narrow,
+                "CloakDoor Localhost Port",
+                Some(
+                    port_err
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Connected Apps address: localhost:{} (1024–65535, loopback only).",
+                                prefs.door_port
+                            )
+                        })
+                        .into(),
+                ),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(self.native_input(
+                        SettingsInputField::DoorPort,
+                        inputs.as_ref(),
+                        narrow,
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "settings-door-port-save",
+                        "Save",
+                        BtnStyle::Default,
+                        in_break_ui,
+                        |this, _, cx| {
+                            if this.is_settings_break_ui_active(cx) {
+                                this.sync_settings_door_banner(
+                                    "BreakUI preview active — real CloakDoor port unchanged."
+                                        .into(),
+                                    cx,
+                                );
+                                return;
+                            }
+                            let (applied, saved) =
+                                this.update_settings_both_checked(cx, |ui, p| {
+                                    let ok = ui.save_door_port(p);
+                                    (ok.then_some(p.door_port), ok)
+                                });
+                            if saved && let Some(port) = applied {
+                                this.apply_door_port_from_settings(port, cx);
+                            }
+                        },
+                        cx,
+                    )),
+                cx,
+            ),
+        ];
+        if let Some(err) = door.last_error.as_ref().or(door.policy_error.as_ref()) {
+            door_spend_rows.push(
+                div()
+                    .id("settings-door-error-banner")
+                    .w_full()
+                    .p_2()
+                    .child(banner(
+                        NoticeTone::ErrorRed,
+                        "CloakDoor Listener Error",
+                        err.clone(),
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        door_spend_rows.extend([
+            row(
+                narrow,
+                "Enable Spend Guard",
+                &format!(
+                    "Daily cap: {} · Monthly: {} · Per-call: {}",
+                    format_usd_micros(eff_daily),
+                    format_usd_micros(prefs.monthly_cap_micro_usd),
+                    format_usd_micros(prefs.per_call_cap_micro_usd),
+                ),
+                Switch::new("settings-spend-guard-toggle")
+                    .checked(prefs.spend_guard_enabled)
+                    .disabled(in_break_ui)
+                    .accessibility_label("Enable Spend Guard")
+                    .on_click(cx.listener(|this, val: &bool, _, cx| {
+                        let next = *val;
+                        this.update_settings_prefs(cx, |p| p.spend_guard_enabled = next);
+                        this.apply_door_config_from_ui(
+                            DoorGatewayConfig {
+                                spend_guard_enabled: Some(next),
+                                ..DoorGatewayConfig::default()
+                            },
+                            None,
+                            cx,
+                        );
+                    })),
+                cx,
+            ),
+            responsive_row(
+                narrow,
+                narrow,
+                "Daily Spend Cap (USD)",
+                spend_err.map(Into::into),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(self.native_input(
+                        SettingsInputField::DailySpendUsd,
+                        inputs.as_ref(),
+                        narrow,
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "settings-daily-spend-save",
+                        "Apply Cap",
+                        BtnStyle::Default,
+                        in_break_ui,
+                        |this, _, cx| {
+                            let (cap, saved) = this.update_settings_both_checked(cx, |ui, p| {
+                                let ok = ui.save_daily_spend_cap(p);
+                                (ok.then_some(p.daily_cap_micro_usd), ok)
+                            });
+                            if saved && let Some(daily) = cap {
+                                this.apply_door_config_from_ui(
+                                    DoorGatewayConfig {
+                                        daily_cap_micro_usd: Some(daily),
+                                        ..DoorGatewayConfig::default()
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            }
+                        },
+                        cx,
+                    )),
+                cx,
+            ),
+        ]);
+
         settings_pane("settings-pane-advanced")
             .child(settings_pane_squircle_header(
                 "settings-tab-advanced",
                 "Engine & Privacy Controls",
                 format!(
-                    "Port {} · Spend guard {} · Cover traffic {}",
-                    prefs.door_port,
-                    pick(prefs.spend_guard_enabled, "on", "off"),
-                    pick(cover_configured, "configured on", "off"),
+                    "localhost:{active_port} ({door_label}) · Cover: {} · Rewriter: {}",
+                    cover.status_label, rw.status_label,
                 ),
                 None,
                 cx,
@@ -724,73 +1103,21 @@ impl WorkspaceWindow {
                 "settings-group-door-spend",
                 "CloakDoor Port & Spend Guard",
                 None,
-                [
-                    self.input_submit_row(
-                        InputSubmitSpec {
-                            narrow,
-                            stack_wide: narrow,
-                            title: "CloakDoor Localhost Port",
-                            subtitle: Some(
-                                port_err
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "Connected Apps address: localhost:{} (loopback only).",
-                                            prefs.door_port
-                                        )
-                                    })
-                                    .into(),
-                            ),
-                            field: SettingsInputField::DoorPort,
-                            btn_id: "settings-door-port-save",
-                            btn_label: "Save",
-                            style: BtnStyle::Default,
-                        },
-                        inputs.as_ref(),
-                        |ui, p| ui.save_door_port(p),
-                        cx,
-                    ),
-                    row(
-                        narrow,
-                        "Enable Spend Guard",
-                        &format!(
-                            "Daily cap: {} · Monthly: {} · Per-call: {}",
-                            format_usd_micros(eff_daily),
-                            format_usd_micros(prefs.monthly_cap_micro_usd),
-                            format_usd_micros(prefs.per_call_cap_micro_usd),
-                        ),
-                        self.pref_switch(
-                            "settings-spend-guard-toggle",
-                            prefs.spend_guard_enabled,
-                            false,
-                            "Enable Spend Guard",
-                            |p, v| p.spend_guard_enabled = v,
-                            cx,
-                        ),
-                        cx,
-                    ),
-                    self.input_submit_row(
-                        InputSubmitSpec {
-                            narrow,
-                            stack_wide: narrow,
-                            title: "Daily Spend Cap (USD)",
-                            subtitle: spend_err.map(Into::into),
-                            field: SettingsInputField::DailySpendUsd,
-                            btn_id: "settings-daily-spend-save",
-                            btn_label: "Apply Cap",
-                            style: BtnStyle::Default,
-                        },
-                        inputs.as_ref(),
-                        |ui, p| ui.save_daily_spend_cap(p),
-                        cx,
-                    ),
-                ],
+                door_spend_rows,
                 cx,
             ))
             .child(settings_section(
                 "settings-group-cover-traffic",
                 "Cover Traffic",
-                Some("Tor cover-traffic policy and honest engine scheduling status.".into()),
+                Some("Bounded single-worker Tor cover traffic (never uses clearnet).".into()),
                 cover_rows,
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-prompt-rewriter",
+                "Prompt Rewriter",
+                Some("Local grammar-constrained rewording via cloak-door.".into()),
+                rewriter_rows,
                 cx,
             ))
             .child(settings_section(
@@ -1202,14 +1529,23 @@ impl WorkspaceWindow {
                 .flatten(),
             st.d.tripwire_hud.generation(),
         );
-        let (door_port, hidden_spheres) = (prefs.door_port, prefs.hidden_spheres.clone());
+        let door = self.service.door_gateway_snapshot();
+        let door_port = door.bound_port.unwrap_or(door.configured_port);
+        let hidden_spheres = prefs.hidden_spheres.clone();
+        let door_status = if door.running {
+            DoorStatusKind::Open
+        } else if let Some(err) = door.last_error {
+            DoorStatusKind::Refused(err)
+        } else {
+            DoorStatusKind::Closed
+        };
 
         let pending_proposals = self.inbox.read(cx).pending_count();
         let tray_preview = TrayPanelModel::build(TrayPanelInput {
-            door_paused: sess.apps_paused,
-            door_status: DoorStatusKind::Open,
+            door_paused: door.paused,
+            door_status,
             port: door_port,
-            tor_running: sess.tor_available,
+            tor_running: door.cover_traffic.tor_available,
             tor_starting: false,
             needs_attention: sess.locked,
             live_grant_count: usize::from(break_mode == BreakUiMode::One),
