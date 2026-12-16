@@ -140,8 +140,15 @@ async fn paranoid_status_preserves_local_only_and_offline_monotonically() {
         .json()
         .await
         .unwrap();
+    let zkapi_supported =
+        cloak_core::zkapi_supported_on_platform(cloak_core::PlatformKind::current());
+    let expected_unverified_pill = if zkapi_supported {
+        "cloudPausedTorDisconnected"
+    } else {
+        "cloudPausedPlatformUnavailable"
+    };
     assert_eq!(unverified["remoteConsultationReady"], false);
-    assert_eq!(unverified["pill"], "cloudPausedTorDisconnected");
+    assert_eq!(unverified["pill"], expected_unverified_pill);
 
     // Only when live Tor + Active cover + zkAPI readiness are actually reported does macOS become ready
     state.set_live_paranoid_readiness(LiveParanoidReadiness {
@@ -158,10 +165,7 @@ async fn paranoid_status_preserves_local_only_and_offline_monotonically() {
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        live_ready["remoteConsultationReady"],
-        cloak_core::zkapi_supported_on_platform(cloak_core::PlatformKind::current())
-    );
+    assert_eq!(live_ready["remoteConsultationReady"], zkapi_supported);
     srv.shutdown().await;
 }
 
