@@ -1145,14 +1145,16 @@ impl WorkspaceWindow {
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
         let hw = detect_host_hardware();
-        let catalog_len = build_local_model_catalog(&host.local_models, &hw).len();
+        let catalog =
+            build_local_model_catalog(&host.local_models, &ui.observed_model_statuses, &hw);
+        let catalog_len = catalog.len();
         let (installed_models, installed_packs, inbox_pending, snap_count, pref_count, guide_count) =
             match break_mode {
                 BreakUiMode::Empty => (0, 0, 0, 0, 0, 0),
                 BreakUiMode::One => (1, 1, 1, 1, 1, 1),
                 BreakUiMode::Huge => (42, 12, 1_284, 1_024, 1_024, 64),
                 _ => (
-                    host.local_models.iter().filter(|m| m.installed).count(),
+                    catalog.iter().filter(|m| m.installed).count(),
                     host.offline_packs
                         .iter()
                         .filter(|p| p.installed_files > 0)

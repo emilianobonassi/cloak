@@ -1,0 +1,709 @@
+//! Real SHA-256 verified local model downloader for `CloakSphere::Local`.
+//!
+//! Spawns `cloak_core::models::download_files_verified_with_cancel` (the cancellable,
+//! receipt-verifying sibling of `cloak_core::models::download_model_files`) onto
+//! `DesktopService::runtime_bridge()`'s shared Tokio runtime and bridges real observed
+//! `ModelDownloadProgress`, `VerifiedInstallReceipt`, `InstalledModelStatus`, and errors
+//! back to GPUI over a bounded `smol::channel`.
+
+use cloak_core::check_provisioning_allowed;
+use cloak_core::models::{
+    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, ModelDownloadProgress,
+    ModelError, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, VerifiedInstallReceipt,
+    download_files_verified_with_cancel, find_curated_model, inspect_model_on_disk,
+    is_safe_model_id, local_weight_search_roots, scan_installed_models,
+};
+use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::RuntimeBridge;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Resolves a UI model identifier (`id` or `manifest_name`) to a pinned `CatalogModelSpec`
+/// from `cloak_core::models`. Returns `None` for preview/reference entries or `/break-ui`
+/// synthetic rows that do not have pinned SHA-256 file manifests in `cloak-core`.
+pub(crate) fn resolve_downloadable_model_spec(model_id: &str) -> Option<CatalogModelSpec> {
+    let spec = find_curated_model(model_id, None).ok()?;
+    if !is_safe_model_id(&spec.id) || spec.files.is_empty() {
+        return None;
+    }
+    Some(spec)
+}
+
+/// Strictly side-effect-free read-only scan of an isolated `models_dir`.
+/// Never creates directories or mutates files on disk.
+pub(crate) fn scan_local_models_dir_readonly(
+    models_dir: &Path,
+) -> BTreeMap<String, InstalledModelStatus> {
+    if !models_dir.is_dir() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    if let Ok(statuses) = scan_installed_models(models_dir, None) {
+        for status in statuses {
+            if status.installed || status.has_partials || status.installed_bytes > 0 {
+                out.insert(status.spec.id.clone(), status);
+            }
+        }
+    }
+    out
+}
+
+/// Parameters for launching one real `cloak_core::models` download on `RuntimeBridge`.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelDownloadRequest {
+    pub catalog_key: String,
+    pub display_name: String,
+    pub spec: CatalogModelSpec,
+    pub models_dir: PathBuf,
+    pub base_url: String,
+    pub reuse_roots: Vec<PathBuf>,
+    pub parallel_threshold: u64,
+    pub security_profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+}
+
+impl ModelDownloadRequest {
+    pub fn for_curated_spec(
+        catalog_key: impl Into<String>,
+        display_name: impl Into<String>,
+        spec: CatalogModelSpec,
+        models_dir: PathBuf,
+        security_profile: SecurityProfile,
+        offline_session_enforced: bool,
+    ) -> Self {
+        let reuse_roots = local_weight_search_roots(&models_dir);
+        Self {
+            catalog_key: catalog_key.into(),
+            display_name: display_name.into(),
+            spec,
+            models_dir,
+            base_url: DEFAULT_HUGGINGFACE_BASE_URL.to_owned(),
+            reuse_roots,
+            parallel_threshold: PARALLEL_DOWNLOAD_THRESHOLD_BYTES,
+            security_profile,
+            offline_session_enforced,
+        }
+    }
+}
+
+/// Reason a real download was refused before spawning any Tokio task or network socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelDownloadStartError {
+    PolicyBlocked(String),
+    InvalidManifest(String),
+}
+
+/// Terminal outcome emitted by the Tokio download worker after inspecting real disk state.
+#[derive(Debug, Clone)]
+pub(crate) enum ModelDownloadOutcome {
+    Completed {
+        receipt: VerifiedInstallReceipt,
+        status: InstalledModelStatus,
+    },
+    Cancelled {
+        status: InstalledModelStatus,
+    },
+    Failed {
+        message: String,
+        status: InstalledModelStatus,
+    },
+}
+
+/// Events bridged from the Tokio download worker into GPUI over a bounded `smol::channel`.
+#[derive(Debug, Clone)]
+pub(crate) enum ModelDownloadEvent {
+    Progress(ModelDownloadProgress),
+    Finished(Box<ModelDownloadOutcome>),
+}
+
+/// Lightweight cloneable projection of an active download for GPUI rendering.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveDownloadView {
+    pub catalog_key: String,
+    pub spec_id: String,
+    pub manifest_name: String,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub cancelling: bool,
+    pub last_progress: Option<ModelDownloadProgress>,
+}
+
+impl ActiveDownloadView {
+    pub fn matches_model(&self, entry_id: &str, pinned_catalog_id: Option<&str>) -> bool {
+        self.catalog_key == entry_id
+            || self.spec_id == entry_id
+            || self.manifest_name == entry_id
+            || pinned_catalog_id.is_some_and(|pid| pid == self.spec_id)
+    }
+
+    pub fn progress_percent(&self) -> Option<u64> {
+        let prog = self.last_progress.as_ref()?;
+        let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
+        if total == 0 {
+            return Some(0);
+        }
+        let pct = ((prog.overall_bytes_downloaded as u128) * 100) / (total as u128);
+        Some(pct.min(100) as u64)
+    }
+}
+
+/// Owning handle to a genuinely running `cloak_core::models` download task on `RuntimeBridge`.
+///
+/// Dropping this handle while the task is still running automatically sets the cooperative
+/// cancellation flag AND aborts the Tokio task so no in-flight HTTP sockets can survive
+/// window close, replacement, or privacy-policy downgrade.
+pub(crate) struct ActiveModelDownload {
+    pub generation: u64,
+    pub catalog_key: String,
+    pub spec: CatalogModelSpec,
+    pub display_name: String,
+    pub models_dir: PathBuf,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub cancelling: bool,
+    pub last_progress: Option<ModelDownloadProgress>,
+    cancel: Arc<AtomicBool>,
+    abort: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ActiveModelDownload {
+    pub fn matches_model(&self, entry_id: &str, pinned_catalog_id: Option<&str>) -> bool {
+        self.catalog_key == entry_id
+            || self.spec.id == entry_id
+            || self.spec.manifest_name == entry_id
+            || pinned_catalog_id.is_some_and(|pid| pid == self.spec.id)
+    }
+
+    pub fn view(&self) -> ActiveDownloadView {
+        ActiveDownloadView {
+            catalog_key: self.catalog_key.clone(),
+            spec_id: self.spec.id.clone(),
+            manifest_name: self.spec.manifest_name.clone(),
+            total_bytes: self.total_bytes,
+            total_files: self.total_files,
+            cancelling: self.cancelling,
+            last_progress: self.last_progress.clone(),
+        }
+    }
+
+    /// Signals cooperative cancellation so `cloak_core::models` flushes and preserves
+    /// resumable `.part` checkpoints before returning `ModelError::Cancelled`.
+    pub fn request_cancel(&mut self) {
+        self.cancelling = true;
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Immediately cancels and aborts the Tokio task (used for policy downgrade, window close,
+    /// replacement, or a connect-phase timeout during cancellation).
+    pub fn cancel_and_abort(&mut self) {
+        self.cancelling = true;
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(abort_fn) = self.abort.take() {
+            abort_fn();
+        }
+    }
+
+    /// Marks the task already finished so dropping the handle does not issue a redundant abort.
+    pub fn mark_finished(&mut self) {
+        self.abort = None;
+    }
+}
+
+impl Drop for ActiveModelDownload {
+    fn drop(&mut self) {
+        self.cancel_and_abort();
+    }
+}
+
+/// Validates provisioning policy and spawns a real `cloak_core::models` SHA-256 verified
+/// download on `bridge`.
+///
+/// Guarantees zero Tokio tasks and zero sockets are created if `check_provisioning_allowed`
+/// rejects the current `SecurityProfile` / `offline_session_enforced` state.
+pub(crate) fn spawn_model_download(
+    bridge: &RuntimeBridge,
+    generation: u64,
+    req: ModelDownloadRequest,
+) -> Result<
+    (
+        ActiveModelDownload,
+        smol::channel::Receiver<ModelDownloadEvent>,
+    ),
+    ModelDownloadStartError,
+> {
+    check_provisioning_allowed(
+        req.security_profile,
+        req.offline_session_enforced,
+        "Model download",
+    )
+    .map_err(ModelDownloadStartError::PolicyBlocked)?;
+
+    if !is_safe_model_id(&req.spec.id) {
+        return Err(ModelDownloadStartError::InvalidManifest(format!(
+            "Refused unsafe model identifier '{}'.",
+            req.spec.id
+        )));
+    }
+    if req.spec.files.is_empty() {
+        return Err(ModelDownloadStartError::InvalidManifest(format!(
+            "Model '{}' has no pinned SHA-256 files in manifest.",
+            req.spec.id
+        )));
+    }
+
+    let total_files = req.spec.files.len();
+    let total_bytes: u64 = req.spec.files.iter().map(|f| f.size).sum();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = smol::channel::bounded::<ModelDownloadEvent>(64);
+
+    let cancel_for_task = Arc::clone(&cancel);
+    let progress_tx = tx.clone();
+    let spec_for_task = req.spec.clone();
+    let models_dir_for_task = req.models_dir.clone();
+    let base_url = req.base_url;
+    let reuse_roots = req.reuse_roots;
+    let parallel_threshold = req.parallel_threshold;
+
+    let join_handle = bridge.spawn(async move {
+        let mut last_emit = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let mut last_file_idx: Option<usize> = None;
+
+        let res = download_files_verified_with_cancel(
+            &models_dir_for_task,
+            &spec_for_task.id,
+            &spec_for_task.files,
+            &base_url,
+            &reuse_roots,
+            parallel_threshold,
+            Some(cancel_for_task),
+            move |prog| {
+                let is_boundary = prog.reused
+                    || prog.file_bytes_downloaded == 0
+                    || prog.file_bytes_downloaded >= prog.file_total_bytes
+                    || prog.overall_bytes_downloaded >= prog.overall_total_bytes
+                    || last_file_idx != Some(prog.file_index);
+                if is_boundary || last_emit.elapsed() >= Duration::from_millis(80) {
+                    last_emit = Instant::now();
+                    last_file_idx = Some(prog.file_index);
+                    let _ = progress_tx.try_send(ModelDownloadEvent::Progress(prog));
+                }
+            },
+        )
+        .await;
+
+        let disk_status = inspect_model_on_disk(&models_dir_for_task, spec_for_task);
+        let outcome = match res {
+            Ok(receipt) => ModelDownloadOutcome::Completed {
+                receipt,
+                status: disk_status,
+            },
+            Err(ModelError::Cancelled) => ModelDownloadOutcome::Cancelled {
+                status: disk_status,
+            },
+            Err(err) => ModelDownloadOutcome::Failed {
+                message: err.to_string(),
+                status: disk_status,
+            },
+        };
+        let _ = tx
+            .send(ModelDownloadEvent::Finished(Box::new(outcome)))
+            .await;
+    });
+
+    let active = ActiveModelDownload {
+        generation,
+        catalog_key: req.catalog_key,
+        spec: req.spec,
+        display_name: req.display_name,
+        models_dir: req.models_dir,
+        total_bytes,
+        total_files,
+        cancelling: false,
+        last_progress: None,
+        cancel,
+        abort: Some(Box::new(move || join_handle.abort())),
+    };
+
+    Ok((active, rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloak_core::models::{ModelFileSpec, ModelRole};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    const TEST_CHUNK: &[u8] = b"cloak-desktop-live-model-download-test-payload-";
+    const TEST_REPEATS: usize = 512;
+    const TEST_PAYLOAD_SHA256: &str =
+        "91628db8b8b53697cb7618e0cc2f3402dd1cd93b7146fa8a4478f4f573194a6c";
+
+    fn test_payload() -> Vec<u8> {
+        TEST_CHUNK.repeat(TEST_REPEATS)
+    }
+
+    fn make_test_spec(id: &str, size: u64, sha256: &str) -> CatalogModelSpec {
+        CatalogModelSpec {
+            id: id.into(),
+            manifest_name: id.into(),
+            display_name: "Test Verified GGUF".into(),
+            role: ModelRole::FastSmall,
+            role_title: "Fast & small".into(),
+            summary: "Loopback verification model".into(),
+            repo: "regents/test-model".into(),
+            revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
+            license: "mit".into(),
+            declared_license: Some("mit".into()),
+            engine: "llama.cpp".into(),
+            is_gguf: true,
+            has_mmproj: false,
+            total_bytes: size,
+            memory_gib: 1.0,
+            context_tokens: 4096,
+            files: vec![ModelFileSpec {
+                path: "weights.gguf".into(),
+                remote_path: "weights.gguf".into(),
+                source_repo: "regents/test-model".into(),
+                source_revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
+                size,
+                sha256: sha256.into(),
+            }],
+            unfiltered_lora: None,
+            min_engine_build: None,
+            drafters: Vec::new(),
+        }
+    }
+
+    fn spawn_loopback_http_server(
+        payload: Vec<u8>,
+        chunk_delay: Option<Duration>,
+        hang_without_headers: bool,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let body = payload.clone();
+                        let stop_conn = Arc::clone(&stop_bg);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut req_buf = [0u8; 1024];
+                            let _ = stream.read(&mut req_buf);
+                            if hang_without_headers {
+                                while !stop_conn.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                return;
+                            }
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err() {
+                                return;
+                            }
+                            if let Some(delay) = chunk_delay {
+                                for chunk in body.chunks(256) {
+                                    if stop_conn.load(Ordering::Relaxed)
+                                        || stream.write_all(chunk).is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = stream.flush();
+                                    std::thread::sleep(delay);
+                                }
+                            } else {
+                                let _ = stream.write_all(&body);
+                                let _ = stream.flush();
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{addr}"), hits, stop)
+    }
+
+    #[test]
+    fn resolves_only_curated_pinned_models_and_rejects_unpinned_or_unsafe_ids() {
+        assert_eq!(
+            resolve_downloadable_model_spec("qwen4-35b-a3b-ud-q3")
+                .expect("qwen4 pinned")
+                .id,
+            "qwen4-35b-a3b-ud-q3"
+        );
+        assert_eq!(
+            resolve_downloadable_model_spec("inkling-mini-ora-2.6bpw")
+                .expect("manifest alias pinned")
+                .id,
+            "inkling-2-mini-2.6"
+        );
+        assert_eq!(
+            resolve_downloadable_model_spec("qwen35-4b-vmlx")
+                .expect("qwen35 manifest alias pinned")
+                .id,
+            "qwen35-4b"
+        );
+        assert!(resolve_downloadable_model_spec("nvidia-nemotron-3.5-decision-8b-nvfp4").is_none());
+        assert!(resolve_downloadable_model_spec("worst-nemotron-long").is_none());
+        assert!(resolve_downloadable_model_spec("../escape").is_none());
+    }
+
+    #[test]
+    fn policy_blocks_local_only_anon_cloud_and_offline_before_any_socket() {
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload = test_payload();
+        let (base_url, hits, stop) = spawn_loopback_http_server(payload.clone(), None, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = make_test_spec("policy-test", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        for (profile, offline) in [
+            (SecurityProfile::LocalOnly, false),
+            (SecurityProfile::AnonCloud, false),
+            (SecurityProfile::PrivateCloud, true),
+        ] {
+            let req = ModelDownloadRequest {
+                catalog_key: spec.id.clone(),
+                display_name: spec.display_name.clone(),
+                spec: spec.clone(),
+                models_dir: dir.path().join("models"),
+                base_url: base_url.clone(),
+                reuse_roots: Vec::new(),
+                parallel_threshold: u64::MAX,
+                security_profile: profile,
+                offline_session_enforced: offline,
+            };
+            let res = spawn_model_download(&bridge, 1, req);
+            assert!(matches!(
+                res,
+                Err(ModelDownloadStartError::PolicyBlocked(_))
+            ));
+        }
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn real_download_reports_observed_progress_sha256_receipt_and_installed_status() {
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload = test_payload();
+        let (base_url, hits, stop) = spawn_loopback_http_server(payload.clone(), None, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let spec = make_test_spec("live-verified", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        let req = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir: models_dir.clone(),
+            base_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+
+        let (mut active, rx) = spawn_model_download(&bridge, 7, req).expect("spawn");
+        let mut progress_events = Vec::new();
+        let mut finished = None;
+        while let Ok(ev) = rx.recv_blocking() {
+            match ev {
+                ModelDownloadEvent::Progress(p) => progress_events.push(p),
+                ModelDownloadEvent::Finished(out) => {
+                    active.mark_finished();
+                    finished = Some(*out);
+                    break;
+                }
+            }
+        }
+
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        assert!(!progress_events.is_empty());
+        assert_eq!(
+            progress_events.last().unwrap().overall_bytes_downloaded,
+            payload.len() as u64
+        );
+        let Some(ModelDownloadOutcome::Completed { receipt, status }) = finished else {
+            panic!("expected Completed outcome, got {finished:?}");
+        };
+        assert!(status.installed);
+        assert_eq!(status.installed_bytes, payload.len() as u64);
+        assert!(status.weights_path.is_some());
+        assert_eq!(receipt.total_bytes, payload.len() as u64);
+        assert_eq!(receipt.files.len(), 1);
+        assert_eq!(
+            std::fs::read(models_dir.join("live-verified/weights.gguf")).expect("weights file"),
+            payload
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn checksum_mismatch_fails_honestly_and_leaves_model_uninstalled() {
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload = test_payload();
+        let (base_url, _, stop) = spawn_loopback_http_server(payload.clone(), None, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let wrong_sha = "0".repeat(64);
+        let spec = make_test_spec("tampered-model", payload.len() as u64, &wrong_sha);
+
+        let req = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir: models_dir.clone(),
+            base_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+
+        let (mut active, rx) = spawn_model_download(&bridge, 2, req).expect("spawn");
+        let mut finished = None;
+        while let Ok(ev) = rx.recv_blocking() {
+            if let ModelDownloadEvent::Finished(out) = ev {
+                active.mark_finished();
+                finished = Some(*out);
+                break;
+            }
+        }
+
+        let Some(ModelDownloadOutcome::Failed { message, status }) = finished else {
+            panic!("expected Failed outcome, got {finished:?}");
+        };
+        assert!(!status.installed);
+        assert!(message.contains("didn't match") || message.contains("verification"));
+        assert!(!models_dir.join("tampered-model/weights.gguf").exists());
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cooperative_cancel_stops_active_stream_and_reports_real_partial_bytes() {
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload = test_payload();
+        let (base_url, _, stop) =
+            spawn_loopback_http_server(payload.clone(), Some(Duration::from_millis(12)), false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let spec = make_test_spec(
+            "cancel-midstream",
+            payload.len() as u64,
+            TEST_PAYLOAD_SHA256,
+        );
+
+        let req = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir,
+            base_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+
+        let (mut active, rx) = spawn_model_download(&bridge, 3, req).expect("spawn");
+        let mut cancelled = false;
+        let mut finished = None;
+        while let Ok(ev) = rx.recv_blocking() {
+            match ev {
+                ModelDownloadEvent::Progress(p) if !cancelled && p.overall_bytes_downloaded > 0 => {
+                    active.request_cancel();
+                    cancelled = true;
+                }
+                ModelDownloadEvent::Progress(_) => {}
+                ModelDownloadEvent::Finished(out) => {
+                    active.mark_finished();
+                    finished = Some(*out);
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            cancelled,
+            "expected at least one real progress tick before cancel"
+        );
+        let Some(ModelDownloadOutcome::Cancelled { status }) = finished else {
+            panic!("expected Cancelled outcome, got {finished:?}");
+        };
+        assert!(!status.installed);
+        assert!(status.has_partials);
+        assert!(status.partial_bytes > 0);
+        assert!(status.partial_bytes < payload.len() as u64);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn hard_abort_tears_down_hung_connect_immediately_without_hanging() {
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload = test_payload();
+        let (base_url, hits, stop) = spawn_loopback_http_server(payload.clone(), None, true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = make_test_spec("hung-server", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        let req = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir: dir.path().join("models"),
+            base_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+
+        let (mut active, rx) = spawn_model_download(&bridge, 4, req).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        active.cancel_and_abort();
+        // Aborting the Tokio task drops the sender immediately so recv finishes promptly.
+        let recv_res = rx.recv_blocking();
+        assert!(recv_res.is_err());
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn readonly_disk_scan_is_side_effect_free_on_missing_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist/models");
+        let scanned = scan_local_models_dir_readonly(&missing);
+        assert!(scanned.is_empty());
+        assert!(!missing.exists());
+    }
+}

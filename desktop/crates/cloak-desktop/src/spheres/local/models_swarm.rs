@@ -7,6 +7,11 @@ use crate::spheres::local::catalog::{
     LocalModelEntry, ModelCategoryTab, build_local_model_catalog, detect_host_hardware,
     inspect_kv_cache_readonly, scan_loopback_servers_sync,
 };
+use crate::spheres::local::model_download::{
+    ActiveDownloadView, ActiveModelDownload, ModelDownloadEvent, ModelDownloadOutcome,
+    ModelDownloadRequest, ModelDownloadStartError, resolve_downloadable_model_spec,
+    scan_local_models_dir_readonly, spawn_model_download,
+};
 use crate::spheres::local::registry::{
     adaptive_row, blocked_download_reason, direct_downloads_allowed, local_boundary_pill,
     render_empty_state, render_inline_mode_switch_bar, render_virtual_rows, render_wrapped_url_row,
@@ -17,6 +22,8 @@ use cloak_core::encrypted_kv_cache::{
     DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode,
 };
 use cloak_core::local_models_studio::is_strict_loopback_endpoint;
+use cloak_core::models::{default_models_dir, inspect_model_on_disk};
+use cloak_core::storage::default_data_dir;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
     human_plural, metric_tile, middle_truncate, notice_banner, page_header, quiet_value,
@@ -33,7 +40,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 impl WorkspaceWindow {
     /// Pillar 1, Page 1: `Local -> Models`.
@@ -41,13 +50,24 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
+        if !ui_ent.read(cx).local_models_dir_scanned {
+            let models_dir = self.local_models_dir();
+            if models_dir.is_dir() {
+                self.refresh_local_models_disk_status(cx);
+            } else {
+                ui_ent.update(cx, |s, _| {
+                    s.local_models_dir_scanned = true;
+                });
+            }
+        }
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
         let narrow_320 = ui.narrow_320_preview;
         let active_cat = ui.model_category;
         let active_studio = ui.studio_tab;
         let blocked_label = ui.blocked_download_label.clone();
-        let active_dl = ui.active_download_id.clone();
+        let active_dl = ui.active_download.as_ref().map(ActiveModelDownload::view);
+        let observed_models = ui.observed_model_statuses.clone();
         let selected_model = ui.selected_model_id.clone();
         let kv_sealed = ui.kv_cache_sealed;
         let (disk_kv_entries, disk_kv_bytes) = self
@@ -72,7 +92,7 @@ impl WorkspaceWindow {
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
         let all_models = apply_models_break_ui(
-            build_local_model_catalog(&host.local_models, &hw),
+            build_local_model_catalog(&host.local_models, &observed_models, &hw),
             break_mode,
         );
         let cat_models: Vec<LocalModelEntry> = all_models
@@ -132,7 +152,12 @@ impl WorkspaceWindow {
             .when_some(recommended, |el, rec| {
                 let rec_id = rec.id.clone();
                 let rec_name = rec.display_name.clone();
-                let is_downloading = active_dl.as_deref() == Some(rec_id.as_str());
+                let rec_active = active_dl
+                    .as_ref()
+                    .filter(|a| a.matches_model(&rec_id, rec.pinned_catalog_id.as_deref()))
+                    .cloned();
+                let is_downloading = rec_active.is_some();
+                let is_cancelling = rec_active.as_ref().is_some_and(|a| a.cancelling);
                 let fits = hw.ram_gib >= rec.min_ram_gib;
                 el.child(
                     section_card(
@@ -174,12 +199,18 @@ impl WorkspaceWindow {
                                             .primary()
                                             .label(if rec.installed {
                                                 "Installed"
+                                            } else if is_cancelling {
+                                                "Cancelling…"
                                             } else if is_downloading {
                                                 "Cancel download"
+                                            } else if rec.pinned_catalog_id.is_none() {
+                                                "Manual import"
+                                            } else if rec.has_partials {
+                                                "Resume download"
                                             } else {
                                                 "Download"
                                             })
-                                            .disabled(rec.installed)
+                                            .disabled(rec.installed || is_cancelling)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.handle_model_download_click(
                                                     &rec_id, &rec_name, cx,
@@ -187,6 +218,21 @@ impl WorkspaceWindow {
                                             })),
                                     ),
                             ),
+                    )
+                    .when_some(rec_active, |card, dl| {
+                        card.child(render_active_download_progress(&dl, cx))
+                    })
+                    .when(
+                        !is_downloading && !rec.installed && rec.has_partials && rec.partial_bytes > 0,
+                        |card| {
+                            card.child(quiet_value(
+                                format!(
+                                    "Partial download on disk: {} saved (click Resume download to continue SHA-256 verification).",
+                                    format_bytes(rec.partial_bytes)
+                                ),
+                                cx,
+                            ))
+                        },
                     )
                     .child(render_wrapped_url_row(
                         "recommended-model-url",
@@ -254,10 +300,10 @@ impl WorkspaceWindow {
             } else if cat_models.len() > 12 || break_mode == BreakUiMode::Huge {
                 let rows = Arc::new(cat_models);
                 let row_count = rows.len();
-                let active_dl_c = active_dl.clone();
+                let active_dl_c = Arc::new(active_dl);
                 let sel_c = selected_model.clone();
                 let hw_ram = hw.ram_gib;
-                let row_h = if narrow_320 { 296.0 } else { 216.0 };
+                let row_h = if narrow_320 { 320.0 } else { 236.0 };
                 render_virtual_rows(
                     "models-virtual-list",
                     row_count,
@@ -267,7 +313,7 @@ impl WorkspaceWindow {
                     cx,
                     move |_this, ix, _win, cx| {
                         let m = &rows[ix];
-                        render_model_row_card(m, hw_ram, active_dl_c.as_deref(), sel_c.as_deref(), cx)
+                        render_model_row_card(m, hw_ram, active_dl_c.as_ref().as_ref(), sel_c.as_deref(), cx)
                     },
                 )
                 .into_any_element()
@@ -280,7 +326,7 @@ impl WorkspaceWindow {
                         render_model_row_card(
                             m,
                             hw.ram_gib,
-                            active_dl.as_deref(),
+                            active_dl.as_ref(),
                             selected_model.as_deref(),
                             cx,
                         )
@@ -1270,15 +1316,107 @@ impl WorkspaceWindow {
             })
     }
 
-    /// Generation-token guarded model download / cancel handler.
+    /// Resolves the isolated writable `models/` directory for this desktop service instance
+    /// (never writes into any attached `--readonly-host-dir`).
+    pub(crate) fn local_models_dir(&self) -> PathBuf {
+        let data_dir = self
+            .service
+            .db_path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_data_dir);
+        default_models_dir(&data_dir)
+    }
+
+    /// Attaches one per-window observer to `self.session` so any policy downgrade (`Local only`,
+    /// `Anonymous cloud`, or `Offline Session`) immediately cancels & aborts in-flight model
+    /// downloads even while the user is viewing another sphere (State-Machine Invariant #5).
+    fn ensure_local_session_policy_observer(&mut self, cx: &mut Context<Self>) {
+        let ent = local_ui_entity(&self.window_id, cx);
+        if ent.read(cx)._session_policy_sub.is_some() {
+            return;
+        }
+        let sub = cx.observe(&self.session, |this, session, cx| {
+            let live = session.read(cx).clone();
+            let ui_ent = local_ui_entity(&this.window_id, cx);
+            ui_ent.update(cx, |s, cx| {
+                s.enforce_policy_teardown(
+                    live.policy_epoch,
+                    live.security_profile,
+                    live.offline_session_enforced,
+                );
+                cx.notify();
+            });
+            cx.notify();
+        });
+        ent.update(cx, |s, _| {
+            if s._session_policy_sub.is_none() {
+                s._session_policy_sub = Some(sub);
+            }
+        });
+    }
+
+    /// Generation-token guarded, strictly read-only background scan of `local_models_dir()`
+    /// so previously downloaded or partially downloaded models show live `InstalledModelStatus`.
+    pub(crate) fn refresh_local_models_disk_status(&self, cx: &mut Context<Self>) {
+        let models_dir = self.local_models_dir();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, _| {
+            s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
+            s.local_models_dir_scanned = true;
+            s.model_disk_scan_gen
+        });
+        if !models_dir.is_dir() {
+            return;
+        }
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |_this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { scan_local_models_dir_readonly(&models_dir) })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.model_disk_scan_gen != captured_gen {
+                    return;
+                }
+                for (id, status) in scanned {
+                    s.observed_model_statuses.insert(id, status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Generation-token guarded real model download / cancel handler backed by
+    /// `cloak_core::models` + `RuntimeBridge`.
+    ///
+    /// Never announces a started or cancelled download unless a real `cloak_core::models`
+    /// download task was genuinely spawned or cancelled.
     pub(crate) fn handle_model_download_click(
         &mut self,
         model_id: &str,
         display_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let sess = self.session.read(cx).clone();
+        let pinned_spec = resolve_downloadable_model_spec(model_id);
+        let pinned_id = pinned_spec.as_ref().map(|s| s.id.as_str());
         let ent = local_ui_entity(&self.window_id, cx);
+
+        // 1. Clicking an already-running download requests real cooperative cancellation.
+        let is_active_target = ent
+            .read(cx)
+            .active_download
+            .as_ref()
+            .is_some_and(|dl| dl.matches_model(model_id, pinned_id));
+        if is_active_target {
+            self.cancel_active_model_download(cx);
+            return;
+        }
+
+        // 2. Re-validate live privacy/offline policy before touching network or manifest.
+        let sess = self.session.read(cx).clone();
         if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
             let reason =
                 blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
@@ -1290,25 +1428,289 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        ent.update(cx, |s, cx| {
-            s.blocked_download_label = None;
-            s.download_gen = s.download_gen.saturating_add(1);
-            if s.active_download_id.as_deref() == Some(model_id) {
-                s.active_download_id = None;
+
+        // 3. Refuse to fake a download for preview/reference entries without pinned SHA-256 files.
+        let Some(spec) = pinned_spec else {
+            ent.update(cx, |s, cx| {
+                s.blocked_download_label = None;
                 s.status_notice = Some(format!(
-                    "Cancelled download for {display_name} (gen {}). Partial files stay isolated.",
-                    s.download_gen
+                    concat!(
+                        "{} does not have a pinned SHA-256 manifest in cloak-core yet ",
+                        "(preview only — no network bytes downloaded). Copy the Hugging Face URL ",
+                        "or import local GGUF / MLX files in Model Studio."
+                    ),
+                    display_name
                 ));
-            } else {
-                s.active_download_id = Some(model_id.to_owned());
-                s.status_notice = Some(format!(
-                    "Started verified SHA-256 download for {display_name} (gen {}).",
-                    s.download_gen
-                ));
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        };
+
+        let req = ModelDownloadRequest::for_curated_spec(
+            model_id,
+            display_name,
+            spec,
+            self.local_models_dir(),
+            sess.security_profile,
+            sess.offline_session_enforced,
+        );
+        self.start_model_download_request(req, cx);
+    }
+
+    /// Requests real cooperative cancellation of the currently running `cloak_core::models` task,
+    /// with a short grace watchdog that aborts hung connect-phase sockets cleanly.
+    fn cancel_active_model_download(&mut self, cx: &mut Context<Self>) {
+        let ent = local_ui_entity(&self.window_id, cx);
+        let cancel_info = ent.update(cx, |s, cx| {
+            let dl = s.active_download.as_mut()?;
+            if dl.cancelling {
+                return None;
             }
+            dl.request_cancel();
+            let gen_id = dl.generation;
+            let name = dl.display_name.clone();
+            let spec = dl.spec.clone();
+            let models_dir = dl.models_dir.clone();
+            s.status_notice = Some(format!("Cancelling download for {name}…"));
+            cx.notify();
+            Some((gen_id, name, spec, models_dir))
+        });
+        cx.notify();
+
+        let Some((cancel_gen, display_name, spec, models_dir)) = cancel_info else {
+            return;
+        };
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            // If the Tokio worker is still blocked in connect/headers after 500ms, abort it now.
+            let abort_gen = weak_ent
+                .update(cx, |s, _| {
+                    let still_same = s.download_gen == cancel_gen
+                        && s.active_download
+                            .as_ref()
+                            .is_some_and(|dl| dl.generation == cancel_gen && dl.cancelling);
+                    if !still_same {
+                        return None;
+                    }
+                    if let Some(mut dl) = s.active_download.take() {
+                        dl.cancel_and_abort();
+                    }
+                    s.download_gen = s.download_gen.saturating_add(1);
+                    Some(s.download_gen)
+                })
+                .ok()
+                .flatten();
+            let Some(abort_gen) = abort_gen else {
+                return;
+            };
+            let status = cx
+                .background_executor()
+                .spawn(async move { inspect_model_on_disk(&models_dir, spec) })
+                .await;
+            let notice = format_cancelled_download_notice(&display_name, &status);
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.download_gen != abort_gen {
+                    return;
+                }
+                s.observed_model_statuses
+                    .insert(status.spec.id.clone(), status);
+                s.status_notice = Some(notice);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Spawns a real `cloak_core::models` download on `self.service.runtime_bridge()` and streams
+    /// real progress, errors, and final `InstalledModelStatus` back into `LocalUiState`.
+    pub(crate) fn start_model_download_request(
+        &mut self,
+        req: ModelDownloadRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_local_session_policy_observer(cx);
+        let ent = local_ui_entity(&self.window_id, cx);
+        let next_gen = ent.read(cx).download_gen.saturating_add(1);
+        let display_name = req.display_name.clone();
+
+        let (active, rx) = match spawn_model_download(self.service.runtime_bridge(), next_gen, req)
+        {
+            Ok(pair) => pair,
+            Err(ModelDownloadStartError::PolicyBlocked(reason)) => {
+                ent.update(cx, |s, cx| {
+                    s.blocked_download_label = Some(display_name);
+                    s.status_notice = Some(reason);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+            Err(ModelDownloadStartError::InvalidManifest(reason)) => {
+                ent.update(cx, |s, cx| {
+                    s.status_notice = Some(reason);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let total_bytes = active.total_bytes;
+        let total_files = active.total_files;
+        ent.update(cx, |s, cx| {
+            // Replacing any prior active download immediately cancels & aborts it on drop.
+            s.blocked_download_label = None;
+            s.download_gen = next_gen;
+            s.active_download = Some(active);
+            s.status_notice = Some(format!(
+                "Downloading {display_name} (0 B / {} across {}, SHA-256 verified)…",
+                format_bytes(total_bytes),
+                human_plural(total_files, "file", "files")
+            ));
             cx.notify();
         });
         cx.notify();
+
+        let weak_ent = ent.downgrade();
+        let name_for_task = display_name;
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                let mut latest_progress = None;
+                let mut finished_outcome = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(ModelDownloadEvent::Progress(prog)) => {
+                            latest_progress = Some(prog);
+                        }
+                        Ok(ModelDownloadEvent::Finished(outcome)) => {
+                            finished_outcome = Some(*outcome);
+                            break;
+                        }
+                        Err(smol::channel::TryRecvError::Empty) => break,
+                        Err(smol::channel::TryRecvError::Closed) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(prog) = latest_progress {
+                    let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
+                    let pct = if total > 0 {
+                        (((prog.overall_bytes_downloaded as u128) * 100) / (total as u128)).min(100)
+                            as u64
+                    } else {
+                        0
+                    };
+                    let reused_tag = if prog.reused {
+                        " (reused from local cache)"
+                    } else {
+                        ""
+                    };
+                    let progress_notice = format!(
+                        "Downloading {name_for_task}: {} / {} ({pct}%) · file {}/{}{reused_tag}",
+                        format_bytes(prog.overall_bytes_downloaded),
+                        format_bytes(total),
+                        prog.file_index.saturating_add(1),
+                        prog.total_files.max(1),
+                    );
+                    let keep = weak_ent
+                        .update(cx, |s, cx| {
+                            if s.download_gen != next_gen {
+                                return false;
+                            }
+                            if let Some(dl) = s.active_download.as_mut()
+                                && dl.generation == next_gen
+                            {
+                                dl.last_progress = Some(prog);
+                                if !dl.cancelling {
+                                    s.status_notice = Some(progress_notice);
+                                }
+                                cx.notify();
+                                return true;
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
+                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    if !keep && finished_outcome.is_none() {
+                        break;
+                    }
+                }
+
+                if let Some(outcome) = finished_outcome {
+                    let _ = weak_ent.update(cx, |s, cx| {
+                        if s.download_gen != next_gen {
+                            return;
+                        }
+                        if let Some(mut dl) = s.active_download.take() {
+                            dl.mark_finished();
+                        }
+                        match outcome {
+                            ModelDownloadOutcome::Completed { receipt, status } => {
+                                let notice = if status.installed {
+                                    format!(
+                                        "Installed and verified {name_for_task} ({} across {}, SHA-256 receipt {}).",
+                                        format_bytes(receipt.total_bytes),
+                                        human_plural(receipt.files.len(), "file", "files"),
+                                        receipt.receipt_id
+                                    )
+                                } else {
+                                    format!(
+                                        "Verification incomplete for {name_for_task} ({} on disk). Try downloading again.",
+                                        format_bytes(status.installed_bytes)
+                                    )
+                                };
+                                s.observed_model_statuses
+                                    .insert(status.spec.id.clone(), status);
+                                s.status_notice = Some(notice);
+                            }
+                            ModelDownloadOutcome::Cancelled { status } => {
+                                let notice =
+                                    format_cancelled_download_notice(&name_for_task, &status);
+                                s.observed_model_statuses
+                                    .insert(status.spec.id.clone(), status);
+                                s.status_notice = Some(notice);
+                            }
+                            ModelDownloadOutcome::Failed { message, status } => {
+                                s.observed_model_statuses
+                                    .insert(status.spec.id.clone(), status);
+                                s.status_notice = Some(format!(
+                                    "Download failed for {name_for_task}: {message}"
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    });
+                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    break;
+                }
+
+                if disconnected {
+                    break;
+                }
+
+                let still_current = weak_ent
+                    .read_with(cx, |s, _| {
+                        s.download_gen == next_gen && s.active_download.is_some()
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     /// Generation-token guarded strictly-loopback (`127.0.0.1`) server scan on background executor.
@@ -1346,10 +1748,79 @@ impl WorkspaceWindow {
     }
 }
 
+fn format_cancelled_download_notice(
+    display_name: &str,
+    status: &cloak_core::models::InstalledModelStatus,
+) -> String {
+    if status.has_partials && status.partial_bytes > 0 {
+        format!(
+            "Cancelled download for {display_name}. Saved {} partial data on disk for resume.",
+            format_bytes(status.partial_bytes)
+        )
+    } else {
+        format!("Cancelled download for {display_name}. No partial bytes retained on disk.")
+    }
+}
+
+fn render_active_download_progress(dl: &ActiveDownloadView, cx: &App) -> Div {
+    let pct = dl.progress_percent().unwrap_or(0);
+    let status_line = if let Some(prog) = &dl.last_progress {
+        let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
+        let action = if dl.cancelling {
+            "Cancelling"
+        } else {
+            "Downloading"
+        };
+        let reused_note = if prog.reused {
+            " · reused from local cache"
+        } else {
+            ""
+        };
+        format!(
+            "{action} {} / {} ({pct}%) · file {}/{}: {}{reused_note}",
+            format_bytes(prog.overall_bytes_downloaded),
+            format_bytes(total),
+            prog.file_index.saturating_add(1),
+            prog.total_files.max(1),
+            middle_truncate(&prog.file_path, 36),
+        )
+    } else if dl.cancelling {
+        "Cancelling active download…".to_owned()
+    } else {
+        format!(
+            "Connecting to verified source ({} across {})…",
+            format_bytes(dl.total_bytes),
+            human_plural(dl.total_files, "file", "files")
+        )
+    };
+    let fill_ratio = (pct.min(100) as f32) / 100.0;
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(quiet_value(status_line, cx))
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(cx.theme().border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fill_ratio))
+                        .rounded_full()
+                        .bg(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()))),
+                ),
+        )
+}
+
 fn render_model_row_card(
     m: &LocalModelEntry,
     host_ram_gib: u32,
-    active_download_id: Option<&str>,
+    active_download: Option<&ActiveDownloadView>,
     selected_model_id: Option<&str>,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
@@ -1359,7 +1830,10 @@ fn render_model_row_card(
     let display_name_select = m.display_name.clone();
     let is_selected = selected_model_id == Some(m.id.as_str());
     let fits = host_ram_gib >= m.min_ram_gib;
-    let is_downloading = active_download_id == Some(m.id.as_str());
+    let row_active =
+        active_download.filter(|a| a.matches_model(&m.id, m.pinned_catalog_id.as_deref()));
+    let is_downloading = row_active.is_some();
+    let is_cancelling = row_active.is_some_and(|a| a.cancelling);
     let mut caps = Vec::new();
     if m.supports_vision {
         caps.push("Vision");
@@ -1449,19 +1923,38 @@ fn render_model_row_card(
                                 .primary()
                                 .label(if m.installed {
                                     "Installed"
+                                } else if is_cancelling {
+                                    "Cancelling…"
                                 } else if is_downloading {
                                     "Cancel"
+                                } else if m.pinned_catalog_id.is_none() {
+                                    "Manual import"
                                 } else if m.has_partials {
                                     "Resume"
                                 } else {
                                     "Download"
                                 })
-                                .disabled(m.installed)
+                                .disabled(m.installed || is_cancelling)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.handle_model_download_click(&model_id, &display_name, cx);
                                 })),
                         ),
                 ),
+        )
+        .when_some(row_active, |card, dl| {
+            card.child(render_active_download_progress(dl, cx))
+        })
+        .when(
+            !is_downloading && !m.installed && m.has_partials && m.partial_bytes > 0,
+            |card| {
+                card.child(quiet_value(
+                    format!(
+                        "Partial download on disk: {} saved (click Resume to continue SHA-256 verification).",
+                        format_bytes(m.partial_bytes)
+                    ),
+                    cx,
+                ))
+            },
         )
         .child(
             div()
@@ -1488,4 +1981,537 @@ fn render_model_row_card(
                 cx,
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spheres::local::model_download::ModelDownloadRequest;
+    use crate::spheres::local::state::local_ui_entity;
+    use crate::state::CloakSphere;
+    use crate::workspace::WorkspaceWindow;
+    use cloak_core::models::{CatalogModelSpec, ModelFileSpec, ModelRole};
+    use cloak_core::security_profile::SecurityProfile;
+    use cloak_desktop_service::{DesktopService, LifecycleEvent};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, Window};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    const TEST_CHUNK: &[u8] = b"cloak-desktop-live-model-download-test-payload-";
+    const TEST_REPEATS: usize = 512;
+    const TEST_PAYLOAD_SHA256: &str =
+        "91628db8b8b53697cb7618e0cc2f3402dd1cd93b7146fa8a4478f4f573194a6c";
+
+    fn open_test_workspace(
+        cx: &mut TestAppContext,
+        svc: DesktopService,
+    ) -> (VisualTestContext, Entity<WorkspaceWindow>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let mut holder: Option<Entity<WorkspaceWindow>> = None;
+        let window = cx.add_window(|window: &mut Window, cx| {
+            let view = cx.new(|cx| WorkspaceWindow::new(svc, "models-test-win", window, cx));
+            holder = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+        (vcx, holder.expect("view initialized"))
+    }
+
+    fn make_test_spec(id: &str, size: u64, sha256: &str) -> CatalogModelSpec {
+        CatalogModelSpec {
+            id: id.into(),
+            manifest_name: id.into(),
+            display_name: "Loopback Verified Test Model".into(),
+            role: ModelRole::FastSmall,
+            role_title: "Fast & small".into(),
+            summary: "Test model".into(),
+            repo: "regents/test-model".into(),
+            revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
+            license: "mit".into(),
+            declared_license: Some("mit".into()),
+            engine: "llama.cpp".into(),
+            is_gguf: true,
+            has_mmproj: false,
+            total_bytes: size,
+            memory_gib: 1.0,
+            context_tokens: 4096,
+            files: vec![ModelFileSpec {
+                path: "weights.gguf".into(),
+                remote_path: "weights.gguf".into(),
+                source_repo: "regents/test-model".into(),
+                source_revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
+                size,
+                sha256: sha256.into(),
+            }],
+            unfiltered_lora: None,
+            min_engine_build: None,
+            drafters: Vec::new(),
+        }
+    }
+
+    fn spawn_loopback_server(
+        payload: Vec<u8>,
+        chunk_delay: Option<Duration>,
+        hang_headers: bool,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let body = payload.clone();
+                        let stop_conn = Arc::clone(&stop_bg);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            if hang_headers {
+                                while !stop_conn.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                return;
+                            }
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err() {
+                                return;
+                            }
+                            if let Some(delay) = chunk_delay {
+                                for chunk in body.chunks(256) {
+                                    if stop_conn.load(Ordering::Relaxed)
+                                        || stream.write_all(chunk).is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = stream.flush();
+                                    std::thread::sleep(delay);
+                                }
+                            } else {
+                                let _ = stream.write_all(&body);
+                                let _ = stream.flush();
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{addr}"), hits, stop)
+    }
+
+    fn read_local_ui<R>(
+        vcx: &mut VisualTestContext,
+        f: impl FnOnce(&crate::spheres::local::state::LocalUiState) -> R,
+    ) -> R {
+        vcx.update(|_, cx| {
+            let ui = local_ui_entity("models-test-win", cx);
+            f(ui.read(cx))
+        })
+    }
+
+    fn wait_until<F>(vcx: &mut VisualTestContext, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut(&mut VisualTestContext) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            vcx.run_until_parked();
+            if pred(vcx) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(50));
+        }
+        vcx.run_until_parked();
+        pred(vcx)
+    }
+
+    #[gpui_kit::test]
+    fn model_download_click_never_fakes_success_when_blocked_or_unpinned(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+        // 1. Default LocalOnly mode: clicking Download MUST block with zero active download.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.handle_model_download_click("smollm2-360m-instruct", "SmolLM2 360M", cx);
+            });
+            window.render_frame(cx);
+        });
+        let (active_none, notice) = read_local_ui(&mut vcx, |s| {
+            (s.active_download.is_none(), s.status_notice.clone())
+        });
+        assert!(active_none);
+        let msg = notice.expect("blocked notice");
+        assert!(msg.contains("Local only"));
+        assert!(!msg.contains("Started verified SHA-256 download"));
+
+        // 2. Switch to PrivateCloud and click an unpinned preview model:
+        //    MUST NOT set active_download or fake a started download!
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_all_stores(cx);
+                v.handle_model_download_click(
+                    "nvidia-nemotron-3.5-decision-8b-nvfp4",
+                    "NVIDIA Nemotron-3.5-Decision-8B-NVFP4",
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        let (active_none2, notice2) = read_local_ui(&mut vcx, |s| {
+            (s.active_download.is_none(), s.status_notice.clone())
+        });
+        assert!(active_none2);
+        let msg2 = notice2.expect("unpinned notice");
+        assert!(msg2.contains("no network bytes downloaded"));
+        assert!(!msg2.contains("Started verified SHA-256 download"));
+    }
+
+    #[gpui_kit::test]
+    fn real_model_download_streams_verifies_sha256_and_records_installed_status(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (base_url, hits, stop) = spawn_loopback_server(payload.clone(), None, false);
+        let spec = make_test_spec("gpui-live-model", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let models_dir = v.local_models_dir();
+                let req = ModelDownloadRequest {
+                    catalog_key: spec.id.clone(),
+                    display_name: spec.display_name.clone(),
+                    spec: spec.clone(),
+                    models_dir,
+                    base_url: base_url.clone(),
+                    reuse_roots: Vec::new(),
+                    parallel_threshold: u64::MAX,
+                    security_profile: SecurityProfile::PrivateCloud,
+                    offline_session_enforced: false,
+                };
+                v.start_model_download_request(req, cx);
+            });
+            window.render_frame(cx);
+        });
+
+        let finished = wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.observed_model_statuses.contains_key("gpui-live-model")
+            })
+        });
+        assert!(finished, "expected real download to complete cleanly");
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        let (installed, bytes, notice) = read_local_ui(&mut vcx, |s| {
+            let st = s
+                .observed_model_statuses
+                .get("gpui-live-model")
+                .expect("observed status");
+            (st.installed, st.installed_bytes, s.status_notice.clone())
+        });
+        assert!(installed);
+        assert_eq!(bytes, payload.len() as u64);
+        let notice = notice.expect("completion notice");
+        assert!(notice.contains("Installed and verified"));
+        assert!(notice.contains("SHA-256 receipt rcpt-"));
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[gpui_kit::test]
+    fn real_download_cancel_and_cross_sphere_policy_downgrade_teardown(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+        // Case 1: Mid-stream cooperative cancel via `handle_model_download_click`.
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (slow_url, _, stop_slow) =
+            spawn_loopback_server(payload.clone(), Some(Duration::from_millis(15)), false);
+        let spec_cancel = make_test_spec(
+            "gpui-cancel-model",
+            payload.len() as u64,
+            TEST_PAYLOAD_SHA256,
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let req = ModelDownloadRequest {
+                    catalog_key: spec_cancel.id.clone(),
+                    display_name: spec_cancel.display_name.clone(),
+                    spec: spec_cancel.clone(),
+                    models_dir: v.local_models_dir(),
+                    base_url: slow_url.clone(),
+                    reuse_roots: Vec::new(),
+                    parallel_threshold: u64::MAX,
+                    security_profile: SecurityProfile::PrivateCloud,
+                    offline_session_enforced: false,
+                };
+                v.start_model_download_request(req, cx);
+            });
+            window.render_frame(cx);
+        });
+
+        let got_progress = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download
+                    .as_ref()
+                    .and_then(|d| d.last_progress.as_ref())
+                    .is_some_and(|p| p.overall_bytes_downloaded > 0)
+            })
+        });
+        assert!(got_progress, "expected observed bytes before cancel");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.handle_model_download_click(
+                    "gpui-cancel-model",
+                    "Loopback Verified Test Model",
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+
+        let cancelled = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.observed_model_statuses.contains_key("gpui-cancel-model")
+            })
+        });
+        assert!(cancelled, "expected cooperative cancel to settle cleanly");
+        let (has_partials, partial_bytes, notice) = read_local_ui(&mut vcx, |s| {
+            let st = s.observed_model_statuses.get("gpui-cancel-model").unwrap();
+            (st.has_partials, st.partial_bytes, s.status_notice.clone())
+        });
+        assert!(has_partials);
+        assert!(partial_bytes > 0);
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Cancelled download for"))
+        );
+        stop_slow.store(true, Ordering::Relaxed);
+
+        // Case 2: Policy downgrade to LocalOnly while viewing Settings sphere MUST immediately
+        // tear down & abort an active hung download via live `session` observer!
+        let (hang_url, hang_hits, stop_hang) = spawn_loopback_server(payload.clone(), None, true);
+        let spec_hang =
+            make_test_spec("gpui-hang-model", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let req = ModelDownloadRequest {
+                    catalog_key: spec_hang.id.clone(),
+                    display_name: spec_hang.display_name.clone(),
+                    spec: spec_hang.clone(),
+                    models_dir: v.local_models_dir(),
+                    base_url: hang_url.clone(),
+                    reuse_roots: Vec::new(),
+                    parallel_threshold: u64::MAX,
+                    security_profile: SecurityProfile::PrivateCloud,
+                    offline_session_enforced: false,
+                };
+                v.start_model_download_request(req, cx);
+            });
+            // Leave Local sphere for Settings while download is in flight.
+            window.click("sphere-settings", cx);
+            window.render_frame(cx);
+        });
+        assert_eq!(
+            vcx.read(|cx| view.read(cx).active_sphere()),
+            CloakSphere::Settings
+        );
+
+        let connected = wait_until(&mut vcx, Duration::from_secs(2), |_| {
+            hang_hits.load(Ordering::SeqCst) >= 1
+        });
+        assert!(connected);
+
+        let gen_before = read_local_ui(&mut vcx, |s| s.download_gen);
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::LocalOnly,
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.refresh_all_stores(cx));
+            window.render_frame(cx);
+        });
+
+        let (active_after, gen_after, notice_after) = read_local_ui(&mut vcx, |s| {
+            (
+                s.active_download.is_none(),
+                s.download_gen,
+                s.status_notice.clone(),
+            )
+        });
+        assert!(
+            active_after,
+            "policy downgrade must abort active download immediately"
+        );
+        assert!(
+            gen_after > gen_before,
+            "download_gen must advance on teardown"
+        );
+        assert!(
+            notice_after
+                .as_deref()
+                .is_some_and(|n| n.contains("Privacy mode tightened"))
+        );
+        stop_hang.store(true, Ordering::Relaxed);
+    }
+
+    #[gpui_kit::test]
+    fn real_download_checksum_mismatch_and_hung_connect_cancel_watchdog(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        // 1. Tampered payload fails SHA-256 verification honestly and leaves installed=false.
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (ok_url, _, stop_ok) = spawn_loopback_server(payload.clone(), None, false);
+        let bad_spec = make_test_spec("gpui-bad-sha", payload.len() as u64, &"0".repeat(64));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let req = ModelDownloadRequest {
+                    catalog_key: bad_spec.id.clone(),
+                    display_name: bad_spec.display_name.clone(),
+                    spec: bad_spec.clone(),
+                    models_dir: v.local_models_dir(),
+                    base_url: ok_url.clone(),
+                    reuse_roots: Vec::new(),
+                    parallel_threshold: u64::MAX,
+                    security_profile: SecurityProfile::PrivateCloud,
+                    offline_session_enforced: false,
+                };
+                v.start_model_download_request(req, cx);
+            });
+            window.render_frame(cx);
+        });
+
+        let failed = wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.observed_model_statuses.contains_key("gpui-bad-sha")
+            })
+        });
+        assert!(failed, "expected checksum mismatch to finish with Failed");
+        let (installed, notice) = read_local_ui(&mut vcx, |s| {
+            (
+                s.observed_model_statuses["gpui-bad-sha"].installed,
+                s.status_notice.clone(),
+            )
+        });
+        assert!(!installed);
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Download failed for"))
+        );
+        stop_ok.store(true, Ordering::Relaxed);
+
+        // 2. Hung connect/headers cancel triggers 500ms watchdog abort cleanly.
+        let (hang_url, hang_hits, stop_hang) = spawn_loopback_server(payload.clone(), None, true);
+        let hang_spec = make_test_spec(
+            "gpui-hung-cancel",
+            payload.len() as u64,
+            TEST_PAYLOAD_SHA256,
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let req = ModelDownloadRequest {
+                    catalog_key: hang_spec.id.clone(),
+                    display_name: hang_spec.display_name.clone(),
+                    spec: hang_spec.clone(),
+                    models_dir: v.local_models_dir(),
+                    base_url: hang_url.clone(),
+                    reuse_roots: Vec::new(),
+                    parallel_threshold: u64::MAX,
+                    security_profile: SecurityProfile::PrivateCloud,
+                    offline_session_enforced: false,
+                };
+                v.start_model_download_request(req, cx);
+            });
+            window.render_frame(cx);
+        });
+        assert!(wait_until(&mut vcx, Duration::from_secs(2), |_| {
+            hang_hits.load(Ordering::SeqCst) >= 1
+        }));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.handle_model_download_click(
+                    "gpui-hung-cancel",
+                    "Loopback Verified Test Model",
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        // Advance GPUI simulated test clock past the 500ms cancel grace watchdog.
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(600));
+        let watchdog_cancelled = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.observed_model_statuses.contains_key("gpui-hung-cancel")
+            })
+        });
+        assert!(
+            watchdog_cancelled,
+            "expected 500ms cancel watchdog to abort hung task"
+        );
+        let notice2 = read_local_ui(&mut vcx, |s| s.status_notice.clone());
+        assert!(
+            notice2
+                .as_deref()
+                .is_some_and(|n| n.contains("Cancelled download for"))
+        );
+        stop_hang.store(true, Ordering::Relaxed);
+    }
 }

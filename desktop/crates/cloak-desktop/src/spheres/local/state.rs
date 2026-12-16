@@ -8,8 +8,10 @@
 
 use crate::spheres::local::break_ui::{LocalInboxEntry, SnapshotRow};
 use crate::spheres::local::catalog::{LocalPqcAuditReport, LoopbackServerEntry, ModelCategoryTab};
+use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
+use cloak_core::models::InstalledModelStatus;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::preferences::OnefoldImportPreviewWithConflicts;
 use cloak_ui_kit::BreakUiMode;
@@ -76,6 +78,7 @@ pub(crate) enum SwarmTransportMode {
 pub(crate) struct LocalUiState {
     pub bound_window_id: Option<WindowId>,
     pub _window_close_sub: Option<Subscription>,
+    pub _session_policy_sub: Option<Subscription>,
     pub active_page: LocalPage,
     pub last_synced_sub_tab: LocalSubTab,
     pub last_synced_deep_link: Option<String>,
@@ -89,6 +92,7 @@ pub(crate) struct LocalUiState {
 
     // Monotonic generation tokens (Invariant #2)
     pub download_gen: u64,
+    pub model_disk_scan_gen: u64,
     pub scan_gen: u64,
     pub import_gen: u64,
     pub benchmark_gen: u64,
@@ -102,7 +106,9 @@ pub(crate) struct LocalUiState {
     pub studio_tab: StudioToolTab,
     pub selected_model_id: Option<String>,
     pub blocked_download_label: Option<String>,
-    pub active_download_id: Option<String>,
+    pub active_download: Option<ActiveModelDownload>,
+    pub local_models_dir_scanned: bool,
+    pub observed_model_statuses: BTreeMap<String, InstalledModelStatus>,
     pub kv_cache_sealed: bool,
     pub kv_cache_entries: usize,
     pub kv_cache_bytes: u64,
@@ -186,6 +192,7 @@ impl Default for LocalUiState {
         Self {
             bound_window_id: None,
             _window_close_sub: None,
+            _session_policy_sub: None,
             active_page: LocalPage::AiProfile,
             last_synced_sub_tab: LocalSubTab::AiProfile,
             last_synced_deep_link: None,
@@ -195,6 +202,7 @@ impl Default for LocalUiState {
             narrow_320_preview: false,
             show_agent_details: false,
             download_gen: 1,
+            model_disk_scan_gen: 1,
             scan_gen: 1,
             import_gen: 1,
             benchmark_gen: 1,
@@ -204,7 +212,9 @@ impl Default for LocalUiState {
             studio_tab: StudioToolTab::StudioInspector,
             selected_model_id: None,
             blocked_download_label: None,
-            active_download_id: None,
+            active_download: None,
+            local_models_dir_scanned: false,
+            observed_model_statuses: BTreeMap::new(),
             kv_cache_sealed: false,
             kv_cache_entries: 0,
             kv_cache_bytes: 0,
@@ -330,16 +340,28 @@ impl LocalUiState {
             self.blocked_download_label = None;
         }
         if downgraded {
-            let had_online_activity = self.active_download_id.is_some()
-                || self.swarm_seeding_enabled
-                || self.swarm_pending_p2p_repo.is_some();
+            let mut active_dl = self.active_download.take();
+            let had_active_download = active_dl.is_some();
+            if let Some(dl) = active_dl.as_mut() {
+                // Immediately cancel & abort in-flight Tokio HTTP tasks (Invariant #5).
+                dl.cancel_and_abort();
+            }
+            let had_swarm_activity =
+                self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
             self.download_gen = self.download_gen.saturating_add(1);
-            self.active_download_id = None;
             self.swarm_seeding_enabled = false;
             self.swarm_pending_p2p_repo = None;
-            if had_online_activity {
+            if had_active_download && had_swarm_activity {
                 self.status_notice = Some(
-                    "Privacy mode tightened: cancelled active downloads and stopped P2P seeding."
+                    "Privacy mode tightened: cancelled active model download and stopped P2P seeding."
+                        .into(),
+                );
+            } else if had_active_download {
+                self.status_notice =
+                    Some("Privacy mode tightened: cancelled active model download.".into());
+            } else if had_swarm_activity {
+                self.status_notice = Some(
+                    "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request."
                         .into(),
                 );
             }

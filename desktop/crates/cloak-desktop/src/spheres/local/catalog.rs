@@ -4,8 +4,8 @@
 //! Local PQC Audit.
 
 use cloak_core::models::{
-    DEFAULT_HUGGINGFACE_BASE_URL, OFFLINE_DATASETS_JSON, TESTED_LOCAL_MODELS_JSON,
-    detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
+    DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
+    TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
 use cloak_desktop_service::{ModelInventoryEntry, OfflinePackStatus};
 use cloak_ui_kit::human_plural;
@@ -88,6 +88,8 @@ pub(crate) struct LocalModelEntry {
     pub context_tokens: u32,
     pub installed: bool,
     pub has_partials: bool,
+    pub partial_bytes: u64,
+    pub pinned_catalog_id: Option<String>,
     pub opt_in_large: bool,
     pub supports_vision: bool,
     pub supports_tools: bool,
@@ -185,10 +187,12 @@ fn hf_tree_url(repo: &str, revision: &str) -> String {
 }
 
 /// Builds the full 4-category Local Models catalog from `cloak-core` (`TESTED_LOCAL_MODELS_JSON` +
-/// `load_curated_catalog` + `NVIDIA Nemotron-3.5-Decision-8B-NVFP4`) merged with live disk status.
+/// `load_curated_catalog` + `NVIDIA Nemotron-3.5-Decision-8B-NVFP4`) merged with live disk status
+/// from both read-only host inspection and local `cloak_core::models` download observations.
 /// Deduplicates across `id` and `manifest_name` and marks exactly ONE hardware-matched pick.
 pub(crate) fn build_local_model_catalog(
     host_installed: &[ModelInventoryEntry],
+    observed_statuses: &BTreeMap<String, InstalledModelStatus>,
     hw: &HostHardwareSummary,
 ) -> Vec<LocalModelEntry> {
     let mut entries = Vec::new();
@@ -198,6 +202,20 @@ pub(crate) fn build_local_model_catalog(
         .iter()
         .map(|s| (s.manifest_name.clone(), s))
         .collect();
+    let find_observed = |id: &str, manifest: Option<&str>, curated_id: Option<&str>| {
+        curated_id
+            .and_then(|cid| observed_statuses.get(cid))
+            .or_else(|| observed_statuses.get(id))
+            .or_else(|| manifest.and_then(|m| observed_statuses.get(m)))
+            .or_else(|| {
+                observed_statuses.values().find(|st| {
+                    st.spec.id == id
+                        || st.spec.manifest_name == id
+                        || manifest.is_some_and(|m| st.spec.manifest_name == m || st.spec.id == m)
+                        || curated_id.is_some_and(|c| st.spec.id == c)
+                })
+            })
+    };
 
     // 1. Featured Fast Decisions model: NVIDIA Nemotron-3.5-Decision-8B-NVFP4.
     let nemotron_installed = host_installed
@@ -225,6 +243,8 @@ pub(crate) fn build_local_model_catalog(
         context_tokens: 32_768,
         installed: nemotron_installed,
         has_partials: false,
+        partial_bytes: 0,
+        pinned_catalog_id: None,
         opt_in_large: false,
         supports_vision: false,
         supports_tools: true,
@@ -245,6 +265,21 @@ pub(crate) fn build_local_model_catalog(
                     || raw.built_in_model_name.as_deref() == Some(m.id.as_str())
                     || curated_match.is_some_and(|c| c.id == m.id)
             });
+            let observed = find_observed(
+                &raw.id,
+                raw.built_in_model_name.as_deref(),
+                curated_match.map(|c| c.id.as_str()),
+            );
+            let installed =
+                match_inv.is_some_and(|m| m.installed) || observed.is_some_and(|s| s.installed);
+            let has_partials = !installed
+                && (observed.is_some_and(|s| s.has_partials)
+                    || match_inv.is_some_and(|m| m.has_partials));
+            let partial_bytes = if installed {
+                0
+            } else {
+                observed.map_or(0, |s| s.partial_bytes)
+            };
             let category = map_tested_role(&raw.id, &raw.role, raw.min_ram_gib);
             let opt_in_large = raw.min_ram_gib >= 64 || raw.download_gb >= 100.0;
             // Prefer exact pinned shard download URL from curated catalog when available.
@@ -274,8 +309,10 @@ pub(crate) fn build_local_model_catalog(
                 working_memory_gb: raw.working_memory_gb,
                 min_ram_gib: raw.min_ram_gib,
                 context_tokens: raw.tested_context_tokens,
-                installed: match_inv.is_some_and(|m| m.installed),
-                has_partials: match_inv.is_some_and(|m| m.has_partials),
+                installed,
+                has_partials,
+                partial_bytes,
+                pinned_catalog_id: curated_match.map(|c| c.id.clone()),
                 opt_in_large,
                 supports_vision: raw.capabilities.images,
                 supports_tools: raw.capabilities.tools,
@@ -295,6 +332,17 @@ pub(crate) fn build_local_model_catalog(
         let match_inv = host_installed
             .iter()
             .find(|m| m.id == spec.id || m.id == spec.manifest_name);
+        let observed = find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id));
+        let installed =
+            match_inv.is_some_and(|m| m.installed) || observed.is_some_and(|s| s.installed);
+        let has_partials = !installed
+            && (observed.is_some_and(|s| s.has_partials)
+                || match_inv.is_some_and(|m| m.has_partials));
+        let partial_bytes = if installed {
+            0
+        } else {
+            observed.map_or(0, |s| s.partial_bytes)
+        };
         let download_url = spec
             .files
             .first()
@@ -308,6 +356,7 @@ pub(crate) fn build_local_model_catalog(
             | cloak_core::models::ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
         };
         let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
+        let pinned_id = spec.id.clone();
         entries.push(LocalModelEntry {
             id: spec.id,
             display_name: spec.display_name,
@@ -322,8 +371,10 @@ pub(crate) fn build_local_model_catalog(
             working_memory_gb: spec.memory_gib,
             min_ram_gib: min_ram,
             context_tokens: spec.context_tokens,
-            installed: match_inv.is_some_and(|m| m.installed),
-            has_partials: match_inv.is_some_and(|m| m.has_partials),
+            installed,
+            has_partials,
+            partial_bytes,
+            pinned_catalog_id: Some(pinned_id),
             opt_in_large,
             supports_vision: spec.has_mmproj,
             supports_tools: true,

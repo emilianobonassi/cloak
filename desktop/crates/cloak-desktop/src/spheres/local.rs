@@ -8,6 +8,7 @@
 mod break_ui;
 mod catalog;
 mod content_tools;
+mod model_download;
 mod models_swarm;
 mod profile_security;
 mod registry;
@@ -46,16 +47,22 @@ impl WorkspaceWindow {
             cx.notify();
         });
         let ent = local_ui_entity(&self.window_id, cx);
-        let should_kick_pqc = ent.update(cx, |s, cx| {
+        let (should_kick_pqc, should_scan_models_dir) = ent.update(cx, |s, cx| {
             s.active_page = target;
             s.last_synced_sub_tab = coarse;
             cx.notify();
-            target == LocalPage::SecretsBroker
-                && s.pqc_audit_report.is_none()
-                && !s.pqc_audit_running
+            (
+                target == LocalPage::SecretsBroker
+                    && s.pqc_audit_report.is_none()
+                    && !s.pqc_audit_running,
+                target == LocalPage::Models && !s.local_models_dir_scanned,
+            )
         });
         if should_kick_pqc {
             self.trigger_offline_pqc_audit(cx);
+        }
+        if should_scan_models_dir {
+            self.refresh_local_models_disk_status(cx);
         }
         cx.notify();
     }
