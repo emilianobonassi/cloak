@@ -1,4 +1,7 @@
+import CloakControl
 import CloakDoor
+@testable import CloakSupervisor
+import CryptoKit
 import Foundation
 import Testing
 
@@ -12,6 +15,40 @@ struct LocalWorkspaceAgentTests {
         #expect(!profile.contains("network-inbound"))
         #expect(!profile.contains("SCRATCH"))
         #expect(profile.contains(#"(allow file-write* (literal "/dev/null"))"#))
+    }
+
+    @Test("Manifest agentWorker pin resolves ../Helpers/cloak-agent and agent_patch_apply requires ApprovalBindingV3")
+    func agentWorkerPinAndApprovalContract() async throws {
+        #expect(Manifest.Part.agentWorker.rawValue == "agent_worker")
+        #expect(Manifest.Part.agentWorker.installPermissions == 0o755)
+        #expect(WorkProposal.v3RequiredOperationIds.contains("agent_patch_apply"))
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cloak-pin-test-\(UUID().uuidString)")
+        let resources = tmp.appending(path: "Contents/Resources")
+        let helpers = tmp.appending(path: "Contents/Helpers")
+        let support = tmp.appending(path: "Support")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let helperURL = helpers.appending(path: "cloak-agent")
+        let bytes = Data("synthetic-cloak-agent-binary".utf8)
+        try bytes.write(to: helperURL)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let pin = Manifest.Pin(part: .agentWorker, path: "../Helpers/cloak-agent", sha256: digest)
+        let layout = Layout(bundle: resources, support: support)
+
+        #expect(layout.bundledURL(pin).standardizedFileURL == helperURL.standardizedFileURL)
+        #expect(layout.isBundled(pin))
+        let (okFinding, okFailure) = await Checks.pinCheck(pin, at: layout.url(pin))
+        #expect(okFinding.passed)
+        #expect(okFailure == nil)
+
+        try Data("tampered-binary".utf8).write(to: helperURL)
+        let (badFinding, badFailure) = await Checks.pinCheck(pin, at: layout.url(pin))
+        #expect(!badFinding.passed)
+        #expect(badFailure?.reason == .partChanged)
     }
 
     @Test("Confined cloak-agent handles corpus evidence, missing evidence, invalid IDs, and revocation")

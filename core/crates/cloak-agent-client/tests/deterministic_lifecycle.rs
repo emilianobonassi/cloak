@@ -534,3 +534,244 @@ async fn end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture() {
     .await
     .expect("end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture timed out");
 }
+
+#[tokio::test]
+async fn milestone_c_sample_project_review_approvals_reconcile_and_zero_spill() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let Some(worker) = cloak_agent_client::locate_agent_worker_binary() else {
+            return;
+        };
+
+        // 1. Built-in ephemeral Juniper Pottery sample project lifecycle + cleanup on clear().
+        let svc = AgentService::new(AgentServiceConfig {
+            worker_binary: Some(worker.clone()),
+            ..AgentServiceConfig::default()
+        });
+        let snap0 = svc
+            .choose_sample_project("qwen4-local", "Qwen4 35B")
+            .unwrap();
+        assert!(snap0.is_sample_project);
+        assert_eq!(snap0.project_name.as_deref(), Some("Juniper Pottery"));
+        assert_eq!(snap0.sample_files, vec!["index.md", "workshop.md"]);
+        assert!(
+            snap0
+                .suggested_prompt
+                .as_deref()
+                .unwrap()
+                .contains("workshop time")
+        );
+        let sample_root = PathBuf::from(snap0.project_root.as_ref().unwrap());
+        assert!(sample_root.join("index.md").is_file());
+        assert!(sample_root.join("workshop.md").is_file());
+
+        // Capture read_file metadata for index.md so mock emits an exact unified diff.
+        let index_ref = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let index_ref_c = Arc::clone(&index_ref);
+        let transport = ScriptedTransport::new(move |round, req| {
+            if let Some(out) = extract_last_tool_output(req)
+                && out.get("path").and_then(Value::as_str) == Some("index.md")
+                && let Some(fref) = out.get("file_ref").and_then(Value::as_str)
+                && let Some(sha) = out.get("base_sha256").and_then(Value::as_str)
+            {
+                *index_ref_c.lock().unwrap() = (fref.to_owned(), sha.to_owned());
+            }
+            match round {
+                1 => (
+                    200,
+                    sse_function_call("j1", "read_file", &json!({"path": "index.md"})),
+                    Duration::ZERO,
+                ),
+                2 => (
+                    200,
+                    sse_function_call("j2", "read_file", &json!({"path": "workshop.md"})),
+                    Duration::ZERO,
+                ),
+                3 => {
+                    let (fref, sha) = index_ref_c.lock().unwrap().clone();
+                    let diff = concat!(
+                        "--- a/index.md\n+++ b/index.md\n",
+                        "@@ -7,1 +7,1 @@\n",
+                        "-Join our wheel-throwing workshop this Saturday at 10 am at the studio.\n",
+                        "+Join our wheel-throwing workshop this Saturday at 2 pm at the studio.\n",
+                    );
+                    (
+                        200,
+                        sse_function_call(
+                            "j3",
+                            "propose_patch",
+                            &json!({"file_ref": fref, "base_sha256": sha, "unified_diff": diff}),
+                        ),
+                        Duration::ZERO,
+                    )
+                }
+                _ => panic!("No extra model call allowed after staged proposal"),
+            }
+        });
+        let pol: Arc<dyn Fn() -> PolicySnapshot + Send + Sync> = Arc::new(|| policy(1));
+        let review_snap = svc
+            .start_turn(
+                snap0.suggested_prompt.clone().unwrap(),
+                transport,
+                Arc::clone(&pol),
+            )
+            .await
+            .unwrap();
+        assert_eq!(review_snap.phase, SessionPhase::Review);
+        assert_eq!(review_snap.sources_read, vec!["index.md", "workshop.md"]);
+        assert_eq!(review_snap.source_excerpts.len(), 2);
+        assert!(
+            review_snap.source_excerpts[1]
+                .content
+                .contains("Saturday at 2 pm")
+        );
+
+        let prop = review_snap.staged_proposal.clone().unwrap();
+        assert_eq!(prop.file_name, "index.md");
+        assert_eq!(prop.change_rows.len(), 1);
+        assert_eq!(prop.change_rows[0].line_number, 7);
+        assert!(
+            prop.change_rows[0]
+                .current_line
+                .contains("Saturday at 10 am")
+        );
+        assert!(
+            prop.change_rows[0]
+                .proposed_line
+                .contains("Saturday at 2 pm")
+        );
+        // Verify V3 required op registration matches Rust approval contract.
+        assert!(cloak_core::approval_contract::requires_approval_binding_v3(
+            &prop.approval_binding.operation_kind
+        ));
+        // Proposal never modifies disk before Apply.
+        assert!(
+            std::fs::read_to_string(sample_root.join("index.md"))
+                .unwrap()
+                .contains("10 am")
+        );
+
+        // 2. Policy epoch drift, posture drift, wrong op ID, and stale external edit are all rejected.
+        let bad_epoch = svc.apply(prop.operation_id, &policy(2));
+        assert!(matches!(
+            bad_epoch,
+            Err(AgentClientError::ApprovalRejected { ref code, .. })
+                if code == "policy_epoch_drift"
+        ));
+        let mut bad_posture_pol = policy(1);
+        bad_posture_pol.posture_hash = format!("sha256:{}", "0".repeat(64));
+        let bad_posture = svc.apply(prop.operation_id, &bad_posture_pol);
+        assert!(matches!(
+            bad_posture,
+            Err(AgentClientError::ApprovalRejected { ref code, .. })
+                if code == "posture_hash_drift"
+        ));
+        assert!(matches!(
+            svc.apply(uuid::Uuid::new_v4(), &policy(1)),
+            Err(AgentClientError::ProposalNotFound(_))
+        ));
+
+        // Simulate concurrent external save (stale file) -> calm error wording & zero overwrite.
+        let original_index = std::fs::read_to_string(sample_root.join("index.md")).unwrap();
+        std::fs::write(
+            sample_root.join("index.md"),
+            format!("{original_index}\n<!-- external edit -->\n"),
+        )
+        .unwrap();
+        let stale = svc.apply(prop.operation_id, &policy(1)).unwrap_err();
+        assert!(matches!(stale, AgentClientError::StaleFile { .. }));
+        assert!(
+            stale
+                .to_string()
+                .contains("Someone edited index.md. Check it again before saving.")
+        );
+        assert!(
+            std::fs::read_to_string(sample_root.join("index.md"))
+                .unwrap()
+                .contains("external edit")
+        );
+
+        // Restore original bytes -> Apply succeeds and updates ONLY index.md.
+        std::fs::write(sample_root.join("index.md"), &original_index).unwrap();
+        let outcome = svc.apply(prop.operation_id, &policy(1)).unwrap();
+        assert!(matches!(
+            outcome,
+            ApplyOutcome::Applied {
+                idempotent_replay: false,
+                ..
+            }
+        ));
+        assert!(
+            std::fs::read_to_string(sample_root.join("index.md"))
+                .unwrap()
+                .contains("Saturday at 2 pm")
+        );
+        assert!(
+            std::fs::read_to_string(sample_root.join("workshop.md"))
+                .unwrap()
+                .contains("kiln unloading")
+        );
+
+        // 3. Reconcile interrupted/post-write states cleanly.
+        let rec_applied = cloak_agent_client::reconcile_target_bytes(
+            &sample_root.join("index.md"),
+            &prop,
+            "simulated interrupt",
+        );
+        assert!(matches!(rec_applied, ApplyOutcome::Applied { .. }));
+        std::fs::write(sample_root.join("index.md"), &original_index).unwrap();
+        let rec_unchanged = cloak_agent_client::reconcile_target_bytes(
+            &sample_root.join("index.md"),
+            &prop,
+            "simulated interrupt",
+        );
+        assert!(matches!(rec_unchanged, ApplyOutcome::Unchanged { .. }));
+        std::fs::write(sample_root.join("index.md"), "unrelated editor bytes\n").unwrap();
+        let rec_inspect = cloak_agent_client::reconcile_target_bytes(
+            &sample_root.join("index.md"),
+            &prop,
+            "simulated interrupt",
+        );
+        assert!(matches!(rec_inspect, ApplyOutcome::NeedsInspection { .. }));
+
+        // 4. Clearing ends conversation AND removes the ephemeral sample folder from disk.
+        let cleared = svc.clear().await;
+        assert_eq!(cleared.phase, SessionPhase::Empty);
+        assert!(!cleared.is_sample_project);
+        assert!(cleared.source_excerpts.is_empty());
+        assert!(
+            !sample_root.exists(),
+            "ephemeral sample directory must be deleted on clear()"
+        );
+
+        // 5. Zero-disk-spill check: worker writes zero files inside monitored temp project.
+        let spill_dir = tempfile::tempdir().unwrap();
+        std::fs::write(spill_dir.path().join("note.md"), "hello\n").unwrap();
+        let spill_svc = AgentService::new(AgentServiceConfig {
+            worker_binary: Some(worker),
+            ..AgentServiceConfig::default()
+        });
+        spill_svc
+            .choose_project(spill_dir.path(), "qwen4-local", "Qwen4")
+            .unwrap();
+        let spill_transport = ScriptedTransport::new(|round, _| match round {
+            1 => (
+                200,
+                sse_function_call("sp1", "read_file", &json!({"path": "note.md"})),
+                Duration::ZERO,
+            ),
+            _ => (200, sse_answer("Read note.md cleanly."), Duration::ZERO),
+        });
+        let _ = spill_svc
+            .start_turn("Read note.md", spill_transport, pol)
+            .await
+            .unwrap();
+        let entries: Vec<String> = std::fs::read_dir(spill_dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["note.md"]);
+        spill_svc.clear().await;
+    })
+    .await
+    .expect("milestone_c_sample_project_review_approvals_reconcile_and_zero_spill timed out");
+}

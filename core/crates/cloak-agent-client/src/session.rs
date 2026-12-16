@@ -30,6 +30,32 @@ use crate::patch::{
 use crate::transport::{HostModelTransport, HostResponsesRequest, ObservedToolCall};
 
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(3);
+const MAX_SOURCE_EXCERPT_BYTES: usize = 64 * 1024;
+
+pub const SAMPLE_PROJECT_NAME: &str = "Juniper Pottery";
+pub const SAMPLE_PROMPT: &str = "Check the workshop time on my homepage against the event notes. Suggest a fix if the times differ.";
+
+const SAMPLE_INDEX_MD: &str = concat!(
+    "# Juniper Pottery\n\n",
+    "Small-batch stoneware made in our neighborhood studio.\n\n",
+    "## Upcoming Workshop\n\n",
+    "Join our wheel-throwing workshop this Saturday at 10 am at the studio.\n",
+);
+
+const SAMPLE_WORKSHOP_MD: &str = concat!(
+    "# Studio Event Notes\n\n",
+    "Wheel-throwing workshop — Saturday at 2 pm (moved from morning for kiln unloading).\n",
+);
+
+/// Host-verified file content read during the active session for Review source evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceExcerpt {
+    pub relative_path: String,
+    pub file_name: String,
+    pub line_count: usize,
+    pub content: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,12 +116,16 @@ pub struct AgentSessionSnapshot {
     pub phase: SessionPhase,
     pub project_root: Option<String>,
     pub project_name: Option<String>,
+    pub is_sample_project: bool,
+    pub sample_files: Vec<String>,
+    pub suggested_prompt: Option<String>,
     pub pinned_model: Option<String>,
     pub pinned_model_label: Option<String>,
     pub progress_stage: Option<ProgressStage>,
     pub progress_detail: Option<String>,
     pub messages: Vec<AgentMessage>,
     pub sources_read: Vec<String>,
+    pub source_excerpts: Vec<SourceExcerpt>,
     pub staged_proposal: Option<StagedProposal>,
     pub last_apply: Option<ApplyOutcome>,
     pub last_error: Option<String>,
@@ -268,12 +298,17 @@ struct SessionState {
     generation: u64,
     phase: SessionPhase,
     grant: Option<ProjectGrant>,
+    is_sample_project: bool,
+    sample_files: Vec<String>,
+    suggested_prompt: Option<String>,
+    _sample_dir: Option<tempfile::TempDir>,
     pinned_model: Option<String>,
     pinned_model_label: Option<String>,
     progress_stage: Option<ProgressStage>,
     progress_detail: Option<String>,
     messages: Vec<AgentMessage>,
     sources_read: Vec<String>,
+    source_excerpts: Vec<SourceExcerpt>,
     file_refs: HashMap<String, ReadFileRecord>,
     staged_proposal: Option<StagedProposal>,
     last_apply: Option<ApplyOutcome>,
@@ -292,12 +327,17 @@ impl SessionState {
             generation,
             phase: SessionPhase::Empty,
             grant: None,
+            is_sample_project: false,
+            sample_files: Vec::new(),
+            suggested_prompt: None,
+            _sample_dir: None,
             pinned_model: None,
             pinned_model_label: None,
             progress_stage: None,
             progress_detail: None,
             messages: Vec::new(),
             sources_read: Vec::new(),
+            source_excerpts: Vec::new(),
             file_refs: HashMap::new(),
             staged_proposal: None,
             last_apply: None,
@@ -320,12 +360,16 @@ impl SessionState {
                 .as_ref()
                 .map(|g| g.root.to_string_lossy().into_owned()),
             project_name: self.grant.as_ref().map(|g| g.display_name.clone()),
+            is_sample_project: self.is_sample_project,
+            sample_files: self.sample_files.clone(),
+            suggested_prompt: self.suggested_prompt.clone(),
             pinned_model: self.pinned_model.clone(),
             pinned_model_label: self.pinned_model_label.clone(),
             progress_stage: self.progress_stage,
             progress_detail: self.progress_detail.clone(),
             messages: self.messages.clone(),
             sources_read: self.sources_read.clone(),
+            source_excerpts: self.source_excerpts.clone(),
             staged_proposal: self.staged_proposal.clone(),
             last_apply: self.last_apply.clone(),
             last_error: self.last_error.clone(),
@@ -436,6 +480,69 @@ impl AgentService {
         let grant = ProjectGrant::open(dir, session_gen)?;
         *st = SessionState::empty(session_gen);
         st.grant = Some(grant);
+        st.pinned_model = Some(model);
+        st.pinned_model_label = Some(if label.trim().is_empty() {
+            st.pinned_model.clone().unwrap_or_default()
+        } else {
+            label
+        });
+        st.phase = SessionPhase::Ready;
+        Ok(st.snapshot())
+    }
+
+    /// Creates an isolated ephemeral copy of the built-in Juniper Pottery sample project
+    /// (`index.md` + `workshop.md`) without requesting access to any personal folder.
+    /// The temporary copy is automatically deleted on `clear()` or drop.
+    pub fn choose_sample_project(
+        &self,
+        pinned_model: impl Into<String>,
+        model_label: impl Into<String>,
+    ) -> Result<AgentSessionSnapshot, AgentClientError> {
+        let model = pinned_model.into();
+        if model.trim().is_empty() {
+            return Err(AgentClientError::NoModelSelected);
+        }
+        let label = model_label.into();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.phase,
+            SessionPhase::Running
+                | SessionPhase::Stopping
+                | SessionPhase::Applying
+                | SessionPhase::FinishingSave
+        ) {
+            return Err(AgentClientError::Busy);
+        }
+        if st.phase == SessionPhase::StopUnconfirmed {
+            return Err(AgentClientError::StopUnconfirmed);
+        }
+        if st.phase == SessionPhase::Review {
+            return Err(AgentClientError::ReviewPending);
+        }
+        if !st.messages.is_empty() {
+            return Err(AgentClientError::InvalidProject(
+                "Clear the current conversation before starting the sample project.".into(),
+            ));
+        }
+
+        let tmp = tempfile::Builder::new()
+            .prefix("cloak-juniper-pottery-")
+            .tempdir()
+            .map_err(|e| AgentClientError::Io(e.to_string()))?;
+        std::fs::write(tmp.path().join("index.md"), SAMPLE_INDEX_MD)
+            .map_err(|e| AgentClientError::Io(e.to_string()))?;
+        std::fs::write(tmp.path().join("workshop.md"), SAMPLE_WORKSHOP_MD)
+            .map_err(|e| AgentClientError::Io(e.to_string()))?;
+
+        let session_gen = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let mut grant = ProjectGrant::open(tmp.path(), session_gen)?;
+        grant.display_name = SAMPLE_PROJECT_NAME.to_owned();
+        *st = SessionState::empty(session_gen);
+        st.grant = Some(grant);
+        st.is_sample_project = true;
+        st.sample_files = vec!["index.md".into(), "workshop.md".into()];
+        st.suggested_prompt = Some(SAMPLE_PROMPT.to_owned());
+        st._sample_dir = Some(tmp);
         st.pinned_model = Some(model);
         st.pinned_model_label = Some(if label.trim().is_empty() {
             st.pinned_model.clone().unwrap_or_default()
@@ -1422,6 +1529,34 @@ impl AgentService {
         if st.generation == expected_gen {
             if !st.sources_read.contains(&rec.relative_path) {
                 st.sources_read.push(rec.relative_path.clone());
+            }
+            let file_name = Path::new(&rec.relative_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rec.relative_path)
+                .to_owned();
+            let content = if rec.content.len() <= MAX_SOURCE_EXCERPT_BYTES {
+                rec.content.clone()
+            } else {
+                rec.content
+                    .chars()
+                    .take(MAX_SOURCE_EXCERPT_BYTES)
+                    .collect::<String>()
+            };
+            let excerpt = SourceExcerpt {
+                relative_path: rec.relative_path.clone(),
+                file_name,
+                line_count: rec.content.lines().count(),
+                content,
+            };
+            if let Some(existing) = st
+                .source_excerpts
+                .iter_mut()
+                .find(|e| e.relative_path == rec.relative_path)
+            {
+                *existing = excerpt;
+            } else {
+                st.source_excerpts.push(excerpt);
             }
             st.file_refs.insert(rec.file_ref.clone(), rec);
         }

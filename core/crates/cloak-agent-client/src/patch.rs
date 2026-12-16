@@ -24,6 +24,15 @@ use crate::files::{
 
 pub const AGENT_PATCH_APPLY_OP: &str = "agent_patch_apply";
 
+/// One host-derived Current vs Proposed row computed strictly from verified file bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewChangeRow {
+    pub line_number: usize,
+    pub current_line: String,
+    pub proposed_line: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StagedProposal {
@@ -31,10 +40,13 @@ pub struct StagedProposal {
     pub session_id: String,
     pub file_ref: String,
     pub relative_path: String,
+    pub file_name: String,
     pub base_sha256: String,
     pub patch_sha256: String,
     pub result_sha256: String,
     pub preview_diff: String,
+    #[serde(default)]
+    pub change_rows: Vec<ReviewChangeRow>,
     pub added_lines: usize,
     pub removed_lines: usize,
     pub approval_binding: ApprovalBindingV3,
@@ -308,6 +320,33 @@ fn split_logical_lines(text: &str) -> (Vec<String>, bool) {
     (lines, had_trailing_nl)
 }
 
+fn compute_change_rows(old_lines: &[String], new_lines: &[String]) -> Vec<ReviewChangeRow> {
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len().saturating_sub(suffix)];
+    let new_mid = &new_lines[prefix..new_lines.len().saturating_sub(suffix)];
+    let count = old_mid.len().max(new_mid.len()).min(64);
+    (0..count)
+        .map(|i| ReviewChangeRow {
+            line_number: prefix + i + 1,
+            current_line: old_mid.get(i).cloned().unwrap_or_default(),
+            proposed_line: new_mid.get(i).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
 fn build_canonical_preview(
     rel_path: &str,
     old_lines: &[String],
@@ -490,6 +529,12 @@ pub fn stage_patch_proposal(
         old_had_nl,
         new_had_nl,
     );
+    let change_rows = compute_change_rows(&old_lines, &result_lines);
+    let file_name = Path::new(&read_record.relative_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&read_record.relative_path)
+        .to_owned();
     let patch_sha256 = sha256_hex(preview_diff.as_bytes());
     let operation_id = Uuid::new_v4();
     let now = Utc::now();
@@ -527,10 +572,12 @@ pub fn stage_patch_proposal(
         session_id: session_id.to_owned(),
         file_ref: read_record.file_ref.clone(),
         relative_path: read_record.relative_path.clone(),
+        file_name,
         base_sha256: read_record.base_sha256.clone(),
         patch_sha256,
         result_sha256,
         preview_diff,
+        change_rows,
         added_lines,
         removed_lines,
         approval_binding: binding,

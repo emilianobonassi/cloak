@@ -18,9 +18,10 @@ private final class AgentPipeIO: @unchecked Sendable {
         self.stdoutHandle = stdoutHandle
     }
 
-    func closeAll() {
-        try? stdinHandle.close()
-        try? stdoutHandle.close()
+    func closeInput() {
+        writeQueue.async {
+            try? self.stdinHandle.close()
+        }
     }
 
     func writeFrame(_ payload: Data) async throws {
@@ -98,7 +99,6 @@ public final class LocalWorkspaceAgent {
 
     public func cancel() {
         revoked = true
-        pipeIO?.closeAll()
         if process.isRunning {
             let pid = process.processIdentifier
             process.terminate()
@@ -108,6 +108,7 @@ public final class LocalWorkspaceAgent {
                 }
             }
         }
+        pipeIO?.closeInput()
     }
 
     /// Strict zero-network, zero-writable-path macOS Seatbelt profile for `cloak-agent`.
@@ -259,8 +260,19 @@ public final class LocalWorkspaceAgent {
                       let seq = (obj["seq"] as? NSNumber)?.uint64Value, seq > lastWorkerSeq else {
                     throw WorkspaceStop("The local helper sent an invalid protocol frame.")
                 }
-                if let expectRunId, let gotRunId = obj["run_id"] as? String, gotRunId != expectRunId {
-                    throw WorkspaceStop("The local helper sent an out-of-run frame.")
+                let frameKind = obj["kind"] as? String ?? ""
+                let runScopedKinds: Set<String> = [
+                    "model_request", "tool_request", "progress", "answer", "turn_ended", "cancel_ack",
+                ]
+                if let expectRunId {
+                    let gotRunId = obj["run_id"] as? String
+                    if runScopedKinds.contains(frameKind) {
+                        guard gotRunId == expectRunId else {
+                            throw WorkspaceStop("The local helper sent a missing or out-of-run frame.")
+                        }
+                    } else if let gotRunId, gotRunId != expectRunId {
+                        throw WorkspaceStop("The local helper sent an out-of-run frame.")
+                    }
                 }
                 lastWorkerSeq = seq
                 return obj
@@ -317,7 +329,14 @@ public final class LocalWorkspaceAgent {
                     }
                     modelCalls += 1
                     let translated = try Responses.translateRequest([UInt8](bodyData))
-                    let completion = try await complete(Data(translated.openAIBytes))
+                    var openAIBytes = Data(translated.openAIBytes)
+                    if var reqObj = try? JSONSerialization.jsonObject(with: openAIBytes) as? [String: Any] {
+                        reqObj["parallel_tool_calls"] = false
+                        if let patched = try? JSONSerialization.data(withJSONObject: reqObj) {
+                            openAIBytes = patched
+                        }
+                    }
+                    let completion = try await complete(openAIBytes)
                     try Task.checkCancellation()
                     try valid()
                     observedCalls = try Self.extractObservedToolCalls(from: completion)

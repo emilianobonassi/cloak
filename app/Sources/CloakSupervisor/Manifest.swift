@@ -21,7 +21,10 @@ public struct Manifest: Codable, Sendable, Equatable {
         static let core: [Part] = [.kernel, .initrd, .tor, .libevent, .worker, .near, .sender]
         public var installPermissions: Int {
             switch self {
-            case .worker, .vmlxWorker, .nanoWorker, .nanoEngine, .privacyPoolsNode, .orbioNode, .zcashWallet, .aztecHelper, .aztecProver, .mlxServeBinary, .agentWorker, .tor, .near, .sender: 0o755
+            case .worker, .vmlxWorker, .nanoWorker, .nanoEngine, .privacyPoolsNode, .orbioNode,
+                 .zcashWallet, .aztecHelper, .aztecProver, .mlxServeBinary, .agentWorker, .tor,
+                 .near, .sender:
+                0o755
             case .zamaNode: 0o755
             case .zamaWorker: 0o644
             case .kernel, .initrd, .libevent, .vmlxMetallib, .nanoPreset, .privacyPoolsWorker, .orbioWorker, .zcashSaplingSpend, .zcashSaplingOutput, .aztecCrs, .mlxServeMetallib: 0o644
@@ -166,7 +169,26 @@ public struct Manifest: Codable, Sendable, Equatable {
         let hasBundledAgentWorker = FileManager.default.isReadableFile(atPath: resources.appending(path: "../Helpers/cloak-agent").path)
         let bundledZcash: [Part] = FileManager.default.isReadableFile(atPath: resources.appending(path: "anon_funds_zcash/cloak-zcash-wallet").path) ? ([.zcashWallet] + (FileManager.default.isReadableFile(atPath: resources.appending(path: "anon_funds_zcash/params/sapling-spend.params").path) ? [.zcashSaplingSpend, .zcashSaplingOutput] : [])) : []
         let zamaParts = m.pack(.zama)?.parts ?? []
-        let expected = Part.core + (m.answerModels.contains { $0.engine == .vmlx } ? [.vmlxWorker, .vmlxMetallib] : []) + (m.answerModels.contains { $0.engine == .nano } ? [.nanoWorker, .nanoEngine, .nanoPreset] : []) + ((m.pack(.privacyPoolsV2) != nil || hasBundledPPV2) ? [.privacyPoolsNode, .privacyPoolsWorker] : []) + ((m.pack(.orbioIncognito) != nil || hasBundledOrbio) ? [.orbioNode, .orbioWorker] : []) + (m.pack(.zcash)?.parts ?? bundledZcash) + (m.pack(.aztec)?.parts ?? []) + zamaParts + (m.pack(.mlxServe)?.parts ?? []) + (hasBundledAgentWorker ? [.agentWorker] : [])
+        var expected = Part.core
+        if m.answerModels.contains(where: { $0.engine == .vmlx }) {
+            expected += [.vmlxWorker, .vmlxMetallib]
+        }
+        if m.answerModels.contains(where: { $0.engine == .nano }) {
+            expected += [.nanoWorker, .nanoEngine, .nanoPreset]
+        }
+        if m.pack(.privacyPoolsV2) != nil || hasBundledPPV2 {
+            expected += [.privacyPoolsNode, .privacyPoolsWorker]
+        }
+        if m.pack(.orbioIncognito) != nil || hasBundledOrbio {
+            expected += [.orbioNode, .orbioWorker]
+        }
+        expected += m.pack(.zcash)?.parts ?? bundledZcash
+        expected += m.pack(.aztec)?.parts ?? []
+        expected += zamaParts
+        expected += m.pack(.mlxServe)?.parts ?? []
+        if hasBundledAgentWorker {
+            expected.append(.agentWorker)
+        }
         let pinned = Set(m.pins.map(\.part))
         guard m.pins.map(\.part).sorted(by: { $0.rawValue < $1.rawValue }) == expected.sorted(by: { $0.rawValue < $1.rawValue }),
               m.answerModels.contains(where: { $0.name == m.model }),

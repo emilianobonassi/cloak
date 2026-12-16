@@ -22,7 +22,7 @@ pub enum AgentClientError {
     StopUnconfirmed,
     #[error("Access to '{path}' was denied: {reason}")]
     FileAccessDenied { path: String, reason: String },
-    #[error("File '{path}' changed on disk since it was read. Read again before applying.")]
+    #[error("Someone edited {path}. Check it again before saving.")]
     StaleFile { path: String },
     #[error("The proposed diff could not be staged: {0}")]
     InvalidPatch(String),

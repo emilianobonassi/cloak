@@ -16,14 +16,14 @@ pub use confinement::{
 pub use error::AgentClientError;
 pub use files::{FileReadLimits, LineEnding, ProjectGrant, ReadFileRecord, read_project_file};
 pub use patch::{
-    AGENT_PATCH_APPLY_OP, ApplyOutcome, OperationLedger, StagedProposal,
+    AGENT_PATCH_APPLY_OP, ApplyOutcome, OperationLedger, ReviewChangeRow, StagedProposal,
     agent_patch_artifact_digest, apply_staged_proposal, reconcile_target_bytes,
     stage_patch_proposal,
 };
 pub use session::{
     AgentCapabilities, AgentMessage, AgentService, AgentServiceConfig, AgentSessionSnapshot,
-    PassageSelectionRequest, SessionPhase, TurnTimings, select_passages_lazy_with_worker,
-    select_passages_with_worker,
+    PassageSelectionRequest, SAMPLE_PROJECT_NAME, SAMPLE_PROMPT, SessionPhase, SourceExcerpt,
+    TurnTimings, select_passages_lazy_with_worker, select_passages_with_worker,
 };
 pub use transport::{
     DoorHttpTransport, HostModelTransport, HostResponsesReply, HostResponsesRequest,
