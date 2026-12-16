@@ -53,12 +53,9 @@ fn validate_shielded_ua(raw: &str, network: ZcashNetwork) -> Result<(), AppError
         ));
     }
     let lower = addr.to_ascii_lowercase();
-    if lower.starts_with("t1")
-        || lower.starts_with("t3")
-        || lower.starts_with("tm")
-        || lower.starts_with("t2")
-        || lower.starts_with("tex1")
-        || lower.starts_with("textest1")
+    if ["t1", "t3", "tm", "t2", "tex1", "textest1"]
+        .iter()
+        .any(|p| lower.starts_with(p))
     {
         return Err(AppError::InvalidInput(
             "Transparent Zcash addresses are blocked in Cloak. Use a shielded Unified Address (utest1… on Testnet or u1… on Mainnet).".into(),

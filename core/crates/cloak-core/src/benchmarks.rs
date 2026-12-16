@@ -31,8 +31,6 @@ use crate::models::detect_linux_vram_bytes;
 use crate::models::detect_system_memory_gib;
 use crate::security_profile::SecurityProfile;
 use crate::storage::{make_owner_only_dir, with_file_lock, write_owner_only_atomically};
-#[cfg(not(unix))]
-use crate::storage::set_owner_only_file_permissions;
 
 pub const BENCH_SCHEMA: &str = "cloak-bench/1";
 pub const BENCH_SIGNING_DOMAIN_PREFIX: &str = "cloak-bench/1:";

@@ -387,14 +387,20 @@ pub async fn surplus_permit2_approve(
 ) -> Result<String, AppError> {
     let rt = &*runtime;
     let _lock = rt.surplus_gate.lock().await;
-    let cfg = rt.door_state.config();
-    crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
-    if amount_micro_usd > 0 {
-        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
-    }
-    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
+    let check_posture = || -> Result<(String, Zeroizing<String>), AppError> {
+        let cfg = rt.door_state.config();
+        crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
+        if amount_micro_usd > 0 {
+            crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+        }
+        cloak_core::validate_permit2_approval_cap(
+            amount_micro_usd,
+            cfg.surplus_uncertain_payment.is_some(),
+        )
         .map_err(input_err)?;
-    let (expected_addr, _) = surplus_wallet_addr_and_key(rt)?;
+        surplus_wallet_addr_and_key(rt)
+    };
+    let (expected_addr, _) = check_posture()?;
     let prompt = if amount_micro_usd == 0 {
         "Confirm it's you to revoke your Surplus Permit2 allowance on Base.".to_string()
     } else {
@@ -409,14 +415,7 @@ pub async fn surplus_permit2_approve(
         "Owner verification was canceled, so the Surplus Permit2 transaction was not sent.",
     )
     .await?;
-    let cfg = rt.door_state.config();
-    crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
-    if amount_micro_usd > 0 {
-        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
-    }
-    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
-        .map_err(input_err)?;
-    let (current_addr, key) = surplus_wallet_addr_and_key(rt)?;
+    let (current_addr, key) = check_posture()?;
     if !current_addr.eq_ignore_ascii_case(&expected_addr) {
         return Err(AppError::InvalidInput(
             "Surplus wallet changed during verification. Review again.".into(),

@@ -104,8 +104,7 @@ fn save_level(runtime: &CloakRuntime, dataset: &Dataset, level: Option<u8>) -> R
     let dataset = find(&dataset_id)?; save_level(&runtime, dataset, Some(dataset.clamp(level)))?; datasets(&runtime, &data)
 }
 #[tauri::command] pub async fn download_offline_data(dataset_id: String, level: u8, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>, data: State<'_, OfflineData>) -> Result<Vec<OfflineDatasetDto>, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Offline dataset download").map_err(AppError::SecurityProfileBlocked)?;
+    crate::ensure_provisioning_allowed(&runtime, "Offline dataset download")?;
     let dataset = find(&dataset_id)?;
     { let runs = data.runs()?; if runs.active.contains_key(dataset.id.as_str()) || runs.removing.contains(dataset.id.as_str()) { return datasets(&runtime, &data); } }
     let level = dataset.clamp(level);

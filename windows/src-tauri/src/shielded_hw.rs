@@ -154,7 +154,7 @@ pub fn clean_windows_device_name(raw: &str) -> Option<String> {
 }
 
 pub fn evaluate_hid_descriptor(desc: &RawHidDescriptor) -> Option<HardwareDeviceDto> {
-    if desc.vendor_id == TREZOR_USB_VID
+    let (vendor, model, version_verified, block_reason) = if desc.vendor_id == TREZOR_USB_VID
         && desc.product_id == 0x53C1
         && classify_trezor_53c1_product(desc.product_name.as_deref()).is_none()
     {
@@ -167,36 +167,45 @@ pub fn evaluate_hid_descriptor(desc: &RawHidDescriptor) -> Option<HardwareDevice
                 desc.app_version.as_deref(),
             )
             .unwrap_or_else(|| {
-                "Refused non-USB transport: Shielded Wallet hardware custody is USB-only (`usb_hid`).".into()
+                "Refused non-USB transport: Shielded Wallet hardware custody is USB-only (`usb_hid`)."
+                    .into()
             })
         } else {
-            "Trezor USB device (1209:53C1) model could not be verified from HID descriptors (Model T requires firmware >= 2.6.4; Safe 3 and Safe 5 require >= 2.7.0). Connect through the USB wallet engine to verify model and firmware.".into()
+            concat!(
+                "Trezor USB device (1209:53C1) model could not be verified from HID descriptors ",
+                "(Model T requires firmware >= 2.6.4; Safe 3 and Safe 5 require >= 2.7.0). ",
+                "Connect through the USB wallet engine to verify model and firmware."
+            )
+            .into()
         };
-        return Some(HardwareDeviceDto {
-            device_id: desc.device_id.clone(),
-            vendor: HardwareVendor::Trezor.as_str().into(),
-            model: "trezor_model_unverified".into(),
-            transport: desc.transport.as_str().into(),
-            firmware_version: desc.firmware_version.clone(),
-            app_version: desc.app_version.clone(),
-            version_allowed: false,
-            version_verified: false,
-            block_reason: Some(reason),
-        });
-    }
-    let (vendor, model, static_block) =
-        identify_usb_hardware_wallet(desc.vendor_id, desc.product_id, desc.product_name.as_deref())?;
-    let version_verified =
-        has_reported_versions(vendor, desc.firmware_version.as_deref(), desc.app_version.as_deref());
-    let block_reason = static_block.map(str::to_string).or_else(|| {
-        policy_block_reason(
-            vendor,
-            model,
-            desc.transport,
+        (
+            HardwareVendor::Trezor,
+            "trezor_model_unverified",
+            false,
+            Some(reason),
+        )
+    } else {
+        let (v, m, static_block) = identify_usb_hardware_wallet(
+            desc.vendor_id,
+            desc.product_id,
+            desc.product_name.as_deref(),
+        )?;
+        let verified = has_reported_versions(
+            v,
             desc.firmware_version.as_deref(),
             desc.app_version.as_deref(),
-        )
-    });
+        );
+        let reason = static_block.map(str::to_string).or_else(|| {
+            policy_block_reason(
+                v,
+                m,
+                desc.transport,
+                desc.firmware_version.as_deref(),
+                desc.app_version.as_deref(),
+            )
+        });
+        (v, m, verified, reason)
+    };
     Some(HardwareDeviceDto {
         device_id: desc.device_id.clone(),
         vendor: vendor.as_str().into(),
@@ -251,7 +260,7 @@ impl HidDeviceEnumerator for WindowsUsbHidEnumerator {
     fn enumerate(&self) -> Vec<RawHidDescriptor> {
         #[cfg(windows)]
         {
-            enumerate_windows_hid_registry()
+            win_hid_reg::enumerate_windows_hid_registry()
         }
         #[cfg(target_os = "linux")]
         {
@@ -326,204 +335,165 @@ pub fn parse_windows_hid_instance_id(instance_key: &str, bus_hint: Option<&str>)
 }
 
 #[cfg(windows)]
-fn windows_reg_subkey_exists(
-    parent: windows_sys::Win32::System::Registry::HKEY,
-    subkey: &str,
-) -> bool {
+mod win_hid_reg {
+    use std::{collections::HashMap, ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::{
         Foundation::ERROR_SUCCESS,
-        System::Registry::{HKEY, KEY_READ, RegCloseKey, RegOpenKeyExW},
-    };
-    let wide = crate::platform_io::win_registry::wide(subkey);
-    let mut handle: HKEY = std::ptr::null_mut();
-    let ok = unsafe { RegOpenKeyExW(parent, wide.as_ptr(), 0, KEY_READ, &mut handle) }
-        == ERROR_SUCCESS
-        && !handle.is_null();
-    if !handle.is_null() {
-        unsafe { RegCloseKey(handle) };
-    }
-    ok
-}
-
-#[cfg(windows)]
-fn read_windows_active_usb_product_name(vid: u16, pid: u16) -> Option<String> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::{
-        Foundation::ERROR_SUCCESS,
-        System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW},
+        System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+        },
     };
     use crate::platform_io::win_registry::{Hive, read_text, wide};
-    let usb_root_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}");
-    let usb_root_wide = wide(&usb_root_path);
-    let mut usb_root: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, usb_root_wide.as_ptr(), 0, KEY_READ, &mut usb_root) }
-        != ERROR_SUCCESS
-        || usb_root.is_null()
-    {
-        return None;
-    }
-    let mut resolved: Option<String> = None;
-    let mut ambiguous = false;
-    let mut index = 0u32;
-    loop {
-        let (mut buf, mut len) = ([0u16; 256], 256u32);
-        if unsafe {
-            RegEnumKeyExW(
-                usb_root,
-                index,
-                buf.as_mut_ptr(),
-                &mut len,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } != ERROR_SUCCESS
-        {
-            break;
-        }
-        index += 1;
-        let inst = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-        if !windows_reg_subkey_exists(usb_root, &format!("{inst}\\Control")) {
-            continue;
-        }
-        let inst_path = format!("{usb_root_path}\\{inst}");
-        let name = ["FriendlyName", "DeviceDesc"]
-            .into_iter()
-            .find_map(|field| read_text(Hive::LocalMachine, &inst_path, field))
-            .and_then(|raw| clean_windows_device_name(&raw));
-        if let Some(clean) = name {
-            match &resolved {
-                None => resolved = Some(clean),
-                Some(prev) if prev.eq_ignore_ascii_case(&clean) => {}
-                Some(_) => {
-                    ambiguous = true;
-                    break;
-                }
-            }
-        }
-    }
-    unsafe { RegCloseKey(usb_root) };
-    if ambiguous { None } else { resolved }
-}
-
-#[cfg(windows)]
-fn read_windows_hid_product_name(dev_key: &str, instance: &str, vid: u16, pid: u16) -> Option<String> {
-    use crate::platform_io::win_registry::{Hive, read_text};
-    let hid_path = format!("SYSTEM\\CurrentControlSet\\Enum\\HID\\{dev_key}\\{instance}");
-    let usb_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}\\{instance}");
-    for path in [&hid_path, &usb_path] {
-        for field in ["FriendlyName", "DeviceDesc"] {
-            if let Some(raw) = read_text(Hive::LocalMachine, path, field)
-                && let Some(clean) = clean_windows_device_name(&raw)
-            {
-                return Some(clean);
-            }
-        }
-    }
-    read_windows_active_usb_product_name(vid, pid)
-}
-
-#[cfg(windows)]
-fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::{
-        Foundation::ERROR_SUCCESS,
-        System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW},
+    use super::{
+        HardwareTransport, LEDGER_USB_VID, RawHidDescriptor, TREZOR_LEGACY_USB_VID,
+        TREZOR_USB_VID, clean_windows_device_name, parse_windows_hid_instance_id,
     };
-    use crate::platform_io::win_registry::wide;
-    let subkey = wide("SYSTEM\\CurrentControlSet\\Enum\\HID");
-    let mut root: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut root) } != ERROR_SUCCESS
-        || root.is_null()
-    {
-        return Vec::new();
+
+    fn open_reg_subkey(parent: HKEY, subkey: &str) -> Option<HKEY> {
+        let w = wide(subkey);
+        let mut handle: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(parent, w.as_ptr(), 0, KEY_READ, &mut handle) };
+        if rc == ERROR_SUCCESS && !handle.is_null() {
+            Some(handle)
+        } else {
+            if !handle.is_null() {
+                unsafe { RegCloseKey(handle) };
+            }
+            None
+        }
     }
-    let mut out: Vec<RawHidDescriptor> = Vec::new();
-    let mut by_key: std::collections::HashMap<(u16, u16, HardwareTransport), usize> =
-        std::collections::HashMap::new();
-    let mut index = 0u32;
-    loop {
-        let (mut buf, mut len) = ([0u16; 256], 256u32);
-        if unsafe {
-            RegEnumKeyExW(
-                root,
-                index,
-                buf.as_mut_ptr(),
-                &mut len,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } != ERROR_SUCCESS
-        {
-            break;
-        }
-        index += 1;
-        let dev_key = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-        let Some((vid, _pid, _)) = parse_windows_hid_instance_id(&dev_key, None) else {
-            continue;
+
+    fn reg_subkey_exists(parent: HKEY, subkey: &str) -> bool {
+        let Some(handle) = open_reg_subkey(parent, subkey) else {
+            return false;
         };
-        if !matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) {
-            continue;
-        }
-        let dev_wide = wide(&dev_key);
-        let mut dev_hkey: HKEY = std::ptr::null_mut();
-        if unsafe { RegOpenKeyExW(root, dev_wide.as_ptr(), 0, KEY_READ, &mut dev_hkey) } != ERROR_SUCCESS
-            || dev_hkey.is_null()
-        {
-            continue;
-        }
-        let mut inst_index = 0u32;
+        unsafe { RegCloseKey(handle) };
+        true
+    }
+
+    fn enum_reg_subkeys(hkey: HKEY) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut index = 0u32;
         loop {
-            let (mut ibuf, mut ilen) = ([0u16; 256], 256u32);
-            if unsafe {
+            let mut buf = [0u16; 256];
+            let mut len = 256u32;
+            let rc = unsafe {
                 RegEnumKeyExW(
-                    dev_hkey,
-                    inst_index,
-                    ibuf.as_mut_ptr(),
-                    &mut ilen,
+                    hkey,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut len,
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 )
-            } != ERROR_SUCCESS
-            {
+            };
+            if rc != ERROR_SUCCESS {
                 break;
             }
-            inst_index += 1;
-            let instance = OsString::from_wide(&ibuf[..ilen as usize]).to_string_lossy().into_owned();
-            // Windows creates a volatile `Control` subkey only for currently active/present PnP devices.
-            if !windows_reg_subkey_exists(dev_hkey, &format!("{instance}\\Control")) {
+            index += 1;
+            out.push(
+                OsString::from_wide(&buf[..len as usize])
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        out
+    }
+
+    fn read_clean_name(path: &str) -> Option<String> {
+        ["FriendlyName", "DeviceDesc"].into_iter().find_map(|field| {
+            read_text(Hive::LocalMachine, path, field)
+                .and_then(|raw| clean_windows_device_name(&raw))
+        })
+    }
+
+    fn read_active_usb_product_name(vid: u16, pid: u16) -> Option<String> {
+        let usb_root_path =
+            format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}");
+        let usb_root = open_reg_subkey(HKEY_LOCAL_MACHINE, &usb_root_path)?;
+        let mut resolved: Option<String> = None;
+        let mut ambiguous = false;
+        for inst in enum_reg_subkeys(usb_root) {
+            if !reg_subkey_exists(usb_root, &format!("{inst}\\Control")) {
                 continue;
             }
-            let Some((ivid, ipid, transport)) = parse_windows_hid_instance_id(&dev_key, Some(&instance)) else {
+            if let Some(clean) = read_clean_name(&format!("{usb_root_path}\\{inst}")) {
+                match &resolved {
+                    None => resolved = Some(clean),
+                    Some(prev) if prev.eq_ignore_ascii_case(&clean) => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+        }
+        unsafe { RegCloseKey(usb_root) };
+        (!ambiguous).then_some(resolved).flatten()
+    }
+
+    fn read_hid_product_name(dev_key: &str, instance: &str, vid: u16, pid: u16) -> Option<String> {
+        let hid_path = format!("SYSTEM\\CurrentControlSet\\Enum\\HID\\{dev_key}\\{instance}");
+        let usb_path = format!(
+            "SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_{vid:04X}&PID_{pid:04X}\\{instance}"
+        );
+        read_clean_name(&hid_path)
+            .or_else(|| read_clean_name(&usb_path))
+            .or_else(|| read_active_usb_product_name(vid, pid))
+    }
+
+    pub(super) fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
+        let Some(root) = open_reg_subkey(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\HID")
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<RawHidDescriptor> = Vec::new();
+        let mut by_key: HashMap<(u16, u16, HardwareTransport), usize> = HashMap::new();
+        for dev_key in enum_reg_subkeys(root) {
+            let Some((vid, _pid, _)) = parse_windows_hid_instance_id(&dev_key, None) else {
                 continue;
             };
-            let product_name = read_windows_hid_product_name(&dev_key, &instance, ivid, ipid);
-            if let Some(&existing_idx) = by_key.get(&(ivid, ipid, transport)) {
-                if out[existing_idx].product_name.is_none() && product_name.is_some() {
-                    out[existing_idx].product_name = product_name;
-                }
+            if !matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) {
                 continue;
             }
-            by_key.insert((ivid, ipid, transport), out.len());
-            out.push(RawHidDescriptor {
-                device_id: format!("usb-{ivid:04x}-{ipid:04x}"),
-                vendor_id: ivid,
-                product_id: ipid,
-                transport,
-                product_name,
-                firmware_version: None,
-                app_version: None,
-            });
+            let Some(dev_hkey) = open_reg_subkey(root, &dev_key) else {
+                continue;
+            };
+            for instance in enum_reg_subkeys(dev_hkey) {
+                // Windows creates a volatile `Control` subkey only for currently active/present PnP devices.
+                if !reg_subkey_exists(dev_hkey, &format!("{instance}\\Control")) {
+                    continue;
+                }
+                let Some((ivid, ipid, transport)) =
+                    parse_windows_hid_instance_id(&dev_key, Some(&instance))
+                else {
+                    continue;
+                };
+                let product_name = read_hid_product_name(&dev_key, &instance, ivid, ipid);
+                if let Some(&existing_idx) = by_key.get(&(ivid, ipid, transport)) {
+                    if out[existing_idx].product_name.is_none() && product_name.is_some() {
+                        out[existing_idx].product_name = product_name;
+                    }
+                    continue;
+                }
+                by_key.insert((ivid, ipid, transport), out.len());
+                out.push(RawHidDescriptor {
+                    device_id: format!("usb-{ivid:04x}-{ipid:04x}"),
+                    vendor_id: ivid,
+                    product_id: ipid,
+                    transport,
+                    product_name,
+                    firmware_version: None,
+                    app_version: None,
+                });
+            }
+            unsafe { RegCloseKey(dev_hkey) };
         }
-        unsafe { RegCloseKey(dev_hkey) };
+        unsafe { RegCloseKey(root) };
+        out
     }
-    unsafe { RegCloseKey(root) };
-    out
 }
 
 pub fn custody_meta_path(data_dir: &Path) -> PathBuf { data_dir.join("Shielded Wallet").join(CUSTODY_META_FILE_NAME) }

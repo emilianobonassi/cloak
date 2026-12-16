@@ -78,6 +78,8 @@ pub(crate) fn build_live_policy_dimensions(
     let offline = cfg.offline_session_enforced;
     let require_tor =
         cfg.firewall_snapshot.token_tor || effective_profile == SecurityProfile::AnonCloud;
+    let transfer =
+        |src| check_model_transfer_allowed(effective_profile, offline, src, "policy").is_ok();
     let mut active_device_reservations = ctx.active_device_reservations.clone();
     active_device_reservations.sort();
     active_device_reservations.dedup();
@@ -95,27 +97,9 @@ pub(crate) fn build_live_policy_dimensions(
             cfg.firewall_snapshot.rewrite_mode,
             FirewallRewriteMode::Off
         ),
-        allow_https_provisioning: check_model_transfer_allowed(
-            effective_profile,
-            offline,
-            ModelTransferSource::HttpsProvisioning,
-            "policy",
-        )
-        .is_ok(),
-        allow_p2p_download: check_model_transfer_allowed(
-            effective_profile,
-            offline,
-            ModelTransferSource::P2pDownload,
-            "policy",
-        )
-        .is_ok(),
-        allow_p2p_seeding: check_model_transfer_allowed(
-            effective_profile,
-            offline,
-            ModelTransferSource::P2pSeeding,
-            "policy",
-        )
-        .is_ok(),
+        allow_https_provisioning: transfer(ModelTransferSource::HttpsProvisioning),
+        allow_p2p_download: transfer(ModelTransferSource::P2pDownload),
+        allow_p2p_seeding: transfer(ModelTransferSource::P2pSeeding),
         serving_enabled: false,
         active_device_reservations,
         firewall_level: format!("{:?}", FirewallLevel::detect(&cfg.firewall_snapshot))
