@@ -6,8 +6,8 @@
 //! fabricated rows.
 
 use super::darkbloom::{
-    DarkbloomState, DarkbloomUiSettings, darkbloom_model_to_work_row, is_apple_silicon_host, vb,
-    vs, vu,
+    DarkbloomState, DarkbloomUiSettings, LeaseKind, darkbloom_model_to_work_row,
+    is_apple_silicon_host, vb, vs, vu,
 };
 use super::pick;
 use super::schema::{
@@ -424,6 +424,45 @@ impl PostureCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WorkLiveDots {
+    pub antseed_running: bool,
+    pub malibu_running: bool,
+    pub checked_at: Option<std::time::Instant>,
+}
+
+fn is_verified_malibu_owner_socket() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let dir = std::env::temp_dir().join("macprovider-cli");
+        let sock = dir.join("ctl.sock");
+        let Ok(dm) = std::fs::symlink_metadata(&dir) else {
+            return false;
+        };
+        if !dm.file_type().is_dir()
+            || !cloak_core::storage::unix_socket_owned_by_self(&dir)
+            || (dm.mode() & 0o022) != 0
+        {
+            return false;
+        }
+        let Ok(sm) = std::fs::symlink_metadata(&sock) else {
+            return false;
+        };
+        if !sm.file_type().is_socket()
+            || !cloak_core::storage::unix_socket_owned_by_self(&sock)
+            || (sm.mode() & 0o077) != 0
+        {
+            return false;
+        }
+        std::os::unix::net::UnixStream::connect(&sock).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub struct WorkWorkbenchView {
     pub(crate) workspace: WeakEntity<WorkspaceWindow>,
     pub(crate) workspace_entity_id: EntityId,
@@ -443,6 +482,7 @@ pub struct WorkWorkbenchView {
     pub(crate) proposal_drawer: Option<WorkProposalDrawer>,
     pub(crate) visa_active_tempo_tasks: BTreeSet<String>,
     pub(crate) darkbloom: DarkbloomState,
+    pub(crate) live_dots: WorkLiveDots,
     pub(crate) antseed_nav_by_project: BTreeMap<String, AntseedProjectNav>,
     pub(crate) arkhai: ArkhaiUiState,
     pub(crate) local: LocalPanelsState,
@@ -847,11 +887,8 @@ impl WorkWorkbenchView {
             selected_item_id: None,
             proposal_drawer: None,
             visa_active_tempo_tasks: BTreeSet::new(),
-            darkbloom: DarkbloomState {
-                settings,
-                active_local_benchmark: init_bench,
-                ..Default::default()
-            },
+            darkbloom: DarkbloomState::from_loaded_settings(settings, init_bench),
+            live_dots: WorkLiveDots::default(),
             antseed_nav_by_project: BTreeMap::new(),
             arkhai: ArkhaiUiState::default(),
             local: LocalPanelsState::default(),
@@ -1192,6 +1229,7 @@ impl WorkWorkbenchView {
         } else {
             self.sync_deep_link(cx);
             self.on_session_changed(s, cx);
+            self.refresh_live_daemon_dots(s, true);
             if self.active_tab == WorkTabId::Darkbloom {
                 self.darkbloom.auto_refresh_done = false;
                 self.maybe_auto_refresh_darkbloom(s, cx);
@@ -1218,6 +1256,11 @@ impl WorkWorkbenchView {
         if down || drift {
             self.invalidate_in_flight();
             self.darkbloom.on_posture_change(s, down, drift);
+            if s.locked {
+                self.live_dots = WorkLiveDots::default();
+            } else {
+                self.live_dots.checked_at = None;
+            }
             self.sync_tab_rows(WorkTabId::Darkbloom);
             if down {
                 self.arkhai.orderbook = LiveLoadState::NotLoaded;
@@ -1329,6 +1372,8 @@ impl WorkWorkbenchView {
             inp.update(cx, |s, cx| s.set_value(v, w, cx));
         }
         self.maybe_auto_refresh_darkbloom_from_session(cx);
+        let sess = self.session.read(cx).clone();
+        self.refresh_live_daemon_dots(&sess, true);
         cx.notify();
     }
 
@@ -1342,8 +1387,11 @@ impl WorkWorkbenchView {
         if mode == BreakUiMode::Normal
             && let Some(dir) = self.data_dir()
         {
-            self.darkbloom.settings = DarkbloomUiSettings::load_readonly(&dir);
+            self.darkbloom
+                .reset_draft_from_disk(DarkbloomUiSettings::load_readonly(&dir));
         }
+        let sess = self.session.read(cx).clone();
+        self.refresh_live_daemon_dots(&sess, true);
         for &tab in WorkTabId::ALL {
             let rows = if mode == BreakUiMode::Normal {
                 self.live_rows_for_tab(tab)
@@ -2038,10 +2086,58 @@ impl WorkWorkbenchView {
         );
     }
 
+    pub(crate) fn refresh_live_daemon_dots(&mut self, s: &AppSession, force: bool) {
+        if self.break_ui_mode != BreakUiMode::Normal || s.locked {
+            self.live_dots = WorkLiveDots::default();
+            return;
+        }
+        if !force
+            && self
+                .live_dots
+                .checked_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
+        {
+            return;
+        }
+        let h = self.read_only_antseed_health(s).health;
+        let on = |v: &str| matches!(v, "on" | "outside" | "running" | "starting");
+        let colony_active = matches!(
+            h.colony_phase.as_str(),
+            "sharing" | "starting" | "connecting" | "waiting" | "retrying"
+        );
+        self.live_dots.antseed_running =
+            on(&h.buyer_state) || on(&h.seller_state) || h.external_colony_running || colony_active;
+        let mac_si = is_apple_silicon_host(self.service.platform_capabilities());
+        self.live_dots.malibu_running =
+            mac_si && !self.service.is_fixture_mode() && is_verified_malibu_owner_socket();
+        self.live_dots.checked_at = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn is_work_tab_live_running(&self, tab: WorkTabId, s: &AppSession) -> bool {
+        if self.break_ui_mode != BreakUiMode::Normal || s.locked {
+            return false;
+        }
+        let caps = self.service.platform_capabilities();
+        match tab {
+            WorkTabId::Darkbloom => {
+                is_apple_silicon_host(caps)
+                    && matches!(
+                        self.live_darkbloom_lease_state().kind,
+                        LeaseKind::Running(_)
+                    )
+            }
+            WorkTabId::Antseed => self.live_dots.antseed_running,
+            WorkTabId::Malibu => is_apple_silicon_host(caps) && self.live_dots.malibu_running,
+            _ => false,
+        }
+    }
+
     pub(crate) fn trigger_refresh(&mut self, cx: &mut Cx) {
         if !self.is_visible {
             return;
         }
+        let sess = self.session.read(cx).clone();
+        self.refresh_live_daemon_dots(&sess, true);
         if self.active_tab == WorkTabId::Taskmarket && self.break_ui_mode == BreakUiMode::Normal {
             let op = TaskmarketFetchOp::RefreshAll {
                 query: self.submitted_query.clone(),
@@ -3570,6 +3666,8 @@ impl WorkWorkbenchView {
             |t, s| t.local.malibu = s,
             cx,
         );
+        let sess = self.session.read(cx).clone();
+        self.refresh_live_daemon_dots(&sess, true);
     }
 
     pub(crate) fn antseed_project_key(&self) -> String {
