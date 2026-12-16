@@ -4,9 +4,10 @@
 
 use crate::router::from_core_profile;
 use crate::workspace::WorkspaceWindow;
+use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::{ChatMode, build_redacted_notification};
+use cloak_desktop_service::{AgentRunState, ChatMode, build_redacted_notification};
 use cloak_platform::chrome::{
     CloakDestination, CommandWheelContext, QuickBarModel, RadialCommandWheelGeometry,
     RadialCommandWheelSnapshot, SettingsSubRoute, ShellCommand, TransientSurfaceKind,
@@ -29,6 +30,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 gpui_kit::actions!(cloak_command_wheel, [WheelTabNext, WheelTabPrev]);
 const COMMAND_WHEEL_KEY_CONTEXT: &str = "CloakCommandWheel";
@@ -86,6 +88,27 @@ pub struct QuickBarOverlayState {
     pub input: Option<Entity<InputState>>,
     pub last_status: Option<String>,
     pub last_sent_thread_id: Option<String>,
+    /// Active or latest Quick Bar turn `(thread_id, active_run_generation)` inspected directly
+    /// from `DesktopService` without switching main Chat's active thread.
+    pub active_run: Option<(String, u64)>,
+    pub last_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QuickBarRunView {
+    is_running: bool,
+    activity_label: Option<String>,
+    answer_text: Option<String>,
+    error_text: Option<String>,
+    footer: Option<String>,
+    cancelled: bool,
+}
+
+enum PendingChatInputOwner {
+    /// `chat_input` holds `thread_id`'s live draft (`snapshot`), awaiting `ChatSphereSurface::render`.
+    LiveDraft { thread_id: String, snapshot: String },
+    /// `chat_input` was cleared before Chat ever rendered; do not overwrite any thread draft with `""`.
+    ClearedPreFirstRender,
 }
 
 struct ShellOverlayWindowState {
@@ -95,6 +118,10 @@ struct ShellOverlayWindowState {
     focus_handle: FocusHandle,
     hud_notice: Option<String>,
     has_explicit_visibility: bool,
+    chat_sphere_visited: bool,
+    chat_input_subscribed: bool,
+    pending_chat_input: Option<PendingChatInputOwner>,
+    quick_bar_poll_task: Option<Task<()>>,
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
     _subs: Vec<Subscription>,
@@ -128,6 +155,10 @@ impl ShellOverlayGlobal {
                         focus_handle: fh,
                         hud_notice: None,
                         has_explicit_visibility: false,
+                        chat_sphere_visited: false,
+                        chat_input_subscribed: false,
+                        pending_chat_input: None,
+                        quick_bar_poll_task: None,
                         wheel_canvas_bounds: Rc::new(Cell::new(None)),
                         bound_window_id: None,
                         _subs: Vec::new(),
@@ -198,14 +229,6 @@ fn read_persisted_hidden_spheres(db_path: &Path) -> Option<BTreeSet<String>> {
     serde_json::from_str::<PersistedHiddenSpheres>(&raw)
         .ok()
         .map(|f| f.hidden_spheres)
-}
-
-fn quick_bar_route_spec(route_id: &str) -> (&'static str, &'static str) {
-    match route_id {
-        "zkapi" => ("zkapi", "Qwen3 235B (zkAPI)"),
-        "near" => ("near", "DeepSeek V3.1 (NEAR TEE)"),
-        _ => ("local", "Qwen3 8B (Local)"),
-    }
 }
 
 fn quick_bar_route_label(route_id: &str) -> &'static str {
@@ -302,8 +325,22 @@ impl WorkspaceWindow {
         self.ensure_quick_bar_input(window, cx)
     }
 
+    pub(crate) fn bind_shell_overlay_window_close(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
+    }
+
+    pub(crate) fn mark_chat_sphere_visited(&self, cx: &mut Context<Self>) {
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.chat_sphere_visited = true;
+        });
+    }
+
     /// Unconditionally dismisses Command Wheel and dismisses + purges Quick Bar (including its
-    /// native `InputState` buffer) on lock/quit.
+    /// native `InputState` buffer and any in-flight Quick Bar run) on lock/quit.
     pub(crate) fn close_shell_overlays_for_lock(
         &mut self,
         window: &mut Window,
@@ -312,6 +349,7 @@ impl WorkspaceWindow {
         if !cx.has_global::<ShellOverlayGlobal>() {
             return;
         }
+        let _ = self.stop_quick_bar_run_if_active(cx);
         let qb_input = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.wheel.visible = false;
             st.wheel.hit = WheelHit::Center;
@@ -320,6 +358,9 @@ impl WorkspaceWindow {
             st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
             st.quick_bar.last_status = None;
             st.quick_bar.last_sent_thread_id = None;
+            st.quick_bar.active_run = None;
+            st.quick_bar.last_prompt = None;
+            st.quick_bar_poll_task = None;
             st.chrome_manager.hide_all_for_lock();
             st.quick_bar.input.clone()
         });
@@ -351,9 +392,21 @@ impl WorkspaceWindow {
         if self.is_command_wheel_open(cx) {
             return self.handle_command_wheel_keystroke(keystroke, window, cx);
         }
-        if self.is_quick_bar_open(cx) && key == "escape" {
-            self.dismiss_quick_bar(window, cx);
-            return true;
+        if self.is_quick_bar_open(cx) {
+            if key == "escape" {
+                self.dismiss_quick_bar(window, cx);
+                return true;
+            }
+            let primary = mods.platform || mods.control;
+            let blocks_bg_shortcut = key == "f1"
+                || (primary
+                    && mods.alt
+                    && !mods.shift
+                    && matches!(key.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7"))
+                || (primary && !mods.alt && !mods.shift && key == ",");
+            if blocks_bg_shortcut {
+                return true;
+            }
         }
         false
     }
@@ -451,10 +504,14 @@ impl WorkspaceWindow {
         if !cx.has_global::<ShellOverlayGlobal>() {
             return;
         }
+        let _ = self.stop_quick_bar_run_if_active(cx);
         let (was_open, input) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             let open = st.quick_bar.model.visible;
             st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
             st.quick_bar.last_status = None;
+            st.quick_bar.active_run = None;
+            st.quick_bar.last_prompt = None;
+            st.quick_bar_poll_task = None;
             (open, st.quick_bar.input.clone())
         });
         if let Some(inp) = input {
@@ -484,14 +541,139 @@ impl WorkspaceWindow {
         });
     }
 
-    fn save_active_chat_draft(&self, cx: &App) -> String {
-        let prev_id = self.service.workspace_agent_snapshot().active_thread_id;
-        let live_draft = self.chat_input.read(cx).value().to_string();
-        if !prev_id.is_empty() {
-            self.service
-                .workspace_save_thread_draft(&prev_id, &live_draft);
+    fn ensure_chat_input_draft_sync_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
+        let already = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            if st.chat_input_subscribed {
+                true
+            } else {
+                st.chat_input_subscribed = true;
+                false
+            }
+        });
+        if already {
+            return;
         }
-        prev_id
+        let chat_inp = self.chat_input.clone();
+        let sub = cx.subscribe_in(&chat_inp, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) && cx.has_global::<ShellOverlayGlobal>() {
+                ShellOverlayGlobal::mutate(&this.window_id, cx, |st| {
+                    st.pending_chat_input = None;
+                });
+            }
+        });
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st._subs.push(sub);
+        });
+    }
+
+    fn save_active_chat_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (String, Option<String>, String) {
+        self.ensure_chat_input_draft_sync_sub(window, cx);
+        let cur_active = self.service.workspace_agent_snapshot().active_thread_id;
+        let live_draft = self.chat_input.read(cx).value().to_string();
+        let owner_opt =
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| match &st.pending_chat_input {
+                Some(PendingChatInputOwner::LiveDraft {
+                    thread_id,
+                    snapshot,
+                }) if *snapshot == live_draft => Some(thread_id.clone()),
+                Some(PendingChatInputOwner::ClearedPreFirstRender) if live_draft.is_empty() => None,
+                _ => {
+                    st.pending_chat_input = None;
+                    (!cur_active.is_empty()).then(|| cur_active.clone())
+                }
+            });
+        if let Some(ref owner_id) = owner_opt {
+            self.service
+                .workspace_save_thread_draft(owner_id, &live_draft);
+        }
+        (cur_active, owner_opt, live_draft)
+    }
+
+    fn finalize_external_chat_thread_switch(
+        &mut self,
+        owner_opt: Option<String>,
+        live_draft: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visited = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| st.chat_sphere_visited);
+        if !visited {
+            if !self.chat_input.read(cx).value().is_empty() {
+                self.chat_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+            }
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                st.pending_chat_input = Some(PendingChatInputOwner::ClearedPreFirstRender);
+            });
+        } else if let Some(owner_id) = owner_opt {
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                st.pending_chat_input = Some(PendingChatInputOwner::LiveDraft {
+                    thread_id: owner_id,
+                    snapshot: live_draft,
+                });
+            });
+        }
+    }
+
+    fn resolve_cloud_model_name(&self, route_id: &str) -> String {
+        if let Some(def) = self
+            .service
+            .workspace_route_catalog()
+            .iter()
+            .find(|r| r.route_id == route_id)
+            && let Some(model) = def.models.first()
+        {
+            return model.display_name.to_owned();
+        }
+        match route_id {
+            "zkapi" => "Qwen3 235B (zkAPI)".to_owned(),
+            _ => "DeepSeek V3.1 (NEAR TEE)".to_owned(),
+        }
+    }
+
+    /// Creates a fresh isolated thread on `route_id` via `workspace_new_thread` without mutating
+    /// the previously active thread's route-lock state, inheriting Work isolation flags, or
+    /// hardcoding a local model name.
+    fn create_isolated_thread_for_route(
+        &self,
+        route_id: &str,
+        title: &str,
+        draft: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        let (profile, offline) = self.live_posture_core(cx);
+        if !QuickBarModel::route_allowed(route_id, from_core_profile(profile), offline) {
+            return None;
+        }
+        let created = self
+            .service
+            .workspace_new_thread(ChatMode::Ask, Some(title.to_owned()));
+        let new_id = created.active_thread_id;
+        if route_id != "local" {
+            let model_name = self.resolve_cloud_model_name(route_id);
+            let switched = self
+                .service
+                .workspace_request_route_change(route_id, &model_name, true);
+            let applied = switched
+                .threads
+                .iter()
+                .find(|t| t.id == new_id)
+                .is_some_and(|t| t.selected_route_id == route_id);
+            if !applied {
+                let _ = self.service.workspace_delete_thread(&new_id);
+                return None;
+            }
+        }
+        if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty()) {
+            let clipped: String = ex.chars().take(1200).collect();
+            self.service.workspace_save_thread_draft(&new_id, &clipped);
+        }
+        Some(new_id)
     }
 
     pub(crate) fn exec_new_local_chat(
@@ -501,10 +683,11 @@ impl WorkspaceWindow {
     ) -> bool {
         self.dismiss_command_wheel(window, cx);
         self.dismiss_quick_bar(window, cx);
-        let _ = self.save_active_chat_draft(cx);
+        let (_, owner_id, live_draft) = self.save_active_chat_draft(window, cx);
         let next = self
             .service
             .workspace_new_thread(ChatMode::Ask, Some("Local Chat".into()));
+        self.finalize_external_chat_thread_switch(owner_id, live_draft, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
                 item_id: Some(next.active_thread_id),
@@ -543,17 +726,27 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let _ = self.save_active_chat_draft(cx);
-        let (route_id, model_name) = match profile {
-            SecurityProfile::AnonCloud => ("zkapi", "Qwen3 235B (zkAPI)"),
-            _ => ("near", "DeepSeek V3.1 (NEAR TEE)"),
+        let (prev_id, owner_id, live_draft) = self.save_active_chat_draft(window, cx);
+        let (route_id, title) = match profile {
+            SecurityProfile::AnonCloud => ("zkapi", "Anon Cloud Chat"),
+            _ => ("near", "Cloud Chat"),
         };
-        let next = self
-            .service
-            .workspace_start_new_chat_for_route(route_id, model_name, None);
+        let Some(new_id) = self.create_isolated_thread_for_route(route_id, title, None, cx) else {
+            if !prev_id.is_empty() {
+                let _ = self.service.workspace_select_thread(&prev_id);
+            }
+            return self.navigate_destination(
+                CloakDestination::Settings {
+                    sub: SettingsSubRoute::General,
+                },
+                window,
+                cx,
+            );
+        };
+        self.finalize_external_chat_thread_switch(owner_id, live_draft, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
-                item_id: Some(next.active_thread_id),
+                item_id: Some(new_id),
             },
             window,
             cx,
@@ -645,7 +838,6 @@ impl WorkspaceWindow {
     ) -> (
         String,
         &'static str,
-        &'static str,
         Option<String>,
         Option<Entity<InputState>>,
     ) {
@@ -667,39 +859,390 @@ impl WorkspaceWindow {
                 .unwrap_or_default()
         };
         let (profile, offline) = self.live_posture_core(cx);
-        let clamped_route =
+        let route_id =
             if QuickBarModel::route_allowed(&selected_route, from_core_profile(profile), offline) {
-                selected_route
+                match selected_route.as_str() {
+                    "zkapi" => "zkapi",
+                    "near" => "near",
+                    _ => "local",
+                }
             } else {
-                "local".to_owned()
+                "local"
             };
-        let (route_id, model_name) = quick_bar_route_spec(&clamped_route);
-        (live_prompt, route_id, model_name, last_sent, input_opt)
+        (live_prompt, route_id, last_sent, input_opt)
+    }
+
+    fn inspect_quick_bar_run(&self, active_run: Option<&(String, u64)>) -> QuickBarRunView {
+        let Some((tid, run_gen)) = active_run else {
+            return QuickBarRunView::default();
+        };
+        let ws = self.service.workspace_agent_snapshot();
+        let Some(t) = ws.threads.iter().find(|t| t.id == *tid) else {
+            return QuickBarRunView::default();
+        };
+        let gen_matches = t.active_run_generation == *run_gen;
+        let has_streaming_msg = t.messages.iter().any(|m| m.streaming);
+        let is_running = gen_matches && (t.run_state.is_active() || has_streaming_msg);
+        let activity_label = if is_running {
+            Some(match &t.run_state {
+                AgentRunState::Running { activity, .. } if !activity.trim().is_empty() => {
+                    activity.clone()
+                }
+                AgentRunState::Stopping => "Stopping…".to_owned(),
+                _ => format!("Asking {}…", quick_bar_route_label(&t.selected_route_id)),
+            })
+        } else {
+            None
+        };
+        let answer_text = t
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+            .map(|m| m.content.clone());
+        let error_text = if !is_running {
+            match &t.run_state {
+                AgentRunState::NeedsReview { reason }
+                | AgentRunState::Reconciling { reason }
+                | AgentRunState::AwaitingApproval { reason } => Some(reason.clone()),
+                _ => t
+                    .route_change_prompt
+                    .clone()
+                    .or_else(|| t.persistence_error.clone()),
+            }
+        } else {
+            None
+        };
+        let cancelled = !is_running
+            && t.run_state == AgentRunState::Stopped
+            && answer_text.is_none()
+            && error_text.is_none();
+        let footer = if answer_text.is_some() || is_running {
+            let privacy = t
+                .turn_receipts
+                .last()
+                .map(|r| r.privacy_label.as_str())
+                .or_else(|| t.locked_route.as_ref().map(|r| r.privacy_label.as_str()));
+            let model = t.selected_model.trim();
+            match (model.is_empty(), privacy) {
+                (false, Some(p)) => Some(format!("{model} · {p}")),
+                (false, None) => Some(model.to_owned()),
+                (true, Some(p)) => Some(p.to_owned()),
+                (true, None) => Some(quick_bar_route_label(&t.selected_route_id).to_owned()),
+            }
+        } else {
+            None
+        };
+        QuickBarRunView {
+            is_running,
+            activity_label,
+            answer_text,
+            error_text,
+            footer,
+            cancelled,
+        }
+    }
+
+    fn stop_quick_bar_run_if_active(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_run = cx
+            .try_global::<ShellOverlayGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id))
+            .and_then(|st| st.quick_bar.active_run.clone());
+        let Some((qb_tid, expected_gen)) = active_run else {
+            return false;
+        };
+        let ws = self.service.workspace_agent_snapshot();
+        let prev_active_id = ws.active_thread_id.clone();
+        let still_in_flight = ws.threads.iter().find(|t| t.id == qb_tid).is_some_and(|t| {
+            t.active_run_generation == expected_gen
+                && (t.run_state.is_active() || t.messages.iter().any(|m| m.streaming))
+        });
+        if !still_in_flight {
+            return false;
+        }
+        let _ = self.service.workspace_select_thread(&qb_tid);
+        let _ = self.service.workspace_stop_active_run();
+        if !prev_active_id.is_empty() && prev_active_id != qb_tid {
+            let _ = self.service.workspace_select_thread(&prev_active_id);
+        }
+        true
+    }
+
+    fn spawn_quick_bar_poll_if_running(
+        &mut self,
+        qb_tid: String,
+        expected_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_going = weak_self.update(cx, |this, cx| {
+                    let open_and_matching = cx
+                        .try_global::<ShellOverlayGlobal>()
+                        .and_then(|g| g.windows.get(&this.window_id))
+                        .is_some_and(|st| {
+                            st.quick_bar.model.visible
+                                && st.quick_bar.active_run.as_ref()
+                                    == Some(&(qb_tid.clone(), expected_gen))
+                        });
+                    if !open_and_matching {
+                        return false;
+                    }
+                    let still_running = this
+                        .inspect_quick_bar_run(Some(&(qb_tid.clone(), expected_gen)))
+                        .is_running;
+                    cx.notify();
+                    still_running
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.quick_bar_poll_task = Some(task);
+        });
+    }
+
+    /// Cancels an active Quick Bar run cleanly (generation-checked) without altering main Chat's
+    /// active thread or draft.
+    pub fn cancel_quick_bar_run(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.stop_quick_bar_run_if_active(cx) {
+            return false;
+        }
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.quick_bar.active_run = None;
+            st.quick_bar_poll_task = None;
+            st.quick_bar.last_status = Some("Stopped Quick Bar request.".to_owned());
+        });
+        self.refresh_all_stores(cx);
+        cx.notify();
+        true
+    }
+
+    fn persist_private_inbox_entry(
+        &mut self,
+        title: Option<String>,
+        body: String,
+        clear_input: Option<Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let success_msg = if clear_input.is_some() {
+            "Saved to Private Inbox."
+        } else {
+            "Answer saved to Private Inbox."
+        };
+        let db_path = self.service.db_path();
+        let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut store = PrivateInboxStore::open(data_dir);
+        match store.add_item(
+            title,
+            body,
+            PrivateInboxSource::Note,
+            Some("quick-bar".to_owned()),
+        ) {
+            Ok(_) => {
+                if let Some(inp) = clear_input {
+                    inp.update(cx, |s, cx| s.set_value("", window, cx));
+                    ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                        st.quick_bar.model.draft.clear();
+                    });
+                }
+                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                    st.quick_bar.last_status = Some(success_msg.to_owned());
+                });
+                self.record_shell_hud_notice(
+                    "cloak.quickbar.private_inbox",
+                    "inbox",
+                    "Saved to Private Inbox",
+                    success_msg,
+                    cx,
+                );
+                true
+            }
+            Err(err) => {
+                let msg = format!("Could not save to Private Inbox: {err}");
+                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                    st.quick_bar.last_status = Some(msg.clone());
+                });
+                self.record_shell_hud_notice(
+                    "cloak.quickbar.private_inbox_error",
+                    "inbox",
+                    "Private Inbox save failed",
+                    &msg,
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
+    /// Captures the Quick Bar composer draft directly into `<data_dir>/private-inbox/items.json`.
+    pub fn save_quick_bar_draft_to_private_inbox(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
+        if live_prompt.is_empty() {
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                st.quick_bar.last_status =
+                    Some("Enter a note to save to Private Inbox.".to_owned());
+            });
+            cx.notify();
+            return false;
+        }
+        let inp = Some(input_opt.unwrap_or_else(|| self.ensure_quick_bar_input(window, cx)));
+        self.persist_private_inbox_entry(None, live_prompt, inp, window, cx)
+    }
+
+    /// Captures the Quick Bar inline answer (or current composer draft when no answer is shown)
+    /// into `<data_dir>/private-inbox/items.json` (`PrivateInboxStore`, `0600`), matching
+    /// `0.11.5` `QuickPrompt.swift`.
+    pub fn save_quick_bar_to_private_inbox(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
+        let (active_run, last_prompt) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            (
+                st.quick_bar.active_run.clone(),
+                st.quick_bar.last_prompt.clone(),
+            )
+        });
+        let run_view = self.inspect_quick_bar_run(active_run.as_ref());
+
+        if let Some(answer) = run_view
+            .answer_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let q = last_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!live_prompt.is_empty()).then_some(live_prompt.as_str()));
+            let title = q
+                .map(|prompt| prompt.chars().take(80).collect::<String>())
+                .unwrap_or_else(|| "Quick Bar Answer".to_owned());
+            let body = match q {
+                Some(prompt) => format!("**Prompt:** {prompt}\n\n{answer}"),
+                None => answer.to_owned(),
+            };
+            self.persist_private_inbox_entry(Some(title), body, None, window, cx)
+        } else if !live_prompt.is_empty() {
+            let inp = Some(input_opt.unwrap_or_else(|| self.ensure_quick_bar_input(window, cx)));
+            self.persist_private_inbox_entry(None, live_prompt, inp, window, cx)
+        } else {
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                st.quick_bar.last_status =
+                    Some("Enter a note or ask a question to save to Private Inbox.".to_owned());
+            });
+            cx.notify();
+            false
+        }
     }
 
     /// Submits the Quick Bar composer on its clamped route inside a dedicated thread without
     /// altering or wiping the main Chat sphere's active thread or draft.
     pub fn submit_quick_bar_send(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (live_prompt, route_id, model_name, _, input_opt) =
-            self.resolve_quick_bar_submission(cx);
+        let (live_prompt, route_id, _, input_opt) = self.resolve_quick_bar_submission(cx);
         if live_prompt.is_empty() {
             return false;
         }
-        let prev_id = self.save_active_chat_draft(cx);
-        let created = self
-            .service
-            .workspace_start_new_chat_for_route(route_id, model_name, None);
-        let new_id = created.active_thread_id.clone();
-        if new_id == prev_id {
+        // Cancel any prior in-flight Quick Bar run before launching a new one.
+        let _ = self.stop_quick_bar_run_if_active(cx);
+        let (prev_id, _, _) = self.save_active_chat_draft(window, cx);
+        let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
+        let Some(new_id) = self.create_isolated_thread_for_route(route_id, &title, None, cx) else {
+            if !prev_id.is_empty() {
+                let _ = self.service.workspace_select_thread(&prev_id);
+            }
             ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
                 st.quick_bar.last_status =
                     Some("Route paused by active privacy profile.".to_owned());
             });
             cx.notify();
             return false;
-        }
+        };
+        let before_run_gen = self
+            .service
+            .workspace_agent_snapshot()
+            .threads
+            .iter()
+            .find(|t| t.id == new_id)
+            .map_or(0, |t| t.active_run_generation);
 
-        let submit_ok = self.service.workspace_submit_turn(&live_prompt).is_ok();
+        let submit_outcome = match self.service.workspace_submit_turn(&live_prompt) {
+            Ok(after) => match after.threads.iter().find(|t| t.id == new_id) {
+                Some(t) => {
+                    let rejected_state = matches!(
+                        t.run_state,
+                        AgentRunState::NeedsReview { .. }
+                            | AgentRunState::Stopped
+                            | AgentRunState::Reconciling { .. }
+                            | AgentRunState::AwaitingApproval { .. }
+                    );
+                    let has_asst_reply = t
+                        .messages
+                        .iter()
+                        .any(|m| m.role == "assistant" && !m.content.trim().is_empty());
+                    let is_in_flight =
+                        t.run_state.is_active() || t.messages.iter().any(|m| m.streaming);
+                    let accepted = if is_in_flight || t.queued_followup.is_some() {
+                        true
+                    } else if rejected_state && !has_asst_reply {
+                        false
+                    } else {
+                        t.active_run_generation > before_run_gen && !t.messages.is_empty()
+                    };
+                    if accepted {
+                        Ok((t.active_run_generation, is_in_flight))
+                    } else {
+                        let reason = match &t.run_state {
+                            AgentRunState::NeedsReview { reason }
+                            | AgentRunState::Reconciling { reason }
+                            | AgentRunState::AwaitingApproval { reason } => Some(reason.clone()),
+                            _ => t
+                                .route_change_prompt
+                                .clone()
+                                .or_else(|| t.persistence_error.clone()),
+                        };
+                        Err(reason)
+                    }
+                }
+                None => Err(None),
+            },
+            Err(err) => Err(Some(err.to_string())),
+        };
+        let (run_gen, is_in_flight) = match submit_outcome {
+            Ok(v) => v,
+            Err(block_reason) => {
+                let _ = self.service.workspace_delete_thread(&new_id);
+                if !prev_id.is_empty() {
+                    let _ = self.service.workspace_select_thread(&prev_id);
+                }
+                let status = block_reason
+                    .unwrap_or_else(|| "Could not submit Quick Bar message.".to_owned());
+                // Preserve user's prompt in both `InputState` and `model.draft`, and never
+                // overwrite `last_sent_thread_id` or `active_run` on a rejected send!
+                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                    st.quick_bar.model.draft = live_prompt;
+                    st.quick_bar.model.selected_route = route_id.to_owned();
+                    st.quick_bar.last_status = Some(status.clone());
+                    st.hud_notice = Some(status);
+                });
+                self.refresh_all_stores(cx);
+                cx.notify();
+                return false;
+            }
+        };
         // Restore main Chat's active thread immediately so main Chat draft stays 100% untouched.
         if !prev_id.is_empty() {
             let _ = self.service.workspace_select_thread(&prev_id);
@@ -707,42 +1250,68 @@ impl WorkspaceWindow {
         if let Some(inp) = input_opt {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let status = if submit_ok {
+        let status = if is_in_flight {
             format!(
-                "Sent via {} — main chat draft preserved.",
+                "Asking {}… — main chat draft preserved.",
                 quick_bar_route_label(route_id)
             )
         } else {
-            "Could not submit Quick Bar message.".to_owned()
+            format!(
+                "Answered via {} — main chat draft preserved.",
+                quick_bar_route_label(route_id)
+            )
         };
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.quick_bar.model.draft.clear();
             st.quick_bar.model.selected_route = route_id.to_owned();
-            st.quick_bar.last_sent_thread_id = Some(new_id);
+            st.quick_bar.last_sent_thread_id = Some(new_id.clone());
+            st.quick_bar.active_run = Some((new_id.clone(), run_gen));
+            st.quick_bar.last_prompt = Some(live_prompt);
             st.quick_bar.last_status = Some(status.clone());
+            st.quick_bar_poll_task = None;
             st.hud_notice = Some(status);
         });
+        if is_in_flight {
+            self.spawn_quick_bar_poll_if_running(new_id, run_gen, cx);
+        }
         self.refresh_all_stores(cx);
         cx.notify();
-        submit_ok
+        true
     }
 
     /// Opens the Quick Bar's prompt or last sent thread in the main Chat sphere without
     /// clobbering the previous Chat thread's draft.
     pub fn open_quick_bar_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (live_prompt, route_id, model_name, last_sent, _) =
-            self.resolve_quick_bar_submission(cx);
-        let _ = self.save_active_chat_draft(cx);
+        let (live_prompt, route_id, last_sent, _) = self.resolve_quick_bar_submission(cx);
+        let (prev_id, owner_opt, live_draft) = self.save_active_chat_draft(window, cx);
+        let mut handoff_active_run = false;
         let target_tid = if !live_prompt.is_empty() {
-            let next = self.service.workspace_start_new_chat_for_route(
-                route_id,
-                model_name,
-                Some(&live_prompt),
-            );
-            Some(next.active_thread_id)
+            let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
+            match self.create_isolated_thread_for_route(route_id, &title, Some(&live_prompt), cx) {
+                Some(tid) => Some(tid),
+                None => {
+                    if !prev_id.is_empty() {
+                        let _ = self.service.workspace_select_thread(&prev_id);
+                    }
+                    handoff_active_run = last_sent.is_some();
+                    last_sent
+                }
+            }
         } else {
+            handoff_active_run = last_sent.is_some();
             last_sent
         };
+        if handoff_active_run {
+            // Promoting the in-flight Quick Bar thread into Chat: detach `active_run` before
+            // `dismiss_quick_bar` so the promoted stream keeps running instead of being stopped.
+            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                st.quick_bar.active_run = None;
+                st.quick_bar_poll_task = None;
+            });
+        }
+        if target_tid.is_some() {
+            self.finalize_external_chat_thread_switch(owner_opt, live_draft, window, cx);
+        }
         self.dismiss_quick_bar(window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
@@ -815,8 +1384,7 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx);
         let host = &self.host_readonly.read(cx).host;
         let pending = self.inbox.read(cx).pending_count();
-        let local_ready = host.local_models.iter().any(|m| m.installed)
-            || !self.service.workspace_agent_snapshot().missing_local_model;
+        let local_ready = !self.service.workspace_agent_snapshot().missing_local_model;
         let platform = WheelPlatform::current();
         let ctx = CommandWheelContext {
             profile: from_core_profile(profile),
@@ -919,18 +1487,21 @@ impl WorkspaceWindow {
                 return true;
             }
             if let Some(num) = ch.to_digit(10).map(|d| d as usize) {
-                let locked = self.command_wheel_state(cx).locked_sector;
-                if let Some(sector) = locked {
+                let active = self.command_wheel_state(cx).active_sector();
+                if let Some(sector) = active {
                     if (1..=5).contains(&num) {
                         return self.activate_wheel_ring2_index(sector, num - 1, window, cx);
                     }
+                    return true;
                 } else if (1..=WheelSector::ALL.len()).contains(&num) {
                     self.lock_wheel_sector(WheelSector::ALL[num - 1], true, cx);
                     return true;
                 }
             }
         }
-        false
+        // Modal Command Wheel captures remaining keystrokes so background workspace shortcuts
+        // (`F1`, `⌘⌥1..7`, `⌘,`) never bleed through while the overlay is open.
+        true
     }
 
     fn lock_wheel_sector(
@@ -1430,6 +2001,8 @@ fn render_command_wheel_overlay(
             * scale;
         let box_w = (76.0 * scale).max(52.0);
         let box_h = (42.0 * scale).max(28.0);
+        let r2_font = px((10.5 * scale).clamp(8.5, 11.0) as f32);
+        let r2_num_font = px((9.0 * scale).clamp(7.5, 9.5) as f32);
         for (idx, (item, (st, en))) in items.iter().zip(slices).enumerate() {
             let (ox, oy) = RadialCommandWheelGeometry::polar_point(r2_mid, (st + en) / 2.0);
             let selected = wheel.hit == WheelHit::Ring2(sec, idx) && item.enabled;
@@ -1450,6 +2023,7 @@ fn render_command_wheel_overlay(
                     .top(px((half + oy - box_h / 2.0) as f32))
                     .w(px(box_w as f32))
                     .h(px(box_h as f32))
+                    .overflow_hidden()
                     .items_center()
                     .justify_center()
                     .gap_0p5()
@@ -1469,7 +2043,7 @@ fn render_command_wheel_overlay(
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(r2_font)
                                     .font_semibold()
                                     .text_color(text_col)
                                     .text_center()
@@ -1479,7 +2053,7 @@ fn render_command_wheel_overlay(
                     .when_some(shortcut_num, |el, num| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(r2_num_font)
                                 .text_color(if selected {
                                     selected_fg.opacity(0.85)
                                 } else {
@@ -1500,6 +2074,8 @@ fn render_command_wheel_overlay(
         * scale;
     let r1_w = (68.0 * scale).max(46.0);
     let r1_h = (36.0 * scale).max(24.0);
+    let r1_font = px((11.0 * scale).clamp(8.5, 11.5) as f32);
+    let r1_key_font = px((9.0 * scale).clamp(7.5, 9.5) as f32);
     let ring1_labels: Vec<AnyElement> = WheelSector::ALL
         .into_iter()
         .map(|sec| {
@@ -1530,6 +2106,7 @@ fn render_command_wheel_overlay(
                 .top(px((half + oy - r1_h / 2.0) as f32))
                 .w(px(r1_w as f32))
                 .h(px(r1_h as f32))
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .child(
@@ -1539,7 +2116,7 @@ fn render_command_wheel_overlay(
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(r1_font)
                                 .font_semibold()
                                 .text_color(text_col)
                                 .child(sec.title()),
@@ -1550,7 +2127,7 @@ fn render_command_wheel_overlay(
                                     .px_1()
                                     .rounded_full()
                                     .bg(dot_col)
-                                    .text_xs()
+                                    .text_size(r1_key_font)
                                     .font_semibold()
                                     .text_color(if selected { primary_col } else { selected_fg })
                                     .child(if badge_count > 9 {
@@ -1567,7 +2144,7 @@ fn render_command_wheel_overlay(
                 .when(wheel.keyboard_driven, |el| {
                     el.child(
                         div()
-                            .text_xs()
+                            .text_size(r1_key_font)
                             .text_color(if selected {
                                 selected_fg.opacity(0.8)
                             } else {
@@ -1582,6 +2159,8 @@ fn render_command_wheel_overlay(
         .collect();
 
     let hub_r = RadialCommandWheelGeometry::HUB_RADIUS * scale;
+    let hub_title_font = px((12.0 * scale).clamp(9.0, 12.0) as f32);
+    let hub_sub_font = px((9.5 * scale).clamp(8.0, 10.0) as f32);
     let hub_dot_col = tint_hsla(wheel.snapshot.hub_tint, cx);
     let hub_el = v_flex()
         .id("wheel-hub")
@@ -1590,6 +2169,8 @@ fn render_command_wheel_overlay(
         .top(px((half - hub_r) as f32))
         .w(px((hub_r * 2.0) as f32))
         .h(px((hub_r * 2.0) as f32))
+        .rounded_full()
+        .overflow_hidden()
         .px_2()
         .items_center()
         .justify_center()
@@ -1606,21 +2187,23 @@ fn render_command_wheel_overlay(
                 .child(
                     div()
                         .id("wheel-hub-title")
-                        .text_xs()
+                        .text_size(hub_title_font)
                         .font_semibold()
                         .text_color(fg_col)
                         .text_center()
-                        .child(hub_title),
+                        .child(hub_title)
+                        .test_support(),
                 ),
         )
         .when(!hub_subtitle.is_empty(), |el| {
             el.child(
                 div()
                     .id("wheel-hub-subtitle")
-                    .text_xs()
+                    .text_size(hub_sub_font)
                     .text_color(muted_col)
                     .text_center()
-                    .child(hub_subtitle),
+                    .child(hub_subtitle)
+                    .test_support(),
             )
         })
         .test_support();
@@ -1685,6 +2268,8 @@ fn render_command_wheel_overlay(
         .child(stage)
         .child(
             div()
+                .max_w_full()
+                .mx_2()
                 .px_2p5()
                 .py_1()
                 .rounded_full()
@@ -1693,6 +2278,7 @@ fn render_command_wheel_overlay(
                 .border_color(border_col)
                 .text_xs()
                 .text_color(muted_col)
+                .text_center()
                 .child("A/L/C/P/W/R · 1–6 · ↑↓←→ · Backspace · Enter · Esc"),
         )
         .test_support()
@@ -1760,6 +2346,149 @@ fn render_quick_bar_overlay(
             .into_any_element()
     };
 
+    let run_view = win.inspect_quick_bar_run(qb.active_run.as_ref());
+    let has_inline_panel = run_view.is_running
+        || run_view.answer_text.is_some()
+        || run_view.error_text.is_some()
+        || run_view.cancelled;
+    let has_draft_content = !qb.model.draft.trim().is_empty()
+        || qb
+            .input
+            .as_ref()
+            .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+
+    let inline_panel: Option<AnyElement> = has_inline_panel.then(|| {
+        let copy_text = run_view.answer_text.clone();
+        v_flex()
+            .id("quick-bar-answer-panel")
+            .w_full()
+            .p_2p5()
+            .gap_1p5()
+            .rounded(px(8.))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(if run_view.error_text.is_some() {
+                cx.theme().warning
+            } else {
+                cx.theme().border
+            })
+            .when_some(run_view.activity_label.clone(), |el, activity| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("quick-bar-activity")
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().primary)
+                                .child(activity)
+                                .test_support(),
+                        )
+                        .child(
+                            Button::new("quick-bar-stop")
+                                .xsmall()
+                                .danger()
+                                .label("Stop")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.cancel_quick_bar_run(cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(run_view.error_text.clone(), |el, err| {
+                el.child(
+                    div()
+                        .id("quick-bar-error")
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(err)
+                        .test_support(),
+                )
+            })
+            .when(run_view.cancelled, |el| {
+                el.child(
+                    div()
+                        .id("quick-bar-cancelled")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Request stopped.")
+                        .test_support(),
+                )
+            })
+            .when_some(run_view.answer_text.clone(), |el, answer| {
+                el.child(
+                    div()
+                        .id("quick-bar-answer-text")
+                        .w_full()
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(answer)
+                        .test_support(),
+                )
+            })
+            .when(run_view.answer_text.is_some(), |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(run_view.footer.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .when_some(copy_text, |row, ans| {
+                                    row.child(
+                                        Button::new("quick-bar-copy-answer")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Copy")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    ans.clone(),
+                                                ));
+                                                ShellOverlayGlobal::mutate(
+                                                    &this.window_id,
+                                                    cx,
+                                                    |st| {
+                                                        st.quick_bar.last_status = Some(
+                                                            "Copied Quick Bar answer.".to_owned(),
+                                                        );
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("quick-bar-save-answer-inbox")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Save Answer to Inbox")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let _ =
+                                                this.save_quick_bar_to_private_inbox(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    });
+
     let card = v_flex()
         .id("quick-bar-surface")
         .w_full()
@@ -1809,6 +2538,7 @@ fn render_quick_bar_overlay(
                 ),
         )
         .child(input_el)
+        .children(inline_panel)
         .when_some(qb.last_status, |el, msg| {
             el.child(
                 div()
@@ -1835,6 +2565,16 @@ fn render_quick_bar_overlay(
                 .child(
                     h_flex()
                         .gap_1p5()
+                        .child(
+                            Button::new("quick-bar-save-inbox")
+                                .xsmall()
+                                .ghost()
+                                .disabled(!has_draft_content)
+                                .label("Save to Inbox")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let _ = this.save_quick_bar_draft_to_private_inbox(window, cx);
+                                })),
+                        )
                         .child(
                             Button::new("quick-bar-open-in-chat")
                                 .xsmall()

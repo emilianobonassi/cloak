@@ -165,7 +165,9 @@ impl WorkspaceWindow {
             self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         }
         self.active_sphere = target;
-        if target == CloakSphere::Local {
+        if target == CloakSphere::Chat {
+            self.mark_chat_sphere_visited(cx);
+        } else if target == CloakSphere::Local {
             self.refresh_preferences_store(cx);
             self.sync_candidate_input(window, cx);
         }
@@ -207,20 +209,16 @@ impl WorkspaceWindow {
     }
 
     /// Dispatches a `cloak://` or `cloak-dev://` deep link via typed `ShellCommand` /
-    /// `CloakDestination` without echoing secrets or writing host files.
+    /// `CloakDestination` without echoing secrets, writing host files, or allowing untrusted URLs
+    /// to mutate security posture / lifecycle state.
     pub fn apply_deep_link(
         &mut self,
         raw_url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Ok(cmd) = ShellCommand::parse_cloak_url(raw_url)
-            && !matches!(cmd, ShellCommand::Navigate(_))
-        {
-            return self.dispatch_shell_command(cmd, window, cx);
-        }
-        let dest = match CloakDestination::parse_cloak_url(raw_url) {
-            Ok(d) => d,
+        let parsed = match ShellCommand::parse_cloak_url(raw_url) {
+            Ok(cmd) => cmd,
             Err(err) => {
                 self.host_readonly.update(cx, |h, cx| {
                     h.last_deep_link = Some(format!("Rejected deep link: {err}"));
@@ -228,6 +226,26 @@ impl WorkspaceWindow {
                 });
                 cx.notify();
                 return false;
+            }
+        };
+        if !parsed.is_allowed_from_deep_link() {
+            self.host_readonly.update(cx, |h, cx| {
+                h.last_deep_link =
+                    Some("Rejected deep link: Privileged shell command blocked from URL.".into());
+                cx.notify();
+            });
+            cx.notify();
+            return false;
+        }
+        let dest = match parsed {
+            ShellCommand::Navigate(d) => d,
+            cmd => {
+                let _ = self.service.handle_deep_link(raw_url);
+                self.host_readonly.update(cx, |h, cx| {
+                    h.last_deep_link = Some(format!("Deep link executed shell command ({cmd:?})"));
+                    cx.notify();
+                });
+                return self.dispatch_shell_command(cmd, window, cx);
             }
         };
         if matches!(dest, CloakDestination::OAuthCallbackRedacted { .. }) {
@@ -255,6 +273,8 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.dismiss_command_wheel(window, cx);
+        self.dismiss_quick_bar(window, cx);
         match &dest {
             CloakDestination::Chat { item_id } => {
                 if let Some(tid) = item_id.as_deref() {
@@ -411,12 +431,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.bind_shell_overlay_window_close(window, cx);
         match cmd {
-            ShellCommand::Navigate(dest) => {
-                self.dismiss_command_wheel(window, cx);
-                self.dismiss_quick_bar(window, cx);
-                self.navigate_destination(dest, window, cx)
-            }
+            ShellCommand::Navigate(dest) => self.navigate_destination(dest, window, cx),
             ShellCommand::ToggleCommandWheel => {
                 self.toggle_command_wheel(window, cx);
                 true
@@ -445,15 +462,39 @@ impl WorkspaceWindow {
                     return false;
                 }
                 let core_profile = to_core_profile(profile);
-                let _ = self
+                if let Err(err) = self
                     .service
-                    .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(core_profile));
+                    .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(core_profile))
+                {
+                    self.record_shell_hud_notice(
+                        "cloak.profile.error",
+                        "privacy",
+                        "Security Profile unchanged",
+                        &format!("Could not update Security Profile: {err}"),
+                        cx,
+                    );
+                    return false;
+                }
+                // `SecurityProfileChanged` hard-locks the session; unconditionally purge all
+                // transient shell overlays (including Quick Bar's sensitive input buffer).
+                self.close_shell_overlays_for_lock(window, cx);
                 self.close_review(window, cx);
                 self.on_settings_hard_lock(cx);
                 self.refresh_all_stores(cx);
                 self.refresh_host_readonly_store(cx);
                 self.clamp_overlays_for_posture(cx);
-                cx.notify();
+                let label = match profile {
+                    ShellSecurityProfile::LocalOnly => "Local only",
+                    ShellSecurityProfile::AnonCloud => "Anon only",
+                    ShellSecurityProfile::PrivateCloud => "All modes",
+                };
+                self.record_shell_hud_notice(
+                    "cloak.profile.changed",
+                    "privacy",
+                    "Security Profile updated",
+                    &format!("Security Profile set to {label}."),
+                    cx,
+                );
                 true
             }
             ShellCommand::TogglePauseApps => {
@@ -469,6 +510,7 @@ impl WorkspaceWindow {
             }
             ShellCommand::CheckUpdates => {
                 self.dismiss_command_wheel(window, cx);
+                self.dismiss_quick_bar(window, cx);
                 self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
                 true
             }
@@ -515,12 +557,29 @@ impl WorkspaceWindow {
         }
         match action {
             TrayMenuAction::TogglePause => {
-                let next = !self.session.read(cx).apps_paused;
+                let current_paused = self
+                    .service
+                    .snapshot()
+                    .map(|s| s.apps_paused)
+                    .unwrap_or_else(|_| self.session.read(cx).apps_paused);
+                let next = !current_paused;
                 let _ = self
                     .service
                     .handle_lifecycle_event(LifecycleEvent::DoorPaused(next));
                 self.refresh_all_stores(cx);
                 self.refresh_host_readonly_store(cx);
+                self.clamp_overlays_for_posture(cx);
+                self.record_shell_hud_notice(
+                    "cloak.door.pause_toggled",
+                    "apps",
+                    if next { "Apps paused" } else { "Apps resumed" },
+                    if next {
+                        "Connected apps paused."
+                    } else {
+                        "Connected apps resumed."
+                    },
+                    cx,
+                );
             }
             TrayMenuAction::LockNow => {
                 let _ = self

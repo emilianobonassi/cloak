@@ -113,9 +113,23 @@ impl ShellCommand {
         }
     }
 
+    /// Returns `true` iff this command is safe to dispatch from an untrusted external `cloak://`
+    /// deep link URL (strictly blocks silent security-posture and lifecycle mutations).
+    pub const fn is_allowed_from_deep_link(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigate(_)
+                | Self::ToggleCommandWheel
+                | Self::ToggleQuickBar
+                | Self::NewLocalChat
+                | Self::NewCloudChat
+                | Self::ScrubClipboard
+        )
+    }
+
     /// Parses a `cloak://` or `cloak-dev://` URL into a typed `ShellCommand`, preserving
     /// non-navigation command routes (`wheel`, `quick-bar`, `scrub-clipboard`) without collapsing
-    /// them into `CloakDestination::Chat`.
+    /// them into `CloakDestination::Chat`, and rejecting privileged policy/lifecycle mutations.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -163,8 +177,16 @@ impl ShellCommand {
                 Some("regents") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
                     WheelSector::Regents,
                 ))),
-                Some(action) => Self::from_wheel_action(action)
-                    .ok_or_else(|| format!("Unsupported command wheel target '{action}'.")),
+                Some(action) => {
+                    let cmd = Self::from_wheel_action(action)
+                        .ok_or_else(|| format!("Unsupported command wheel target '{action}'."))?;
+                    if !cmd.is_allowed_from_deep_link() {
+                        return Err(format!(
+                            "Privileged shell command '{action}' cannot be triggered via deep link."
+                        ));
+                    }
+                    Ok(cmd)
+                }
             },
             "quick-bar" | "quickbar" | "quick_bar" => Ok(Self::ToggleQuickBar),
             "scrub-clipboard" | "scrubclipboard" | "scrub_clipboard" => Ok(Self::ScrubClipboard),
@@ -467,7 +489,8 @@ impl CloakDestination {
             "local_swarm" | "localswarm" => Some(Self::Local {
                 sub: LocalSubRoute::Swarm,
             }),
-            "local_profile" | "localprofile" | "local_ai_profile" => Some(Self::Local {
+            "local_profile" | "localprofile" | "local_ai_profile" | "localaiprofile"
+            | "local-ai-profile" => Some(Self::Local {
                 sub: LocalSubRoute::AiProfile,
             }),
             "local_secrets" | "localsecrets" => Some(Self::Local {
@@ -536,13 +559,19 @@ impl CloakDestination {
                     .strip_prefix("workapp:")
                     .or_else(|| norm.strip_prefix("work_app:"))
                 {
-                    return WorkSubRoute::from_alias(slug).map(Self::work);
+                    let trimmed = slug.trim();
+                    let alias = if trimmed == "arkhai scm" {
+                        "arkhai"
+                    } else {
+                        trimmed
+                    };
+                    return WorkSubRoute::from_alias(alias).map(Self::work);
                 }
                 if let Some(slug) = norm
                     .strip_prefix("regentsapp:")
                     .or_else(|| norm.strip_prefix("regents_app:"))
                 {
-                    return RegentsSubRoute::from_alias(slug).map(Self::regents);
+                    return RegentsSubRoute::from_alias(slug.trim()).map(Self::regents);
                 }
                 None
             }
@@ -2049,6 +2078,9 @@ impl RadialCommandWheelGeometry {
     }
 
     pub fn ring2_slice_index(degrees: f64, sector: WheelSector, count: usize) -> usize {
+        if !degrees.is_finite() {
+            return 0;
+        }
         let n = count.max(1);
         let span = Self::ring2_span_degrees(n);
         let half = span / 2.0;
@@ -2122,6 +2154,9 @@ impl RadialCommandWheelGeometry {
     }
 
     pub fn sector_for_degrees(deg: f64) -> WheelSector {
+        if !deg.is_finite() {
+            return WheelSector::Ask;
+        }
         let n = Self::norm_deg(deg);
         if (-120.0..-60.0).contains(&n) {
             WheelSector::Ask
@@ -2555,6 +2590,12 @@ mod tests {
             ))
         );
         assert_eq!(
+            ShellCommand::from_wheel_action("localAiProfile"),
+            Some(ShellCommand::Navigate(CloakDestination::Local {
+                sub: LocalSubRoute::AiProfile
+            }))
+        );
+        assert_eq!(
             ShellCommand::parse_cloak_url("cloak://wheel/quickBar").unwrap(),
             ShellCommand::ToggleQuickBar
         );
@@ -2562,6 +2603,11 @@ mod tests {
             ShellCommand::parse_cloak_url("cloak://wheel").unwrap(),
             ShellCommand::ToggleCommandWheel
         );
+        assert!(ShellCommand::parse_cloak_url("cloak://wheel/allModes").is_err());
+        assert!(ShellCommand::parse_cloak_url("cloak://wheel/localOnly").is_err());
+        assert!(ShellCommand::parse_cloak_url("cloak://wheel/pauseApps").is_err());
+        assert!(ShellCommand::parse_cloak_url("cloak://wheel/lockNow").is_err());
+        assert!(ShellCommand::parse_cloak_url("cloak://wheel/quit").is_err());
     }
 
     #[test]

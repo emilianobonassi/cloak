@@ -586,14 +586,17 @@ impl WorkspaceWindow {
             },
         });
         let wheel_platform = WheelPlatform::current();
+        let pinned_sphere_apps = self.command_wheel_state(cx).pinned_sphere_apps;
+        let local_ready = !self.service.workspace_agent_snapshot().missing_local_model;
         let wheel_ctx = CommandWheelContext {
             profile: from_core_profile(sess.security_profile),
             offline_session_enforced: sess.offline_session_enforced,
-            local_ready: true,
+            local_ready,
             connected_apps_count: if break_mode == BreakUiMode::One { 1 } else { 3 },
             apps_paused: sess.apps_paused,
             pending_proposals_count: pending_proposals,
             platform: wheel_platform,
+            pinned_sphere_apps,
             darkbloom_available: wheel_platform == WheelPlatform::MacOs,
             ..CommandWheelContext::default()
         }
