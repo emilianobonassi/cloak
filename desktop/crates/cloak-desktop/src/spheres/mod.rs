@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod chat;
 pub mod cloud;
+pub mod help;
 pub mod local;
 pub mod private_funds;
 pub mod regents;

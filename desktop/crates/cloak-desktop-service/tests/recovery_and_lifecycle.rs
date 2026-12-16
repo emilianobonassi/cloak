@@ -1305,6 +1305,108 @@ fn wp0c_tokio_smol_runtime_bridge_and_production_open_without_fixtures() {
     assert_eq!(received.len(), 4);
 }
 
+#[test]
+fn offline_guide_52_pages_search_links_and_damaged_fallbacks() {
+    use cloak_desktop_service::{GuideLinkTarget, OfflineGuideCatalog, RECOVERY_GUIDE_KEY};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    let guide = OfflineGuideCatalog::bundled();
+    assert!(!guide.degraded_manifest);
+    assert!(!guide.degraded_index);
+    assert_eq!(guide.pages.len(), 52);
+    for page in &guide.pages {
+        let md = guide
+            .page_markdown(&page.key)
+            .expect("bundled page markdown present");
+        assert!(!md.is_empty());
+        assert!(!md.contains("{{"));
+        assert!(!md.to_ascii_lowercase().contains("fail-closed"));
+    }
+
+    // All 5 required PRD §12.2 offline queries resolve in well under 150ms!
+    let t0 = Instant::now();
+    for (q, expected) in [
+        (
+            "turn off cloud",
+            &["cloak/desktop-workflow", "cloak/settings/security"][..],
+        ),
+        ("my changes disappeared", &["cloak/desktop-workflow"][..]),
+        ("Linux checks unavailable", &["cloak/desktop-workflow"][..]),
+        (
+            "delete a conversation",
+            &["cloak/desktop-workflow", "cloak/chat"][..],
+        ),
+        ("where did my files go?", &["cloak/desktop-workflow"][..]),
+    ] {
+        let hits = guide.search(q);
+        assert!(
+            hits.first()
+                .is_some_and(|h| expected.contains(&h.key.as_str())),
+            "query '{q}' top hit {:?} not in {expected:?}",
+            hits.first().map(|h| &h.key)
+        );
+    }
+    assert!(t0.elapsed().as_millis() < 150);
+
+    // Safe link resolution: internal, settings deep link, Strict Offline copy-only, blocked scheme.
+    assert!(matches!(
+        guide.resolve_link("/docs/cloak/settings/security", true),
+        GuideLinkTarget::InternalPage { key, .. } if key == "cloak/settings/security"
+    ));
+    assert!(matches!(
+        guide.resolve_link("cloak://settings/preferences", true),
+        GuideLinkTarget::AppRoute { url } if url == "cloak://settings/preferences"
+    ));
+    assert!(matches!(
+        guide.resolve_link("https://example.org", true),
+        GuideLinkTarget::ExternalCopyOnly { .. }
+    ));
+    assert!(matches!(
+        guide.resolve_link("https://example.org", false),
+        GuideLinkTarget::ExternalConfirm { .. }
+    ));
+    assert!(matches!(
+        guide.resolve_link("javascript:alert(1)", false),
+        GuideLinkTarget::Blocked { .. }
+    ));
+
+    // Damaged search index degrades gracefully while keeping all 52 pages browsable!
+    let mut dummy_bodies = BTreeMap::new();
+    for p in &guide.pages {
+        if let Some(md) = guide.page_markdown(&p.key) {
+            dummy_bodies.insert(p.key.clone(), md.to_owned());
+        }
+    }
+    let manifest_raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/offline/manifest.json"),
+    )
+    .unwrap();
+    let degraded_idx = OfflineGuideCatalog::from_json_and_pages(
+        &manifest_raw,
+        "{corrupt index json",
+        dummy_bodies,
+    );
+    assert!(!degraded_idx.degraded_manifest);
+    assert!(degraded_idx.degraded_index);
+    assert_eq!(degraded_idx.pages.len(), 52);
+    assert!(!degraded_idx.search("Security").is_empty());
+
+    // Damaged manifest falls back cleanly to compiled-in recovery guide!
+    let degraded_manifest =
+        OfflineGuideCatalog::from_json_and_pages("{corrupt manifest", "", BTreeMap::new());
+    assert!(degraded_manifest.degraded_manifest);
+    assert_eq!(degraded_manifest.pages.len(), 1);
+    assert_eq!(degraded_manifest.pages[0].key, RECOVERY_GUIDE_KEY);
+    assert!(
+        degraded_manifest
+            .page_markdown(RECOVERY_GUIDE_KEY)
+            .unwrap()
+            .contains("Local only")
+    );
+}
+
 fn list_tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {

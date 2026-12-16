@@ -13,6 +13,7 @@ pub mod domains;
 pub mod fake_worker;
 pub mod host_readonly;
 pub mod ledger;
+pub mod offline_docs;
 pub mod preferences;
 pub mod runtime_bridge;
 pub mod service;
@@ -28,6 +29,10 @@ pub use host_readonly::{
     parse_deep_link_with_oauth_params, sample_process_memory_mib,
 };
 pub use ledger::{AttemptRecord, HostLedger, LedgerError, ProposalRecord, ServiceMeta};
+pub use offline_docs::{
+    GuideHeading, GuideLinkTarget, GuidePageMeta, GuideSearchHit, OfflineGuideCatalog,
+    RECOVERY_GUIDE_KEY,
+};
 pub use preferences::{
     JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_DEFAULT_REPLY, JUNIPER_PLAIN_LANGUAGE_REPLY,
     JUNIPER_REVOKED_NOTICE, JuniperAgentRun, JuniperProjectFixture,

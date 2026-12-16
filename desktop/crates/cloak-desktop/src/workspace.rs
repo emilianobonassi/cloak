@@ -9,7 +9,8 @@ use crate::state::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    DesktopService, EventSubscriber, LifecycleEvent, ServiceEventKind, SingleInstanceLock,
+    DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
+    SingleInstanceLock,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{PrivacyBadgeTone, privacy_pill};
@@ -43,8 +44,15 @@ pub struct WorkspaceWindow {
     pub(crate) chat_input: Entity<InputState>,
     pub(crate) amount_input: Entity<InputState>,
     pub(crate) candidate_input: Entity<InputState>,
+    pub(crate) help_search_input: Entity<InputState>,
     pub(crate) active_candidate_id: Option<uuid::Uuid>,
     pub(crate) instance_lock: Option<Arc<SingleInstanceLock>>,
+    pub(crate) help_open: bool,
+    pub(crate) help_catalog: OfflineGuideCatalog,
+    pub(crate) help_active_key: String,
+    pub(crate) help_back_stack: Vec<String>,
+    pub(crate) help_forward_stack: Vec<String>,
+    pub(crate) help_link_notice: Option<String>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
@@ -110,6 +118,14 @@ impl WorkspaceWindow {
             }
             st
         });
+        let help_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search Cloak Guide offline..."));
+        let help_catalog = OfflineGuideCatalog::bundled();
+        let help_active_key = help_catalog
+            .pages
+            .first()
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| "cloak".into());
 
         let amount_sub = cx.subscribe_in(
             &amount_input,
@@ -179,8 +195,15 @@ impl WorkspaceWindow {
             chat_input,
             amount_input,
             candidate_input,
+            help_search_input,
             active_candidate_id,
             instance_lock,
+            help_open: false,
+            help_catalog,
+            help_active_key,
+            help_back_stack: Vec::new(),
+            help_forward_stack: Vec::new(),
+            help_link_notice: None,
             subscriber,
             first_frame_probe,
             frame_count: 0,
@@ -425,17 +448,33 @@ impl WorkspaceWindow {
                 btn
             }))
             .child(
-                div()
+                v_flex()
                     .mt_auto()
                     .pt_2()
+                    .gap_1()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Epoch {} · Gen {} · Rev {}",
-                        sess.policy_epoch, sess.service_generation, sess.accounting_revision
-                    )),
+                    .child(
+                        Button::new("sidebar-open-help")
+                            .xsmall()
+                            .w_full()
+                            .ghost()
+                            .label("Help · Cloak Guide (F1)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_help_guide(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Epoch {} · Gen {} · Rev {}",
+                                sess.policy_epoch,
+                                sess.service_generation,
+                                sess.accounting_revision
+                            )),
+                    ),
             )
     }
 
@@ -530,6 +569,18 @@ impl Render for WorkspaceWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "f1" {
+                    if this.help_open {
+                        this.close_help_guide(window, cx);
+                    } else {
+                        this.open_help_guide(None, window, cx);
+                    }
+                    return;
+                }
+                if ev.keystroke.key == "escape" && this.help_open {
+                    this.close_help_guide(window, cx);
+                    return;
+                }
                 if ev.keystroke.key == "escape" && this.active_review.is_some() {
                     this.close_review(window, cx);
                     return;
@@ -543,22 +594,30 @@ impl Render for WorkspaceWindow {
                         .min_w_0()
                         .h_full()
                         .child(self.render_top_status_strip(cx))
-                        .child(div().flex_1().overflow_hidden().map(
-                            |el| match self.active_sphere {
-                                CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
-                                CloakSphere::Local => {
-                                    el.child(self.render_local_sphere_with_tabs(cx))
+                        .child(div().flex_1().overflow_hidden().map(|el| {
+                            if self.help_open {
+                                el.child(self.render_help_guide_surface(cx))
+                            } else {
+                                match self.active_sphere {
+                                    CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
+                                    CloakSphere::Local => {
+                                        el.child(self.render_local_sphere_with_tabs(cx))
+                                    }
+                                    CloakSphere::Cloud => el.child(self.render_cloud_sphere(cx)),
+                                    CloakSphere::Apps => el.child(self.render_apps_and_review(cx)),
+                                    CloakSphere::PrivateFunds => {
+                                        el.child(self.render_private_funds_sphere(cx))
+                                    }
+                                    CloakSphere::Work => el.child(self.render_work_sphere(cx)),
+                                    CloakSphere::Regents => {
+                                        el.child(self.render_regents_sphere(cx))
+                                    }
+                                    CloakSphere::Settings => {
+                                        el.child(self.render_settings_sphere(cx))
+                                    }
                                 }
-                                CloakSphere::Cloud => el.child(self.render_cloud_sphere(cx)),
-                                CloakSphere::Apps => el.child(self.render_apps_and_review(cx)),
-                                CloakSphere::PrivateFunds => {
-                                    el.child(self.render_private_funds_sphere(cx))
-                                }
-                                CloakSphere::Work => el.child(self.render_work_sphere(cx)),
-                                CloakSphere::Regents => el.child(self.render_regents_sphere(cx)),
-                                CloakSphere::Settings => el.child(self.render_settings_sphere(cx)),
-                            },
-                        )),
+                            }
+                        })),
                 ),
             )
     }

@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "18dbb34e6d10ffab37d1343450ea697f9e386a47",
-  "totalOutcomes": 1129,
+  "lastCollectedCommit": "16e6656895739cf0e67776fa5c6ef824b7bf29d0",
+  "totalOutcomes": 1130,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -816,6 +816,29 @@
       "line": 302,
       "origin": "seed-0.11.4",
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "docs.cloak/desktop-workflow",
+      "category": "docs",
+      "source": "docs",
+      "line": 1,
+      "origin": "live-16e665689",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
           "status": "unverified",

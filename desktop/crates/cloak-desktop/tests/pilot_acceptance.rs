@@ -694,3 +694,62 @@ fn change_d_deeplinks_models_packs_tray_actions_and_offline_update_gate(cx: &mut
         LocalSubTab::ModelsAndPacks
     );
 }
+
+#[gpui_kit::test]
+fn offline_help_guide_f1_search_navigation_and_settings_deep_link(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let profile_before = svc.snapshot().unwrap().security_profile;
+
+    // 1. Open bundled offline Cloak Guide via sidebar button and search "turn off cloud".
+    vcx.update(|window, cx| {
+        window.click("sidebar-open-help", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).is_help_open());
+        assert!(window.find("help-search-input").visible());
+        assert!(window.find("help-close").visible());
+        view.update(cx, |v, cx| {
+            v.set_help_search_query("turn off cloud", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("help-page-cloak-desktop-workflow", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_help_key().to_owned()),
+        "cloak/desktop-workflow"
+    );
+
+    // 2. Back/Forward history works cleanly inside the offline reader.
+    vcx.update(|window, cx| {
+        window.click("help-back", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_help_key().to_owned()),
+        "cloak"
+    );
+    vcx.update(|window, cx| {
+        window.click("help-forward", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_help_key().to_owned()),
+        "cloak/desktop-workflow"
+    );
+
+    // 3. Clicking a settings deep link navigates to Settings WITHOUT changing security policy!
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_help_link_click("cloak://settings/preferences", window, cx);
+        });
+        window.render_frame(cx);
+    });
+    assert!(!vcx.read(|cx| view.read(cx).is_help_open()));
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_sphere()),
+        CloakSphere::Settings
+    );
+    assert_eq!(svc.snapshot().unwrap().security_profile, profile_before);
+}

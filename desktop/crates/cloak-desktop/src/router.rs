@@ -29,6 +29,7 @@ impl WorkspaceWindow {
             self.refresh_all_stores(cx);
         }
         self.active_sphere = target;
+        self.help_open = false;
         if target == CloakSphere::Local {
             self.refresh_preferences_store(cx);
             self.sync_candidate_input(window, cx);
