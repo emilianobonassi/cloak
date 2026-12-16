@@ -183,6 +183,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "visa-cli-work"
+    },
+    {
+      "domainId": "gnosis_vpn",
+      "prefixes": ["cloak_gnosis_vpn_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "gnosis-vpn-private-rail"
     }
   ]
 }

@@ -13,6 +13,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case tacit = "Tacit"
     case seal = "SEAL (Sepolia)"
     case zama = "Zama"
+    case gnosisVpn = "Gnosis VPN"
 
     static let defaultRail: Self = .overview
     var id: Self { self }
@@ -31,6 +32,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .tacit: "tacit"
         case .seal: "seal"
         case .zama: "zama"
+        case .gnosisVpn: "gnosisVpn"
         }
     }
 
@@ -45,6 +47,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .tacit: "private.tacit"
         case .seal: "private.seal"
         case .zama: "private.zama"
+        case .gnosisVpn: "private.gnosisVpn"
         }
     }
 }
@@ -135,6 +138,18 @@ enum PrivateFundsLifecycle {
             },
             stopForQuit: {
                 SealSession.ifInitialized?.teardownVolatileState()
+            }
+        ))
+        coordinator.registerAdapter(.init(
+            id: "gnosisVpn",
+            deactivate: { reason in
+                GnosisVpnSession.ifInitialized?.deactivate(reason: reason)
+            },
+            profileChanged: { reason in
+                GnosisVpnSession.ifInitialized?.profileChanged(reason: reason)
+            },
+            stopForQuit: {
+                GnosisVpnSession.ifInitialized?.stopForQuit()
             }
         ))
         return coordinator

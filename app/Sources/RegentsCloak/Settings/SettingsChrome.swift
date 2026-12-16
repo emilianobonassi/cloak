@@ -277,6 +277,15 @@ enum SettingsSearchIndex {
                 keywords: ["aztec", "zkmoney", "zk.money", "oxide", "private", "bn254", "ultrahonk", "shielded", "testnet", "sandbox"]
             )
         )
+        privateFunds.append(
+            .init(
+                id: "priv.gnosisVpn",
+                title: "Gnosis VPN (HOPR Mixnet)",
+                subtitle: "Machine-wide HOPR mixnet VPN with SHA-256 pinning and Gnosis Safe funding readiness",
+                destination: .privateFunds(.gnosisVpn),
+                keywords: ["gnosis", "vpn", "hopr", "mixnet", "safe", "wxhopr", "xdai", "wireguard", "tunnel"]
+            )
+        )
         let local: [SettingsSearchEntry] = [
             .init(
                 id: "local.swarm",

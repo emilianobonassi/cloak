@@ -99,6 +99,15 @@ struct ShieldedWalletView: View {
             SealWorkspaceView()
         case .zama:
             ZamaWorkspaceView()
+        case .gnosisVpn:
+            GnosisVpnWorkspaceView(
+                isVisible: rail == .gnosisVpn,
+                onOpenSafeVault: {
+                    requestedEVMTab = .walletAndNodes
+                    rail = .privacyPools
+                },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
         }
     }
 
@@ -166,10 +175,12 @@ private struct PrivateRailIcon: View {
         case .tacit: .tacit
         case .seal: .seal
         case .zama: nil
+        case .gnosisVpn: nil
         }
     }
     private var fallbackSymbol: String {
         if rail == .zama { return "lock.doc" }
+        if rail == .gnosisVpn { return "network.badge.shield.half.filled" }
         if rail == .pqaiEthereum { return "atom" }
         return "square.grid.2x2"
     }
@@ -203,6 +214,7 @@ struct PrivateFundsSidebar: View {
                 sidebarButton(.seal)
                 sidebarButton(.aztec)
                 sidebarButton(.zama)
+                sidebarButton(.gnosisVpn)
             }
             .padding(10)
         }
@@ -328,6 +340,13 @@ struct PrivateFundsOverviewView: View {
                 badgeColor: .purple,
                 subtitle: "Native zk.money handles & paylinks, Oxide enclave verification, and sandboxed Aztec v6 private notes over Tor.",
                 websiteURL: URL(string: "https://wallet.zk.money")
+            ),
+            PrivateRailCatalogItem(
+                rail: .gnosisVpn,
+                badge: "HOPR Mixnet · Machine Tunnel",
+                badgeColor: .teal,
+                subtitle: "Decentralized HOPR mixnet VPN with verified SHA-256 pinning, Safe funding readiness, and Tor separation.",
+                websiteURL: URL(string: "https://genesis.vpn.gnosis.eth.limo/")
             ),
         ]
         return items

@@ -69,6 +69,7 @@ mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; m
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
 mod visa;
+mod gnosis_vpn;
 
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use chrono::Utc;
@@ -1761,6 +1762,7 @@ async fn teardown_offline_or_local(
         c.force_local_only().await;
         return runtime.snapshot();
     }
+    gnosis_vpn::spawn_teardown_for_posture(runtime.data_dir.clone(), "offline_or_local");
     if cancel_imports {
         if let Some(i) = app.try_state::<websites::ActiveImport>() {
             i.cancel_all();
@@ -5867,6 +5869,7 @@ pub fn run() {
             agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             visa::visa_action, visa::visa_stop, visa::open_visa_url,
+            gnosis_vpn::gnosis_vpn_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

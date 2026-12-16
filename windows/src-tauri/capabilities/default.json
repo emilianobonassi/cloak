@@ -86,6 +86,9 @@
         { "url": "https://app.visacli.sh/docs/client-integrations" },
         { "url": "https://app.visacli.sh/agents" },
         { "url": "https://app.visacli.sh/wallet" },
+        { "url": "https://genesis.vpn.gnosis.eth.limo/" },
+        { "url": "https://github.com/gnosis/gnosis_vpn/releases/latest" },
+        { "url": "https://github.com/gnosis/gnosis_vpn-client" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

@@ -13,7 +13,13 @@ import { AnonFundsTermsGateCard, AnonFundsTermsModal } from "../components/Terms
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { cloakIpc } from "../lib/ipc";
 import { moveRovingFocus } from "../lib/navigation";
-import { formatMicroUsd, type AppStateSnapshot, type CloakBaseWalletDto, type SecretBackingDto } from "../types/cloak";
+import {
+  formatMicroUsd,
+  type AppStateSnapshot,
+  type CloakBaseWalletDto,
+  type SecretBackingDto,
+  type SecurityProfile,
+} from "../types/cloak";
 import type {
   ActivityHistoryResponseDto, Bn254AdvisoryDto, NotesAndUtxosResponseDto, PoolStatsResponseDto,
   ShieldedActionKind, ShieldedActivityEntryDto, ShieldedWalletNetwork, ShieldedWalletStatusDto,
@@ -38,6 +44,7 @@ const ShieldedVaultAuditPanel = lazy(() => import("../components/ShieldedVaultAu
 const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHardwareCustodyCard").then((m) => ({ default: m.ShieldedHardwareCustodyCard })));
 const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
+const GnosisVpnView = lazy(() => import("./GnosisVpnView").then((m) => ({ default: m.GnosisVpnView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -50,7 +57,11 @@ const SUB_TABS: Array<{ id: SubTab; label: string; icon: typeof ShieldCheck }> =
 const PPV2_CHAINS = new Set<number>([1, 8453, 11155111]);
 const ACTIVITY_FILTERS = [{ value: "all" as const, label: "All" }, { value: "deposit" as const, label: "Shielded" }, { value: "send" as const, label: "Private sends" }, { value: "withdraw" as const, label: "Unshielded" }];
 const ENTRY_STATUS: Record<string, string> = { poi_standby: "Pending check", confirmed: "Confirmed", pending: "Pending", failed: "Failed" };
-const RAIL_OPTIONS = [{ value: "evm" as const, label: "EVM Shielded" }, { value: "zcash" as const, label: "Zcash (ZEC)" }];
+const RAIL_OPTIONS = [
+  { value: "evm" as const, label: "EVM Shielded" },
+  { value: "zcash" as const, label: "Zcash (ZEC)" },
+  { value: "gnosisVpn" as const, label: "Gnosis VPN" },
+];
 
 function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onForget, onError, onAnnounce }: {
   modal: "import" | "forget" | "export"; vaultName: string; dev: string; entries: ShieldedActivityEntryDto[];
@@ -101,15 +112,28 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash";
+type FundsRail = "evm" | "zcash" | "gnosisVpn";
 
-export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
+export function ShieldedWalletView({
+  rail,
+  onSelectRail,
+  termsAccepted,
+  onStateUpdated,
+  isVisible = true,
+  securityProfile = "localOnly",
+  offlineSessionEnforced = false,
+  ...wallet
+}: WalletProps & {
   rail: FundsRail | null;
   onSelectRail: (rail: FundsRail) => void;
   termsAccepted: boolean;
   onStateUpdated: (next: AppStateSnapshot) => void;
+  isVisible?: boolean;
+  securityProfile?: SecurityProfile;
+  offlineSessionEnforced?: boolean;
 }) {
   const { platform, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce } = wallet;
+  const [requestedEvmSubTab, setRequestedEvmSubTab] = useState<SubTab | null>(null);
   if (!termsAccepted) return (
     <div className="mx-auto max-w-[880px] space-y-5 pb-16">
       <header className="space-y-1"><div className="flex flex-wrap items-center gap-2"><h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1><StatusPill tone="amber">Beta</StatusPill></div><p className="text-[12.5px] text-sec" title="RAILGUN v2 and Privacy Pools v2">Self-custodial private balances over Tor.</p></header>
@@ -140,26 +164,72 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
               <span className="text-[14px] font-semibold">Zcash (ZEC)</span>
               <span className="text-[12px] text-sec">Shielded ZEC on the Zcash testnet</span>
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectRail("gnosisVpn")}
+              className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+            >
+              <Shield aria-hidden="true" className="h-5 w-5 shrink-0 text-ink" />
+              <span className="text-[14px] font-semibold">Gnosis VPN</span>
+              <span className="text-[12px] text-sec">HOPR mixnet VPN with SHA-256 pinning and Safe readiness</span>
+            </button>
           </div>
         </div>
       )}
-      {rail === "evm" && <EvmWalletView {...wallet} />}
+      {rail === "evm" && (
+        <EvmWalletView
+          {...wallet}
+          initialSubTab={requestedEvmSubTab}
+          onConsumedInitialSubTab={() => setRequestedEvmSubTab(null)}
+        />
+      )}
       {rail === "zcash" && (
         <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>
           <ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} />
+        </Suspense>
+      )}
+      {rail === "gnosisVpn" && (
+        <Suspense fallback={<p role="status">Loading Gnosis VPN…</p>}>
+          <GnosisVpnView
+            isVisible={isVisible && rail === "gnosisVpn"}
+            securityProfile={securityProfile}
+            offlineSessionEnforced={offlineSessionEnforced}
+            onOpenSafeVault={() => {
+              setRequestedEvmSubTab("signerDeFi");
+              onSelectRail("evm");
+            }}
+            onOpenGeneral={onOpenGeneral}
+            onAnnounce={onAnnounce}
+          />
         </Suspense>
       )}
     </div>
   );
 }
 
-function EvmWalletView({ platform, secretBacking, termsAcceptedAt, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce: announce }: WalletProps) {
+function EvmWalletView({
+  platform,
+  secretBacking,
+  termsAcceptedAt,
+  onOpenPrivateCloud,
+  onStartTor,
+  onOpenGeneral,
+  onAnnounce: announce,
+  initialSubTab,
+  onConsumedInitialSubTab,
+}: WalletProps & { initialSubTab?: SubTab | null; onConsumedInitialSubTab?: () => void }) {
   const statusSeq = useSeqGuard();
   const { active, onAnnounce } = useActiveScope(announce, statusSeq);
   const [status, setStatus] = useState<ShieldedWalletStatusDto | null>(null);
   const [phase2, setPhase2] = useState<{ pool: PoolStatsResponseDto | null; notes: NotesAndUtxosResponseDto | null; activity: ActivityHistoryResponseDto | null; chains: SupportedChainsResponseDto | null }>({ pool: null, notes: null, activity: null, chains: null });
   const [stealth, setStealth] = useState<StealthAddressInfoDto | null>(null), [advisory, setAdvisory] = useState<Bn254AdvisoryDto | null>(null), [advisoryOpen, setAdvisoryOpen] = useState(false), [proverOpen, setProverOpen] = useState(false);
-  const [subTab, setSubTab] = useState<SubTab>("overview");
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab ?? "overview");
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+      onConsumedInitialSubTab?.();
+    }
+  }, [initialSubTab, onConsumedInitialSubTab]);
   const [syncing, setSyncing] = useState(false), [syncSeq, setSyncSeq] = useState(0);
   const [syncProg, setSyncProg] = useState<{ block: number; target: number } | null>(null), [artifactProg, setArtifactProg] = useState<{ circuit: string; done: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null), [notesOpen, setNotesOpen] = useState(false), [modal, setModal] = useState<ActiveModal>(null);

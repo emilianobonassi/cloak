@@ -32,6 +32,9 @@ pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
     "agent_patch_apply",
     "cloak_visa_propose_submission",
     "visa.submit_free",
+    "cloak_gnosis_vpn_propose_switch",
+    "gnosis_vpn.start_worker",
+    "gnosis_vpn.connect",
 ];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.
