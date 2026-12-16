@@ -1109,9 +1109,7 @@ impl WorkspaceAgentState {
             }
         }
 
-        let initial_save = read_persisted_save_chat_history(&workspace_root)
-            .or_else(|| gate_store.legacy_chat_saving())
-            .unwrap_or(false);
+        let initial_save = read_persisted_save_chat_history(&workspace_root).unwrap_or(false);
 
         let active_id = if let Some(first) = threads.first() {
             first.id.clone()

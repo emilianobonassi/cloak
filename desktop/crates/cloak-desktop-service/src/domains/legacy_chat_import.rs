@@ -354,8 +354,9 @@ impl DesktopService {
     /// Repeat/resume safety:
     /// - Only inserts live threads for sessions newly `Inserted` into `HostGateStore`; NEVER
     ///   clobbers an existing live thread, draft, rename, or native GPUI turns.
-    /// - Only applies legacy `chat_saving` preference on first-time import; NEVER resets a live
-    ///   GPUI preference on repeat/resume imports.
+    /// - Never mutates the live `save_history_enabled` default for future chats (single source of
+    ///   truth is `settings-prefs.json`, defaulting to Off); imported transcripts remain saved
+    ///   individually in `HostGateStore` while legacy preference is only recorded in metadata.
     pub fn import_legacy_chat_history(
         &self,
         source: &LegacyChatSource,
@@ -366,15 +367,8 @@ impl DesktopService {
             let mut g = self.inner.lock().expect("service lock");
             let ws_root = g.workspace_agent.workspace_root.clone();
             let snapshots = batch.snapshots.clone();
-            let (report, inserted_ids, applied_saving) =
+            let (report, inserted_ids, _applied_saving) =
                 commit_batch_to_gate_store(batch, &mut g.workspace_agent.gate_store)?;
-
-            if applied_saving
-                && let Some(pref) = report.chat_saving_preference
-                && (!pref || g.workspace_agent.save_history_enabled)
-            {
-                g.workspace_agent.save_history_enabled = pref;
-            }
 
             let mut max_msg_id = g.workspace_agent.next_msg_id;
             let mut added_any_live = false;
@@ -408,7 +402,7 @@ impl DesktopService {
                 added_any_live = true;
             }
             g.workspace_agent.next_msg_id = max_msg_id;
-            if added_any_live || applied_saving {
+            if added_any_live {
                 broadcast_workspace_update(&mut g, None);
             }
             (ws_root, report)
