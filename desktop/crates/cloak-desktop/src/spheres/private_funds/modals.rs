@@ -5,28 +5,72 @@ use std::sync::Arc;
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
-    AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateFundsRailId,
-    evaluate_safe_zodiac_policy,
+    AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
+    PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
 };
+#[cfg(any(test, feature = "fixture-pilot"))]
+use cloak_ui_kit::act_btn;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, action_group, banner, btn, col, end_truncate, grouped_rows,
-    human_plural, kv_sub, labeled_checkbox, list_or_notice, middle_truncate, modal_frame, pick,
-    section_kv, section_sub, status_pill, virtual_list_frame, vlist_row, wrap_bar,
+    Btn, NoticeTone, action_group, banner, btn, col, end_truncate, grouped_rows, human_plural,
+    kv_sub, labeled_checkbox, list_or_notice, middle_truncate, modal_frame, pick, section_kv,
+    section_sub, status_pill, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use wallet_clear_sign_core::parse_eip55_or_hex_address;
 
 use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
 use super::models::{allowances_for_mode, hardware_devices_for_mode, privacy_audit_rows};
+use super::rail_panels::ppv2_chain_meta;
 use super::shell::pf_row;
 use super::state::{
     ActivePrivateModal, AllowanceItem, LocalDryRunRecord, MoneriumEnvChoice, PrivateFundsUiState,
-    StagedConfirmEffect, ensure_window_inputs,
+    StagedConfirmEffect, ensure_window_inputs, parse_nonzero_evm_addr,
 };
+
+struct ClearSignGuard {
+    posture: PrivateFundsPostureDecision,
+    posture_blocked: bool,
+    stale: bool,
+    zama_revoked: bool,
+}
+
+fn eval_clear_sign_guard(
+    svc: &cloak_desktop_service::DesktopService,
+    st: &PrivateFundsUiState,
+    plan: &PrivateClearSignPlan,
+    live_gen: u64,
+    live_epoch: u64,
+) -> ClearSignGuard {
+    let posture =
+        svc.evaluate_rail_posture(plan.rail, plan.is_mainnet, st.monerium_prod_opted_in, true);
+    let zama_revoked = plan.rail == PrivateFundsRailId::Zama && st.zama_wrapper_revoked;
+    let posture_blocked = zama_revoked
+        || if plan.rail == PrivateFundsRailId::PqaiEthereum {
+            posture.requires_hard_teardown
+        } else {
+            !posture.network_allowed || !posture.writes_allowed
+        };
+    let env_drifted = (plan.rail == PrivateFundsRailId::Monerium
+        && ((st.monerium_env == MoneriumEnvChoice::Production) != plan.is_mainnet))
+        || (plan.rail == PrivateFundsRailId::PrivacyPoolsV2
+            && ppv2_chain_meta(st.ppv2_chain).0 != plan.chain_id);
+    let stale = st.clear_sign_mutated_banner.is_some()
+        || plan.revision != st.clear_sign_revision
+        || plan.service_generation != live_gen
+        || plan.policy_epoch != live_epoch
+        || env_drifted;
+    ClearSignGuard {
+        posture,
+        posture_blocked,
+        stale,
+        zama_revoked,
+    }
+}
 
 impl WorkspaceWindow {
     pub(super) fn render_active_private_modal(
@@ -96,9 +140,13 @@ impl WorkspaceWindow {
                     .required_acks
                     .iter()
                     .all(|(id, _)| st.clear_sign_acks.contains(id));
-                let stale = st.clear_sign_mutated_banner.is_some()
-                    || plan.service_generation != st.last_service_generation
-                    || plan.policy_epoch != st.last_policy_epoch;
+                let g = eval_clear_sign_guard(
+                    &self.service,
+                    st,
+                    plan,
+                    st.last_service_generation,
+                    st.last_policy_epoch,
+                );
                 let mut rows = vec![
                     kv_sub(
                         "Rail & Chain",
@@ -147,11 +195,61 @@ impl WorkspaceWindow {
                         cx,
                     ));
                 }
-                let can_confirm =
-                    all_acks && !stale && !offline_or_local && !st.clear_sign_dry_run_confirmed;
+                let can_confirm = all_acks
+                    && !g.stale
+                    && !offline_or_local
+                    && !g.posture_blocked
+                    && !st.clear_sign_dry_run_confirmed;
+                let confirm_btn = btn(
+                    "pf-cs-confirm-plan",
+                    pick(
+                        st.clear_sign_dry_run_confirmed,
+                        "Dry-Run Recorded",
+                        "Verify Plan & Record Dry-Run",
+                    ),
+                    Btn::Primary,
+                    !can_confirm,
+                    cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
+                )
+                .small();
+                let mut actions = wrap_bar();
+                #[cfg(any(test, feature = "fixture-pilot"))]
+                {
+                    actions = actions.justify_between().child(act_btn(
+                        "pf-cs-sim-mutation",
+                        "Simulate Revision Mutation",
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.pf_update(cx, |s| {
+                                s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
+                                let rev = s.clear_sign_revision;
+                                s.invalidate_clear_sign(&format!(
+                                    "Mutated to rev {rev}; all checkboxes cleared."
+                                ));
+                            });
+                        }),
+                    ));
+                }
+                #[cfg(not(any(test, feature = "fixture-pilot")))]
+                {
+                    actions = actions.justify_end();
+                }
+                actions = actions.child(confirm_btn);
                 col()
                     .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
                         el.child(banner(NoticeTone::ErrorRed, "Plan mutated — acks cleared", msg, cx))
+                    })
+                    .when(g.posture_blocked && !g.stale, |el| {
+                        let (head, det) = if g.zama_revoked {
+                            (
+                                "Zama wrapper revoked — action blocked".to_owned(),
+                                "Revoked wrapper contracts are blocked even with a staged plan."
+                                    .to_owned(),
+                            )
+                        } else {
+                            (g.posture.headline.clone(), g.posture.detail.clone())
+                        };
+                        el.child(banner(NoticeTone::SecurityOrange, head, det, cx))
                     })
                     .when(plan.is_mainnet, |el| {
                         el.child(banner(
@@ -174,7 +272,7 @@ impl WorkspaceWindow {
                             format!("pf-cs-ack-{id}"),
                             lbl.clone(),
                             st.clear_sign_acks.contains(id),
-                            stale || st.clear_sign_dry_run_confirmed,
+                            g.stale || g.posture_blocked || st.clear_sign_dry_run_confirmed,
                             cx.listener(move |this, checked, _, cx| {
                                 let (id_c, c) = (aid.clone(), *checked);
                                 this.pf_update(cx, |s| {
@@ -195,38 +293,7 @@ impl WorkspaceWindow {
                             cx,
                         ))
                     })
-                    .child(
-                        wrap_bar()
-                            .justify_between()
-                            .child(act_btn(
-                                "pf-cs-sim-mutation",
-                                "Simulate Revision Mutation",
-                                Btn::Ghost,
-                                cx.listener(|this, _, _, cx| {
-                                    this.pf_update(cx, |s| {
-                                        s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
-                                        let rev = s.clear_sign_revision;
-                                        s.invalidate_clear_sign(&format!(
-                                            "Mutated to rev {rev}; all checkboxes cleared."
-                                        ));
-                                    });
-                                }),
-                            ))
-                            .child(
-                                btn(
-                                    "pf-cs-confirm-plan",
-                                    pick(
-                                        st.clear_sign_dry_run_confirmed,
-                                        "Dry-Run Recorded",
-                                        "Verify Plan & Record Dry-Run",
-                                    ),
-                                    Btn::Primary,
-                                    !can_confirm,
-                                    cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
-                                )
-                                .small(),
-                            ),
-                    )
+                    .child(actions)
                     .into_any_element()
             }
         };
@@ -240,8 +307,16 @@ impl WorkspaceWindow {
     }
 
     fn confirm_staged_clear_sign(&mut self, cx: &mut Context<Self>) {
-        let live = self.session.read(cx).clone();
         let svc = self.service.clone();
+        let snap = match svc.snapshot() {
+            Ok(s) => s,
+            Err(err) => {
+                self.pf_update(cx, |s| {
+                    s.set_error(format!("Cannot verify live session posture: {err}"));
+                });
+                return;
+            }
+        };
         self.pf_update(cx, |s| {
             let Some(p) = s.clear_sign_plan.clone() else {
                 return;
@@ -254,70 +329,37 @@ impl WorkspaceWindow {
             {
                 return;
             }
-            let live_posture =
-                svc.evaluate_rail_posture(p.rail, p.is_mainnet, s.monerium_prod_opted_in, true);
-            let env_drifted = p.rail == PrivateFundsRailId::Monerium
-                && ((s.monerium_env == MoneriumEnvChoice::Production) != p.is_mainnet);
-            let posture_blocked = if p.rail == PrivateFundsRailId::PqaiEthereum {
-                live_posture.requires_hard_teardown
-            } else {
-                !live_posture.network_allowed || !live_posture.writes_allowed
-            };
-            let drifted = live.locked
-                || live.offline_session_enforced
-                || live.security_profile == SecurityProfile::LocalOnly
-                || live.service_generation != p.service_generation
-                || live.policy_epoch != p.policy_epoch
-                || env_drifted
-                || posture_blocked;
+            let g = eval_clear_sign_guard(&svc, s, &p, snap.service_generation, snap.policy_epoch);
+            let drifted = snap.locked
+                || snap.offline_session_enforced
+                || snap.security_profile == SecurityProfile::LocalOnly
+                || g.stale
+                || g.posture_blocked;
             if drifted {
                 s.clear_sign_acks.clear();
                 s.clear_sign_dry_run_confirmed = false;
                 s.staged_effect = None;
-                s.clear_sign_mutated_banner = Some(if posture_blocked {
-                    live_posture.detail
+                s.clear_sign_mutated_banner = Some(if g.zama_revoked {
+                    "Zama wrapper revoked before confirm; acknowledgments cleared.".into()
+                } else if g.posture_blocked {
+                    g.posture.detail
                 } else {
-                    "Session, environment, or policy changed before confirm; acks cleared.".into()
+                    "Session, revision, environment, or policy changed before confirm; acks cleared."
+                        .into()
                 });
                 return;
             }
             if let Some((rev, eff)) = s.staged_effect.clone()
                 && rev == p.revision
             {
-                match eff {
-                    StagedConfirmEffect::MoneriumOrder {
-                        idem,
-                        cents,
-                        is_prod,
-                        ..
-                    } => {
-                        if let Err(err) = s
-                            .active_monerium_ledger_mut(is_prod)
-                            .check_and_reserve(&idem, cents)
-                        {
-                            s.error_banner = Some(err);
-                            return;
-                        }
-                    }
-                    StagedConfirmEffect::AllowanceRevoke { allowance_id } => {
-                        if let Some(item) = s.allowances.iter_mut().find(|a| a.id == allowance_id) {
-                            item.state = AllowanceBadgeState::RevokePending;
-                            item.amount_display =
-                                format!("0 {} (revoke staged)", item.token_symbol);
-                        }
-                    }
-                    StagedConfirmEffect::ZamaFinalizeUnwrap => {
-                        s.zama_interrupted_reconcile_count = 0;
-                        s.zama_unwrap_ready_to_finish = false;
-                    }
-                    StagedConfirmEffect::ZamaSetAclGrant { active } => {
-                        s.zama_auditor_grant_active = active;
-                    }
-                    StagedConfirmEffect::GnosisConnect { dest, connect_gen } => {
-                        s.gnosis_selected_dest = dest;
-                        s.gnosis_connected = true;
-                        s.gnosis_connecting_gen = Some(connect_gen);
-                    }
+                let StagedConfirmEffect::MoneriumOrder {
+                    idem,
+                    cents,
+                    is_prod,
+                } = eff;
+                if let Err(err) = s.monerium_ledger_for(is_prod).check_would_fit(&idem, cents) {
+                    s.set_error(err);
+                    return;
                 }
                 s.staged_effect = None;
             }
@@ -337,7 +379,7 @@ impl WorkspaceWindow {
             );
             s.dry_run_records.truncate(64);
             s.clear_sign_dry_run_confirmed = true;
-            s.status_banner = Some("Clear-Sign dry-run recorded (not broadcast).".into());
+            s.set_status("Clear-Sign dry-run recorded (not broadcast).");
         });
     }
 
@@ -585,11 +627,23 @@ impl WorkspaceWindow {
     ) {
         let win_id = self.window_id.clone();
         ensure_window_inputs(window, cx, &win_id);
-        let sp = item
-            .spender_address
-            .trim()
-            .trim_start_matches("0x")
-            .to_ascii_lowercase();
+        let Ok(sp_bytes) = parse_eip55_or_hex_address(&item.spender_address) else {
+            self.pf_update(cx, |s| {
+                s.set_error("Invalid spender address for allowance revoke.");
+            });
+            return;
+        };
+        if sp_bytes == [0u8; 20] {
+            self.pf_update(cx, |s| s.set_error("Zero spender address is blocked."));
+            return;
+        }
+        let Ok(token_addr) = parse_nonzero_evm_addr(&item.token_address) else {
+            self.pf_update(cx, |s| {
+                s.set_error("Invalid or zero token address for allowance revoke.");
+            });
+            return;
+        };
+        let sp: String = sp_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let mut spec = RailClearSignSpec::simple(
             PrivateFundsRailId::NativeSignerDefi,
             "evm.allowance.revoke",
@@ -598,24 +652,14 @@ impl WorkspaceWindow {
                 item.token_symbol, item.spender_label
             ),
             (1, true),
-            &item.token_address,
+            token_addr,
             format!("0 {} (Revoke)", item.token_symbol),
             "Sets ERC-20 allowance strictly to 0 over Tor.",
         );
         spec.production_opted_in = true;
-        spec.calldata_hex = if sp.len() == 40 {
-            format!("0x095ea7b3{sp:0>64}{:0>64}", "0")
-        } else {
-            "0x095ea7b3".into()
-        };
+        spec.calldata_hex = format!("0x095ea7b3{sp:0>64}{:0>64}", "0");
         spec.token = Some((item.token_symbol.clone(), item.token_decimals));
         spec.requested_micro_usd = Some(0);
-        self.stage_rail_clear_sign(
-            spec,
-            Some(StagedConfirmEffect::AllowanceRevoke {
-                allowance_id: item.id.clone(),
-            }),
-            cx,
-        );
+        self.stage_rail_clear_sign(spec, None, cx);
     }
 }
