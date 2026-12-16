@@ -21,7 +21,24 @@ pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &[
     "cloak_pack_get",
     "cloak_pack_list_handoffs",
 ];
-pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &["cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_search_playbooks", "cloak_tm_notify_match"];
+pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &[
+    "cloak_tm_status",
+    "cloak_tm_list_tasks",
+    "cloak_tm_get_task",
+    "cloak_tm_list_submissions",
+    "cloak_tm_list_ops",
+    "cloak_tm_get_op",
+    "cloak_tm_action_queue",
+    "cloak_tm_poll_events",
+    "cloak_tm_search_playbooks",
+    "cloak_tm_notify_match",
+    "cloak_tm_entry_check",
+    "cloak_tm_requester_stats",
+    "cloak_tm_agent_profile",
+    "cloak_tm_list_bids",
+    "cloak_tm_list_pitches",
+    "cloak_tm_my_work",
+];
 pub const REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS: &[&str] = &["cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_reconcile_op", "cloak_tm_record_dead_end"];
 pub const REMOTE_MCP_SCIENCE_READ_TOOLS: &[&str] = &[
     "cloak_bio_search_research",

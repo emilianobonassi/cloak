@@ -306,7 +306,13 @@ impl DoorState {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn try_lock_inner(&self) -> Result<std::sync::MutexGuard<'_, DoorInner>, DoorFailure> {
-        self.inner.lock().map_err(|_| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "door_state_poisoned", "Cloak Incognito internal state is corrupted; request blocked."))
+        self.inner.lock().map_err(|_| {
+            DoorFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "door_state_poisoned",
+                "Cloak Incognito internal state is corrupted; blocking requests until Cloak restarts.",
+            )
+        })
     }
     /// Watches `connected-apps.json` on disk so keys registered by `cloak agents wire` work live (CRS-15).
     pub fn with_apps_path(self, path: PathBuf) -> Self {
@@ -631,7 +637,10 @@ fn effective_model(
             format!("Selected local model '{asked}' is unavailable. Choose an installed model in Local Models."),
         ));
     }
-    // SM-03 & Watchdog Caveat #1: Never silently substitute a missing pinned/asked model on Pearl.
+    let is_economy_alias = cloak_core::is_economy_auto_model(asked);
+    let is_virtual_alias = is_economy_alias || matches!(asked, "cloak-local" | "cloak-auto");
+    // SM-03 & Watchdog Caveat #1: Never silently substitute a missing concrete model on Pearl;
+    // only allow explicit `cloak-auto-economy` virtual escalation when Pearl is the chosen tier.
     if route == DoorRoute::Pearl {
         if let Some(f) = forced {
             return if listed(&f) {
@@ -641,6 +650,9 @@ fn effective_model(
             };
         }
         if listed(&asked) { return Ok(asked.into()); }
+        if is_economy_alias && let Some(p) = preferred.filter(listed).or_else(|| ordered.first().map(String::as_str)) {
+            return Ok(p.into());
+        }
         return Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pearl does not list model '{asked}'. Refresh GET /models and select an available model explicitly.")));
     }
     if let Some(f) = forced {
@@ -663,7 +675,9 @@ fn effective_model(
         | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala => {
             pick.ok_or_else(|| miss(unavailable_code(route), &format!("{} lists no models right now.", route.provider_name())))
         }
-        DoorRoute::Tempo | DoorRoute::Zkapi if anthropic => pick.ok_or_else(|| DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", "The provider lists no models right now.")),
+        DoorRoute::Tempo | DoorRoute::Zkapi if anthropic || is_virtual_alias => pick.ok_or_else(|| {
+            DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", "The provider lists no models right now.")
+        }),
         DoorRoute::Tempo | DoorRoute::Zkapi => Err(DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", format!("The provider has no model {asked}."))),
         DoorRoute::Pearl => Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pearl does not list model '{asked}'."))),
     }
@@ -1505,20 +1519,46 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let mut economy_decision: Option<cloak_core::EconomyRouteDecision> = None;
     if requests_economy {
         let hdr_tid = header_str(&headers, "x-cloak-task-id").filter(|s| !s.is_empty());
-        let tm_dir_opt = state.context_backend.get().map(|b| b.taskmarket_data_dir());
-        let margin_ok = match (hdr_tid, tm_dir_opt.as_deref()) {
-            (Some(tid), Some(dir)) => cloak_core::check_task_margin_budget(dir, tid, 1).is_none_or(|c| c.allowed),
-            _ => true,
-        };
+        let tm_dir = state.taskmarket_data_dir();
+        let margin_check = hdr_tid.and_then(|tid| cloak_core::check_task_margin_budget(&tm_dir, tid, 1));
+        let margin_ok = margin_check.as_ref().is_none_or(|c| c.allowed);
         let prior_failures = header_str(&headers, "x-cloak-retry-count").or_else(|| header_str(&headers, "x-cloak-local-retry"))
             .and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let has_cloud = admitted.candidates.iter().any(|r| r.is_cloud());
         let local_list = state.models(DoorRoute::Local).await.ok();
         let local_ok = local_list.as_deref().and_then(ordered_ids).is_some_and(|o| !o.is_empty());
+        if !margin_ok && !local_ok {
+            let reason = margin_check.and_then(|c| c.reason).unwrap_or_else(|| {
+                "Taskmarket worker margin cap reached and no local model is ready. \
+                 Load a local model ($0) or raise workerMarginCapBps."
+                    .into()
+            });
+            let err = DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", reason);
+            log_door_failure(
+                &state, &admitted, admitted.primary, Some(requested_model), endpoint, "blocked",
+                &err, 0, Vec::new(), err.message.clone(), started,
+            );
+            return err.into_http_response(anthropic);
+        }
+        let (local_ctx, local_vision, local_tools) = local_list
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.get("data").and_then(Value::as_array).and_then(|a| a.first()).cloned())
+            .map(|first| {
+                let ctx = first
+                    .get("context_length")
+                    .or_else(|| first.get("ctx_size"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u32::MAX as u64) as u32);
+                let vis = first.get("supports_vision").or_else(|| first.get("vision")).and_then(Value::as_bool).unwrap_or(true);
+                let tls = first.get("supports_tools").or_else(|| first.get("tools")).and_then(Value::as_bool).unwrap_or(true);
+                (ctx, vis, tls)
+            })
+            .unwrap_or((None, true, true));
         let econ_in = cloak_core::extract_economy_route_input(
             &openai_bytes, cfg.effective_security_profile(), cfg.offline_session_enforced,
             state.app_local_only(admitted.id), local_ok, has_cloud,
-            None, true, true, prior_failures, margin_ok,
+            local_ctx, local_vision, local_tools, prior_failures, margin_ok,
         );
         let dec = cloak_core::classify_economy_turn(&econ_in);
         if dec.prefer_local_first {
@@ -1700,8 +1740,13 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let mut held_micro_usd_est: u64 = 50_000;
     let mut open_hold: Option<OpenHold> = None;
     let mut perm_hold: Option<OpenPermissionHold> = None;
-    let reject_before_send = |reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>, err: DoorFailure, note: Option<String>| {
-        finalize_unsettled_holds(&state, reservation_id, perm_hold, true, false, false);
+    let mut margin_hold: Option<OpenTaskMarginHold> = None;
+    let reject_before_send = |reservation_id: Option<Uuid>,
+                              perm_hold: &mut Option<OpenPermissionHold>,
+                              margin_hold: &mut Option<OpenTaskMarginHold>,
+                              err: DoorFailure,
+                              note: Option<String>| {
+        finalize_unsettled_holds(&state, reservation_id, perm_hold, margin_hold, true, false, false);
         let summary = note.unwrap_or_else(|| err.message.clone());
         log_door_failure(&state, &admitted, route, Some(model_label.clone()), endpoint, "blocked", &err, masked_count, Vec::new(), summary, started);
         err.into_http_response(anthropic)
@@ -1712,19 +1757,38 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         && let Ok(req_val) = serde_json::from_slice::<Value>(&outbound_bytes)
         && let Err(e) = cloak_core::validate_pearl_request_capabilities(rec, &req_val)
     {
-        return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), e.to_string()), None);
+        return reject_before_send(
+            None, &mut perm_hold, &mut margin_hold,
+            DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, e.code(), e.to_string()),
+            None,
+        );
     }
     if route.uses_spend_ledger() {
         let perm_rem = admitted.app_id().and_then(|id| state.context_backend.get().and_then(|b| b.active_inference_budget_remaining_micro_usd(id)));
         if perm_rem == Some(0) {
-            return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This app's temporary permission inference budget has been exhausted."), None);
+            return reject_before_send(
+                None, &mut perm_hold, &mut margin_hold,
+                DoorFailure::new(
+                    StatusCode::FORBIDDEN,
+                    "permission_budget_exhausted",
+                    "This app's temporary permission inference budget has been exhausted.",
+                ),
+                None,
+            );
         }
         let task_margin_rem = match (header_task_id.as_deref(), tm_data_dir.as_deref()) {
             (Some(tid), Some(dir)) => cloak_core::check_task_margin_budget(dir, tid, 1).map(|c| (c.allowed, c.remaining_micro_usd, c.reason)),
             _ => None,
         };
         if let Some((false, _, reason)) = task_margin_rem {
-            return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", reason.unwrap_or_else(|| "Taskmarket worker margin cap reached; switch to Local AI ($0).".into())), None);
+            let msg = reason.unwrap_or_else(|| {
+                "Taskmarket worker margin cap reached; switch to Local AI ($0).".into()
+            });
+            return reject_before_send(
+                None, &mut perm_hold, &mut margin_hold,
+                DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", msg),
+                None,
+            );
         }
         let (decision, held_micro_usd) = {
             let mut g = match state.try_lock_inner() { Ok(g) => g, Err(e) => return e.into_http_response(anthropic) };
@@ -1757,14 +1821,31 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             let (capped, hold) = hold::plan(outbound_bytes, pricing, cap);
             if perm_rem.is_some_and(|rem| hold > rem) {
                 drop(g);
-                return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", "This request exceeds the remaining temporary permission inference budget."), None);
+                return reject_before_send(
+                    None, &mut perm_hold, &mut margin_hold,
+                    DoorFailure::new(
+                        StatusCode::FORBIDDEN,
+                        "permission_budget_exhausted",
+                        "This request exceeds the remaining temporary permission inference budget.",
+                    ),
+                    None,
+                );
             }
             if let (Some(tid), Some(dir)) = (header_task_id.as_deref(), tm_data_dir.as_deref())
-                && let Some(chk) = cloak_core::check_task_margin_budget(dir, tid, hold)
-                && !chk.allowed
+                && let Some(chk) = cloak_core::reserve_task_margin_budget(dir, tid, hold)
             {
-                drop(g);
-                return reject_before_send(None, &mut perm_hold, DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", chk.reason.unwrap_or_else(|| "Taskmarket worker margin cap exceeded.".into())), None);
+                if !chk.allowed {
+                    drop(g);
+                    let msg = chk
+                        .reason
+                        .unwrap_or_else(|| "Taskmarket worker margin cap exceeded.".into());
+                    return reject_before_send(
+                        None, &mut perm_hold, &mut margin_hold,
+                        DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "task_margin_budget_exhausted", msg),
+                        None,
+                    );
+                }
+                margin_hold = Some(OpenTaskMarginHold { dir: dir.to_path_buf(), task_id: tid.to_string(), held: hold, active: true });
             }
             outbound_bytes = capped;
             let was_rewritten = route.rewords() && reworded > 0;
@@ -1795,30 +1876,60 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                         }
                         Ok(None) => {}
                         Err(msg) => {
-                            return reject_before_send(Some(id), &mut perm_hold, DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", msg), None);
+                            return reject_before_send(
+                                Some(id), &mut perm_hold, &mut margin_hold,
+                                DoorFailure::new(StatusCode::FORBIDDEN, "permission_budget_exhausted", msg),
+                                None,
+                            );
                         }
                     }
                 }
                 reservation_id = Some(id);
                 open_hold = Some(OpenHold { state: state.clone(), id });
             }
-            SpendDecision::IdempotentReplay { .. } => return DoorFailure::new(StatusCode::CONFLICT, "duplicate_request", "This payment authorization was already settled.").into_http_response(anthropic),
+            SpendDecision::IdempotentReplay { .. } => {
+                if let Some(mh) = margin_hold.as_mut() { mh.release(); }
+                return DoorFailure::new(
+                    StatusCode::CONFLICT,
+                    "duplicate_request",
+                    "This payment authorization was already settled.",
+                )
+                .into_http_response(anthropic);
+            }
             SpendDecision::Rejected(rej) => {
                 let code = rej.door_error_code();
                 let err = DoorFailure::new(StatusCode::from_u16(rej.door_http_status()).unwrap_or(StatusCode::PAYMENT_REQUIRED), code, rej.to_string());
-                return reject_before_send(None, &mut perm_hold, err, Some(format!("SpendGuard rejected request ({code}).")));
+                return reject_before_send(
+                    None, &mut perm_hold, &mut margin_hold,
+                    err, Some(format!("SpendGuard rejected request ({code}).")),
+                );
             }
         }
     }
     // Re-check live effective SecurityProfile right before send for ALL callers (including guest agents).
     if let Some(refusal) = state.config().effective_security_profile().route_refusal(route) {
-        return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::security_profile_blocked(refusal), None);
+        return reject_before_send(
+            reservation_id,
+            &mut perm_hold,
+            &mut margin_hold,
+            DoorFailure::security_profile_blocked(refusal),
+            None,
+        );
     }
     if !admitted.agent && let Some(err) = state.refusal_before_send(admitted.id, route) {
-        return reject_before_send(reservation_id, &mut perm_hold, err, None);
+        return reject_before_send(reservation_id, &mut perm_hold, &mut margin_hold, err, None);
     }
     if route == DoorRoute::OrbioIncognito && streaming {
-        return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported", "Orbio Incognito does not support streaming (`stream: true`). Select Orbio Gateway explicitly for streaming."), None);
+        return reject_before_send(
+            reservation_id, &mut perm_hold, &mut margin_hold,
+            DoorFailure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "capability_unsupported",
+                "Orbio Incognito does not support streaming (`stream: true`). \
+                 Select Orbio Gateway explicitly for streaming.",
+            ),
+            None,
+        );
     }
     let pearl_data_dir = (route == DoorRoute::Pearl).then(|| state.taskmarket_data_dir());
     let mut pearl_guard = if let Some(ref pdir) = pearl_data_dir {
@@ -1828,7 +1939,12 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 return reject_before_send(
                     reservation_id,
                     &mut perm_hold,
-                    DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::PAYMENT_REQUIRED), e.code(), e.to_string()),
+                    &mut margin_hold,
+                    DoorFailure::new(
+                        StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::PAYMENT_REQUIRED),
+                        e.code(),
+                        e.to_string(),
+                    ),
                     None,
                 );
             }
@@ -1847,9 +1963,18 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             Ok(rx) => rx,
             Err(err) => {
                 if let Some(ref pdir) = pearl_data_dir {
-                    settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false, hold::nothing_charged(&err), &format!("Door Pearl stream error ({}): {}", err.code, err.message));
+                    settle_pearl_door_guard(
+                        &mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false,
+                        hold::nothing_charged(&err),
+                        &format!("Door Pearl stream error ({}): {}", err.code, err.message),
+                    );
                 }
-                return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await;
+                return handle_upstream_failure(
+                    &state, &admitted, route, &model, model_label, endpoint, &session_key,
+                    reservation_id, &mut perm_hold, &mut margin_hold, masked_count, started,
+                    anthropic, err,
+                )
+                .await;
             }
         };
         let (tx, body_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(32);
@@ -1858,6 +1983,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             let _hold = open_hold;
             let mut ph = perm_hold;
             let mut pguard = pearl_guard;
+            let mut mh = margin_hold;
             let (mut settled, mut saw_output, mut uncharged_err, mut client_disconnected) = (false, false, false, false);
             let (mut p_host, mut p_req_id, mut p_usage): (Option<String>, Option<String>, Option<cloak_core::NormalizedTokenUsage>) = (None, None, None);
             while let Some(ev) = {
@@ -1894,10 +2020,15 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                             hold::charge_detailed(&synth, pricing, route)
                         };
                         p_cost = match outcome {
-                            hold::ChargeOutcome::Reported { compute_micro_usd, .. } | hold::ChargeOutcome::Estimated { compute_micro_usd } if compute_micro_usd > 0 => Some(compute_micro_usd),
+                            hold::ChargeOutcome::Reported { compute_micro_usd, .. }
+                            | hold::ChargeOutcome::Estimated { compute_micro_usd }
+                                if compute_micro_usd > 0 => Some(compute_micro_usd),
                             _ => None,
                         };
-                        settle_charge_outcome(&st, res_id, outcome, &mut ph, None, header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
+                        settle_charge_outcome(
+                            &st, res_id, outcome, &mut ph, &mut mh, None,
+                            header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name,
+                        );
                     }
                     if let Some(ref pdir) = pearl_data_dir {
                         settle_pearl_door_guard(&mut pguard, pdir, &m_id, p_host.as_deref(), p_req_id.as_deref(), p_usage.as_ref(), p_cost, "completed", false, false, false, &format!("Connected App ({}) streamed via Pearl", admitted.name));
@@ -1914,10 +2045,21 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 }
             }
             if !settled {
-                finalize_unsettled_holds(&st, reservation_id, &mut ph, uncharged_err, true, true);
+                finalize_unsettled_holds(&st, reservation_id, &mut ph, &mut mh, uncharged_err, true, true);
                 if let Some(ref pdir) = pearl_data_dir {
-                    let p_status = if client_disconnected { "client_stopped" } else if saw_output { "partial_stream" } else { "failed" };
-                    settle_pearl_door_guard(&mut pguard, pdir, &m_id, p_host.as_deref(), p_req_id.as_deref(), p_usage.as_ref(), None, p_status, saw_output && !client_disconnected, client_disconnected, uncharged_err, &format!("Connected App ({}) Pearl stream {p_status}", admitted.name));
+                    let p_status = if client_disconnected {
+                        "client_stopped"
+                    } else if saw_output {
+                        "partial_stream"
+                    } else {
+                        "failed"
+                    };
+                    settle_pearl_door_guard(
+                        &mut pguard, pdir, &m_id, p_host.as_deref(), p_req_id.as_deref(),
+                        p_usage.as_ref(), None, p_status, saw_output && !client_disconnected,
+                        client_disconnected, uncharged_err,
+                        &format!("Connected App ({}) Pearl stream {p_status}", admitted.name),
+                    );
                 }
                 // SM-02: Always record an ActivityEntryDto on non-completed streams (client stop / partial stream).
                 let (stage, err_code, summary) = if client_disconnected {
@@ -1947,9 +2089,18 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             Ok(b) => b,
             Err(err) => {
                 if let Some(ref pdir) = pearl_data_dir {
-                    settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false, hold::nothing_charged(&err), &format!("Door Pearl error ({}): {}", err.code, err.message));
+                    settle_pearl_door_guard(
+                        &mut pearl_guard, pdir, &model, None, None, None, None, "failed", false, false,
+                        hold::nothing_charged(&err),
+                        &format!("Door Pearl error ({}): {}", err.code, err.message),
+                    );
                 }
-                return handle_upstream_failure(&state, &admitted, route, &model, model_label, endpoint, &session_key, reservation_id, &mut perm_hold, masked_count, started, anthropic, err).await;
+                return handle_upstream_failure(
+                    &state, &admitted, route, &model, model_label, endpoint, &session_key,
+                    reservation_id, &mut perm_hold, &mut margin_hold, masked_count, started,
+                    anthropic, err,
+                )
+                .await;
             }
         };
         let mut out = if route == DoorRoute::Local && !strict_project_agent && !declared_tools.is_empty() {
@@ -1991,7 +2142,11 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 _ => None,
             });
             if let Some((res_id, outcome)) = settlement {
-                settle_charge_outcome(&state, res_id, outcome, &mut perm_hold, admitted.app_id(), header_task_id.as_deref(), tm_data_dir.as_deref(), &admitted.name);
+                settle_charge_outcome(
+                    &state, res_id, outcome, &mut perm_hold, &mut margin_hold,
+                    admitted.app_id(), header_task_id.as_deref(), tm_data_dir.as_deref(),
+                    &admitted.name,
+                );
             }
             if let Some(ref pdir) = pearl_data_dir {
                 settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, parsed_usage.as_ref(), p_cost, "completed", false, false, false, &format!("Connected App ({}) completed via Pearl", admitted.name));
@@ -2010,9 +2165,16 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             resp
         }
         Err(err) => {
-            finalize_unsettled_holds(&state, settlement.map(|(id, _)| id), &mut perm_hold, false, false, false);
+            finalize_unsettled_holds(
+                &state, settlement.map(|(id, _)| id), &mut perm_hold, &mut margin_hold,
+                false, false, false,
+            );
             if let Some(ref pdir) = pearl_data_dir {
-                settle_pearl_door_guard(&mut pearl_guard, pdir, &model, None, None, parsed_usage.as_ref(), None, "failed", false, false, false, &format!("Connected App ({}) Pearl response error: {}", admitted.name, err.message));
+                settle_pearl_door_guard(
+                    &mut pearl_guard, pdir, &model, None, None, parsed_usage.as_ref(), None,
+                    "failed", false, false, false,
+                    &format!("Connected App ({}) Pearl response error: {}", admitted.name, err.message),
+                );
             }
             log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), err.message.clone(), started);
             err.into_http_response(anthropic)
@@ -2041,7 +2203,12 @@ fn settle_pearl_door_guard(
         return;
     }
     let st = cloak_core::load_pearl_state(data_dir);
-    let fallback_host = st.profile.resolved_base_url().ok().and_then(|u| reqwest::Url::parse(&u).ok().and_then(|p| p.host_str().map(str::to_string))).unwrap_or_else(|| "inference.pearlresearch.ai".into());
+    let fallback_host = st
+        .profile
+        .resolved_base_url()
+        .ok()
+        .and_then(|u| reqwest::Url::parse(&u).ok().and_then(|p| p.host_str().map(str::to_string)))
+        .unwrap_or_else(|| "inference.pearlresearch.ai".into());
     let endpoint_host = served_host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback_host.as_str());
     let receipt = cloak_core::PearlUsageReceipt::new_redacted(
         &st.profile,
@@ -2053,9 +2220,43 @@ fn settle_pearl_door_guard(
     let _ = active.settle_with_receipt(receipt);
 }
 
+struct OpenTaskMarginHold {
+    dir: PathBuf,
+    task_id: String,
+    held: u64,
+    active: bool,
+}
+impl OpenTaskMarginHold {
+    fn settle(&mut self, actual_spent: u64, app_name: &str) {
+        if self.active {
+            self.active = false;
+            cloak_core::settle_task_margin_reservation(&self.dir, &self.task_id, self.held, actual_spent, Some(app_name));
+        }
+    }
+    fn charge_ambiguous(&mut self) {
+        if self.active {
+            self.active = false;
+            cloak_core::settle_task_margin_reservation(&self.dir, &self.task_id, self.held, self.held, None);
+        }
+    }
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            cloak_core::settle_task_margin_reservation(&self.dir, &self.task_id, self.held, 0, None);
+        }
+    }
+}
+impl Drop for OpenTaskMarginHold {
+    fn drop(&mut self) {
+        if self.active {
+            cloak_core::settle_task_margin_reservation(&self.dir, &self.task_id, self.held, 0, None);
+        }
+    }
+}
+
 fn finalize_unsettled_holds(
     state: &DoorState, reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>,
-    release: bool, failed: bool, unknown_source: bool,
+    margin_hold: &mut Option<OpenTaskMarginHold>, release: bool, failed: bool, unknown_source: bool,
 ) {
     if let Some(res_id) = reservation_id {
         let mut g = state.lock_inner();
@@ -2065,6 +2266,9 @@ fn finalize_unsettled_holds(
     }
     if let Some(ph) = perm_hold.as_mut() {
         if release { ph.release(); } else { ph.charge_ambiguous(); }
+    }
+    if let Some(mh) = margin_hold.as_mut() {
+        if release { mh.release(); } else { mh.charge_ambiguous(); }
     }
 }
 
@@ -2097,9 +2301,9 @@ fn translate_legacy_completions_response(completion: &[u8], requested_model: &st
 async fn handle_upstream_failure(
     state: &DoorState, admitted: &AdmittedApp, route: DoorRoute, model: &str, model_label: String, endpoint: &str,
     session_key: &SessionKey, reservation_id: Option<Uuid>, perm_hold: &mut Option<OpenPermissionHold>,
-    masked_count: usize, started: Instant, anthropic: bool, err: DoorFailure,
+    margin_hold: &mut Option<OpenTaskMarginHold>, masked_count: usize, started: Instant, anthropic: bool, err: DoorFailure,
 ) -> Response {
-    finalize_unsettled_holds(state, reservation_id, perm_hold, hold::nothing_charged(&err), true, false);
+    finalize_unsettled_holds(state, reservation_id, perm_hold, margin_hold, hold::nothing_charged(&err), true, false);
     state.record_outcome(route, Some(model), Some(err.code), is_accepted_paid_work_uncertain(err.code, reservation_id.is_some()));
     log_door_failure(state, admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), format!("Upstream error ({}).", err.code), started);
     if leaves_tor_circuit_in_doubt(err.code) { state.rotate_identity(session_key).await; }
@@ -2108,8 +2312,10 @@ async fn handle_upstream_failure(
 
 #[allow(clippy::too_many_arguments)]
 fn settle_charge_outcome(
-    state: &DoorState, res_id: Uuid, outcome: hold::ChargeOutcome, perm_hold: &mut Option<OpenPermissionHold>,
-    fallback_app_id: Option<Uuid>, header_task_id: Option<&str>, tm_data_dir: Option<&Path>, app_name: &str,
+    state: &DoorState, res_id: Uuid, outcome: hold::ChargeOutcome,
+    perm_hold: &mut Option<OpenPermissionHold>, margin_hold: &mut Option<OpenTaskMarginHold>,
+    fallback_app_id: Option<Uuid>, header_task_id: Option<&str>, tm_data_dir: Option<&Path>,
+    app_name: &str,
 ) {
     let mut is_unknown = false;
     let settled = {
@@ -2135,7 +2341,9 @@ fn settle_charge_outcome(
     } else if settled > 0 && let (Some(app_id), Some(b)) = (fallback_app_id, state.context_backend.get()) {
         b.record_inference_spend(app_id, settled);
     }
-    if settled > 0 && let (Some(tid), Some(dir)) = (header_task_id, tm_data_dir) {
+    if let Some(mh) = margin_hold.as_mut() {
+        if is_unknown { mh.charge_ambiguous(); } else { mh.settle(settled, app_name); }
+    } else if settled > 0 && let (Some(tid), Some(dir)) = (header_task_id, tm_data_dir) {
         cloak_core::record_task_cloud_spend(dir, tid, settled, Some(app_name));
     }
 }

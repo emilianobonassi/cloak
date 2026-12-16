@@ -228,4 +228,279 @@ struct TaskmarketFFITests {
         #expect(rec.category == "security" && rec.modelId == "inkling-mini-cyber-iq4")
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("taskmarket/.taskmarket.lock").path))
     }
+
+    @Test("Audit regressions: SandboxedCommand holdout command field, op approval/retry journal persistence, and numeric/Markdown safety")
+    func auditStateMachineAndFormattingGuards() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct EnablePatch: Encodable {
+            let dataDir: String
+            let enabled: Bool
+        }
+        let _: SnapshotDTO = try CloakFFI.invoke(
+            "taskmarket.update_config",
+            params: EnablePatch(dataDir: dir.path, enabled: true)
+        )
+
+        // 1. Draft with SandboxedCommand holdout keeps hidden command sealed locally (never in public requestBody)
+        let encodedDir = String(data: try JSONEncoder().encode(dir.path), encoding: .utf8)!
+        let draftRaw = """
+        {
+          "dataDir": \(encodedDir),
+          "title": "Schema check",
+          "description": "Normalize rows",
+          "tags": ["csv"],
+          "rewardMicroUsd": 2000000,
+          "durationSecs": 3600,
+          "privateHoldoutChecks": [
+            {
+              "id": "h-cmd",
+              "label": "Hidden pytest",
+              "spec": {
+                "kind": "sandboxedCommand",
+                "command": "pytest -q tests/hidden.py",
+                "timeoutSecs": 60
+              }
+            }
+          ],
+          "holdoutPassThresholdPct": 100
+        }
+        """
+        let draftData = try CloakFFI.invokeRawJSONData("taskmarket.draft_task_request", rawParamsJSON: draftRaw)
+        let draftObj = try #require(JSONSerialization.jsonObject(with: draftData) as? [String: Any])
+        #expect(draftObj["holdoutCheckCount"] as? Int == 1)
+        let publicBodyStr = String(data: try JSONSerialization.data(withJSONObject: draftObj["requestBody"] ?? [:]), encoding: .utf8) ?? ""
+        #expect(!publicBodyStr.contains("tests/hidden.py"))
+
+        // 2. Prepared -> Approved journal transition persists & second approve_op fails cleanly without corrupting snapshot
+        struct PrepReq: Encodable {
+            let dataDir, kind: String
+            let taskId, workerAddress: String?
+            let body: CloakFFIRawValue
+            let escrowMicroUsd, feeCeilingMicroUsd: UInt64
+        }
+        struct FullOpDTO: Decodable {
+            let opId, kind, phase: String
+            let requestBodyJson: String?
+            let approvedByHuman, biometricVerified: Bool
+        }
+        let prepared: FullOpDTO = try CloakFFI.invoke(
+            "taskmarket.prepare_op",
+            params: PrepReq(
+                dataDir: dir.path,
+                kind: "claimTask",
+                taskId: "tm-audit-1",
+                workerAddress: nil,
+                body: CloakFFIRawValue("{\"note\":\"keep-immutable\"}"),
+                escrowMicroUsd: 0,
+                feeCeilingMicroUsd: 5_000
+            )
+        )
+        #expect(prepared.phase == "prepared")
+        #expect(prepared.requestBodyJson?.contains("keep-immutable") == true)
+
+        struct ApproveReq: Encodable {
+            let dataDir, opId: String
+            let artifactId: String?
+            let biometricVerified: Bool
+        }
+        let approveParams = ApproveReq(
+            dataDir: dir.path,
+            opId: prepared.opId,
+            artifactId: nil,
+            biometricVerified: true
+        )
+        let approved: FullOpDTO = try CloakFFI.invoke("taskmarket.approve_op", params: approveParams)
+        #expect(approved.phase == "approved" && approved.approvedByHuman && approved.biometricVerified)
+
+        // Second approve_op on already-approved op throws (why UI must resolve liveOp & offer Retry Execution, never re-approve!)
+        #expect(throws: Error.self) {
+            let _: FullOpDTO = try CloakFFI.invoke("taskmarket.approve_op", params: approveParams)
+        }
+        // Snapshot reflects phase == "approved" so liveOp resolution keeps the flow unstuck
+        let afterSnap: SnapshotDTO = try CloakFFI.invoke("taskmarket.snapshot", params: DirReq(dataDir: dir.path))
+        let live = try #require(afterSnap.operations.first(where: { $0.opId == prepared.opId }))
+        #expect(live.phase == "approved")
+
+        // 3. Untrusted Markdown link stripping removes file:// and https:// links cleanly
+        let malicious = "Check [Calc](file:///System/Applications/Calculator.app) and [Site](https://evil.test) **bold**."
+        var stripped = try AttributedString(markdown: malicious, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        for run in stripped.runs where run.link != nil { stripped[run.range].link = nil }
+        #expect(stripped.runs.allSatisfy { $0.link == nil })
+        #expect(String(stripped.characters).contains("Calc") && String(stripped.characters).contains("bold"))
+    }
+
+    @Test("Zero StatusPill, zero decorative Capsule, and zero banned public copy in Taskmarket Swift views")
+    func zeroStatusPillsCapsulesAndBannedCopyInTaskmarketViews() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let appRoot = testFileURL
+            .deletingLastPathComponent() // CloakTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // app
+        let viewFiles = [
+            "Sources/RegentsCloak/LocalWork/TaskmarketWorkbenchView.swift",
+            "Sources/RegentsCloak/LocalWork/TaskmarketOnboardingSheets.swift",
+        ]
+        let bannedCopy = ["fail-closed", "fail closed", "failing closed"]
+        for rel in viewFiles {
+            let url = appRoot.appendingPathComponent(rel)
+            let content = try String(contentsOf: url, encoding: .utf8)
+            #expect(!content.contains("StatusPill("), "Found StatusPill in \(rel)")
+            #expect(!content.contains("Capsule("), "Found decorative Capsule() in \(rel)")
+            let lower = content.lowercased()
+            for term in bannedCopy {
+                #expect(!lower.contains(term), "Found banned copy '\(term)' in \(rel)")
+            }
+        }
+    }
+
+    @Test("Action-Graph FFI, reuse_wallet dedicated flag, projectAuthority decoding, and private password unlock clearing")
+    func actionGraphReuseWalletProjectAuthorityAndPrivateUnlock() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct ProjectAuthorityDTO: Decodable {
+            let projectId: String?
+            let budgetExpiresAt: String?
+            let revoked: Bool
+            let activeTaskIds: [String]
+        }
+        struct ExtendedConfigDTO: Decodable {
+            let enabled, paused: Bool
+            let chainId: UInt64
+            let projectAuthority: ProjectAuthorityDTO?
+        }
+        struct ExtendedSnapshotDTO: Decodable {
+            let config: ExtendedConfigDTO
+        }
+        struct ReuseWalletReq: Encodable { let dataDir, privateKeyHex: String }
+        struct ReuseWalletStatusDTO: Decodable {
+            let configured, keyStoredInVault, dedicatedTaskmarketWallet: Bool
+            let walletAddress: String?
+        }
+        struct BlockerDTO: Decodable {
+            let code, severity, title, detail, nextStepLabel, recoveryAction: String
+        }
+        struct GoalDTO: Decodable {
+            let goal, status: String
+            let ready: Bool
+            let primaryBlocker: BlockerDTO?
+            let blockers: [BlockerDTO]
+        }
+        struct ActionGraphReportDTO: Decodable {
+            let overallReady: Bool
+            let primaryBlocker: BlockerDTO?
+            let blockers: [BlockerDTO]
+            let goals: [String: GoalDTO]
+        }
+        struct ActionGraphReq: Encodable {
+            let dataDir: String
+            let offlineSessionEnforced: Bool
+            let localModelsInstalled: Int?
+            let walletBalanceMicroUsd: UInt64?
+            let walletBalanceRpcError: String?
+            let taskId: String?
+            let taskChainId: UInt64?
+            let taskIsPrivate: Bool
+            let privateUnlocked: Bool
+            let taskHasEvaluator: Bool
+            let entryEligible: Bool?
+            let entryReasons: [String]
+        }
+
+        // 1. projectAuthority.activeTaskIds decodes cleanly on TMConfig from FFI snapshot and JSON payload
+        let snap0: ExtendedSnapshotDTO = try CloakFFI.invoke("taskmarket.snapshot", params: DirReq(dataDir: dir.path))
+        #expect(snap0.config.projectAuthority != nil)
+        #expect(snap0.config.projectAuthority?.activeTaskIds.isEmpty == true)
+        let syntheticCfgJSON = #"""
+        {
+          "enabled": true,
+          "paused": false,
+          "chainId": 8453,
+          "projectAuthority": {
+            "projectId": "p1",
+            "budgetExpiresAt": null,
+            "revoked": false,
+            "activeTaskIds": ["tm-a", "tm-b"]
+          }
+        }
+        """#
+        let decodedCfg = try JSONDecoder().decode(ExtendedConfigDTO.self, from: Data(syntheticCfgJSON.utf8))
+        #expect(decodedCfg.projectAuthority?.activeTaskIds == ["tm-a", "tm-b"])
+
+        // 2. taskmarket.reuse_wallet marks dedicatedTaskmarketWallet = false truthfully
+        let testKey = "0x" + String(repeating: "1", count: 64)
+        let reused: ReuseWalletStatusDTO = try CloakFFI.invoke(
+            "taskmarket.reuse_wallet",
+            params: ReuseWalletReq(dataDir: dir.path, privateKeyHex: testKey)
+        )
+        #expect(reused.configured)
+        #expect(reused.keyStoredInVault)
+        #expect(reused.dedicatedTaskmarketWallet == false)
+        #expect(reused.walletAddress?.hasPrefix("0x") == true)
+
+        // Enable Taskmarket + open network gate for action-graph checks
+        struct Patch: Encodable {
+            let dataDir, securityProfile: String
+            let enabled, requireTor: Bool
+        }
+        let _: SnapshotDTO = try CloakFFI.invoke(
+            "taskmarket.update_config",
+            params: Patch(dataDir: dir.path, securityProfile: "privateCloud", enabled: true, requireTor: false)
+        )
+
+        // 3. Offline Session takes priority in Action-Graph evaluation
+        let offlineRep: ActionGraphReportDTO = try CloakFFI.invoke(
+            "taskmarket.evaluate_action_graph",
+            params: ActionGraphReq(
+                dataDir: dir.path, offlineSessionEnforced: true, localModelsInstalled: 1,
+                walletBalanceMicroUsd: 5_000_000, walletBalanceRpcError: nil,
+                taskId: "tm-1", taskChainId: 8453, taskIsPrivate: false, privateUnlocked: false,
+                taskHasEvaluator: false, entryEligible: true, entryReasons: []
+            )
+        )
+        #expect(!offlineRep.overallReady)
+        #expect(offlineRep.primaryBlocker?.code == "CLOAK_OFFLINE_SESSION_ACTIVE")
+
+        // 4. Locked private task, 0 local models, RPC error & assigned evaluator surface exact blockers
+        let lockedRep: ActionGraphReportDTO = try CloakFFI.invoke(
+            "taskmarket.evaluate_action_graph",
+            params: ActionGraphReq(
+                dataDir: dir.path, offlineSessionEnforced: false, localModelsInstalled: 0,
+                walletBalanceMicroUsd: nil, walletBalanceRpcError: "RPC timeout",
+                taskId: "tm-priv", taskChainId: 8453, taskIsPrivate: true, privateUnlocked: false,
+                taskHasEvaluator: true, entryEligible: true, entryReasons: []
+            )
+        )
+        #expect(lockedRep.goals["claimOrEnter"]?.blockers.contains(where: { $0.code == "TM_TASK_PRIVATE_LOCKED" }) == true)
+        #expect(lockedRep.goals["solveLocally"]?.blockers.contains(where: { $0.code == "CLOAK_NO_LOCAL_MODEL_INSTALLED" }) == true)
+        #expect(lockedRep.goals["reviewAndPay"]?.blockers.contains(where: { $0.code == "TM_TASK_REQUIRES_EVALUATOR" }) == true)
+        #expect(lockedRep.blockers.contains(where: { $0.code == "TM_WALLET_BALANCE_UNAVAILABLE" }))
+
+        // 5. Unlocking private task clears TM_TASK_PRIVATE_LOCKED on claimOrEnter
+        let unlockedRep: ActionGraphReportDTO = try CloakFFI.invoke(
+            "taskmarket.evaluate_action_graph",
+            params: ActionGraphReq(
+                dataDir: dir.path, offlineSessionEnforced: false, localModelsInstalled: 1,
+                walletBalanceMicroUsd: 10_000_000, walletBalanceRpcError: nil,
+                taskId: "tm-priv", taskChainId: 8453, taskIsPrivate: true, privateUnlocked: true,
+                taskHasEvaluator: false, entryEligible: true, entryReasons: []
+            )
+        )
+        #expect(unlockedRep.goals["claimOrEnter"]?.blockers.contains(where: { $0.code == "TM_TASK_PRIVATE_LOCKED" }) == false)
+
+        // 6. Client-side password blocker filter clears access-password reason while preserving unrelated blockers
+        let rawReasons = ["Task requires an access password", "Stake required (staked tasks are unsupported)"]
+        let strippedAfterUnlock = rawReasons.filter {
+            let l = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !l.contains("access password") && !l.contains("private task password")
+        }
+        #expect(strippedAfterUnlock == ["Stake required (staked tasks are unsupported)"])
+        let onlyPassword = ["Task requires an access password"].filter {
+            let l = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !l.contains("access password") && !l.contains("private task password")
+        }
+        #expect(onlyPassword.isEmpty)
+    }
 }

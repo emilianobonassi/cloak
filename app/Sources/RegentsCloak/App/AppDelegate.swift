@@ -253,6 +253,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return store
     }
 
+    var madeTaskmarketStore: TaskmarketStore?
+    var taskmarketStore: TaskmarketStore {
+        if let madeTaskmarketStore { return madeTaskmarketStore }
+        let store = TaskmarketStore(settings: .standard, supervisor: supervisor)
+        madeTaskmarketStore = store
+        return store
+    }
+
     #if DARKBLOOM
     var madeDarkbloomMode: DarkbloomMode?
     let darkbloomQoSMonitor = DarkbloomQoSMonitor()
