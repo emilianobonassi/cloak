@@ -5,7 +5,7 @@ use crate::spheres::local::break_ui::{
 };
 use crate::spheres::local::catalog::{
     LocalModelEntry, ModelCategoryTab, build_local_model_catalog, detect_host_hardware,
-    scan_loopback_servers_sync,
+    inspect_kv_cache_readonly, scan_loopback_servers_sync,
 };
 use crate::spheres::local::registry::{
     adaptive_row, blocked_download_reason, direct_downloads_allowed, local_boundary_pill,
@@ -20,7 +20,7 @@ use cloak_core::local_models_studio::is_strict_loopback_endpoint;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
     human_plural, metric_tile, middle_truncate, notice_banner, page_header, quiet_value,
-    row_divider, section_card, section_header, settings_group, settings_row,
+    row_divider, section_card, section_header, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -50,8 +50,14 @@ impl WorkspaceWindow {
         let active_dl = ui.active_download_id.clone();
         let selected_model = ui.selected_model_id.clone();
         let kv_sealed = ui.kv_cache_sealed;
-        let kv_entries = ui.kv_cache_entries;
-        let kv_bytes = ui.kv_cache_bytes;
+        let (disk_kv_entries, disk_kv_bytes) = self
+            .service
+            .db_path()
+            .parent()
+            .map(inspect_kv_cache_readonly)
+            .unwrap_or((0, 0));
+        let kv_entries = disk_kv_entries.max(ui.kv_cache_entries);
+        let kv_bytes = disk_kv_bytes.max(ui.kv_cache_bytes);
         let staged_decision = ui.staged_decision_enabled;
         let thinking_budget = ui.thinking_budget_tokens;
         let rep_guard = ui.repetition_guard_enabled;
@@ -81,7 +87,7 @@ impl WorkspaceWindow {
             .cloned();
 
         let installed_count = all_models.iter().filter(|m| m.installed).count();
-        let show_mode_bar = !online_ok || blocked_label.is_some();
+        let show_mode_bar = !online_ok;
 
         v_flex()
             .id("local-models-page")
@@ -251,7 +257,7 @@ impl WorkspaceWindow {
                 let active_dl_c = active_dl.clone();
                 let sel_c = selected_model.clone();
                 let hw_ram = hw.ram_gib;
-                let row_h = if narrow_320 { 228.0 } else { 168.0 };
+                let row_h = if narrow_320 { 296.0 } else { 216.0 };
                 render_virtual_rows(
                     "models-virtual-list",
                     row_count,
@@ -319,7 +325,7 @@ impl WorkspaceWindow {
             )
             .child(match active_studio {
                 StudioToolTab::StudioInspector => settings_group("studio-inspector-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "GGUF & Hugging Face Inspector",
                         Some(
                             concat!(
@@ -345,7 +351,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Pinned Version & SHA-256 Policy",
                         Some(
                             "Every built-in weight and draft head is verified against pinned SHA-256 digests before loading."
@@ -363,7 +369,7 @@ impl WorkspaceWindow {
                     ))
                     .into_any_element(),
                 StudioToolTab::LoraSpeculative => settings_group("studio-lora-spec-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Unfiltered LoRA Adapter",
                         Some(
                             "Optional pinned LoRA splice applied at next model load (never alters base weights on disk)."
@@ -393,10 +399,10 @@ impl WorkspaceWindow {
                         Some(format!("Active strategy: {spec_mode} · Tokenizer-exact pairing with A/B tok/s gate.").into()),
                         h_flex()
                             .gap_1()
+                            .flex_wrap()
                             .children(["DFlash 2 / MTP", "External Draft", "Off"].into_iter().enumerate().map(|(ix, lbl)| {
-                                Button::new(format!("spec-mode-{ix}"))
+                                let mut b = Button::new(format!("spec-mode-{ix}"))
                                     .xsmall()
-                                    .ghost()
                                     .label(lbl)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let ent = local_ui_entity(&this.window_id, cx);
@@ -405,7 +411,9 @@ impl WorkspaceWindow {
                                             cx.notify();
                                         });
                                         cx.notify();
-                                    }))
+                                    }));
+                                b = if spec_mode == lbl { b.primary() } else { b.ghost() };
+                                b
                             })),
                         cx,
                     ))
@@ -475,10 +483,10 @@ impl WorkspaceWindow {
                                             s.kv_cache_sealed = false;
                                             s.status_notice = Some(format!(
                                                 concat!(
-                                                    "Shredded encrypted KV cache ({} disk blob(s)) ",
+                                                    "Shredded encrypted KV cache ({}) ",
                                                     "and rotated session key to ephemeral."
                                                 ),
-                                                disk_removed
+                                                human_plural(disk_removed, "disk blob", "disk blobs")
                                             ));
                                             cx.notify();
                                         });
@@ -494,6 +502,7 @@ impl WorkspaceWindow {
                         Some(format!("Max reasoning tokens per turn: {thinking_budget} (0 disables hidden thinking).").into()),
                         h_flex()
                             .gap_1()
+                            .flex_wrap()
                             .children([0u32, 1024, 2048, 4096].into_iter().map(|cap| {
                                 let mut b = Button::new(format!("think-cap-{cap}"))
                                     .xsmall()
@@ -512,7 +521,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Repetition-Loop Circuit Breaker",
                         Some("Detects >=3x repeated lines or >=4x echoed phrases and trims runaway local completions cleanly.".into()),
                         Checkbox::new("power-repetition-guard")
@@ -530,7 +539,7 @@ impl WorkspaceWindow {
                     ))
                     .into_any_element(),
                 StudioToolTab::StagedDecision => settings_group("studio-staged-decision-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Staged Decision Model (NVIDIA Nemotron-3.5-Decision-8B-NVFP4)",
                         Some(
                             concat!(
@@ -559,7 +568,7 @@ impl WorkspaceWindow {
                     ))
                     .into_any_element(),
                 StudioToolTab::LocalServers => settings_group("studio-local-servers-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Loopback Inference Servers Scanner",
                         Some(
                             format!(
@@ -584,7 +593,7 @@ impl WorkspaceWindow {
                             row_divider(cx).into_any_element(),
                             div()
                                 .id(format!("loopback-srv-{}", srv.port))
-                                .child(settings_row(
+                                .child(adaptive_row(
                                     format!("{} · {}", srv.name, srv.endpoint),
                                     Some(srv.note.into()),
                                     quiet_value(status, cx),
@@ -663,7 +672,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Run Local Loopback Benchmark",
                         Some(
                             "Connects strictly to 127.0.0.1, localhost, or [::1]. Non-loopback URLs are rejected."
@@ -1115,8 +1124,13 @@ impl WorkspaceWindow {
                                         ent.update(cx, |s, cx| {
                                             s.download_gen = s.download_gen.saturating_add(1);
                                             s.swarm_pending_p2p_repo = None;
+                                            let seed_state = if s.swarm_seeding_enabled {
+                                                format!("seeding ON · cap {} KiB/s", s.swarm_upload_kib_s)
+                                            } else {
+                                                "seeding OFF".into()
+                                            };
                                             s.status_notice = Some(format!(
-                                                "Queued Confined P2P download for {repo_c} (gen {}, seeding OFF).",
+                                                "Queued Confined P2P download for {repo_c} (gen {}, {seed_state}).",
                                                 s.download_gen
                                             ));
                                             cx.notify();
@@ -1388,12 +1402,13 @@ fn render_model_row_card(
                 .w_full()
                 .min_w_0()
                 .gap_2()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.))
                         .gap_0p5()
                         .child(
                             div()

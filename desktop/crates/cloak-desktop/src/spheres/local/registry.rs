@@ -443,15 +443,17 @@ pub(crate) fn render_inline_mode_switch_bar(
     offline_enforced: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
+    let elem_id: ElementId = id.into();
+    let btn_id = format!("{elem_id}-switch-btn");
     let reason = blocked_download_reason(profile, offline_enforced);
-    let switch_label = if offline_enforced {
-        "Turn off Offline Session"
-    } else {
-        "Switch to Private cloud"
+    let switch_label = match (offline_enforced, profile != SecurityProfile::PrivateCloud) {
+        (true, true) => "Turn off Offline & Switch to Private cloud",
+        (true, false) => "Turn off Offline Session",
+        (false, _) => "Switch to Private cloud",
     };
     let title = format!("Blocked by privacy mode · {action_label}");
     v_flex()
-        .id(id)
+        .id(elem_id)
         .w_full()
         .min_w_0()
         .gap_2()
@@ -469,7 +471,7 @@ pub(crate) fn render_inline_mode_switch_bar(
                 .flex_wrap()
                 .items_center()
                 .child(
-                    Button::new("local-inline-mode-switch")
+                    Button::new(btn_id)
                         .xsmall()
                         .primary()
                         .label(switch_label)
@@ -486,6 +488,12 @@ pub(crate) fn render_inline_mode_switch_bar(
                                     ),
                                 );
                             }
+                            let ent =
+                                crate::spheres::local::state::local_ui_entity(&this.window_id, cx);
+                            ent.update(cx, |s, cx| {
+                                s.blocked_download_label = None;
+                                cx.notify();
+                            });
                             this.refresh_all_stores(cx);
                             cx.notify();
                         })),
@@ -497,27 +505,44 @@ pub(crate) fn render_inline_mode_switch_bar(
         )
 }
 
+/// Inserts zero-width soft line-break hints after `/` and `-` so long unbreakable URLs wrap
+/// cleanly at 320px without ever truncating a single visible character.
+fn wrappable_display_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len() + 32);
+    for ch in url.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '-' | '?' | '&') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
 /// Renders a full clickable wrapped download URL with zero silent truncation.
-/// Copies URL to clipboard on click and posts an explicit confirmation notice.
+/// Both the URL text itself and the Copy button copy the exact raw URL to clipboard.
 pub(crate) fn render_wrapped_url_row(
     id: impl Into<ElementId>,
     label: &str,
     url: &str,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Div {
-    let url_owned = url.to_owned();
-    let url_for_click = url_owned.clone();
-    let btn_id = format!("copy-url-{}", id.into());
+    let elem_key = format!("{}", id.into());
+    let url_display = wrappable_display_url(url);
+    let url_for_link = url.to_owned();
+    let url_for_btn = url.to_owned();
+    let link_id = format!("open-url-{elem_key}");
+    let btn_id = format!("copy-url-{elem_key}");
     h_flex()
         .w_full()
         .min_w_0()
         .gap_2()
+        .flex_wrap()
         .items_start()
         .justify_between()
         .child(
             v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(160.))
                 .gap_0p5()
                 .child(
                     div()
@@ -527,11 +552,22 @@ pub(crate) fn render_wrapped_url_row(
                 )
                 .child(
                     div()
+                        .id(link_id)
                         .w_full()
                         .min_w_0()
+                        .cursor_pointer()
                         .text_xs()
                         .text_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
-                        .child(url_owned),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url_for_link.clone()));
+                            this.set_local_status_notice(
+                                format!(
+                                    "Copied verified URL to clipboard (open in your browser when online): {url_for_link}"
+                                ),
+                                cx,
+                            );
+                        }))
+                        .child(url_display),
                 ),
         )
         .child(
@@ -540,9 +576,9 @@ pub(crate) fn render_wrapped_url_row(
                 .ghost()
                 .label("Copy URL")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url_for_click.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(url_for_btn.clone()));
                     this.set_local_status_notice(
-                        format!("Copied download URL to clipboard: {url_for_click}"),
+                        format!("Copied download URL to clipboard: {url_for_btn}"),
                         cx,
                     );
                 })),
@@ -598,6 +634,9 @@ where
     R: IntoElement + Styled,
     F: 'static + Fn(&mut WorkspaceWindow, usize, &mut Window, &mut Context<WorkspaceWindow>) -> R,
 {
+    let clamped_h = ((count as f32) * row_height_px + 4.0)
+        .min(viewport_height_px)
+        .max(row_height_px);
     let sizes = Rc::new(vec![size(px(0.), px(row_height_px)); count]);
     let list_el = v_virtual_list(
         cx.entity(),
@@ -610,13 +649,13 @@ where
         },
     )
     .track_scroll(scroll_handle)
-    .h(px(viewport_height_px))
+    .h(px(clamped_h))
     .w_full();
 
     div()
         .w_full()
         .min_w_0()
-        .h(px(viewport_height_px))
+        .h(px(clamped_h))
         .rounded(px(10.))
         .border_1()
         .border_color(cx.theme().border)

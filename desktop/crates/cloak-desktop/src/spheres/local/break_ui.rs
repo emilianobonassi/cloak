@@ -2,7 +2,8 @@
 //! across all 7 Local pillars (data-boundary injection only; zero markup hacks).
 
 use crate::spheres::local::catalog::{
-    LocalModelEntry, LocalPqcAuditReport, LocalPqcFinding, ModelCategoryTab,
+    CategorizedOfflinePack, LocalModelEntry, LocalPqcAuditReport, LocalPqcFinding,
+    ModelCategoryTab, OfflinePackGroup,
 };
 use cloak_ui_kit::BreakUiMode;
 
@@ -139,6 +140,53 @@ pub(crate) fn apply_models_break_ui(
                 recommended_for_host: false,
                 highlight_tag: None,
             },
+            LocalModelEntry {
+                id: "worst-smarter-deepseek".into(),
+                display_name: format!("DeepSeek-V4.1-Flash-1214 ({WORST_LONG_NAME})"),
+                category: ModelCategoryTab::SmarterSlower,
+                engine: "llama.cpp (b12858 · Engram mmap 5-shard)".into(),
+                repo: WORST_REPO_ID.into(),
+                revision: "d84dcdef7b153330554f89c54070152486b12b8f".into(),
+                download_url: WORST_URL.into(),
+                license: "MIT".into(),
+                summary: format!(
+                    "64 GB+ opt-in 1-bit frontier MoE stress row for {WORST_EMAIL} with 5-shard Engram streaming."
+                ),
+                download_gb: 250.4,
+                working_memory_gb: 48.0,
+                min_ram_gib: 64,
+                context_tokens: 32_768,
+                installed: false,
+                has_partials: true,
+                opt_in_large: true,
+                supports_vision: false,
+                supports_tools: true,
+                recommended_for_host: false,
+                highlight_tag: Some("64 GB+ · 1-bit MoE".into()),
+            },
+            LocalModelEntry {
+                id: "worst-scientific-bioemu".into(),
+                display_name: format!("BioEmu2-MLX Conformational Ensemble ({WORST_LONG_NAME})"),
+                category: ModelCategoryTab::Scientific,
+                engine: "MLX + Metal (Python 3.12 / marimo 0.26.1)".into(),
+                repo: "bios-labs/BioEmu2-MLX-Conformational-Sampling-Ensemble".into(),
+                revision: "pending-pin-mlx".into(),
+                download_url: WORST_URL.into(),
+                license: "MIT".into(),
+                summary: "Offline protein conformational sampling stress row verifying narrow 320px scientific cards."
+                    .into(),
+                download_gb: 2.0,
+                working_memory_gb: 10.7,
+                min_ram_gib: 16,
+                context_tokens: 0,
+                installed: false,
+                has_partials: false,
+                opt_in_large: false,
+                supports_vision: false,
+                supports_tools: false,
+                recommended_for_host: false,
+                highlight_tag: Some("Recommended for Science".into()),
+            },
         ],
         BreakUiMode::Huge => {
             let mut out = live;
@@ -248,7 +296,7 @@ pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
                 size_label: "1.2 TB".into(),
                 seeders: 0,
                 witness_verified: false,
-                health_label: "Low availability".into(),
+                health_label: "0 P2P peers · HTTPS WebSeed only".into(),
                 source_url: "https://mirror.northwind-industries-holdings.example.test/archive"
                     .into(),
             },
@@ -562,5 +610,99 @@ pub(crate) fn pqc_report_for_mode(
                 })
                 .collect(),
         }),
+    }
+}
+
+pub(crate) fn websites_for_mode(
+    live: &[(String, String, String)],
+    mode: BreakUiMode,
+) -> Vec<(String, String, String)> {
+    match mode {
+        BreakUiMode::Normal => live.to_vec(),
+        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => live.iter().take(1).cloned().collect(),
+        BreakUiMode::WorstCase => vec![
+            (
+                WORST_URL.into(),
+                format!("Offline Capture · {WORST_LONG_NAME}"),
+                "Saved offline · 1,284 pages · searchable in Local RAG".into(),
+            ),
+            (
+                "https://a.example/".into(),
+                "A".into(),
+                "Saved offline · 1 page · searchable".into(),
+            ),
+        ],
+        BreakUiMode::Huge => (0..1_024usize)
+            .map(|i| {
+                (
+                    format!("https://docs.example.org/guide-{i:04}/index.html"),
+                    format!("Offline Docs Snapshot #{:04}", i + 1),
+                    format!("Saved offline · {} pages · searchable", (i % 60) + 1),
+                )
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn apply_packs_break_ui(
+    live: Vec<CategorizedOfflinePack>,
+    mode: BreakUiMode,
+) -> Vec<CategorizedOfflinePack> {
+    match mode {
+        BreakUiMode::Normal => live,
+        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => live.into_iter().take(1).collect(),
+        BreakUiMode::WorstCase => vec![
+            CategorizedOfflinePack {
+                id: "worst-pack-local".into(),
+                group: OfflinePackGroup::LocalAi,
+                name: format!("Offline Reference Pack · {WORST_LONG_NAME}"),
+                summary: format!(
+                    "Worst-case stress pack for {WORST_EMAIL}: checks wrapped URLs, tier pills, and 320px cards."
+                ),
+                source_url: WORST_URL.into(),
+                installed_files: 1,
+                total_files: 12,
+                size_label: "48.6 GB".into(),
+                requires_tor: false,
+                searchable: true,
+            },
+            CategorizedOfflinePack {
+                id: "worst-pack-tor".into(),
+                group: OfflinePackGroup::PrivateMoneyTor,
+                name: "Private Money Prover Pack (Opt-in · Strict Tor)".into(),
+                summary:
+                    "Strict Tor-only proving bundle verifying clear separation from Local AI packs."
+                        .into(),
+                source_url: WORST_URL.into(),
+                installed_files: 0,
+                total_files: 3,
+                size_label: "244 MB".into(),
+                requires_tor: true,
+                searchable: false,
+            },
+        ],
+        BreakUiMode::Huge => (0..1_024usize)
+            .map(|i| {
+                let group = OfflinePackGroup::ALL[i % 3];
+                CategorizedOfflinePack {
+                    id: format!("huge-pack-{i:04}"),
+                    group,
+                    name: format!("Offline Pack #{:04} ({})", i + 1, group.title()),
+                    summary:
+                        "Virtualized offline pack stress row verifying smooth 1,000+ row scroll."
+                            .into(),
+                    source_url: format!(
+                        "https://github.com/regents-ai/cloak/releases/tag/pack-{i:04}"
+                    ),
+                    installed_files: usize::from(i % 7 == 0),
+                    total_files: 3,
+                    size_label: format!("{} MB", 24 + (i % 400)),
+                    requires_tor: group == OfflinePackGroup::PrivateMoneyTor,
+                    searchable: group == OfflinePackGroup::LocalAi,
+                }
+            })
+            .collect(),
     }
 }

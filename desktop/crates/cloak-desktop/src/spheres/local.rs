@@ -14,7 +14,7 @@ mod registry;
 mod state;
 
 pub(crate) use break_ui::WORST_LONG_NAME;
-pub(crate) use registry::render_virtual_rows;
+pub(crate) use registry::{adaptive_row, render_virtual_rows};
 pub(crate) use state::{ensure_local_inputs, local_ui_entity};
 
 use crate::spheres::local::registry::{
@@ -37,11 +37,7 @@ impl WorkspaceWindow {
     /// Navigates directly to one of the 17 Local pages while keeping `host_readonly.local_sub_tab`
     /// synchronized for deep-link / test compatibility.
     pub(crate) fn navigate_local_page(&mut self, target: LocalPage, cx: &mut Context<Self>) {
-        let coarse = match target {
-            LocalPage::AiProfile | LocalPage::Inbox => LocalSubTab::AiProfile,
-            LocalPage::MemoryProjects => LocalSubTab::MemoryAndProjects,
-            _ => LocalSubTab::ModelsAndPacks,
-        };
+        let coarse = coarse_sub_tab_for_page(target);
         if coarse == LocalSubTab::ModelsAndPacks {
             self.refresh_host_readonly_store(cx);
         }
@@ -50,11 +46,17 @@ impl WorkspaceWindow {
             cx.notify();
         });
         let ent = local_ui_entity(&self.window_id, cx);
-        ent.update(cx, |s, cx| {
+        let should_kick_pqc = ent.update(cx, |s, cx| {
             s.active_page = target;
             s.last_synced_sub_tab = coarse;
             cx.notify();
+            target == LocalPage::SecretsBroker
+                && s.pqc_audit_report.is_none()
+                && !s.pqc_audit_running
         });
+        if should_kick_pqc {
+            self.trigger_offline_pqc_audit(cx);
+        }
         cx.notify();
     }
 
@@ -89,16 +91,21 @@ impl WorkspaceWindow {
                     sess.security_profile,
                     sess.offline_session_enforced,
                 );
-                // Reconcile external deep-link / sub-tab navigation from `router.rs`.
+                // Reconcile external deep-link / sub-tab navigation from `router.rs`
+                // ONLY for genuine Local deep links (never hijacked by Settings/Chat/OAuth links!).
                 let sub_changed = host_store.local_sub_tab != st.last_synced_sub_tab;
                 let link_changed = host_store.last_deep_link != st.last_synced_deep_link;
                 if sub_changed || link_changed {
-                    let from_link = host_store
+                    let from_local_link = host_store
                         .last_deep_link
                         .as_deref()
-                        .and_then(extract_deep_link_sub_route)
+                        .and_then(extract_local_deep_link_sub_route)
                         .and_then(resolve_page_from_route_alias);
-                    if let Some(p) = from_link.filter(|_| link_changed) {
+                    if let Some(p) = from_local_link
+                        && (link_changed
+                            || sub_changed
+                                && router_sub_tab_for_page(p) == host_store.local_sub_tab)
+                    {
                         st.active_page = p;
                     } else if sub_changed {
                         st.active_page = match host_store.local_sub_tab {
@@ -405,12 +412,25 @@ impl WorkspaceWindow {
     }
 }
 
-fn extract_deep_link_sub_route(summary: &str) -> Option<&str> {
-    let start = summary.rfind('(')?;
-    let end = summary.rfind(')')?;
-    if end > start + 1 {
-        Some(&summary[start + 1..end])
-    } else {
-        None
+fn coarse_sub_tab_for_page(target: LocalPage) -> LocalSubTab {
+    match target {
+        LocalPage::AiProfile | LocalPage::Inbox => LocalSubTab::AiProfile,
+        LocalPage::MemoryProjects => LocalSubTab::MemoryAndProjects,
+        _ => LocalSubTab::ModelsAndPacks,
     }
+}
+
+/// Mirrors `router.rs`'s `LocalSubTab` bucket so repeated `cloak://local/<subroute>` links resolve accurately.
+fn router_sub_tab_for_page(target: LocalPage) -> LocalSubTab {
+    match target {
+        LocalPage::Models | LocalPage::Datasets => LocalSubTab::ModelsAndPacks,
+        LocalPage::MemoryProjects => LocalSubTab::MemoryAndProjects,
+        _ => LocalSubTab::AiProfile,
+    }
+}
+
+fn extract_local_deep_link_sub_route(summary: &str) -> Option<&str> {
+    let rest = summary.strip_prefix("Deep link routed to Local (")?;
+    let sub = rest.strip_suffix(')')?;
+    if sub.is_empty() { None } else { Some(sub) }
 }

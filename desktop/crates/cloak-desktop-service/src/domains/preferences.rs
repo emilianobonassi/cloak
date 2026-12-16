@@ -151,12 +151,39 @@ fn strip_capture_prefix(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+fn contains_clock_time(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        // Match HH:MM (e.g. "9:30", "14:00")
+        if bytes[i] == b':'
+            && i >= 1
+            && i + 2 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+        {
+            return true;
+        }
+        // Match "<digit>[ ]am" or "<digit>[ ]pm" followed by a non-alphanumeric boundary.
+        if bytes[i].is_ascii_digit() {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j + 2 <= bytes.len()
+                && (&bytes[j..j + 2] == b"am" || &bytes[j..j + 2] == b"pm")
+                && (j + 2 == bytes.len() || !bytes[j + 2].is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn detect_project_or_oneoff_fact(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    let has_clock_time = lower.contains(" am")
-        || lower.contains(" pm")
-        || lower.contains(":00")
-        || lower.contains(":30");
+    let has_clock_time = contains_clock_time(&lower);
     let has_event_or_customer = [
         "workshop",
         "rsvp",
@@ -185,6 +212,51 @@ fn detect_project_or_oneoff_fact(text: &str) -> Option<String> {
         );
     }
     None
+}
+
+fn verify_onefold_dir_has_no_escaping_symlinks(folder: &Path) -> Result<(), PreferencesError> {
+    let root_meta = std::fs::symlink_metadata(folder)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(PreferencesError::Onefold(format!(
+            "Selected Onefold folder must be a real directory (not a symlink): {}",
+            folder.display()
+        )));
+    }
+    let canon_root = std::fs::canonicalize(folder)?;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(folder.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 8 || visited > 2_048 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            visited += 1;
+            if visited > 2_048 {
+                break;
+            }
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let escapes = std::fs::canonicalize(&p)
+                    .map(|target| !target.starts_with(&canon_root))
+                    .unwrap_or(true);
+                if escapes {
+                    return Err(PreferencesError::Onefold(format!(
+                        "Refused Onefold folder containing symlink escaping the selected directory: {}",
+                        p.display()
+                    )));
+                }
+            } else if meta.is_dir() {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize_ws_lower(s: &str) -> String {
@@ -383,10 +455,17 @@ impl DesktopService {
         if scrubbed.is_empty() {
             return Err(PreferencesError::EmptyText.into());
         }
+        if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
+            return Err(PreferencesError::InvalidGuide(format!(
+                "session note exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
+            ))
+            .into());
+        }
         let db_path = {
             let mut g = self.inner.lock().expect("service lock");
             if let Some(cand_id) = dismiss_candidate_id {
                 let _ = g.preferences.dismiss_item(cand_id);
+                g.pending_share_plan = None;
                 let _ = g.ledger.save_preferences(&g.preferences);
             }
             g.db_path.clone()
@@ -398,6 +477,17 @@ impl DesktopService {
         };
         let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
         map.entry(db_path).or_default().push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Saves a pending long guide/proposal for "Just this chat" in memory and dismisses it on disk.
+    pub fn save_just_this_chat_from_guide(
+        &self,
+        guide_id: &str,
+        edited_text: &str,
+    ) -> Result<EphemeralChatPreference, ServiceError> {
+        let entry = self.save_just_this_chat_preference(edited_text, None)?;
+        let _ = self.dismiss_guide(guide_id);
         Ok(entry)
     }
 
@@ -465,6 +555,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         g.preferences.chat_personalization_enabled = enabled;
         g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
     }
@@ -474,6 +565,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         g.preferences.agent_personalization_enabled = enabled;
         g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
     }
@@ -491,6 +583,7 @@ impl DesktopService {
             g.preferences.enabled_categories.remove(&category);
         }
         g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
     }
@@ -567,14 +660,24 @@ impl DesktopService {
         g.preferences.chat_personalization_enabled = chat_enabled;
         g.preferences.agent_personalization_enabled = agent_enabled;
         g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
     }
 
     pub fn set_active_agent_guide(&self, guide_id: Option<String>) -> Result<(), ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
+        if let Some(ref gid) = guide_id {
+            let valid = g.preferences.guides.iter().any(|guide| {
+                guide.id == *gid && guide.status == PreferenceStatus::Approved && guide.enabled
+            });
+            if !valid {
+                return Err(PreferencesError::NotFound(gid.clone()).into());
+            }
+        }
         g.preferences.active_agent_guide_id = guide_id;
         g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
     }
@@ -582,6 +685,73 @@ impl DesktopService {
     pub fn approve_guide(&self, id: &str) -> Result<(), ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
         g.preferences.approve_guide(id)?;
+        g.pending_share_plan = None;
+        g.ledger.save_preferences(&g.preferences)?;
+        Ok(())
+    }
+
+    /// Approves a pending guide with optional edited body text (lossless up to `MAX_GUIDE_BODY_BYTES`).
+    pub fn approve_guide_with_body(
+        &self,
+        id: &str,
+        edited_body: Option<&str>,
+    ) -> Result<PreferenceGuide, ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let guide = g
+            .preferences
+            .guides
+            .iter_mut()
+            .find(|guide| guide.id == id)
+            .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
+        if let Some(raw) = edited_body {
+            let scrubbed = PrivacyShield::scrub_secrets(raw)
+                .0
+                .replace("\r\n", "\n")
+                .trim()
+                .to_owned();
+            if scrubbed.is_empty() {
+                return Err(PreferencesError::EmptyText.into());
+            }
+            if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
+                return Err(PreferencesError::InvalidGuide(format!(
+                    "guide exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
+                ))
+                .into());
+            }
+            guide.body_sha256 = format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(scrubbed.as_bytes()))
+            );
+            if guide.id.starts_with("profile-long-") {
+                guide.when = format!(
+                    "Saved How I Work entry ({} chars, preserved losslessly without truncation)",
+                    scrubbed.chars().count()
+                );
+            }
+            guide.body = scrubbed;
+        }
+        guide.status = PreferenceStatus::Approved;
+        guide.enabled = true;
+        guide.updated_at = Utc::now();
+        let out = guide.clone();
+        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
+        g.pending_share_plan = None;
+        g.ledger.save_preferences(&g.preferences)?;
+        Ok(out)
+    }
+
+    /// Deletes a local manual guide and clears active selection if needed.
+    pub fn delete_guide(&self, id: &str) -> Result<(), ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let before = g.preferences.guides.len();
+        g.preferences.guides.retain(|guide| guide.id != id);
+        if g.preferences.guides.len() == before {
+            return Err(PreferencesError::NotFound(id.to_owned()).into());
+        }
+        if g.preferences.active_agent_guide_id.as_deref() == Some(id) {
+            g.preferences.active_agent_guide_id = None;
+        }
+        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
         g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
         Ok(())
@@ -668,11 +838,15 @@ impl DesktopService {
             })
             .collect();
 
-        if req.destination == ResolutionDestination::LocalChat {
+        let mut available = Vec::new();
+        let mut excluded = Vec::new();
+        let mut estimated_bytes = resolved.estimated_bytes;
+
+        {
             let map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ephemerals) = map.get(&db_path) {
                 for ep in ephemerals {
-                    included.push(ProvenanceRow {
+                    let row = ProvenanceRow {
                         id: format!("chat-only:{}", ep.id),
                         label: "Just this chat".into(),
                         text_preview: ep.text.clone(),
@@ -680,15 +854,37 @@ impl DesktopService {
                             "Session only · {} (not saved to disk)",
                             ep.created_at
                         ),
-                        reason_detail: "Included for this chat session only.".into(),
-                        bytes: ep.text.len(),
-                    });
+                        reason_detail: match (req.destination, resolved.personalization_active) {
+                            (ResolutionDestination::LocalChat, true) => {
+                                "Included for this chat session only.".into()
+                            }
+                            (ResolutionDestination::LocalChat, false) => {
+                                "Excluded because Chat personalization is turned off.".into()
+                            }
+                            (ResolutionDestination::LocalCloakAgent, _) => {
+                                "Session-only note for Local Chat (not sent to Local Agent).".into()
+                            }
+                        },
+                        bytes: if req.destination == ResolutionDestination::LocalChat
+                            && resolved.personalization_active
+                        {
+                            ep.text.len()
+                        } else {
+                            0
+                        },
+                    };
+                    match (req.destination, resolved.personalization_active) {
+                        (ResolutionDestination::LocalChat, true) => {
+                            estimated_bytes = estimated_bytes.saturating_add(ep.text.len());
+                            included.push(row);
+                        }
+                        (ResolutionDestination::LocalChat, false) => excluded.push(row),
+                        (ResolutionDestination::LocalCloakAgent, _) => available.push(row),
+                    }
                 }
             }
         }
-
-        let mut available = Vec::new();
-        let mut excluded = Vec::new();
+        let estimated_tokens = estimated_bytes.div_ceil(4);
         for om in &resolved.omitted_items {
             let text_preview = lookup_text_for_id(&doc, &om.id).unwrap_or_default();
             let row = ProvenanceRow {
@@ -721,9 +917,9 @@ impl DesktopService {
             destination_label,
             personalization_active: resolved.personalization_active,
             revision: resolved.revision,
-            estimated_bytes: resolved.estimated_bytes,
+            estimated_bytes,
             budget_bytes: req.budget_bytes,
-            estimated_tokens: resolved.estimated_tokens,
+            estimated_tokens,
             included,
             available,
             excluded,
@@ -802,25 +998,27 @@ impl DesktopService {
         reason: &str,
     ) -> Result<RevocationReport, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
-        let mut revoked_count = 0usize;
+        let mut revs_to_revoke = BTreeSet::new();
         for req in [
             ResolveRequest::for_local_agent(g.preferences.active_agent_guide_id.clone()),
             ResolveRequest::for_local_chat(),
         ] {
             if let Ok(res) = resolve_preferences(&g.preferences, &req) {
-                g.preferences.revoke_revision(res.revision);
-                revoked_count += 1;
+                revs_to_revoke.insert(res.revision);
             }
         }
         let mut invalidated_juniper_run = false;
         if let Some(mut run) = g.last_juniper_run.clone() {
-            g.preferences.revoke_revision(run.pinned_revision.clone());
+            revs_to_revoke.insert(run.pinned_revision.clone());
             run.patch_invalidated = true;
             run.revoked = true;
             run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
             g.last_juniper_run = Some(run);
             invalidated_juniper_run = true;
-            revoked_count += 1;
+        }
+        let revoked_count = revs_to_revoke.len();
+        for rev in revs_to_revoke {
+            g.preferences.revoke_revision(rev);
         }
         g.preferences.agent_personalization_enabled = false;
         let invalidated_share_plan = g.pending_share_plan.take().is_some();
@@ -885,6 +1083,7 @@ impl DesktopService {
             ))
             .into());
         }
+        verify_onefold_dir_has_no_escaping_symlinks(folder)?;
         let (doc, isolated_root) = {
             let g = self.inner.lock().expect("service lock");
             (
@@ -920,6 +1119,15 @@ impl DesktopService {
                             clean.chars().take(72).collect::<String>()
                         ),
                     });
+                } else if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
+                    conflicts.push(OnefoldConflictItem {
+                        kind: "long_core_entry".into(),
+                        target: frag.layer_label.clone(),
+                        detail: format!(
+                            "Long entry ({} chars > 500) will be preserved losslessly as a full-length guide instead of truncating.",
+                            clean.chars().count()
+                        ),
+                    });
                 }
             }
         }
@@ -945,24 +1153,42 @@ impl DesktopService {
                 }
             }
             if !cand.restricted_runtimes.is_empty() {
+                let has_pi = cand
+                    .restricted_runtimes
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case("pi"));
+                let pi_suffix = if has_pi {
+                    " Standalone Pi targets never grant access to embedded Nanocode."
+                } else {
+                    ""
+                };
                 conflicts.push(OnefoldConflictItem {
                     kind: "runtime_scoped".into(),
                     target: cand.id.clone(),
                     detail: format!(
-                        "Scoped to external runtime(s) ({}) — excluded unless explicitly selected as a local copy.",
+                        "Scoped to external runtime ({}) — excluded unless explicitly selected as a local copy.{pi_suffix}",
                         cand.restricted_runtimes.join(", ")
                     ),
                 });
             }
         }
         if preview.excluded_references_count > 0 {
+            let ref_label = if preview.excluded_references_count == 1 {
+                "1 reference file"
+            } else {
+                "reference files"
+            };
             conflicts.push(OnefoldConflictItem {
                 kind: "references_excluded".into(),
                 target: "references/".into(),
-                detail: format!(
-                    "{} reference file(s) excluded by default for safety.",
-                    preview.excluded_references_count
-                ),
+                detail: if preview.excluded_references_count == 1 {
+                    format!("{ref_label} excluded by default for safety.")
+                } else {
+                    format!(
+                        "{} {ref_label} excluded by default for safety.",
+                        preview.excluded_references_count
+                    )
+                },
             });
         }
 
@@ -987,16 +1213,76 @@ impl DesktopService {
         auto_approve: bool,
     ) -> Result<(usize, usize), ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
-        let counts = accept_onefold_import(
+        // Separate >500-char core lines so they are preserved losslessly as full-length guides
+        // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
+        let mut short_preview = preview.clone();
+        let mut extra_long_guides = 0usize;
+        for frag in &mut short_preview.core_fragments {
+            if !selected_core_indices.contains(&frag.index) {
+                continue;
+            }
+            let mut kept_short_lines = Vec::new();
+            for raw_line in frag.text.lines() {
+                let clean = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+                if clean.is_empty() || clean.starts_with('#') {
+                    continue;
+                }
+                if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
+                    let body_sha =
+                        format!("sha256:{}", hex::encode(Sha256::digest(clean.as_bytes())));
+                    let already =
+                        g.preferences
+                            .guides
+                            .iter()
+                            .any(|existing| match &existing.source {
+                                GuideSource::OnefoldLocalCopy {
+                                    original_path,
+                                    original_sha256,
+                                    ..
+                                } => {
+                                    original_path == &frag.source_path
+                                        && original_sha256 == &body_sha
+                                }
+                                _ => false,
+                            });
+                    if !already && clean.len() <= MAX_GUIDE_BODY_BYTES {
+                        let status = if auto_approve {
+                            PreferenceStatus::Approved
+                        } else {
+                            PreferenceStatus::Pending
+                        };
+                        let mut guide = build_lossless_guide(
+                            clean,
+                            AiProfileCategory::HowIWork,
+                            PreferenceScope::OnThisDeviceCloakAgent,
+                            status,
+                        );
+                        guide.source = GuideSource::OnefoldLocalCopy {
+                            original_path: frag.source_path.clone(),
+                            layer_label: frag.layer_label.clone(),
+                            original_sha256: body_sha,
+                            repurposed_from_runtimes: Vec::new(),
+                        };
+                        g.preferences.upsert_guide(guide);
+                        extra_long_guides += 1;
+                    }
+                } else {
+                    kept_short_lines.push(raw_line);
+                }
+            }
+            frag.text = kept_short_lines.join("\n");
+        }
+
+        let (items_added, guides_added) = accept_onefold_import(
             &mut g.preferences,
-            preview,
+            &short_preview,
             selected_core_indices,
             selected_guide_ids,
             auto_approve,
         )?;
         g.pending_share_plan = None;
         g.ledger.save_preferences(&g.preferences)?;
-        Ok(counts)
+        Ok((items_added, guides_added + extra_long_guides))
     }
 
     /// Host-only preview for sharing approved preferences to external apps in the isolated home.

@@ -8,10 +8,13 @@ use cloak_core::models::{
     detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
 use cloak_desktop_service::{ModelInventoryEntry, OfflinePackStatus};
+use cloak_ui_kit::human_plural;
 use serde::Deserialize;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The 4 Local Models category tabs required across macOS, Windows, and Linux.
@@ -99,12 +102,25 @@ pub(crate) struct HostHardwareSummary {
     pub os_label: String,
 }
 
+pub(crate) fn friendly_os_name(os: &str) -> &'static str {
+    match os {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => "Desktop",
+    }
+}
+
 pub(crate) fn detect_host_hardware() -> HostHardwareSummary {
     let ram_gib = detect_system_memory_gib()
         .unwrap_or(16)
         .min(u32::MAX as u64) as u32;
     let gpu_backend = detect_gpu_backend().label().to_owned();
-    let os_label = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+    let os_label = format!(
+        "{} ({})",
+        friendly_os_name(std::env::consts::OS),
+        std::env::consts::ARCH
+    );
     HostHardwareSummary {
         ram_gib,
         gpu_backend,
@@ -170,19 +186,25 @@ fn hf_tree_url(repo: &str, revision: &str) -> String {
 
 /// Builds the full 4-category Local Models catalog from `cloak-core` (`TESTED_LOCAL_MODELS_JSON` +
 /// `load_curated_catalog` + `NVIDIA Nemotron-3.5-Decision-8B-NVFP4`) merged with live disk status.
+/// Deduplicates across `id` and `manifest_name` and marks exactly ONE hardware-matched pick.
 pub(crate) fn build_local_model_catalog(
     host_installed: &[ModelInventoryEntry],
     hw: &HostHardwareSummary,
 ) -> Vec<LocalModelEntry> {
     let mut entries = Vec::new();
-    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
+    let curated_list = load_curated_catalog(None).unwrap_or_default();
+    let curated_by_manifest: BTreeMap<String, &cloak_core::models::CatalogModelSpec> = curated_list
+        .iter()
+        .map(|s| (s.manifest_name.clone(), s))
+        .collect();
 
     // 1. Featured Fast Decisions model: NVIDIA Nemotron-3.5-Decision-8B-NVFP4.
     let nemotron_installed = host_installed
         .iter()
         .find(|m| m.id.contains("nemotron"))
         .is_some_and(|m| m.installed);
-    seen_ids.insert("nvidia-nemotron-3.5-decision-8b-nvfp4".to_owned());
+    seen_keys.insert("nvidia-nemotron-3.5-decision-8b-nvfp4".to_owned());
     entries.push(LocalModelEntry {
         id: "nvidia-nemotron-3.5-decision-8b-nvfp4".into(),
         display_name: "NVIDIA Nemotron-3.5-Decision-8B-NVFP4".into(),
@@ -206,20 +228,38 @@ pub(crate) fn build_local_model_catalog(
         opt_in_large: false,
         supports_vision: false,
         supports_tools: true,
-        recommended_for_host: hw.ram_gib >= 12,
+        recommended_for_host: false,
         highlight_tag: Some("Staged Decision".into()),
     });
 
     // 2. Full tested local models catalog from `reference/tested-local-models.json`.
     if let Ok(raw_list) = serde_json::from_str::<Vec<RawTestedModel>>(TESTED_LOCAL_MODELS_JSON) {
         for raw in raw_list {
+            let curated_match = curated_by_manifest.get(&raw.id).copied().or_else(|| {
+                raw.built_in_model_name
+                    .as_deref()
+                    .and_then(|bn| curated_by_manifest.get(bn).copied())
+            });
             let match_inv = host_installed.iter().find(|m| {
-                m.id == raw.id || raw.built_in_model_name.as_deref() == Some(m.id.as_str())
+                m.id == raw.id
+                    || raw.built_in_model_name.as_deref() == Some(m.id.as_str())
+                    || curated_match.is_some_and(|c| c.id == m.id)
             });
             let category = map_tested_role(&raw.id, &raw.role, raw.min_ram_gib);
             let opt_in_large = raw.min_ram_gib >= 64 || raw.download_gb >= 100.0;
-            let url = hf_tree_url(&raw.repo, &raw.revision);
-            seen_ids.insert(raw.id.clone());
+            // Prefer exact pinned shard download URL from curated catalog when available.
+            let url = curated_match
+                .and_then(|spec| spec.files.first())
+                .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
+                .unwrap_or_else(|| hf_tree_url(&raw.repo, &raw.revision));
+            seen_keys.insert(raw.id.clone());
+            if let Some(bn) = &raw.built_in_model_name {
+                seen_keys.insert(bn.clone());
+            }
+            if let Some(c) = curated_match {
+                seen_keys.insert(c.id.clone());
+                seen_keys.insert(c.manifest_name.clone());
+            }
             entries.push(LocalModelEntry {
                 id: raw.id,
                 display_name: raw.name,
@@ -245,62 +285,67 @@ pub(crate) fn build_local_model_catalog(
         }
     }
 
-    // 3. Any additional curated cross-OS catalog specs from `cloak_core::models::load_curated_catalog`.
-    if let Ok(curated) = load_curated_catalog(None) {
-        for spec in curated {
-            if !seen_ids.insert(spec.id.clone()) {
-                continue;
-            }
-            let match_inv = host_installed.iter().find(|m| m.id == spec.id);
-            let download_url = spec
-                .files
-                .first()
-                .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
-                .unwrap_or_else(|| hf_tree_url(&spec.repo, &spec.revision));
-            let min_ram = spec.memory_gib.ceil().max(4.0) as u32;
-            let category = match spec.role {
-                cloak_core::models::ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
-                cloak_core::models::ModelRole::Everyday => ModelCategoryTab::EverydayAgentic,
-                cloak_core::models::ModelRole::CodingTools
-                | cloak_core::models::ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
-            };
-            let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
-            entries.push(LocalModelEntry {
-                id: spec.id,
-                display_name: spec.display_name,
-                category,
-                engine: spec.engine,
-                repo: spec.repo,
-                revision: spec.revision,
-                download_url,
-                license: spec.license,
-                summary: spec.summary,
-                download_gb: (spec.total_bytes as f64) / 1_000_000_000.0,
-                working_memory_gb: spec.memory_gib,
-                min_ram_gib: min_ram,
-                context_tokens: spec.context_tokens,
-                installed: match_inv.is_some_and(|m| m.installed),
-                has_partials: match_inv.is_some_and(|m| m.has_partials),
-                opt_in_large,
-                supports_vision: spec.has_mmproj,
-                supports_tools: true,
-                recommended_for_host: false,
-                highlight_tag: opt_in_large.then(|| "64 GB+ Opt-in".into()),
-            });
+    // 3. Remaining unique curated cross-OS catalog specs (e.g. SmolLM2 360M, Qwen3 4B).
+    for spec in curated_list {
+        if seen_keys.contains(&spec.id) || seen_keys.contains(&spec.manifest_name) {
+            continue;
         }
+        seen_keys.insert(spec.id.clone());
+        seen_keys.insert(spec.manifest_name.clone());
+        let match_inv = host_installed
+            .iter()
+            .find(|m| m.id == spec.id || m.id == spec.manifest_name);
+        let download_url = spec
+            .files
+            .first()
+            .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
+            .unwrap_or_else(|| hf_tree_url(&spec.repo, &spec.revision));
+        let min_ram = spec.memory_gib.ceil().max(4.0) as u32;
+        let category = match spec.role {
+            cloak_core::models::ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
+            cloak_core::models::ModelRole::Everyday => ModelCategoryTab::EverydayAgentic,
+            cloak_core::models::ModelRole::CodingTools
+            | cloak_core::models::ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
+        };
+        let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
+        entries.push(LocalModelEntry {
+            id: spec.id,
+            display_name: spec.display_name,
+            category,
+            engine: spec.engine,
+            repo: spec.repo,
+            revision: spec.revision,
+            download_url,
+            license: spec.license,
+            summary: spec.summary,
+            download_gb: (spec.total_bytes as f64) / 1_000_000_000.0,
+            working_memory_gb: spec.memory_gib,
+            min_ram_gib: min_ram,
+            context_tokens: spec.context_tokens,
+            installed: match_inv.is_some_and(|m| m.installed),
+            has_partials: match_inv.is_some_and(|m| m.has_partials),
+            opt_in_large,
+            supports_vision: spec.has_mmproj,
+            supports_tools: true,
+            recommended_for_host: false,
+            highlight_tag: opt_in_large.then(|| "64 GB+ Opt-in".into()),
+        });
     }
 
-    // Mark the single best hardware-matched everyday recommendation for this host.
+    // Mark the SINGLE best hardware-matched recommendation for this machine's RAM tier.
     let best_id = if hw.ram_gib >= 32 {
         "qwen4-35b-a3b-ud-q3"
     } else if hw.ram_gib >= 16 {
         "inkling-mini-ora-2.6bpw"
+    } else if hw.ram_gib >= 12 {
+        "nvidia-nemotron-3.5-decision-8b-nvfp4"
     } else {
         "qwen35-4b-vmlx"
     };
     for e in &mut entries {
-        if e.id == best_id || e.id == "inkling-2-mini-2.6" && best_id == "inkling-mini-ora-2.6bpw" {
+        if e.id == best_id {
             e.recommended_for_host = true;
+            break;
         }
     }
 
@@ -425,14 +470,15 @@ pub(crate) fn build_categorized_offline_packs(
     let mut out = Vec::new();
 
     // Group 1: Local AI runtime packs + bundled reference offline datasets.
+    let vmlx_live = host_packs.iter().find(|p| p.id == "runtime-vmlx");
     out.push(CategorizedOfflinePack {
         id: "runtime-vmlx".into(),
         group: OfflinePackGroup::LocalAi,
         name: "Local AI Engine Pack (llama.cpp / MLX)".into(),
         summary: "Verified sandboxed local inference runtime binaries pinned by SHA-256.".into(),
         source_url: "https://github.com/regents-ai/cloak/releases".into(),
-        installed_files: 1,
-        total_files: 1,
+        installed_files: vmlx_live.map_or(0, |p| p.installed_files),
+        total_files: vmlx_live.map_or(1, |p| p.total_files.max(1)),
         size_label: "142 MB".into(),
         requires_tor: false,
         searchable: false,
@@ -553,25 +599,61 @@ pub(crate) struct LocalPqcAuditReport {
     pub findings: Vec<LocalPqcFinding>,
 }
 
-/// Strictly read-only, zero-egress Local PQC Audit scanning local SSH key algorithms,
-/// `~/.ssh/config` KEX preferences, and Cloak's local symmetric/PQ posture.
-pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let ssh_dir = home.join(".ssh");
-    let mut findings = Vec::new();
+const MAX_PQC_AUDIT_FILE_BYTES: u64 = 64 * 1024;
 
-    let mut legacy_rsa_keys = Vec::new();
+/// Reads a regular non-symlink UTF-8 file up to `MAX_PQC_AUDIT_FILE_BYTES` (blocks FIFO/symlink hangs).
+fn read_regular_file_capped(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PQC_AUDIT_FILE_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PQC_AUDIT_FILE_BYTES as usize));
+    file.take(MAX_PQC_AUDIT_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Checks whether `~/.ssh/config` contains an ACTIVE (non-commented) `KexAlgorithms` line
+/// enabling ML-KEM-768 or sntrup761 post-quantum hybrid key exchange.
+pub(crate) fn ssh_config_has_active_pq_kex(raw_config: &str) -> bool {
+    for raw_line in raw_config.lines() {
+        let code = raw_line.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let lower = code.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("kexalgorithms")
+            .and_then(|s| s.strip_prefix([' ', '\t', '=']));
+        if let Some(val) = rest
+            && (val.contains("mlkem768x25519") || val.contains("sntrup761x25519"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Audits a specific `.ssh` directory strictly read-only with zero network egress.
+pub(crate) fn run_offline_local_pqc_audit_in(ssh_dir: &Path) -> LocalPqcAuditReport {
+    let mut findings = Vec::new();
+    let mut legacy_keys = Vec::new();
     let mut modern_ed25519_keys = 0usize;
-    if let Ok(rd) = fs::read_dir(&ssh_dir) {
-        for ent in rd.flatten() {
+    let mut skipped_symlinks = 0usize;
+
+    if let Ok(rd) = fs::read_dir(ssh_dir) {
+        for ent in rd.flatten().take(256) {
             let p = ent.path();
             if p.extension().and_then(|e| e.to_str()) != Some("pub") {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&p) else {
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                skipped_symlinks += 1;
+                continue;
+            }
+            let Some(raw) = read_regular_file_capped(&p) else {
                 continue;
             };
             let first = raw.split_whitespace().next().unwrap_or("");
@@ -580,21 +662,33 @@ pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
                 .and_then(|n| n.to_str())
                 .unwrap_or("key.pub")
                 .to_owned();
-            if first.starts_with("ssh-rsa") || first.starts_with("ecdsa-") {
-                legacy_rsa_keys.push(name);
+            if first.starts_with("ssh-rsa")
+                || first.starts_with("ssh-dss")
+                || first.starts_with("ecdsa-")
+            {
+                legacy_keys.push(name);
             } else if first.starts_with("ssh-ed25519") || first.starts_with("sk-ssh-ed25519") {
                 modern_ed25519_keys += 1;
             }
         }
     }
 
-    if legacy_rsa_keys.is_empty() {
+    if legacy_keys.is_empty() {
+        let symlink_note = if skipped_symlinks > 0 {
+            format!(
+                " (skipped {} symlinked .pub file)",
+                human_plural(skipped_symlinks, "entry", "entries")
+            )
+        } else {
+            String::new()
+        };
         findings.push(LocalPqcFinding {
             id: "pqc-ssh-keys".into(),
             area: "SSH Public Keys".into(),
             status: "Ready",
             summary: format!(
-                "No legacy RSA/ECDSA .pub keys detected ({modern_ed25519_keys} Ed25519 key(s) found)."
+                "No legacy RSA/DSA/ECDSA .pub keys detected ({} found){symlink_note}.",
+                human_plural(modern_ed25519_keys, "Ed25519 key", "Ed25519 keys")
             ),
             remediation: "Keep hostbound Ed25519 or hardware-backed FIDO2 keys for Git signing."
                 .into(),
@@ -605,28 +699,28 @@ pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
             area: "SSH Public Keys".into(),
             status: "Review",
             summary: format!(
-                "Found {} legacy key(s): {}",
-                legacy_rsa_keys.len(),
-                legacy_rsa_keys.join(", ")
+                "Found {}: {}",
+                human_plural(legacy_keys.len(), "legacy key", "legacy keys"),
+                legacy_keys.join(", ")
             ),
             remediation: concat!(
-                "Rotate legacy RSA/ECDSA keys to ssh-ed25519 and enable ",
+                "Rotate legacy RSA/DSA/ECDSA keys to ssh-ed25519 and enable ",
                 "OpenSSH 9.9+ hybrid KEX (mlkem768x25519-sha256)."
             )
             .into(),
         });
     }
 
-    let ssh_cfg = fs::read_to_string(ssh_dir.join("config")).unwrap_or_default();
-    let has_pq_kex = ssh_cfg.contains("mlkem768x25519") || ssh_cfg.contains("sntrup761x25519");
+    let ssh_cfg = read_regular_file_capped(&ssh_dir.join("config")).unwrap_or_default();
+    let has_pq_kex = ssh_config_has_active_pq_kex(&ssh_cfg);
     findings.push(LocalPqcFinding {
         id: "pqc-ssh-kex".into(),
         area: "SSH Hybrid Key Exchange".into(),
         status: if has_pq_kex { "Ready" } else { "Advisory" },
         summary: if has_pq_kex {
-            "~/.ssh/config explicitly configures post-quantum hybrid KEX.".into()
+            "~/.ssh/config actively configures post-quantum hybrid KEX.".into()
         } else {
-            "No explicit KexAlgorithms hybrid PQ directive found in ~/.ssh/config (relies on OpenSSH default)."
+            "No active KexAlgorithms hybrid PQ directive found in ~/.ssh/config (relies on OpenSSH default)."
                 .into()
         },
         remediation: "Add `KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com` for OpenSSH 9.9+.".into(),
@@ -654,4 +748,39 @@ pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
         zero_egress_verified: true,
         findings,
     }
+}
+
+/// Strictly read-only, zero-egress Local PQC Audit scanning local SSH key algorithms,
+/// `~/.ssh/config` KEX preferences, and Cloak's local symmetric/PQ posture.
+pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    run_offline_local_pqc_audit_in(&home.join(".ssh"))
+}
+
+/// Strictly side-effect-free inspection of on-disk `.ekv` encrypted KV cache blobs.
+/// Never creates directories or opens keys during read.
+pub(crate) fn inspect_kv_cache_readonly(data_dir: &Path) -> (usize, u64) {
+    let kv_dir = cloak_core::encrypted_kv_cache::EncryptedKvCache::default_dir(data_dir);
+    let Ok(rd) = fs::read_dir(&kv_dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for ent in rd.flatten().take(4_096) {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("ekv") {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            count += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    (count, bytes)
 }

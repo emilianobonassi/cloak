@@ -2,10 +2,12 @@
 //! Audit), and Pillar 7 (`datasets`, `archive`, `local_access`, `overview`) renderers.
 
 use crate::spheres::local::break_ui::{
-    SnapshotRow, inbox_items_for_mode, pqc_report_for_mode, snapshots_for_mode,
+    SnapshotRow, apply_packs_break_ui, inbox_items_for_mode, pqc_report_for_mode,
+    snapshots_for_mode,
 };
 use crate::spheres::local::catalog::{
-    OfflinePackGroup, build_categorized_offline_packs, run_offline_local_pqc_audit,
+    OfflinePackGroup, build_categorized_offline_packs, build_local_model_catalog,
+    detect_host_hardware, friendly_os_name, run_offline_local_pqc_audit,
 };
 use crate::spheres::local::registry::{
     LocalPage, adaptive_row, blocked_download_reason, direct_downloads_allowed,
@@ -21,7 +23,7 @@ use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, human_plural,
     metric_tile, middle_truncate, notice_banner, page_header, quiet_value, row_divider,
-    section_card, section_header, settings_group, settings_row,
+    section_card, section_header, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -250,40 +252,46 @@ impl WorkspaceWindow {
                                                 )
                                                 .ok()
                                         });
-                                    let ent = local_ui_entity(&this.window_id, cx);
-                                    ent.update(cx, |s, cx| {
-                                        let next_n = s.snapshots.len() + 1;
-                                        let (id, sha, bytes) = match disk_meta {
-                                            Some(m) => (
-                                                m.id.to_string(),
-                                                m.sha256.chars().take(16).collect(),
-                                                m.byte_len as u64,
-                                            ),
-                                            None => (
-                                                format!("snap-live-{next_n}"),
-                                                format!("{:016x}", next_n * 7919),
-                                                payload.len() as u64,
-                                            ),
-                                        };
-                                        s.snapshots.insert(
-                                            0,
-                                            SnapshotRow {
-                                                id,
-                                                kind: "Combined",
-                                                label: format!("Manual snapshot #{next_n}"),
-                                                sha256_short: sha,
-                                                created_at: chrono::Utc::now()
-                                                    .format("%H:%M:%S UTC")
-                                                    .to_string(),
-                                                bytes,
-                                            },
-                                        );
-                                        s.status_notice = Some(
-                                            "Captured owner-only 0600 Knowledge Snapshot (SHA-256 deduplicated, max 50 retained)."
-                                                .into(),
-                                        );
-                                        cx.notify();
-                                    });
+                                        let ent = local_ui_entity(&this.window_id, cx);
+                                        ent.update(cx, |s, cx| {
+                                            let next_n = s.snapshots.len() + 1;
+                                            let (id, sha, bytes) = match disk_meta {
+                                                Some(m) => (
+                                                    m.id.to_string(),
+                                                    m.sha256.chars().take(16).collect(),
+                                                    m.byte_len as u64,
+                                                ),
+                                                None => (
+                                                    format!("snap-live-{next_n}"),
+                                                    format!("{:016x}", next_n * 7919),
+                                                    payload.len() as u64,
+                                                ),
+                                            };
+                                            if s.snapshots.iter().any(|existing| existing.id == id) {
+                                                s.status_notice = Some(format!(
+                                                    "Workspace unchanged since latest snapshot (sha256:{sha} deduplicated)."
+                                                ));
+                                            } else {
+                                                s.snapshots.insert(
+                                                    0,
+                                                    SnapshotRow {
+                                                        id,
+                                                        kind: "Combined",
+                                                        label: format!("Manual snapshot #{next_n}"),
+                                                        sha256_short: sha,
+                                                        created_at: chrono::Utc::now()
+                                                            .format("%H:%M:%S UTC")
+                                                            .to_string(),
+                                                        bytes,
+                                                    },
+                                                );
+                                                s.status_notice = Some(
+                                                    "Captured owner-only 0600 Knowledge Snapshot (SHA-256 deduplicated, max 50 retained)."
+                                                        .into(),
+                                                );
+                                            }
+                                            cx.notify();
+                                        });
                                     cx.notify();
                                 })),
                         )
@@ -408,12 +416,30 @@ impl WorkspaceWindow {
                                     .ghost()
                                     .label("Rollback")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_local_status_notice(
-                                            format!(
-                                                "Prepared non-destructive rollback preview for snapshot '{lbl}'."
-                                            ),
-                                            cx,
-                                        );
+                                        let verified_detail = uuid::Uuid::parse_str(&sid)
+                                            .ok()
+                                            .and_then(|uid| {
+                                                this.service.db_path().parent().and_then(|dir| {
+                                                    KnowledgeHistoryStore::open(dir).get(uid).ok()
+                                                })
+                                            })
+                                            .map(|snap| {
+                                                format!(
+                                                    "Verified on-disk rollback preview for '{lbl}' ({}, sha256:{}).",
+                                                    format_bytes(snap.meta.byte_len as u64),
+                                                    snap.meta
+                                                        .sha256
+                                                        .chars()
+                                                        .take(16)
+                                                        .collect::<String>()
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                format!(
+                                                    "Prepared non-destructive rollback preview for snapshot '{lbl}'."
+                                                )
+                                            });
+                                        this.set_local_status_notice(verified_detail, cx);
                                     })),
                                 cx,
                             ))
@@ -432,6 +458,7 @@ impl WorkspaceWindow {
         let narrow_320 = ui.narrow_320_preview;
         let running = ui.secrets_broker_running;
         let git_only = ui.git_signing_only;
+        let pqc_running = ui.pqc_audit_running;
         let pqc_scroll = ui.pqc_scroll.clone();
         let pqc_report = pqc_report_for_mode(ui.pqc_audit_report.clone(), break_mode);
 
@@ -503,9 +530,15 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("secrets-broker-policy-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Broker Status & Upstream SSH Agent",
-                        Some(format!("Upstream socket ({}): {agent_socket_hint}", caps.os).into()),
+                        Some(
+                            format!(
+                                "Upstream socket ({}): {agent_socket_hint}",
+                                friendly_os_name(caps.os)
+                            )
+                            .into(),
+                        ),
                         local_boundary_pill(
                             if running { "Running · Owner-only" } else { "Stopped" },
                             if running {
@@ -518,7 +551,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Git Signing Only Guard",
                         Some(
                             "Restricts forwarded SSH keys to git commit/tag signing namespaces (blocks interactive remote login)."
@@ -538,7 +571,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Pinned known_hosts & Audit Log",
                         Some(
                             "Hostbound OpenSSH 8.9+ verification with secret-free rotating audit.log (owner-only 0600)."
@@ -569,7 +602,12 @@ impl WorkspaceWindow {
                         Button::new("local-pqc-audit-run")
                             .xsmall()
                             .primary()
-                            .label("Run Offline PQC Audit")
+                            .label(if pqc_running {
+                                "Auditing…"
+                            } else {
+                                "Run Offline PQC Audit"
+                            })
+                            .disabled(pqc_running)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_offline_pqc_audit(cx);
                             })),
@@ -639,7 +677,7 @@ impl WorkspaceWindow {
                                 if ix > 0 {
                                     grp = grp.child(row_divider(cx));
                                 }
-                                grp = grp.child(settings_row(
+                                grp = grp.child(adaptive_row(
                                     format!("{} · {}", f.area, f.status),
                                     Some(format!("{} — {}", f.summary, f.remediation).into()),
                                     local_boundary_pill(
@@ -667,17 +705,26 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, pack_levels) = {
+        let (break_mode, narrow_320, pack_levels, packs_scroll) = {
             let u = ui_ent.read(cx);
-            (u.break_ui_mode, u.offline_pack_levels.clone())
+            (
+                u.break_ui_mode,
+                u.narrow_320_preview,
+                u.offline_pack_levels.clone(),
+                u.packs_scroll.clone(),
+            )
         };
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
         let tor_ready = sess.tor_available && !sess.offline_session_enforced;
-        let packs = if break_mode == BreakUiMode::Empty {
-            Vec::new()
+        let packs = apply_packs_break_ui(
+            build_categorized_offline_packs(&host.offline_packs),
+            break_mode,
+        );
+        let mode_bar_label = if sess.security_profile == SecurityProfile::AnonCloud && tor_ready {
+            "Direct clearnet packs (Local AI / Sandbox; Tor packs remain available)"
         } else {
-            build_categorized_offline_packs(&host.offline_packs)
+            "Offline Pack installation"
         };
 
         v_flex()
@@ -714,20 +761,70 @@ impl WorkspaceWindow {
             .when(!online_ok, |el| {
                 el.child(render_inline_mode_switch_bar(
                     "offline-packs-mode-switch",
-                    "Offline Pack installation",
+                    mode_bar_label,
                     sess.security_profile,
                     sess.offline_session_enforced,
                     cx,
                 ))
             })
-            .children(OfflinePackGroup::ALL.iter().copied().map(|group| {
+            .when(packs.is_empty(), |el| {
+                el.child(render_empty_state(
+                    "offline-packs-empty",
+                    "No Offline Packs listed",
+                    "Optional packs stay hidden when empty or switch back to Live mode.",
+                    None,
+                    cx,
+                ))
+            })
+            .when(break_mode == BreakUiMode::Huge && !packs.is_empty(), |el| {
+                let rows = Arc::new(packs.clone());
+                let count = rows.len();
+                let row_h = if narrow_320 { 118.0 } else { 86.0 };
+                el.child(render_virtual_rows(
+                    "offline-packs-huge-virtual",
+                    count,
+                    row_h,
+                    360.0,
+                    &packs_scroll,
+                    cx,
+                    move |_this, ix, _win, cx| {
+                        let p = &rows[ix];
+                        v_flex()
+                            .id(format!("pack-vrow-{}", p.id))
+                            .w_full()
+                            .min_w_0()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(adaptive_row(
+                                format!(
+                                    "{} · {}/{} files · {}",
+                                    end_truncate(&p.name, 52),
+                                    p.installed_files,
+                                    p.total_files,
+                                    p.size_label
+                                ),
+                                Some(end_truncate(&p.summary, 110).into()),
+                                quiet_value(
+                                    if p.requires_tor { "Over Tor" } else { "Direct HTTPS" },
+                                    cx,
+                                ),
+                                cx,
+                            ))
+                    },
+                ))
+            })
+            .when(break_mode != BreakUiMode::Huge && !packs.is_empty(), |el| {
+                el.children(OfflinePackGroup::ALL.iter().copied().filter_map(|group| {
                 let group_packs: Vec<_> = packs
                     .iter()
                     .filter(|p| p.group == group)
                     .cloned()
                     .collect();
+                if group_packs.is_empty() {
+                    return None;
+                }
                 let is_money = group == OfflinePackGroup::PrivateMoneyTor;
-                v_flex()
+                Some(v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_2()
@@ -882,8 +979,9 @@ impl WorkspaceWindow {
                             &pack.source_url,
                             cx,
                         ))
-                    }))
+                    })))
             }))
+            })
     }
 
     /// Pillar 7, Page 15: `Local -> Backup & Restore` (v2 encrypted `.cloaklibrary`).
@@ -911,17 +1009,17 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("archive-v2-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Export Encrypted Intelligence Archive v2",
                         Some(
                             format!(
                                 concat!(
-                                    "Includes approved Library files, {} AI Profile items, ",
-                                    "{} guides, {} project grants, Recipes, and optional Private Inbox."
+                                    "Includes approved Library files, {}, {}, {}, ",
+                                    "Recipes, and optional Private Inbox."
                                 ),
-                                prefs.items.len(),
-                                prefs.guides.len(),
-                                ws.grants.len()
+                                human_plural(prefs.items.len(), "AI Profile item", "AI Profile items"),
+                                human_plural(prefs.guides.len(), "guide", "guides"),
+                                human_plural(ws.grants.len(), "project grant", "project grants"),
                             )
                             .into(),
                         ),
@@ -942,7 +1040,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Restore from .cloaklibrary v1 / v2",
                         Some(
                             "Validates AAD authenticity and previews path conflicts before touching any existing local files."
@@ -971,8 +1069,6 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_access_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
-        let ui_ent = local_ui_entity(&self.window_id, cx);
-        let loopback_only = ui_ent.read(cx).local_access_loopback_only;
 
         v_flex()
             .id("local-access-page")
@@ -992,24 +1088,28 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("local-access-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "CloakDoor Loopback Listener",
-                        Some(format!("Bound to 127.0.0.1:{} · Apps paused: {}", host.door_port, sess.apps_paused).into()),
-                        Checkbox::new("local-access-loopback-only")
-                            .label("Loopback only (127.0.0.1)")
-                            .checked(loopback_only)
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                let ent = local_ui_entity(&this.window_id, cx);
-                                ent.update(cx, |s, cx| {
-                                    s.local_access_loopback_only = *checked;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            })),
+                        Some(
+                            format!(
+                                concat!(
+                                    "Always bound to 127.0.0.1:{} (never 0.0.0.0) · ",
+                                    "Apps paused: {}. Use Settings -> Remote Hosts for encrypted tunnels."
+                                ),
+                                host.door_port,
+                                if sess.apps_paused { "Yes" } else { "No" }
+                            )
+                            .into(),
+                        ),
+                        local_boundary_pill(
+                            "127.0.0.1 loopback-only",
+                            PrivacyBadgeTone::LocalOnly,
+                            cx,
+                        ),
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Strict Offline Session",
                         Some(
                             "Blocks all external network egress across models, packs, websites, and cloud routes immediately."
@@ -1043,18 +1143,33 @@ impl WorkspaceWindow {
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
-        let installed_models = host.local_models.iter().filter(|m| m.installed).count();
-        let installed_packs = host
-            .offline_packs
-            .iter()
-            .filter(|p| p.installed_files > 0)
-            .count();
-        let inbox_pending = ui
-            .inbox_items
-            .iter()
-            .filter(|i| i.status == "Inbox")
-            .count();
-        let snap_count = ui.snapshots.len();
+        let break_mode = ui.break_ui_mode;
+        let hw = detect_host_hardware();
+        let catalog_len = build_local_model_catalog(&host.local_models, &hw).len();
+        let (installed_models, installed_packs, inbox_pending, snap_count, pref_count, guide_count) =
+            match break_mode {
+                BreakUiMode::Empty => (0, 0, 0, 0, 0, 0),
+                BreakUiMode::One => (1, 1, 1, 1, 1, 1),
+                BreakUiMode::Huge => (42, 12, 1_284, 1_024, 1_024, 64),
+                _ => (
+                    host.local_models.iter().filter(|m| m.installed).count(),
+                    host.offline_packs
+                        .iter()
+                        .filter(|p| p.installed_files > 0)
+                        .count(),
+                    ui.inbox_items
+                        .iter()
+                        .filter(|i| i.status == "Inbox")
+                        .count(),
+                    ui.snapshots.len(),
+                    prefs.items.len(),
+                    prefs
+                        .guides
+                        .iter()
+                        .filter(|g| g.status != cloak_preferences::PreferenceStatus::Dismissed)
+                        .count(),
+                ),
+            };
 
         v_flex()
             .id("local-overview-page")
@@ -1078,25 +1193,28 @@ impl WorkspaceWindow {
                     .child(metric_tile(
                         "Local Models",
                         installed_models.to_string(),
-                        Some(format!("{} cataloged", host.local_models.len()).into()),
+                        Some(format!("{catalog_len} cataloged").into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "AI Profile",
-                        prefs.items.len().to_string(),
-                        Some(format!("{} optional guides", prefs.guides.len()).into()),
+                        pref_count.to_string(),
+                        Some(human_plural(guide_count, "optional guide", "optional guides").into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "Project Grants",
                         ws.grants.iter().filter(|g| !g.revoked).count().to_string(),
-                        Some(format!("{snap_count} snapshots").into()),
+                        Some(human_plural(snap_count, "snapshot", "snapshots").into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "Private Inbox",
                         inbox_pending.to_string(),
-                        Some(format!("{installed_packs} packs active").into()),
+                        Some(
+                            format!("{} active", human_plural(installed_packs, "pack", "packs"))
+                                .into(),
+                        ),
                         cx,
                     )),
             )
@@ -1126,11 +1244,12 @@ impl WorkspaceWindow {
             )
     }
 
-    /// Generation-token guarded strictly-offline Local PQC Audit runner.
+    /// Generation-token guarded strictly-offline Local PQC Audit runner (always off UI thread).
     pub(crate) fn trigger_offline_pqc_audit(&mut self, cx: &mut Context<Self>) {
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
             s.pqc_audit_gen = s.pqc_audit_gen.saturating_add(1);
+            s.pqc_audit_running = true;
             cx.notify();
             s.pqc_audit_gen
         });
@@ -1144,6 +1263,7 @@ impl WorkspaceWindow {
                 if s.pqc_audit_gen != captured_gen {
                     return;
                 }
+                s.pqc_audit_running = false;
                 s.pqc_audit_report = Some(report);
                 s.status_notice =
                     Some("Offline Local PQC Audit complete (0 outbound network requests).".into());

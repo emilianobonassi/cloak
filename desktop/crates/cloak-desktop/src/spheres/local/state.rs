@@ -7,9 +7,7 @@
 //! - Read-only snapshot access (zero mutation during listing/rendering)
 
 use crate::spheres::local::break_ui::{LocalInboxEntry, SnapshotRow};
-use crate::spheres::local::catalog::{
-    LocalPqcAuditReport, LoopbackServerEntry, ModelCategoryTab, run_offline_local_pqc_audit,
-};
+use crate::spheres::local::catalog::{LocalPqcAuditReport, LoopbackServerEntry, ModelCategoryTab};
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
 use cloak_core::security_profile::SecurityProfile;
@@ -76,6 +74,8 @@ pub(crate) enum SwarmTransportMode {
 
 /// Per-window UI state entity for `CloakSphere::Local`.
 pub(crate) struct LocalUiState {
+    pub bound_window_id: Option<WindowId>,
+    pub _window_close_sub: Option<Subscription>,
     pub active_page: LocalPage,
     pub last_synced_sub_tab: LocalSubTab,
     pub last_synced_deep_link: Option<String>,
@@ -131,6 +131,7 @@ pub(crate) struct LocalUiState {
     pub rag_scroll: VirtualListScrollHandle,
     pub rag_renewal_notice: Option<String>,
     pub saved_websites: Vec<(String, String, String)>,
+    pub websites_scroll: VirtualListScrollHandle,
     pub notebook_selected_id: String,
     pub notebook_diff_mode: DiffMode,
     pub notebook_diff_state: Option<Entity<DiffState>>,
@@ -149,6 +150,7 @@ pub(crate) struct LocalUiState {
     pub snapshots: Vec<SnapshotRow>,
     pub snapshots_scroll: VirtualListScrollHandle,
     pub prefs_scroll: VirtualListScrollHandle,
+    pub active_pending_guide_id: Option<String>,
     pub onefold_preview: Option<OnefoldImportPreviewWithConflicts>,
     pub onefold_selected_core: BTreeSet<usize>,
     pub onefold_selected_guides: BTreeSet<String>,
@@ -158,20 +160,22 @@ pub(crate) struct LocalUiState {
 
     // Lazy GPUI InputState entities initialized via `ensure_local_inputs(window, cx)`
     pub capture_input: Option<Entity<InputState>>,
+    pub pending_guide_edit_input: Option<Entity<InputState>>,
     pub onefold_path_input: Option<Entity<InputState>>,
     pub swarm_filter_input: Option<Entity<InputState>>,
     pub rag_filter_input: Option<Entity<InputState>>,
     pub website_url_input: Option<Entity<InputState>>,
 
-    // Secrets & SSH + nested Local PQC Audit
+    // Secrets & SSH + nested Local PQC Audit (always run off UI thread)
     pub secrets_broker_running: bool,
     pub git_signing_only: bool,
+    pub pqc_audit_running: bool,
     pub pqc_audit_report: Option<LocalPqcAuditReport>,
     pub pqc_scroll: VirtualListScrollHandle,
 
     // Offline Packs, Archive v2, Local Access
     pub offline_pack_levels: BTreeMap<String, u8>,
-    pub local_access_loopback_only: bool,
+    pub packs_scroll: VirtualListScrollHandle,
 }
 
 impl Default for LocalUiState {
@@ -180,6 +184,8 @@ impl Default for LocalUiState {
         offline_pack_levels.insert("devdocs".into(), 1);
         offline_pack_levels.insert("kiwix".into(), 1);
         Self {
+            bound_window_id: None,
+            _window_close_sub: None,
             active_page: LocalPage::AiProfile,
             last_synced_sub_tab: LocalSubTab::AiProfile,
             last_synced_deep_link: None,
@@ -200,12 +206,12 @@ impl Default for LocalUiState {
             blocked_download_label: None,
             active_download_id: None,
             kv_cache_sealed: false,
-            kv_cache_entries: 3,
-            kv_cache_bytes: 184 * 1024 * 1024,
+            kv_cache_entries: 0,
+            kv_cache_bytes: 0,
             staged_decision_enabled: true,
             thinking_budget_tokens: 2048,
             repetition_guard_enabled: true,
-            speculative_mode: "DFlash 2 / MTP (tokenizer-exact)",
+            speculative_mode: "DFlash 2 / MTP",
             lora_unfiltered_enabled: false,
             scanning_servers: false,
             discovered_servers: Vec::new(),
@@ -224,22 +230,23 @@ impl Default for LocalUiState {
             rag_renewal_notice: None,
             saved_websites: vec![
                 (
-                    "docs.python.org/3.12".into(),
+                    "https://docs.python.org/3.12/".into(),
                     "Python 3.12 Library Reference".into(),
                     "Saved offline · 142 pages · searchable".into(),
                 ),
                 (
-                    "marimo.io/docs".into(),
+                    "https://docs.marimo.io/".into(),
                     "marimo Reactive Notebooks Guide".into(),
                     "Saved offline · 38 pages · searchable".into(),
                 ),
             ],
+            websites_scroll: VirtualListScrollHandle::new(),
             notebook_selected_id: "bioemu2-mlx".into(),
             notebook_diff_mode: DiffMode::Unified,
             notebook_diff_state: None,
             notebook_launch_notice: None,
             recipe_format: "ChatML JSONL",
-            voice_supertonic_ready: true,
+            voice_supertonic_ready: false,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
             inbox_items: vec![
@@ -283,6 +290,7 @@ impl Default for LocalUiState {
             ],
             snapshots_scroll: VirtualListScrollHandle::new(),
             prefs_scroll: VirtualListScrollHandle::new(),
+            active_pending_guide_id: None,
             onefold_preview: None,
             onefold_selected_core: BTreeSet::new(),
             onefold_selected_guides: BTreeSet::new(),
@@ -290,16 +298,18 @@ impl Default for LocalUiState {
             deliberate_capture_warning: None,
             deliberate_capture_tier: None,
             capture_input: None,
+            pending_guide_edit_input: None,
             onefold_path_input: None,
             swarm_filter_input: None,
             rag_filter_input: None,
             website_url_input: None,
             secrets_broker_running: false,
             git_signing_only: true,
-            pqc_audit_report: Some(run_offline_local_pqc_audit()),
+            pqc_audit_running: false,
+            pqc_audit_report: None,
             pqc_scroll: VirtualListScrollHandle::new(),
             offline_pack_levels,
-            local_access_loopback_only: true,
+            packs_scroll: VirtualListScrollHandle::new(),
         }
     }
 }
@@ -316,6 +326,9 @@ impl LocalUiState {
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
         let downgraded = (self.last_online_allowed && !online_allowed)
             || (self.last_policy_epoch != policy_epoch && !online_allowed);
+        if online_allowed {
+            self.blocked_download_label = None;
+        }
         if downgraded {
             let had_online_activity = self.active_download_id.is_some()
                 || self.swarm_seeding_enabled
@@ -402,15 +415,33 @@ pub(crate) fn local_ui_entity(window_id: &str, cx: &mut App) -> Entity<LocalUiSt
     created
 }
 
-/// Lazily initializes GPUI `InputState` entities for Local Workspace once a `Window` is available.
+/// Lazily initializes GPUI `InputState` entities for Local Workspace once a `Window` is available,
+/// replaces stale state if a window ID was reused across recreate, and prunes state on window close.
 pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut App) {
-    let entity = local_ui_entity(window_id, cx);
-    let needs_init = entity.read(cx).capture_input.is_none();
-    if !needs_init {
+    let live_win_id = window.window_handle().window_id();
+    let mut entity = local_ui_entity(window_id, cx);
+    let (needs_rebind, needs_init) = {
+        let st = entity.read(cx);
+        let rebound = st.bound_window_id.is_some_and(|prev| prev != live_win_id);
+        let uninit = st.capture_input.is_none();
+        (rebound, uninit)
+    };
+    if needs_rebind {
+        let fresh = cx.new(|_| LocalUiState::default());
+        cx.global_mut::<LocalWorkspaceGlobal>()
+            .windows
+            .insert(window_id.to_owned(), fresh.clone());
+        entity = fresh;
+    } else if !needs_init {
         return;
     }
+
     let capture_input = cx.new(|cx| {
         InputState::new(window, cx).placeholder("Remember that I want the change first...")
+    });
+    let pending_guide_edit_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Review or edit full-length proposal before saving...")
     });
     let onefold_path_input = cx.new(|cx| {
         InputState::new(window, cx)
@@ -427,9 +458,29 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         InputState::new(window, cx)
             .placeholder("https://docs.example.org/guide (saves offline Markdown snapshot)")
     });
+
+    let win_key = window_id.to_owned();
+    let close_sub = cx.on_window_closed(move |cx, closed_id| {
+        if closed_id == live_win_id && cx.has_global::<LocalWorkspaceGlobal>() {
+            let should_remove = cx
+                .global::<LocalWorkspaceGlobal>()
+                .windows
+                .get(&win_key)
+                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id));
+            if should_remove {
+                cx.global_mut::<LocalWorkspaceGlobal>()
+                    .windows
+                    .remove(&win_key);
+            }
+        }
+    });
+
     entity.update(cx, |st, cx| {
         if st.capture_input.is_none() {
+            st.bound_window_id = Some(live_win_id);
+            st._window_close_sub = Some(close_sub);
             st.capture_input = Some(capture_input);
+            st.pending_guide_edit_input = Some(pending_guide_edit_input);
             st.onefold_path_input = Some(onefold_path_input);
             st.swarm_filter_input = Some(swarm_filter_input);
             st.rag_filter_input = Some(rag_filter_input);

@@ -1,9 +1,8 @@
 //! Pillar 3 (`Files`: `library`, `websites`, `notebooks`, `recipes`) and
 //! Pillar 4 (`Voice & Media`: `voice`, `media`) renderers.
 
-use crate::spheres::local::break_ui::{
-    WORST_LONG_NAME, WORST_URL, media_items_for_mode, rag_hits_for_mode,
-};
+use crate::spheres::local::break_ui::{media_items_for_mode, rag_hits_for_mode, websites_for_mode};
+use crate::spheres::local::catalog::friendly_os_name;
 use crate::spheres::local::registry::{
     LocalPage, adaptive_row, blocked_download_reason, direct_downloads_allowed,
     local_boundary_pill, render_empty_state, render_inline_mode_switch_bar, render_virtual_rows,
@@ -17,7 +16,7 @@ use cloak_core::notebooks::{
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, human_plural,
     metric_tile, middle_truncate, notice_banner, page_header, quiet_value, row_divider,
-    section_header, settings_group, settings_row,
+    section_header, settings_group,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -226,16 +225,9 @@ impl WorkspaceWindow {
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
-        let saved_sites = match break_mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => ui.saved_websites.iter().take(1).cloned().collect(),
-            BreakUiMode::WorstCase => vec![(
-                WORST_URL.into(),
-                format!("Offline Capture · {WORST_LONG_NAME}"),
-                "Saved offline · 1,284 pages · searchable in Local RAG".into(),
-            )],
-            _ => ui.saved_websites.clone(),
-        };
+        let narrow_320 = ui.narrow_320_preview;
+        let websites_scroll = ui.websites_scroll.clone();
+        let saved_sites = websites_for_mode(&ui.saved_websites, break_mode);
         let url_input = ui.website_url_input.clone();
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
@@ -319,12 +311,8 @@ impl WorkspaceWindow {
                                     .as_ref()
                                     .map(|i| i.read(cx).value().trim().to_owned())
                                     .unwrap_or_default();
-                                if raw.is_empty() || !raw.starts_with("https://") {
-                                    this.set_local_status_notice(
-                                        "Enter an https:// URL to save a clean offline Markdown snapshot."
-                                            .into(),
-                                        cx,
-                                    );
+                                if let Err(msg) = validate_https_website_url(&raw) {
+                                    this.set_local_status_notice(msg.into(), cx);
                                     return;
                                 }
                                 let ent = local_ui_entity(&this.window_id, cx);
@@ -363,15 +351,43 @@ impl WorkspaceWindow {
                     cx,
                 )
                 .into_any_element()
+            } else if saved_sites.len() > 12 || break_mode == BreakUiMode::Huge {
+                let rows = Arc::new(saved_sites);
+                let count = rows.len();
+                let row_h = if narrow_320 { 114.0 } else { 82.0 };
+                render_virtual_rows(
+                    "websites-saved-virtual",
+                    count,
+                    row_h,
+                    320.0,
+                    &websites_scroll,
+                    cx,
+                    move |_this, ix, _win, cx| {
+                        let (url, title, meta) = &rows[ix];
+                        v_flex()
+                            .id(format!("website-row-{ix}"))
+                            .w_full()
+                            .min_w_0()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(adaptive_row(
+                                end_truncate(title, 64),
+                                Some(format!("{} · {meta}", middle_truncate(url, 56)).into()),
+                                quiet_value("Offline ready", cx),
+                                cx,
+                            ))
+                    },
+                )
+                .into_any_element()
             } else {
                 let mut grp = settings_group("websites-saved-group", cx);
                 for (ix, (url, title, meta)) in saved_sites.into_iter().enumerate() {
                     if ix > 0 {
                         grp = grp.child(row_divider(cx));
                     }
-                    grp = grp.child(settings_row(
+                    grp = grp.child(adaptive_row(
                         title,
-                        Some(format!("{url} · {meta}").into()),
+                        Some(format!("{} · {meta}", middle_truncate(&url, 64)).into()),
                         quiet_value("Offline ready", cx),
                         cx,
                     ));
@@ -612,7 +628,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Generate Scrubbed Recipe Preview",
                         Some(format!("Target format: {fmt} · Deduplicates turns and reports token budget.").into()),
                         Button::new("recipe-preview-run")
@@ -634,11 +650,14 @@ impl WorkspaceWindow {
 
     /// Pillar 4, Page 8: `Local -> Voice & Translate`.
     pub(crate) fn render_local_voice_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
         let supertonic_ready = ui.voice_supertonic_ready;
         let pair = ui.voice_translate_pair;
+        let online_ok =
+            direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
 
         let (tts_engine, stt_engine, translate_engine) = match caps.os {
             "macos" => (
@@ -670,7 +689,8 @@ impl WorkspaceWindow {
                 Some(
                     format!(
                         "Host OS: {} ({}) — honest per-OS engine availability with zero cloud audio upload.",
-                        caps.os, caps.arch
+                        friendly_os_name(caps.os),
+                        caps.arch
                     )
                     .into(),
                 ),
@@ -682,16 +702,43 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("voice-engines-group", cx)
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Supertonic Offline TTS",
                         Some(tts_engine.into()),
                         Button::new("voice-supertonic-test")
                             .xsmall()
                             .primary()
-                            .label(if supertonic_ready { "Ready · Test Voice" } else { "Install Pack" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .label(if supertonic_ready {
+                                "Ready · Test Voice"
+                            } else {
+                                "Install Voice Pack"
+                            })
+                            .disabled(!supertonic_ready && !online_ok)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if supertonic_ready {
+                                    this.set_local_status_notice(
+                                        "Supertonic offline TTS ready (local synthesis; memory releases after 60s idle)."
+                                            .into(),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                let live = this.session.read(cx).clone();
+                                if !direct_downloads_allowed(
+                                    live.security_profile,
+                                    live.offline_session_enforced,
+                                ) {
+                                    this.set_local_status_notice(
+                                        blocked_download_reason(
+                                            live.security_profile,
+                                            live.offline_session_enforced,
+                                        ),
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 this.set_local_status_notice(
-                                    "Supertonic offline TTS ready (local synthesis; memory releases after 60s idle)."
+                                    "Queued verified SHA-256 Supertonic offline voice pack install."
                                         .into(),
                                     cx,
                                 );
@@ -699,7 +746,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(adaptive_row(
                         "Voice Notes Inbox & Dictation",
                         Some(stt_engine.into()),
                         Button::new("voice-open-inbox")
@@ -828,4 +875,37 @@ impl WorkspaceWindow {
                 .into_any_element()
             })
     }
+}
+
+/// Validates a public `https://` website URL while rejecting empty hosts, whitespace, and loopback SSRF.
+pub(crate) fn validate_https_website_url(raw: &str) -> Result<(), &'static str> {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err("Enter a full https:// URL to save a clean offline Markdown snapshot.");
+    };
+    if rest.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Website URL must be a valid https:// address without spaces.");
+    }
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with("127.")
+        || host.starts_with("169.254.")
+        || host == "0.0.0.0"
+        || host.starts_with('[')
+    {
+        return Err(
+            "Refused non-public or loopback host. Enter a public https:// documentation URL.",
+        );
+    }
+    Ok(())
 }
