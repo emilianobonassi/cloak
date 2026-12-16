@@ -121,6 +121,7 @@ impl DoorFailure {
                 "type": "error",
                 "error": {
                     "type": error_type,
+                    "cloak_code": self.code,
                     "message": self.message,
                 }
             }))
@@ -148,6 +149,12 @@ impl DoorFailure {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
+        if let Ok(code_hdr) = HeaderValue::from_str(self.code) {
+            headers.insert(
+                header::HeaderName::from_static("x-cloak-error-code"),
+                code_hdr,
+            );
+        }
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(
                 header::WWW_AUTHENTICATE,

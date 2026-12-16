@@ -33,22 +33,27 @@ struct DarkbloomHardwareControlsSection: View {
     private var coolingSection: some View {
         Section {
             if let cooling = mode.cooling {
-                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
                     Text("Thermal & Fan Mode")
                 } trailing: {
-                    HStack(spacing: 6) {
+                    TMFlowLayout(spacing: 6) {
                         if let temp = cooling.temperature, temp.isFinite, temp > 0, temp < 150 {
                             Text("\(temp, format: .number.precision(.fractionLength(1)))°C").font(.callout.weight(.medium)).monospacedDigit().fixedSize()
                         }
                         let rawMode = cooling.mode.trimmingCharacters(in: .whitespacesAndNewlines)
                         let modeLabel = cooling.enabled == true ? "Custom" : (rawMode.isEmpty ? "Auto" : rawMode.capitalized)
-                        StatusPill(modeLabel, cooling.enabled == true ? .ready : .off, truncatable: modeLabel.count > 16)
+                        CalmStatusLabel(modeLabel, cooling.enabled == true ? .ready : .off, truncatable: modeLabel.count > 16)
+                            .help(modeLabel)
                     }
                 }
                 ForEach(Array(cooling.fans.prefix(8).enumerated()), id: \.offset) { idx, fan in
                     let rpm = fan.rpm.isFinite ? max(0, min(fan.rpm, 50_000)) : 0
-                    let maxRpm = fan.maxRpm.isFinite && fan.maxRpm > 0 ? min(fan.maxRpm, 50_000) : 1
-                    let ratio = min(max(rpm / maxRpm, 0), 1)
+                    let validMaxRpm = fan.maxRpm.isFinite && fan.maxRpm > 0 ? min(fan.maxRpm, 50_000) : nil
+                    let ratio = validMaxRpm.map { min(max(rpm / $0, 0), 1) } ?? 0
+                    let rpmText = Int(rpm.rounded()).formatted()
+                    let rpmReadout = validMaxRpm.map {
+                        "\(rpmText) / \(Int($0.rounded()).formatted()) RPM"
+                    } ?? "\(rpmText) RPM"
                     let baseName = fan.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let resolvedBase = baseName.isEmpty ? "Fan" : baseName
                     let label = cooling.fans.count > 1 ? "\(resolvedBase) \(idx + 1)" : resolvedBase
@@ -56,7 +61,7 @@ struct DarkbloomHardwareControlsSection: View {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                             Text(verbatim: label).lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading).help(label)
                         } trailing: {
-                            Text("\(Int(rpm.rounded()).formatted()) / \(Int(maxRpm.rounded()).formatted()) RPM")
+                            Text(verbatim: rpmReadout)
                                 .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                         }
                         ProgressView(value: ratio).tint(ratio > 0.80 ? .orange : .accentColor).accessibilityLabel(label)
@@ -164,8 +169,16 @@ struct DarkbloomHardwareControlsSection: View {
             }
             Toggle("Automatic Darkbloom Updates", isOn: $autoUpdate)
             Toggle("Preload Model at Startup", isOn: $startupPreload)
-            HStack {
-                Spacer()
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                if !canSave {
+                    Text("Connect to Darkbloom to edit daemon settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Spacer(minLength: 0)
+                }
+            } trailing: {
                 Button("Save to Darkbloom") {
                     let daysOrdered = Self.allDays.map(\.id).filter { selectedDays.contains($0) }
                     let schedule = DarkbloomSchedule(

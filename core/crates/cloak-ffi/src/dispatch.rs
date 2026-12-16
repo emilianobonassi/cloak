@@ -57,6 +57,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_params, parse_timestamp, val};
 
+#[path = "dispatch/agent.rs"]
+mod agent;
+
 fn ffi_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -79,12 +82,49 @@ struct DownloadTaskSnapshot {
     task_id: String, model_id: String, status: String, progress: Option<ModelDownloadProgress>,
     error: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] receipt: Option<cloak_core::VerifiedInstallReceipt>,
 }
-struct DownloadTaskEntry { cancel: Arc<AtomicBool>, finished_seq: AtomicU64, snapshot: Mutex<DownloadTaskSnapshot> }
+struct AsyncTaskEntry<S> {
+    cancel: Arc<AtomicBool>,
+    finished_seq: AtomicU64,
+    snapshot: Mutex<S>,
+}
+
+impl<S> AsyncTaskEntry<S> {
+    fn new(snapshot: S) -> Arc<Self> {
+        Arc::new(Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            finished_seq: AtomicU64::new(0),
+            snapshot: Mutex::new(snapshot),
+        })
+    }
+}
+
+fn cancel_async_task<S>(tasks: &Mutex<HashMap<String, Arc<AsyncTaskEntry<S>>>>, task_id: &str) -> bool {
+    tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(task_id)
+        .is_some_and(|entry| {
+            entry.cancel.store(true, Ordering::SeqCst);
+            true
+        })
+}
+
+fn finish_async_task<S>(
+    tasks: &Mutex<HashMap<String, Arc<AsyncTaskEntry<S>>>>,
+    entry: &AsyncTaskEntry<S>,
+) {
+    entry.finished_seq.store(next_download_finish_seq(), Ordering::Release);
+    prune_finished_tasks(&mut tasks.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 #[derive(Debug, Clone)]
 struct ActiveModelPolicyState { security_profile: SecurityProfile, offline_session_enforced: bool, policy_epoch: u64, synced: bool }
 fn active_model_policy() -> &'static Mutex<ActiveModelPolicyState> {
     static P: OnceLock<Mutex<ActiveModelPolicyState>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(ActiveModelPolicyState { security_profile: SecurityProfile::LocalOnly, offline_session_enforced: false, policy_epoch: 0, synced: false }))
+}
+fn synced_model_policy() -> ActiveModelPolicyState {
+    active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 fn resolve_control_plane_policy(
     synced: &ActiveModelPolicyState,
@@ -95,44 +135,35 @@ fn resolve_control_plane_policy(
     err_code: &str,
 ) -> Result<(SecurityProfile, bool), FfiError> {
     let eff_offline = caller_offline || (synced.synced && synced.offline_session_enforced);
-    let eff_profile = if synced.synced {
-        synced.security_profile
-    } else {
-        caller_profile.unwrap_or(synced.security_profile)
-    };
-    cloak_model_share::openface::check_control_plane_policy(
-        eff_profile,
-        eff_offline,
-        tor_routed,
-        label,
-    )
-    .map_err(|e| FfiError::new(err_code, e.to_string()))?;
+    let eff_profile = if synced.synced { synced.security_profile } else { caller_profile.unwrap_or(synced.security_profile) };
+    cloak_model_share::openface::check_control_plane_policy(eff_profile, eff_offline, tor_routed, label)
+        .map_err(|e| FfiError::new(err_code, e.to_string()))?;
     Ok((eff_profile, eff_offline))
 }
-fn download_tasks() -> &'static Mutex<HashMap<String, Arc<DownloadTaskEntry>>> {
-    static T: OnceLock<Mutex<HashMap<String, Arc<DownloadTaskEntry>>>> = OnceLock::new();
+fn download_tasks() -> &'static Mutex<HashMap<String, Arc<AsyncTaskEntry<DownloadTaskSnapshot>>>> {
+    static T: OnceLock<Mutex<HashMap<String, Arc<AsyncTaskEntry<DownloadTaskSnapshot>>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn next_download_finish_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
-fn prune_finished_tasks<T>(map: &mut HashMap<String, Arc<T>>, finish_seq: impl Fn(&T) -> u64) {
-    let mut finished: Vec<(u64, String)> = map.iter()
+fn prune_finished_tasks<S>(map: &mut HashMap<String, Arc<AsyncTaskEntry<S>>>) {
+    let mut finished: Vec<(u64, String)> = map
+        .iter()
         .filter_map(|(k, v)| {
-            let seq = finish_seq(v);
+            let seq = v.finished_seq.load(Ordering::Acquire);
             (seq > 0).then(|| (seq, k.clone()))
         })
         .collect();
-    if finished.len() <= MAX_FINISHED_DOWNLOAD_TASKS { return; }
+    if finished.len() <= MAX_FINISHED_DOWNLOAD_TASKS {
+        return;
+    }
     finished.sort_by_key(|(seq, _)| *seq);
-    let drop_count = finished.len() - MAX_FINISHED_DOWNLOAD_TASKS;
-    for (_, k) in finished.into_iter().take(drop_count) {
+    let drop_n = finished.len() - MAX_FINISHED_DOWNLOAD_TASKS;
+    for (_, k) in finished.into_iter().take(drop_n) {
         map.remove(&k);
     }
-}
-fn prune_finished_download_tasks(map: &mut HashMap<String, Arc<DownloadTaskEntry>>) {
-    prune_finished_tasks(map, |v| v.finished_seq.load(Ordering::Acquire));
 }
 fn shared_provider_health() -> &'static Mutex<ProviderHealth> {
     static H: OnceLock<Mutex<ProviderHealth>> = OnceLock::new();
@@ -171,13 +202,13 @@ fn opengradient_cli_auth_task() -> &'static Mutex<Option<tokio::task::JoinHandle
 }
 fn default_true() -> bool { true }
 fn effective_regents_policy(profile: SecurityProfile, offline: bool) -> (SecurityProfile, bool) {
-    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let policy = synced_model_policy();
     let eff_offline = offline || (policy.synced && (policy.offline_session_enforced || policy.security_profile != SecurityProfile::PrivateCloud));
     let eff_profile = if policy.synced && policy.security_profile != SecurityProfile::PrivateCloud { policy.security_profile } else { profile };
     (eff_profile, eff_offline)
 }
 fn effective_science_policy(profile: SecurityProfile, offline: bool) -> (SecurityProfile, bool) {
-    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let policy = synced_model_policy();
     if !policy.synced { return (profile, offline); }
     let eff_profile = match (policy.security_profile, profile) {
         (SecurityProfile::LocalOnly, _) | (_, SecurityProfile::LocalOnly) => SecurityProfile::LocalOnly,
@@ -187,7 +218,7 @@ fn effective_science_policy(profile: SecurityProfile, offline: bool) -> (Securit
     (eff_profile, offline || policy.offline_session_enforced)
 }
 fn effective_science_policy_opt(profile: Option<SecurityProfile>, offline: bool) -> (Option<SecurityProfile>, bool) {
-    let policy = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let policy = synced_model_policy();
     if !policy.synced { return (profile, offline); }
     let eff_profile = match profile {
         Some(p) => effective_science_policy(p, offline).0,
@@ -197,6 +228,334 @@ fn effective_science_policy_opt(profile: Option<SecurityProfile>, offline: bool)
 }
 fn default_host_ram_bytes(override_bytes: Option<u64>) -> u64 {
     override_bytes.unwrap_or_else(|| detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824))
+}
+
+fn resolve_dir(dir: Option<PathBuf>) -> PathBuf {
+    dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(default_data_dir)
+}
+
+fn parse_corpus_pairs(raw: Vec<[String; 2]>) -> Vec<(String, String)> {
+    raw.into_iter().map(|[l, d]| (l, d)).collect()
+}
+
+fn persisted_policy_epoch(dir: &Path) -> u64 {
+    cloak_core::PolicyEpochStore::open(dir)
+        .current(Utc::now())
+        .ok()
+        .flatten()
+        .map(|s| s.policy_epoch)
+        .unwrap_or(0)
+}
+
+fn mcp_err((_, code, msg): (u16, &'static str, String)) -> FfiError {
+    FfiError::new(code, msg)
+}
+
+fn async_val<T, E, Fut>(fut: Fut, map_err: impl FnOnce(E) -> FfiError) -> FfiResult
+where
+    T: Serialize,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    val(ffi_runtime().block_on(fut).map_err(map_err)?)
+}
+
+fn resolve_pinned_model_spec(
+    model_spec: Option<ConnectedAppModelSpec>,
+    data_dir: Option<PathBuf>,
+) -> Option<ConnectedAppModelSpec> {
+    model_spec.or_else(|| {
+        let store = PinnedArtifactStore::open(&resolve_dir(data_dir));
+        store.data.active_artifact_id.as_deref().and_then(|id| store.export_connected_app_spec(id))
+    })
+}
+
+/// Read-only typed accessor over dynamic JSON FFI parameter maps.
+struct JsonParams<'a>(&'a Value);
+
+impl<'a> JsonParams<'a> {
+    fn opt(&self, k: &str) -> Option<&'a str> {
+        self.0.get(k).and_then(Value::as_str)
+    }
+
+    fn opt_trimmed(&self, k: &str) -> Option<&'a str> {
+        self.opt(k).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn req(&self, k: &str) -> FfiResult<&'a str> {
+        self.opt_trimmed(k)
+            .ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+    }
+
+    fn req_raw(&self, k: &str) -> FfiResult<&'a str> {
+        self.opt(k).ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+    }
+
+    fn req_u64(&self, k: &str) -> FfiResult<u64> {
+        self.u64(k).ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+    }
+
+    fn req_uuid(&self, k: &str) -> FfiResult<Uuid> {
+        let s = self.req(k)?;
+        Uuid::parse_str(s).map_err(|e| FfiError::invalid(format!("invalid {k}: {e}")))
+    }
+
+    fn field(&self, k: &str) -> FfiResult<Value> {
+        self.0.get(k).cloned().ok_or_else(|| FfiError::invalid(format!("{k} is required")))
+    }
+
+    fn bool(&self, k: &str, default: bool) -> bool {
+        self.0.get(k).and_then(Value::as_bool).unwrap_or(default)
+    }
+
+    fn u64(&self, k: &str) -> Option<u64> {
+        self.0.get(k).and_then(Value::as_u64)
+    }
+
+    fn parse_opt<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
+        self.0.get(k).and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    fn str_vec(&self, k: &str) -> Vec<String> {
+        self.0
+            .get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn private_corpus(&self) -> Vec<(String, String)> {
+        parse_corpus_pairs(self.parse_opt("privateCorpus").unwrap_or_default())
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        resolve_dir(self.opt("dataDir").map(PathBuf::from))
+    }
+
+    fn security_profile(&self, k: &str) -> SecurityProfile {
+        self.parse_opt(k).unwrap_or(SecurityProfile::LocalOnly)
+    }
+
+    fn tor_socks_proxy(&self) -> Option<String> {
+        self.opt("torSocksProxy").map(str::to_string)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct OpenFaceNetParams {
+    data_dir: Option<PathBuf>,
+    tor_socks_proxy: Option<String>,
+    via_tor: bool,
+    security_profile: Option<SecurityProfile>,
+    offline_session_enforced: bool,
+}
+
+impl OpenFaceNetParams {
+    fn dir(&self) -> PathBuf { resolve_dir(self.data_dir.clone()) }
+
+    fn effective_policy(&self) -> (SecurityProfile, bool) {
+        let synced = synced_model_policy();
+        let prof = if synced.synced { synced.security_profile } else { self.security_profile.unwrap_or(synced.security_profile) };
+        (prof, self.offline_session_enforced || (synced.synced && synced.offline_session_enforced))
+    }
+
+    fn raw_ctx(&self, mirror_url: Option<&str>) -> cloak_model_share::openface::ControlPlaneContext<'_> {
+        let (profile, offline_session_enforced) = self.effective_policy();
+        let via_tor = self.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url);
+        cloak_model_share::openface::ControlPlaneContext {
+            tor_socks_proxy: self.tor_socks_proxy.as_deref(),
+            via_tor,
+            profile,
+            offline_session_enforced,
+        }
+    }
+
+    fn resolve_ctx(
+        &self,
+        mirror_url: Option<&str>,
+        label: &str,
+        err_code: &str,
+    ) -> FfiResult<cloak_model_share::openface::ControlPlaneContext<'_>> {
+        let synced = synced_model_policy();
+        let tor_routed = self.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url);
+        let (profile, offline_session_enforced) = resolve_control_plane_policy(
+            &synced, self.security_profile, self.offline_session_enforced, tor_routed, label, err_code,
+        )?;
+        Ok(cloak_model_share::openface::ControlPlaneContext {
+            tor_socks_proxy: self.tor_socks_proxy.as_deref(),
+            via_tor: tor_routed,
+            profile,
+            offline_session_enforced,
+        })
+    }
+}
+
+fn resolve_share_transfer_policy(
+    dl: &ShareDownloadCommonParams,
+    mirror_url: Option<&str>,
+    dl_label: &str,
+    cp_label: &str,
+    err_code: &str,
+) -> FfiResult<(SecurityProfile, bool, bool)> {
+    use cloak_model_share::runtime::DownloadTransportMode;
+    let synced = synced_model_policy();
+    let eff_profile = if synced.synced { synced.security_profile } else { dl.security_profile };
+    let eff_offline = dl.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
+    let wants_p2p = dl.use_p2p
+        || matches!(dl.transport_mode, Some(DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid));
+    let src = if wants_p2p {
+        cloak_core::ModelTransferSource::P2pDownload
+    } else {
+        cloak_core::ModelTransferSource::HttpsProvisioning
+    };
+    cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, dl_label)
+        .map_err(|e| FfiError::new(err_code, e))?;
+    let tor_routed = dl.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url);
+    cloak_model_share::openface::check_control_plane_policy(eff_profile, eff_offline, tor_routed, cp_label)
+        .map_err(|e| FfiError::new(err_code, e.to_string()))?;
+    Ok((eff_profile, eff_offline, tor_routed))
+}
+
+fn map_openface_dl_err(prefix: &str, e: cloak_model_share::openface::OpenFaceError) -> FfiError {
+    use cloak_model_share::openface::OpenFaceError;
+    let suffix = match e {
+        OpenFaceError::CatalogChanged => "catalog_changed",
+        OpenFaceError::Stopped => "stopped",
+        _ => "download_error",
+    };
+    FfiError::failed(format!("{prefix}_{suffix}"), e)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpCommonParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default)]
+    is_remote: bool,
+    #[serde(default)]
+    caller_label: Option<String>,
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
+    security_profile: Option<SecurityProfile>,
+    #[serde(default)]
+    offline_session_enforced: Option<bool>,
+    #[serde(default)]
+    tor_socks_port: Option<u16>,
+    #[serde(default)]
+    tor_socks_unix_path: Option<String>,
+    #[serde(default)]
+    private_terms: Vec<String>,
+    #[serde(default)]
+    private_corpus: Vec<[String; 2]>,
+}
+
+impl McpCommonParams {
+    fn resolve_strict_policy(&self) -> FfiResult<(SecurityProfile, bool)> {
+        let (profile, offline) = effective_science_policy(
+            self.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+            self.offline_session_enforced.unwrap_or(false),
+        );
+        cloak_core::validate_remote_domain_mcp_call(&self.name, self.is_remote, Some(profile), offline)
+            .map_err(mcp_err)?;
+        Ok((profile, offline))
+    }
+
+    fn tor_proxy_url(&self) -> Option<String> {
+        self.tor_socks_unix_path
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.tor_socks_port.map(|port| format!("socks5h://127.0.0.1:{port}")))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareDownloadCommonParams {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
+    include_patterns: Vec<String>,
+    #[serde(default)]
+    use_p2p: bool,
+    #[serde(default)]
+    transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
+    #[serde(default)]
+    allow_dht: bool,
+    #[serde(default)]
+    tor_socks_proxy: Option<String>,
+    #[serde(default)]
+    via_tor: bool,
+    security_profile: SecurityProfile,
+    #[serde(default)]
+    offline_session_enforced: bool,
+    #[serde(default)]
+    explicit_p2p_consent: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PoidhNetParams {
+    #[serde(default)]
+    security_profile: Option<SecurityProfile>,
+    #[serde(default)]
+    offline_session_enforced: bool,
+    #[serde(default = "default_true")]
+    prefer_tor: bool,
+    #[serde(default)]
+    tor_socks_proxy: Option<String>,
+}
+
+impl Default for PoidhNetParams {
+    fn default() -> Self {
+        Self {
+            security_profile: None,
+            offline_session_enforced: false,
+            prefer_tor: true,
+            tor_socks_proxy: None,
+        }
+    }
+}
+
+impl PoidhNetParams {
+    fn effective(&self) -> (SecurityProfile, bool) {
+        effective_science_policy(
+            self.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+            self.offline_session_enforced,
+        )
+    }
+
+    fn build_policy(self) -> cloak_core::poidh::PoidhRpcPolicy {
+        let (profile, offline) = self.effective();
+        cloak_core::poidh::PoidhRpcPolicy {
+            profile,
+            offline,
+            prefer_tor: self.prefer_tor,
+            tor_socks_proxy: self.tor_socks_proxy,
+            rpc_url_override: None,
+            allow_loopback_rpc_for_test: false,
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ZamaNetParams {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(flatten)]
+    tor: PoidhNetParams,
+    #[serde(default)]
+    has_user_relayer_api_key: bool,
+}
+
+impl ZamaNetParams {
+    fn resolve(&self) -> (PathBuf, SecurityProfile, bool) {
+        let (profile, offline) = self.tor.effective();
+        (resolve_dir(self.data_dir.clone()), profile, offline)
+    }
 }
 
 pub fn dispatch(op: &str, params: Value) -> FfiResult {
@@ -216,9 +575,11 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
         "agent_home" => dispatch_agent_home(op, params),
+        "agent" => agent::dispatch_agent(op, params),
         "imd" => dispatch_imd(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
+        "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),
         "regents_agent" if op == "regents_agent.run" => {
@@ -279,6 +640,8 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             val(ffi_runtime().block_on(cloak_core::yukon::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request)).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
         "orbio" => dispatch_orbio(op, params),
+        "paranoid" => cloak_core::dispatch_paranoid_action(op, params).map_err(|(c, m)| FfiError::new(c, m)),
+        "colony_crypto" => dispatch_colony_crypto(op, params),
         "starfish" => dispatch_starfish(op, params),
         "seal" => dispatch_seal(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
@@ -422,10 +785,7 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
         "agents.wired_api_key" => { let p = ffi_params!(params; tool_id: String, home: PathBuf); Ok(json!({ "apiKey": AgentAutoWirer::wired_api_key(&p.tool_id, &p.home) })) }
         "agents.wire" => {
             let p = ffi_params!(params; tool: DetectedCodingTool, api_key: String, base_url: String, openai_base_url: String, home: PathBuf, backup_dir: Option<PathBuf>, shell: Option<TargetShell>, data_dir: Option<PathBuf>, model_spec: Option<ConnectedAppModelSpec>, prime_model: Option<PrimeModelProfile>);
-            let resolved_spec = p.model_spec.or_else(|| {
-                let store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir));
-                store.data.active_artifact_id.as_deref().and_then(|id| store.export_connected_app_spec(id))
-            });
+            let resolved_spec = resolve_pinned_model_spec(p.model_spec, p.data_dir);
             let res = AgentAutoWirer::wire_with_all_options(
                 &p.tool, &p.base_url, &p.openai_base_url, &p.api_key, &p.home,
                 p.backup_dir.as_deref(), p.shell.unwrap_or_else(TargetShell::current),
@@ -459,7 +819,7 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
         "agents.wire_hermes" => {
             let p = ffi_params!(params; options: Option<cloak_core::HermesWireOptions>, api_key: String, base_url: String, openai_base_url: String, context_mcp_url: String, home: PathBuf, backup_dir: Option<PathBuf>, shell: Option<TargetShell>, data_dir: Option<PathBuf>, model_spec: Option<ConnectedAppModelSpec>);
             let key = Zeroizing::new(p.api_key);
-            let resolved_spec = p.model_spec.or_else(|| { let store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); store.data.active_artifact_id.as_deref().and_then(|id| store.export_connected_app_spec(id)) });
+            let resolved_spec = resolve_pinned_model_spec(p.model_spec, p.data_dir);
             val(cloak_core::wire_hermes(&p.options.unwrap_or_default(), &p.base_url, &p.openai_base_url, &p.context_mcp_url, &key, &p.home, p.backup_dir.as_deref(), p.shell.unwrap_or_else(TargetShell::current), resolved_spec.as_ref()).map_err(|e| FfiError::failed("agent_error", e))?)
         }
         "agents.unwire_hermes" => { let p = ffi_params!(params; profile_name: Option<String>, home: PathBuf, backup_dir: Option<PathBuf>); Ok(json!({ "changed": cloak_core::unwire_hermes(p.profile_name.as_deref(), &p.home, p.backup_dir.as_deref()).map_err(|e| FfiError::failed("agent_error", e))? })) }
@@ -467,7 +827,28 @@ fn dispatch_agents_and_bridges(op: &str, params: Value) -> FfiResult {
         "agents.export_hermes_cloud_bundle" => { let p = ffi_params!(params; profile_name: Option<String>, home: PathBuf, output_dir: PathBuf, #[serde(default = "default_true")] mask_pii: bool, #[serde(default)] private_words: Vec<String>); val(cloak_core::export_hermes_cloud_migration_bundle(p.profile_name.as_deref(), &p.home, &p.output_dir, p.mask_pii, &p.private_words).map_err(|e| FfiError::failed("agent_error", e))?) }
         "agents.hermes_remote_mcp_status" | "agents.remote_mcp_status" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::remote_mcp_status(&p.data_dir.unwrap_or_else(default_data_dir), p.security_profile, p.offline_session_enforced)) }
         "agents.hermes_remote_mcp_create" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, door_port: u16, label: String, ttl_minutes: u32, #[serde(default)] allow_memory: bool, #[serde(default)] allow_write_draft: bool, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::create_hermes_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.door_port, &p.label, p.ttl_minutes, p.allow_memory, p.allow_write_draft, p.security_profile, p.offline_session_enforced).map_err(|e| FfiError::failed("agent_error", e))?) }
-        "agents.remote_mcp_create" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, door_port: u16, label: String, #[serde(default = "default_rmcp_ttl")] ttl_minutes: u32, #[serde(default = "default_true")] allow_context_read: bool, #[serde(default)] allow_memory: bool, #[serde(default)] allow_write_draft: bool, #[serde(default)] allow_taskmarket_read: bool, #[serde(default)] allow_taskmarket_propose: bool, #[serde(default)] allow_bio_read: bool, #[serde(default)] allow_bio_propose: bool, #[serde(default)] allow_notebook_read: bool, #[serde(default)] allow_notebook_propose: bool, #[serde(default)] allow_arkhai_read: bool, #[serde(default)] allow_arkhai_propose: bool, #[serde(default)] domain_grants: BTreeMap<String, cloak_core::DomainGrant>, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); val(cloak_core::create_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.door_port, &cloak_core::RemoteMcpLeaseOptions { label: p.label, ttl_minutes: p.ttl_minutes, allow_context_read: p.allow_context_read, allow_memory: p.allow_memory, allow_write_draft: p.allow_write_draft, allow_taskmarket_read: p.allow_taskmarket_read, allow_taskmarket_propose: p.allow_taskmarket_propose, allow_bio_read: p.allow_bio_read, allow_bio_propose: p.allow_bio_propose, allow_notebook_read: p.allow_notebook_read, allow_notebook_propose: p.allow_notebook_propose, allow_arkhai_read: p.allow_arkhai_read, allow_arkhai_propose: p.allow_arkhai_propose, domain_grants: p.domain_grants }, p.security_profile, p.offline_session_enforced).map_err(|e| FfiError::failed("agent_error", e))?) }
+        "agents.remote_mcp_create" => {
+            let p = ffi_params!(
+                params;
+                data_dir: Option<PathBuf>,
+                door_port: u16,
+                #[serde(flatten)]
+                opts: cloak_core::RemoteMcpLeaseOptions,
+                security_profile: SecurityProfile,
+                #[serde(default)]
+                offline_session_enforced: bool
+            );
+            let dir = resolve_dir(p.data_dir);
+            let lease = cloak_core::create_remote_mcp_lease(
+                &dir,
+                p.door_port,
+                &p.opts,
+                p.security_profile,
+                p.offline_session_enforced,
+            )
+            .map_err(|e| FfiError::failed("agent_error", e))?;
+            val(lease)
+        }
         "agents.hermes_remote_mcp_revoke" | "agents.remote_mcp_revoke" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, lease_id: Option<String>); Ok(json!({ "revoked": cloak_core::revoke_remote_mcp_lease(&p.data_dir.unwrap_or_else(default_data_dir), p.lease_id.as_deref()).map_err(|e| FfiError::failed("agent_error", e))? })) }
         "agents.hermes_remote_mcp_validate" | "agents.remote_mcp_validate" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, token: String, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool); let token = Zeroizing::new(p.token); val(cloak_core::validate_remote_mcp_token(&p.data_dir.unwrap_or_else(default_data_dir), &token, p.security_profile, p.offline_session_enforced)) }
         "agents.hermes_remote_mcp_scrub_and_record" | "agents.remote_mcp_scrub_and_record" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, lease_id: Uuid, json_utf8: String); let (clean, n) = cloak_core::redact_remote_mcp_json_secrets(p.json_utf8.as_bytes()); cloak_core::record_remote_mcp_call(&p.data_dir.unwrap_or_else(default_data_dir), p.lease_id, n); Ok(json!({ "jsonUtf8": String::from_utf8_lossy(&clean), "secretsRedacted": n })) }
@@ -570,21 +951,35 @@ fn matrix_query(platform: Option<String>, ram_gib: Option<u32>, vram_gib: Option
 
 #[inline(never)]
 fn dispatch_models(op: &str, params: Value) -> FfiResult {
+    use cloak_model_share::{openface, pirateface, runtime, snapshot, storage_interop};
+    let model_err = |e: cloak_core::ModelError| FfiError::failed("model_error", e);
+    fn studio_err(e: impl std::fmt::Display) -> FfiError {
+        FfiError::failed("studio_error", e)
+    }
+    let open_pinned = |d: Option<PathBuf>| PinnedArtifactStore::open(&resolve_dir(d));
+    let jp = JsonParams(&params);
+    let share_rt = runtime::global_share_runtime;
     match op {
         // ---- Models & GGUF ----
         "models.tested_local_catalog" => serde_json::from_str(TESTED_LOCAL_MODELS_JSON).map_err(|e| FfiError::failed("model_error", e)),
         "models.offline_datasets" => serde_json::from_str(OFFLINE_DATASETS_JSON).map_err(|e| FfiError::failed("model_error", e)),
-        "models.load_catalog" => val(load_curated_catalog(ffi_params!(default params; override_path: Option<PathBuf>).override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?),
-        "models.rewording_model" => val(rewording_model_for_tier(ffi_params!(default params; tier: Option<RewordingTier>).tier.unwrap_or(RewordingTier::Standard)).map_err(|e| FfiError::failed("model_error", e))?),
+        "models.load_catalog" => val(load_curated_catalog(jp.opt("overridePath").map(Path::new)).map_err(model_err)?),
+        "models.rewording_model" => {
+            let tier = jp.parse_opt("tier").unwrap_or(RewordingTier::Standard);
+            val(rewording_model_for_tier(tier).map_err(model_err)?)
+        }
         "models.detect_gpu_backend" => val(detect_gpu_backend()),
         "models.detect_system_memory_gib" => Ok(json!({ "gib": detect_system_memory_gib() })),
-        "gguf.inspect" => val(parse_gguf_header_path(&ffi_params!(params; path: PathBuf).path).map_err(|e| FfiError::failed("gguf_error", e))?),
+        "gguf.inspect" => val(parse_gguf_header_path(Path::new(jp.req_raw("path")?)).map_err(|e| FfiError::failed("gguf_error", e))?),
         "models.recommended" => {
             let p = ffi_params!(params; ram_bytes: u64, engine_build: Option<u32>, override_path: Option<PathBuf>);
-            let cat = load_curated_catalog(p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?;
+            let cat = load_curated_catalog(p.override_path.as_deref()).map_err(model_err)?;
             val(recommended_for_hardware(&cat, p.ram_bytes, p.engine_build.unwrap_or(u32::MAX)))
         }
-        "models.user_overrides" => val(load_user_model_overrides(&ffi_params!(default params; path: Option<PathBuf>).path.unwrap_or_else(default_user_overrides_path))),
+        "models.user_overrides" => {
+            let path = jp.opt("path").map(PathBuf::from).unwrap_or_else(default_user_overrides_path);
+            val(load_user_model_overrides(&path))
+        }
         "models.cache_reuse" => {
             let p = ffi_params!(params; file: ModelFileSpec, dest: PathBuf, roots: Option<Vec<PathBuf>>, models_dir: Option<PathBuf>);
             let roots = p.roots.unwrap_or_else(|| local_weight_search_roots(p.models_dir.as_deref().unwrap_or_else(|| Path::new("."))));
@@ -592,13 +987,35 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
         }
         "models.check_updates" => {
             let p = ffi_params!(params; profile: SecurityProfile, models_dir: PathBuf, base_url: Option<String>, override_path: Option<PathBuf>);
-            let inst = scan_all_installed_models(&p.models_dir, p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?;
-            val(ffi_runtime().block_on(check_model_updates(p.profile, &inst, &p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()))).map_err(|e| FfiError::failed("model_update_error", e))?)
+            let inst = scan_all_installed_models(&p.models_dir, p.override_path.as_deref()).map_err(model_err)?;
+            let base = p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into());
+            async_val(check_model_updates(p.profile, &inst, &base), |e| FfiError::failed("model_update_error", e))
         }
         "models.delete_preserving_shared" => {
             let p = ffi_params!(params; models_dir: PathBuf, model_id: String, override_path: Option<PathBuf>);
-            let cat = load_curated_catalog(p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?;
-            val(delete_model_preserving_shared_sidecars(&p.models_dir, &p.model_id, &cat).map_err(|e| FfiError::failed("model_error", e))?)
+            let cat = load_curated_catalog(p.override_path.as_deref()).map_err(model_err)?;
+            val(delete_model_preserving_shared_sidecars(&p.models_dir, &p.model_id, &cat).map_err(model_err)?)
+        }
+        "models.inspect_curated_status" => {
+            let p = ffi_params!(params;
+                models_dir: PathBuf, model_id: String,
+                #[serde(default)] verify_sha256: bool, override_path: Option<PathBuf>,
+            );
+            let spec = find_curated_model(&p.model_id, p.override_path.as_deref()).map_err(model_err)?;
+            let inspected = cloak_core::inspect_model_on_disk(&p.models_dir, spec.clone());
+            let (verified, mismatch) = if inspected.installed && p.verify_sha256 {
+                match cloak_core::models::verify_installed_model(&p.models_dir, &spec) { Ok(()) => (true, false), Err(_) => (false, true) }
+            } else { (false, false) };
+            let active = download_tasks().lock().unwrap_or_else(|e| e.into_inner()).values().find_map(|entry| {
+                if entry.cancel.load(Ordering::Acquire) { return None; }
+                let snap = entry.snapshot.lock().ok()?;
+                (snap.model_id == spec.id && snap.status == "running").then(|| snap.clone())
+            });
+            Ok(json!({
+                "modelId": spec.id, "installed": inspected.installed, "verified": verified, "mismatch": mismatch,
+                "installedBytes": inspected.installed_bytes, "partialBytes": inspected.partial_bytes,
+                "totalBytes": spec.total_bytes, "hasPartials": inspected.has_partials, "activeTask": active,
+            }))
         }
         "models.sync_policy" => {
             let p = ffi_params!(params; security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool);
@@ -611,7 +1028,7 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 st.policy_epoch
             };
             let mut revoked_tasks = 0usize;
-            if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::AnonCloud) {
+            if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly | SecurityProfile::AnonCloud) {
                 for entry in download_tasks().lock().unwrap_or_else(|e| e.into_inner()).values() {
                     if !entry.cancel.swap(true, Ordering::SeqCst) { revoked_tasks += 1; }
                 }
@@ -619,453 +1036,305 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly) {
                 revoked_tasks += cloak_core::seal_exec::cancel_active_executions(true);
             }
-            Ok(json!({ "policyEpoch": epoch, "securityProfile": p.security_profile, "offlineSessionEnforced": p.offline_session_enforced, "revokedTasks": revoked_tasks }))
+            Ok(json!({
+                "policyEpoch": epoch, "securityProfile": p.security_profile,
+                "offlineSessionEnforced": p.offline_session_enforced, "revokedTasks": revoked_tasks,
+            }))
         }
-        "models.share_status" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let snap = cloak_model_share::runtime::global_share_runtime()
-                .snapshot(&dir)
-                .map_err(|e| FfiError::new("share_status_error", e))?;
-            val(snap)
-        }
+        "models.share_status" => val(share_rt().snapshot(&jp.data_dir()).map_err(|e| FfiError::new("share_status_error", e))?),
         "models.share_telemetry_flags" => {
-            let (https_active, p2p_download_active, p2p_seed_active) =
-                cloak_model_share::runtime::global_share_runtime().telemetry_flags();
-            Ok(json!({ "httpsActive": https_active, "p2pDownloadActive": p2p_download_active, "p2pSeedActive": p2p_seed_active }))
+            let (https, p2p_dl, p2p_seed) = share_rt().telemetry_flags();
+            Ok(json!({ "httpsActive": https, "p2pDownloadActive": p2p_dl, "p2pSeedActive": p2p_seed }))
         }
         "models.share_sync_policy" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let outcome = ffi_runtime().block_on(
-                cloak_model_share::runtime::global_share_runtime().sync_policy(&dir, p.security_profile, p.offline_session_enforced)
-            ).map_err(|e| FfiError::new("share_sync_error", e))?;
-            Ok(json!({ "policyEpoch": outcome.policy_epoch, "revokedJobs": outcome.revoked_jobs, "revokedShares": outcome.revoked_shares, "stoppedLive": outcome.stopped_live }))
+            let dir = resolve_dir(p.data_dir);
+            let o = ffi_runtime().block_on(share_rt().sync_policy(&dir, p.security_profile, p.offline_session_enforced))
+                .map_err(|e| FfiError::new("share_sync_error", e))?;
+            Ok(json!({
+                "policyEpoch": o.policy_epoch, "revokedJobs": o.revoked_jobs,
+                "revokedShares": o.revoked_shares, "stoppedLive": o.stopped_live,
+            }))
         }
         "models.openface_browse" => {
             let p = ffi_params!(default params;
-                data_dir: Option<PathBuf>,
-                mirror_url: Option<String>,
-                #[serde(default)] query: String,
-                repo_type: Option<String>,
-                health: Option<String>,
-                sort_by: Option<String>,
-                limit: Option<u32>,
-                offset: Option<u32>,
-                max_size_bytes: Option<u64>,
-                #[serde(default)] safe_only: bool,
-                #[serde(default)] official_only: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                #[serde(default)] offline_snapshot_only: bool
+                #[serde(flatten)] net: OpenFaceNetParams,
+                #[serde(flatten)] query: openface::OpenFaceBrowseQuery,
+                #[serde(default)] offline_snapshot_only: bool,
             );
-            let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-                mirror_url: p.mirror_url.clone(), query: p.query, repo_type: p.repo_type, health: p.health,
-                sort_by: p.sort_by, limit: p.limit, offset: p.offset, max_size_bytes: p.max_size_bytes,
-                safe_only: p.safe_only, official_only: p.official_only,
-            };
+            let err = |e: openface::OpenFaceError| FfiError::failed("openface_browse_error", e);
             if p.offline_snapshot_only {
-                let dir = p.data_dir.unwrap_or_else(default_data_dir);
-                return val(cloak_model_share::snapshot::search_local_snapshot(&dir, &q)
-                    .map_err(|e| FfiError::failed("openface_browse_error", e))?);
+                return val(snapshot::search_local_snapshot(&p.net.dir(), &p.query).map_err(err)?);
             }
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let onion_requested = cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
-            let tor_routed = p.via_tor || onion_requested;
-            let (prof, off) = resolve_control_plane_policy(
-                &synced,
-                p.security_profile,
-                p.offline_session_enforced,
-                tor_routed,
-                "OpenFace catalog & package access",
-                "openface_browse_error",
+            let ctx = p.net.resolve_ctx(
+                p.query.mirror_url.as_deref(), "OpenFace catalog & package access", "openface_browse_error",
             )?;
-            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_openface_browse_with_options(
-                &q, prof, off, p.tor_socks_proxy.as_deref(), tor_routed,
-            )).map_err(|e| FfiError::failed("openface_browse_error", e))?)
+            async_val(
+                openface::fetch_openface_browse_with_options(
+                    &p.query, ctx.profile, ctx.offline_session_enforced, ctx.tor_socks_proxy, ctx.via_tor,
+                ),
+                err,
+            )
         }
         "models.openface_snapshot_sync" => {
             let p = ffi_params!(default params;
-                data_dir: Option<PathBuf>,
-                mirror_url: Option<String>,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                #[serde(default)] force_refresh: bool,
-                #[serde(default)] offline_only: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool
+                #[serde(flatten)] net: OpenFaceNetParams, mirror_url: Option<String>,
+                #[serde(default)] force_refresh: bool, #[serde(default)] offline_only: bool,
             );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(p.mirror_url.as_deref());
-            let (prof, off) = if p.offline_only {
-                let prof = if synced.synced { synced.security_profile } else { p.security_profile.unwrap_or(synced.security_profile) };
-                let off = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-                (prof, off)
+            let ctx = if p.offline_only {
+                p.net.raw_ctx(p.mirror_url.as_deref())
             } else {
-                resolve_control_plane_policy(
-                    &synced,
-                    p.security_profile,
-                    p.offline_session_enforced,
-                    tor_routed,
-                    "OpenFace catalog snapshot sync",
-                    "openface_snapshot_error",
+                p.net.resolve_ctx(
+                    p.mirror_url.as_deref(), "OpenFace catalog snapshot sync", "openface_snapshot_error",
                 )?
             };
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let ctx = cloak_model_share::openface::ControlPlaneContext {
-                tor_socks_proxy: p.tor_socks_proxy.as_deref(),
-                via_tor: tor_routed,
-                profile: prof,
-                offline_session_enforced: off,
-            };
-            val(ffi_runtime().block_on(cloak_model_share::snapshot::sync_openface_snapshot(
-                &dir,
-                p.mirror_url.as_deref(),
-                p.force_refresh,
-                p.offline_only,
-                ctx,
-            )).map_err(|e| FfiError::failed("openface_snapshot_error", e))?)
+            let dir = p.net.dir();
+            async_val(
+                snapshot::sync_openface_snapshot(&dir, p.mirror_url.as_deref(), p.force_refresh, p.offline_only, ctx),
+                |e| FfiError::failed("openface_snapshot_error", e),
+            )
         }
         "models.openface_find_sha256" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                sha256: String,
-                #[serde(default)] include_pirateface: bool,
-                pirateface_api_base: Option<String>,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool
+                #[serde(flatten)] net: OpenFaceNetParams, sha256: String,
+                #[serde(default)] include_pirateface: bool, pirateface_api_base: Option<String>,
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let dir = p.net.dir();
+            let err = |e: openface::OpenFaceError| FfiError::failed("openface_find_error", e);
             if !p.include_pirateface {
-                let ctx = cloak_model_share::openface::ControlPlaneContext {
-                    tor_socks_proxy: None,
-                    via_tor: false,
-                    profile: SecurityProfile::LocalOnly,
-                    offline_session_enforced: true,
+                let ctx = openface::ControlPlaneContext {
+                    tor_socks_proxy: None, via_tor: false,
+                    profile: SecurityProfile::LocalOnly, offline_session_enforced: true,
                 };
-                return val(ffi_runtime().block_on(cloak_model_share::pirateface::find_sha256_provenance(
-                    &dir, &p.sha256, false, None, ctx,
-                )).map_err(|e| FfiError::failed("openface_find_error", e))?);
+                return async_val(pirateface::find_sha256_provenance(&dir, &p.sha256, false, None, ctx), err);
             }
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match resolve_control_plane_policy(
-                &synced,
-                p.security_profile,
-                p.offline_session_enforced,
-                p.via_tor,
-                "Pirate Face SHA-256 lookup",
-                "openface_find_error",
-            ) {
-                Ok((prof, off)) => {
-                    let ctx = cloak_model_share::openface::ControlPlaneContext {
-                        tor_socks_proxy: p.tor_socks_proxy.as_deref(),
-                        via_tor: p.via_tor,
-                        profile: prof,
-                        offline_session_enforced: off,
-                    };
-                    val(ffi_runtime().block_on(cloak_model_share::pirateface::find_sha256_provenance(
-                        &dir,
-                        &p.sha256,
-                        true,
-                        p.pirateface_api_base.as_deref(),
-                        ctx,
-                    )).map_err(|e| FfiError::failed("openface_find_error", e))?)
-                }
-                Err(policy_err) => {
-                    let openface_hits = cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(&dir, &p.sha256)
-                        .map_err(|e| FfiError::failed("openface_find_error", e))?;
-                    val(cloak_model_share::pirateface::Sha256ProvenanceResponse {
-                        openface_hits,
-                        pirateface_hits: Vec::new(),
-                        pirateface_status: cloak_model_share::pirateface::RemoteLookupStatus::PolicyDenied,
-                        pirateface_error: Some(policy_err.message),
-                    })
-                }
+            match p.net.resolve_ctx(None, "Pirate Face SHA-256 lookup", "openface_find_error") {
+                Ok(ctx) => async_val(
+                    pirateface::find_sha256_provenance(&dir, &p.sha256, true, p.pirateface_api_base.as_deref(), ctx),
+                    err,
+                ),
+                Err(policy_err) => val(pirateface::Sha256ProvenanceResponse {
+                    openface_hits: snapshot::find_in_local_snapshot_by_sha256(&dir, &p.sha256).map_err(err)?,
+                    pirateface_hits: Vec::new(),
+                    pirateface_status: pirateface::RemoteLookupStatus::PolicyDenied,
+                    pirateface_error: Some(policy_err.message),
+                }),
             }
         }
         "models.pirateface_home" => {
-            let p = ffi_params!(default params;
-                data_dir: Option<PathBuf>,
-                api_base: Option<String>,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool
-            );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (prof, off) = resolve_control_plane_policy(
-                &synced,
-                p.security_profile,
-                p.offline_session_enforced,
-                p.via_tor,
-                "Pirate Face Spotlight feed",
-                "pirateface_home_error",
-            )?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let ctx = cloak_model_share::openface::ControlPlaneContext {
-                tor_socks_proxy: p.tor_socks_proxy.as_deref(),
-                via_tor: p.via_tor,
-                profile: prof,
-                offline_session_enforced: off,
-            };
-            val(ffi_runtime().block_on(cloak_model_share::pirateface::fetch_pirateface_home(
-                Some(&dir), p.api_base.as_deref(), ctx,
-            )).map_err(|e| FfiError::failed("pirateface_home_error", e))?)
+            let p = ffi_params!(default params; #[serde(flatten)] net: OpenFaceNetParams, api_base: Option<String>);
+            let dir = p.net.dir();
+            let ctx = p.net.resolve_ctx(None, "Pirate Face Spotlight feed", "pirateface_home_error")?;
+            async_val(
+                pirateface::fetch_pirateface_home(Some(&dir), p.api_base.as_deref(), ctx),
+                |e| FfiError::failed("pirateface_home_error", e),
+            )
         }
         "models.pirateface_lookup" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                api_base: Option<String>,
-                repo_id: String,
-                quant: Option<String>,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool
+                #[serde(flatten)] net: OpenFaceNetParams, api_base: Option<String>,
+                repo_id: String, quant: Option<String>,
             );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let (prof, off) = resolve_control_plane_policy(
-                &synced,
-                p.security_profile,
-                p.offline_session_enforced,
-                p.via_tor,
-                "Pirate Face repo lookup",
-                "pirateface_lookup_error",
-            )?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let ctx = cloak_model_share::openface::ControlPlaneContext {
-                tor_socks_proxy: p.tor_socks_proxy.as_deref(),
-                via_tor: p.via_tor,
-                profile: prof,
-                offline_session_enforced: off,
-            };
-            val(ffi_runtime().block_on(cloak_model_share::pirateface::lookup_pirateface_repo(
-                Some(&dir), p.api_base.as_deref(), &p.repo_id, p.quant.as_deref(), ctx,
-            )).map_err(|e| FfiError::failed("pirateface_lookup_error", e))?)
+            let dir = p.net.dir();
+            let ctx = p.net.resolve_ctx(None, "Pirate Face repo lookup", "pirateface_lookup_error")?;
+            async_val(
+                pirateface::lookup_pirateface_repo(Some(&dir), p.api_base.as_deref(), &p.repo_id, p.quant.as_deref(), ctx),
+                |e| FfiError::failed("pirateface_lookup_error", e),
+            )
         }
         "models.pirateface_download" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                api_base: Option<String>,
-                repo_id: String,
-                quant: Option<String>,
-                #[serde(default)] include_patterns: Vec<String>,
-                license_hint: Option<String>,
-                expected_revision: Option<String>,
-                expected_infohash: Option<String>,
-                expected_manifest_fingerprint: Option<String>,
-                #[serde(default)] use_p2p: bool,
-                #[serde(default)] allow_dht: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                security_profile: SecurityProfile,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default)] explicit_p2p_consent: bool
+                #[serde(flatten)] dl: ShareDownloadCommonParams, api_base: Option<String>, repo_id: String,
+                quant: Option<String>, license_hint: Option<String>, expected_revision: Option<String>,
+                expected_infohash: Option<String>, expected_manifest_fingerprint: Option<String>,
             );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
-            let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
-            cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "Pirate Face model download")
-                .map_err(|e| FfiError::new("pirateface_download_error", e))?;
-            cloak_model_share::openface::check_control_plane_policy(
-                eff_profile, eff_offline, p.via_tor, "Pirate Face repo lookup",
-            ).map_err(|e| FfiError::new("pirateface_download_error", e.to_string()))?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let rt = cloak_model_share::runtime::global_share_runtime();
-            let res = ffi_runtime().block_on(rt.start_pirateface_download(
-                cloak_model_share::runtime::PirateFaceDownloadRequest {
-                    data_dir: dir,
-                    api_base: p.api_base,
-                    repo_id: p.repo_id,
-                    quant: p.quant,
-                    include_patterns: p.include_patterns,
-                    license_hint: p.license_hint,
-                    expected_revision: p.expected_revision,
-                    expected_infohash: p.expected_infohash,
-                    expected_manifest_fingerprint: p.expected_manifest_fingerprint,
-                    use_p2p: p.use_p2p,
-                    allow_dht: p.allow_dht,
-                    tor_socks_proxy: p.tor_socks_proxy,
-                    via_tor: p.via_tor,
-                    profile: eff_profile,
-                    offline_session_enforced: eff_offline,
-                    explicit_p2p_consent: p.explicit_p2p_consent,
-                },
-            )).map_err(|e| {
-                use cloak_model_share::openface::OpenFaceError;
-                let code = match e {
-                    OpenFaceError::CatalogChanged => "pirateface_catalog_changed",
-                    OpenFaceError::Stopped => "pirateface_stopped",
-                    _ => "pirateface_download_error",
-                };
-                FfiError::failed(code, e)
-            })?;
-            val(res)
+            let (profile, offline_session_enforced, _) = resolve_share_transfer_policy(
+                &p.dl, None, "Pirate Face model download", "Pirate Face repo lookup", "pirateface_download_error",
+            )?;
+            async_val(
+                share_rt().start_pirateface_download(runtime::PirateFaceDownloadRequest {
+                    data_dir: resolve_dir(p.dl.data_dir), api_base: p.api_base, repo_id: p.repo_id, quant: p.quant,
+                    include_patterns: p.dl.include_patterns, license_hint: p.license_hint, expected_revision: p.expected_revision,
+                    expected_infohash: p.expected_infohash, expected_manifest_fingerprint: p.expected_manifest_fingerprint,
+                    use_p2p: p.dl.use_p2p, transport_mode: p.dl.transport_mode, allow_dht: p.dl.allow_dht,
+                    tor_socks_proxy: p.dl.tor_socks_proxy, via_tor: p.dl.via_tor, profile,
+                    offline_session_enforced, explicit_p2p_consent: p.dl.explicit_p2p_consent,
+                }),
+                |e| map_openface_dl_err("pirateface", e),
+            )
         }
         "models.openface_download" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                selection: cloak_model_share::openface::OpenFaceSelection,
-                #[serde(default)] include_patterns: Vec<String>,
-                #[serde(default)] use_p2p: bool,
-                #[serde(default)] allow_dht: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] via_tor: bool,
-                security_profile: SecurityProfile,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default)] explicit_p2p_consent: bool
-            );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
-            let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let src = if p.use_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
-            cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "OpenFace model download")
-                .map_err(|e| FfiError::new("openface_download_error", e))?;
-            let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&p.selection.mirror_url));
-            cloak_model_share::openface::check_control_plane_policy(
-                eff_profile, eff_offline, tor_routed, "OpenFace catalog & package access",
-            ).map_err(|e| FfiError::new("openface_download_error", e.to_string()))?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let rt = cloak_model_share::runtime::global_share_runtime();
-            let res = ffi_runtime().block_on(rt.start_openface_download_with_options(
-                cloak_model_share::runtime::OpenFaceDownloadRequest {
-                    data_dir: dir,
-                    selection: p.selection,
-                    include_patterns: p.include_patterns,
-                    use_p2p: p.use_p2p,
-                    allow_dht: p.allow_dht,
-                    tor_socks_proxy: p.tor_socks_proxy,
-                    via_tor: tor_routed,
-                    profile: eff_profile,
-                    offline_session_enforced: eff_offline,
-                    explicit_p2p_consent: p.explicit_p2p_consent,
-                },
-            )).map_err(|e| {
-                use cloak_model_share::openface::OpenFaceError;
-                let code = match e {
-                    OpenFaceError::CatalogChanged => "openface_catalog_changed",
-                    OpenFaceError::Stopped => "openface_stopped",
-                    _ => "openface_download_error",
-                };
-                FfiError::failed(code, e)
-            })?;
-            val(res)
+            let p = ffi_params!(params; #[serde(flatten)] dl: ShareDownloadCommonParams, selection: openface::OpenFaceSelection);
+            let (profile, offline_session_enforced, via_tor) = resolve_share_transfer_policy(
+                &p.dl, Some(&p.selection.mirror_url), "OpenFace model download",
+                "OpenFace catalog & package access", "openface_download_error",
+            )?;
+            async_val(
+                share_rt().start_openface_download_with_options(runtime::OpenFaceDownloadRequest {
+                    data_dir: resolve_dir(p.dl.data_dir), selection: p.selection, include_patterns: p.dl.include_patterns,
+                    use_p2p: p.dl.use_p2p, transport_mode: p.dl.transport_mode, allow_dht: p.dl.allow_dht,
+                    tor_socks_proxy: p.dl.tor_socks_proxy, via_tor, profile,
+                    offline_session_enforced, explicit_p2p_consent: p.dl.explicit_p2p_consent,
+                }),
+                |e| map_openface_dl_err("openface", e),
+            )
         }
         "models.share_start_seed" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                install_id: String,
-                upload_cap_bps: Option<u64>,
-                #[serde(default)] allow_dht: bool,
-                security_profile: SecurityProfile,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default)] explicit_seed_consent: bool
+                data_dir: Option<PathBuf>, install_id: String, upload_cap_bps: Option<u64>,
+                #[serde(default)] allow_dht: bool, security_profile: SecurityProfile,
+                #[serde(default)] offline_session_enforced: bool, #[serde(default)] explicit_seed_consent: bool,
             );
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let synced = synced_model_policy();
             let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
             let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
             cloak_core::check_model_transfer_allowed(
-                eff_profile, eff_offline,
-                cloak_core::ModelTransferSource::P2pSeeding, "OpenFace/ModelTorrent swarm seeding",
+                eff_profile, eff_offline, cloak_core::ModelTransferSource::P2pSeeding,
+                "OpenFace/ModelTorrent swarm seeding",
             ).map_err(|e| FfiError::new("share_seed_error", e))?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let rt = cloak_model_share::runtime::global_share_runtime();
-            let res = ffi_runtime().block_on(rt.start_seed_for_install(
-                dir, p.install_id, p.upload_cap_bps, p.allow_dht,
-                eff_profile, eff_offline, p.explicit_seed_consent,
-            )).map_err(|e| FfiError::new("share_seed_error", e))?;
-            val(res)
+            async_val(
+                share_rt().start_seed_for_install(
+                    resolve_dir(p.data_dir), p.install_id, p.upload_cap_bps, p.allow_dht,
+                    eff_profile, eff_offline, p.explicit_seed_consent,
+                ),
+                |e| FfiError::new("share_seed_error", e),
+            )
         }
         "models.share_pack_local_dir" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                source_dir: PathBuf,
-                repo_id: String,
-                revision_sha: String,
-                license_spdx: String
+                data_dir: Option<PathBuf>, source_dir: PathBuf, repo_id: String,
+                revision_sha: String, license_spdx: String,
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let rt = cloak_model_share::runtime::global_share_runtime();
-            let inst = rt.pack_local_dir_for_sharing(&dir, &p.source_dir, &p.repo_id, &p.revision_sha, &p.license_spdx)
-                .map_err(|e| FfiError::new("share_pack_error", e))?;
-            val(inst)
+            val(share_rt()
+                .pack_local_dir_for_sharing(&resolve_dir(p.data_dir), &p.source_dir, &p.repo_id, &p.revision_sha, &p.license_spdx)
+                .map_err(|e| FfiError::new("share_pack_error", e))?)
         }
         "models.share_export_hf_cache" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                install_id: String,
-                hub_dir: Option<PathBuf>,
-                #[serde(default)] preserve_existing_ref: bool
+                data_dir: Option<PathBuf>, install_id: String,
+                hub_dir: Option<PathBuf>, #[serde(default)] preserve_existing_ref: bool,
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(cloak_model_share::storage_interop::export_install_to_hf_cache(
-                &dir,
-                &p.install_id,
-                p.hub_dir.as_deref(),
-                p.preserve_existing_ref,
-            ).map_err(|e| FfiError::failed("hf_cache_export_error", e))?)
+            let dir = resolve_dir(p.data_dir);
+            val(storage_interop::export_install_to_hf_cache(&dir, &p.install_id, p.hub_dir.as_deref(), p.preserve_existing_ref)
+                .map_err(|e| FfiError::failed("hf_cache_export_error", e))?)
         }
-        "models.cross_seed_roots" => {
-            val(cloak_model_share::storage_interop::discover_default_model_dirs())
-        }
-        "models.cross_seed_scan" => {
+        "models.openface_preview_file" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                dirs: Vec<PathBuf>,
-                min_anchor_bytes: Option<u64>
+                #[serde(flatten)] net: OpenFaceNetParams, mirror_url: Option<String>, repo_type: Option<String>,
+                repo_id: String, revision: String, subset: Option<String>, path: String, expected_sha256: String,
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(cloak_model_share::storage_interop::scan_local_dirs_for_cross_seed(
-                &dir,
-                &p.dirs,
-                p.min_anchor_bytes,
-            ).map_err(|e| FfiError::failed("cross_seed_scan_error", e))?)
+            let (dir, ctx) = (p.net.dir(), p.net.raw_ctx(p.mirror_url.as_deref()));
+            let req = openface::OpenFacePreviewRequest {
+                data_dir: Some(&dir), mirror_url: p.mirror_url.as_deref(), repo_type: p.repo_type.as_deref().unwrap_or("model"),
+                repo_id: &p.repo_id, revision: &p.revision, subset: p.subset.as_deref().unwrap_or(""),
+                rel_path: &p.path, expected_sha256: &p.expected_sha256,
+            };
+            async_val(openface::fetch_verified_file_preview(req, ctx), |e| FfiError::failed("openface_preview_error", e))
+        }
+        "models.openface_endangered_slim" => {
+            let p = ffi_params!(default params;
+                #[serde(flatten)] net: OpenFaceNetParams, mirror_url: Option<String>, limit: Option<u32>,
+            );
+            let ctx = p.net.resolve_ctx(
+                p.mirror_url.as_deref(), "OpenFace endangered swarm feed", "openface_endangered_error",
+            )?;
+            async_val(
+                openface::fetch_openface_endangered_slim(p.mirror_url.as_deref(), p.limit, ctx),
+                |e| FfiError::failed("openface_endangered_error", e),
+            )
+        }
+        "models.openface_verify_serverless" => {
+            let p = ffi_params!(params;
+                payload_json: String, expected_repo_type: Option<String>,
+                expected_repo_id: Option<String>, expected_subset: Option<String>,
+            );
+            let expected = p.expected_repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .map(|id| (p.expected_repo_type.as_deref().unwrap_or("model"), id, p.expected_subset.as_deref().unwrap_or("")));
+            val(cloak_model_share::serverless::verify_serverless_pointer_json(&p.payload_json, expected)
+                .map_err(|e| FfiError::failed("openface_serverless_error", e))?)
+        }
+        "models.share_adopt_for_chat" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>, install_id: String, host_ram_bytes: Option<u64>,
+                host_free_disk_bytes: Option<u64>, #[serde(default = "default_true")] set_active: bool,
+            );
+            let dir = resolve_dir(p.data_dir);
+            let ram = default_host_ram_bytes(p.host_ram_bytes);
+            val(runtime::adopt_install_for_local_chat(&dir, &p.install_id, ram, p.host_free_disk_bytes, p.set_active)
+                .map_err(|e| FfiError::new("share_adopt_error", e))?)
+        }
+        "models.share_seeding_policy" => {
+            let p = ffi_params!(default params; data_dir: Option<PathBuf>, policy: Option<runtime::SeedingPolicyConfig>);
+            let dir = resolve_dir(p.data_dir);
+            match p.policy {
+                Some(cfg) => val(runtime::save_seeding_policy(&dir, cfg).map_err(|e| FfiError::new("share_policy_error", e))?),
+                None => val(runtime::load_seeding_policy(&dir)),
+            }
+        }
+        "models.share_dedupe_weights" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>, #[serde(default)] dirs: Vec<PathBuf>, #[serde(default)] apply_cow: bool,
+            );
+            val(storage_interop::scan_and_dedupe_local_weights(&resolve_dir(p.data_dir), &p.dirs, p.apply_cow)
+                .map_err(|e| FfiError::failed("share_dedupe_error", e))?)
+        }
+        "models.share_export_ollama" => {
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>, install_id: String,
+                model_name: Option<String>, #[serde(default)] invoke_cli: bool,
+            );
+            val(storage_interop::export_install_to_ollama(&resolve_dir(p.data_dir), &p.install_id, p.model_name.as_deref(), p.invoke_cli)
+                .map_err(|e| FfiError::failed("ollama_export_error", e))?)
+        }
+        "models.share_resolve_proposal" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, proposal_id: String, status: String);
+            let updated = cloak_model_share::mcp::resolve_swarm_proposal(&resolve_dir(p.data_dir), &p.proposal_id, &p.status)
+                .map_err(|e| FfiError::new("share_proposal_error", e))?;
+            Ok(json!({ "updated": updated }))
+        }
+        "models.cross_seed_roots" => val(storage_interop::discover_default_model_dirs()),
+        "models.cross_seed_scan" => {
+            let p = ffi_params!(params; data_dir: Option<PathBuf>, dirs: Vec<PathBuf>, min_anchor_bytes: Option<u64>);
+            val(storage_interop::scan_local_dirs_for_cross_seed(&resolve_dir(p.data_dir), &p.dirs, p.min_anchor_bytes)
+                .map_err(|e| FfiError::failed("cross_seed_scan_error", e))?)
         }
         "models.cross_seed_ingest" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                infohash_v2: String,
-                matched_files: Vec<cloak_model_share::storage_interop::CrossSeedMatchedFile>
+                data_dir: Option<PathBuf>, infohash_v2: String,
+                matched_files: Vec<storage_interop::CrossSeedMatchedFile>,
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let rt = cloak_model_share::runtime::global_share_runtime();
-            val(rt.ingest_cross_seed_repo(&dir, &p.infohash_v2, &p.matched_files)
+            val(share_rt().ingest_cross_seed_repo(&resolve_dir(p.data_dir), &p.infohash_v2, &p.matched_files)
                 .map_err(|e| FfiError::failed("cross_seed_ingest_error", e))?)
         }
         "models.share_stop" => {
             let p = ffi_params!(default params; data_dir: Option<PathBuf>, share_id: Option<String>, id: Option<String>);
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let target = p.id.or(p.share_id);
-            let stopped = ffi_runtime().block_on(
-                cloak_model_share::runtime::global_share_runtime().stop_transfers(&dir, target.as_deref())
-            ).map_err(|e| FfiError::new("share_stop_error", e))?;
+            let (dir, target) = (resolve_dir(p.data_dir), p.id.or(p.share_id));
+            let stopped = ffi_runtime().block_on(share_rt().stop_transfers(&dir, target.as_deref()))
+                .map_err(|e| FfiError::new("share_stop_error", e))?;
             Ok(json!({ "stopped": stopped }))
         }
         "models.inspect_local_torrent" => {
-            let p = ffi_params!(params; input: String);
-            let trimmed = p.input.trim();
+            let trimmed = jp.req_raw("input")?.trim();
             if trimmed.starts_with("magnet:") {
-                let mag = cloak_model_share::inspect_magnet_uri(trimmed, &[])
+                let magnet = cloak_model_share::inspect_magnet_uri(trimmed, &[])
                     .map_err(|e| FfiError::failed("inspect_error", e))?;
-                Ok(json!({ "kind": "magnet", "magnet": mag }))
+                Ok(json!({ "kind": "magnet", "magnet": magnet }))
             } else {
-                let bytes = std::fs::read(PathBuf::from(trimmed))
-                    .map_err(|e| FfiError::failed("io_error", e))?;
-                let tor = cloak_model_share::inspect_local_torrent_bytes(&bytes, &[])
+                let bytes = std::fs::read(PathBuf::from(trimmed)).map_err(|e| FfiError::failed("io_error", e))?;
+                let torrent = cloak_model_share::inspect_local_torrent_bytes(&bytes, &[])
                     .map_err(|e| FfiError::failed("inspect_error", e))?;
-                Ok(json!({ "kind": "torrent", "torrent": tor }))
+                Ok(json!({ "kind": "torrent", "torrent": torrent }))
             }
         }
         "models.download_start" => {
-            let p = ffi_params!(params; models_dir: PathBuf, model_id: String, files: Option<Vec<ModelFileSpec>>, base_url: Option<String>, reuse_roots: Option<Vec<PathBuf>>, parallel_threshold: Option<u64>, override_path: Option<PathBuf>, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool);
+            let p = ffi_params!(params;
+                models_dir: PathBuf, model_id: String, files: Option<Vec<ModelFileSpec>>, base_url: Option<String>,
+                reuse_roots: Option<Vec<PathBuf>>, parallel_threshold: Option<u64>, override_path: Option<PathBuf>,
+                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
+            );
             if !is_safe_model_id(&p.model_id) { return Err(FfiError::invalid(format!("unsafe model_id '{}'", p.model_id))); }
             // Enforce provisioning policy using the strictest of synced host policy and caller-supplied fields.
-            let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let synced = synced_model_policy();
             if synced.synced {
                 cloak_core::check_provisioning_allowed(synced.security_profile, synced.offline_session_enforced, "Model download")
                     .map_err(|e| FfiError::new("policy_blocked", e))?;
@@ -1076,17 +1345,17 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 .map_err(|e| FfiError::new("policy_blocked", e))?;
             let files = match p.files {
                 Some(f) => f,
-                None => find_curated_model(&p.model_id, p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?.files,
+                None => find_curated_model(&p.model_id, p.override_path.as_deref()).map_err(model_err)?.files,
             };
-            let (total_bytes, task_id, cancel) = (files.iter().map(|f| f.size).sum::<u64>(), Uuid::new_v4().to_string(), Arc::new(AtomicBool::new(false)));
-            let entry = Arc::new(DownloadTaskEntry {
-                cancel: Arc::clone(&cancel),
-                finished_seq: AtomicU64::new(0),
-                snapshot: Mutex::new(DownloadTaskSnapshot { task_id: task_id.clone(), model_id: p.model_id.clone(), status: "running".into(), progress: None, error: None, receipt: None }),
+            let (total_bytes, task_id) = (files.iter().map(|f| f.size).sum::<u64>(), Uuid::new_v4().to_string());
+            let entry = AsyncTaskEntry::new(DownloadTaskSnapshot {
+                task_id: task_id.clone(), model_id: p.model_id.clone(), status: "running".into(),
+                progress: None, error: None, receipt: None,
             });
+            let cancel = Arc::clone(&entry.cancel);
             {
                 let mut tasks = download_tasks().lock().unwrap_or_else(|e| e.into_inner());
-                prune_finished_download_tasks(&mut tasks);
+                prune_finished_tasks(&mut tasks);
                 tasks.insert(task_id.clone(), Arc::clone(&entry));
             }
             let (base, roots, threshold, mid, mdir) = (
@@ -1107,69 +1376,136 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                         Err(e) => { s.status = "failed".into(); s.error = Some(e.to_string()); }
                     }
                 }
-                entry.finished_seq.store(next_download_finish_seq(), Ordering::Release);
-                let mut tasks = download_tasks().lock().unwrap_or_else(|e| e.into_inner());
-                prune_finished_download_tasks(&mut tasks);
+                finish_async_task(download_tasks(), &entry);
             });
             Ok(json!({ "taskId": task_id, "modelId": p.model_id, "totalBytes": total_bytes }))
         }
-        "models.download_progress" => { let tid = ffi_params!(params; task_id: String).task_id; let e = download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).cloned().ok_or_else(|| FfiError::new("not_found", format!("download task '{tid}' not found")))?; val(e.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
-        "models.download_cancel" => { let tid = ffi_params!(params; task_id: String).task_id; Ok(json!({ "cancelled": download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|e| { e.cancel.store(true, Ordering::Relaxed); true }) })) }
-        "models.inspect_local_gguf" => { let p = ffi_params!(params; path: PathBuf, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>); val(inspect_local_gguf_file(&p.path, default_host_ram_bytes(p.host_ram_bytes), p.host_free_disk_bytes).map_err(|e| FfiError::failed("studio_error", e))?) }
+        "models.download_progress" => {
+            let tid = jp.req_raw("taskId")?;
+            let e = download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(tid).cloned()
+                .ok_or_else(|| FfiError::new("not_found", format!("download task '{tid}' not found")))?;
+            val(e.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        "models.download_cancel" => Ok(json!({ "cancelled": cancel_async_task(download_tasks(), jp.req_raw("taskId")?) })),
+        "models.inspect_local_gguf" => {
+            let p = ffi_params!(params; path: PathBuf, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>);
+            val(inspect_local_gguf_file(&p.path, default_host_ram_bytes(p.host_ram_bytes), p.host_free_disk_bytes).map_err(studio_err)?)
+        }
         "models.inspect_hf_repo" | "models.inspect_hf_mlx_repo" => {
-            let p = ffi_params!(params; repo_ref: String, preferred_file: Option<String>, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, base_url: Option<String>, bearer_token: Option<String>, is_apple_silicon: Option<bool>, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>);
-            let cfg = HfInspectConfig { security_profile: p.security_profile.unwrap_or(SecurityProfile::LocalOnly), offline_session_enforced: p.offline_session_enforced, base_url: p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()), bearer_token: p.bearer_token, host_ram_bytes: default_host_ram_bytes(p.host_ram_bytes), host_free_disk_bytes: p.host_free_disk_bytes, is_apple_silicon: p.is_apple_silicon.unwrap_or_else(is_apple_silicon_host) };
+            let p = ffi_params!(params;
+                repo_ref: String, preferred_file: Option<String>, security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool, base_url: Option<String>, bearer_token: Option<String>,
+                is_apple_silicon: Option<bool>, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>,
+            );
+            let cfg = HfInspectConfig {
+                security_profile: p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                offline_session_enforced: p.offline_session_enforced,
+                base_url: p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()),
+                bearer_token: p.bearer_token,
+                host_ram_bytes: default_host_ram_bytes(p.host_ram_bytes),
+                host_free_disk_bytes: p.host_free_disk_bytes,
+                is_apple_silicon: p.is_apple_silicon.unwrap_or_else(is_apple_silicon_host),
+            };
             if op == "models.inspect_hf_repo" {
-                val(ffi_runtime().block_on(inspect_hf_gguf_repo(&p.repo_ref, p.preferred_file.as_deref(), &cfg)).map_err(|e| FfiError::failed("studio_error", e))?)
+                async_val(inspect_hf_gguf_repo(&p.repo_ref, p.preferred_file.as_deref(), &cfg), studio_err)
             } else {
-                val(ffi_runtime().block_on(inspect_hf_mlx_repo(&p.repo_ref, &cfg)).map_err(|e| FfiError::failed("studio_error", e))?)
+                async_val(inspect_hf_mlx_repo(&p.repo_ref, &cfg), studio_err)
             }
         }
         "models.search_hf_gguf" | "models.search_hf_mlx" => {
             let p = ffi_params!(params; query: String, limit: Option<usize>, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, base_url: Option<String>);
-            let cfg = HfInspectConfig { security_profile: p.security_profile.unwrap_or(SecurityProfile::LocalOnly), offline_session_enforced: p.offline_session_enforced, base_url: p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()), ..Default::default() };
-            let hits = if op == "models.search_hf_gguf" { ffi_runtime().block_on(search_hf_gguf_repos(&p.query, p.limit.unwrap_or(10), &cfg)) } else { ffi_runtime().block_on(search_hf_mlx_repos(&p.query, p.limit.unwrap_or(10), &cfg)) };
-            val(hits.map_err(|e| FfiError::failed("studio_error", e))?)
+            let cfg = HfInspectConfig {
+                security_profile: p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                offline_session_enforced: p.offline_session_enforced,
+                base_url: p.base_url.unwrap_or_else(|| DEFAULT_HUGGINGFACE_BASE_URL.into()),
+                ..Default::default()
+            };
+            let lim = p.limit.unwrap_or(10);
+            if op == "models.search_hf_gguf" {
+                async_val(search_hf_gguf_repos(&p.query, lim, &cfg), studio_err)
+            } else {
+                async_val(search_hf_mlx_repos(&p.query, lim, &cfg), studio_err)
+            }
         }
-        "models.list_pinned_artifacts" => val(PinnedArtifactStore::open(&ffi_params!(default params; data_dir: Option<PathBuf>).data_dir.unwrap_or_else(default_data_dir)).data),
+        "models.list_pinned_artifacts" => val(PinnedArtifactStore::open(&jp.data_dir()).data),
         "models.pin_artifact" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, artifact: ModelArtifact, profile: Option<ExecutionProfile>, engine_build: Option<String>, backend: Option<String>);
-            let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir));
-            let added = store.pin_artifact(p.artifact, p.profile, p.engine_build, p.backend)
-                .map_err(|e| FfiError::failed("studio_error", e))?;
+            let mut store = open_pinned(p.data_dir);
+            let added = store.pin_artifact(p.artifact, p.profile, p.engine_build, p.backend).map_err(studio_err)?;
             Ok(json!({ "addedSideBySide": added, "store": store.data }))
         }
-        "models.remove_pinned_artifact" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, artifact_id: String); let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); let removed = store.remove_artifact(&p.artifact_id).map_err(|e| FfiError::failed("studio_error", e))?; Ok(json!({ "removed": removed, "store": store.data })) }
-        "models.set_active_pinned_artifact" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, artifact_id: Option<String>); let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); store.set_active(p.artifact_id).map_err(|e| FfiError::failed("studio_error", e))?; val(store.data) }
+        "models.remove_pinned_artifact" => {
+            let mut store = PinnedArtifactStore::open(&jp.data_dir());
+            let removed = store.remove_artifact(jp.req_raw("artifactId")?).map_err(studio_err)?;
+            Ok(json!({ "removed": removed, "store": store.data }))
+        }
+        "models.set_active_pinned_artifact" => {
+            let mut store = PinnedArtifactStore::open(&jp.data_dir());
+            store.set_active(jp.opt("artifactId").map(str::to_string)).map_err(studio_err)?;
+            val(store.data)
+        }
         "models.smoke_check_loopback" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, base_url: String, model_id: String, artifact_id: String, profile: Option<ExecutionProfile>, hardware_summary: Option<String>, #[serde(default)] cold_load: bool, timeout_secs: Option<u64>, #[serde(default)] run_json_fixture: bool, #[serde(default = "default_true")] persist: bool);
-            let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir));
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>, base_url: String, model_id: String, artifact_id: String,
+                profile: Option<ExecutionProfile>, hardware_summary: Option<String>, #[serde(default)] cold_load: bool,
+                timeout_secs: Option<u64>, #[serde(default)] run_json_fixture: bool, #[serde(default = "default_true")] persist: bool,
+            );
+            let mut store = open_pinned(p.data_dir);
             let profile = p.profile.unwrap_or_else(|| store.evaluation_profile(&p.artifact_id));
-            let run = ffi_runtime().block_on(run_loopback_smoke_check(SmokeCheckRequest { base_url: p.base_url, model_id: p.model_id, artifact_id: p.artifact_id.clone(), profile, hardware_summary: p.hardware_summary.unwrap_or_else(|| "This device".into()), cold_load: p.cold_load, timeout_secs: p.timeout_secs, run_json_fixture: p.run_json_fixture })).map_err(|e| FfiError::failed("studio_error", e))?;
-            if p.persist { store.record_evaluation(run.clone()).map_err(|e| FfiError::failed("studio_error", e))?; }
+            let run = ffi_runtime().block_on(run_loopback_smoke_check(SmokeCheckRequest {
+                base_url: p.base_url, model_id: p.model_id, artifact_id: p.artifact_id.clone(), profile,
+                hardware_summary: p.hardware_summary.unwrap_or_else(|| "This device".into()),
+                cold_load: p.cold_load, timeout_secs: p.timeout_secs, run_json_fixture: p.run_json_fixture,
+            })).map_err(studio_err)?;
+            if p.persist { store.record_evaluation(run.clone()).map_err(studio_err)?; }
             Ok(json!({ "run": run, "connectedAppSpec": store.export_connected_app_spec(&p.artifact_id) }))
         }
-        "models.connected_app_spec" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, artifact_id: Option<String>); let store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); val(p.artifact_id.or(store.data.active_artifact_id.clone()).as_deref().and_then(|id| store.export_connected_app_spec(id))) }
-        "models.inspect_local_mlx" => { let p = ffi_params!(params; dir: PathBuf, is_apple_silicon: Option<bool>, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>); val(inspect_local_mlx_dir(&p.dir, p.is_apple_silicon.unwrap_or_else(is_apple_silicon_host), default_host_ram_bytes(p.host_ram_bytes), p.host_free_disk_bytes).map_err(|e| FfiError::failed("studio_error", e))?) }
+        "models.connected_app_spec" => {
+            let store = PinnedArtifactStore::open(&jp.data_dir());
+            let id = jp.opt("artifactId").map(str::to_string).or(store.data.active_artifact_id.clone());
+            val(id.as_deref().and_then(|id| store.export_connected_app_spec(id)))
+        }
+        "models.inspect_local_mlx" => {
+            let p = ffi_params!(params;
+                dir: PathBuf, is_apple_silicon: Option<bool>,
+                host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>,
+            );
+            let is_as = p.is_apple_silicon.unwrap_or_else(is_apple_silicon_host);
+            let ram = default_host_ram_bytes(p.host_ram_bytes);
+            val(inspect_local_mlx_dir(&p.dir, is_as, ram, p.host_free_disk_bytes).map_err(studio_err)?)
+        }
         "models.extended_eval" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, #[serde(flatten)] req: ExtendedEvalRequest, #[serde(default = "default_true")] persist: bool);
-            let store = p.persist.then(|| PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)));
-            let summary = ffi_runtime().block_on(run_extended_evaluation(p.req)).map_err(|e| FfiError::failed("studio_error", e))?;
-            if let Some(mut store) = store { store.record_evaluation(summary.run.clone()).map_err(|e| FfiError::failed("studio_error", e))?; }
+            let p = ffi_params!(params;
+                data_dir: Option<PathBuf>, #[serde(flatten)] req: ExtendedEvalRequest,
+                #[serde(default = "default_true")] persist: bool,
+            );
+            let store = p.persist.then(|| open_pinned(p.data_dir));
+            let summary = ffi_runtime().block_on(run_extended_evaluation(p.req)).map_err(studio_err)?;
+            if let Some(mut store) = store { store.record_evaluation(summary.run.clone()).map_err(studio_err)?; }
             val(summary)
         }
-        "models.compare_profiles" => val(ffi_runtime().block_on(compare_two_profiles(parse_params::<CompareProfilesRequest>(params)?)).map_err(|e| FfiError::failed("studio_error", e))?),
+        "models.compare_profiles" => async_val(compare_two_profiles(parse_params::<CompareProfilesRequest>(params)?), studio_err),
         "models.platform_isolation_posture" => val(detect_platform_isolation_posture()),
         "models.offline_readiness" => val(check_offline_readiness(&parse_params::<OfflineReadinessInput>(params)?)),
-        "models.prepare_cloud_escalation" => val(prepare_cloud_escalation_bundle(&parse_params::<EscalationBuildRequest>(params)?).map_err(|e| FfiError::failed("studio_error", e))?),
-        "models.export_mobile_mesh_models" => val(export_pinned_models_for_mobile_companion(&PinnedArtifactStore::open(&ffi_params!(default params; data_dir: Option<PathBuf>).data_dir.unwrap_or_else(default_data_dir)))),
-        "models.export_recipe_bundle" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, artifact_id: String, source_device_label: Option<String>); val(export_model_recipe_bundle(&PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)), &p.artifact_id, p.source_device_label.as_deref().unwrap_or("This device")).map_err(|e| FfiError::failed("studio_error", e))?) }
-        "models.import_recipe_bundle" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, recipe_json: String); let mut store = PinnedArtifactStore::open(&p.data_dir.unwrap_or_else(default_data_dir)); let art = import_model_recipe_bundle(&mut store, &p.recipe_json).map_err(|e| FfiError::failed("studio_error", e))?; Ok(json!({ "artifact": art, "store": store.data })) }
+        "models.prepare_cloud_escalation" => {
+            let req = parse_params::<EscalationBuildRequest>(params)?;
+            val(prepare_cloud_escalation_bundle(&req).map_err(studio_err)?)
+        }
+        "models.export_mobile_mesh_models" => val(export_pinned_models_for_mobile_companion(&PinnedArtifactStore::open(&jp.data_dir()))),
+        "models.export_recipe_bundle" => {
+            let store = PinnedArtifactStore::open(&jp.data_dir());
+            let label = jp.opt("sourceDeviceLabel").unwrap_or("This device");
+            val(export_model_recipe_bundle(&store, jp.req_raw("artifactId")?, label).map_err(studio_err)?)
+        }
+        "models.import_recipe_bundle" => {
+            let mut store = PinnedArtifactStore::open(&jp.data_dir());
+            let art = import_model_recipe_bundle(&mut store, jp.req_raw("recipeJson")?).map_err(studio_err)?;
+            Ok(json!({ "artifact": art, "store": store.data }))
+        }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
 }
 
-fn default_rmcp_ttl() -> u32 { 60 }
 
 #[inline(never)]
 fn dispatch_workspace_and_account(op: &str, params: Value) -> FfiResult {
@@ -1312,59 +1648,6 @@ fn dispatch_runtime(op: &str, params: Value) -> FfiResult {
     }
 }
 
-#[derive(serde::Deserialize)] #[serde(rename_all = "camelCase", default)]
-struct CompatSettingsParams {
-    prime_team_id: Option<String>, prime_show_gateway_models: bool,
-    openrouter_require_zdr: bool, openrouter_allowed_hosts: Vec<String>, openrouter_attribution: bool,
-    malibu_attribution: bool,
-    engy_require_zdr: bool, engy_allowed_regions: Vec<String>, engy_request_toploc: bool, chutes_e2ee_enabled: bool,
-    security_profile: SecurityProfile,
-    pearl_residency: cloak_core::PearlResidency,
-    pearl_custom_base_url: Option<String>,
-    pearl_tor: bool,
-}
-impl Default for CompatSettingsParams {
-    fn default() -> Self {
-        Self {
-            prime_team_id: None,
-            prime_show_gateway_models: true,
-            openrouter_require_zdr: false,
-            openrouter_allowed_hosts: Vec::new(),
-            openrouter_attribution: false,
-            malibu_attribution: false,
-            engy_require_zdr: true,
-            engy_allowed_regions: Vec::new(),
-            engy_request_toploc: false,
-            chutes_e2ee_enabled: false,
-            security_profile: SecurityProfile::LocalOnly,
-            pearl_residency: cloak_core::PearlResidency::Global,
-            pearl_custom_base_url: None,
-            pearl_tor: false,
-        }
-    }
-}
-impl CompatSettingsParams {
-    fn into_route_settings(self) -> cloak_door::CloudRouteSettings {
-        cloak_door::CloudRouteSettings {
-            prime_team_id: self.prime_team_id,
-            prime_show_gateway_models: self.prime_show_gateway_models,
-            openrouter_require_zdr: self.openrouter_require_zdr,
-            openrouter_allowed_hosts: self.openrouter_allowed_hosts,
-            openrouter_attribution: self.openrouter_attribution,
-            malibu_attribution: self.malibu_attribution,
-            engy_require_zdr: self.engy_require_zdr,
-            engy_allowed_regions: self.engy_allowed_regions,
-            engy_request_toploc: self.engy_request_toploc,
-            chutes_e2ee_enabled: self.chutes_e2ee_enabled,
-            security_profile: self.security_profile,
-            pearl_residency: self.pearl_residency,
-            pearl_custom_base_url: self.pearl_custom_base_url,
-            pearl_tor: self.pearl_tor,
-            ..Default::default()
-        }
-    }
-}
-
 #[inline(never)]
 fn dispatch_providers(op: &str, params: Value) -> FfiResult {
     match op {
@@ -1387,8 +1670,17 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
             Ok(json!({ "providerId": def.id, "displayName": def.display_name, "privacyMatrix": def.privacy_matrix, "cancellationSemantics": def.cancellation_semantics, "supportedPlatforms": def.supported_platforms, "torSupport": def.tor_support, "modes": modes, "localSpendCapDisclaimer": (def.id == "prime_inference").then_some(PRIME_LOCAL_SPEND_CAP_DISCLAIMER) }))
         }
         "providers.compat_prepare_request" => {
-            let p = ffi_params!(params; route: DoorRoute, suffix: String, method: String, body: Option<Value>, #[serde(flatten)] cfg: CompatSettingsParams);
-            val(cloak_door::compat_prepare_request(p.route, &p.cfg.into_route_settings(), &p.suffix, &p.method, p.body).map_err(|e| FfiError::new(e.code, e.message))?)
+            let p = ffi_params!(
+                params;
+                route: DoorRoute,
+                suffix: String,
+                method: String,
+                body: Option<Value>,
+                #[serde(flatten)] cfg: cloak_door::CloudRouteSettings
+            );
+            let req = cloak_door::compat_prepare_request(p.route, &p.cfg, &p.suffix, &p.method, p.body)
+                .map_err(|e| FfiError::new(e.code, e.message))?;
+            val(req)
         }
         "providers.compat_postprocess" => {
             let p = ffi_params!(
@@ -1398,16 +1690,11 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] is_models: bool,
                 body_base64: String,
                 #[serde(default)] headers: std::collections::BTreeMap<String, String>,
-                #[serde(flatten)] cfg: CompatSettingsParams
+                #[serde(flatten)] cfg: cloak_door::CloudRouteSettings
             );
             let body_bytes = b64_decode(&p.body_base64)?;
             let (out, evidence) = cloak_door::compat_postprocess_with_evidence(
-                p.route,
-                &p.cfg.into_route_settings(),
-                p.status,
-                p.is_models,
-                &p.headers,
-                &body_bytes,
+                p.route, &p.cfg, p.status, p.is_models, &p.headers, &body_bytes,
             )
             .map_err(|e| FfiError::new(e.code, e.message))?;
             Ok(json!({ "bodyBase64": b64_encode(&out), "evidenceStatus": evidence }))
@@ -1470,6 +1757,14 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
 }
 
 fn tm_err(e: cloak_core::taskmarket::TaskmarketError) -> FfiError { FfiError::failed("taskmarket_error", e) }
+fn open_tm_offline_checked(
+    data_dir: Option<PathBuf>,
+    params: &Value,
+    requested: Option<SecurityProfile>,
+) -> Result<(TaskmarketController, SecurityProfile), FfiError> {
+    let dir = data_dir.unwrap_or_else(default_data_dir);
+    cloak_core::taskmarket::open_offline_checked(dir, params, requested).map_err(tm_err)
+}
 fn open_tm(d: Option<PathBuf>) -> Result<TaskmarketController, FfiError> { TaskmarketController::open(d.unwrap_or_else(default_data_dir)).map_err(tm_err) }
 fn open_tm_with_ledger(d: Option<PathBuf>, lp: Option<PathBuf>) -> Result<TaskmarketController, FfiError> {
     let dir = d.unwrap_or_else(default_data_dir);
@@ -1513,6 +1808,7 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
         }
         let lp = params.get("spendLedgerPath").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let mut c = open_tm_with_ledger(Some(dir.clone()), lp)?;
+        cloak_core::taskmarket::enforce_offline_posture(&mut c, &dir, &params);
         let ctx = TaskmarketDispatchCtx {
             include_raw_in_highlighted: true,
             require_export_output_path: true,
@@ -1528,32 +1824,77 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
     match action {
         "snapshot" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, spend_ledger_path: Option<PathBuf>); val(open_tm_with_ledger(p.data_dir, p.spend_ledger_path)?.snapshot()) }
         "export_wallet_entry" => val(open_tm(ffi_params!(default params; data_dir: Option<PathBuf>).data_dir)?.export_wallet_vault_entry().map_err(tm_err)?),
-        "update_config" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, #[serde(flatten)] patch: TaskmarketConfigPatch); let mut c = open_tm(p.data_dir)?; c.update_config(p.patch).map_err(tm_err)?; val(c.snapshot()) }
+        "update_config" => {
+            let p = ffi_params!(params.clone(); data_dir: Option<PathBuf>, #[serde(flatten)] patch: TaskmarketConfigPatch);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let snap = cloak_core::taskmarket::update_config_offline_checked(dir, &params, p.patch)
+                .map_err(tm_err)?;
+            val(snap)
+        }
         "update_grant" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, #[serde(flatten)] patch: DeviceGrantPatch); let mut c = open_tm(p.data_dir)?; c.update_grant(p.patch).map_err(tm_err)?; val(c.snapshot()) }
         "approve_op" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, op_id: Uuid, artifact_id: Option<String>, #[serde(default)] biometric_verified: bool);
             val(open_tm(p.data_dir)?.approve_op_with_biometric(p.op_id, p.artifact_id.as_deref(), p.biometric_verified).map_err(tm_err)?)
         }
         "base_transfer_tor" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String, private_key_hex: Option<String>, gas_sponsor_private_key_hex: Option<String>, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, rpc_url: Option<String>);
-            let c = open_tm(p.data_dir)?;
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String,
+                private_key_hex: Option<String>, gas_sponsor_private_key_hex: Option<String>,
+                security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>,
+                tor_socks_unix_path: Option<String>, rpc_url: Option<String>
+            );
+            let (c, eff) = open_tm_offline_checked(p.data_dir, &params, p.security_profile)?;
             let signer = load_tm_signer(&c, p.private_key_hex, "No Taskmarket wallet sealed in vault.")?;
             if p.gas_sponsor_private_key_hex.as_deref().is_some_and(|k| !k.trim().is_empty()) {
                 return Err(FfiError::invalid("Cross-wallet gas sponsorship is disabled to prevent linking Work, Cloud, and Private Funds addresses on-chain. Use the gasless Tor permit bridge or fund this wallet directly."));
             }
-            val(ffi_runtime().block_on(cloak_core::send_base_transfer_over_tor_sponsored(&signer, None, p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &p.to, &p.asset, &p.amount_atomic, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), p.rpc_url.as_deref())).map_err(tm_err)?)
+            let (tor_port, tor_unix) =
+                c.tor_socks(p.tor_socks_port, p.tor_socks_unix_path.as_deref());
+            val(ffi_runtime()
+                .block_on(cloak_core::send_base_transfer_over_tor_sponsored(
+                    &signer,
+                    None,
+                    p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID),
+                    &p.to,
+                    &p.asset,
+                    &p.amount_atomic,
+                    eff,
+                    tor_port,
+                    tor_unix,
+                    p.rpc_url.as_deref(),
+                ))
+                .map_err(tm_err)?)
         }
         "relay_base_permit_tor" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, to: String, destination_asset: Option<String>, amount_micro_usd: u64, private_key_hex: Option<String>, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>);
-            let c = open_tm(p.data_dir)?;
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, to: String, destination_asset: Option<String>, amount_micro_usd: u64,
+                private_key_hex: Option<String>, security_profile: Option<SecurityProfile>,
+                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>
+            );
+            let (c, eff) = open_tm_offline_checked(p.data_dir, &params, p.security_profile)?;
             let signer = load_tm_signer(&c, p.private_key_hex, "No Taskmarket wallet sealed in vault.")?;
-            val(ffi_runtime().block_on(cloak_core::relay_base_usdc_permit_over_tor(&signer, &p.to, p.destination_asset.as_deref().unwrap_or("ETH"), p.amount_micro_usd, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), None)).map_err(tm_err)?)
+            let (tor_port, tor_unix) =
+                c.tor_socks(p.tor_socks_port, p.tor_socks_unix_path.as_deref());
+            val(ffi_runtime()
+                .block_on(cloak_core::relay_base_usdc_permit_over_tor(
+                    &signer,
+                    &p.to,
+                    p.destination_asset.as_deref().unwrap_or("ETH"),
+                    p.amount_micro_usd,
+                    eff,
+                    tor_port,
+                    tor_unix,
+                    None,
+                ))
+                .map_err(tm_err)?)
         }
         "ack_notifications" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, #[serde(default)] ids: Vec<String>); let mut c = open_tm(p.data_dir)?; let cleared = c.acknowledge_notifications(&p.ids).map_err(tm_err)?; Ok(json!({ "cleared": cleared, "snapshot": c.snapshot() })) }
         "reset_corrupt_spend_ledger" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, spend_ledger_path: Option<PathBuf>, #[serde(default)] carry_forward_spent_today_micro_usd: u64); let mut c = open_tm_with_ledger(p.data_dir, p.spend_ledger_path)?; c.acknowledge_and_reset_corrupt_spend_ledger(p.carry_forward_spent_today_micro_usd).map_err(tm_err)?; val(c.snapshot()) }
         "poll_events" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>, #[serde(default)] tracked_task_ids: Vec<String>, caller_auth: Option<CallerAuth>);
-            let mut c = open_tm(p.data_dir)?;
+            let p = ffi_params!(default params.clone();
+                data_dir: Option<PathBuf>, #[serde(default)] tracked_task_ids: Vec<String>, caller_auth: Option<CallerAuth>
+            );
+            let (mut c, _) = open_tm_offline_checked(p.data_dir, &params, None)?;
             let adp = c.build_adapter(0).map_err(tm_err)?;
             let added = ffi_runtime().block_on(c.poll_events(adp.as_ref(), &p.tracked_task_ids, p.caller_auth.as_ref())).map_err(tm_err)?;
             Ok(json!({ "added": added, "snapshot": c.snapshot() }))
@@ -1604,9 +1945,28 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
             val(open_tm(p.data_dir)?.companion_tasks_page(p.limit.unwrap_or(25), p.cursor.as_deref()))
         }
         "companion_resolve_approval" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, approval_id: String, decision: String, #[serde(default)] biometric_verified: bool, spend_policy: Option<SpendPolicy>);
-            let (dir, pol) = (p.data_dir.unwrap_or_else(default_data_dir), p.spend_policy.unwrap_or_default());
-            Ok(json!({ "resolved": ffi_runtime().block_on(cloak_core::companion_resolve_taskmarket_approval(&dir, &p.approval_id, &p.decision, p.biometric_verified, &pol)).map_err(tm_err)? }))
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, approval_id: String, decision: String, #[serde(default)] biometric_verified: bool,
+                spend_policy: Option<SpendPolicy>, security_profile: Option<SecurityProfile>,
+                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let pol = p.spend_policy.unwrap_or_default();
+            let rt = (p.security_profile, p.tor_socks_port, p.tor_socks_unix_path);
+            let resolved = ffi_runtime()
+                .block_on(
+                    cloak_core::taskmarket::companion_resolve_approval_offline_checked(
+                        &dir,
+                        &params,
+                        &p.approval_id,
+                        &p.decision,
+                        p.biometric_verified,
+                        &pol,
+                        rt,
+                    ),
+                )
+                .map_err(tm_err)?;
+            Ok(json!({ "resolved": resolved }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }
@@ -1619,20 +1979,17 @@ fn default_quant_bits() -> u8 { 4 }
 #[inline(never)]
 fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
     let action = op.strip_prefix("orbio.").unwrap_or(op);
-    let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let data_dir = str_opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let tor = str_opt("torSocksProxy").map(str::to_string);
-    let profile: SecurityProfile = params
-        .get("profile")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(SecurityProfile::LocalOnly);
-    let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
+    let jp = JsonParams(&params);
+    let data_dir = jp.data_dir();
+    let tor = jp.tor_socks_proxy();
+    let profile = jp.security_profile("profile");
+    let via_tor = jp.bool("viaTor", false);
 
     match action {
         "status" => val(get_or_open_orbio_with_tor(Some(data_dir), tor).suite_status(profile)),
         "start_oauth" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, profile: SecurityProfile, redirect_uri: String, #[serde(default)] extra_scopes: Vec<String>);
-            val(ffi_runtime().block_on(get_or_open_orbio(p.data_dir).start_oauth(p.profile, &p.redirect_uri, &p.extra_scopes)).map_err(orbio_err)?)
+            async_val(get_or_open_orbio(p.data_dir).start_oauth(p.profile, &p.redirect_uri, &p.extra_scopes), orbio_err)
         }
         "validate_incognito_request" => {
             let (prompt, max_tokens) = validate_incognito_openai_compat_request(&ffi_params!(params; body: Value).body).map_err(orbio_err)?;
@@ -1651,9 +2008,9 @@ fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
             } else {
                 get_or_open_orbio_with_tor(Some(data_dir.clone()), tor)
             };
-            let skip_ledger = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
-            let ledger = (!skip_ledger && matches!(other, "run_private_text" | "call_tool" | "call_infra"))
-                .then(|| get_or_open_orbio_spend_ledger(&data_dir));
+            let ledger = (!jp.bool("skipInnerSpendLedger", false)
+                && matches!(other, "run_private_text" | "call_tool" | "call_infra"))
+            .then(|| get_or_open_orbio_spend_ledger(&data_dir));
             let sink: &dyn cloak_core::SpendSink = match ledger.as_deref() {
                 Some(l) => l,
                 None => &cloak_core::orbio::NoopOrbioSpendSink,
@@ -1679,15 +2036,12 @@ fn dispatch_orbio(op: &str, params: Value) -> FfiResult {
 fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
     let action = op.strip_prefix("opengradient.").unwrap_or(op);
     let og_err = |e: OpenGradientError| FfiError::new(e.code(), e.to_string());
-    let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let data_dir = str_opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let tor = str_opt("torSocksProxy").map(str::to_string);
+    let jp = JsonParams(&params);
+    let data_dir = jp.data_dir();
+    let tor = jp.tor_socks_proxy();
     // Fail-closed default: missing or malformed profile defaults strictly to LocalOnly.
-    let profile: SecurityProfile = params
-        .get("profile")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(SecurityProfile::LocalOnly);
-    let via_tor = params.get("viaTor").and_then(Value::as_bool).unwrap_or(false);
+    let profile = jp.security_profile("profile");
+    let via_tor = jp.bool("viaTor", false);
     let updates_tor = matches!(
         action,
         "status" | "list_active_tees" | "opg_status" | "opg_approve_permit2"
@@ -1701,7 +2055,7 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
 
     match action {
         "set_api_key" => {
-            svc.set_api_key(str_opt("apiKey").map(str::to_string)).map_err(og_err)?;
+            svc.set_api_key(jp.opt("apiKey").map(str::to_string)).map_err(og_err)?;
             val(svc.suite_status(profile, None))
         }
         "disconnect" => {
@@ -1712,7 +2066,7 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
             if profile != SecurityProfile::PrivateCloud {
                 return Err(FfiError::new("profile_blocked", profile.refusal_message("OpenGradient")));
             }
-            let port = params.get("callbackPort").and_then(Value::as_u64).unwrap_or(17661) as u16;
+            let port = jp.u64("callbackPort").unwrap_or(17661) as u16;
             if let Some(prev) = opengradient_cli_auth_task().lock().unwrap_or_else(|e| e.into_inner()).take() {
                 prev.abort();
             }
@@ -1739,9 +2093,9 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
             val(svc.suite_status(profile, None))
         }
         other => {
-            let skip = params.get("skipInnerSpendLedger").and_then(Value::as_bool).unwrap_or(false);
-            let ledger = (!skip && matches!(other, "run_private_chat" | "run_verified_chat"))
-                .then(|| get_or_open_orbio_spend_ledger(&data_dir));
+            let ledger = (!jp.bool("skipInnerSpendLedger", false)
+                && matches!(other, "run_private_chat" | "run_verified_chat"))
+            .then(|| get_or_open_orbio_spend_ledger(&data_dir));
             let sink = ledger.as_deref().map(|l| l as &dyn cloak_core::SpendSink);
             let default_pol = SpendPolicy::default();
             let ctx = OpenGradientDispatchCtx {
@@ -1760,112 +2114,72 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
                 .map_err(og_err)?
                 .ok_or_else(|| FfiError::new("unknown_op", format!("unsupported opengradient op: {op}")))
         }
-
     }
 }
 
 #[inline(never)]
 fn dispatch_science(op: &str, params: Value) -> FfiResult {
     let err = |e: cloak_core::ScienceError| FfiError::new(e.code(), e.to_string());
-    let opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| FfiError::invalid(format!("{k} is required")));
-    let dir = opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
     let _ = cloak_core::ScienceOpJournal::recover_once_per_boot(&dir);
-    let parse_private_corpus = || -> Vec<(String, String)> {
-        params
-            .get("privateCorpus")
-            .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|[l, d]| (l, d))
-            .collect()
+    let open_ctrl = || cloak_core::ScienceController::open(&dir).map_err(err);
+    let merge_private_terms = |c: &mut cloak_core::ScienceController| {
+        for t in jp.str_vec("privateTerms") {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                c.config.private_terms.push(trimmed.into());
+            }
+        }
     };
     let apply_gate = |cfg: &mut cloak_core::ScienceRuntimeConfig| {
-        if let Some(sp) = params.get("securityProfile").and_then(|v| serde_json::from_value::<SecurityProfile>(v.clone()).ok()) {
-            cfg.security_profile = sp;
-        }
+        if let Some(sp) = jp.parse_opt("securityProfile") { cfg.security_profile = sp; }
         if let Some(off) = params.get("offlineSessionEnforced").and_then(Value::as_bool) { cfg.offline_session_enforced = off; }
         let (eff_sp, eff_off) = effective_science_policy(cfg.security_profile, cfg.offline_session_enforced);
         cfg.security_profile = eff_sp;
         cfg.offline_session_enforced = eff_off;
-        if let Some(pp) = params.get("privacyProfile").and_then(|v| serde_json::from_value::<cloak_core::SciencePrivacyProfile>(v.clone()).ok()) {
-            cfg.privacy_profile = pp;
-        }
+        if let Some(pp) = jp.parse_opt("privacyProfile") { cfg.privacy_profile = pp; }
         if let Some(req_tor) = params.get("requireTor").and_then(Value::as_bool) { cfg.require_tor = req_tor; }
         if let Some(anon) = params.get("allowAnonPublicReads").and_then(Value::as_bool) { cfg.allow_anon_public_reads = anon; }
-        if let Some(port) = params.get("torSocksPort").and_then(Value::as_u64) { cfg.tor_socks_port = u16::try_from(port).ok(); }
-        if let Some(unix) = opt("torSocksUnixPath") { cfg.tor_socks_unix_path = (!unix.trim().is_empty()).then(|| unix.to_string()); }
+        if let Some(port) = jp.u64("torSocksPort") { cfg.tor_socks_port = u16::try_from(port).ok(); }
+        if let Some(unix) = jp.opt("torSocksUnixPath") {
+            cfg.tor_socks_unix_path = (!unix.trim().is_empty()).then(|| unix.to_string());
+        }
     };
+    let parse_op_id = || Uuid::parse_str(jp.req("opId")?).map_err(|e| FfiError::invalid(e.to_string()));
     match op {
         "science.snapshot" | "science.update_config" => {
-            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let mut c = open_ctrl()?;
             apply_gate(&mut c.config);
             if op == "science.update_config" { c.save_config().map_err(err)?; }
             val(c.snapshot().map_err(err)?)
         }
         "bio.preview_research" => {
-            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
+            let mut c = open_ctrl()?;
             apply_gate(&mut c.config);
             let r = cloak_core::BioResearchRequest {
-                question: req("question")?.into(),
-                query_kind: opt("queryKind").unwrap_or("papers").into(),
-                raw_capability_override: opt("tool").or_else(|| opt("capability")).map(str::to_string),
+                question: jp.req("question")?.into(),
+                query_kind: jp.opt("queryKind").unwrap_or("papers").into(),
+                raw_capability_override: jp.opt("tool").or_else(|| jp.opt("capability")).map(str::to_string),
             };
             c.preview_literature_research(&r).map_err(err)
         }
-        "bio.save_research_note" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            let cites = params
-                .get("citations")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            val(c
-                .save_research_note(
-                    req("question")?,
-                    opt("queryKind").unwrap_or("papers"),
-                    opt("synthesisMarkdown").unwrap_or(""),
-                    cites,
-                    opt("peerReviewStatus"),
-                )
-                .map_err(err)?)
-        }
-        "bio.delete_research_note" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            Ok(json!({"deleted": c.delete_research_note(req("researchId")?).map_err(err)?}))
-        }
+        "bio.save_research_note" => val(open_ctrl()?.save_research_note(
+            jp.req("question")?, jp.opt("queryKind").unwrap_or("papers"),
+            jp.opt("synthesisMarkdown").unwrap_or(""), jp.str_vec("citations"), jp.opt("peerReviewStatus"),
+        ).map_err(err)?),
+        "bio.delete_research_note" => Ok(json!({ "deleted": open_ctrl()?.delete_research_note(jp.req("researchId")?).map_err(err)? })),
         "bio.stage_openlabs_post" => {
-            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
-                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    if !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                        c.config.private_terms.push(t.into());
-                    }
-                }
-            }
-            let cites = params
-                .get("citations")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus = parse_private_corpus();
-            val(c.stage_openlabs_post(req("title")?, req("body")?, cites, &corpus).map_err(err)?)
+            let mut c = open_ctrl()?;
+            merge_private_terms(&mut c);
+            let corpus = jp.private_corpus();
+            val(c.stage_openlabs_post(jp.req("title")?, jp.req("body")?, jp.str_vec("citations"), &corpus).map_err(err)?)
         }
-        "bio.propose_openlabs_post" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.propose_openlabs_post(req("draftId")?, None).map_err(err)?)
-        }
-        "bio.toggle_launch_watchlist" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            Ok(json!({"launches": c.toggle_launch_watchlist(req("launchId")?).map_err(err)?}))
-        }
-        "molecule.create_local_lab" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.create_local_lab(req("name")?, opt("summary").unwrap_or("")).map_err(err)?)
-        }
+        "bio.propose_openlabs_post" => val(open_ctrl()?.propose_openlabs_post(jp.req("draftId")?, None).map_err(err)?),
+        "bio.toggle_launch_watchlist" => Ok(json!({ "launches": open_ctrl()?.toggle_launch_watchlist(jp.req("launchId")?).map_err(err)? })),
+        "molecule.create_local_lab" => val(open_ctrl()?.create_local_lab(jp.req("name")?, jp.opt("summary").unwrap_or("")).map_err(err)?),
         "molecule.list_files" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            let lab_id = req("labId")?;
+            let (c, lab_id) = (open_ctrl()?, jp.req("labId")?);
             Ok(json!({
                 "files": c.list_files(lab_id).map_err(err)?,
                 "roles": c.list_roles(lab_id).map_err(err)?,
@@ -1873,68 +2187,46 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
             }))
         }
         "molecule.get_provenance" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            Ok(json!({"provenance": c.get_provenance(req("labId")?, opt("fileId")).map_err(err)?}))
+            let p = open_ctrl()?.get_provenance(jp.req("labId")?, jp.opt("fileId")).map_err(err)?;
+            Ok(json!({ "provenance": p }))
         }
-        "molecule.get_tokenization" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            Ok(json!({"inspections": c.inspect_tokenization(opt("targetId")).map_err(err)?}))
-        }
+        "molecule.get_tokenization" => Ok(json!({ "inspections": open_ctrl()?.inspect_tokenization(jp.opt("targetId")).map_err(err)? })),
         "molecule.stage_upload" => {
-            let mut c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            if let Some(terms) = params.get("privateTerms").and_then(Value::as_array) {
-                for t in terms.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    if !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                        c.config.private_terms.push(t.into());
-                    }
-                }
-            }
-            let is_remote = params.get("isRemote").and_then(Value::as_bool).unwrap_or(false);
-            let corpus = parse_private_corpus();
-            val(c.stage_upload(req("labId")?, req("fileName")?, opt("mimeType").unwrap_or("text/plain"), opt("sourcePath").map(PathBuf::from).as_deref(), opt("inlineContent").map(str::as_bytes), is_remote, &corpus).map_err(err)?)
+            let mut c = open_ctrl()?;
+            merge_private_terms(&mut c);
+            let corpus = jp.private_corpus();
+            val(c.stage_upload(
+                jp.req("labId")?, jp.req("fileName")?, jp.opt("mimeType").unwrap_or("text/plain"),
+                jp.opt("sourcePath").map(PathBuf::from).as_deref(), jp.opt("inlineContent").map(str::as_bytes),
+                jp.bool("isRemote", false), &corpus,
+            ).map_err(err)?)
         }
-        "molecule.propose_upload" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.propose_upload(req("labId")?, req("stageId")?, opt("visibility").unwrap_or("localConfidential")).map_err(err)?)
-        }
-        "molecule.propose_role_change" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.propose_role_change(req("labId")?, req("memberId")?, req("role")?).map_err(err)?)
-        }
+        "molecule.propose_upload" => val(open_ctrl()?.propose_upload(
+            jp.req("labId")?, jp.req("stageId")?, jp.opt("visibility").unwrap_or("localConfidential"),
+        ).map_err(err)?),
+        "molecule.propose_role_change" => val(open_ctrl()?
+            .propose_role_change(jp.req("labId")?, jp.req("memberId")?, jp.req("role")?)
+            .map_err(err)?),
         "science.configure_identity" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
-            val(c.configure_identity(kind, req("secret")?).map_err(err)?)
+            let kind = cloak_core::ScienceIdentityKind::parse(jp.req("kind")?).map_err(err)?;
+            val(open_ctrl()?.configure_identity(kind, jp.req("secret")?).map_err(err)?)
         }
         "science.clear_identity" => {
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            let kind = cloak_core::ScienceIdentityKind::parse(req("kind")?).map_err(err)?;
-            val(c.clear_identity(kind).map_err(err)?)
+            let kind = cloak_core::ScienceIdentityKind::parse(jp.req("kind")?).map_err(err)?;
+            val(open_ctrl()?.clear_identity(kind).map_err(err)?)
         }
-        "science.mcp_tools" => Ok(json!({"tools": cloak_core::science_mcp_tool_definitions()})),
+        "science.mcp_tools" => Ok(json!({ "tools": cloak_core::science_mcp_tool_definitions() })),
         "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
-        "science.approve_op" => {
-            let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
-            let human_confirmed = params.get("humanConfirmed").and_then(Value::as_bool).unwrap_or(false);
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.approve_and_apply_op(op_id, req("expectedPayloadSha256")?, human_confirmed, false).map_err(err)?)
-        }
-        "science.cancel_op" => {
-            let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.cancel_op_with_ledger(op_id).map_err(err)?)
-        }
-        "science.reconcile_op" => {
-            let op_id = Uuid::parse_str(req("opId")?).map_err(|e| FfiError::invalid(e.to_string()))?;
-            let completed = params.get("remoteCompleted").and_then(Value::as_bool);
-            let tx_hash = opt("txHash").map(str::to_string);
-            let c = cloak_core::ScienceController::open(&dir).map_err(err)?;
-            val(c.reconcile_op_with_ledger(op_id, completed, tx_hash, false).map_err(err)?)
-        }
+        "science.approve_op" => val(open_ctrl()?.approve_and_apply_op(
+            parse_op_id()?, jp.req("expectedPayloadSha256")?, jp.bool("humanConfirmed", false), false,
+        ).map_err(err)?),
+        "science.cancel_op" => val(open_ctrl()?.cancel_op_with_ledger(parse_op_id()?).map_err(err)?),
+        "science.reconcile_op" => val(open_ctrl()?.reconcile_op_with_ledger(
+            parse_op_id()?, params.get("remoteCompleted").and_then(Value::as_bool), jp.opt("txHash").map(str::to_string), false,
+        ).map_err(err)?),
         "science.verify_contract" => {
-            let chain_id = params.get("chainId").and_then(Value::as_u64).ok_or_else(|| FfiError::invalid("chainId is required"))?;
-            let require_write = params.get("requireWrite").and_then(Value::as_bool).unwrap_or(false);
-            val(cloak_core::verify_manifest_contract(chain_id, req("address")?, require_write).map_err(err)?)
+            let chain_id = jp.u64("chainId").ok_or_else(|| FfiError::invalid("chainId is required"))?;
+            val(cloak_core::verify_manifest_contract(chain_id, jp.req("address")?, jp.bool("requireWrite", false)).map_err(err)?)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported science op: {op}"))),
     }
@@ -1943,193 +2235,115 @@ fn dispatch_science(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
     let err = |e: cloak_core::ScienceError| FfiError::new(e.code(), e.to_string());
-    let opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| FfiError::invalid(format!("{k} is required")));
-    let dir = opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let req_profile: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
-    let req_offline = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
-    let (profile, offline) = effective_science_policy(req_profile, req_offline);
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let (profile, offline) = effective_science_policy(
+        jp.security_profile("securityProfile"),
+        jp.bool("offlineSessionEnforced", false),
+    );
     let _ = cloak_core::NotebookService::recover_once_per_boot(&dir);
     let svc = || cloak_core::NotebookService::open_live(&dir).map_err(err);
+    let doc_id = || jp.req("documentId");
     match op {
         "notebooks.snapshot" => val(svc()?.snapshot()),
         "notebooks.templates" => Ok(json!({ "templates": cloak_core::notebook_template_catalog() })),
         "notebooks.create_from_template" => {
-            let kind = cloak_core::NotebookTemplateKind::parse(req("templateId")?)
+            let kind = cloak_core::NotebookTemplateKind::parse(jp.req("templateId")?)
                 .ok_or_else(|| FfiError::invalid("unsupported notebook templateId"))?;
-            val(svc()?.create_from_template(kind, opt("title")).map_err(err)?)
+            val(svc()?.create_from_template(kind, jp.opt("title")).map_err(err)?)
         }
-        "notebooks.create" => {
-            let deps = params.get("dependencies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            let origin = params.get("origin").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            val(svc()?.create(req("title")?, origin, deps, None).map_err(err)?)
-        }
-        "notebooks.create_bio_analysis" => {
-            let cites = params.get("citations").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            val(svc()?.create_bio_analysis(req("title")?, opt("contextSummary").unwrap_or("Bio/Molecule synthesis."), cites).map_err(err)?)
-        }
+        "notebooks.create" => val(svc()?.create(
+            jp.req("title")?, jp.parse_opt("origin").unwrap_or_default(), jp.str_vec("dependencies"), None,
+        ).map_err(err)?),
+        "notebooks.create_bio_analysis" => val(svc()?.create_bio_analysis(
+            jp.req("title")?, jp.opt("contextSummary").unwrap_or("Bio/Molecule synthesis."), jp.str_vec("citations"),
+        ).map_err(err)?),
         "notebooks.create_bioemu2_analysis" => {
             let mut s = svc()?;
-            let pdb_opt = opt("pdbPath").map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+            let pdb_opt = jp.opt("pdbPath").map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
             if let Some(ref pdb) = pdb_opt {
                 cloak_core::reject_any_symlink_in_path(pdb).map_err(err)?;
                 if cloak_core::taskmarket::is_safe_mcp_staging_path(&dir, pdb).is_none() {
                     return Err(FfiError::new("unsafe_path", format!("sensitive path refused: {}", pdb.display())));
                 }
             }
-            let doc = s.create_bioemu2_analysis(opt("title")).map_err(err)?;
+            let doc = s.create_bioemu2_analysis(jp.opt("title")).map_err(err)?;
             if let Some(ref pdb) = pdb_opt {
-                let label = opt("pdbLabel").unwrap_or("BioEmu2 PDB");
-                s.attach_file(&doc.document_id, pdb, label, true, false, false).map_err(err)?;
+                s.attach_file(&doc.document_id, pdb, jp.opt("pdbLabel").unwrap_or("BioEmu2 PDB"), true, false, false).map_err(err)?;
                 val(s.get(&doc.document_id).map_err(err)?.clone())
             } else {
                 val(doc)
             }
         }
-        "notebooks.import_ipynb" => val(svc()?.import_ipynb(req("title")?, req("ipynbJson")?.as_bytes()).map_err(err)?),
-        "notebooks.import_py" => val(svc()?.import_python_script(req("title")?, req("pythonSource")?.as_bytes()).map_err(err)?),
+        "notebooks.import_ipynb" => val(svc()?.import_ipynb(jp.req("title")?, jp.req("ipynbJson")?.as_bytes()).map_err(err)?),
+        "notebooks.import_py" => val(svc()?.import_python_script(jp.req("title")?, jp.req("pythonSource")?.as_bytes()).map_err(err)?),
         "notebooks.safe_source_probe" => {
-            let cap = params.get("maxBytes").and_then(Value::as_u64).unwrap_or(16_384) as usize;
-            Ok(json!({ "text": svc()?.read_source_for_probe(req("documentId")?, cap).map_err(err)? }))
+            let cap = jp.u64("maxBytes").unwrap_or(16_384) as usize;
+            Ok(json!({ "text": svc()?.read_source_for_probe(doc_id()?, cap).map_err(err)? }))
         }
         "notebooks.hub_configure" => {
-            let ttl = params
-                .get("tokenTtlSecs")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
+            let ttl = jp.u64("tokenTtlSecs").and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(cloak_core::MAX_HUB_EXTERNAL_JWT_TTL_SECS);
-            val(svc()?.configure_hub(req("hubUrl")?, opt("defaultProject").unwrap_or("default"), ttl, opt("token")).map_err(err)?)
+            val(svc()?.configure_hub(jp.req("hubUrl")?, jp.opt("defaultProject").unwrap_or("default"), ttl, jp.opt("token")).map_err(err)?)
         }
         "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
-        "notebooks.hub_preview_publish" => {
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
-            val(svc()?
-                .preview_hub_publish(
-                    req("documentId")?,
-                    opt("hubUrl"),
-                    opt("remoteProject"),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
-                )
-                .map_err(err)?)
-        }
+        "notebooks.hub_preview_publish" => val(svc()?.preview_hub_publish(
+            doc_id()?, jp.opt("hubUrl"), jp.opt("remoteProject"),
+            &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline,
+        ).map_err(err)?),
         "notebooks.hub_check_conflict" => {
-            let dirty = params.get("localDirty").and_then(Value::as_bool).unwrap_or(true);
-            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
-                .get("exclusiveLock")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = jp.parse_opt("exclusiveLock");
             val(svc()?
-                .check_hub_sync_conflict(req("documentId")?, opt("liveRemoteEtag"), dirty, lock.as_ref())
+                .check_hub_sync_conflict(doc_id()?, jp.opt("liveRemoteEtag"), jp.bool("localDirty", true), lock.as_ref())
                 .map_err(err)?)
         }
-        "notebooks.hub_propose_publish" => {
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
-            val(svc()?
-                .propose_publish_with_expected_sha(
-                    req("documentId")?,
-                    opt("hubUrl"),
-                    opt("remoteProject"),
-                    opt("proposedBy").unwrap_or("Cloak User"),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
-                    false,
-                    opt("expectedPayloadSha256"),
-                )
-                .map_err(err)?)
-        }
+        "notebooks.hub_propose_publish" => val(svc()?.propose_publish_with_expected_sha(
+            doc_id()?, jp.opt("hubUrl"), jp.opt("remoteProject"), jp.opt("proposedBy").unwrap_or("Cloak User"),
+            &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline, false, jp.opt("expectedPayloadSha256"),
+        ).map_err(err)?),
         "notebooks.hub_approve_publish" => {
-            let lock: Option<cloak_core::HubExclusiveEditorLock> = params
-                .get("exclusiveLock")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
-            val(svc()?
-                .approve_publish_proposal(
-                    req("documentId")?,
-                    req("proposalId")?,
-                    req("expectedPayloadSha256")?,
-                    opt("liveRemoteEtag"),
-                    lock.as_ref(),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
-                )
-                .map_err(err)?)
+            let lock: Option<cloak_core::HubExclusiveEditorLock> = jp.parse_opt("exclusiveLock");
+            val(svc()?.approve_publish_proposal(
+                doc_id()?, jp.req("proposalId")?, jp.req("expectedPayloadSha256")?, jp.opt("liveRemoteEtag"),
+                lock.as_ref(), &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline,
+            ).map_err(err)?)
         }
-        "notebooks.hub_dismiss_publish" => {
-            val(svc()?.dismiss_publish_proposal(req("documentId")?, req("proposalId")?).map_err(err)?)
-        }
-        "notebooks.set_trust_and_runtime" => {
-            let trust = params.get("trustState").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            let rt = params.get("runtimeKind").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            let net = params.get("networkPolicy").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            val(svc()?.set_trust_and_runtime(req("documentId")?, trust, rt, net, profile, offline).map_err(err)?)
-        }
+        "notebooks.hub_dismiss_publish" => val(svc()?.dismiss_publish_proposal(doc_id()?, jp.req("proposalId")?).map_err(err)?),
+        "notebooks.set_trust_and_runtime" => val(svc()?.set_trust_and_runtime(
+            doc_id()?, jp.parse_opt("trustState").unwrap_or_default(),
+            jp.parse_opt("runtimeKind").unwrap_or_default(), jp.parse_opt("networkPolicy").unwrap_or_default(),
+            profile, offline,
+        ).map_err(err)?),
         "notebooks.set_agent_permission" => {
-            let perm = params.get("permission").and_then(|v| serde_json::from_value(v.clone()).ok()).ok_or_else(|| FfiError::invalid("permission is required"))?;
-            val(svc()?.set_agent_permission(req("documentId")?, perm).map_err(err)?)
+            let perm = jp.parse_opt("permission").ok_or_else(|| FfiError::invalid("permission is required"))?;
+            val(svc()?.set_agent_permission(doc_id()?, perm).map_err(err)?)
         }
         "notebooks.prepare_launch" => {
-            let port = params.get("port").and_then(Value::as_u64).unwrap_or(27180) as u16;
-            let ro = params.get("readOnlyApp").and_then(Value::as_bool).unwrap_or(false);
-            val(svc()?.prepare_launch_spec(req("documentId")?, profile, offline, port, ro).map_err(err)?)
+            let port = jp.u64("port").unwrap_or(27180) as u16;
+            val(svc()?.prepare_launch_spec(doc_id()?, profile, offline, port, jp.bool("readOnlyApp", false)).map_err(err)?)
         }
-        "notebooks.record_session_start" => {
-            val(svc()?.record_local_session_started(req("documentId")?, profile, offline).map_err(err)?)
-        }
-        "notebooks.add_dependency" => val(svc()?.add_dependency(req("documentId")?, req("packageSpec")?, false).map_err(err)?),
-        "notebooks.propose_edit" => val(svc()?.propose_cell_edit(req("documentId")?, req("cellId")?, req("code")?, opt("rationale").unwrap_or("Proposed cell update"), opt("proposedBy").unwrap_or("claude-code"), false).map_err(err)?),
-        "notebooks.commit_edit" => val(svc()?.commit_cell_edits(req("documentId")?, req("proposalId")?, false).map_err(err)?),
-        "notebooks.dismiss_edit" => val(svc()?.dismiss_cell_edit(req("documentId")?, req("proposalId")?).map_err(err)?),
-        "notebooks.attach_file" => val(svc()?.attach_file(req("documentId")?, Path::new(req("sourcePath")?), opt("label").unwrap_or(""), params.get("readOnly").and_then(Value::as_bool).unwrap_or(true), false, false).map_err(err)?),
-        "notebooks.interrupt" => val(svc()?.interrupt(req("documentId")?).map_err(err)?),
+        "notebooks.record_session_start" => val(svc()?.record_local_session_started(doc_id()?, profile, offline).map_err(err)?),
+        "notebooks.add_dependency" => val(svc()?.add_dependency(doc_id()?, jp.req("packageSpec")?, false).map_err(err)?),
+        "notebooks.propose_edit" => val(svc()?.propose_cell_edit(
+            doc_id()?, jp.req("cellId")?, jp.req("code")?,
+            jp.opt("rationale").unwrap_or("Proposed cell update"), jp.opt("proposedBy").unwrap_or("claude-code"), false,
+        ).map_err(err)?),
+        "notebooks.commit_edit" => val(svc()?.commit_cell_edits(doc_id()?, jp.req("proposalId")?, false).map_err(err)?),
+        "notebooks.dismiss_edit" => val(svc()?.dismiss_cell_edit(doc_id()?, jp.req("proposalId")?).map_err(err)?),
+        "notebooks.attach_file" => val(svc()?.attach_file(
+            doc_id()?, Path::new(jp.req("sourcePath")?), jp.opt("label").unwrap_or(""), jp.bool("readOnly", true), false, false,
+        ).map_err(err)?),
+        "notebooks.interrupt" => val(svc()?.interrupt(doc_id()?).map_err(err)?),
         "notebooks.export" => {
-            let fmt = cloak_core::MarimoExportFormat::parse(req("format")?).map_err(err)?;
-            val(svc()?.export(req("documentId")?, fmt).map_err(err)?)
+            let fmt = cloak_core::MarimoExportFormat::parse(jp.req("format")?).map_err(err)?;
+            val(svc()?.export(doc_id()?, fmt).map_err(err)?)
         }
         "notebooks.check_wasm" => {
             let s = svc()?;
-            let doc = s.get(req("documentId")?).map_err(err)?;
+            let doc = s.get(doc_id()?).map_err(err)?;
             val(cloak_core::check_wasm_compatibility(&doc.dependencies, &std::fs::read_to_string(&doc.source_path).unwrap_or_default()))
         }
-        "notebooks.mcp_tools" => Ok(json!({"tools": cloak_core::notebook_mcp_tool_definitions()})),
+        "notebooks.mcp_tools" => Ok(json!({ "tools": cloak_core::notebook_mcp_tool_definitions() })),
         "notebooks.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported notebooks op: {op}"))),
     }
@@ -2138,28 +2352,48 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
     let err = |e: cloak_core::AgentHomeError| FfiError::new(e.code(), e.to_string());
-    let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let siwa_err = |e: cloak_core::SiwaError| FfiError::new("siwa_error", e.to_string());
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
     let now = Utc::now();
     let packs = || cloak_core::ProjectContextPackStore::open(&dir).map_err(err);
     let jobs = || cloak_core::JobJournal::open(&dir).map_err(err);
+    let siwa = || cloak_core::SiwaIdentityManager::open(&dir, Default::default());
     match op {
         "agent_home.policy_snapshot" => {
-            let p = ffi_params!(params; #[serde(default)] dimensions: cloak_core::PolicyDimensions);
-            val(cloak_core::PolicyEpochStore::open(&dir).observe(p.dimensions, now).map_err(err)?)
+            let dims: cloak_core::PolicyDimensions = jp.parse_opt("dimensions").unwrap_or_default();
+            val(cloak_core::PolicyEpochStore::open(&dir).observe(dims, now).map_err(err)?)
         }
         "agent_home.evaluate_authority" => val(cloak_core::evaluate_authority(&parse_params(params)?, now)),
         "agent_home.pack_list" => val(packs()?.list_packs().map_err(err)?),
-        "agent_home.pack_upsert" => val(packs()?.upsert_pack(ffi_params!(params; pack: cloak_core::ProjectContextPack).pack, now).map_err(err)?),
-        "agent_home.pack_get" => val(packs()?.get_pack(ffi_params!(params; project_id: Uuid).project_id).map_err(err)?),
-        "agent_home.pack_delete" => val(json!({ "deleted": packs()?.delete_pack(ffi_params!(params; project_id: Uuid).project_id).map_err(err)? })),
+        "agent_home.pack_upsert" => {
+            let pack: cloak_core::ProjectContextPack = parse_params(jp.field("pack")?)?;
+            val(packs()?.upsert_pack(pack, now).map_err(err)?)
+        }
+        "agent_home.pack_get" => val(packs()?.get_pack(jp.req_uuid("projectId")?).map_err(err)?),
+        "agent_home.pack_delete" => {
+            Ok(json!({ "deleted": packs()?.delete_pack(jp.req_uuid("projectId")?).map_err(err)? }))
+        }
         "agent_home.proposal_list" => val(packs()?.list_proposals().map_err(err)?),
-        "agent_home.proposal_draft" => val(packs()?.inspect_staged_handoff(ffi_params!(params; proposal_id: Uuid).proposal_id).map_err(err)?),
+        "agent_home.proposal_draft" => {
+            val(packs()?.inspect_staged_handoff(jp.req_uuid("proposalId")?).map_err(err)?)
+        }
         "agent_home.proposal_approve_handoff" => {
-            let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
-            val(packs()?.approve_staged_handoff_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.live_policy, now).map_err(err)?)
+            let p = ffi_params!(params;
+                proposal_id: Uuid, expected_proposal_hash: String,
+                approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot,
+            );
+            let out = packs()?
+                .approve_staged_handoff_proposal(
+                    p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.live_policy, now,
+                )
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.proposal_deny" => {
-            let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, reason: Option<String>);
+            let p = ffi_params!(params;
+                proposal_id: Uuid, approver: cloak_core::Principal, reason: Option<String>,
+            );
             val(packs()?.deny_proposal(p.proposal_id, &p.approver, p.reason.as_deref()).map_err(err)?)
         }
         "agent_home.proposal_upgrade_legacy" => {
@@ -2167,24 +2401,20 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             val(packs()?.upgrade_legacy_handoff_proposal(p.proposal_id, &p.live_policy, now).map_err(err)?)
         }
         "agent_home.receipt_list" => {
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let limit = jp.u64("limit").unwrap_or(50) as usize;
             val(cloak_core::ExecutionReceiptRecord::list_verified(&dir, limit).map_err(err)?)
         }
         "agent_home.siwa_grant_proposals" => {
-            let agent_id = params
-                .get("agentId")
-                .and_then(Value::as_str)
-                .map(|s| Uuid::parse_str(s).map_err(|e| FfiError::new("invalid_params", format!("invalid agentId: {e}"))))
+            let agent_id = jp
+                .opt("agentId")
+                .map(|s| Uuid::parse_str(s).map_err(|e| FfiError::invalid(format!("invalid agentId: {e}"))))
                 .transpose()?;
-            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
-            val(mgr.list_grant_proposals(agent_id).map_err(|e| FfiError::new("siwa_error", e.to_string()))?)
+            val(siwa().list_grant_proposals(agent_id).map_err(siwa_err)?)
         }
         "agent_home.siwa_grant_approve" => {
             let p = ffi_params!(params;
-                proposal_id: Uuid,
-                expected_proposal_hash: String,
-                live_policy_epoch: u64,
-                expected_policy_epoch: Option<u64>
+                proposal_id: Uuid, expected_proposal_hash: String,
+                live_policy_epoch: u64, expected_policy_epoch: Option<u64>,
             );
             let Some(expected) = p.expected_policy_epoch.filter(|&e| e > 0) else {
                 return Err(FfiError::new(
@@ -2198,65 +2428,85 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             if p.live_policy_epoch == 0 || p.live_policy_epoch != expected {
                 return Err(FfiError::new(
                     "policy_epoch_drift",
-                    format!(
-                        "expected epoch {expected}, live epoch is {}",
-                        p.live_policy_epoch
-                    ),
+                    format!("expected epoch {expected}, live epoch is {}", p.live_policy_epoch),
                 ));
             }
-            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
-            let (proposal, grant) = mgr
+            let (proposal, grant) = siwa()
                 .approve_grant_proposal(p.proposal_id, &p.expected_proposal_hash, p.live_policy_epoch)
-                .map_err(|e| FfiError::new("siwa_error", e.to_string()))?;
-            val(json!({ "proposal": proposal, "grant": grant }))
+                .map_err(siwa_err)?;
+            Ok(json!({ "proposal": proposal, "grant": grant }))
         }
         "agent_home.siwa_grant_deny" => {
-            let p = ffi_params!(params; proposal_id: Uuid, reason: Option<String>);
-            let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());
-            val(mgr.deny_grant_proposal(p.proposal_id, p.reason).map_err(|e| FfiError::new("siwa_error", e.to_string()))?)
+            let out = siwa()
+                .deny_grant_proposal(jp.req_uuid("proposalId")?, jp.opt("reason").map(str::to_string))
+                .map_err(siwa_err)?;
+            val(out)
         }
         "agent_home.handoff_rehearse" => {
-            let p = ffi_params!(params; principal: cloak_core::Principal, policy: cloak_core::PolicySnapshot, project_id: Uuid, title: String, content: String);
-            val(packs()?.rehearse_handoff(&p.principal, &p.policy, p.project_id, &p.title, &p.content, now).map_err(err)?)
+            let p = ffi_params!(params;
+                principal: cloak_core::Principal, policy: cloak_core::PolicySnapshot,
+                project_id: Uuid, title: String, content: String,
+            );
+            let out = packs()?
+                .rehearse_handoff(&p.principal, &p.policy, p.project_id, &p.title, &p.content, now)
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.handoff_commit" => {
-            let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, proposer: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot, title: String, content: String);
-            val(packs()?.commit_handoff_from_approved_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.proposer, &p.live_policy, &p.title, &p.content, now).map_err(err)?)
+            let p = ffi_params!(params;
+                proposal_id: Uuid, expected_proposal_hash: String,
+                approver: cloak_core::Principal, proposer: cloak_core::Principal,
+                live_policy: cloak_core::PolicySnapshot, title: String, content: String,
+            );
+            let out = packs()?
+                .commit_handoff_from_approved_proposal(
+                    p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.proposer,
+                    &p.live_policy, &p.title, &p.content, now,
+                )
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.handoff_recover" => {
-            let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
-            val(packs()?.recover_handoff_commit_authorized(p.proposal_id, &p.approver, &p.live_policy, now).map_err(err)?)
+            let p = ffi_params!(params;
+                proposal_id: Uuid, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot,
+            );
+            let out = packs()?
+                .recover_handoff_commit_authorized(p.proposal_id, &p.approver, &p.live_policy, now)
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.handoff_read_verified" => {
-            let p = ffi_params!(params; project_id: Uuid, artifact_id: Uuid);
-            val(packs()?.read_verified_handoff(p.project_id, p.artifact_id).map_err(err)?)
+            let out = packs()?
+                .read_verified_handoff(jp.req_uuid("projectId")?, jp.req_uuid("artifactId")?)
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.job_list" => val(jobs()?.list().map_err(err)?),
         "agent_home.job_reconcile_startup" => {
-            let session_id: &str = params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(cloak_core::current_runtime_session_id());
-            val(jobs()?.reconcile_abandoned_jobs(session_id, now).map_err(err)?)
+            let sid = jp.opt_trimmed("sessionId").unwrap_or(cloak_core::current_runtime_session_id());
+            val(jobs()?.reconcile_abandoned_jobs(sid, now).map_err(err)?)
         }
-        "agent_home.job_upsert" => val(jobs()?.upsert(ffi_params!(params; job: cloak_core::DurableJob).job).map_err(err)?),
-        "agent_home.job_request_stop" => val(jobs()?.request_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),
-        "agent_home.job_confirm_stop" => val(jobs()?.confirm_stop(ffi_params!(params; job_id: Uuid).job_id, now).map_err(err)?),
+        "agent_home.job_upsert" => {
+            let job: cloak_core::DurableJob = parse_params(jp.field("job")?)?;
+            val(jobs()?.upsert(job).map_err(err)?)
+        }
+        "agent_home.job_request_stop" => val(jobs()?.request_stop(jp.req_uuid("jobId")?, now).map_err(err)?),
+        "agent_home.job_confirm_stop" => val(jobs()?.confirm_stop(jp.req_uuid("jobId")?, now).map_err(err)?),
         "agent_home.job_mark_stop_unconfirmed" => {
-            let p = ffi_params!(params; job_id: Uuid, reason: String);
-            val(jobs()?.mark_stop_unconfirmed(p.job_id, p.reason, now).map_err(err)?)
+            let out = jobs()?
+                .mark_stop_unconfirmed(jp.req_uuid("jobId")?, jp.req_raw("reason")?.to_string(), now)
+                .map_err(err)?;
+            val(out)
         }
         "agent_home.local_ai_descriptors" => val(cloak_core::local_ai_operation_descriptors()),
         "agent_home.mcp_tools" => Ok(json!({ "tools": cloak_core::agent_home_mcp_tool_definitions() })),
         "agent_home.mcp_call" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                name: String,
-                #[serde(default)] arguments: Value,
-                #[serde(flatten)] ctx: cloak_core::AgentHomeMcpContext
+                data_dir: Option<PathBuf>, name: String,
+                #[serde(default)] arguments: Value, #[serde(flatten)] ctx: cloak_core::AgentHomeMcpContext,
             );
-            cloak_core::dispatch_agent_home_mcp_tool(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &p.ctx).map_err(err)
+            cloak_core::dispatch_agent_home_mcp_tool(&resolve_dir(p.data_dir), &p.name, &p.arguments, &p.ctx)
+                .map_err(err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported agent_home op: {op}"))),
     }
@@ -2264,78 +2514,54 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
 
 #[inline(never)]
 fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
-    use cloak_core::starfish;
-    use cloak_core::starfish_live;
+    use cloak_core::{starfish, starfish_live};
+    let live_err = |e: starfish_live::StarfishLiveError| FfiError::new(e.code, e.message);
     match op {
         "starfish.registry" => val(starfish::registry_snapshot()),
         "starfish.verify_archive" => {
-            let p = ffi_params!(params; raw_json: String);
-            let report = starfish::verify_archive(&p.raw_json).map_err(FfiError::invalid)?;
-            val(report)
+            val(starfish::verify_archive(&ffi_params!(params; raw_json: String).raw_json).map_err(FfiError::invalid)?)
         }
         "starfish.review_checklist" => {
-            let p = ffi_params!(params; path: String);
             let (title, content) =
-                starfish::review_checklist(&p.path).map_err(FfiError::invalid)?;
+                starfish::review_checklist(&ffi_params!(params; path: String).path).map_err(FfiError::invalid)?;
             Ok(json!({ "title": title, "content": content }))
         }
-        "starfish.live_status" => {
+        "starfish.live_status" | "starfish.pq_coverage" => {
             let p = ffi_params!(
                 params;
                 security_profile: SecurityProfile,
                 offline_session_enforced: bool,
                 tor_socks_proxy: Option<String>,
-                request_id: Option<String>
+                request_id: Option<String>,
+                #[serde(default)] account: Option<String>,
             );
-            let (profile, offline) =
-                effective_science_policy(p.security_profile, p.offline_session_enforced);
-            let snap = ffi_runtime()
-                .block_on(starfish_live::fetch_starfish_live_status(
-                    profile,
-                    offline,
-                    p.tor_socks_proxy.as_deref(),
-                    p.request_id.as_deref(),
-                ))
-                .map_err(|e| FfiError::new(e.code, e.message))?;
-            val(snap)
-        }
-        "starfish.pq_coverage" => {
-            let p = ffi_params!(
-                params;
-                security_profile: SecurityProfile,
-                offline_session_enforced: bool,
-                tor_socks_proxy: Option<String>,
-                account: String,
-                request_id: Option<String>
-            );
-            let (profile, offline) =
-                effective_science_policy(p.security_profile, p.offline_session_enforced);
-            let report = ffi_runtime()
-                .block_on(starfish_live::fetch_pq_coverage(
-                    profile,
-                    offline,
-                    p.tor_socks_proxy.as_deref(),
-                    &p.account,
-                    p.request_id.as_deref(),
-                ))
-                .map_err(|e| FfiError::new(e.code, e.message))?;
-            val(report)
+            let (profile, offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
+            if op == "starfish.live_status" {
+                async_val(
+                    starfish_live::fetch_starfish_live_status(
+                        profile, offline, p.tor_socks_proxy.as_deref(), p.request_id.as_deref(),
+                    ),
+                    live_err,
+                )
+            } else {
+                let account = p.account.ok_or_else(|| FfiError::invalid("invalid params: missing field `account`"))?;
+                async_val(
+                    starfish_live::fetch_pq_coverage(
+                        profile, offline, p.tor_socks_proxy.as_deref(), &account, p.request_id.as_deref(),
+                    ),
+                    live_err,
+                )
+            }
         }
         "starfish.mine_vanity_batch" => {
-            let req: starfish_live::VanityMineRequest = serde_json::from_value(params)
-                .map_err(|e| FfiError::invalid(format!("invalid vanity mine params: {e}")))?;
-            let result = starfish_live::mine_vanity_batch(&req).map_err(FfiError::invalid)?;
-            val(result)
+            let req: starfish_live::VanityMineRequest = parse_params(params)?;
+            val(starfish_live::mine_vanity_batch(&req).map_err(FfiError::invalid)?)
         }
         "starfish.cancel" => {
-            let p = ffi_params!(params; request_id: String);
-            starfish_live::cancel_live_request(&p.request_id);
+            starfish_live::cancel_live_request(&ffi_params!(params; request_id: String).request_id);
             Ok(json!({ "canceled": true }))
         }
-        _ => Err(FfiError::new(
-            "unknown_op",
-            format!("unsupported starfish op: {op}"),
-        )),
+        _ => Err(FfiError::new("unknown_op", format!("unsupported starfish op: {op}"))),
     }
 }
 
@@ -2343,101 +2569,54 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
 fn dispatch_seal(op: &str, params: Value) -> FfiResult {
     use cloak_core::seal;
     let map_err = |e: seal::SealError| FfiError::new(e.code, e.message);
+    let jp = JsonParams(&params);
     match op {
         "seal.registry" => {
-            let host_ram = default_host_ram_bytes(params.get("hostRamBytes").and_then(Value::as_u64));
-            let active_gov = params.get("activeGovernorBytes").and_then(Value::as_u64).unwrap_or(0);
-            val(seal::registry_snapshot_with_reserved(host_ram, active_gov))
+            let ram = default_host_ram_bytes(jp.u64("hostRamBytes"));
+            val(seal::registry_snapshot_with_reserved(ram, jp.u64("activeGovernorBytes").unwrap_or(0)))
         }
-        "seal.validate_address" => {
-            let p = ffi_params!(params; address: String);
-            val(seal::validate_seal_address(&p.address).map_err(map_err)?)
-        }
+        "seal.validate_address" => val(seal::validate_seal_address(jp.req_raw("address")?).map_err(map_err)?),
         "seal.validate_config" => {
-            let p = ffi_params!(params;
-                raw_json: String,
-                #[serde(default)] relayer_pins_json: Option<String>,
-            );
-            val(seal::validate_deployment_config(&p.raw_json, p.relayer_pins_json.as_deref())
-                .map_err(map_err)?)
+            val(seal::validate_deployment_config(jp.req_raw("rawJson")?, jp.opt("relayerPinsJson")).map_err(map_err)?)
         }
         "seal.plan_command" => {
             let p = ffi_params!(params;
-                action: seal::SealAction,
-                security_profile: SecurityProfile,
-                offline_session_enforced: bool,
-                tor_socks_proxy: Option<String>,
-                rpc_url: String,
-                config_path: String,
-                db_path: String,
-                key_file: String,
-                work_dir: String,
-                #[serde(default)] touch_id_confirmed: bool,
-                #[serde(default)] host_ram_bytes: Option<u64>,
+                action: seal::SealAction, security_profile: SecurityProfile, offline_session_enforced: bool,
+                tor_socks_proxy: Option<String>, rpc_url: String, config_path: String, db_path: String,
+                key_file: String, work_dir: String,
+                #[serde(default)] touch_id_confirmed: bool, #[serde(default)] host_ram_bytes: Option<u64>,
             );
-            let (profile, offline) =
-                effective_science_policy(p.security_profile, p.offline_session_enforced);
+            let (profile, offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
             val(seal::build_cli_invocation(
-                &p.action,
-                profile,
-                offline,
-                p.tor_socks_proxy.as_deref(),
-                &p.rpc_url,
-                &p.config_path,
-                &p.db_path,
-                &p.key_file,
-                &p.work_dir,
-                p.touch_id_confirmed,
-                default_host_ram_bytes(p.host_ram_bytes),
-            )
-            .map_err(map_err)?)
+                &p.action, profile, offline, p.tor_socks_proxy.as_deref(), &p.rpc_url, &p.config_path,
+                &p.db_path, &p.key_file, &p.work_dir, p.touch_id_confirmed, default_host_ram_bytes(p.host_ram_bytes),
+            ).map_err(map_err)?)
         }
         "seal.parse_envelope" => {
-            let p = ffi_params!(params;
-                raw_stdout: String,
-                #[serde(default)] as_balances: bool,
-            );
-            if p.as_balances {
-                val(seal::parse_balance_envelope(&p.raw_stdout).map_err(map_err)?)
-            } else {
-                seal::parse_cli_envelope(&p.raw_stdout).map_err(map_err)
-            }
+            let raw = jp.req_raw("rawStdout")?;
+            if jp.bool("asBalances", false) { val(seal::parse_balance_envelope(raw).map_err(map_err)?) }
+            else { seal::parse_cli_envelope(raw).map_err(map_err) }
         }
         "seal.write_backup" => {
-            let p = ffi_params!(params; dest_path: String, payload_base64: String);
-            val(
-                seal::write_encrypted_backup_atomic(&p.dest_path, &b64_decode(&p.payload_base64)?)
-                    .map_err(map_err)?,
-            )
+            let bytes = b64_decode(jp.req_raw("payloadBase64")?)?;
+            val(seal::write_encrypted_backup_atomic(jp.req_raw("destPath")?, &bytes).map_err(map_err)?)
         }
         "seal.verify_binary" => {
-            let p = ffi_params!(params; binary_path: String, expected_sha256: String);
-            val(
-                cloak_core::seal_exec::verify_pinned_binary(&p.binary_path, &p.expected_sha256)
-                    .map_err(map_err)?,
-            )
+            let out = cloak_core::seal_exec::verify_pinned_binary(
+                jp.req_raw("binaryPath")?, jp.req_raw("expectedSha256")?,
+            ).map_err(map_err)?;
+            val(out)
         }
-        "seal.verify_backup" => {
-            let p = ffi_params!(params; backup_path: String);
-            val(cloak_core::seal_exec::verify_backup_file(&p.backup_path).map_err(map_err)?)
-        }
+        "seal.verify_backup" => val(cloak_core::seal_exec::verify_backup_file(jp.req_raw("backupPath")?).map_err(map_err)?),
         "seal.execute" => {
-            let mut req: cloak_core::seal_exec::SealExecuteRequest =
-                serde_json::from_value(params)
-                    .map_err(|e| FfiError::invalid(format!("invalid seal.execute params: {e}")))?;
-            let (profile, offline) =
-                effective_science_policy(req.security_profile, req.offline_session_enforced);
+            let mut req: cloak_core::seal_exec::SealExecuteRequest = parse_params(params)?;
+            let (profile, offline) = effective_science_policy(req.security_profile, req.offline_session_enforced);
             req.security_profile = profile;
             req.offline_session_enforced = offline;
             req.host_ram_bytes = Some(default_host_ram_bytes(req.host_ram_bytes));
-            val(ffi_runtime()
-                .block_on(cloak_core::seal_exec::execute_confined(req))
-                .map_err(map_err)?)
+            async_val(cloak_core::seal_exec::execute_confined(req), map_err)
         }
-        "seal.cancel" => {
-            let network_only = params.get("networkOnly").and_then(Value::as_bool).unwrap_or(false);
-            Ok(json!({ "cancelled": cloak_core::seal_exec::cancel_active_executions(network_only) }))
-        }
+        "seal.cancel" => Ok(json!({ "cancelled": cloak_core::seal_exec::cancel_active_executions(jp.bool("networkOnly", false)) })),
         _ => Err(FfiError::new("unknown_op", format!("unsupported seal op: {op}"))),
     }
 }
@@ -2451,6 +2630,66 @@ fn imd_err(e: cloak_core::imd::client::ImdClientError) -> FfiError {
             FfiError::new(format!("imd_unsupported_protocol:{v}"), e.to_string())
         }
         _ => FfiError::new(e.code(), e.to_string()),
+    }
+}
+
+fn imd_wallet_err(e: cloak_core::imd::wallet::ImdWalletError) -> FfiError {
+    use cloak_core::imd::journal::ImdJournalError;
+    use cloak_core::imd::wallet::ImdWalletError;
+    let code = match &e {
+        ImdWalletError::Blocked(_) => "imd_blocked",
+        ImdWalletError::WalletAlreadyExists => "imd_wallet_exists",
+        ImdWalletError::WalletNotConfigured => "imd_wallet_missing",
+        ImdWalletError::Journal(ImdJournalError::Permit2ChangeBlockedWhileUncertain) => {
+            "imd_permit2_locked"
+        }
+        ImdWalletError::Journal(ImdJournalError::MainnetOptInRequired) => "imd_mainnet_opt_in",
+        _ => "imd_wallet_error",
+    };
+    FfiError::new(code, e.to_string())
+}
+
+fn imd_paid_err(e: cloak_core::imd::paid_flow::ImdPaidFlowError) -> FfiError {
+    use cloak_core::imd::journal::ImdJournalError;
+    use cloak_core::imd::paid_flow::ImdPaidFlowError;
+    match &e {
+        ImdPaidFlowError::RateLimited { retry_after_rfc3339, .. } => {
+            FfiError::new(format!("imd_rate_limited:{retry_after_rfc3339}"), e.to_string())
+        }
+        ImdPaidFlowError::Blocked(_) => FfiError::new("imd_blocked", e.to_string()),
+        ImdPaidFlowError::PolicyChanged => FfiError::new("imd_policy_changed", e.to_string()),
+        ImdPaidFlowError::DisclosureBlocked { .. } => {
+            FfiError::new("disclosure_blocked", e.to_string())
+        }
+        ImdPaidFlowError::QuoteExpired => FfiError::new("imd_quote_expired", e.to_string()),
+        ImdPaidFlowError::ChallengeMismatch(_) => {
+            FfiError::new("imd_challenge_mismatch", e.to_string())
+        }
+        ImdPaidFlowError::Journal(ImdJournalError::Permit2ChangeBlockedWhileUncertain) => {
+            FfiError::new("imd_permit2_locked", e.to_string())
+        }
+        ImdPaidFlowError::Journal(ImdJournalError::MainnetOptInRequired) => {
+            FfiError::new("imd_mainnet_opt_in", e.to_string())
+        }
+        _ => FfiError::new("imd_paid_error", e.to_string()),
+    }
+}
+
+fn imd_live_policy(
+    base: &ImdPolicyParams,
+    policy: &cloak_core::imd::ImdPolicyInput,
+) -> impl Fn() -> cloak_core::imd::client::ImdNetworkPolicy + Send + Sync + use<> {
+    let tor_ready = policy.to_network_policy().tor_ready;
+    let req_prof = base.security_profile.unwrap_or(SecurityProfile::LocalOnly);
+    let (req_off, via_tor) = (base.offline_session_enforced, base.via_tor);
+    move || {
+        let (lp, lo) = effective_regents_policy(req_prof, req_off);
+        cloak_core::imd::client::ImdNetworkPolicy {
+            profile: lp,
+            offline: lo,
+            via_tor,
+            tor_ready,
+        }
     }
 }
 
@@ -2475,7 +2714,7 @@ impl ImdPolicyParams {
             self.security_profile.unwrap_or(SecurityProfile::LocalOnly),
             self.offline_session_enforced,
         );
-        let dir = self.data_dir.clone().unwrap_or_else(default_data_dir);
+        let dir = resolve_dir(self.data_dir.clone());
         let policy = cloak_core::imd::ImdPolicyInput {
             security_profile: profile,
             offline_session_enforced: offline,
@@ -2484,118 +2723,317 @@ impl ImdPolicyParams {
         };
         (dir, policy)
     }
+
+    fn resolve_paid(
+        &self,
+    ) -> (
+        PathBuf,
+        cloak_core::imd::ImdPolicyInput,
+        cloak_core::imd::client::ImdNetworkPolicy,
+        impl Fn() -> cloak_core::imd::client::ImdNetworkPolicy + Send + Sync + use<>,
+        cloak_core::storage::SecretStore,
+    ) {
+        let (dir, policy) = self.resolve();
+        let net = policy.to_network_policy();
+        let live = imd_live_policy(self, &policy);
+        let store = cloak_core::storage::SecretStore::new(&dir);
+        (dir, policy, net, live, store)
+    }
+}
+
+fn imd_resolve_payer(
+    dir: &Path,
+    store: &cloak_core::storage::SecretStore,
+    override_addr: Option<String>,
+) -> FfiResult<String> {
+    if let Some(addr) = override_addr.filter(|s| !s.trim().is_empty()) {
+        return Ok(addr);
+    }
+    cloak_core::imd::wallet::ImdWalletCustody::wallet_status(dir, store)
+        .map_err(imd_wallet_err)?
+        .address
+        .ok_or_else(|| FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first."))
+}
+
+fn imd_load_signing_key(
+    dir: &Path,
+    store: &cloak_core::storage::SecretStore,
+) -> FfiResult<(String, cloak_core::credentials::WalletSigningKey)> {
+    cloak_core::imd::wallet::ImdWalletCustody::load_signing_key(dir, store)
+        .map_err(imd_wallet_err)?
+        .ok_or_else(|| FfiError::new("imd_wallet_missing", "Create a dedicated IMD wallet first."))
+}
+
+fn imd_paid_http(
+    policy: &cloak_core::imd::ImdPolicyInput,
+    net: &cloak_core::imd::client::ImdNetworkPolicy,
+) -> FfiResult<cloak_core::imd::paid_flow::ReqwestImdPaidTransport> {
+    cloak_core::imd::paid_flow::ReqwestImdPaidTransport::new(
+        net.via_tor,
+        policy.tor_socks_proxy.clone(),
+    )
+    .map_err(imd_paid_err)
+}
+
+fn imd_evm_rpc(
+    chain_id: u64,
+    rpc_url: Option<&str>,
+    policy: &cloak_core::imd::ImdPolicyInput,
+    net: &cloak_core::imd::client::ImdNetworkPolicy,
+) -> FfiResult<cloak_core::imd::wallet::ReqwestImdEvmRpcTransport> {
+    cloak_core::imd::wallet::ReqwestImdEvmRpcTransport::new(
+        chain_id,
+        rpc_url,
+        net.via_tor,
+        policy.tor_socks_proxy.clone(),
+    )
+    .map_err(imd_wallet_err)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImdBriefFields {
+    output_kind: String,
+    brief: String,
+    #[serde(default)]
+    public_source_url: Option<String>,
+    #[serde(default)]
+    requested_goal_steps: Option<u32>,
+    #[serde(default)]
+    allow_purchased_child_jobs: bool,
 }
 
 #[inline(never)]
 fn dispatch_imd(op: &str, params: Value) -> FfiResult {
     use cloak_core::imd::{
-        ImdController, ImdMcpContext,
-        client::{ImdNetworkPolicy, quarantine_deliverable_bytes},
+        ImdController, ImdMcpContext, client::quarantine_deliverable_bytes,
+        eip712::{IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN},
+        journal::{ImdOperationJournal, ImdTokenCapRule, ImdTokenSpendPolicy, OrderPaymentTrack},
         models::{ImdRoute, parse_imd_lookup},
+        paid_flow::{
+            ApprovedSubmitContext, ApprovedSubmitParams, CreateImdProposalParams, ImdPaidController,
+            ImdPreparedQuote, ImdProposalStore, PreflightCheckParams, QuoteRequestParams,
+        },
+        wallet::{
+            ImdPermit2ApproveParams, ImdWalletCustody, fetch_mainnet_imd_status,
+            send_bounded_imd_permit2_approve,
+        },
     };
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let store = || cloak_core::storage::SecretStore::new(&dir);
     match op {
         "imd.state" => {
-            let p: ImdPolicyParams = parse_params(params)?;
-            let (dir, policy) = p.resolve();
+            let (dir, policy) = parse_params::<ImdPolicyParams>(params)?.resolve();
             val(ImdController::load_state(&dir, &policy))
         }
         "imd.inspect" => {
-            let p = ffi_params!(
-                params;
-                #[serde(flatten)] base: ImdPolicyParams,
-                route: ImdRoute,
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, route: ImdRoute,
                 #[serde(default)] request_id: Option<String>,
             );
-            let (dir, policy) = p.base.resolve();
-            let tor_ready = policy.to_network_policy().tor_ready;
-            let req_prof = p.base.security_profile.unwrap_or(SecurityProfile::LocalOnly);
-            let (req_off, via_tor) = (p.base.offline_session_enforced, p.base.via_tor);
-            let live = move || {
-                let (lp, lo) = effective_regents_policy(req_prof, req_off);
-                ImdNetworkPolicy { profile: lp, offline: lo, via_tor, tor_ready }
-            };
-            let reply = ffi_runtime()
-                .block_on(ImdController::inspect_or_cached_live(
-                    &dir, &p.route, &policy, live, p.request_id.as_deref(),
-                ))
-                .map_err(imd_err)?;
-            val(reply)
+            let (dir, policy, _, live, _) = p.base.resolve_paid();
+            async_val(ImdController::inspect_or_cached_live(&dir, &p.route, &policy, live, p.request_id.as_deref()), imd_err)
         }
-        "imd.cancel" => {
-            let p = ffi_params!(params; request_id: String);
-            ImdController::cancel(&p.request_id);
-            Ok(json!({ "cancelled": true }))
-        }
-        "imd.watch_add" => {
-            let p = ffi_params!(
-                params; #[serde(default)] data_dir: Option<PathBuf>,
-                input: String, #[serde(default)] label: Option<String>,
-            );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(ImdController::add_watch_target(&dir, &p.input, p.label.as_deref()).map_err(FfiError::invalid)?)
-        }
+        "imd.cancel" => { ImdController::cancel(jp.req_raw("requestId")?); Ok(json!({ "cancelled": true })) }
+        "imd.watch_add" => val(ImdController::add_watch_target(&dir, jp.req_raw("input")?, jp.opt("label")).map_err(FfiError::invalid)?),
         "imd.watch_remove" => {
-            let p = ffi_params!(
-                params; #[serde(default)] data_dir: Option<PathBuf>, kind: String, value: String,
-            );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(ImdController::remove_watch_target(&dir, &p.kind, &p.value).map_err(FfiError::invalid)?)
+            let out = ImdController::remove_watch_target(&dir, jp.req_raw("kind")?, jp.req_raw("value")?)
+                .map_err(FfiError::invalid)?;
+            val(out)
         }
-        "imd.parse_lookup" => {
-            let p = ffi_params!(params; input: String);
-            Ok(json!({ "route": parse_imd_lookup(&p.input) }))
-        }
+        "imd.parse_lookup" => Ok(json!({ "route": parse_imd_lookup(jp.req_raw("input")?) })),
         "imd.check_draft" => {
-            let p = ffi_params!(
-                params; output_kind: String, brief: String,
-                #[serde(default)] public_source_url: Option<String>,
-                #[serde(default)] private_terms: Vec<String>,
-                #[serde(default)] private_corpus: Vec<(String, String)>,
+            let p = ffi_params!(params;
+                output_kind: String, brief: String, #[serde(default)] public_source_url: Option<String>,
+                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<(String, String)>,
             );
-            let res = ImdController::check_draft_disclosure(
-                &p.output_kind, &p.brief, p.public_source_url.as_deref(),
-                &p.private_terms, &p.private_corpus,
-            )
-            .map_err(FfiError::invalid)?;
-            val(res)
+            val(ImdController::check_draft_disclosure(
+                &p.output_kind, &p.brief, p.public_source_url.as_deref(), &p.private_terms, &p.private_corpus,
+            ).map_err(FfiError::invalid)?)
         }
         "imd.quarantine_preview" => {
-            let p = ffi_params!(
-                params; #[serde(default)] data_dir: Option<PathBuf>,
-                job_id: Uuid, file_name: String, bytes_base64: String,
-                #[serde(default)] expected_sha256: Option<String>,
+            let p = ffi_params!(params;
+                #[serde(default)] data_dir: Option<PathBuf>, job_id: Uuid, file_name: String,
+                bytes_base64: String, #[serde(default)] expected_sha256: Option<String>,
             );
             let bytes = b64_decode(&p.bytes_base64)?;
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            let res = quarantine_deliverable_bytes(
-                &dir, p.job_id, &p.file_name, &bytes, p.expected_sha256.as_deref(),
-            )
-            .map_err(FfiError::invalid)?;
-            val(res)
+            let dir = resolve_dir(p.data_dir);
+            let out = quarantine_deliverable_bytes(&dir, p.job_id, &p.file_name, &bytes, p.expected_sha256.as_deref())
+                .map_err(FfiError::invalid)?;
+            val(out)
         }
         "imd.mcp_tools" => Ok(json!({ "tools": cloak_core::imd_mcp_tool_definitions() })),
         "imd.mcp_call" => {
-            let p = ffi_params!(
-                params;
-                #[serde(flatten)] base: ImdPolicyParams,
-                name: String,
-                #[serde(default)] arguments: Value,
-                #[serde(default)] private_terms: Vec<String>,
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, name: String, #[serde(default)] arguments: Value,
+                #[serde(default)] is_remote: bool, #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<(String, String)>,
             );
             let (dir, policy) = p.base.resolve();
+            let eff_sp = Some(if policy.offline_session_enforced { SecurityProfile::LocalOnly } else { policy.security_profile });
+            cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, eff_sp, policy.offline_session_enforced).map_err(mcp_err)?;
             let ctx = ImdMcpContext {
-                data_dir: &dir,
-                security_profile: policy.security_profile,
-                offline: policy.offline_session_enforced,
-                via_tor: policy.via_tor,
-                tor_proxy: policy.tor_socks_proxy.as_deref(),
-                private_terms: &p.private_terms,
-                private_corpus: &p.private_corpus,
+                data_dir: &dir, security_profile: policy.security_profile, offline: policy.offline_session_enforced,
+                via_tor: policy.via_tor, tor_proxy: policy.tor_socks_proxy.as_deref(),
+                private_terms: &p.private_terms, private_corpus: &p.private_corpus,
             };
-            ffi_runtime()
-                .block_on(cloak_core::dispatch_imd_mcp_tool(&p.name, &p.arguments, &ctx))
-                .map_err(|(_, code, msg)| FfiError::new(code, msg))
+            ffi_runtime().block_on(cloak_core::dispatch_imd_mcp_tool(&p.name, &p.arguments, &ctx)).map_err(mcp_err)
+        }
+        "imd.wallet_status" => val(ImdWalletCustody::wallet_status(&dir, &store()).map_err(imd_wallet_err)?),
+        "imd.wallet_create" => val(ImdWalletCustody::create_dedicated_wallet(&dir, &store()).map_err(imd_wallet_err)?),
+        "imd.wallet_import" => val(ImdWalletCustody::import_dedicated_wallet(
+            &dir, &store(), jp.req_raw("privateKeyHex")?, jp.bool("overwriteExisting", false),
+        ).map_err(imd_wallet_err)?),
+        "imd.export_wallet_entry" => val(ImdWalletCustody::export_wallet_entry_in(&dir).map_err(imd_wallet_err)?),
+        "imd.onchain_status" => {
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams,
+                #[serde(default)] payer_address: Option<String>, #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let payer = imd_resolve_payer(&dir, &store, p.payer_address)?;
+            let rpc = imd_evm_rpc(IMD_MAINNET_CHAIN_ID, p.rpc_url.as_deref(), &policy, &net)?;
+            async_val(fetch_mainnet_imd_status(&rpc, &payer, &net, live), imd_wallet_err)
+        }
+        "imd.permit2_approve" => {
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, amount_atomic: String, #[serde(default)] mainnet_opt_in: bool,
+                #[serde(default)] chain_id: Option<u64>, #[serde(default)] token_address: Option<String>,
+                #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let (payer, key) = imd_load_signing_key(&dir, &store)?;
+            let chain_id = p.chain_id.unwrap_or(IMD_MAINNET_CHAIN_ID);
+            let token_address = p.token_address.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| IMD_MAINNET_TOKEN.to_string());
+            let rpc = imd_evm_rpc(chain_id, p.rpc_url.as_deref(), &policy, &net)?;
+            let req = ImdPermit2ApproveParams {
+                chain_id, token_address, expected_payer: payer,
+                amount_atomic: p.amount_atomic, mainnet_opt_in: p.mainnet_opt_in,
+            };
+            async_val(send_bounded_imd_permit2_approve(&dir, &rpc, &key, &req, &net, live), imd_wallet_err)
+        }
+        "imd.policy_set" => {
+            let p = ffi_params!(params;
+                #[serde(default)] data_dir: Option<PathBuf>, allowed_recipients: Vec<String>,
+                per_request_cap_atomic: String, cumulative_cap_atomic: String,
+                #[serde(default = "default_true")] mainnet_opt_in_required: bool,
+            );
+            let mut pol = ImdTokenSpendPolicy {
+                allowed_chains: vec![IMD_MAINNET_CHAIN_ID], allowed_recipients: Vec::new(),
+                mainnet_opt_in_required: p.mainnet_opt_in_required, rules: std::collections::BTreeMap::new(),
+            };
+            for r in &p.allowed_recipients {
+                let t = r.trim();
+                if !t.is_empty() {
+                    let bytes = cloak_core::imd::eip712::parse_nonzero_address(t).map_err(|e| FfiError::invalid(e.to_string()))?;
+                    pol.allowed_recipients.push(cloak_core::credentials::to_eip55_checksum(&bytes));
+                }
+            }
+            let rule = ImdTokenCapRule::new(IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN, &p.per_request_cap_atomic, &p.cumulative_cap_atomic)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            pol.rules.insert(ImdTokenCapRule::key(IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN), rule);
+            val(ImdOperationJournal::set_policy(&resolve_dir(p.data_dir), pol).map_err(|e| FfiError::invalid(e.to_string()))?.policy)
+        }
+        "imd.journal_state" => {
+            let now_secs = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+            let _ = ImdOperationJournal::expire_stale_quoted_entries(&dir, now_secs);
+            let st = ImdOperationJournal::load_state(&dir).map_err(|e| FfiError::invalid(e.to_string()))?;
+            let orders: Vec<_> = st.entries.iter().map(ImdPaidController::sanitized_order_summary).collect();
+            let has_uncertain = st.entries.iter().any(|e| {
+                matches!(e.payment_track, OrderPaymentTrack::SignedPending | OrderPaymentTrack::Uncertain { .. })
+            });
+            let proposals = ImdProposalStore::load_all(&dir).map_err(imd_paid_err)?;
+            Ok(json!({ "policy": st.policy, "orders": orders, "proposals": proposals, "hasUncertain": has_uncertain }))
+        }
+        "imd.proposals_list" => val(ImdProposalStore::load_all(&dir).map_err(imd_paid_err)?),
+        "imd.proposal_create" => {
+            let p = ffi_params!(params;
+                #[serde(default)] data_dir: Option<PathBuf>, #[serde(flatten)] b: ImdBriefFields,
+                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            val(ImdProposalStore::create_proposal(&resolve_dir(p.data_dir), &CreateImdProposalParams {
+                output_kind: &p.b.output_kind, brief: &p.b.brief, public_source_url: p.b.public_source_url.as_deref(),
+                requested_goal_steps: p.b.requested_goal_steps, allow_purchased_child_jobs: p.b.allow_purchased_child_jobs,
+                private_terms: &p.private_terms, private_corpus: &p.private_corpus,
+            }).map_err(imd_paid_err)?)
+        }
+        "imd.proposal_dismiss" => {
+            let out = ImdProposalStore::dismiss(&dir, jp.req_raw("proposalId")?, jp.opt("reason").unwrap_or(""))
+                .map_err(imd_paid_err)?;
+            val(out)
+        }
+        "imd.preflight" => {
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, #[serde(flatten)] b: ImdBriefFields, draft_check_token: String,
+                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<(String, String)>,
+            );
+            let (_, policy, net, live, _) = p.base.resolve_paid();
+            let http = imd_paid_http(&policy, &net)?;
+            let req = PreflightCheckParams {
+                output_kind: &p.b.output_kind, brief: &p.b.brief, public_source_url: p.b.public_source_url.as_deref(),
+                draft_check_token: &p.draft_check_token, requested_goal_steps: p.b.requested_goal_steps,
+                allow_purchased_child_jobs: p.b.allow_purchased_child_jobs,
+                private_terms: &p.private_terms, private_corpus: &p.private_corpus,
+            };
+            async_val(ImdPaidController::check_request_preflight(&http, &req, &net, live, Utc::now()), imd_paid_err)
+        }
+        "imd.quote" => {
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, #[serde(flatten)] b: ImdBriefFields,
+                normalized_input_hash: String, #[serde(default)] mainnet_opt_in: bool,
+            );
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let payer = imd_resolve_payer(&dir, &store, None)?;
+            let http = imd_paid_http(&policy, &net)?;
+            let req = QuoteRequestParams {
+                output_kind: &p.b.output_kind, brief: &p.b.brief, public_source_url: p.b.public_source_url.as_deref(),
+                normalized_input_hash: &p.normalized_input_hash, payer_address: &payer,
+                requested_goal_steps: p.b.requested_goal_steps, allow_purchased_child_jobs: p.b.allow_purchased_child_jobs,
+                mainnet_opt_in: p.mainnet_opt_in,
+            };
+            async_val(ImdPaidController::request_quote(&dir, &store, &http, &req, &net, live, Utc::now()), imd_paid_err)
+        }
+        "imd.submit_approved" => {
+            let p = ffi_params!(params;
+                #[serde(flatten)] base: ImdPolicyParams, prepared: ImdPreparedQuote, expected_reviewed_payload_hash: String,
+                #[serde(default)] mainnet_opt_in: bool, #[serde(default)] proposal_id: Option<String>,
+                #[serde(default)] rpc_url: Option<String>,
+            );
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let (_, key) = imd_load_signing_key(&dir, &store)?;
+            let http = imd_paid_http(&policy, &net)?;
+            let rpc = imd_evm_rpc(p.prepared.review.chain_id, p.rpc_url.as_deref(), &policy, &net)?;
+            let ctx = ApprovedSubmitContext {
+                data_dir: &dir, secret_store: &store, http_transport: &http,
+                rpc_transport: &rpc, wallet_key: &key, initial_policy: &net,
+            };
+            let req = ApprovedSubmitParams {
+                prepared: &p.prepared, expected_reviewed_payload_hash: &p.expected_reviewed_payload_hash,
+                mainnet_opt_in: p.mainnet_opt_in, proposal_id: p.proposal_id.as_deref(), now: Utc::now(),
+            };
+            let entry = ffi_runtime().block_on(ImdPaidController::submit_approved_quote(&ctx, &req, live))
+                .map_err(imd_paid_err)?;
+            val(ImdPaidController::sanitized_order_summary(&entry))
+        }
+        "imd.reconcile_order" => {
+            let p = ffi_params!(params; #[serde(flatten)] base: ImdPolicyParams, operation_id: String);
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let http = imd_paid_http(&policy, &net)?;
+            let entry = ffi_runtime().block_on(ImdPaidController::reconcile_operation_remote(
+                &dir, &store, &http, &p.operation_id, &net, live, Utc::now(),
+            )).map_err(imd_paid_err)?;
+            val(ImdPaidController::sanitized_order_summary(&entry))
+        }
+        "imd.recover_paid_by" => {
+            let p = ffi_params!(params; #[serde(flatten)] base: ImdPolicyParams, #[serde(default)] payer_address: Option<String>);
+            let (dir, policy, net, live, store) = p.base.resolve_paid();
+            let payer = imd_resolve_payer(&dir, &store, p.payer_address)?;
+            let http = imd_paid_http(&policy, &net)?;
+            let merged = ffi_runtime()
+                .block_on(ImdPaidController::recover_orders_by_payer_remote(&dir, &http, &payer, &net, live, Utc::now()))
+                .map_err(imd_paid_err)?;
+            Ok(json!({ "merged": merged }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported imd op: {op}"))),
     }
@@ -2638,56 +3076,58 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
         "app_platform.domain_catalog" => Ok(cloak_core::domain_catalog_json()),
         "app_platform.mcp_tools" => Ok(json!({ "tools": cloak_core::all_domain_mcp_tool_definitions() })),
         "app_platform.mcp_call" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
+            let p = ffi_params!(
+                params;
+                #[serde(flatten)] common: McpCommonParams,
                 home_dir: Option<PathBuf>,
-                name: String,
-                #[serde(default)] arguments: Value,
-                caller_label: Option<String>,
-                #[serde(default)] is_remote: bool,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: Option<bool>,
                 require_tor: Option<bool>,
-                tor_socks_port: Option<u16>,
-                tor_socks_unix_path: Option<String>,
-                #[serde(default)] private_terms: Vec<String>,
-                #[serde(default)] private_corpus: Vec<[String; 2]>
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let dir = resolve_dir(p.common.data_dir);
             let home = p.home_dir.or_else(cloak_core::user_home_dir).unwrap_or_else(|| dir.clone());
-            let (eff_sp, eff_off) = effective_science_policy_opt(p.security_profile, p.offline_session_enforced.unwrap_or(false));
-            cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, eff_sp, eff_off)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
-            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
-            if p.name.starts_with("cloak_tm_") {
+            let (eff_sp, eff_off) = effective_science_policy_opt(
+                p.common.security_profile,
+                p.common.offline_session_enforced.unwrap_or(false),
+            );
+            cloak_core::validate_remote_domain_mcp_call(&p.common.name, p.common.is_remote, eff_sp, eff_off)
+                .map_err(mcp_err)?;
+            let corpus = parse_corpus_pairs(p.common.private_corpus);
+            if p.common.name.starts_with("cloak_tm_") {
                 let runtime_sync = if eff_off {
                     Some((SecurityProfile::LocalOnly, None, None))
                 } else {
-                    eff_sp.map(|sp| (sp, p.tor_socks_port, p.tor_socks_unix_path))
+                    eff_sp.map(|sp| (sp, p.common.tor_socks_port, p.common.tor_socks_unix_path))
                 };
                 let ctx = cloak_core::TaskmarketMcpContext {
-                    caller_label: p.caller_label,
-                    is_remote: p.is_remote,
+                    caller_label: p.common.caller_label,
+                    is_remote: p.common.is_remote,
                     runtime_sync,
                     private_corpus: corpus,
                 };
                 return ffi_runtime()
-                    .block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(&dir, &p.name, &p.arguments, &ctx))
-                    .map_err(|(_st, code, msg)| FfiError::new(code, msg));
+                    .block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(
+                        &dir, &p.common.name, &p.common.arguments, &ctx,
+                    ))
+                    .map_err(mcp_err);
             }
             let ctx = cloak_core::DomainMcpCallContext {
-                caller_label: p.caller_label,
-                is_remote: p.is_remote,
+                caller_label: p.common.caller_label,
+                is_remote: p.common.is_remote,
                 security_profile: eff_sp,
                 offline_session_enforced: eff_off,
                 require_tor: p.require_tor,
-                tor_socks_port: p.tor_socks_port,
-                tor_socks_unix_path: p.tor_socks_unix_path,
-                private_terms: p.private_terms,
+                tor_socks_port: p.common.tor_socks_port,
+                tor_socks_unix_path: p.common.tor_socks_unix_path,
+                private_terms: p.common.private_terms,
                 private_corpus: corpus,
             };
-            cloak_core::dispatch_domain_mcp_tool_sync(&dir, &home, &p.name, &p.arguments, &ctx)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
+            if p.common.name.starts_with("cloak_swarm_") {
+                return cloak_model_share::mcp::dispatch_swarm_mcp_tool(
+                    &dir, &home, &p.common.name, &p.common.arguments, &ctx,
+                )
+                .map_err(mcp_err);
+            }
+            cloak_core::dispatch_domain_mcp_tool_sync(&dir, &home, &p.common.name, &p.common.arguments, &ctx)
+                .map_err(mcp_err)
         }
         "app_platform.pending_proposals" => {
             let p = ffi_params!(default params;
@@ -2696,19 +3136,13 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 #[serde(default)] offline_session_enforced: bool,
                 policy_epoch: Option<u64>
             );
-            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let dir = resolve_dir(p.data_dir);
             let policy_state = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
             let (profile, offline) = effective_science_policy(
                 p.security_profile.unwrap_or(policy_state.security_profile),
                 p.offline_session_enforced,
             );
-            let persisted_epoch = cloak_core::PolicyEpochStore::open(&dir)
-                .current(Utc::now())
-                .ok()
-                .flatten()
-                .map(|s| s.policy_epoch)
-                .unwrap_or(0);
-            let epoch = p.policy_epoch.unwrap_or_else(|| policy_state.policy_epoch.max(persisted_epoch));
+            let epoch = p.policy_epoch.unwrap_or_else(|| policy_state.policy_epoch.max(persisted_policy_epoch(&dir)));
             val(cloak_core::collect_pending_proposals(&dir, profile, offline, epoch))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported app_platform op: {op}"))),
@@ -2718,27 +3152,33 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_arkhai(op: &str, params: Value) -> FfiResult {
     if op == "arkhai.mcp_call" {
-        let p = ffi_params!(params; data_dir: Option<PathBuf>, name: String, #[serde(default)] arguments: Value, caller_label: Option<String>, #[serde(default)] is_remote: bool, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: Option<bool>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<[String; 2]>);
-        let (eff_sp, eff_off) = effective_science_policy_opt(p.security_profile, p.offline_session_enforced.unwrap_or(false));
+        let p: McpCommonParams = parse_params(params)?;
+        let (eff_sp, eff_off) = effective_science_policy_opt(
+            p.security_profile,
+            p.offline_session_enforced.unwrap_or(false),
+        );
         let ctx = cloak_core::ArkhaiMcpContext {
             caller_label: p.caller_label,
             is_remote: p.is_remote,
             security_profile: eff_sp,
             offline_session_enforced: Some(eff_off),
-            has_tor_socket: p.tor_socks_port.is_some() || p.tor_socks_unix_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            has_tor_socket: p.tor_socks_port.is_some()
+                || p.tor_socks_unix_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
             private_terms: p.private_terms,
-            private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
+            private_corpus: parse_corpus_pairs(p.private_corpus),
         };
-        return cloak_core::dispatch_arkhai_mcp_tool_with_context(&p.data_dir.unwrap_or_else(default_data_dir), &p.name, &p.arguments, &ctx)
-            .map_err(|(_st, code, msg)| FfiError::new(code, msg));
+        return cloak_core::dispatch_arkhai_mcp_tool_with_context(&resolve_dir(p.data_dir), &p.name, &p.arguments, &ctx)
+            .map_err(mcp_err);
     }
-    let opt = |k: &str| params.get(k).and_then(Value::as_str);
-    let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let u = |k: &str| params.get(k).and_then(Value::as_u64);
-    let dir = opt("dataDir").filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let sp: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
-    let (profile, offline) = effective_science_policy(sp, b("offlineSessionEnforced"));
-    let has_tor = params.get("hasTorSocket").and_then(Value::as_bool).unwrap_or_else(|| opt("torSocksUnixPath").is_some_and(|s| !s.trim().is_empty()) || u("torSocksPort").is_some());
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let (profile, offline) = effective_science_policy(
+        jp.security_profile("securityProfile"),
+        jp.bool("offlineSessionEnforced", false),
+    );
+    let has_tor = params.get("hasTorSocket").and_then(Value::as_bool).unwrap_or_else(|| {
+        jp.opt("torSocksUnixPath").is_some_and(|s| !s.trim().is_empty()) || jp.u64("torSocksPort").is_some()
+    });
     ffi_runtime()
         .block_on(cloak_core::dispatch_arkhai_action_async(&dir, op, params, profile, offline, has_tor, Utc::now()))
         .map_err(|e| FfiError::new(e.code(), e.to_string()))
@@ -2747,122 +3187,126 @@ fn dispatch_arkhai(op: &str, params: Value) -> FfiResult {
 #[inline(never)]
 fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
     let pearl_err = |e: cloak_core::PearlError| FfiError::new(e.code(), e.to_string());
-    let dir = params.get("dataDir").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let now = Utc::now();
     match op {
         "pearl.load_state" => val(cloak_core::load_pearl_state(&dir)),
-        "pearl.spend_summary" => val(cloak_core::pearl_active_spend_summary(&dir, Utc::now())),
+        "pearl.spend_summary" => val(cloak_core::pearl_active_spend_summary(&dir, now)),
         "pearl.save_profile" => {
-            let mut profile: cloak_core::PearlConnectionProfile = parse_params(params.get("profile").cloned().unwrap_or(params))?;
+            let mut profile: cloak_core::PearlConnectionProfile =
+                parse_params(params.get("profile").cloned().unwrap_or(params))?;
             profile.max_concurrency = profile.effective_concurrency();
             if profile.residency == cloak_core::PearlResidency::EnterpriseCustom {
                 let _ = profile.resolved_base_url().map_err(pearl_err)?;
             }
             let st = cloak_core::mutate_pearl_state(&dir, |st| {
-                let residency_changed = st.profile.residency != profile.residency || st.profile.custom_base_url != profile.custom_base_url;
-                st.profile = profile;
-                if residency_changed {
+                if st.profile.residency != profile.residency
+                    || st.profile.custom_base_url != profile.custom_base_url
+                {
                     st.cached_catalog = None;
                 }
+                st.profile = profile;
                 Ok(st.clone())
-            }).map_err(pearl_err)?;
+            })
+            .map_err(pearl_err)?;
             val(st)
         }
         "pearl.parse_models" => {
-            let p = ffi_params!(
-                params;
-                body_base64: String,
-                residency: cloak_core::PearlResidency,
-                endpoint_origin: String,
+            let p = ffi_params!(params;
+                body_base64: String, residency: cloak_core::PearlResidency, endpoint_origin: String,
                 #[serde(default)] key_fingerprint: String,
                 #[serde(default)] expected_custom_base_url: Option<String>,
                 #[serde(default)] current_key_fingerprint: Option<String>,
             );
             let raw = b64_decode(&p.body_base64)?;
-            let snap = cloak_core::parse_models_response(&raw, p.residency, p.endpoint_origin, p.key_fingerprint.clone(), Utc::now()).map_err(pearl_err)?;
+            let snap = cloak_core::parse_models_response(
+                &raw, p.residency, p.endpoint_origin, p.key_fingerprint.clone(), now,
+            )
+            .map_err(pearl_err)?;
             let committed = cloak_core::commit_pearl_catalog_if_matching(
-                &dir,
-                p.residency,
-                p.expected_custom_base_url.as_deref(),
-                &p.key_fingerprint,
-                p.current_key_fingerprint.as_deref(),
-                snap.clone(),
-            ).map_err(pearl_err)?;
+                &dir, p.residency, p.expected_custom_base_url.as_deref(),
+                &p.key_fingerprint, p.current_key_fingerprint.as_deref(), snap.clone(),
+            )
+            .map_err(pearl_err)?;
             if committed.stale {
-                return Err(FfiError::new("pearl_stale_catalog", committed.reason.unwrap_or_else(|| "Discarded stale Pearl catalog refresh.".into())));
+                let reason = committed.reason.unwrap_or_else(|| "Discarded stale Pearl catalog refresh.".into());
+                return Err(FfiError::new("pearl_stale_catalog", reason));
             }
             val(snap)
         }
         "pearl.validate_json" => {
             let schema = params.get("schema").ok_or_else(|| FfiError::invalid("missing schema"))?;
             let cand = match params.get("candidate").ok_or_else(|| FfiError::invalid("missing candidate"))? {
-                Value::String(s) => serde_json::from_str::<Value>(s).map_err(|e| FfiError::new("pearl_schema_invalid", e.to_string()))?,
+                Value::String(s) => serde_json::from_str::<Value>(s)
+                    .map_err(|e| FfiError::new("pearl_schema_invalid", e.to_string()))?,
                 other => other.clone(),
             };
             val(cloak_core::validate_json_against_schema(&cand, schema))
         }
-        "pearl.gate_tool_call" => {
-            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| FfiError::invalid("missing name"))?;
-            let args = params.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-            val(cloak_core::canonicalize_and_gate_tool_call(name, args, params.get("schema")))
-        }
+        "pearl.gate_tool_call" => val(cloak_core::canonicalize_and_gate_tool_call(
+            jp.req_raw("name")?, jp.opt("arguments").unwrap_or("{}"), params.get("schema"),
+        )),
         "pearl.reserve_turn" => {
-            let p = ffi_params!(params; estimated_micro_usd: u64);
-            val(cloak_core::pearl_reserve_turn(&dir, p.estimated_micro_usd, Utc::now()).map_err(pearl_err)?)
+            val(cloak_core::pearl_reserve_turn(&dir, jp.req_u64("estimatedMicroUsd")?, now).map_err(pearl_err)?)
         }
         "pearl.settle_turn" => {
-            let reservation_id = params.get("reservationId").and_then(Value::as_u64)
-                .ok_or_else(|| FfiError::invalid("missing reservationId"))?;
-            let sent_to_upstream = params.get("sentToUpstream").and_then(Value::as_bool).unwrap_or(false);
-            let receipt: Option<cloak_core::PearlUsageReceipt> = match params.get("receipt") {
-                Some(v) if !v.is_null() => Some(parse_params(v.clone())?),
+            let receipt = match params.get("receipt") {
+                Some(v) if !v.is_null() => Some(parse_params::<cloak_core::PearlUsageReceipt>(v.clone())?),
                 _ => None,
             };
-            val(cloak_core::pearl_settle_turn(&dir, reservation_id, receipt, sent_to_upstream, Utc::now()).map_err(pearl_err)?)
+            let out = cloak_core::pearl_settle_turn(
+                &dir, jp.req_u64("reservationId")?, receipt, jp.bool("sentToUpstream", false), now,
+            )
+            .map_err(pearl_err)?;
+            val(out)
         }
         "pearl.record_receipt" => {
-            let fallback = params.get("conservativeFallbackMicroUsd").and_then(Value::as_u64).unwrap_or(0);
-            let receipt: cloak_core::PearlUsageReceipt = parse_params(params.get("receipt").cloned().unwrap_or(params))?;
-            let st = cloak_core::record_pearl_receipt_durable(&dir, receipt, fallback, Utc::now()).map_err(pearl_err)?;
+            let fallback = jp.u64("conservativeFallbackMicroUsd").unwrap_or(0);
+            let receipt: cloak_core::PearlUsageReceipt =
+                parse_params(params.get("receipt").cloned().unwrap_or(params))?;
+            let st = cloak_core::record_pearl_receipt_durable(&dir, receipt, fallback, now).map_err(pearl_err)?;
             Ok(json!({
-                "recorded": true,
-                "count": st.recent_receipts.len(),
-                "spentTodayMicroUsd": st.settled_today_micro_usd(Utc::now()),
-                "dailySpend": st.daily_spend,
+                "recorded": true, "count": st.recent_receipts.len(),
+                "spentTodayMicroUsd": st.settled_today_micro_usd(now), "dailySpend": st.daily_spend,
             }))
         }
         "pearl.clear_catalog" => val(cloak_core::clear_pearl_cached_catalog(&dir).map_err(pearl_err)?),
         "pearl.set_via_tor" => {
-            let p = ffi_params!(params; via_tor: bool);
+            let via_tor = ffi_params!(params; via_tor: bool).via_tor;
             let st = cloak_core::mutate_pearl_state(&dir, |st| {
-                st.profile.via_tor = p.via_tor;
+                st.profile.via_tor = via_tor;
                 Ok(st.clone())
-            }).map_err(pearl_err)?;
+            })
+            .map_err(pearl_err)?;
             val(st)
         }
         "pearl.clear_receipts" => {
-            let (removed, st) = cloak_core::clear_pearl_receipts_preserving_spend(&dir, Utc::now()).map_err(pearl_err)?;
+            let (removed, st) = cloak_core::clear_pearl_receipts_preserving_spend(&dir, now).map_err(pearl_err)?;
             Ok(json!({
-                "cleared": true,
-                "removedCount": removed,
-                "spentTodayMicroUsd": st.settled_today_micro_usd(Utc::now()),
-                "dailySpend": st.daily_spend,
+                "cleared": true, "removedCount": removed,
+                "spentTodayMicroUsd": st.settled_today_micro_usd(now), "dailySpend": st.daily_spend,
             }))
         }
         "pearl.mcp_tools" => Ok(json!({ "tools": cloak_core::pearl_mcp_tool_definitions() })),
         "pearl.mcp_dispatch" => {
-            let name = params.get("name").and_then(Value::as_str).ok_or_else(|| FfiError::invalid("missing name"))?;
+            let name = jp.req_raw("name")?;
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let profile: SecurityProfile = params.get("profile").cloned().map(parse_params).transpose()?.unwrap_or(SecurityProfile::LocalOnly);
-            let has_api_key = params.get("hasApiKey").and_then(Value::as_bool).unwrap_or(false);
-            let is_remote = params.get("isRemoteLease").and_then(Value::as_bool).unwrap_or(false);
-            let offline_param = params.get("offlineSessionEnforced").and_then(Value::as_bool).unwrap_or(false);
-            let (eff_profile, eff_offline) = effective_science_policy(profile, offline_param);
+            let profile: SecurityProfile = params
+                .get("profile")
+                .cloned()
+                .map(parse_params)
+                .transpose()?
+                .unwrap_or(SecurityProfile::LocalOnly);
+            let (eff_profile, eff_offline) =
+                effective_science_policy(profile, jp.bool("offlineSessionEnforced", false));
             let ctx = cloak_core::PearlMcpDispatchContext {
                 data_dir: &dir,
                 security_profile: if eff_offline { SecurityProfile::LocalOnly } else { eff_profile },
-                has_api_key,
-                is_remote_lease: is_remote,
+                has_api_key: jp.bool("hasApiKey", false),
+                is_remote_lease: jp.bool("isRemoteLease", false),
                 offline_session_enforced: eff_offline,
+                tor_running: jp.bool("torRunning", false),
             };
             cloak_core::dispatch_pearl_mcp_tool(&ctx, name, &args).map_err(pearl_err)
         }
@@ -2881,14 +3325,8 @@ struct BenchmarkTaskSnapshot {
     error_message: Option<String>,
 }
 
-struct BenchmarkTaskEntry {
-    cancel: Arc<AtomicBool>,
-    finished_seq: AtomicU64,
-    snapshot: Mutex<BenchmarkTaskSnapshot>,
-}
-
-fn benchmark_tasks() -> &'static Mutex<HashMap<String, Arc<BenchmarkTaskEntry>>> {
-    static T: OnceLock<Mutex<HashMap<String, Arc<BenchmarkTaskEntry>>>> = OnceLock::new();
+fn benchmark_tasks() -> &'static Mutex<HashMap<String, Arc<AsyncTaskEntry<BenchmarkTaskSnapshot>>>> {
+    static T: OnceLock<Mutex<HashMap<String, Arc<AsyncTaskEntry<BenchmarkTaskSnapshot>>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -2901,21 +3339,10 @@ fn bench_err(e: BenchError) -> FfiError {
     FfiError::new(e.code(), msg)
 }
 
-fn bench_str<'a>(params: &'a Value, k: &str) -> FfiResult<&'a str> {
-    params.get(k).and_then(Value::as_str).ok_or_else(|| FfiError::invalid(format!("{k} is required")))
-}
-fn bench_path(params: &Value, k: &str) -> FfiResult<PathBuf> {
-    bench_str(params, k).map(PathBuf::from)
-}
-fn bench_field(params: &Value, k: &str) -> FfiResult<Value> {
-    params.get(k).cloned().ok_or_else(|| FfiError::invalid(format!("{k} is required")))
-}
-fn bench_store(params: &Value) -> FfiResult<BenchStore> {
-    Ok(BenchStore::at_bench_dir(&bench_path(params, "benchDir")?))
-}
-
 #[inline(never)]
 fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
+    let jp = JsonParams(&params);
+    let bench_store = || Ok(BenchStore::at_bench_dir(Path::new(jp.req_raw("benchDir")?)));
     match op {
         "benchmarks.constants" => Ok(json!({
             "schema": bench::BENCH_SCHEMA,
@@ -2926,44 +3353,60 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
             "toolCallSuite": BenchSuiteKind::ToolCall.metadata(),
             "toolCallCases": bench::TOOL_CALL_CASES,
         })),
-        "benchmarks.is_loopback_url" => Ok(json!({ "loopback": bench::is_strict_loopback_bench_url(bench_str(&params, "url")?) })),
+        "benchmarks.is_loopback_url" => Ok(json!({ "loopback": bench::is_strict_loopback_bench_url(jp.req_raw("url")?) })),
         "benchmarks.validate_payload" => {
-            bench::validate_payload(&parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)?;
+            bench::validate_payload(&parse_params::<BenchPayload>(jp.field("payload")?)?).map_err(bench_err)?;
             Ok(json!({ "valid": true }))
         }
         "benchmarks.validate_strict_json" => {
-            bench::validate_strict_json_object(bench_str(&params, "canonicalJson")?).map_err(bench_err)?;
+            bench::validate_strict_json_object(jp.req_raw("canonicalJson")?).map_err(bench_err)?;
             Ok(json!({ "valid": true }))
         }
-        "benchmarks.canonical_json" => Ok(json!({ "canonicalJson": bench::canonical_payload_json(&parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)? })),
-        "benchmarks.ensure_signing_key" => Ok(json!({ "publicKeyB64": bench::ensure_signing_key_public_b64(&bench_path(&params, "keyPath")?).map_err(bench_err)? })),
-        "benchmarks.sign" => val(bench::sign_payload_at_key_path(&bench_path(&params, "keyPath")?, &parse_params::<BenchPayload>(bench_field(&params, "payload")?)?).map_err(bench_err)?),
-        "benchmarks.verify" => val(bench::verify_envelope(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(bench_err)?),
-        "benchmarks.pretty_envelope" => Ok(json!({ "json": serde_json::to_string_pretty(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(|e| FfiError::failed("serialize", e))? })),
+        "benchmarks.canonical_json" => {
+            let payload: BenchPayload = parse_params(jp.field("payload")?)?;
+            Ok(json!({ "canonicalJson": bench::canonical_payload_json(&payload).map_err(bench_err)? }))
+        }
+        "benchmarks.ensure_signing_key" => {
+            let pub_b64 = bench::ensure_signing_key_public_b64(Path::new(jp.req_raw("keyPath")?)).map_err(bench_err)?;
+            Ok(json!({ "publicKeyB64": pub_b64 }))
+        }
+        "benchmarks.sign" => {
+            let payload: BenchPayload = parse_params(jp.field("payload")?)?;
+            val(bench::sign_payload_at_key_path(Path::new(jp.req_raw("keyPath")?), &payload).map_err(bench_err)?)
+        }
+        "benchmarks.verify" => val(bench::verify_envelope(&parse_params::<BenchEnvelope>(jp.field("envelope")?)?).map_err(bench_err)?),
+        "benchmarks.pretty_envelope" => {
+            let env: BenchEnvelope = parse_params(jp.field("envelope")?)?;
+            Ok(json!({ "json": serde_json::to_string_pretty(&env).map_err(|e| FfiError::failed("serialize", e))? }))
+        }
         "benchmarks.pretty_payload" => {
-            let payload: BenchPayload = parse_params(bench_field(&params, "payload")?)?;
+            let payload: BenchPayload = parse_params(jp.field("payload")?)?;
             bench::validate_payload(&payload).map_err(bench_err)?;
             Ok(json!({ "json": serde_json::to_string_pretty(&payload).map_err(|e| FfiError::failed("serialize", e))? }))
         }
         "benchmarks.score_tool_call" => {
-            let (case_id, resp) = (bench_str(&params, "caseId")?, parse_params::<ToolCallResponse>(bench_field(&params, "response")?)?);
+            let (case_id, resp) = (jp.req_raw("caseId")?, parse_params::<ToolCallResponse>(jp.field("response")?)?);
             Ok(json!({ "passed": bench::TOOL_CALL_CASES.iter().find(|c| c.id == case_id).is_some_and(|c| bench::score_tool_call_response(c, &resp)) }))
         }
-        "benchmarks.store_save" => val(bench_store(&params)?.save(&parse_params::<BenchEnvelope>(bench_field(&params, "envelope")?)?).map_err(bench_err)?),
-        "benchmarks.store_list" => val(bench_store(&params)?.list().map_err(bench_err)?),
+        "benchmarks.store_save" => val(bench_store()?.save(&parse_params::<BenchEnvelope>(jp.field("envelope")?)?).map_err(bench_err)?),
+        "benchmarks.store_list" => val(bench_store()?.list().map_err(bench_err)?),
         "benchmarks.store_delete" => {
-            bench_store(&params)?.delete(bench_str(&params, "payloadSha256")?).map_err(bench_err)?;
+            bench_store()?.delete(jp.req_raw("payloadSha256")?).map_err(bench_err)?;
             Ok(json!({ "deleted": true }))
         }
-        "benchmarks.store_replace" => val(bench_store(&params)?.replace_envelope(bench_str(&params, "oldPayloadSha256")?, &parse_params::<BenchEnvelope>(bench_field(&params, "newEnvelope")?)?).map_err(bench_err)?),
+        "benchmarks.store_replace" => {
+            let new_env: BenchEnvelope = parse_params(jp.field("newEnvelope")?)?;
+            val(bench_store()?.replace_envelope(jp.req_raw("oldPayloadSha256")?, &new_env).map_err(bench_err)?)
+        }
         "benchmarks.store_record_submission" => {
-            bench_store(&params)?.record_submission(bench_str(&params, "payloadSha256")?, parse_params::<BenchSubmissionReceipt>(bench_field(&params, "receipt")?)?).map_err(bench_err)?;
+            let receipt: BenchSubmissionReceipt = parse_params(jp.field("receipt")?)?;
+            bench_store()?.record_submission(jp.req_raw("payloadSha256")?, receipt).map_err(bench_err)?;
             Ok(json!({ "recorded": true }))
         }
         "benchmarks.suite_requests" => {
-            let suite = BenchSuiteKind::parse(bench_str(&params, "suite")?).ok_or_else(|| FfiError::new("schema_mismatch", "unknown suite"))?;
-            let url = bench::chat_completions_url(bench_str(&params, "endpoint")?).map_err(bench_err)?;
-            let bodies: Vec<String> = bench::suite_request_bodies(suite, bench_str(&params, "modelId")?)
+            let suite = BenchSuiteKind::parse(jp.req_raw("suite")?).ok_or_else(|| FfiError::new("schema_mismatch", "unknown suite"))?;
+            let url = bench::chat_completions_url(jp.req_raw("endpoint")?).map_err(bench_err)?;
+            let bodies: Vec<String> = bench::suite_request_bodies(suite, jp.req_raw("modelId")?)
                 .map_err(bench_err)?
                 .into_iter()
                 .map(|v| v.to_string())
@@ -2985,26 +3428,21 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
             let cfg: BenchRunConfig = parse_params(params)?;
             let _ = bench::chat_completions_url(&cfg.endpoint).map_err(bench_err)?;
             let task_id = Uuid::new_v4().to_string();
-            let entry = Arc::new(BenchmarkTaskEntry {
-                cancel: Arc::new(AtomicBool::new(false)),
-                finished_seq: AtomicU64::new(0),
-                snapshot: Mutex::new(BenchmarkTaskSnapshot {
-                    task_id: task_id.clone(), status: "running".into(), progress: None,
-                    envelope: None, error_code: None, error_message: None,
-                }),
+            let entry = AsyncTaskEntry::new(BenchmarkTaskSnapshot {
+                task_id: task_id.clone(), status: "running".into(), progress: None,
+                envelope: None, error_code: None, error_message: None,
             });
             benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), Arc::clone(&entry));
-            let worker = Arc::clone(&entry);
             ffi_runtime().spawn(async move {
-                let cancel = Arc::clone(&worker.cancel);
-                let progress_entry = Arc::clone(&worker);
+                let cancel = Arc::clone(&entry.cancel);
+                let progress_entry = Arc::clone(&entry);
                 let progress_cb = move |p: BenchProgress| {
                     progress_entry.snapshot.lock().unwrap_or_else(|e| e.into_inner()).progress = Some(p);
                 };
                 let progress_ref: &(dyn Fn(BenchProgress) + Send + Sync) = &progress_cb;
                 let result = bench::run_benchmark_with_progress(&cfg, Some(cancel.as_ref()), Some(progress_ref)).await;
                 {
-                    let mut snap = worker.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut snap = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     match result {
                         Ok(env) => { snap.status = "completed".into(); snap.envelope = Some(env); }
                         Err(err) => {
@@ -3015,29 +3453,19 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
                         }
                     }
                 }
-                worker.finished_seq.store(next_download_finish_seq(), Ordering::Release);
-                prune_finished_tasks(
-                    &mut benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()),
-                    |v| v.finished_seq.load(Ordering::Acquire),
-                );
+                finish_async_task(benchmark_tasks(), &entry);
             });
             Ok(json!({ "taskId": task_id }))
         }
         "benchmarks.run_poll" => {
-            let task_id = bench_str(&params, "taskId")?;
+            let task_id = jp.req_raw("taskId")?;
             let mut map = benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.get(task_id).cloned().ok_or_else(|| FfiError::new("invalid_response", "Unknown benchmark task ID."))?;
             let snap = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if snap.status != "running" { map.remove(task_id); }
             val(snap)
         }
-        "benchmarks.run_cancel" => {
-            let cancelled = benchmark_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(bench_str(&params, "taskId")?).is_some_and(|e| {
-                e.cancel.store(true, Ordering::Release);
-                true
-            });
-            Ok(json!({ "cancelled": cancelled }))
-        }
+        "benchmarks.run_cancel" => Ok(json!({ "cancelled": cancel_async_task(benchmark_tasks(), jp.req_raw("taskId")?) })),
         "benchmarks.prepare_submit" | "benchmarks.submit" => {
             let p = ffi_params!(params;
                 envelope: BenchEnvelope, security_profile: SecurityProfile,
@@ -3055,10 +3483,13 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
                 let body_utf8 = serde_json::to_string(&p.envelope).map_err(|e| FfiError::failed("serialize", e))?;
                 Ok(json!({ "url": url, "bodyUtf8": body_utf8, "userAgent": ua }))
             } else {
-                val(ffi_runtime().block_on(bench::submit_envelope_with_agent(&p.envelope, effective, base, &ua)).map_err(bench_err)?)
+                async_val(bench::submit_envelope_with_agent(&p.envelope, effective, base, &ua), bench_err)
             }
         }
-        "benchmarks.extract_server_error" => Ok(json!({ "detail": bench::extract_server_error_message(&b64_decode(bench_str(&params, "bodyBase64")?)?) })),
+        "benchmarks.extract_server_error" => {
+            let raw = b64_decode(jp.req_raw("bodyBase64")?)?;
+            Ok(json!({ "detail": bench::extract_server_error_message(&raw) }))
+        }
         _ => Err(FfiError::new("unknown_op", format!("unsupported benchmarks op: {op}"))),
     }
 }
@@ -3068,8 +3499,7 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
     use cloak_core::poidh::{
         PoidhCanonicalId, PoidhError, PoidhExecuteTxRequest, PoidhExpectedSnapshot,
         PoidhFeedFilter, PoidhFeedSort, PoidhMcpContext, PoidhNetwork, PoidhPinProofRequest,
-        PoidhPinningProvider,
-        PoidhPrepareTxRequest, PoidhRpcPolicy, PoidhTxAction, clear_poidh_pinning_config,
+        PoidhPinningProvider, PoidhPrepareTxRequest, PoidhTxAction, clear_poidh_pinning_config,
         create_poidh_wallet, delete_poidh_draft, dismiss_prepared_poidh_op,
         dispatch_poidh_mcp_tool, evaluate_poidh_egress, execute_prepared_poidh_tx,
         export_poidh_wallet_entry, fetch_poidh_account, fetch_poidh_bounties_feed,
@@ -3082,352 +3512,210 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
         validate_proof_url, verify_bounty_on_chain,
     };
     let map_err = |e: PoidhError| FfiError::new(e.code(), e.to_string());
-    let build_policy = |sp: Option<SecurityProfile>, off: bool, prefer_tor: bool, tor_socks_proxy: Option<String>| {
-        let (profile, offline) = effective_science_policy(sp.unwrap_or(SecurityProfile::LocalOnly), off);
-        PoidhRpcPolicy { profile, offline, prefer_tor, tor_socks_proxy, rpc_url_override: None, allow_loopback_rpc_for_test: false }
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let net_policy = || -> FfiResult<cloak_core::poidh::PoidhRpcPolicy> {
+        Ok(parse_params::<PoidhNetParams>(params.clone())?.build_policy())
     };
-    let resolve_dir = |dir: Option<PathBuf>| dir.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(default_data_dir);
     match op {
         "poidh.status" => {
-            let p = ffi_params!(default params;
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-            );
-            let pol = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
+            let pol = net_policy()?;
             Ok(json!({
                 "readOnly": true, "canSign": false, "canSubmit": false,
                 "egress": evaluate_poidh_egress(pol.profile, pol.offline, pol.prefer_tor, pol.tor_socks_proxy.as_deref()),
                 "contracts": poidh_v3_contract_registry(),
             }))
         }
-        "poidh.wallet_status" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(poidh_wallet_status(&resolve_dir(p.data_dir)))
-        }
-        "poidh.wallet_create" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(create_poidh_wallet(&resolve_dir(p.data_dir)).map_err(map_err)?)
-        }
-        "poidh.wallet_import" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, private_key_hex: String,);
-            val(import_poidh_wallet(&resolve_dir(p.data_dir), &p.private_key_hex).map_err(map_err)?)
-        }
-        "poidh.wallet_export_entry" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(export_poidh_wallet_entry(&resolve_dir(p.data_dir)).map_err(map_err)?)
-        }
+        "poidh.wallet_status" => val(poidh_wallet_status(&dir)),
+        "poidh.wallet_create" => val(create_poidh_wallet(&dir).map_err(map_err)?),
+        "poidh.wallet_import" => val(import_poidh_wallet(&dir, jp.req_raw("privateKeyHex")?).map_err(map_err)?),
+        "poidh.wallet_export_entry" => val(export_poidh_wallet_entry(&dir).map_err(map_err)?),
         "poidh.wallet_balance" => {
-            let p = ffi_params!(params;
-                network: String, address: Option<String>, data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let network = PoidhNetwork::parse_slug(&p.network).map_err(map_err)?;
-            let dir = resolve_dir(p.data_dir);
-            let address = p
-                .address
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let network = PoidhNetwork::parse_slug(jp.req_raw("network")?).map_err(map_err)?;
+            let address = jp
+                .opt_trimmed("address")
                 .map(str::to_string)
                 .or_else(|| poidh_wallet_status(&dir).wallet_address)
                 .ok_or_else(|| FfiError::new("poidh_wallet", "Create a POIDH Work Wallet first."))?;
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(query_poidh_wallet_balance(network, &address, &policy)).map_err(map_err)?)
+            let policy = net_policy()?;
+            async_val(query_poidh_wallet_balance(network, &address, &policy), map_err)
         }
         "poidh.prepare_tx" => {
             let p = ffi_params!(params;
-                action: PoidhTxAction, data_dir: Option<PathBuf>,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<[String; 2]>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
-            let req = PoidhPrepareTxRequest {
-                data_dir: &dir,
-                action: p.action,
-                policy: &policy,
-                private_terms: &p.private_terms,
-                private_corpus: &corpus,
-            };
-            val(ffi_runtime().block_on(prepare_poidh_tx(&req)).map_err(map_err)?)
-        }
-        "poidh.execute_tx" => {
-            let p = ffi_params!(params;
-                op_id: String, reviewed_intent_hash: String, #[serde(default)] human_approved: bool,
-                data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let req = PoidhExecuteTxRequest {
-                data_dir: &dir,
-                op_id: &p.op_id,
-                reviewed_intent_hash: &p.reviewed_intent_hash,
-                human_approved: p.human_approved,
-                policy: &policy,
-            };
-            val(ffi_runtime().block_on(execute_prepared_poidh_tx(&req)).map_err(map_err)?)
-        }
-        "poidh.list_ops" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(list_poidh_ops(&resolve_dir(p.data_dir)).map_err(map_err)?)
-        }
-        "poidh.reconcile_op" => {
-            let p = ffi_params!(params;
-                op_id: String, data_dir: Option<PathBuf>,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(reconcile_poidh_op(&dir, &p.op_id, &policy)).map_err(map_err)?)
-        }
-        "poidh.bounty_claims" => {
-            let p = ffi_params!(params;
-                url: String, #[serde(default)] offset: u64,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-            );
-            let id = PoidhCanonicalId::parse_link(&p.url).map_err(map_err)?;
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(query_bounty_claims_on_chain(&id, p.offset, &policy)).map_err(map_err)?)
-        }
-        "poidh.list_drafts" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(list_poidh_drafts(&resolve_dir(p.data_dir)).map_err(map_err)?)
-        }
-        "poidh.save_draft" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>, draft_id: Option<String>, network: PoidhNetwork,
-                is_open: bool, name: String, description: String, amount_wei: String,
-            );
-            val(save_poidh_draft(
-                &resolve_dir(p.data_dir),
-                p.draft_id.as_deref(),
-                p.network,
-                p.is_open,
-                &p.name,
-                &p.description,
-                &p.amount_wei,
-            )
-            .map_err(map_err)?)
-        }
-        "poidh.delete_draft" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, draft_id: String,);
-            val(delete_poidh_draft(&resolve_dir(p.data_dir), &p.draft_id).map_err(map_err)?)
-        }
-        "poidh.verify_bounty" => {
-            let p = ffi_params!(params;
-                url: String, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>, expected_issuer: Option<String>,
-                expected_amount_wei: Option<String>, expected_stage: Option<String>,
-            );
-            let id = PoidhCanonicalId::parse_link(&p.url).map_err(map_err)?;
-            let expected = PoidhExpectedSnapshot { issuer: p.expected_issuer, amount_wei: p.expected_amount_wei, stage: p.expected_stage };
-            let has_exp = expected.issuer.is_some() || expected.amount_wei.is_some() || expected.stage.is_some();
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(verify_bounty_on_chain(&id, has_exp.then_some(&expected), &policy)).map_err(map_err)?)
-        }
-        "poidh.pending_withdrawals" => {
-            let p = ffi_params!(params;
-                network: String, address: String, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let network = PoidhNetwork::parse_slug(&p.network).map_err(map_err)?;
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(query_pending_withdrawals(network, &p.address, &policy)).map_err(map_err)?)
-        }
-        "poidh.preflight_proof" => {
-            let p = ffi_params!(default params;
-                data_dir: Option<PathBuf>, file_path: Option<PathBuf>, export_path: Option<PathBuf>,
-                reviewed_sha256: Option<String>,
-                proof_url: Option<String>, #[serde(default)] private_terms: Vec<String>,
+                action: PoidhTxAction, #[serde(flatten)] net: PoidhNetParams,
+                #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<[String; 2]>,
             );
-            let dir = resolve_dir(p.data_dir);
-            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
-            let url_report = match p.proof_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(u) => Some(validate_proof_url(u).map_err(map_err)?),
-                None => None,
+            let policy = p.net.build_policy();
+            let corpus = parse_corpus_pairs(p.private_corpus);
+            let req = PoidhPrepareTxRequest {
+                data_dir: &dir, action: p.action, policy: &policy,
+                private_terms: &p.private_terms, private_corpus: &corpus,
             };
-            if p.export_path.is_some() && (p.file_path.is_none() || p.reviewed_sha256.is_none()) {
+            async_val(prepare_poidh_tx(&req), map_err)
+        }
+        "poidh.execute_tx" => {
+            let policy = net_policy()?;
+            let req = PoidhExecuteTxRequest {
+                data_dir: &dir, op_id: jp.req_raw("opId")?,
+                reviewed_intent_hash: jp.req_raw("reviewedIntentHash")?,
+                human_approved: jp.bool("humanApproved", false), policy: &policy,
+            };
+            async_val(execute_prepared_poidh_tx(&req), map_err)
+        }
+        "poidh.list_ops" => val(list_poidh_ops(&dir).map_err(map_err)?),
+        "poidh.reconcile_op" => {
+            let policy = net_policy()?;
+            async_val(reconcile_poidh_op(&dir, jp.req_raw("opId")?, &policy), map_err)
+        }
+        "poidh.bounty_claims" => {
+            let id = PoidhCanonicalId::parse_link(jp.req_raw("url")?).map_err(map_err)?;
+            let policy = net_policy()?;
+            async_val(query_bounty_claims_on_chain(&id, jp.u64("offset").unwrap_or(0), &policy), map_err)
+        }
+        "poidh.list_drafts" => val(list_poidh_drafts(&dir).map_err(map_err)?),
+        "poidh.save_draft" => {
+            let p = ffi_params!(params;
+                draft_id: Option<String>, network: PoidhNetwork, is_open: bool,
+                name: String, description: String, amount_wei: String,
+            );
+            let out = save_poidh_draft(
+                &dir, p.draft_id.as_deref(), p.network, p.is_open, &p.name, &p.description, &p.amount_wei,
+            )
+            .map_err(map_err)?;
+            val(out)
+        }
+        "poidh.delete_draft" => val(delete_poidh_draft(&dir, jp.req_raw("draftId")?).map_err(map_err)?),
+        "poidh.verify_bounty" => {
+            let id = PoidhCanonicalId::parse_link(jp.req_raw("url")?).map_err(map_err)?;
+            let expected = PoidhExpectedSnapshot {
+                issuer: jp.opt("expectedIssuer").map(str::to_string),
+                amount_wei: jp.opt("expectedAmountWei").map(str::to_string),
+                stage: jp.opt("expectedStage").map(str::to_string),
+            };
+            let has_exp = expected.issuer.is_some() || expected.amount_wei.is_some() || expected.stage.is_some();
+            let policy = net_policy()?;
+            async_val(verify_bounty_on_chain(&id, has_exp.then_some(&expected), &policy), map_err)
+        }
+        "poidh.pending_withdrawals" => {
+            let network = PoidhNetwork::parse_slug(jp.req_raw("network")?).map_err(map_err)?;
+            let policy = net_policy()?;
+            async_val(query_pending_withdrawals(network, jp.req_raw("address")?, &policy), map_err)
+        }
+        "poidh.preflight_proof" => {
+            let url_report = jp
+                .opt_trimmed("proofUrl")
+                .map(|u| validate_proof_url(u).map_err(map_err))
+                .transpose()?;
+            let file_path = jp.opt("filePath").map(PathBuf::from);
+            let export_path = jp.opt("exportPath").map(PathBuf::from);
+            let reviewed = jp.opt("reviewedSha256");
+            if export_path.is_some() && (file_path.is_none() || reviewed.is_none()) {
                 return Err(FfiError::invalid("Check the file before saving a proof copy."));
             }
-            let file_report = match p.file_path.as_deref() {
-                Some(fp) => Some(preflight_proof_file_with_review(
-                    &dir, fp, &p.private_terms, &corpus, p.export_path.as_deref(), p.reviewed_sha256.as_deref(),
-                ).map_err(map_err)?),
-                None => None,
-            };
+            let terms = jp.str_vec("privateTerms");
+            let corpus = jp.private_corpus();
+            let file_report = file_path
+                .as_deref()
+                .map(|fp| {
+                    preflight_proof_file_with_review(&dir, fp, &terms, &corpus, export_path.as_deref(), reviewed)
+                        .map_err(map_err)
+                })
+                .transpose()?;
             if url_report.is_none() && file_report.is_none() {
                 return Err(FfiError::invalid("Provide filePath and/or proofUrl."));
             }
             Ok(json!({ "urlReport": url_report, "fileReport": file_report, "uploaded": false }))
         }
         "poidh.fetch_feed" => {
-            let p = ffi_params!(default params;
-                query: Option<String>, network: Option<String>,
-                #[serde(default)] solo_only: bool, #[serde(default)] open_only: bool,
-                #[serde(default)] zero_claims_only: bool, sort: Option<String>,
-                limit: Option<usize>, cursor: Option<String>,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-            );
-            let network = match p.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(slug) => Some(PoidhNetwork::parse_slug(slug).map_err(map_err)?),
-                None => None,
-            };
-            let sort = match p.sort.as_deref().unwrap_or("newest") {
+            let network = jp
+                .opt_trimmed("network")
+                .map(|slug| PoidhNetwork::parse_slug(slug).map_err(map_err))
+                .transpose()?;
+            let sort = match jp.opt("sort").unwrap_or("newest") {
                 "highestReward" => PoidhFeedSort::HighestReward,
                 "zeroClaimsFirst" => PoidhFeedSort::ZeroClaimsFirst,
                 _ => PoidhFeedSort::Newest,
             };
             let filter = PoidhFeedFilter {
-                query: p.query,
-                network,
-                solo_only: p.solo_only,
-                open_only: p.open_only,
-                zero_claims_only: p.zero_claims_only,
-                sort,
-                limit: p.limit,
-                cursor: p.cursor,
+                query: jp.opt("query").map(str::to_string), network,
+                solo_only: jp.bool("soloOnly", false), open_only: jp.bool("openOnly", false),
+                zero_claims_only: jp.bool("zeroClaimsOnly", false), sort,
+                limit: jp.u64("limit").map(|n| n as usize), cursor: jp.opt("cursor").map(str::to_string),
                 base_url_override: None,
             };
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(fetch_poidh_bounties_feed(&filter, &policy)).map_err(map_err)?)
+            let policy = net_policy()?;
+            async_val(fetch_poidh_bounties_feed(&filter, &policy), map_err)
         }
         "poidh.fetch_detail" => {
-            let p = ffi_params!(params;
-                url: String, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let id = PoidhCanonicalId::parse_link(&p.url).map_err(map_err)?;
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let (detail, via_tor) = ffi_runtime().block_on(fetch_poidh_bounty_detail(&id, None, &policy)).map_err(map_err)?;
+            let id = PoidhCanonicalId::parse_link(jp.req_raw("url")?).map_err(map_err)?;
+            let policy = net_policy()?;
+            let (detail, via_tor) =
+                ffi_runtime().block_on(fetch_poidh_bounty_detail(&id, None, &policy)).map_err(map_err)?;
             Ok(json!({ "detail": detail, "verifiedViaTor": via_tor }))
         }
         "poidh.fetch_account" => {
-            let p = ffi_params!(params;
-                address: String, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let (account, via_tor) = ffi_runtime().block_on(fetch_poidh_account(&p.address, None, &policy)).map_err(map_err)?;
+            let policy = net_policy()?;
+            let (account, via_tor) =
+                ffi_runtime().block_on(fetch_poidh_account(jp.req_raw("address")?, None, &policy)).map_err(map_err)?;
             Ok(json!({ "account": account, "verifiedViaTor": via_tor }))
         }
         "poidh.fetch_media" => {
-            let p = ffi_params!(params;
-                uri: String, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(fetch_poidh_claim_media(&p.uri, &policy)).map_err(map_err)?)
+            let policy = net_policy()?;
+            async_val(fetch_poidh_claim_media(jp.req_raw("uri")?, &policy), map_err)
         }
         "poidh.eth_usd_price" => {
-            let p = ffi_params!(default params;
-                network: Option<String>, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let net = match p.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(slug) => PoidhNetwork::parse_slug(slug).map_err(map_err)?,
-                None => PoidhNetwork::Base,
-            };
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(query_eth_usd_price(net, &policy)).map_err(map_err)?)
+            let net_slug = jp
+                .opt_trimmed("network")
+                .map(|slug| PoidhNetwork::parse_slug(slug).map_err(map_err))
+                .transpose()?
+                .unwrap_or(PoidhNetwork::Base);
+            let policy = net_policy()?;
+            async_val(query_eth_usd_price(net_slug, &policy), map_err)
         }
-        "poidh.pinning_status" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(poidh_pinning_status(&resolve_dir(p.data_dir)))
-        }
+        "poidh.pinning_status" => val(poidh_pinning_status(&dir)),
         "poidh.pinning_save" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>, provider: PoidhPinningProvider,
-                jwt: Option<String>, kubo_url: Option<String>,
-            );
-            val(save_poidh_pinning_config(&resolve_dir(p.data_dir), p.provider, p.jwt.as_deref(), p.kubo_url.as_deref()).map_err(map_err)?)
+            let provider: PoidhPinningProvider = parse_params(jp.field("provider")?)?;
+            val(save_poidh_pinning_config(&dir, provider, jp.opt("jwt"), jp.opt("kuboUrl")).map_err(map_err)?)
         }
-        "poidh.pinning_clear" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>,);
-            val(clear_poidh_pinning_config(&resolve_dir(p.data_dir)).map_err(map_err)?)
-        }
+        "poidh.pinning_clear" => val(clear_poidh_pinning_config(&dir).map_err(map_err)?),
         "poidh.pin_proof" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>, file_path: PathBuf, reviewed_sha256: String,
-                claim_name: String, claim_description: String,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
-                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<[String; 2]>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
+            let policy = net_policy()?;
+            let file_path = PathBuf::from(jp.req_raw("filePath")?);
+            let terms = jp.str_vec("privateTerms");
+            let corpus = jp.private_corpus();
             let req = PoidhPinProofRequest {
-                data_dir: &dir,
-                file_path: &p.file_path,
-                reviewed_sha256: &p.reviewed_sha256,
-                claim_name: &p.claim_name,
-                claim_description: &p.claim_description,
-                policy: &policy,
-                private_terms: &p.private_terms,
-                private_corpus: &corpus,
+                data_dir: &dir, file_path: &file_path, reviewed_sha256: jp.req_raw("reviewedSha256")?,
+                claim_name: jp.req_raw("claimName")?, claim_description: jp.req_raw("claimDescription")?,
+                policy: &policy, private_terms: &terms, private_corpus: &corpus,
             };
-            val(ffi_runtime().block_on(pin_scrubbed_proof_for_claim(&req)).map_err(map_err)?)
+            async_val(pin_scrubbed_proof_for_claim(&req), map_err)
         }
-        "poidh.dismiss_op" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, op_id: String,);
-            val(dismiss_prepared_poidh_op(&resolve_dir(p.data_dir), &p.op_id).map_err(map_err)?)
-        }
+        "poidh.dismiss_op" => val(dismiss_prepared_poidh_op(&dir, jp.req_raw("opId")?).map_err(map_err)?),
         "poidh.shield_step1_transfer_tor" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>, to: String, amount_wei: String,
-                security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
-                tor_socks_proxy: Option<String>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let policy = build_policy(p.security_profile, p.offline_session_enforced, true, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(shield_step1_transfer_base_eth_tor(&dir, &p.to, &p.amount_wei, &policy)).map_err(map_err)?)
+            let mut net = parse_params::<PoidhNetParams>(params.clone())?;
+            net.prefer_tor = true;
+            let policy = net.build_policy();
+            async_val(
+                shield_step1_transfer_base_eth_tor(&dir, jp.req_raw("to")?, jp.req_raw("amountWei")?, &policy),
+                map_err,
+            )
         }
         "poidh.mcp_call" => {
             let p = ffi_params!(params;
-                name: String, #[serde(default)] arguments: Value, #[serde(default)] is_remote: bool,
-                caller_label: Option<String>,
-                data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>,
-                #[serde(default)] private_terms: Vec<String>, #[serde(default)] private_corpus: Vec<[String; 2]>,
+                #[serde(flatten)] common: McpCommonParams,
+                #[serde(default = "default_true")] prefer_tor: bool,
             );
-            let (profile, offline) = effective_science_policy(p.security_profile.unwrap_or(SecurityProfile::LocalOnly), p.offline_session_enforced);
-            cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, Some(profile), offline)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
-            let dir = resolve_dir(p.data_dir);
-            let tor_proxy = p.tor_socks_unix_path.filter(|s| !s.trim().is_empty())
-                .or_else(|| p.tor_socks_port.map(|port| format!("socks5h://127.0.0.1:{port}")));
-            let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
-            let policy_epoch = cloak_core::agent_home::PolicyEpochStore::open(&dir)
-                .current(chrono::Utc::now())
-                .ok()
-                .flatten()
-                .map(|s| s.policy_epoch)
-                .unwrap_or(0);
+            let (profile, offline) = p.common.resolve_strict_policy()?;
+            let (dir, tor_proxy) = (resolve_dir(p.common.data_dir.clone()), p.common.tor_proxy_url());
+            let corpus = parse_corpus_pairs(p.common.private_corpus);
             let ctx = PoidhMcpContext {
-                data_dir: &dir, is_remote: p.is_remote, security_profile: profile, offline,
+                data_dir: &dir, is_remote: p.common.is_remote, security_profile: profile, offline,
                 prefer_tor: p.prefer_tor, tor_socks_proxy: tor_proxy.as_deref(),
-                private_terms: &p.private_terms, private_corpus: &corpus,
-                app_name: p.caller_label.as_deref(),
-                policy_epoch,
+                private_terms: &p.common.private_terms, private_corpus: &corpus,
+                app_name: p.common.caller_label.as_deref(), policy_epoch: persisted_policy_epoch(&dir),
             };
-            ffi_runtime().block_on(dispatch_poidh_mcp_tool(&p.name, &p.arguments, &ctx))
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
+            ffi_runtime().block_on(dispatch_poidh_mcp_tool(&p.common.name, &p.common.arguments, &ctx)).map_err(mcp_err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported poidh op: {op}"))),
     }
@@ -3435,7 +3723,6 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
 
 fn dispatch_zama(op: &str, params: Value) -> FfiResult {
     use cloak_core::app_platform::{DomainMcpCallContext, OwnerOnlyJournal};
-    use cloak_core::approval_contract::ApprovalBindingV3;
     use cloak_core::zama::{
         ZamaAccessGrantRequest, ZamaApprovalIntent, ZamaExecuteRequest, ZamaJournal, ZamaNetwork,
         ZamaProposalStatus, ZamaTokenObserverPolicy, advance_unwrap_to_ready_to_finish,
@@ -3445,269 +3732,161 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
         prepare_zama_approval_review, reviewed_zama_deployment, update_zama_proposal_status,
     };
 
-    let resolve_dir = |dir: Option<PathBuf>| {
-        dir.filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(default_data_dir)
-    };
     let map_err = |e: cloak_core::zama::ZamaError| FfiError::new(e.code(), e.to_string());
+    let jp = JsonParams(&params);
+    let dir = jp.data_dir();
+    let now = Utc::now();
     match op {
         "zama.status" => {
-            let p = ffi_params!(default params;
-                data_dir: Option<PathBuf>,
-                network: Option<String>,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] has_user_relayer_api_key: bool,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let network = p
-                .network
-                .as_deref()
+            let net: ZamaNetParams = parse_params(params.clone())?;
+            let (dir, profile, offline) = net.resolve();
+            let network = jp
+                .opt("network")
                 .map(ZamaNetwork::parse)
                 .transpose()
                 .map_err(map_err)?
                 .unwrap_or(ZamaNetwork::Sepolia);
-            let (profile, offline) = effective_science_policy(
-                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-                p.offline_session_enforced,
-            );
             let egress = evaluate_zama_egress(
-                profile,
-                offline,
-                p.prefer_tor,
-                p.tor_socks_proxy.as_deref(),
-                network,
-                p.has_user_relayer_api_key,
+                profile, offline, net.tor.prefer_tor, net.tor.tor_socks_proxy.as_deref(),
+                network, net.has_user_relayer_api_key,
             );
-            let journal = load_zama_journal_read_only(&dir).map_err(map_err)?;
             Ok(json!({
-                "egress": egress,
-                "deployment": reviewed_zama_deployment(network),
-                "journal": journal,
+                "egress": egress, "deployment": reviewed_zama_deployment(network),
+                "journal": load_zama_journal_read_only(&dir).map_err(map_err)?,
                 "mainnetAudited": cloak_core::zama::ZAMA_MAINNET_AUDITED,
             }))
         }
         "zama.verify_wrapper_result" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                network: String,
-                underlying_token: String,
-                registry_is_valid: bool,
-                returned_wrapper: Option<String>,
-                observer_policy: Option<ZamaTokenObserverPolicy>,
+                network: String, underlying_token: String, registry_is_valid: bool,
+                returned_wrapper: Option<String>, observer_policy: Option<ZamaTokenObserverPolicy>,
             );
-            let dir = resolve_dir(p.data_dir);
             let network = ZamaNetwork::parse(&p.network).map_err(map_err)?;
             let (status, wrapper, observer, checked_at) = persist_verified_wrapper(
-                &dir,
-                network,
-                &p.underlying_token,
-                p.registry_is_valid,
-                p.returned_wrapper.as_deref(),
-                p.observer_policy,
-                Utc::now(),
+                &dir, network, &p.underlying_token, p.registry_is_valid,
+                p.returned_wrapper.as_deref(), p.observer_policy, now,
             )
             .map_err(map_err)?;
             Ok(json!({
-                "verificationStatus": status,
-                "wrapperAddress": wrapper,
-                "observerPolicy": observer,
-                "checkedAt": checked_at,
+                "verificationStatus": status, "wrapperAddress": wrapper,
+                "observerPolicy": observer, "checkedAt": checked_at,
             }))
         }
         "zama.mark_interrupted_reconcile" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>);
-            let dir = resolve_dir(p.data_dir);
             let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(&dir));
             let marked = journal
-                .mutate(|j| Ok(mark_interrupted_ops_for_reconcile(j, Utc::now())))
+                .mutate(|j| Ok(mark_interrupted_ops_for_reconcile(j, now)))
                 .map_err(|e| FfiError::new("zama_journal_error", e.to_string()))?;
             Ok(json!({ "markedCount": marked }))
         }
         "zama.advance_unwrap_ready" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                op_id: String,
-                burnt_amount_handle: String,
-            );
-            let dir = resolve_dir(p.data_dir);
-            val(advance_unwrap_to_ready_to_finish(&dir, &p.op_id, &p.burnt_amount_handle, Utc::now()).map_err(map_err)?)
+            let out = advance_unwrap_to_ready_to_finish(
+                &dir, jp.req_raw("opId")?, jp.req_raw("burntAmountHandle")?, now,
+            )
+            .map_err(map_err)?;
+            val(out)
         }
         "zama.complete_unwrap" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                op_id: String,
-                finalize_tx_hash: Option<String>,
-                #[serde(default)] already_finalized_onchain: bool,
-            );
-            let dir = resolve_dir(p.data_dir);
-            val(complete_unwrap_finalization(
-                &dir,
-                &p.op_id,
-                p.finalize_tx_hash.as_deref(),
-                p.already_finalized_onchain,
-                None,
-                Utc::now(),
+            let out = complete_unwrap_finalization(
+                &dir, jp.req_raw("opId")?, jp.opt("finalizeTxHash"),
+                jp.bool("alreadyFinalizedOnchain", false), None, now,
             )
-            .map_err(map_err)?)
+            .map_err(map_err)?;
+            val(out)
         }
         "zama.prepare_approval_review" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] has_user_relayer_api_key: bool,
-                intent: ZamaApprovalIntent,
-                source_proposal_id: Option<String>,
-                approving_principal_id: Uuid,
-                approving_device_id: String,
-                ttl_seconds: Option<i64>,
+                #[serde(flatten)] net: ZamaNetParams, intent: ZamaApprovalIntent,
+                source_proposal_id: Option<String>, approving_principal_id: Uuid,
+                approving_device_id: String, ttl_seconds: Option<i64>,
             );
-            let dir = resolve_dir(p.data_dir);
-            let (profile, offline) = effective_science_policy(
-                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-                p.offline_session_enforced,
-            );
-            val(prepare_zama_approval_review(
-                &dir,
-                profile,
-                offline,
-                p.prefer_tor,
-                p.tor_socks_proxy.as_deref(),
-                p.has_user_relayer_api_key,
-                &p.intent,
-                p.source_proposal_id.as_deref(),
-                p.approving_principal_id,
-                &p.approving_device_id,
-                p.ttl_seconds.unwrap_or(300),
-                Utc::now(),
+            let (dir, profile, offline) = p.net.resolve();
+            let out = prepare_zama_approval_review(
+                &dir, profile, offline, p.net.tor.prefer_tor, p.net.tor.tor_socks_proxy.as_deref(),
+                p.net.has_user_relayer_api_key, &p.intent, p.source_proposal_id.as_deref(),
+                p.approving_principal_id, &p.approving_device_id, p.ttl_seconds.unwrap_or(300), now,
             )
-            .map_err(map_err)?)
+            .map_err(map_err)?;
+            val(out)
         }
         "zama.execute_verified_action" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                #[serde(default = "default_true")] prefer_tor: bool,
-                tor_socks_proxy: Option<String>,
-                #[serde(default)] has_user_relayer_api_key: bool,
-                binding: ApprovalBindingV3,
-                intent: ZamaApprovalIntent,
-                asset_symbol: String,
-                underlying_token: Option<String>,
-                unwrap_request_id: Option<String>,
-                burnt_amount_handle: Option<String>,
-                existing_op_id: Option<String>,
-                source_proposal_id: Option<String>,
-                broadcast_tx_hash: String,
-                actual_cost_micro_usd: u64,
+                #[serde(flatten)] net: ZamaNetParams, #[serde(flatten)] req: ZamaExecuteRequest,
             );
-            let dir = resolve_dir(p.data_dir);
-            let (profile, offline) = effective_science_policy(
-                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-                p.offline_session_enforced,
-            );
-            let req = ZamaExecuteRequest {
-                binding: p.binding,
-                intent: p.intent,
-                asset_symbol: p.asset_symbol,
-                underlying_token: p.underlying_token,
-                unwrap_request_id: p.unwrap_request_id,
-                burnt_amount_handle: p.burnt_amount_handle,
-                existing_op_id: p.existing_op_id,
-                source_proposal_id: p.source_proposal_id,
-                broadcast_tx_hash: p.broadcast_tx_hash,
-                actual_cost_micro_usd: p.actual_cost_micro_usd,
-            };
-            val(execute_verified_zama_action(
-                &dir,
-                profile,
-                offline,
-                p.prefer_tor,
-                p.tor_socks_proxy.as_deref(),
-                p.has_user_relayer_api_key,
-                req,
-                Utc::now(),
+            let (dir, profile, offline) = p.net.resolve();
+            let out = execute_verified_zama_action(
+                &dir, profile, offline, p.net.tor.prefer_tor, p.net.tor.tor_socks_proxy.as_deref(),
+                p.net.has_user_relayer_api_key, p.req, now,
             )
-            .map_err(map_err)?)
+            .map_err(map_err)?;
+            val(out)
         }
         "zama.update_proposal_status" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                proposal_id: String,
-                status: ZamaProposalStatus,
-            );
-            let dir = resolve_dir(p.data_dir);
-            val(update_zama_proposal_status(&dir, &p.proposal_id, p.status).map_err(map_err)?)
+            let status: ZamaProposalStatus = parse_params(jp.field("status")?)?;
+            val(update_zama_proposal_status(&dir, jp.req_raw("proposalId")?, status).map_err(map_err)?)
         }
         "zama.manage_access_grant" => {
-            let p = ffi_params!(params;
-                data_dir: Option<PathBuf>,
-                action: String,
-                network: Option<String>,
-                target_address: Option<String>,
-                wrapper_address: Option<String>,
-                label: Option<String>,
-                grant_id: Option<String>,
-                expires_at_unix: Option<i64>,
-                #[serde(default)] allow_wildcard: bool,
-                #[serde(default)] allow_unbounded_expiry: bool,
-                broadcast_tx_hash: Option<String>,
-            );
-            let dir = resolve_dir(p.data_dir);
-            let req = ZamaAccessGrantRequest {
-                action: p.action,
-                network: p.network,
-                target_address: p.target_address,
-                wrapper_address: p.wrapper_address,
-                label: p.label,
-                grant_id: p.grant_id,
-                expires_at_unix: p.expires_at_unix,
-                allow_wildcard: p.allow_wildcard,
-                allow_unbounded_expiry: p.allow_unbounded_expiry,
-                broadcast_tx_hash: p.broadcast_tx_hash,
-            };
-            manage_zama_access_grant(&dir, req, Utc::now()).map_err(map_err)
+            let req: ZamaAccessGrantRequest = parse_params(params)?;
+            manage_zama_access_grant(&dir, req, now).map_err(map_err)
         }
         "zama.mcp_call" => {
-            let p = ffi_params!(params;
-                name: String,
-                #[serde(default)] arguments: Value,
-                #[serde(default)] is_remote: bool,
-                caller_label: Option<String>,
-                data_dir: Option<PathBuf>,
-                security_profile: Option<SecurityProfile>,
-                #[serde(default)] offline_session_enforced: bool,
-                tor_socks_port: Option<u16>,
-                tor_socks_unix_path: Option<String>,
-                #[serde(default)] private_corpus: Vec<[String; 2]>,
-            );
-            let (profile, offline) = effective_science_policy(
-                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
-                p.offline_session_enforced,
-            );
-            cloak_core::validate_remote_domain_mcp_call(&p.name, p.is_remote, Some(profile), offline)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
+            let p: McpCommonParams = parse_params(params)?;
+            let (profile, offline) = p.resolve_strict_policy()?;
             let dir = resolve_dir(p.data_dir);
             let ctx = DomainMcpCallContext {
-                caller_label: p.caller_label,
-                is_remote: p.is_remote,
-                security_profile: Some(profile),
-                offline_session_enforced: offline,
-                require_tor: None,
-                tor_socks_port: p.tor_socks_port,
-                tor_socks_unix_path: p.tor_socks_unix_path,
-                private_terms: Vec::new(),
-                private_corpus: p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect(),
+                caller_label: p.caller_label, is_remote: p.is_remote, security_profile: Some(profile),
+                offline_session_enforced: offline, require_tor: None, tor_socks_port: p.tor_socks_port,
+                tor_socks_unix_path: p.tor_socks_unix_path, private_terms: Vec::new(),
+                private_corpus: parse_corpus_pairs(p.private_corpus),
             };
-            dispatch_zama_mcp_tool(&dir, &p.name, &p.arguments, &ctx)
-                .map_err(|(_st, code, msg)| FfiError::new(code, msg))
+            dispatch_zama_mcp_tool(&dir, &p.name, &p.arguments, &ctx).map_err(mcp_err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported zama op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_colony_crypto(op: &str, params: Value) -> FfiResult {
+    use cloak_core::colony_crypto as cc;
+    let map_err = |e: cc::ColonyCryptoError| FfiError::new(e.code(), e.to_string());
+    match op {
+        "colony_crypto.generate_key" => val(cc::generate_worker_key()),
+        "colony_crypto.address_from_key" => {
+            let p = ffi_params!(params; private_key_hex: String);
+            Ok(json!({ "address": cc::address_from_private_key(&p.private_key_hex).map_err(map_err)? }))
+        }
+        "colony_crypto.keccak256" => {
+            let p = ffi_params!(params; data_base64: String);
+            let bytes = b64_decode(&p.data_base64)?;
+            Ok(json!({ "hashHex": cc::keccak256_hex(&bytes) }))
+        }
+        "colony_crypto.personal_sign" => {
+            let p = ffi_params!(params; private_key_hex: String, message: Option<String>, digest_hex: Option<String>);
+            let sig = match (p.message, p.digest_hex) {
+                (Some(msg), None) => cc::personal_sign_utf8(&p.private_key_hex, &msg).map_err(map_err)?,
+                (None, Some(dig)) => cc::personal_sign_digest_hex(&p.private_key_hex, &dig).map_err(map_err)?,
+                _ => return Err(FfiError::invalid("provide exactly one of message or digestHex")),
+            };
+            Ok(json!({ "signatureHex": sig }))
+        }
+        "colony_crypto.verify_buyer_binding" => {
+            let p = ffi_params!(params;
+                workers: Vec<String>, channel_hex: String, exp: u64,
+                ciphertext_base64: String, sig_hex: String, claimed_buyer: String
+            );
+            let ct = b64_decode(&p.ciphertext_base64)?;
+            val(cc::verify_buyer_binding(&p.workers, &p.channel_hex, p.exp, &ct, &p.sig_hex, &p.claimed_buyer))
+        }
+        "colony_crypto.verify_spending_auth" => {
+            let req: cc::SpendingAuthVerifyRequest = serde_json::from_value(params)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cc::verify_spending_auth(&req).map_err(map_err)?)
+        }
+        "colony_crypto.sign_payout_auth" => {
+            let req: cc::PayoutAuthSignRequest = serde_json::from_value(params)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cc::sign_payout_authorization(&req).map_err(map_err)?)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported colony_crypto op: {op}"))),
     }
 }

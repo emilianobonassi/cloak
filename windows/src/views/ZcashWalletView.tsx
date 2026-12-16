@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, Droplet, Eye, EyeOff, KeyRound, Send, Trash2 } from "lucide-react";
 import { Disclosure, ExternalBrowserConfirmModal, Modal, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
@@ -8,7 +8,7 @@ import { ForgetWalletModal, SeedBackupBlock, TransportStatusBanners, WalletEmpty
 import { formatInt, shortMiddle } from "../lib/format";
 import { cloakIpc, plural } from "../lib/ipc";
 import { rpc } from "../lib/rpc";
-import { useGuardedAsync, useKeyedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
+import { useActiveScope, useGuardedAsync, useKeyedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { humanizeSlug } from "../lib/uiHelpers";
 import type { TransportMode } from "../types/shieldedWallet";
 
@@ -76,17 +76,7 @@ export function ZcashWalletView({ onOpenPrivateCloud, onStartTor, onOpenGeneral,
   const [review, setReview] = useState<ZcashPreparedPaymentDto | null>(null), [endpointDraft, setEndpointDraft] = useState(""), [revealedSeed, setRevealedSeed] = useState<string | null>(null);
   const [showAllPending, setShowAllPending] = useState(false);
   const op = useKeyedAsync(), statusSeq = useSeqGuard(), copiedSensitiveRef = useRef(false);
-  const active = useRef(false);
-  const onAnnounce = useCallback((message: string) => {
-    if (active.current) announce(message);
-  }, [announce]);
-  useLayoutEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-      statusSeq.invalidate();
-    };
-  }, [statusSeq]);
+  const { active, onAnnounce } = useActiveScope(announce, statusSeq);
   const clearSensitiveClipboard = useCallback(() => {
     if (copiedSensitiveRef.current) { copiedSensitiveRef.current = false; void cloakIpc.clearClipboard().catch(() => {}); }
   }, []);

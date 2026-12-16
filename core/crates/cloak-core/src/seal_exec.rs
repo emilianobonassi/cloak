@@ -637,14 +637,7 @@ fn write_ephemeral_secret(
     content: &[u8],
 ) -> Result<TempFileGuard, SealError> {
     let path = dir.join(format!(".cloak-seal-{prefix}-{}", uuid::Uuid::new_v4()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(&path).map_err(|e| {
+    let mut f = crate::storage::create_new_owner_only_file(&path).map_err(|e| {
         SealError::new(
             "seal_io_error",
             format!("Cannot create ephemeral file: {e}"),

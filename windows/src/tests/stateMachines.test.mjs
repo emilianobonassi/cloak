@@ -176,7 +176,7 @@ test("createDraftMap notifies subscribers reactively, preserves empty-text route
 });
 
 test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and validates finite holdout numeric bounds", () => {
-  const src = readSrc("../views/LocalWorkView.tsx");
+  const src = readSrc("../components/TaskmarketWorkbench.tsx");
   const toolBlock = src.slice(src.indexOf("const toolChoiceKey"), src.indexOf("const safeHttpsUrl"));
   const { toolChoiceKey, findToolByChoice } = new Function(
     `${stripBlock(toolBlock)}\nreturn { toolChoiceKey, findToolByChoice };`,
@@ -242,8 +242,22 @@ test("Windows audit hardening regressions stay enforced across CSS, installer, P
   const ps1 = readSrc("../../scripts/verify-funds-live.ps1");
   assert.match(ps1, /`\$0\.01.*`\$5\.00/);
 
-  const modelsView = readSrc("../views/LocalModelsView.tsx");
-  assert.match(modelsView, /\["checking",\s*"starting",\s*"downloading",\s*"verifying",\s*"stopping"\]/);
+  const swarmHub = readSrc("../components/ModelSwarmHub.tsx");
+  assert.match(swarmHub, /\["checking",\s*"starting",\s*"downloading",\s*"verifying",\s*"stopping",\s*"seeding"\]/);
+  // State-machine regressions: refreshStatus must NOT depend on runBrowse/flt (no IPC spam per keystroke),
+  // Pirate Face & policy & dedupe & inspect must use sequence guards, and progress must clamp 0..100.
+  assert.match(swarmHub, /pfLookupSeq\s*=\s*useSeqGuard\(\)/);
+  assert.match(swarmHub, /policySeq\s*=\s*useSeqGuard\(\)/);
+  assert.match(swarmHub, /dedupeSeq\s*=\s*useSeqGuard\(\)/);
+  assert.match(swarmHub, /const clampPct\s*=/);
+  assert.match(swarmHub, /const cleanLicense\s*=/);
+  assert.doesNotMatch(swarmHub, /\}, \[statusSeq, runBrowse\]\);/);
+
+  const swarmClientSrc = readSrc("../lib/swarmClient.ts");
+  assert.match(swarmClientSrc, /export function hardwareFitVerdict/);
+  assert.match(swarmClientSrc, /export function recommendedQuantId/);
+  assert.match(swarmClientSrc, /export function formatSpeedBps/);
+  assert.match(swarmClientSrc, /export function isPreviewableTextPath/);
 
   const updates = readSrc("../components/WindowsUpdates.tsx");
   assert.match(updates, /offlineSessionEnforced/);

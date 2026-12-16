@@ -138,6 +138,11 @@ impl Parity070State {
             DoorRoute::DeepInfra => ("DeepInfra direct account", Some("Direct serving host (no gateway)".into()), false),
             DoorRoute::AkashMl => ("AkashML direct account", Some("Transient with up to 30-day error-log exception".into()), false),
             DoorRoute::Malibu => ("Malibu API key (1M free tokens/day)", Some("Apple Silicon pool; hosts see plaintext, no compute integrity proofs".into()), false),
+            DoorRoute::Antseed => (
+                "Antseed Base USDC buyer deposit",
+                Some("Local P2P buyer (127.0.0.1:8377); serving peers read prompt plaintext".into()),
+                false,
+            ),
             DoorRoute::Chutes => ("Chutes (SN64) account", Some(cloak_door::CHUTES_STANDARD_HTTPS_WARNING.into()), false),
             DoorRoute::OrbioIncognito => ("Orbio account (Incognito)", Some("Attested E2EE private text · local spend cap".into()), false),
             DoorRoute::OrbioGateway => ("Orbio account (Standard Cloud)", Some("Standard cloud gateway · plaintext visible to gateway & host".into()), false),
@@ -314,6 +319,15 @@ impl ContextBackend for TauriContextBackend {
         let cfg = self.door_state.config();
         cfg.security_profile().enforces_tor_and_cover() || cfg.firewall_snapshot.token_tor
     }
+    fn dispatch_swarm_mcp_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        ctx: &cloak_core::DomainMcpCallContext,
+    ) -> Result<serde_json::Value, (u16, &'static str, String)> {
+        let home = cloak_core::user_home_dir().unwrap_or_else(|| self.parity.data_dir.clone());
+        cloak_model_share::mcp::dispatch_swarm_mcp_tool(&self.parity.data_dir, &home, name, args, ctx)
+    }
 }
 
 // Pillar 1 Commands: Surplus Intelligence (`@AskSurplus`)
@@ -373,14 +387,20 @@ pub async fn surplus_permit2_approve(
 ) -> Result<String, AppError> {
     let rt = &*runtime;
     let _lock = rt.surplus_gate.lock().await;
-    let cfg = rt.door_state.config();
-    crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
-    if amount_micro_usd > 0 {
-        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
-    }
-    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
+    let check_posture = || -> Result<(String, Zeroizing<String>), AppError> {
+        let cfg = rt.door_state.config();
+        crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
+        if amount_micro_usd > 0 {
+            crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
+        }
+        cloak_core::validate_permit2_approval_cap(
+            amount_micro_usd,
+            cfg.surplus_uncertain_payment.is_some(),
+        )
         .map_err(input_err)?;
-    let (expected_addr, _) = surplus_wallet_addr_and_key(rt)?;
+        surplus_wallet_addr_and_key(rt)
+    };
+    let (expected_addr, _) = check_posture()?;
     let prompt = if amount_micro_usd == 0 {
         "Confirm it's you to revoke your Surplus Permit2 allowance on Base.".to_string()
     } else {
@@ -395,14 +415,7 @@ pub async fn surplus_permit2_approve(
         "Owner verification was canceled, so the Surplus Permit2 transaction was not sent.",
     )
     .await?;
-    let cfg = rt.door_state.config();
-    crate::funds::ensure_token_wallet(&cfg, rt.vm_sender().is_some())?;
-    if amount_micro_usd > 0 {
-        crate::funds::ensure_spend_networks(&cfg, &[PaymentNetworkId::Base])?;
-    }
-    cloak_core::validate_permit2_approval_cap(amount_micro_usd, cfg.surplus_uncertain_payment.is_some())
-        .map_err(input_err)?;
-    let (current_addr, key) = surplus_wallet_addr_and_key(rt)?;
+    let (current_addr, key) = check_posture()?;
     if !current_addr.eq_ignore_ascii_case(&expected_addr) {
         return Err(AppError::InvalidInput(
             "Surplus wallet changed during verification. Review again.".into(),

@@ -4,10 +4,205 @@ use serde_json::json;
 fn tacit_review_tool_is_advertised_in_local_capabilities() {
     let caps = cloak_door::context_api::capabilities_json();
     let tools = caps["mcpTools"].as_array().unwrap();
-    let has_tacit = tools.iter().any(|v| v == &json!("cloak_tacit_review"));
-    assert!(has_tacit, "local capabilities must advertise cloak_tacit_review");
+    for name in [
+        "cloak_tacit_review",
+        "cloak_tacit_registry",
+        "cloak_starfish_verify_archive",
+    ] {
+        let present = tools.iter().any(|v| v == &json!(name));
+        assert!(present, "local capabilities must advertise {name}");
+        assert!(
+            !cloak_core::is_remote_mcp_safe_tool(name),
+            "Remote MCP Bridge must never expose {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tacit_mcp_tools_enforce_scope_remote_lease_and_actionable_errors() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::body::to_bytes;
+    use cloak_core::{
+        AiProfileCategory, AiProfileEntry, ContextPermissionScope, PermissionCheckOutcome,
+        ProjectProfile, SecurityProfile,
+    };
+    use cloak_door::context_api::{
+        ContextBackend, ContextDraftRequest, ContextDraftResult, ContextMemorySnapshot,
+        ContextPermissionDecision, ContextSearchHit, handle_mcp_jsonrpc, handle_mcp_jsonrpc_scoped,
+    };
+    use cloak_door::error::DoorFailure;
+    use cloak_door::server::BoxFuture;
+    use serde_json::Value;
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    struct TacitTestBackend {
+        dir: PathBuf,
+        allow: bool,
+    }
+
+    impl ContextBackend for TacitTestBackend {
+        fn check_permission(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: ContextPermissionScope,
+        ) -> PermissionCheckOutcome {
+            PermissionCheckOutcome::NeedsPrompt
+        }
+        fn prompt_user<'a>(
+            &'a self,
+            _: Uuid,
+            _: &'a str,
+            _: ContextPermissionScope,
+            _: &'a str,
+        ) -> BoxFuture<'a, ContextPermissionDecision> {
+            let allow = self.allow;
+            Box::pin(async move {
+                ContextPermissionDecision {
+                    allowed: allow,
+                    duration: None,
+                    allowed_profile_categories: vec![],
+                }
+            })
+        }
+        fn record_grant_and_consume(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: ContextPermissionScope,
+            _: &ContextPermissionDecision,
+        ) -> Result<Vec<AiProfileCategory>, String> {
+            Ok(vec![])
+        }
+        fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+        fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> {
+            vec![]
+        }
+        fn read_memory(&self) -> ContextMemorySnapshot {
+            ContextMemorySnapshot {
+                user_md: String::new(),
+                memory_md: String::new(),
+            }
+        }
+        fn read_projects(&self) -> Vec<ProjectProfile> {
+            vec![]
+        }
+        fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> {
+            vec![]
+        }
+        fn write_draft(
+            &self,
+            _: Uuid,
+            _: &str,
+            request: &ContextDraftRequest,
+            _: Option<&str>,
+        ) -> Result<ContextDraftResult, DoorFailure> {
+            Ok(ContextDraftResult {
+                destination: "inbox".into(),
+                title: request.title.clone(),
+                path: None,
+                inbox_item_id: Some(Uuid::nil()),
+            })
+        }
+        fn taskmarket_data_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+        fn taskmarket_runtime_context(
+            &self,
+        ) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+            Some((SecurityProfile::LocalOnly, None, None))
+        }
+        fn offline_session_enforced(&self) -> bool {
+            true
+        }
+    }
+
+    async fn call_mcp(b: &Arc<dyn ContextBackend>, body: Value, allow: Option<&[String]>) -> Value {
+        let resp = match allow {
+            Some(a) => {
+                handle_mcp_jsonrpc_scoped(
+                    b,
+                    Uuid::nil(),
+                    "agent",
+                    body.to_string().as_bytes(),
+                    Some(a),
+                    false,
+                )
+                .await
+                .0
+            }
+            None => handle_mcp_jsonrpc(b, Uuid::nil(), "agent", body.to_string().as_bytes()).await,
+        };
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1_048_576).await.unwrap()).unwrap()
+    }
+
+    let tmp = tempdir().unwrap();
+    let allow_b: Arc<dyn ContextBackend> = Arc::new(TacitTestBackend {
+        dir: tmp.path().to_path_buf(),
+        allow: true,
+    });
+    let deny_b: Arc<dyn ContextBackend> = Arc::new(TacitTestBackend {
+        dir: tmp.path().to_path_buf(),
+        allow: false,
+    });
+
+    // 1. Scoped remote lease cannot invoke any Tacit/STARFISH tool
+    let scoped = vec![
+        "cloak_tacit_registry".to_string(),
+        "cloak_starfish_verify_archive".to_string(),
+    ];
+    let blocked = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cloak_tacit_registry","arguments":{}}}),
+        Some(&scoped),
+    )
+    .await;
+    assert!(blocked.get("error").is_some());
+
+    // 2. Permission denial blocks cloak_tacit_registry
+    let denied = call_mcp(
+        &deny_b,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cloak_tacit_registry","arguments":{}}}),
+        None,
+    )
+    .await;
+    assert!(denied.get("error").is_some());
+
+    // 3. Allowed cloak_tacit_registry returns 14 contracts and structured actionGraph
+    let reg = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cloak_tacit_registry","arguments":{}}}),
+        None,
+    )
+    .await;
+    let reg_text = reg["result"]["content"][0]["text"].as_str().unwrap();
+    let reg_json: Value = serde_json::from_str(reg_text).unwrap();
+    assert_eq!(reg_json["contracts"].as_array().unwrap().len(), 14);
+    assert_eq!(reg_json["actionGraph"].as_array().unwrap().len(), 5);
+
+    // 4. Case-insensitive cloak_tacit_review accepts lowercase "starfish" and "pq"
+    let review = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cloak_tacit_review","arguments":{"path":"starfish"}}}),
+        None,
+    )
+    .await;
+    assert!(review.get("result").is_some());
+
+    // 5. cloak_starfish_verify_archive returns actionable error on invalid archive
+    let bad = call_mcp(
+        &allow_b,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cloak_starfish_verify_archive","arguments":{"rawJson":"{}"}}}),
+        None,
+    )
+    .await;
     assert!(
-        !cloak_core::is_remote_mcp_safe_tool("cloak_tacit_review"),
-        "Remote MCP Bridge must never expose cloak_tacit_review"
+        bad["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("do not retry an uncertain move")
     );
 }

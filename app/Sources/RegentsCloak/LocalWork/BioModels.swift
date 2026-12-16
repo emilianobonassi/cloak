@@ -79,10 +79,13 @@ struct ContractManifestEntryDTO: Codable, Sendable, Identifiable {
 struct ScienceOperationDTO: Codable, Sendable, Identifiable {
     var id: String { opId }
     let opId: String
+    let kind: String?
     let phase: String
+    let privacyProfile: String?
     let payloadSha256: String
     let summary: String
     let exactEffect: String
+    let proposedBy: String?
 }
 
 struct OpenLabsPostDraftDTO: Codable, Sendable, Identifiable {

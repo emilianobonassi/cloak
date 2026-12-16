@@ -121,4 +121,217 @@ struct YukonBreakUITests {
         #expect(updated.medianMs == 42.5)
         #expect(updated.spreadMs?.min == 42.5 && updated.spreadMs?.max == 42.5)
     }
+
+    @MainActor
+    @Test("Action-graph readiness, approval expiry schedule, pickingFolder guard, and Break-UI fixture preservation")
+    func actionGraphAndStateMachineRegressionChecks() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expDate = now.addingTimeInterval(180)
+        let trackID = UUID()
+        let track: YukonTrack = try Self.decode([
+            "id": trackID.uuidString, "name": "regents/kernel", "status": "open",
+            "title": "Kernel Bench", "requirements": "Apple Silicon", "measure": "Lower wins",
+            "evalKey": "11111111-1111-4111-8111-111111111111:scalar:-",
+            "closesAt": "2028-01-01T00:00:00Z", "crypto": false, "linuxRequired": false,
+            "canInspect": true, "editablePaths": ["solution-arm/lib.rs"],
+            "maxSubmissionBytes": 1000, "summaryLines": [], "ruleLines": [],
+        ])
+        let oversizedCand: YukonCandidate = try Self.decode([
+            "date": now.timeIntervalSinceReferenceDate,
+            "files": [[
+                "id": "solution-arm/lib.rs",
+                "digest": String(repeating: "a", count: 64),
+                "bytes": 2500,
+                "binary": false,
+                "executable": false,
+            ]],
+            "manifest": YukonCandidate.supportedManifest, "folder": "solution-arm",
+            "preflightFindings": [] as [[String: Any]], "manifestVerified": true,
+        ])
+        let approvedOp: YukonSubmissionOpDTO = try Self.decode([
+            "opId": UUID().uuidString, "createdAt": "2026-12-15T00:00:00Z", "updatedAt": "2026-12-15T00:00:00Z",
+            "phase": "approved", "proposedBy": "Owner", "trackId": trackID.uuidString,
+            "trackName": track.name, "trackTitle": track.title, "scopeLabel": "solution-arm",
+            "manifestVerified": true, "totalBytes": 256, "files": [] as [[String: Any]],
+            "model": "claude-sonnet-4", "harness": "claude", "publicNote": "",
+            "candidateSha256": "sha256:" + String(repeating: "c", count: 64),
+            "approval": ["expiresAtRfc3339": expDate.ISO8601Format()],
+            "dispatchCount": 0, "nativeCliSubmitEnabled": false,
+        ])
+
+        // 1. Action graph reports exact blockers: Offline Session, over upload budget, Incognito setup, and expired approval.
+        var ctx = YukonActionGraph.Context()
+        ctx.online = false
+        ctx.blockedMessage = "Offline Session is on."
+        ctx.hasCatalog = true
+        ctx.selectedTrack = track
+        ctx.selectedInCatalog = true
+        ctx.canPreflightInspect = true
+        ctx.currentCandidate = oversizedCand
+        ctx.stagedOps = [approvedOp]
+        ctx.gatewayOpen = false
+        ctx.spendCapSet = false
+        ctx.now = expDate.addingTimeInterval(5)
+        let steps = YukonActionGraph.evaluate(ctx)
+        #expect(steps.first { $0.id == "access" }?.state == .blocked)
+        #expect(steps.first { $0.id == "preflight" }?.detail.contains("1,500") == true)
+        #expect(steps.first { $0.id == "agent" }?.ctaTarget == .openConnectedApps)
+        #expect(steps.first { $0.id == "ops" }?.title == "Expired local approval")
+
+        // 2. Schedule dates include approval expiry; refresh warns when !selectedInCatalog; Break-UI keeps fixtures.
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-sm-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = YukonStore(directory: tmp, now: { now })
+        let receipt: YukonReceipt = try Self.decode([
+            "id": UUID().uuidString, "benchmarkId": trackID.uuidString, "solver": "alice", "decision": "Accepted", "details": [],
+        ])
+        store.applyBreakUIFixture(
+            cache: YukonCacheFile(tracks: [track], catalogDate: now, selected: track),
+            notice: nil, retryAfter: nil, cacheNeedsSave: false,
+            stagedOps: [approvedOp], unsavedReceipt: receipt
+        )
+        #expect(store.scheduleDates(at: now).contains(where: { abs($0.timeIntervalSince(expDate)) < 2 }))
+        #expect(store.unsavedReceipt?.id == receipt.id)
+        await store.refreshOps(for: trackID)
+        #expect(store.stagedOps.count == 1)
+
+        let store2 = YukonStore(directory: tmp, now: { now })
+        store2.select(track)
+        store2.refresh(results: true)
+        #expect(store2.notice?.contains("current catalog") == true)
+    }
+
+    @MainActor
+    @Test("P1-2: deleteExperiment and cleared notes resist overlapping refreshOps resurrection")
+    func sharedLedgerDeleteAndClearedNoteResistOverlappingRefresh() async throws {
+        actor LedgerGate {
+            private var release: CheckedContinuation<Void, Never>?
+            private var arrived: CheckedContinuation<Void, Never>?
+            private var hit = false
+            private var released = false
+            var listCalls = 0
+            var deleteCalls = 0
+            var upsertNotes: [String] = []
+            var staleIDs: (UUID, UUID)?
+
+            func setStaleIDs(_ deletedID: UUID, _ clearedNoteID: UUID) { staleIDs = (deletedID, clearedNoteID) }
+            func getStaleIDs() -> (UUID, UUID)? { staleIDs }
+            func recordDelete() { deleteCalls += 1 }
+            func recordUpsert(_ data: Data) {
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let payload = obj["payload"] as? [String: Any],
+                   let note = payload["notes"] as? String {
+                    upsertNotes.append(note)
+                }
+            }
+            func onLedgerList() async -> Int {
+                listCalls += 1
+                if listCalls == 1 {
+                    hit = true
+                    arrived?.resume()
+                    arrived = nil
+                    if !released {
+                        await withCheckedContinuation { release = $0 }
+                    }
+                }
+                return listCalls
+            }
+            func waitFirstListArrived() async {
+                if hit { return }
+                await withCheckedContinuation { arrived = $0 }
+            }
+            func releaseFirstList() {
+                released = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "yukon-p12-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let trackID = UUID()
+        let track: YukonTrack = try Self.decode([
+            "id": trackID.uuidString, "name": "regents/ledger-race", "status": "open",
+            "title": "Ledger Race Bench", "requirements": "Apple Silicon", "measure": "Lower wins",
+            "evalKey": "11111111-1111-4111-8111-111111111111:scalar:-",
+            "closesAt": "2028-01-01T00:00:00Z", "crypto": false, "linuxRequired": false,
+            "canInspect": true, "summaryLines": [], "ruleLines": [],
+        ])
+        let gate = LedgerGate()
+        let agentEntryID = UUID()
+        let serverClearedID = UUID()
+        let trackStr = trackID.uuidString.lowercased()
+        let store = YukonStore(directory: tmp, invokeOps: { action, data in
+            func makeEntry(_ id: UUID, hyp: String, note: String, by: String? = nil) -> String {
+                let rec = by.map { ",\"recordedBy\":\"\($0)\"" } ?? ""
+                return """
+                {"id":"\(id.uuidString.lowercased())","trackId":"\(trackStr)","createdAt":"2026-12-15T10:00:00Z",\
+                "lens":"profiler","hypothesis":"\(hyp)","targetFile":"","trialsMs":[],"status":"running","notes":"\(note)"\(rec)}
+                """
+            }
+            switch action {
+            case "list": return Data(#"{"ops":[]}"#.utf8)
+            case "ledger_delete":
+                await gate.recordDelete()
+                return Data(#"{"deleted":true}"#.utf8)
+            case "ledger_upsert":
+                await gate.recordUpsert(data)
+                return Data(#"{"entry":\#(makeEntry(serverClearedID, hyp: "ok", note: ""))}"#.utf8)
+            case "ledger_list":
+                let n = await gate.onLedgerList()
+                let (delID, clrID) = await gate.getStaleIDs() ?? (serverClearedID, serverClearedID)
+                let body: String
+                if n == 1 {
+                    body = """
+                    {"entries":[\(makeEntry(delID, hyp: "Will delete while refreshing", note: "old")),\
+                    \(makeEntry(clrID, hyp: "Will clear note while refreshing", note: "Keep then clear"))]}
+                    """
+                } else {
+                    body = """
+                    {"entries":[\(makeEntry(delID, hyp: "Will delete while refreshing", note: "old")),\
+                    \(makeEntry(clrID, hyp: "Will clear note while refreshing", note: "")),\
+                    \(makeEntry(serverClearedID, hyp: "Server cleared", note: "")),\
+                    \(makeEntry(agentEntryID, hyp: "From MCP", note: "", by: "Claude Code"))]}
+                    """
+                }
+                return Data(body.utf8)
+            default: return Data("{}".utf8)
+            }
+        })
+        store.select(track)
+
+        let seededExp = try #require(store.addExperiment(lens: .profiler, hypothesis: "Will delete while refreshing"))
+        let noteExp = try #require(store.addExperiment(lens: .systems, hypothesis: "Will clear note while refreshing"))
+        store.updateExperimentNotes("Keep then clear", for: noteExp.id)
+        await gate.setStaleIDs(seededExp.id, noteExp.id)
+
+        // Start overlapping refreshOps BEFORE local mutations, pause inside ledger_list:
+        let overlapping = Task { @MainActor in await store.refreshOps(for: trackID) }
+        await gate.waitFirstListArrived()
+
+        // Mutate locally while stale ledger_list (returning seededExp + noteExp="Keep then clear") is in flight:
+        store.deleteExperiment(seededExp.id)
+        store.updateExperimentNotes("", for: noteExp.id)
+        await gate.releaseFirstList()
+        await overlapping.value
+
+        // Stale ledger_list MUST be dropped: seededExp stays deleted and noteExp keeps its cleared note "".
+        #expect(!store.trackState.experiments.contains(where: { $0.id == seededExp.id }))
+        #expect(store.trackState.experiments.first(where: { $0.id == noteExp.id })?.notes == "")
+
+        // Fresh refreshOps after local writes drain: seededExp STILL excluded (tombstone), agentEntryID merged!
+        await store.refreshOps(for: trackID)
+        #expect(!store.trackState.experiments.contains(where: { $0.id == seededExp.id }))
+        #expect(store.trackState.experiments.contains(where: { $0.id == agentEntryID }))
+        // Verify server-side cleared note ("") overwrites a non-empty local note on fresh refresh:
+        store.updateExperimentNotes("Local non-empty before server clear", for: serverClearedID)
+        await store.refreshOps(for: trackID)
+        #expect(store.trackState.experiments.first(where: { $0.id == serverClearedID })?.notes == "")
+        // Delete serverClearedID locally; subsequent refresh still returning it must NEVER resurrect it:
+        store.deleteExperiment(serverClearedID)
+        await store.refreshOps(for: trackID)
+        #expect(!store.trackState.experiments.contains(where: { $0.id == serverClearedID }))
+        #expect(await gate.deleteCalls >= 2)
+        #expect(await gate.upsertNotes.contains(""))
+    }
 }

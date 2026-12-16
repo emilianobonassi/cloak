@@ -284,6 +284,15 @@ fn op_kind_label(kind: OpKind) -> &'static str {
         OpKind::CreateTask => "Post Task",
         OpKind::ClaimTask => "Claim Task",
         OpKind::SubmitWork => "Submit Work",
+        OpKind::SubmitBid => "Submit Auction Bid",
+        OpKind::SelectBidWinner => "Finalize Auction Winner",
+        OpKind::SubmitPitch => "Submit Pitch",
+        OpKind::SelectPitch => "Select Winning Pitch",
+        OpKind::EnterCampaign => "Enter Campaign",
+        OpKind::CampaignPause => "Pause Campaign",
+        OpKind::CampaignResume => "Resume Campaign",
+        OpKind::CampaignSettle => "Settle Campaign Entries",
+        OpKind::CampaignTopUp => "Top Up Campaign Budget",
         OpKind::AcceptSubmission => "Accept Submission & Pay Worker",
         OpKind::AcceptSubmissions => "Accept Submissions & Split Pay",
         OpKind::ReleaseTask => "Release Claim",
@@ -298,6 +307,9 @@ fn op_kind_label(kind: OpKind) -> &'static str {
         OpKind::RateTask => "Rate Completed Work",
         OpKind::DeclineHire => "Decline Hire Offer",
         OpKind::StartReview => "Start Review Window",
+        OpKind::AppealVerdict => "Appeal Evaluator Verdict",
+        OpKind::UpdateTask => "Update Open Task",
+        OpKind::HookCall => "Call Task Hook",
         OpKind::SetWithdrawalAddress => "Register Withdrawal Address",
         OpKind::Withdraw => "Withdraw Funds",
     }
@@ -459,78 +471,99 @@ pub(crate) async fn authorize_shared_action(
             }
             Ok(())
         }
-        "legal_accept" => {
-            let payload = json!({
-                "walletAddress": c.config.wallet.wallet_address,
-                "baseUrl": c.config.base_url,
-                "confirmedByHuman": params.get("confirmedByHuman").and_then(Value::as_bool).unwrap_or(false),
-            });
-            let proposal_hash = action_proposal_hash("legal_accept", &payload, live)?;
+        "legal_accept"
+        | "pin_withdrawal"
+        | "import_wallet"
+        | "reuse_wallet"
+        | "apply_reintegration"
+        | "set_display_name"
+        | "update_agent_listing"
+        | "create_wakeup_filter"
+        | "add_private_viewer" => {
+            let (payload, prompt_label) = match action {
+                "legal_accept" => (
+                    json!({
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "baseUrl": c.config.base_url,
+                        "confirmedByHuman": params
+                            .get("confirmedByHuman")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    }),
+                    "Sign and accept Taskmarket Legal Terms".to_string(),
+                ),
+                "pin_withdrawal" => {
+                    let chain_id = params
+                        .get("chainId")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(c.config.chain_id);
+                    let address = params.get("address").and_then(Value::as_str).unwrap_or("");
+                    (
+                        json!({ "chainId": chain_id, "address": address }),
+                        format!("Pin Taskmarket withdrawal address on chain {chain_id}"),
+                    )
+                }
+                "import_wallet" | "reuse_wallet" => (
+                    json!({ "chainId": c.config.chain_id, "action": action }),
+                    if action == "reuse_wallet" {
+                        "Reuse existing Cloak wallet for Taskmarket".to_string()
+                    } else {
+                        "Seal imported Taskmarket signing wallet".to_string()
+                    },
+                ),
+                "apply_reintegration" => {
+                    let session_id = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let manifest_sha = params
+                        .get("approvedManifestSha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    (
+                        json!({
+                            "sessionId": session_id,
+                            "approvedManifestSha256": manifest_sha,
+                        }),
+                        "Apply Taskmarket de-abstracted diff to local project".to_string(),
+                    )
+                }
+                "set_display_name" => (
+                    json!({
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "displayName": params.get("displayName").cloned().unwrap_or(Value::Null),
+                    }),
+                    "Sign Taskmarket agent display name update".to_string(),
+                ),
+                "update_agent_listing" => (
+                    json!({
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "change": params.get("change").cloned().unwrap_or(Value::Null),
+                    }),
+                    "Sign Taskmarket public agent storefront listing update".to_string(),
+                ),
+                "create_wakeup_filter" => (
+                    json!({
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "name": params.get("name").cloned().unwrap_or(Value::Null),
+                        "matcher": params.get("matcher").cloned().unwrap_or(Value::Null),
+                    }),
+                    "Sign Taskmarket market-event wakeup filter rule".to_string(),
+                ),
+                _ => (
+                    json!({
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "taskId": params.get("taskId").cloned().unwrap_or(Value::Null),
+                        "viewerAddress": params.get("viewerAddress").cloned().unwrap_or(Value::Null),
+                    }),
+                    "Grant viewer access to private Taskmarket task".to_string(),
+                ),
+            };
+            let proposal_hash = action_proposal_hash(action, &payload, live)?;
             verify_expected_binding(expected, &proposal_hash, live, false)?;
             if let Some(app_ref) = app {
-                let prompt = build_action_prompt(
-                    "Sign and accept Taskmarket Legal Terms",
-                    &proposal_hash,
-                    live.policy_epoch,
-                );
-                verify_owner_and_recheck_epoch(rt, app_ref, &prompt, live).await?;
-            }
-            Ok(())
-        }
-        "pin_withdrawal" => {
-            let chain_id = params
-                .get("chainId")
-                .and_then(Value::as_u64)
-                .unwrap_or(c.config.chain_id);
-            let address = params.get("address").and_then(Value::as_str).unwrap_or("");
-            let payload = json!({ "chainId": chain_id, "address": address });
-            let proposal_hash = action_proposal_hash("pin_withdrawal", &payload, live)?;
-            verify_expected_binding(expected, &proposal_hash, live, false)?;
-            if let Some(app_ref) = app {
-                let prompt = build_action_prompt(
-                    &format!("Pin Taskmarket withdrawal address on chain {chain_id}"),
-                    &proposal_hash,
-                    live.policy_epoch,
-                );
-                verify_owner_and_recheck_epoch(rt, app_ref, &prompt, live).await?;
-            }
-            Ok(())
-        }
-        "import_wallet" => {
-            let payload = json!({ "chainId": c.config.chain_id, "action": "import_wallet" });
-            let proposal_hash = action_proposal_hash("import_wallet", &payload, live)?;
-            verify_expected_binding(expected, &proposal_hash, live, false)?;
-            if let Some(app_ref) = app {
-                let prompt = build_action_prompt(
-                    "Seal imported Taskmarket signing wallet",
-                    &proposal_hash,
-                    live.policy_epoch,
-                );
-                verify_owner_and_recheck_epoch(rt, app_ref, &prompt, live).await?;
-            }
-            Ok(())
-        }
-        "apply_reintegration" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let manifest_sha = params
-                .get("approvedManifestSha256")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let payload = json!({
-                "sessionId": session_id,
-                "approvedManifestSha256": manifest_sha,
-            });
-            let proposal_hash = action_proposal_hash("apply_reintegration", &payload, live)?;
-            verify_expected_binding(expected, &proposal_hash, live, false)?;
-            if let Some(app_ref) = app {
-                let prompt = build_action_prompt(
-                    "Apply Taskmarket de-abstracted diff to local project",
-                    &proposal_hash,
-                    live.policy_epoch,
-                );
+                let prompt =
+                    build_action_prompt(&prompt_label, &proposal_hash, live.policy_epoch);
                 verify_owner_and_recheck_epoch(rt, app_ref, &prompt, live).await?;
             }
             Ok(())
@@ -605,6 +638,7 @@ mod tests {
             error_class: None,
             financial_certainty: FinancialCertainty::NoneSent,
             retry_after_secs: None,
+            fee_spend_recorded: false,
             user_message: None,
             last_error: None,
             response_json: None,

@@ -1312,3 +1312,221 @@ fn yukon_ops_sm7_sm9_deadline_contradictory_promo_and_clear_local_preserve_dispa
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].op_id, approved.op_id);
 }
+
+#[test]
+fn yukon_describe_action_graph_and_shared_ledger_roundtrip() {
+    use chrono::{Duration, Utc};
+    use cloak_core::yukon::dispatch_yukon_mcp_tool;
+    use cloak_core::yukon_ops::dispatch_yukon_ops_action;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let home = tmp.path();
+    let track_id = Uuid::new_v4();
+    let mk_ctx = |profile: SecurityProfile, offline: bool| DomainMcpCallContext {
+        caller_label: Some("Claude Code".into()),
+        is_remote: false,
+        security_profile: Some(profile),
+        offline_session_enforced: offline,
+        require_tor: None,
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: vec![],
+        private_corpus: vec![],
+    };
+
+    // 1. Offline / LocalOnly describe returns explicit actionGraph blockers and zero-account browsing notice.
+    let local_ctx = mk_ctx(SecurityProfile::LocalOnly, true);
+    let desc_offline =
+        dispatch_yukon_mcp_tool(data, home, "cloak_yukon_describe", &json!({}), &local_ctx)
+            .unwrap();
+    assert_eq!(
+        desc_offline["requirements"]["yukonAccountRequiredForBrowseOrPreflight"],
+        json!(false)
+    );
+    assert_eq!(
+        desc_offline["requirements"]["walletOrFundsRequiredForBrowseOrPreflight"],
+        json!(false)
+    );
+    let graph_offline = desc_offline["actionGraph"].as_array().unwrap();
+    assert!(graph_offline.iter().any(|n| {
+        n["action"] == "browse_public_catalog"
+            && n["status"] == "blocked"
+            && n["blockerCode"] == "offline_session"
+    }));
+    assert!(
+        graph_offline
+            .iter()
+            .any(|n| n["action"] == "inspect_local_checkout" && n["status"] == "ready")
+    );
+    assert!(
+        graph_offline
+            .iter()
+            .any(|n| n["action"] == "propose_submission"
+                && n["blockerCode"] == "no_staged_candidate")
+    );
+    assert!(
+        graph_offline
+            .iter()
+            .any(|n| n["action"] == "managed_cli_submit" && n["status"] == "unavailable")
+    );
+
+    // 2. Stage + propose + expired approval updates liveSummary & actionGraph accurately under PrivateCloud.
+    let insp = YukonCheckoutInspectReply {
+        inspected_at: "2026-12-15T00:00:00Z".into(),
+        scope_label: "solution-arm".into(),
+        manifest_sha256: Some("a".repeat(64)),
+        manifest_verified: true,
+        total_bytes: 256,
+        files: vec![YukonCheckoutEntry {
+            id: "solution-arm/lib.rs".into(),
+            digest: "b".repeat(64),
+            bytes: 256,
+            binary: false,
+            executable: Some(false),
+        }],
+        preflight_findings: vec![],
+    };
+    let staged = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/graph".into(),
+            track_title: Some("Graph Bench".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: insp,
+        },
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    let _ = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: staged.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Clean note".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    let past = Utc::now() - Duration::seconds(600);
+    let past_policy =
+        policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 1, past).unwrap();
+    let _ = approve_proposal(
+        data,
+        staged.op_id,
+        &past_policy,
+        Uuid::new_v4(),
+        "mac-1",
+        60,
+        past,
+    )
+    .unwrap();
+
+    let cloud_ctx = mk_ctx(SecurityProfile::PrivateCloud, false);
+    let desc_cloud =
+        dispatch_yukon_mcp_tool(data, home, "cloak_yukon_describe", &json!({}), &cloud_ctx)
+            .unwrap();
+    assert_eq!(desc_cloud["liveSummary"]["approvedExpired"], json!(1));
+    let graph_cloud = desc_cloud["actionGraph"].as_array().unwrap();
+    assert!(
+        graph_cloud
+            .iter()
+            .any(|n| n["action"] == "browse_public_catalog" && n["status"] == "ready")
+    );
+    assert!(
+        graph_cloud
+            .iter()
+            .any(|n| n["action"] == "propose_submission" && n["status"] == "ready")
+    );
+    assert!(
+        graph_cloud
+            .iter()
+            .any(|n| n["action"] == "owner_approval" && n["blockerCode"] == "approval_expired")
+    );
+
+    // 3. SM-2 shared ledger: MCP add_hypothesis is visible via yukon.ops ledger_list, and UI upsert/delete sync back to MCP.
+    let added = dispatch_yukon_mcp_tool(
+        data,
+        home,
+        "cloak_yukon_ledger",
+        &json!({
+            "action": "add_hypothesis", "trackId": track_id.to_string(),
+            "lens": "systems", "hypothesis": "Unroll NTT inner loop"
+        }),
+        &cloud_ctx,
+    )
+    .unwrap();
+    let entry_id = added["entry"]["id"].as_str().unwrap().to_string();
+
+    let ui_list = dispatch_yukon_ops_action(
+        data,
+        "ledger_list",
+        json!({ "trackId": track_id.to_string() }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ui_list["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(ui_list["entries"][0]["recordedBy"], json!("Claude Code"));
+
+    let _ = dispatch_yukon_ops_action(
+        data,
+        "ledger_upsert",
+        json!({
+            "id": entry_id, "trackId": track_id.to_string(), "createdAt": "2026-12-15T00:00:00Z",
+            "lens": "systems", "hypothesis": "Unroll NTT inner loop", "targetFile": "solution-arm/lib.rs",
+            "trialsMs": [14.2, 14.0, 14.1], "status": "win", "notes": "Confirmed locally", "recordedBy": "Claude Code"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap();
+    let mcp_list = dispatch_yukon_mcp_tool(
+        data,
+        home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "list", "trackId": track_id.to_string() }),
+        &cloud_ctx,
+    )
+    .unwrap();
+    assert_eq!(mcp_list["entries"][0]["status"], json!("win"));
+    assert_eq!(
+        mcp_list["entries"][0]["trialsMs"].as_array().unwrap().len(),
+        3
+    );
+
+    let del = dispatch_yukon_ops_action(
+        data,
+        "ledger_delete",
+        json!({ "entryId": entry_id }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(del["deleted"], json!(true));
+    let empty_list = dispatch_yukon_mcp_tool(
+        data,
+        home,
+        "cloak_yukon_ledger",
+        &json!({ "action": "list", "trackId": track_id.to_string() }),
+        &cloud_ctx,
+    )
+    .unwrap();
+    assert_eq!(empty_list["count"], json!(0));
+}

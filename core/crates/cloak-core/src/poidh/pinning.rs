@@ -18,10 +18,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::SecurityProfile;
 use crate::poidh::tx::{poidh_dir, read_bounded_poidh_file_if_present};
-use crate::poidh::{PoidhError, PoidhRpcPolicy, evaluate_poidh_egress, preflight_proof_file_bytes};
+use crate::poidh::{PoidhError, PoidhRpcPolicy, preflight_proof_file_bytes};
 use crate::storage::{SecretStore, write_owner_only_atomically};
 use crate::taskmarket::{collect_private_corpus_from_data_dir, scan_for_disclosure};
-use crate::taskmarket_tempo::TorSocksResolver;
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 const PINNING_SEAL_FILE: &str = "pinning.seal";
@@ -543,28 +542,15 @@ pub async fn pin_scrubbed_proof_for_claim(
 
     let (media_cid, metadata_cid, verified_via_tor) = match cfg.provider {
         PoidhPinningProvider::PinataJwt => {
-            let decision = evaluate_poidh_egress(
-                req.policy.profile,
-                req.policy.offline,
-                req.policy.prefer_tor,
-                req.policy.tor_socks_proxy.as_deref(),
-            );
-            if !decision.allowed {
-                return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
-                    "IPFS upload is blocked by security policy.".into()
-                })));
-            }
+            let use_tor = req.policy.enforce_egress("IPFS upload is blocked by security policy.")?;
             let jwt = Zeroizing::new(cfg.jwt.clone().ok_or_else(|| {
                 PoidhError::Wallet("Saved Pinata config is missing a JWT.".into())
             })?);
-            let resolver = TorSocksResolver::new(req.policy.tor_socks_proxy.clone());
-            let client = resolver.build_http_client(
-                decision.use_tor,
-                Duration::from_secs(30),
-                Some("Regents-Cloak-POIDH/3"),
+            let client = req.policy.build_http_client(
+                use_tor,
+                30,
+                "Regents-Cloak-POIDH/3",
                 "Start Tor before uploading to Pinata.",
-                PoidhError::Blocked,
-                PoidhError::RpcUnavailable,
             )?;
             let (m_cid, meta_cid) = pin_via_pinata(
                 &client,
@@ -576,7 +562,7 @@ pub async fn pin_scrubbed_proof_for_claim(
                 clean_desc,
             )
             .await?;
-            (m_cid, meta_cid, decision.use_tor)
+            (m_cid, meta_cid, use_tor)
         }
         PoidhPinningProvider::LocalKubo => {
             if req.policy.offline || req.policy.profile != SecurityProfile::PrivateCloud {

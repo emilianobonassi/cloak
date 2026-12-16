@@ -12,6 +12,8 @@ struct DarkbloomActivitySection: View {
     let mode: DarkbloomMode
     var idleMaxRAMGB: Int = 0
     var networkServingAllowed: Bool = true
+    var onOpenSettings: (() -> Void)? = nil
+    var onRunChecks: (() -> Void)? = nil
     @State private var outcomeFilter: OutcomeFilter = .all
     @State private var visibleRequests = 20
 
@@ -25,9 +27,27 @@ struct DarkbloomActivitySection: View {
     private var insightsSection: some View {
         Section {
             if !networkServingAllowed {
-                Text("Earnings history is paused while network serving is turned off.").font(.callout).foregroundStyle(.secondary)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    CaptionNote("Earnings history is paused while network serving is turned off.", font: .callout)
+                } trailing: {
+                    if let onOpenSettings {
+                        Button("Open Settings", action: onOpenSettings)
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
             } else if mode.snapshot?.linked != true {
-                Text("Link your Darkbloom account on the Serve tab to see settled 7-day and 30-day earnings.").font(.callout).foregroundStyle(.secondary)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    CaptionNote(
+                        "Link a free Darkbloom account (no deposit required) to see settled 7-day and 30-day earnings.",
+                        font: .callout
+                    )
+                } trailing: {
+                    Button("Link Account") { mode.linkAccount() }
+                        .buttonStyle(.cloakProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                }
             } else if let insights = mode.insights {
                 let totals = insights.totals
                 let totalEarned = totals?.totalMicroUsd ?? Self.saturatingSum(insights.days.map(\.totalMicroUsd))
@@ -35,30 +55,47 @@ struct DarkbloomActivitySection: View {
                 let totalPrompt = totals?.promptTokens ?? Self.saturatingSum(insights.days.map(\.promptTokens))
                 let totalOut = totals?.completionTokens ?? Self.saturatingSum(insights.days.map(\.completionTokens))
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 8)], spacing: 8) {
-                    kpiCell("Settled", DarkbloomCloudEarnings.formatMicroUSD(totalEarned), accent: totalEarned > 0)
-                    kpiCell(totalJobs == 1 ? "Job" : "Jobs", totalJobs.formatted())
-                    kpiCell("Prompt Tokens", Self.compactTokens(totalPrompt))
-                    kpiCell("Output Tokens", Self.compactTokens(totalOut))
+                    DarkbloomMetricTile.view("Settled", DarkbloomCloudEarnings.formatMicroUSD(totalEarned), accent: totalEarned > 0)
+                    DarkbloomMetricTile.view(totalJobs == 1 ? "Job" : "Jobs", totalJobs.formatted())
+                    DarkbloomMetricTile.view("Prompt Tokens", DarkbloomMetricTile.compactTokens(totalPrompt))
+                    DarkbloomMetricTile.view("Output Tokens", DarkbloomMetricTile.compactTokens(totalOut))
                 }.padding(.vertical, 2)
-                if !insights.days.isEmpty {
-                    dailyBars(insights.days)
-                }
+                if !insights.days.isEmpty { dailyBars(insights.days) }
                 if let caption = ServingQoS.earnToSpendCaption(microUSD: totalEarned) {
-                    Text(caption).font(.caption).foregroundStyle(.secondary)
+                    CaptionNote(caption)
+                } else if totalEarned == 0 && totalJobs == 0 {
+                    CaptionNote(
+                        "No funding or deposit required — settled USD payouts appear here "
+                            + "automatically as verified jobs complete."
+                    )
                 }
             } else if let err = mode.insightsError {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                    Text(verbatim: err).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                } trailing: {
-                    Button("Retry") { mode.refreshInsights(force: true) }.controlSize(.small).fixedSize()
-                }
+                    CaptionNote(err, font: .callout, color: .orange)
+                } trailing: { Button("Retry") { mode.refreshInsights(force: true) }.controlSize(.small).fixedSize() }
             } else if mode.refreshingInsights {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Loading earnings insights…").font(.callout).foregroundStyle(.secondary)
                 }
             } else {
-                Text("No settled earnings recorded in this window yet.").font(.callout).foregroundStyle(.secondary)
+                CaptionNote(
+                    "No settled earnings recorded in this window yet. "
+                        + "No deposit is needed — payouts accrue automatically as verified jobs complete.",
+                    font: .callout
+                )
+            }
+            if mode.snapshot?.providerStatus == "untrusted" {
+                let note = mode.snapshot?.readiness?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = "Darkbloom hasn't verified this Mac yet, "
+                    + "so paid jobs are held until verification passes."
+                BannerBox(
+                    symbol: "checkmark.shield",
+                    tint: .orange,
+                    detail: note.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+                ) {
+                    if let onRunChecks { Button("Run Checks", action: onRunChecks).controlSize(.small).fixedSize() }
+                }
             }
         } header: {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
@@ -82,11 +119,15 @@ struct DarkbloomActivitySection: View {
         let useMoney = days.contains { $0.totalMicroUsd > 0 }
         let peak = max(1, days.map { useMoney ? $0.totalMicroUsd : Self.saturatingAdd($0.completionTokens, $0.promptTokens) }.max() ?? 1)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                 Text(useMoney ? "Daily settled USD" : "Daily token volume").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Text(useMoney ? "Peak \(DarkbloomCloudEarnings.formatMicroUSD(peak))" : "Peak \(Self.compactTokens(peak)) tokens")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            } trailing: {
+                Text(
+                    useMoney
+                        ? "Peak \(DarkbloomCloudEarnings.formatMicroUSD(peak))"
+                        : "Peak \(DarkbloomMetricTile.compactTokens(peak)) tokens"
+                )
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
             }
             HStack(alignment: .bottom, spacing: days.count > 14 ? 2 : 5) {
                 ForEach(Array(days.enumerated()), id: \.offset) { _, day in
@@ -97,16 +138,28 @@ struct DarkbloomActivitySection: View {
                             .fill(raw > 0 ? Color.accentColor.opacity(0.30 + 0.65 * ratio) : Color.primary.opacity(0.08))
                             .frame(maxWidth: .infinity, minHeight: 3, maxHeight: max(3, 56 * ratio))
                         if days.count <= 10 {
-                            Text(verbatim: String(day.id.suffix(5))).font(.system(size: 9)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                            Text(verbatim: String(day.id.suffix(5)))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: 72, alignment: .bottom)
-                    .help("\(day.id): \(DarkbloomCloudEarnings.formatMicroUSD(day.totalMicroUsd)) · \(day.jobs.formatted()) \(day.jobs == 1 ? "job" : "jobs") · \(Self.compactTokens(day.completionTokens)) out")
+                    .help(
+                        "\(day.id): \(DarkbloomCloudEarnings.formatMicroUSD(day.totalMicroUsd)) · "
+                            + "\(day.jobs.formatted()) \(day.jobs == 1 ? "job" : "jobs") · "
+                            + "\(DarkbloomMetricTile.compactTokens(day.completionTokens)) out"
+                    )
                 }
             }
             .frame(height: 74)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(days.count)-day Darkbloom activity chart, peak \(useMoney ? DarkbloomCloudEarnings.formatMicroUSD(peak) : Self.compactTokens(peak))")
+            .accessibilityLabel(
+                "\(days.count)-day Darkbloom activity chart, peak "
+                    + (useMoney ? DarkbloomCloudEarnings.formatMicroUSD(peak) : DarkbloomMetricTile.compactTokens(peak))
+            )
         }
         .padding(10)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -132,7 +185,7 @@ struct DarkbloomActivitySection: View {
                 }
             } else if filtered.isEmpty {
                 Text(allRecords.isEmpty ? "No local Darkbloom requests logged on this Mac yet." : "No requests match \(outcomeFilter.rawValue).")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(filtered.prefix(visibleRequests)) { rec in
                     requestRow(rec)
@@ -195,16 +248,6 @@ struct DarkbloomActivitySection: View {
         }
     }
 
-    private func kpiCell(_ label: String, _ value: String, accent: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Text(verbatim: value).font(.callout.weight(.semibold)).foregroundStyle(accent ? .green : .primary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-    }
-
     private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
         let (sum, overflow) = a.addingReportingOverflow(b)
         return overflow ? .max : sum
@@ -212,13 +255,6 @@ struct DarkbloomActivitySection: View {
 
     private static func saturatingSum(_ values: [UInt64]) -> UInt64 {
         values.reduce(0, saturatingAdd)
-    }
-
-    private static func compactTokens(_ count: UInt64) -> String {
-        if count >= 1_000_000_000 { return "\((Double(count) / 1_000_000_000).formatted(.number.precision(.fractionLength(1))))B" }
-        if count >= 1_000_000 { return "\((Double(count) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M" }
-        if count >= 1_000 { return "\((Double(count) / 1_000).formatted(.number.precision(.fractionLength(1))))K" }
-        return count.formatted()
     }
 
     private static func timeLabel(_ epoch: Double?) -> String? {

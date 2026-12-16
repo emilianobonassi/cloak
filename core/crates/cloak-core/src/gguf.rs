@@ -63,7 +63,13 @@ impl GgufMetadata {
             (self.has_vision_projector, "vision"),
             (self.has_audio_projector, "audio"),
             (self.pooling_type.is_some_and(|p| p > 0) || ["bert", "nomic", "embed"].iter().any(|k| arch.contains(k)), "embeddings"),
-            (self.decision_model_type.is_some() || ["decision", "systemone", "jev"].iter().any(|k| arch.contains(k)), "decision"),
+            (
+                self.decision_model_type.is_some()
+                    || ["decision", "systemone", "jev", "nemotronfordecision"]
+                        .iter()
+                        .any(|k| arch.contains(k)),
+                "decision",
+            ),
             (self.has_mtp_head, "speculative"),
             (self.expert_count.is_some_and(|n| n > 0), "moe"),
         ];

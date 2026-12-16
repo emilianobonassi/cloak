@@ -1016,6 +1016,7 @@ fn release_cut_2_py_import_marimohub_disclosure_conflicts_and_precommit_safety()
         is_remote: false,
         security_profile: Some(SecurityProfile::PrivateCloud),
         offline_session_enforced: Some(false),
+        private_terms: vec![],
         private_corpus: vec![],
     };
     let denied = dispatch_notebook_mcp_tool_with_context(
@@ -1452,4 +1453,108 @@ fn state_machine_audit_locked_index_live_open_and_hub_sha_binding() {
     let rec_doc = boot_recovered.get(&doc.document_id).unwrap();
     assert!(rec_doc.active_run_id.is_none());
     assert!(rec_doc.dirty_transient_outputs_lost);
+}
+
+#[test]
+fn pass2_notebook_mcp_private_terms_and_action_graph_readiness() {
+    let dir = tempdir().unwrap();
+    let mut svc = NotebookService::open(dir.path()).unwrap();
+    let doc = svc
+        .create(
+            "CMPD-409 Conformational Study",
+            NotebookConsumerOrigin::Bio,
+            vec![],
+            None,
+        )
+        .unwrap();
+    svc.configure_hub("https://hub.lab.example", "aging-lab", 3600, None)
+        .unwrap();
+    let mut perm = NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None);
+    perm.publish = true;
+    svc.set_agent_permission(&doc.document_id, perm).unwrap();
+
+    let dctx = cloak_core::DomainMcpCallContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: false,
+        require_tor: Some(false),
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: vec!["CMPD-409".into()],
+        private_corpus: vec![],
+    };
+
+    // Action graph reflects SourceOnly blocking execution even with Drive approved.
+    let got = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_notebook_get",
+        &json!({ "documentId": doc.document_id }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(got["actionGraph"]["canRunCells"], json!(false));
+    assert_eq!(got["actionGraph"]["runCapabilityFingerprintValid"], json!(true));
+    assert_eq!(got["actionGraph"]["canProposePublish"], json!(true));
+
+    // Promote trust & verify canRunCells becomes true; then mutate dependency -> invalidated!
+    svc.set_trust_and_runtime(
+        &doc.document_id,
+        NotebookTrustLevel::LocalTrusted,
+        NotebookRuntimeKind::LocalPython,
+        NotebookNetworkPolicy::Off,
+        SecurityProfile::PrivateCloud,
+        false,
+    )
+    .unwrap();
+    svc.set_agent_permission(
+        &doc.document_id,
+        NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None),
+    )
+    .unwrap();
+    let ready = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_notebook_get",
+        &json!({ "documentId": doc.document_id }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(ready["actionGraph"]["canRunCells"], json!(true));
+
+    svc.add_dependency(&doc.document_id, "polars>=1.0", false).unwrap();
+    let invalidated = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_notebook_get",
+        &json!({ "documentId": doc.document_id }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(invalidated["actionGraph"]["canRunCells"], json!(false));
+    assert_eq!(
+        invalidated["actionGraph"]["runCapabilityFingerprintValid"],
+        json!(false)
+    );
+    let reasons = invalidated["actionGraph"]["blockedReasons"]
+        .as_array()
+        .unwrap();
+    assert!(reasons
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("re-select Drive")));
+
+    // Re-grant publish and verify global ctx.private_terms blocks Hub publish even with empty args.privateTerms.
+    let mut pub_perm = NotebookPermission::from_preset(NotebookAgentPolicyPreset::Drive, None);
+    pub_perm.publish = true;
+    svc.set_agent_permission(&doc.document_id, pub_perm).unwrap();
+    let pub_err = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_notebook_publish_proposal",
+        &json!({ "documentId": doc.document_id }),
+        &dctx,
+    )
+    .unwrap_err();
+    assert_eq!(pub_err.1, "disclosure_blocked");
 }

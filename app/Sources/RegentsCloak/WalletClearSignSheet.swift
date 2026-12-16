@@ -102,7 +102,7 @@ struct WalletClearSignSheet: View {
                 : "checkmark.shield.fill",
             symbolTint: isMutated || needsRiskAck ? .red : .accentColor,
             width: 520,
-            minWidth: 340,
+            minWidth: 300,
             height: 560,
             onDismissRequest: {
                 if !working {

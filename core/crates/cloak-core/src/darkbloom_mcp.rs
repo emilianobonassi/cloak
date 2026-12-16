@@ -7,7 +7,6 @@
 //! `autopilot_models`) are strictly blocked unless Security Profile is `PrivateCloud` and
 //! `offline_session_enforced` is `false`.
 
-use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -19,7 +18,6 @@ use uuid::Uuid;
 
 use crate::app_platform::{
     DomainMcpCallContext, EgressTransport, evaluate_egress_policy, mcp_tool_def,
-    reject_symlink_path,
 };
 use crate::security_profile::SecurityProfile;
 
@@ -57,7 +55,11 @@ pub fn darkbloom_mcp_tool_definitions() -> Vec<Value> {
     vec![
         mcp_tool_def(
             "cloak_darkbloom_status",
-            "Read local Darkbloom serving status, active models, Autopilot state, and Cloak security posture (loopback-only; never exposes auth tokens).",
+            concat!(
+                "Read local Darkbloom serving status, active models, Autopilot state, ",
+                "Cloak security posture, and a structured actionGraph of blockers, ",
+                "available/blocked actions, and next steps (loopback-only; never exposes auth tokens)."
+            ),
             json!({}),
             &[],
             true,
@@ -118,38 +120,454 @@ fn connection_file_path(home_dir: &Path) -> PathBuf {
     home_dir.join(".darkbloom").join("desktop").join("connection.json")
 }
 
-fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str, String)> {
-    let path = connection_file_path(home_dir);
-    reject_symlink_path(&path).map_err(|e| {
-        (403, "darkbloom_connection_unsafe", format!("Refusing Darkbloom connection file: {e}"))
-    })?;
+fn is_darkbloom_installed(home_dir: &Path) -> bool {
+    let cli = home_dir.join(".darkbloom/bin/darkbloom");
+    let app_bin = home_dir.join(".darkbloom/Darkbloom.app/Contents/MacOS/darkbloom");
+    std::fs::metadata(&cli).is_ok_and(|m| m.is_file())
+        || std::fs::metadata(&app_bin).is_ok_and(|m| m.is_file())
+}
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+fn blocker(code: &str, title: &str, detail: &str) -> Value {
+    json!({ "code": code, "title": title, "detail": detail })
+}
 
-    let file = opts.open(&path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
+fn blocked_act(action: &str, code: &str, reason: &str) -> Value {
+    json!({ "action": action, "code": code, "reason": reason })
+}
+
+fn next_step(action: &str, ui_path: &str, detail: &str) -> Value {
+    json!({ "action": action, "uiPath": ui_path, "detail": detail })
+}
+
+fn push_issue(
+    blockers: &mut Vec<Value>,
+    steps: &mut Vec<Value>,
+    info: (&str, &str, &str),
+    step: (&str, &str),
+) {
+    blockers.push(blocker(info.0, info.1, info.2));
+    steps.push(next_step(step.0, step.1, info.2));
+}
+
+fn offline_status_payload(
+    installed: bool,
+    profile: SecurityProfile,
+    offline: bool,
+    egress: &crate::app_platform::EgressDecision,
+) -> Value {
+    json!({
+        "domain": "darkbloom",
+        "installed": installed,
+        "daemonRunning": false,
+        "securityProfile": profile.as_str(),
+        "offlineSessionEnforced": offline,
+        "networkServingAllowed": egress.allowed,
+        "egress": egress,
+        "daemon": Value::Null,
+        "actionGraph": build_action_graph(installed, None, profile, offline, egress.allowed),
+    })
+}
+
+fn build_action_graph(
+    installed: bool,
+    state: Option<&Value>,
+    profile: SecurityProfile,
+    offline: bool,
+    net_ok: bool,
+) -> Value {
+    let policy_reason = if offline {
+        concat!(
+            "Offline Session is active. Turn off Offline Session in ",
+            "Cloak -> Settings -> General to earn, download models, or link an account."
+        )
+        .to_string()
+    } else {
+        format!(
+            "Security Profile '{}' pauses network serving. Switch to All modes (PrivateCloud) \
+             in Cloak -> Settings -> General.",
+            profile.as_str()
+        )
+    };
+    let funding_note = concat!(
+        "No wallet funding or deposit is required to earn on Darkbloom. ",
+        "Payout balance starts at $0.00 and grows automatically as verified jobs settle."
+    );
+    let Some(st) = state else {
+        let (stage, code, title, detail, act, ui) = if installed {
             (
-                503,
-                "darkbloom_not_running",
-                "Darkbloom desktop control service is not running on this Mac.".into(),
+                "not_connected",
+                "not_connected",
+                "Darkbloom desktop control service is not running",
+                concat!(
+                    "Open Cloak -> Work -> Darkbloom and click Connect ",
+                    "(or run `darkbloom desktop ensure` locally)."
+                ),
+                "connect_service",
+                "Cloak -> Work -> Darkbloom -> Connect",
             )
         } else {
-            (500, "darkbloom_connection_read_failed", format!("Could not open Darkbloom connection file: {e}"))
+            (
+                "not_installed",
+                "not_installed",
+                "Darkbloom runtime is not installed",
+                if net_ok {
+                    concat!(
+                        "Open Cloak -> Work -> Darkbloom and click Install Verified Darkbloom ",
+                        "(SHA-256 + SLDQ2GJ6TL verified)."
+                    )
+                } else {
+                    concat!(
+                        "Install Apple-signed Darkbloom manually from darkbloom.dev ",
+                        "or switch Cloak to All modes in Settings -> General."
+                    )
+                },
+                if net_ok { "install_runtime" } else { "open_security_settings" },
+                if net_ok {
+                    "Cloak -> Work -> Darkbloom -> Install Verified Darkbloom"
+                } else {
+                    "Cloak -> Settings -> General"
+                },
+            )
+        };
+        let mut blockers = vec![blocker(code, title, detail)];
+        if !net_ok {
+            blockers.push(blocker(
+                "policy_blocked",
+                "Network serving paused by Cloak security posture",
+                &policy_reason,
+            ));
         }
-    })?;
+        let earnings_code = if net_ok { code } else { "policy_blocked" };
+        let earnings_detail = if net_ok { detail } else { &policy_reason };
+        return json!({
+            "stage": stage,
+            "fundingRequired": false,
+            "fundingNote": funding_note,
+            "blockers": blockers,
+            "availableActions": ["cloak_darkbloom_status"],
+            "blockedActions": [
+                blocked_act("cloak_darkbloom_models", code, detail),
+                blocked_act("cloak_darkbloom_hardware", code, detail),
+                blocked_act("cloak_darkbloom_earnings", earnings_code, earnings_detail),
+                blocked_act("cloak_darkbloom_switch_model", code, detail),
+                blocked_act("cloak_darkbloom_autopilot", code, detail),
+            ],
+            "nextSteps": [next_step(act, ui, detail)],
+        });
+    };
 
-    let meta = file.metadata().map_err(|e| {
-        (500, "darkbloom_connection_read_failed", format!("Could not stat Darkbloom connection file: {e}"))
-    })?;
-    if !meta.file_type().is_file() {
-        return Err((403, "darkbloom_connection_unsafe", "Darkbloom connection path must be a regular file.".into()));
+    let daemon_state = st.get("state").and_then(Value::as_str).unwrap_or("unknown");
+    let linked = st.get("linked").and_then(Value::as_bool).unwrap_or(false);
+    let provider_status = st
+        .get("providerStatus")
+        .or_else(|| st.get("provider_status"))
+        .and_then(Value::as_str);
+    let readiness = st
+        .get("readiness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let catalog_err = st
+        .get("catalogError")
+        .or_else(|| st.get("catalog_error"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let has_pair = st.get("pair").is_some_and(|v| !v.is_null());
+    let ap_on = st
+        .get("autopilot")
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ap_paused = st
+        .get("autopilot")
+        .and_then(|a| a.get("paused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let signed_in = st
+        .get("account")
+        .and_then(|a| a.get("signedIn").or_else(|| a.get("signed_in")))
+        .and_then(Value::as_bool);
+    let linking = st
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|ops| {
+            ops.iter().any(|op| {
+                op.get("state").and_then(Value::as_str) == Some("running")
+                    && matches!(
+                        op.get("action").and_then(Value::as_str),
+                        Some("link" | "account-signin")
+                    )
+            })
+        });
+    let models = st.get("models").and_then(Value::as_array);
+    let downloaded = models
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| m.get("downloaded").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let eligible = models
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| {
+                    m.get("network").and_then(Value::as_bool).unwrap_or(true)
+                        && m.get("eligible").and_then(Value::as_bool).unwrap_or(true)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let serving = models
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| m.get("serving").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let unverified = provider_status == Some("untrusted");
+    let running = matches!(daemon_state, "running" | "starting");
+
+    let mut blockers = Vec::new();
+    let mut steps = Vec::new();
+    let mut blocked = Vec::new();
+    let mut avail = vec![
+        "cloak_darkbloom_status",
+        "cloak_darkbloom_models",
+        "cloak_darkbloom_hardware",
+    ];
+
+    if !net_ok {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "policy_blocked",
+                "Network earning paused by Cloak security posture",
+                &policy_reason,
+            ),
+            ("open_security_settings", "Cloak -> Settings -> General"),
+        );
     }
+    if let Some(err) = catalog_err {
+        blockers.push(blocker("catalog_unavailable", "Model catalog unavailable", err));
+    } else if models.is_some() && eligible == 0 {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "no_fitting_model",
+                "No Darkbloom model fits this Mac's current RAM limit",
+                "Raise Idle Max RAM in Cloak -> Work -> Darkbloom -> Hardware -> Limits.",
+            ),
+            (
+                "open_hardware_limits",
+                "Cloak -> Work -> Darkbloom -> Hardware -> Limits",
+            ),
+        );
+    } else if downloaded == 0 {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "needs_model",
+                "No Darkbloom model is downloaded on this Mac",
+                "Download a fitting model on Cloak -> Work -> Darkbloom -> Models.",
+            ),
+            ("download_model", "Cloak -> Work -> Darkbloom -> Models"),
+        );
+    }
+
+    if linking {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "linking_in_progress",
+                "Browser sign-in is in progress",
+                concat!(
+                    "Approve the sign-in code in your browser or cancel in ",
+                    "Cloak -> Work -> Darkbloom -> Serve."
+                ),
+            ),
+            (
+                "continue_browser_sign_in",
+                "Cloak -> Work -> Darkbloom -> Serve -> Continue in Browser",
+            ),
+        );
+    } else if !linked {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "account_not_linked",
+                "Darkbloom account not linked",
+                concat!(
+                    "Link a free Darkbloom provider account in ",
+                    "Cloak -> Work -> Darkbloom -> Serve -> Link Account. ",
+                    "No funding or deposit is required."
+                ),
+            ),
+            (
+                "link_account",
+                "Cloak -> Work -> Darkbloom -> Serve -> Link Account",
+            ),
+        );
+    } else if unverified {
+        let default_note = concat!(
+            "Darkbloom hasn't verified this Mac yet; ",
+            "paid jobs are held until verification passes."
+        );
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "identity_unverified",
+                "Waiting for Darkbloom to verify this Mac",
+                readiness.unwrap_or(default_note),
+            ),
+            (
+                "run_verification_checks",
+                "Cloak -> Work -> Darkbloom -> Hardware -> Troubleshooting -> Run Checks",
+            ),
+        );
+    }
+
+    if linked && signed_in == Some(false) {
+        push_issue(
+            &mut blockers,
+            &mut steps,
+            (
+                "dashboard_sign_in_needed",
+                "Dashboard session sign-in needed",
+                "Sign in from Cloak -> Work -> Darkbloom -> Serve -> Sign In to sync payout balance.",
+            ),
+            (
+                "sign_in_dashboard",
+                "Cloak -> Work -> Darkbloom -> Serve -> Sign In",
+            ),
+        );
+    }
+    if has_pair {
+        blockers.push(blocker(
+            "cluster_pair_active",
+            "Two-Mac cluster mode disables Model Autopilot",
+            "Model Autopilot actions are unavailable while cluster pairing is active.",
+        ));
+    } else if ap_on && ap_paused {
+        blockers.push(blocker(
+            "autopilot_paused",
+            "Model Autopilot is paused",
+            "Resume via cloak_darkbloom_autopilot(action='resume') or the Models tab.",
+        ));
+    }
+
+    if !net_ok {
+        blocked.push(blocked_act(
+            "cloak_darkbloom_earnings",
+            "policy_blocked",
+            &policy_reason,
+        ));
+    } else if !linked {
+        blocked.push(blocked_act(
+            "cloak_darkbloom_earnings",
+            "account_not_linked",
+            "Link a Darkbloom account first (no funding required).",
+        ));
+    } else {
+        avail.push("cloak_darkbloom_earnings");
+    }
+
+    if downloaded > 0 {
+        avail.push("cloak_darkbloom_switch_model");
+    } else {
+        blocked.push(blocked_act(
+            "cloak_darkbloom_switch_model",
+            "needs_model",
+            "Download at least one model before hot-switching.",
+        ));
+    }
+
+    if has_pair {
+        blocked.push(blocked_act(
+            "cloak_darkbloom_autopilot",
+            "cluster_pair_active",
+            "Model Autopilot is unavailable in cluster mode.",
+        ));
+    } else if !linked {
+        blocked.push(blocked_act(
+            "cloak_darkbloom_autopilot",
+            "account_not_linked",
+            "Link a Darkbloom account first before managing Autopilot.",
+        ));
+    } else {
+        avail.push("cloak_darkbloom_autopilot");
+    }
+
+    let network_earning = (ap_on && !ap_paused)
+        || (serving > 0 && provider_status == Some("online"));
+    let stage = if linking {
+        "linking_in_progress"
+    } else if catalog_err.is_some() || (models.is_some() && eligible == 0) {
+        "no_fitting_model"
+    } else if downloaded == 0 {
+        "needs_model"
+    } else if !net_ok {
+        if running { "serving_local" } else { "blocked_by_policy" }
+    } else if !linked {
+        "needs_account_link"
+    } else if unverified {
+        "identity_unverified"
+    } else if running && network_earning {
+        "earning"
+    } else if running {
+        "serving_local"
+    } else {
+        "ready_to_serve"
+    };
+
+    json!({
+        "stage": stage,
+        "fundingRequired": false,
+        "fundingNote": funding_note,
+        "downloadedModelCount": downloaded,
+        "eligibleModelCount": eligible,
+        "blockers": blockers,
+        "availableActions": avail,
+        "blockedActions": blocked,
+        "nextSteps": steps,
+    })
+}
+
+fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str, String)> {
+    let path = connection_file_path(home_dir);
+    let Some((file, meta)) = crate::storage::open_regular_file_no_follow(
+        &path,
+        "Darkbloom connection file",
+    )
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => (
+            403,
+            "darkbloom_connection_unsafe",
+            format!("Refusing Darkbloom connection file: {e}"),
+        ),
+        _ => (
+            500,
+            "darkbloom_connection_read_failed",
+            format!("Could not open Darkbloom connection file: {e}"),
+        ),
+    })?
+    else {
+        return Err((
+            503,
+            "darkbloom_not_running",
+            concat!(
+                "Darkbloom desktop control service is not running on this Mac. ",
+                "Open Cloak -> Work -> Darkbloom to Install or Connect, ",
+                "or call cloak_darkbloom_status for the full actionGraph."
+            )
+            .into(),
+        ));
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -195,7 +613,12 @@ fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str
             return Err((
                 503,
                 "darkbloom_not_running",
-                "Darkbloom desktop control service is not running on this Mac.".into(),
+                concat!(
+                    "Darkbloom desktop control service is not running on this Mac. ",
+                    "Open Cloak -> Work -> Darkbloom and click Connect, ",
+                    "or call cloak_darkbloom_status for the full actionGraph."
+                )
+                .into(),
             ));
         }
     }
@@ -410,54 +833,81 @@ pub fn dispatch_darkbloom_mcp_tool(
         _ => {}
     }
 
+    if name == "cloak_darkbloom_status" {
+        let installed = is_darkbloom_installed(home_dir);
+        let conn = match load_connection(home_dir) {
+            Ok(c) => c,
+            Err((503, "darkbloom_not_running", _)) => {
+                return Ok(offline_status_payload(installed, eff_profile, ctx.offline_session_enforced, &egress));
+            }
+            Err(err) => return Err(err),
+        };
+        let state = match loopback_json_request(&conn, "GET", "/control/v1/state", None) {
+            Ok(st) => st,
+            Err((503, "darkbloom_unreachable", _)) => {
+                return Ok(offline_status_payload(installed, eff_profile, ctx.offline_session_enforced, &egress));
+            }
+            Err(err) => return Err(err),
+        };
+        let active_models: Vec<Value> = state
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| {
+                        m.get("serving").and_then(Value::as_bool) == Some(true)
+                            || m.get("loaded").and_then(Value::as_bool) == Some(true)
+                    })
+                    .map(|m| json!({
+                        "id": m.get("id").and_then(Value::as_str).unwrap_or(""),
+                        "displayName": m.get("displayName").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or(""),
+                        "serving": m.get("serving").and_then(Value::as_bool).unwrap_or(false),
+                        "loaded": m.get("loaded").and_then(Value::as_bool).unwrap_or(false),
+                        "registration": m.get("registration"),
+                    }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let action_graph = build_action_graph(
+            true,
+            Some(&state),
+            eff_profile,
+            ctx.offline_session_enforced,
+            egress.allowed,
+        );
+        return Ok(json!({
+            "domain": "darkbloom",
+            "installed": true,
+            "daemonRunning": true,
+            "securityProfile": eff_profile.as_str(),
+            "offlineSessionEnforced": ctx.offline_session_enforced,
+            "networkServingAllowed": egress.allowed,
+            "egress": egress,
+            "daemon": {
+                "pid": conn.pid,
+                "instance": conn.instance,
+                "version": state.get("version").and_then(Value::as_str),
+                "state": state.get("state"),
+                "linked": state.get("linked"),
+                "providerStatus": state.get("providerStatus"),
+                "providerName": state.get("providerName"),
+                "readiness": state.get("readiness"),
+                "pair": state.get("pair"),
+                "machine": state.get("machine"),
+                "memory": state.get("memory"),
+                "autopilot": state.get("autopilot"),
+                "endpointBaseUrl": state.get("endpoint").and_then(|e| e.get("baseUrl")),
+                "activeModels": active_models,
+                "activity": state.get("activity"),
+                "metrics": state.get("metrics"),
+            },
+            "actionGraph": action_graph,
+        }));
+    }
+
     let conn = load_connection(home_dir)?;
 
     match name {
-        "cloak_darkbloom_status" => {
-            let state = loopback_json_request(&conn, "GET", "/control/v1/state", None)?;
-            let active_models: Vec<Value> = state
-                .get("models")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|m| {
-                            m.get("serving").and_then(Value::as_bool) == Some(true)
-                                || m.get("loaded").and_then(Value::as_bool) == Some(true)
-                        })
-                        .map(|m| json!({
-                            "id": m.get("id").and_then(Value::as_str).unwrap_or(""),
-                            "displayName": m.get("displayName").or_else(|| m.get("name")).and_then(Value::as_str).unwrap_or(""),
-                            "serving": m.get("serving").and_then(Value::as_bool).unwrap_or(false),
-                            "loaded": m.get("loaded").and_then(Value::as_bool).unwrap_or(false),
-                            "registration": m.get("registration"),
-                        }))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(json!({
-                "domain": "darkbloom",
-                "securityProfile": eff_profile.as_str(),
-                "offlineSessionEnforced": ctx.offline_session_enforced,
-                "networkServingAllowed": egress.allowed,
-                "egress": egress,
-                "daemon": {
-                    "pid": conn.pid,
-                    "instance": conn.instance,
-                    "version": state.get("version").and_then(Value::as_str),
-                    "state": state.get("state"),
-                    "linked": state.get("linked"),
-                    "providerStatus": state.get("providerStatus"),
-                    "providerName": state.get("providerName"),
-                    "machine": state.get("machine"),
-                    "memory": state.get("memory"),
-                    "autopilot": state.get("autopilot"),
-                    "endpointBaseUrl": state.get("endpoint").and_then(|e| e.get("baseUrl")),
-                    "activeModels": active_models,
-                    "activity": state.get("activity"),
-                    "metrics": state.get("metrics"),
-                }
-            }))
-        }
         "cloak_darkbloom_models" => {
             let only_downloaded = args.get("onlyDownloaded").and_then(Value::as_bool).unwrap_or(false);
             let want_net = args.get("includeNetworkEarnings").and_then(Value::as_bool).unwrap_or(true);
@@ -766,11 +1216,125 @@ mod tests {
         assert_eq!(err.1, "darkbloom_connection_unsafe");
         assert!(!err.2.contains(TEST_TOKEN));
 
-        // Dead PID returns 503 darkbloom_not_running
+        // Dead PID returns 503 darkbloom_not_running on operational tools, while
+        // cloak_darkbloom_status returns a structured not_installed/not_connected actionGraph.
         write_conn_file(tmp.path(), 41234, TEST_TOKEN, 999_999, 0o600);
-        let stale = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap_err();
-        assert_eq!(stale.0, 503);
-        assert_eq!(stale.1, "darkbloom_not_running");
+        let stale_models = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_models", &json!({}), &ctx).unwrap_err();
+        assert_eq!(stale_models.0, 503);
+        assert_eq!(stale_models.1, "darkbloom_not_running");
+
+        let status_not_installed = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(status_not_installed["installed"], false);
+        assert_eq!(status_not_installed["daemonRunning"], false);
+        assert_eq!(status_not_installed["actionGraph"]["stage"], "not_installed");
+        assert_eq!(status_not_installed["actionGraph"]["fundingRequired"], false);
+
+        // Once binary exists on disk (even while daemon PID is dead), stage becomes not_connected.
+        let bin_dir = tmp.path().join(".darkbloom").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("darkbloom"), b"stub").unwrap();
+        let status_not_connected = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(status_not_connected["installed"], true);
+        assert_eq!(status_not_connected["daemonRunning"], false);
+        assert_eq!(status_not_connected["actionGraph"]["stage"], "not_connected");
+    }
+
+    #[test]
+    fn action_graph_maps_unlinked_unverified_needs_model_and_cluster_pair_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unlinked_state = json!({
+            "protocol": 1, "version": "0.10.26", "state": "stopped", "linked": false,
+            "providerStatus": "offline",
+            "models": [
+                { "id": "qwen3-8b", "displayName": "Qwen3 8B", "downloaded": true, "eligible": true, "network": true }
+            ]
+        })
+        .to_string();
+        let unverified_pair_state = json!({
+            "protocol": 1, "version": "0.10.26", "state": "running", "linked": true,
+            "providerStatus": "untrusted", "readiness": "Awaiting attestation check",
+            "pair": { "model": "glm-5.3-flash", "state": "serving", "leads": true },
+            "account": { "signedIn": false },
+            "models": [
+                { "id": "qwen3-8b", "displayName": "Qwen3 8B", "downloaded": true, "eligible": true, "network": true, "serving": true }
+            ]
+        })
+        .to_string();
+        let no_model_state = json!({
+            "protocol": 1, "version": "0.10.26", "state": "stopped", "linked": false,
+            "models": [
+                { "id": "qwen3-8b", "displayName": "Qwen3 8B", "downloaded": false, "eligible": true, "network": true }
+            ]
+        })
+        .to_string();
+        let local_only_linked_state = json!({
+            "protocol": 1, "version": "0.10.26", "state": "running", "linked": true,
+            "providerStatus": "offline",
+            "models": [
+                { "id": "qwen3-8b", "displayName": "Qwen3 8B", "downloaded": true, "eligible": true, "network": true, "serving": true }
+            ]
+        })
+        .to_string();
+        let online_earning_state = json!({
+            "protocol": 1, "version": "0.10.26", "state": "running", "linked": true,
+            "providerStatus": "online",
+            "models": [
+                { "id": "qwen3-8b", "displayName": "Qwen3 8B", "downloaded": true, "eligible": true, "network": true, "serving": true }
+            ]
+        })
+        .to_string();
+        let port = spawn_mock_control(
+            TEST_TOKEN,
+            vec![
+                ("GET /control/v1/state", 200, unlinked_state, None),
+                ("GET /control/v1/state", 200, unverified_pair_state, None),
+                ("GET /control/v1/state", 200, no_model_state, None),
+                ("GET /control/v1/state", 200, local_only_linked_state, None),
+                ("GET /control/v1/state", 200, online_earning_state, None),
+            ],
+        );
+        write_conn_file(tmp.path(), port, TEST_TOKEN, std::process::id(), 0o600);
+        let ctx = make_ctx(SecurityProfile::PrivateCloud, false, false);
+
+        let s1 = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(s1["actionGraph"]["stage"], "needs_account_link");
+        assert_eq!(s1["actionGraph"]["fundingRequired"], false);
+        assert!(s1["actionGraph"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "account_not_linked"));
+        assert!(s1["actionGraph"]["blockedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["action"] == "cloak_darkbloom_earnings" && b["code"] == "account_not_linked"));
+
+        let s2 = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(s2["actionGraph"]["stage"], "identity_unverified");
+        let blockers2 = s2["actionGraph"]["blockers"].as_array().unwrap();
+        assert!(blockers2.iter().any(|b| b["code"] == "identity_unverified"));
+        assert!(blockers2.iter().any(|b| b["code"] == "dashboard_sign_in_needed"));
+        assert!(blockers2.iter().any(|b| b["code"] == "cluster_pair_active"));
+        assert!(s2["actionGraph"]["blockedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["action"] == "cloak_darkbloom_autopilot" && b["code"] == "cluster_pair_active"));
+
+        let s3 = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(s3["actionGraph"]["stage"], "needs_model");
+        assert!(s3["actionGraph"]["blockedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["action"] == "cloak_darkbloom_switch_model" && b["code"] == "needs_model"));
+
+        let s4 = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(s4["actionGraph"]["stage"], "serving_local");
+
+        let s5 = dispatch_darkbloom_mcp_tool(tmp.path(), tmp.path(), "cloak_darkbloom_status", &json!({}), &ctx).unwrap();
+        assert_eq!(s5["actionGraph"]["stage"], "earning");
     }
 
     #[test]

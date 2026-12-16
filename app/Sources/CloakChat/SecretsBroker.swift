@@ -60,21 +60,6 @@ public struct SecretsBrokerPolicy: Codable, Equatable, Sendable {
             hostLabel: cleaned.isEmpty ? "devbox" : cleaned, opPath: "", allowedVaults: ["Agents"], sshKeys: [],
             keySettings: [:], approvalCacheSeconds: 0, sshApprovalMaxMinutes: 30, approvalTimeoutSeconds: 60, error: nil)
     }
-
-    public func toJSONObject() -> [String: Any] {
-        var ks: [String: Any] = [:]
-        for (k, v) in keySettings {
-            var obj: [String: Any] = [:]
-            if let c = v.cacheSeconds { obj["cache_seconds"] = c }
-            if v.gitSigningOnly { obj["git_signing_only"] = true }
-            if !obj.isEmpty { ks[k] = obj }
-        }
-        return [
-            "host_label": hostLabel, "op_path": opPath, "allowed_vaults": allowedVaults, "ssh_keys": sshKeys,
-            "key_settings": ks, "approval_cache_seconds": approvalCacheSeconds,
-            "ssh_approval_max_minutes": sshApprovalMaxMinutes, "approval_timeout_seconds": approvalTimeoutSeconds,
-        ]
-    }
 }
 
 public struct SecretsBrokerApprovalSnapshot: Codable, Identifiable, Equatable, Sendable {
@@ -328,19 +313,6 @@ public final class SecretsBroker: @unchecked Sendable {
         return (try? CloakFFI.invoke("secrets_broker.resolve_op_path", params: Req(configured: configured)) as Res)?.path
     }
 
-    public static func defaultOpRead(opPath: String, ref: String) -> Result<String, SecretsBrokerError> {
-        let proc = Process(); proc.executableURL = URL(filePath: opPath); proc.arguments = ["read", "--no-newline", ref]
-        let outPipe = Pipe(), errPipe = Pipe(); proc.standardOutput = outPipe; proc.standardError = errPipe
-        do { try proc.run() } catch { return .failure(.init("1Password CLI not found at '\(opPath)'")) }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile(), errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failure(.init(errText.split(separator: "\n").last.map(String.init) ?? "op exit \(proc.terminationStatus)"))
-        }
-        return .success(String(decoding: outData, as: UTF8.self))
-    }
-
     public static func fingerprint(_ blob: Data) -> String {
         struct Req: Encodable { let blobBase64: String }; struct Res: Decodable { let fingerprint: String }
         return (try? CloakFFI.invoke("secrets_broker.fingerprint", params: Req(blobBase64: blob.base64EncodedString())) as Res)?.fingerprint ?? ""
@@ -355,18 +327,6 @@ public final class SecretsBroker: @unchecked Sendable {
         struct Req: Encodable { let signRequestBase64: String }; struct Res: Decodable { let hostFingerprint, user: String }
         guard let r: Res = try? CloakFFI.invoke("secrets_broker.login_target", params: Req(signRequestBase64: signRequest.base64EncodedString())) else { return nil }
         return (r.hostFingerprint, r.user)
-    }
-
-    public static func parseKnownHosts(at path: String) -> [SecretsBrokerKnownHost] {
-        struct Req: Encodable { let path: String }
-        return (try? CloakFFI.invoke("secrets_broker.parse_known_hosts", params: Req(path: path))) ?? []
-    }
-
-    public static func getSSHString(_ d: Data, at off: Int) -> (Data, Int)? {
-        guard off + 4 <= d.count else { return nil }
-        let n = Int((UInt32(d[off]) << 24) | (UInt32(d[off + 1]) << 16) | (UInt32(d[off + 2]) << 8) | UInt32(d[off + 3]))
-        guard off + 4 + n <= d.count else { return nil }
-        return (d.subdata(in: (off + 4)..<(off + 4 + n)), off + 4 + n)
     }
 
     public static func putSSHString(_ b: Data) -> Data {

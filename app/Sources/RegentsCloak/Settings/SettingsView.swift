@@ -228,7 +228,13 @@ struct SettingsView: View {
 
                 Button { AppDelegate.current?.showMainWindow() } label: {
                     HStack(spacing: 9) {
-                        Image(nsImage: CloakAppIconRenderer.previewImage(for: settings.appIconStyle)).resizable().interpolation(.high).frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        Image(nsImage: NSApp?.applicationIconImage
+                            ?? NSImage(named: NSImage.applicationIconName)
+                            ?? NSImage())
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Cloak Engine").font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                             Text(engineStatusSubtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -310,7 +316,7 @@ struct SettingsView: View {
     @ViewBuilder private func generalTabContent(_ tab: GeneralSubTab) -> some View {
         Group {
             switch tab {
-            case .preferences: GeneralPane(settings: settings, prompt: prompt, supervisor: supervisor, download: download, updates: updates, openFirewall: openFirewall)
+            case .preferences: GeneralPane(settings: settings, prompt: prompt, supervisor: supervisor, download: download, updates: updates, payer: payer, openFirewall: openFirewall)
             case .remoteHosts: RemoteHostsPane(settings: settings); case .interface: InterfacePane(settings: settings)
             case .themes: ThemesPane(settings: settings); case .shortcuts: ShortcutsPane(settings: settings, prompt: prompt)
             case .notifications: NotificationsPane(settings: settings)
@@ -433,14 +439,14 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
                 ViewThatFits(in: .horizontal) {
                     tabStrip(horizontalPadding: 10)
                     tabStrip(horizontalPadding: 6)
-                    ScrollView(.horizontal, showsIndicators: false) { tabStrip(horizontalPadding: 8).padding(.trailing, 18) }
-                        .mask(
-                            HStack(spacing: 0) {
-                                Rectangle().fill(.black)
-                                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: 18)
-                            }
-                        )
+                    Picker("Section", selection: $selection) {
+                        ForEach(tabs) { tab in
+                            Text(title(tab)).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
                 }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)

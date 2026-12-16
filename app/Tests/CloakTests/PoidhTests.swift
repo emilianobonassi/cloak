@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import Foundation
 import Synchronization
 import Testing
@@ -1022,5 +1022,245 @@ struct PoidhTests {
         let proposalOp = try JSONDecoder().decode(PoidhOpRecordDTO.self, from: proposalJSON)
         #expect(proposalOp.isPolicyEpochDrifted(livePolicyEpoch: 3) == false)
         #expect(proposalOp.isPolicyEpochDrifted(livePolicyEpoch: 4) == true)
+    }
+
+    @Test("POIDH state machines: verification stage/deadline, pinning posture, balance wei comparison, compact counts, and focus switching")
+    @MainActor
+    func stateMachineActionGraphHelpersAndStoreInvariants() async throws {
+        // 1. Compact counts & relative shortTimestamp(relativeTo:).
+        #expect(PoidhMoney.compactCount(1) == "1")
+        #expect(PoidhMoney.compactCount(1_250) == "1,250")
+        #expect(PoidhMoney.compactCount(12_400) == "12.4K")
+        #expect(PoidhMoney.compactCount(20_000) == "20K")
+        #expect(PoidhMoney.compactCount(1_284_000) == "1.3M")
+
+        let fixedNow = Date(timeIntervalSince1970: 1_797_300_000)
+        let twoHoursBefore = fixedNow.addingTimeInterval(-7_200)
+        let rel = PoidhMoney.shortTimestamp(twoHoursBefore, relativeTo: fixedNow)
+        #expect(rel != "Date unknown" && rel != "Just now")
+        #expect(rel.contains("2"))
+
+        // 2. Authoritative on-chain stage & deadline resolution.
+        let verifyVotingJSON = #"""
+        {
+          "status": "mismatch",
+          "network": "base", "chainId": 8453, "number": 1271, "contractId": 285,
+          "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+          "rpcEndpoint": "https://base-rpc.publicnode.com",
+          "verifiedViaTor": true, "checkedAtUtc": "2026-12-15T00:00:00Z",
+          "onChainStage": "voting",
+          "onChainIssuer": "0x1111111111111111111111111111111111111111",
+          "onChainAmountWei": "1000000000000000000", "onChainAmountEth": "1 ETH",
+          "onChainClaimer": "0x0000000000000000000000000000000000000000",
+          "onChainClaimId": 0, "votingClaimId": 9,
+          "voteTracker": { "yesWei": "10", "noWei": "0", "deadlineUnix": 1797400000 },
+          "minBountyWei": "1000000000000000", "minContributionWei": "10000000000000",
+          "mismatches": ["Stage mismatch"]
+        }
+        """#.data(using: .utf8)!
+        let verifyVoting = try JSONDecoder().decode(PoidhChainVerificationDTO.self, from: verifyVotingJSON)
+        #expect(verifyVoting.resolvedStage == .voting)
+        #expect(verifyVoting.resolvedVoteDeadline == Date(timeIntervalSince1970: 1_797_400_000))
+
+        // 3. IPFS pinning posture gating (LocalKubo blocked under offline / LocalOnly / AnonCloud).
+        let kuboJSON = #"""
+        {
+          "configured": true, "provider": "localKubo",
+          "endpointDisplay": "http://127.0.0.1:5001",
+          "secretBacking": "Keychain", "secretBackingOsManaged": true
+        }
+        """#.data(using: .utf8)!
+        let kubo = try JSONDecoder().decode(PoidhPinningStatusDTO.self, from: kuboJSON)
+        let privateOnline = PoidhPolicyContext(
+            securityProfile: .privateCloud, offlineSessionEnforced: false, preferTor: false
+        )
+        let privateOffline = PoidhPolicyContext(
+            securityProfile: .privateCloud, offlineSessionEnforced: true, preferTor: false
+        )
+        let anonTor = PoidhPolicyContext(
+            securityProfile: .anonCloud,
+            offlineSessionEnforced: false,
+            preferTor: true,
+            torSocksProxy: "/tmp/tor.sock"
+        )
+        let localOnly = PoidhPolicyContext(
+            securityProfile: .localOnly, offlineSessionEnforced: false, preferTor: false
+        )
+        #expect(kubo.isAllowed(under: privateOnline) == true)
+        #expect(kubo.isAllowed(under: privateOffline) == false)
+        #expect(kubo.isAllowed(under: anonTor) == false)
+        #expect(kubo.isAllowed(under: localOnly) == false)
+
+        // 4. Decimal big-int balance comparison & zero-balance detection (> UInt64.max wei!).
+        let bigBal = try JSONDecoder().decode(
+            PoidhChainBalanceDTO.self,
+            from: #"""
+            {"network":"base","chainId":8453,"address":"0x1111111111111111111111111111111111111111",
+             "balanceWei":"123456789000000000000000000","balanceEth":"123,456,789 ETH",
+             "pendingWithdrawalWei":"0","pendingWithdrawalEth":"0 ETH","hasWithdrawable":false,
+             "isEoa":true,"rpcEndpoint":"https://base-rpc.publicnode.com",
+             "verifiedViaTor":true,"checkedAtUtc":"2026-12-15T00:00:00Z"}
+            """#.data(using: .utf8)!
+        )
+        let zeroBal = try JSONDecoder().decode(
+            PoidhChainBalanceDTO.self,
+            from: #"""
+            {"network":"arbitrum","chainId":42161,"address":"0x1111111111111111111111111111111111111111",
+             "balanceWei":"0","balanceEth":"0 ETH",
+             "pendingWithdrawalWei":"0","pendingWithdrawalEth":"0 ETH","hasWithdrawable":false,
+             "isEoa":true,"rpcEndpoint":"https://arbitrum-one-rpc.publicnode.com",
+             "verifiedViaTor":true,"checkedAtUtc":"2026-12-15T00:00:00Z"}
+            """#.data(using: .utf8)!
+        )
+        #expect(!bigBal.isZeroBalance)
+        #expect(zeroBal.isZeroBalance)
+        #expect(bigBal.hasAtLeast(wei: "100000000000000000000000000"))
+        #expect(bigBal.hasAtLeast(wei: "123456789000000000000000000"))
+        #expect(!bigBal.hasAtLeast(wei: "123456789000000000000000001"))
+        #expect(!zeroBal.hasAtLeast(wei: "1"))
+
+        // 5. PoidhStore.load(.detail) switches focus to newly opened bounty without clobbering focus on pinned refresh.
+        let baseID = try PoidhID(link: "https://poidh.xyz/base/bounty/1271")
+        let arbID = try PoidhID(link: "https://poidh.xyz/arbitrum/bounty/181")
+        let baseData = try encodeJSON(
+            poidhItemJSON(network: "base", chainId: 8453, id: 1271, onChainId: 285, title: "Base One", detail: true)
+        )
+        let arbData = try encodeJSON(
+            poidhItemJSON(network: "arbitrum", chainId: 42161, id: 181, onChainId: 1, title: "Arb One", detail: true)
+        )
+        let (session, cleanup) = MockPoidhURLProtocol.makeSession { req in
+            let path = req.url?.path ?? ""
+            return path.contains("/arbitrum/") ? (200, "application/json", arbData) : (200, "application/json", baseData)
+        }
+        defer { cleanup() }
+
+        let store = PoidhStore()
+        store.focus = baseID
+        store.start(.detail(arbID))
+        let loadArb = try #require(store.pending)
+        await store.load(loadArb, using: session)
+        #expect(store.focus == arbID)
+
+        // When baseID is pinned and arbID is focused, refreshing baseID detail must NOT overwrite focus!
+        store.pin = baseID
+        store.start(.detail(baseID))
+        let loadPinned = try #require(store.pending)
+        await store.load(loadPinned, using: session)
+        #expect(store.focus == arbID)
+        #expect(store.pin == baseID)
+
+        // 6. Pinned proof artifact invalidates when claim title, description, file, or bounty changes.
+        let artifactJSON = #"""
+        {
+          "provider": "pinataJwt",
+          "mediaCid": "QmImg", "mediaUri": "ipfs://QmImg",
+          "metadataCid": "QmMeta", "metadataUri": "ipfs://QmMeta",
+          "gatewayPreviewUrl": "https://gateway.pinata.cloud/ipfs/QmMeta",
+          "scrubbedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "removedMetadataFields": ["EXIF"],
+          "verifiedViaTor": true
+        }
+        """#.data(using: .utf8)!
+        let artifact = try JSONDecoder().decode(PoidhPinnedClaimArtifactDTO.self, from: artifactJSON)
+        store.pinnedRecord = PoidhPinnedProofRecord(
+            bountyID: baseID,
+            sourcePath: "/tmp/proof.png",
+            claimName: "Sunset",
+            claimDescription: "Golden gate sunset",
+            artifact: artifact
+        )
+        let matchTrimmed = store.matchingPinnedArtifact(
+            bountyID: baseID, sourcePath: "/tmp/proof.png", claimName: "  Sunset ", claimDescription: "Golden gate sunset"
+        )
+        let mismatchTitle = store.matchingPinnedArtifact(
+            bountyID: baseID, sourcePath: "/tmp/proof.png", claimName: "Edited Title", claimDescription: "Golden gate sunset"
+        )
+        let mismatchBounty = store.matchingPinnedArtifact(
+            bountyID: arbID, sourcePath: "/tmp/proof.png", claimName: "Sunset", claimDescription: "Golden gate sunset"
+        )
+        let mismatchFile = store.matchingPinnedArtifact(
+            bountyID: baseID, sourcePath: "/tmp/other.png", claimName: "Sunset", claimDescription: "Golden gate sunset"
+        )
+        #expect(matchTrimmed != nil)
+        #expect(mismatchTitle == nil)
+        #expect(mismatchBounty == nil)
+        #expect(mismatchFile == nil)
+
+        // 7. allLoadedBalancesZero tracks configured wallet + non-empty zero-only balances cleanly.
+        let walletJSON = #"""
+        {
+          "configured": true,
+          "walletAddress": "0x1111111111111111111111111111111111111111",
+          "keyStoredInVault": true,
+          "secretBacking": "Keychain",
+          "secretBackingOsManaged": true
+        }
+        """#.data(using: .utf8)!
+        let walletReady = try JSONDecoder().decode(PoidhWalletStatusDTO.self, from: walletJSON)
+        store.applyBreakUIFixture(
+            page: nil, pin: nil, focus: nil, withdrawalError: nil, proofError: nil,
+            walletStatus: walletReady, walletBalances: [:]
+        )
+        #expect(!store.allLoadedBalancesZero)
+        store.applyBreakUIFixture(
+            page: nil, pin: nil, focus: nil, withdrawalError: nil, proofError: nil,
+            walletStatus: walletReady, walletBalances: [.arbitrum: zeroBal]
+        )
+        #expect(store.allLoadedBalancesZero)
+        store.applyBreakUIFixture(
+            page: nil, pin: nil, focus: nil, withdrawalError: nil, proofError: nil,
+            walletStatus: walletReady, walletBalances: [.base: bigBal, .arbitrum: zeroBal]
+        )
+        #expect(!store.allLoadedBalancesZero)
+
+        // 8. P1-2: refreshOps monotonic opsGeneration drops stale ops, notifications, and errors.
+        let opsStore = PoidhStore()
+        opsStore.connect(.direct)
+        let staleOp = try makePreparedOpDTO(opId: "stale-resurrect-op")
+        let notifiedIDs = Mutex<[String]>([])
+        opsStore.onNotifyEvent = { id, _, _, _ in notifiedIDs.withLock { $0.append(id) } }
+        let stalePolicy = PoidhPolicyContext(
+            dataDir: "/tmp/poidh-gen-test", securityProfile: .privateCloud,
+            offlineSessionEnforced: false, preferTor: false
+        )
+        let refreshGate = Mutex<CheckedContinuation<[PoidhOpRecordDTO], Error>?>(nil)
+        let slowTask = Task {
+            await opsStore.refreshOps(policy: stalePolicy) { _ in
+                try await withCheckedThrowingContinuation { cont in
+                    refreshGate.withLock { $0 = cont }
+                }
+            }
+        }
+        for _ in 0..<50 {
+            if refreshGate.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Supersede generation via a newer refreshOps returning empty list (simulating dismissal).
+        await opsStore.refreshOps(policy: stalePolicy) { _ in [] }
+        // Complete the older slow refreshOps -> MUST NOT overwrite ops or emit notifications.
+        refreshGate.withLock { $0 }?.resume(returning: [staleOp])
+        await slowTask.value
+        #expect(opsStore.ops.isEmpty)
+        #expect(opsStore.txError == nil)
+        #expect(notifiedIDs.withLock { $0 }.isEmpty)
+
+        // Also verify stale error completion after !canRead teardown does NOT mutate txError.
+        struct StaleOpsErr: Error {}
+        let errGate = Mutex<CheckedContinuation<[PoidhOpRecordDTO], Error>?>(nil)
+        let errTask = Task {
+            await opsStore.refreshOps(policy: stalePolicy) { _ in
+                try await withCheckedThrowingContinuation { cont in
+                    errGate.withLock { $0 = cont }
+                }
+            }
+        }
+        for _ in 0..<50 {
+            if errGate.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        opsStore.connect(.blocked(offline: true, disallowed: false, service: "POIDH"))
+        errGate.withLock { $0 }?.resume(throwing: StaleOpsErr())
+        await errTask.value
+        #expect(opsStore.txError == nil)
     }
 }

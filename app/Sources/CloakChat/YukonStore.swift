@@ -127,6 +127,7 @@ public final class YukonStore {
     public typealias WriteSkillHandler = @Sendable (_ content: String) throws -> [URL]
     public typealias PreflightHandler = @Sendable (_ notes: String, _ privateTerms: [String]) async throws -> YukonPreflightReply
     public typealias OwnerAuthHandler = @Sendable (_ reason: String) async throws -> Void
+    public typealias OpsHandler = @Sendable (_ action: String, _ requestData: Data) async throws -> Data
 
     public var page = Page.challenges {
         didSet {
@@ -140,13 +141,11 @@ public final class YukonStore {
             }
         }
     }
-    public var query = "" { didSet { if query.count > 512 { query = String(query.prefix(512)) }; catalogLimit = 50 } }
-    public var crypto = false { didSet { catalogLimit = 50 } }
-    public var status = "All" { didSet { catalogLimit = 50 } }
-    public var host: YukonTrack.Host? { didSet { catalogLimit = 50 } }
-    public var catalogLimit = 50
-    public var resultQuery = "" { didSet { if resultQuery.count > 256 { resultQuery = String(resultQuery.prefix(256)) }; limit = 30 } }
-    public var limit = 30
+    public var query = "" { didSet { if query.count > 512 { query = String(query.prefix(512)) } } }
+    public var crypto = false
+    public var status = "All"
+    public var host: YukonTrack.Host?
+    public var resultQuery = "" { didSet { if resultQuery.count > 256 { resultQuery = String(resultQuery.prefix(256)) } } }
     public var confirmingClear = false
     public var pickingFolder = false
     public var notice: String?
@@ -162,6 +161,10 @@ public final class YukonStore {
     private var task: Task<Void, Never>?
     private var opToken: UInt64 = 0
     private var opsToken: UInt64 = 0
+    private var ledgerToken: UInt64 = 0
+    private var pendingLedgerWrites = 0
+    private var deletedExperimentIDs: Set<UUID> = []
+    private var lastMirrorTask: Task<Void, Never>?
     @ObservationIgnored private var draftToken: UInt64 = 0
     private var restored = false
     private var transport = TransportPolicy(visible: false, securityProfile: "localOnly", offline: true, viaTor: true, torProxy: nil)
@@ -174,15 +177,25 @@ public final class YukonStore {
     private let writeSkill: WriteSkillHandler
     private let invokePreflight: PreflightHandler
     private let authenticateOwner: OwnerAuthHandler
+    private let invokeOpsRaw: OpsHandler?
     private var stateFile: URL { directory.appending(path: "state.json") }
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     public func applyBreakUIFixture(
-        cache: YukonCacheFile, notice: String?, retryAfter: Date?, cacheNeedsSave: Bool
+        cache: YukonCacheFile, notice: String?, retryAfter: Date?, cacheNeedsSave: Bool,
+        stagedOps: [YukonSubmissionOpDTO] = [], unsavedReceipt: YukonReceipt? = nil
     ) {
-        isBreakUIFixture = true; restored = true
-        self.cache = cache; self.notice = notice
-        self.retryAfter = retryAfter; self.cacheNeedsSave = cacheNeedsSave
+        isBreakUIFixture = true
+        restored = true
+        self.cache = cache
+        self.notice = notice
+        self.retryAfter = retryAfter
+        self.cacheNeedsSave = cacheNeedsSave
+        self.stagedOps = stagedOps
+        self.pendingReceipts = [:]
+        if let unsavedReceipt, let sel = cache.selected?.id {
+            self.pendingReceipts[sel] = YukonPinnedReceipt(receipt: unsavedReceipt, savedAt: now(), lastSeenAt: now())
+        }
     }
     #endif
 
@@ -235,7 +248,8 @@ public final class YukonStore {
         writeState: WriteStateHandler? = nil,
         writeSkill: WriteSkillHandler? = nil,
         invokePreflight: PreflightHandler? = nil,
-        authenticateOwner: OwnerAuthHandler? = nil
+        authenticateOwner: OwnerAuthHandler? = nil,
+        invokeOps: OpsHandler? = nil
     ) {
         self.directory = directory
         let defaultDir = Places.support.appending(path: "Yukon/v1")
@@ -249,6 +263,7 @@ public final class YukonStore {
         self.authenticateOwner = authenticateOwner ?? { reason in
             try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
         }
+        self.invokeOpsRaw = invokeOps
     }
 
     public func isRateLimited(at date: Date? = nil) -> Bool {
@@ -257,20 +272,12 @@ public final class YukonStore {
 
     public func scheduleDates(at date: Date? = nil) -> [Date] {
         let base = date ?? now()
-        var future = Set<Date>()
-        for candidate in [
-            retryAfter,
-            cache.catalogDate?.addingTimeInterval(300),
-            trackState.resultsDate?.addingTimeInterval(300),
-            cache.selected?.deadline,
-        ].compactMap({ $0 }) where candidate > base {
-            future.insert(candidate)
-        }
-        for track in cache.tracks {
-            if let deadline = track.deadline, deadline > base {
-                future.insert(deadline)
-            }
-        }
+        let fixed: [Date?] = [
+            retryAfter, cache.catalogDate?.addingTimeInterval(300),
+            trackState.resultsDate?.addingTimeInterval(300), cache.selected?.deadline,
+        ]
+        let approvals = stagedOps.filter { $0.phase == "approved" }.compactMap { $0.approval.flatMap { yukonDate($0.expiresAtRfc3339) } }
+        let future = Set((fixed.compactMap { $0 } + cache.tracks.compactMap(\.deadline) + approvals).filter { $0 > base })
         return [base] + future.sorted().prefix(256)
     }
 
@@ -433,6 +440,7 @@ public final class YukonStore {
         if list.count > 100 { list = Array(list.prefix(100)) }
         cache.byTrack[trackID, default: .init()].experiments = list
         persistCache()
+        mirrorLedgerUpsert(exp, trackID: trackID)
         return exp
     }
 
@@ -440,7 +448,9 @@ public final class YukonStore {
         guard let trackID = cache.selected?.id,
               let idx = cache.byTrack[trackID]?.experiments.firstIndex(where: { $0.id == experimentID }) else { return }
         mutate(&cache.byTrack[trackID]!.experiments[idx])
+        let updated = cache.byTrack[trackID]!.experiments[idx]
         persistCache()
+        mirrorLedgerUpsert(updated, trackID: trackID)
     }
 
     public func recordTrial(_ valueMs: Double, for experimentID: UUID) {
@@ -468,8 +478,32 @@ public final class YukonStore {
 
     public func deleteExperiment(_ experimentID: UUID) {
         guard let trackID = cache.selected?.id else { return }
+        deletedExperimentIDs.insert(experimentID)
         cache.byTrack[trackID]?.experiments.removeAll { $0.id == experimentID }
         persistCache()
+        struct DelP: Encodable, Sendable { let entryId: String }
+        struct DelR: Decodable, Sendable { let deleted: Bool }
+        mirrorLedger("ledger_delete", payload: DelP(entryId: experimentID.uuidString.lowercased()), as: DelR.self)
+    }
+
+    private func mirrorLedgerUpsert(_ exp: YukonExperiment, trackID: UUID) {
+        struct UpsertR: Decodable, Sendable { let entry: YukonSharedLedgerEntryDTO }
+        mirrorLedger("ledger_upsert", payload: YukonSharedLedgerEntryDTO(from: exp, trackID: trackID), as: UpsertR.self)
+    }
+
+    private func mirrorLedger<P: Encodable & Sendable, R: Decodable & Sendable>(_ action: String, payload: P, as _: R.Type) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        ledgerToken &+= 1
+        pendingLedgerWrites += 1
+        let prev = lastMirrorTask
+        lastMirrorTask = Task { @MainActor [weak self] in
+            await prev?.value
+            guard let self else { return }
+            defer { self.pendingLedgerWrites = max(0, self.pendingLedgerWrites - 1) }
+            let _: R? = try? await self.invokeOps(action, payload: payload)
+        }
     }
 
     public func updateCampaign(_ mutate: (inout YukonCampaignPlan) -> Void) {
@@ -598,7 +632,9 @@ public final class YukonStore {
     }
 
     public func withdrawReview() {
-        guard activeOp == .idle, let id = cache.selected?.id, cache.byTrack[id]?.candidates.first?.reviewedAt != nil else { return }
+        guard activeOp == .idle, !pickingFolder,
+              let id = cache.selected?.id,
+              cache.byTrack[id]?.candidates.first?.reviewedAt != nil else { return }
         cache.byTrack[id]?.candidates[0].reviewedAt = nil
         persistCache()
     }
@@ -618,7 +654,10 @@ public final class YukonStore {
     public func refresh(results: Bool = false) {
         guard !pickingFolder else { return }
         let track = results ? cache.selected : nil
-        if results && !selectedInCatalog { return }
+        if results && !selectedInCatalog {
+            notice = "This track isn’t in the current catalog. Refresh challenges first."
+            return
+        }
         var req: [String: String] = ["op": track == nil ? "catalog" : "history"]
         if let track {
             req["trackId"] = track.id.uuidString.lowercased()
@@ -729,6 +768,8 @@ public final class YukonStore {
         }
         cancelDraft()
         opsToken &+= 1
+        ledgerToken &+= 1
+        deletedExperimentIDs.removeAll()
         stagedOps = []
         cache = YukonCacheFile()
         pendingReceipts = [:]
@@ -795,25 +836,65 @@ public final class YukonStore {
     private struct OpsSingleReply: Decodable, Sendable { let op: YukonSubmissionOpDTO }
 
     private func invokeOps<P: Encodable & Sendable, R: Decodable & Sendable>(
-        _ action: String,
-        payload: P,
-        privateTerms: [String] = []
+        _ action: String, payload: P, privateTerms: [String] = []
     ) async throws -> R {
         let req = OpsEnvelope(
             dataDir: opsDataDir?.path, action: action, payload: payload,
             securityProfile: transport.securityProfile, offlineSessionEnforced: transport.offline,
             policyEpoch: nil, privateTerms: privateTerms
         )
+        if let custom = invokeOpsRaw {
+            return try JSONDecoder().decode(R.self, from: try await custom(action, try JSONEncoder().encode(req)))
+        }
         return try await CloakFFI.invokeDetached("yukon.ops", params: req)
     }
 
     public func refreshOps(for trackID: UUID? = nil) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         struct ListP: Encodable, Sendable { let trackId: String? }
+        struct LedgerListR: Decodable, Sendable { let entries: [YukonSharedLedgerEntryDTO] }
         let target = trackID ?? cache.selected?.id
         let token = opsToken
-        if let reply: OpsListReply = try? await invokeOps("list", payload: ListP(trackId: target?.uuidString.lowercased())) {
+        let idStr = target?.uuidString.lowercased()
+        if let reply: OpsListReply = try? await invokeOps("list", payload: ListP(trackId: idStr)) {
             guard token == opsToken, target == cache.selected?.id else { return }
             stagedOps = reply.ops
+        }
+        guard let target else { return }
+        await lastMirrorTask?.value
+        let myLedgerToken = ledgerToken
+        guard token == opsToken, target == cache.selected?.id else { return }
+        if let ledger: LedgerListR = try? await invokeOps("ledger_list", payload: ListP(trackId: idStr)) {
+            guard token == opsToken, myLedgerToken == ledgerToken, pendingLedgerWrites == 0, target == cache.selected?.id else { return }
+            mergeSharedLedger(ledger.entries, for: target)
+        }
+    }
+
+    private func mergeSharedLedger(_ entries: [YukonSharedLedgerEntryDTO], for trackID: UUID) {
+        guard !entries.isEmpty else { return }
+        var list = cache.byTrack[trackID]?.experiments ?? []
+        var changed = false
+        for incoming in entries.map({ $0.toExperiment() }) where !deletedExperimentIDs.contains(incoming.id) {
+            if let idx = list.firstIndex(where: { $0.id == incoming.id }) {
+                var merged = list[idx]
+                if merged.trialsMs.count < incoming.trialsMs.count { merged.trialsMs = incoming.trialsMs }
+                merged.status = incoming.status
+                merged.notes = incoming.notes
+                merged.recordedBy = merged.recordedBy ?? incoming.recordedBy
+                if merged != list[idx] {
+                    list[idx] = merged
+                    changed = true
+                }
+            } else {
+                list.insert(incoming, at: 0)
+                changed = true
+            }
+        }
+        if changed {
+            cache.byTrack[trackID, default: .init()].experiments = Array(list.prefix(100))
+            persistCache()
         }
     }
 
@@ -862,138 +943,102 @@ public final class YukonStore {
             }
             return reply.op
         } catch {
-            if token == opsToken { notice = error.localizedDescription }
+            if token == opsToken, transport.visible, cache.selected?.id == track.id {
+                notice = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    private func runOpAction<P: Encodable & Sendable>(
+        _ opId: UUID, action: String, payload: P, privateTerms: [String] = [],
+        noticeFor: (YukonSubmissionOpDTO) -> String
+    ) async -> YukonSubmissionOpDTO? {
+        guard !busyOpIDs.contains(opId) else { return nil }
+        busyOpIDs.insert(opId)
+        defer { busyOpIDs.remove(opId) }
+        let token = opsToken
+        let expectedTrack = cache.selected?.id
+        do {
+            let reply: OpsSingleReply = try await invokeOps(action, payload: payload, privateTerms: privateTerms)
+            if token == opsToken, transport.visible, cache.selected?.id == reply.op.trackId {
+                await refreshOps(for: reply.op.trackId)
+                notice = noticeFor(reply.op)
+            }
+            return reply.op
+        } catch {
+            if token == opsToken, transport.visible, cache.selected?.id == expectedTrack { notice = error.localizedDescription }
             return nil
         }
     }
 
     @discardableResult
     public func proposeSubmission(
-        opId: UUID,
-        model: String,
-        harness: String,
-        publicNote: String,
-        privateTerms: [String] = []
+        opId: UUID, model: String, harness: String, publicNote: String, privateTerms: [String] = []
     ) async -> YukonSubmissionOpDTO? {
-        guard !busyOpIDs.contains(opId) else { return nil }
-        busyOpIDs.insert(opId)
-        defer { busyOpIDs.remove(opId) }
-        let token = opsToken
         struct ProposeP: Encodable, Sendable { let opId, model, harness, publicNote: String }
-        do {
-            let reply: OpsSingleReply = try await invokeOps(
-                "propose",
-                payload: ProposeP(opId: opId.uuidString.lowercased(), model: model, harness: harness, publicNote: publicNote),
-                privateTerms: privateTerms
-            )
-            if token == opsToken, cache.selected?.id == reply.op.trackId {
-                await refreshOps(for: reply.op.trackId)
-                notice = "Proposal ready for explicit owner review."
-            }
-            return reply.op
-        } catch {
-            if token == opsToken { notice = error.localizedDescription }
-            return nil
-        }
+        return await runOpAction(
+            opId, action: "propose",
+            payload: ProposeP(opId: opId.uuidString.lowercased(), model: model, harness: harness, publicNote: publicNote),
+            privateTerms: privateTerms
+        ) { _ in "Proposal ready for explicit owner review." }
     }
 
     @discardableResult
     public func approveSubmission(opId: UUID) async -> YukonSubmissionOpDTO? {
         guard !busyOpIDs.contains(opId) else { return nil }
         busyOpIDs.insert(opId)
-        defer { busyOpIDs.remove(opId) }
         let token = opsToken
         let selectedTrack = cache.selected?.id
         do {
             try await authenticateOwner("Approve frozen Yukon submission plan locally (no automatic CLI submit).")
         } catch {
-            if token == opsToken { notice = error.localizedDescription }
+            busyOpIDs.remove(opId)
+            if token == opsToken, transport.visible, cache.selected?.id == selectedTrack { notice = error.localizedDescription }
             return nil
         }
-        guard token == opsToken, transport.visible, cache.selected?.id == selectedTrack else {
-            notice = "Approval cancelled because the active track or view changed."
-            return nil
+        busyOpIDs.remove(opId)
+        guard token == opsToken, transport.visible, cache.selected?.id == selectedTrack else { return nil }
+        struct ApproveP: Encodable, Sendable {
+            let opId, approvingDeviceId: String
+            let ttlSecs: Int
         }
-        struct ApproveP: Encodable, Sendable { let opId, approvingDeviceId: String; let ttlSecs: Int }
-        do {
-            let reply: OpsSingleReply = try await invokeOps(
-                "approve",
-                payload: ApproveP(opId: opId.uuidString.lowercased(), approvingDeviceId: "cloak-macos-owner", ttlSecs: 300)
-            )
-            if token == opsToken, cache.selected?.id == reply.op.trackId {
-                await refreshOps(for: reply.op.trackId)
-                notice = "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit stays disabled until verified."
-            }
-            return reply.op
-        } catch {
-            if token == opsToken { notice = error.localizedDescription }
-            return nil
-        }
+        return await runOpAction(
+            opId, action: "approve",
+            payload: ApproveP(opId: opId.uuidString.lowercased(), approvingDeviceId: "cloak-macos-owner", ttlSecs: 300)
+        ) { _ in "Frozen approval recorded locally (ApprovalBindingV3). Native CLI submit stays disabled until verified." }
     }
 
     public func withdrawProposal(opId: UUID) async {
-        guard !busyOpIDs.contains(opId) else { return }
-        busyOpIDs.insert(opId)
-        defer { busyOpIDs.remove(opId) }
-        let token = opsToken
         struct WithdrawP: Encodable, Sendable { let opId: String }
-        do {
-            let reply: OpsSingleReply = try await invokeOps("withdraw", payload: WithdrawP(opId: opId.uuidString.lowercased()))
-            if token == opsToken, cache.selected?.id == reply.op.trackId {
-                await refreshOps(for: reply.op.trackId)
-                notice = "Proposal withdrawn."
-            }
-        } catch {
-            if token == opsToken { notice = error.localizedDescription }
-        }
+        _ = await runOpAction(
+            opId, action: "withdraw", payload: WithdrawP(opId: opId.uuidString.lowercased())
+        ) { _ in "Proposal withdrawn." }
     }
 
     public func reconcileSubmission(opId: UUID) async {
-        guard !busyOpIDs.contains(opId) else { return }
-        busyOpIDs.insert(opId)
-        defer { busyOpIDs.remove(opId) }
-        let token = opsToken
-        struct ReconcileP: Encodable, Sendable { let opId: String; let receipts: [YukonReceipt] }
+        struct ReconcileP: Encodable, Sendable {
+            let opId: String
+            let receipts: [YukonReceipt]
+        }
         let rows = trackState.history?.submissions ?? []
-        do {
-            let reply: OpsSingleReply = try await invokeOps("reconcile", payload: ReconcileP(opId: opId.uuidString.lowercased(), receipts: rows))
-            if token == opsToken, cache.selected?.id == reply.op.trackId {
-                await refreshOps(for: reply.op.trackId)
-                notice = reply.op.statusNote ?? "Reconciliation updated."
-            }
-        } catch {
-            if token == opsToken { notice = error.localizedDescription }
+        _ = await runOpAction(opId, action: "reconcile", payload: ReconcileP(opId: opId.uuidString.lowercased(), receipts: rows)) {
+            $0.statusNote ?? "Reconciliation updated."
         }
     }
 
     @discardableResult
     public func resolveNeedsAttention(opId: UUID, remoteSubmissionId: UUID?, resolutionNote: String) async -> YukonSubmissionOpDTO? {
-        guard !busyOpIDs.contains(opId) else { return nil }
-        busyOpIDs.insert(opId)
-        defer { busyOpIDs.remove(opId) }
-        let token = opsToken
         struct ResolveP: Encodable, Sendable {
-            let opId: String
+            let opId, resolutionNote: String
             let remoteSubmissionId: String?
-            let resolutionNote: String
         }
-        do {
-            let reply: OpsSingleReply = try await invokeOps(
-                "resolve",
-                payload: ResolveP(
-                    opId: opId.uuidString.lowercased(),
-                    remoteSubmissionId: remoteSubmissionId?.uuidString.lowercased(),
-                    resolutionNote: resolutionNote
-                )
+        return await runOpAction(
+            opId, action: "resolve",
+            payload: ResolveP(
+                opId: opId.uuidString.lowercased(), resolutionNote: resolutionNote,
+                remoteSubmissionId: remoteSubmissionId?.uuidString.lowercased()
             )
-            if token == opsToken, cache.selected?.id == reply.op.trackId {
-                await refreshOps(for: reply.op.trackId)
-                notice = reply.op.statusNote ?? "Resolved manually."
-            }
-            return reply.op
-        } catch {
-            if token == opsToken { notice = error.localizedDescription }
-            return nil
-        }
+        ) { $0.statusNote ?? "Resolved manually." }
     }
 }

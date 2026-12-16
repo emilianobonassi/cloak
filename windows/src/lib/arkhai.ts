@@ -102,28 +102,145 @@ export function createArkhaiEpochGate() {
     },
     invalidateAll(): void {
       epochs.snapshot += 1;
-      epochs.wallet += 1;
-      epochs.orderbook += 1;
-      epochs.route += 1;
+      this.invalidateNetworkBound();
     },
   };
 }
 
+const IN_FLIGHT_STATUSES = new Set([
+  "lockSubmitting", "approvePending", "pendingReceipt", "reclaimPending", "reclaimSubmitting",
+]);
+
+export function canDismissDeal(
+  d: Pick<AlkahestDealDto, "stage" | "approveTxHash" | "escrowTxHash" | "reclaimTxHash" | "escrowUid" | "broadcastStatus">,
+): boolean {
+  return d.stage === "demand"
+    && !d.approveTxHash && !d.escrowTxHash && !d.reclaimTxHash && !d.escrowUid
+    && !(d.broadcastStatus && IN_FLIGHT_STATUSES.has(d.broadcastStatus));
+}
+
+/** Returns the earliest deadline needing backend journal reconcile (escrowLocked/arbiterCheck only). */
 export function nextDealDeadlineMs(
   deals: ReadonlyArray<{ stage: string; liveBroadcast?: boolean; broadcastStatus?: string | null; escrowUid?: string | null; reclaimDeadlineUtc?: string | null }>,
   nowMs: number,
 ): number | null {
   let nearest: number | null = null;
   for (const d of deals) {
-    if (d.stage !== "escrowLocked" && d.stage !== "arbiterCheck") continue;
-    if (d.liveBroadcast && d.broadcastStatus !== "confirmed" && !d.escrowUid) continue;
-    if (!d.reclaimDeadlineUtc) continue;
+    const serverReconciled = (d.stage === "escrowLocked" || d.stage === "arbiterCheck")
+      && (!d.liveBroadcast || d.broadcastStatus === "confirmed" || Boolean(d.escrowUid));
+    if (!serverReconciled || !d.reclaimDeadlineUtc) continue;
     const ms = Date.parse(d.reclaimDeadlineUtc);
     if (!Number.isFinite(ms)) continue;
     if (ms <= nowMs) return nowMs;
     if (nearest === null || ms < nearest) nearest = ms;
   }
   return nearest;
+}
+
+/** Returns the earliest strictly-future client-side UI flip instant (never returns <= nowMs). */
+export function nextClientFlipMs(
+  deals: ReadonlyArray<{ stage: string; liveBroadcast?: boolean; reclaimDeadlineUtc?: string | null }>,
+  proposals: ReadonlyArray<{ status?: string; reclaimDeadlineUtc?: string | null }>,
+  nowMs: number,
+): number | null {
+  let nearest: number | null = null;
+  const trackFuture = (utc?: string | null) => {
+    if (!utc) return;
+    const ms = Date.parse(utc);
+    if (!Number.isFinite(ms) || ms <= nowMs) return;
+    if (nearest === null || ms < nearest) nearest = ms;
+  };
+  for (const d of deals) {
+    if (d.stage === "demand" || (Boolean(d.liveBroadcast) && d.stage === "disputed")) {
+      trackFuture(d.reclaimDeadlineUtc);
+    }
+  }
+  for (const p of proposals) {
+    if (p.status === "pendingOwnerApproval") trackFuture(p.reclaimDeadlineUtc);
+  }
+  return nearest;
+}
+
+export type NextActionKind =
+  | "switchMainnet" | "switchSim" | "createWallet" | "checkBalances" | "copyAddress"
+  | "openDeals" | "openAgents" | "compareOffers";
+
+export interface NextArkhaiAction {
+  kind: NextActionKind;
+  headline: string;
+  detail: string;
+  cta: string;
+  tone: "info" | "warn";
+}
+
+export function getNextArkhaiAction(opts: {
+  liveMode: boolean; network: ArkhaiNetworkId; postureAllowed: boolean; hasWallet: boolean;
+  walletChecked: boolean; hasMinGas: boolean; hasUsdc: boolean;
+  dealStates: ReadonlyArray<{ kind: DealActionKind }>; pendingLiveProposals: number; hasQuotes: boolean;
+}): NextArkhaiAction | null {
+  const net = networkMeta(opts.network).label;
+  if (opts.liveMode && !opts.postureAllowed) return { kind: "switchSim", headline: "Live mode paused by privacy mode", detail: "Direct HTTPS requires Private Cloud with Offline Session off — or switch to Simulation.", cta: "Switch to Simulation", tone: "warn" };
+  if (opts.liveMode && !networkMeta(opts.network).liveEscrowSupported) return { kind: "switchMainnet", headline: "Base Mainnet is read-only", detail: "Alkahest escrow is live on Ethereum Mainnet and Base Sepolia.", cta: "Switch to Ethereum Mainnet", tone: "warn" };
+  if (opts.liveMode && !opts.hasWallet) return { kind: "createWallet", headline: "Create your dedicated Arkhai Wallet", detail: "Isolated from Venice/Base wallets and ready for Ethereum Mainnet or Base Sepolia.", cta: "Create Arkhai Wallet", tone: "warn" };
+  if (opts.liveMode && !opts.walletChecked) return { kind: "checkBalances", headline: "Check Arkhai Wallet balances", detail: `Verify USDC and ETH gas on ${net} before locking.`, cta: "Refresh Balances", tone: "info" };
+  if (opts.liveMode && (!opts.hasMinGas || !opts.hasUsdc)) {
+    const need = !opts.hasMinGas && !opts.hasUsdc ? "ETH gas and USDC" : !opts.hasMinGas ? "ETH for gas" : "USDC";
+    return { kind: "copyAddress", headline: `Fund Arkhai Wallet with ${need}`, detail: `Copy your Arkhai address to fund on ${net}, or test risk-free in Simulation.`, cta: "Copy Address", tone: "warn" };
+  }
+  const has = (k: DealActionKind) => opts.dealStates.some((s) => s.kind === k);
+  if (has("awaitingApproveTx") || has("awaitingEscrowConfirm") || has("awaitingReclaimConfirm")) return { kind: "openDeals", headline: "On-chain transaction confirming", detail: "Open Deals and select Check Status to capture receipts and Escrow UIDs.", cta: "Open Deals", tone: "info" };
+  if (has("readyToReclaim")) return { kind: "openDeals", headline: "Escrow ready to reclaim (100%)", detail: "Open Deals to recover escrowed funds cleanly.", cta: "Open Deals", tone: "warn" };
+  if (opts.pendingLiveProposals > 0) return { kind: "openAgents", headline: `${plural(opts.pendingLiveProposals, "agent proposal")} waiting`, detail: "Review and approve or decline coding-agent compute proposals.", cta: "Review Proposals", tone: "warn" };
+  if (has("readyToVerify")) return { kind: "openDeals", headline: "Verify delivered GPU hardware", detail: "Open Deals and paste nvidia-smi output before settling.", cta: "Open Deals", tone: "info" };
+  if (has("readyToLock") || has("resumeLock")) return { kind: "openDeals", headline: "Staged deal ready to lock", detail: "Confirm compute terms and authorize escrow in Deals.", cta: "Open Deals", tone: "info" };
+  if (has("demandExpired")) return { kind: "openDeals", headline: "Staged deal deadline passed", detail: "Open Deals to re-stage fresh terms or dismiss the expired draft.", cta: "Open Deals", tone: "warn" };
+  if (opts.dealStates.length === 0) return { kind: "compareOffers", headline: "Start your first Alkahest escrow", detail: opts.hasQuotes ? "Review your compared offers below and select Start Escrow." : "Load example offers or connect a live SCM registry to compare GPU deals.", cta: opts.hasQuotes ? "View Offers" : "Try Example Offers", tone: "info" };
+  return null;
+}
+
+export type DealActionKind =
+  | "demandExpired" | "awaitingApproveTx" | "readyToLock" | "resumeLock" | "awaitingEscrowConfirm"
+  | "readyToVerify" | "fulfilledSim" | "fulfilledLive" | "disputedWaiting" | "readyToReclaim" | "awaitingReclaimConfirm" | "terminal";
+
+export function isDeadlineExpired(utc: string | null | undefined, nowMs: number): boolean {
+  if (!utc) return false;
+  const ms = Date.parse(utc);
+  return Number.isFinite(ms) && nowMs >= ms;
+}
+
+export function getDealActionState(
+  d: Pick<AlkahestDealDto, "stage" | "liveBroadcast" | "broadcastStatus" | "escrowUid" | "reclaimDeadlineUtc">,
+  nowMs: number,
+): { kind: DealActionKind; remaining?: string } {
+  const live = Boolean(d.liveBroadcast);
+  const expired = isDeadlineExpired(d.reclaimDeadlineUtc, nowMs);
+  if (live && (d.broadcastStatus === "reclaimPending" || d.broadcastStatus === "reclaimSubmitting")) return { kind: "awaitingReclaimConfirm" };
+  if (d.stage === "demand") {
+    if (live && (d.broadcastStatus === "approvePending" || d.broadcastStatus === "lockSubmitting")) return { kind: "awaitingApproveTx" };
+    if (expired) return { kind: "demandExpired" };
+    return { kind: live && d.broadcastStatus === "approveConfirmed" ? "resumeLock" : "readyToLock" };
+  }
+  if (d.stage === "escrowLocked" || d.stage === "arbiterCheck") {
+    return live && d.broadcastStatus !== "confirmed" && !d.escrowUid ? { kind: "awaitingEscrowConfirm" } : { kind: "readyToVerify" };
+  }
+  if (d.stage === "fulfilled") return { kind: live ? "fulfilledLive" : "fulfilledSim" };
+  if (d.stage === "disputed") {
+    if (live && !expired && d.reclaimDeadlineUtc) {
+      const mins = Math.max(1, Math.ceil((Date.parse(d.reclaimDeadlineUtc) - nowMs) / 60_000));
+      const remaining = mins >= 1440 ? `in ${Math.floor(mins / 1440)}d` : mins >= 60 ? `in ${Math.floor(mins / 60)}h ${mins % 60}m` : `in ${mins}m`;
+      return { kind: "disputedWaiting", remaining };
+    }
+    return { kind: "readyToReclaim" };
+  }
+  if (d.stage === "reclaimable") return { kind: "readyToReclaim" };
+  return { kind: "terminal" };
+}
+
+export function mergeListingQuote(existing: string, newLine: string): string {
+  const refOf = (line: string) => line.split("|", 1)[0]?.trim().normalize().toLowerCase() ?? "";
+  const target = refOf(newLine);
+  const kept = existing.split(/\r?\n/).filter((l) => l.trim() && (!target || refOf(l) !== target));
+  return [...kept.slice(0, 2), newLine].join("\n");
 }
 
 export function cents(text: string): number | null {
@@ -185,6 +302,7 @@ export interface ArkhaiWalletStatusDto {
   network?: ArkhaiNetworkId;
   chainId?: number;
   ethBalanceDisplay?: string;
+  usdcBalanceMicro?: number;
   usdcBalanceDisplay?: string;
   usdcAllowanceDisplay?: string;
   hasMinimumGas?: boolean;
@@ -216,13 +334,18 @@ export interface LiveOrderbookSnapshotDto {
   scrubbedSecretCount: number;
 }
 
-export interface AlkahestDealDto {
-  dealId: string;
+export interface ArkhaiDealTerms {
   reference: string;
   gpu: string;
   gpuCount: number;
   hours: number;
   totalCents: number;
+}
+
+export interface AlkahestDealDto extends ArkhaiDealTerms {
+  dealId: string;
+  hourlyVmCents?: number;
+  feesCents?: number;
   capU256Hex: string;
   reclaimDeadlineUtc: string;
   approvalDigestA: string;
@@ -242,16 +365,20 @@ export interface AlkahestDealDto {
   broadcastStatus?: string | null;
 }
 
-export interface AgentDealProposalDto {
+export interface AgentDealProposalDto extends ArkhaiDealTerms {
   proposalId: string;
   callerLabel: string;
-  reference: string;
-  gpu: string;
-  gpuCount: number;
-  hours: number;
-  totalCents: number;
+  reclaimDeadlineUtc?: string | null;
   rationale: string;
   status: string;
+}
+
+export interface ArkhaiActionBlockerDto { code: string; summary: string; humanAction: string; }
+export interface ArkhaiActionGraphDto {
+  stage: string; headline: string; nextStep: string;
+  blockers: ArkhaiActionBlockerDto[];
+  availableAgentTools: string[];
+  blockedAgentTools: ArkhaiActionBlockerDto[];
 }
 
 export interface ArkhaiLocalWalletDto {
@@ -262,11 +389,12 @@ export interface ArkhaiLocalWalletDto {
 
 export interface ArkhaiSnapshotDto {
   honestyNotice?: string;
-  posture: { summary: string };
+  posture: { allowed?: boolean; summary: string };
   config?: ArkhaiUserConfigDto;
   localWallet?: ArkhaiLocalWalletDto | null;
   deals: AlkahestDealDto[];
   proposals: AgentDealProposalDto[];
+  actionGraph?: ArkhaiActionGraphDto | null;
 }
 
 export interface QuoteExtractionResultDto {

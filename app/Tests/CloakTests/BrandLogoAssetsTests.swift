@@ -5,15 +5,15 @@ import Testing
 @Suite("Brand Logo Assets")
 struct BrandLogoAssetsTests {
     private static let prodLogos: [String] = [
-        "akashml", "antseed", "arkhai", "base", "bio", "boundless", "chutes",
+        "akashml", "antseed", "arkhai", "aztec", "base", "bio", "boundless", "chutes",
         "darkbloom", "darkbloom-wordmark", "deepinfra", "engy", "imd", "malibu",
         "molecule", "near", "opengradient-dark", "opengradient-light",
         "openrouter-dark", "openrouter-light", "orbio", "pearl", "phala", "poidh",
         "prime", "privacy-pools", "qwen", "railgun", "seal", "surplus", "tacit",
         "taskmarket", "techtree", "tempo", "thinking-machines", "venice", "yukon", "zcash",
     ]
-    private static let devLogos: [String] = ["aztec"]
-    private static let forbiddenProdSubstrings: [String] = ["aztec"]
+    private static let devLogos: [String] = []
+    private static let forbiddenProdSubstrings: [String] = []
 
     private static var repoRoot: URL {
         // app/Tests/CloakTests/BrandLogoAssetsTests.swift -> repo root is 3 levels up
@@ -44,6 +44,10 @@ struct BrandLogoAssetsTests {
     @Test("Dev-only preview logos remain isolated under Dev/Logos and decode cleanly")
     func devLogosIsolatedAndDecode() throws {
         let dir = Self.repoRoot.appendingPathComponent("app/Sources/RegentsCloak/Dev/Logos", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: dir.path) else {
+            #expect(Self.devLogos.isEmpty)
+            return
+        }
         let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
         #expect(files == Self.devLogos.map { "\($0).png" })
 

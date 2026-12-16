@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiny_keccak::{Hasher, Keccak};
 use url::Url;
 
 use crate::app_platform::{EgressDecision, EgressTransport, evaluate_egress_policy_with_proxy};
@@ -183,34 +182,70 @@ pub fn evaluate_poidh_egress(
     )
 }
 
+impl PoidhRpcPolicy {
+    pub(crate) fn enforce_egress(&self, fallback_msg: &str) -> Result<bool, PoidhError> {
+        let d = evaluate_poidh_egress(
+            self.profile,
+            self.offline,
+            self.prefer_tor,
+            self.tor_socks_proxy.as_deref(),
+        );
+        if !d.allowed {
+            return Err(PoidhError::Blocked(
+                d.reason.unwrap_or_else(|| fallback_msg.into()),
+            ));
+        }
+        Ok(d.use_tor)
+    }
+
+    pub(crate) fn build_http_client(
+        &self,
+        use_tor: bool,
+        timeout_secs: u64,
+        user_agent: &'static str,
+        tor_msg: &str,
+    ) -> Result<reqwest::Client, PoidhError> {
+        TorSocksResolver::new(self.tor_socks_proxy.clone()).build_http_client(
+            use_tor,
+            Duration::from_secs(timeout_secs),
+            Some(user_agent),
+            tor_msg,
+            PoidhError::Blocked,
+            PoidhError::RpcUnavailable,
+        )
+    }
+}
+
 pub fn function_selector(signature: &str) -> [u8; 4] {
-    let mut hasher = Keccak::v256();
-    hasher.update(signature.as_bytes());
-    let mut out = [0u8; 32];
-    hasher.finalize(&mut out);
+    let out = crate::credentials::keccak256(signature.as_bytes());
     [out[0], out[1], out[2], out[3]]
 }
 
+fn encode_call_words(signature: &str, words: &[[u8; 32]]) -> String {
+    let mut data = Vec::with_capacity(4 + words.len() * 32);
+    data.extend_from_slice(&function_selector(signature));
+    for word in words {
+        data.extend_from_slice(word);
+    }
+    format!("0x{}", hex::encode(data))
+}
+
+fn u64_abi_word(value: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..32].copy_from_slice(&value.to_be_bytes());
+    w
+}
+
 pub fn encode_empty_call(signature: &str) -> String {
-    format!("0x{}", hex::encode(function_selector(signature)))
+    encode_call_words(signature, &[])
 }
 
 pub fn encode_uint256_call(signature: &str, value: u64) -> String {
-    let mut data = Vec::with_capacity(36);
-    data.extend_from_slice(&function_selector(signature));
-    data.extend_from_slice(&[0u8; 24]);
-    data.extend_from_slice(&value.to_be_bytes());
-    format!("0x{}", hex::encode(data))
+    encode_call_words(signature, &[u64_abi_word(value)])
 }
 
 pub fn encode_uint256_uint256_call(signature: &str, a: u64, b: u64) -> String {
-    let mut data = Vec::with_capacity(68);
-    data.extend_from_slice(&function_selector(signature));
-    data.extend_from_slice(&[0u8; 24]);
-    data.extend_from_slice(&a.to_be_bytes());
-    data.extend_from_slice(&[0u8; 24]);
-    data.extend_from_slice(&b.to_be_bytes());
-    format!("0x{}", hex::encode(data))
+    encode_call_words(signature, &[u64_abi_word(a), u64_abi_word(b)])
 }
 
 pub fn encode_address_call(signature: &str, address: &str) -> Result<String, PoidhError> {
@@ -218,11 +253,9 @@ pub fn encode_address_call(signature: &str, address: &str) -> Result<String, Poi
         return Err(PoidhError::InvalidAddress);
     }
     let addr_bytes = hex::decode(&address[2..]).map_err(|_| PoidhError::InvalidAddress)?;
-    let mut data = Vec::with_capacity(36);
-    data.extend_from_slice(&function_selector(signature));
-    data.extend_from_slice(&[0u8; 12]);
-    data.extend_from_slice(&addr_bytes);
-    Ok(format!("0x{}", hex::encode(data)))
+    let mut word = [0u8; 32];
+    word[12..32].copy_from_slice(&addr_bytes);
+    Ok(encode_call_words(signature, &[word]))
 }
 
 pub(crate) fn u256_be_to_decimal(word: &[u8]) -> String {
@@ -517,26 +550,13 @@ pub(crate) async fn send_rpc_batch(
     policy: &PoidhRpcPolicy,
     batch: Vec<Value>,
 ) -> Result<(String, bool, HashMap<u64, Value>), PoidhError> {
-    let decision = evaluate_poidh_egress(
-        policy.profile,
-        policy.offline,
-        policy.prefer_tor,
-        policy.tor_socks_proxy.as_deref(),
-    );
-    if !decision.allowed {
-        return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
-            "POIDH RPC read blocked by security policy.".into()
-        })));
-    }
+    let use_tor = policy.enforce_egress("POIDH RPC read blocked by security policy.")?;
     let endpoint = resolve_rpc_endpoint(network, policy)?;
-    let resolver = TorSocksResolver::new(policy.tor_socks_proxy.clone());
-    let client = resolver.build_http_client(
-        decision.use_tor,
-        Duration::from_secs(15),
-        Some("Regents-Cloak-POIDH/2"),
+    let client = policy.build_http_client(
+        use_tor,
+        15,
+        "Regents-Cloak-POIDH/2",
         "Start Tor before reading on-chain POIDH v3 state.",
-        PoidhError::Blocked,
-        PoidhError::RpcUnavailable,
     )?;
     let mut resp = client
         .post(&endpoint)
@@ -570,7 +590,7 @@ pub(crate) async fn send_rpc_batch(
             by_id.insert(id, item);
         }
     }
-    Ok((endpoint, decision.use_tor, by_id))
+    Ok((endpoint, use_tor, by_id))
 }
 
 pub(crate) fn extract_result_hex(
@@ -904,19 +924,9 @@ pub async fn query_eth_usd_price(
     network: PoidhNetwork,
     policy: &PoidhRpcPolicy,
 ) -> Result<PoidhEthUsdQuote, PoidhError> {
-    let decision = evaluate_poidh_egress(
-        policy.profile,
-        policy.offline,
-        policy.prefer_tor,
-        policy.tor_socks_proxy.as_deref(),
-    );
-    if !decision.allowed {
-        return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
-            "Price oracle reads are blocked by security policy.".into()
-        })));
-    }
+    let use_tor = policy.enforce_egress("Price oracle reads are blocked by security policy.")?;
     let cache = ETH_USD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cache_key = (network, decision.use_tor);
+    let cache_key = (network, use_tor);
     if policy.rpc_url_override.is_none()
         && let Ok(guard) = cache.lock()
         && let Some((ts, quote)) = guard.get(&cache_key)

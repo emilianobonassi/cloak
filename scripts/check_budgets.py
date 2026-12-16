@@ -35,17 +35,28 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Cycle 5.1 runway per Sean's owner authorization: 400,000 prod LOC ceiling so
-# Watchdog-passed feature lanes merge cleanly without artificial batching stalls.
-# Discipline remains strict: be sparing, functional, and smart about LOC (reuse
-# shared helpers, delete superseded code, avoid speculative scaffolding) while
-# zero LOC gaming / line compression is enforced by scripts/check_cloak_guards.py.
-# Tests, formal specs, and Dev harnesses remain uncapped; MIN_TLA_MODELS and
-# MIN_TLA_CONFIGS remain strict.
-MAX_PROD_LOC = 400_000
+# 0.11.5 owner-authorized split budget during the GPUI Kit desktop rebuild:
+#   - MAX_LEGACY_PROD_LOC freezes legacy production code (app/core/windows/wallet/
+#     guest/handoff/workers) at the 0.11.5 baseline + ~450 LOC headroom so zero
+#     legacy creep occurs.
+#   - MAX_DESKTOP_PROD_LOC provides a dedicated 65,000 LOC runway for `desktop/`
+#     and `desktop-gpui/` during the GPUI rebuild before legacy deletion ratchets
+#     total production LOC <= 200,000.
+#   - MAX_PROD_LOC tracks the combined ceiling (legacy + desktop).
+# Discipline remains strict: zero LOC gaming / line compression is enforced by
+# scripts/check_cloak_guards.py. Tests, formal specs, and Dev harnesses remain
+# uncapped; MIN_TLA_MODELS and MIN_TLA_CONFIGS remain strict.
+MAX_LEGACY_PROD_LOC = 433_000
+MAX_DESKTOP_PROD_LOC = 65_000
+MAX_PROD_LOC = 498_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
+
+DESKTOP_PROD_PREFIXES = (
+    "desktop/",
+    "desktop-gpui/",
+)
 
 CODE_EXTS = {
     ".swift", ".rs", ".tsx", ".ts", ".py", ".go",
@@ -73,6 +84,10 @@ def is_non_prod(rel_path: str) -> bool:
     if parts[-1].endswith("_test.go"):
         return True
     return False
+
+
+def is_desktop_prod(rel_path: str) -> bool:
+    return not is_non_prod(rel_path) and rel_path.startswith(DESKTOP_PROD_PREFIXES)
 
 
 def count_lines(path: Path) -> int:
@@ -297,6 +312,8 @@ def measure_working_tree(root: Path = ROOT) -> dict[str, object]:
     rel_paths = [p.decode("utf-8", errors="replace") for p in out.split(b"\0") if p]
 
     total_files = total_loc = prod_files = prod_loc = 0
+    legacy_prod_files = legacy_prod_loc = 0
+    desktop_prod_files = desktop_prod_loc = 0
     rust_inline_test_loc = dev_harness_loc = 0
     by_area: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # [total, prod]
 
@@ -319,6 +336,12 @@ def measure_working_tree(root: Path = ROOT) -> dict[str, object]:
             effective_prod = max(0, n - excluded)
             prod_files += 1
             prod_loc += effective_prod
+            if rel.startswith(DESKTOP_PROD_PREFIXES):
+                desktop_prod_files += 1
+                desktop_prod_loc += effective_prod
+            else:
+                legacy_prod_files += 1
+                legacy_prod_loc += effective_prod
             by_area[area][1] += effective_prod
 
     formal_models = len(list((root / "formal/models").glob("*.tla")))
@@ -330,6 +353,8 @@ def measure_working_tree(root: Path = ROOT) -> dict[str, object]:
         "baseline_prod_loc": BASELINE_PROD_LOC,
         "max_total_loc": None,
         "max_prod_loc": MAX_PROD_LOC,
+        "max_legacy_prod_loc": MAX_LEGACY_PROD_LOC,
+        "max_desktop_prod_loc": MAX_DESKTOP_PROD_LOC,
         "total_files": total_files,
         "total_loc": total_loc,
         "total_delta": total_loc - BASELINE_TOTAL_LOC,
@@ -339,6 +364,12 @@ def measure_working_tree(root: Path = ROOT) -> dict[str, object]:
         "prod_delta": prod_loc - BASELINE_PROD_LOC,
         "prod_pct": round((prod_loc - BASELINE_PROD_LOC) * 100.0 / BASELINE_PROD_LOC, 2),
         "prod_headroom": MAX_PROD_LOC - prod_loc,
+        "legacy_prod_files": legacy_prod_files,
+        "legacy_prod_loc": legacy_prod_loc,
+        "legacy_prod_headroom": MAX_LEGACY_PROD_LOC - legacy_prod_loc,
+        "desktop_prod_files": desktop_prod_files,
+        "desktop_prod_loc": desktop_prod_loc,
+        "desktop_prod_headroom": MAX_DESKTOP_PROD_LOC - desktop_prod_loc,
         "rust_inline_test_loc": rust_inline_test_loc,
         "dev_harness_loc": dev_harness_loc,
         "formal_models": formal_models,
@@ -358,6 +389,16 @@ def main() -> int:
 
     m = measure_working_tree()
     violations: list[str] = []
+    if m["legacy_prod_loc"] > MAX_LEGACY_PROD_LOC:  # type: ignore[operator]
+        violations.append(
+            f"legacy_prod_loc {m['legacy_prod_loc']:,} exceeds frozen legacy ceiling "
+            f"{MAX_LEGACY_PROD_LOC:,}"
+        )
+    if m["desktop_prod_loc"] > MAX_DESKTOP_PROD_LOC:  # type: ignore[operator]
+        violations.append(
+            f"desktop_prod_loc {m['desktop_prod_loc']:,} exceeds desktop GPUI ceiling "
+            f"{MAX_DESKTOP_PROD_LOC:,}"
+        )
     if m["prod_loc"] > MAX_PROD_LOC:  # type: ignore[operator]
         violations.append(
             f"prod_loc {m['prod_loc']:,} exceeds ceiling {MAX_PROD_LOC:,} "
@@ -379,7 +420,15 @@ def main() -> int:
             f"{m['total_pct']:+.2f}% vs {BASELINE_TOTAL_LOC:,}, {m['total_files']} files)"
         )
         print(
-            f"Production code    : {m['prod_loc']:>7,} / <= {MAX_PROD_LOC:,} LOC "
+            f"Legacy prod code   : {m['legacy_prod_loc']:>7,} / <= {MAX_LEGACY_PROD_LOC:,} LOC "
+            f"(headroom: {m['legacy_prod_headroom']:+,}, {m['legacy_prod_files']} files)"
+        )
+        print(
+            f"Desktop GPUI code  : {m['desktop_prod_loc']:>7,} / <= {MAX_DESKTOP_PROD_LOC:,} LOC "
+            f"(headroom: {m['desktop_prod_headroom']:+,}, {m['desktop_prod_files']} files)"
+        )
+        print(
+            f"Combined prod code : {m['prod_loc']:>7,} / <= {MAX_PROD_LOC:,} LOC "
             f"(headroom: {m['prod_headroom']:+,}, {m['prod_pct']:+.2f}% vs {BASELINE_PROD_LOC:,}, {m['prod_files']} files)"
         )
         print(

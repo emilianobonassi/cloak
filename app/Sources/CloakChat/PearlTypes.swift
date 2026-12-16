@@ -256,7 +256,7 @@ public struct PearlUsageReceiptDTO: Codable, Equatable, Identifiable, Sendable {
     public let completionTokens: UInt64?
     public let cachedPromptTokens: UInt64?
     public let reasoningTokens: UInt64?
-    public let estimatedMicroUsd: UInt64?
+    public var estimatedMicroUsd: UInt64?
     public let status: String
     public let partialStream: Bool
     public let clientStopped: Bool
@@ -471,6 +471,7 @@ public struct PearlToolCallGateResultDTO: Codable, Equatable, Sendable {
 
 public enum PearlConnectionState: Equatable, Sendable {
     case unconfigured
+    case keySaved
     case probing(generation: UInt64)
     case connected(modelCount: Int, latencyMs: Int, host: String)
     case authFailed(String)
@@ -487,6 +488,7 @@ public enum PearlConnectionState: Equatable, Sendable {
     public var badgeTitle: String {
         switch self {
         case .unconfigured: "Not connected"
+        case .keySaved: "Key saved"
         case .probing: "Testing…"
         case .connected(let n, _, _): "Connected · \(PearlFormatting.formatCount(n, singular: "model", plural: "models"))"
         case .authFailed: "Auth error (401)"
@@ -495,6 +497,103 @@ public enum PearlConnectionState: Equatable, Sendable {
         case .profileBlocked: "Blocked by Profile"
         case .networkError: "Unavailable"
         }
+    }
+}
+
+/// Deterministic human & UI action-graph guide for Pearl screens: surfaces the single
+/// highest-priority blocker with direct 1-click unblock actions for every user state.
+public struct PearlActionGuide: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case offlineSession, profileBlocked, noAPIKey, authFailed, creditExhausted
+        case residencyInvalid, residencyUnapplied, torStopped, catalogEmpty
+        case modelRemoved(String), modelUnselected, spendCapReached, visionUnsupported, doorPaused
+    }
+
+    public let kind: Kind
+    public let title: String
+    public let detail: String
+    public let isBlockingError: Bool
+
+    public static func evaluate(
+        offlineSession: Bool, allowsCloud: Bool, profileRefusalMessage: String, hasAPIKey: Bool,
+        connectionState: PearlConnectionState, profile: PearlConnectionProfileDTO,
+        residencyDraft: PearlResidency, customBaseURLDraft: String, torRunning: Bool,
+        catalog: PearlCatalogSnapshotDTO?, spentTodayMicroUSD: UInt64,
+        hasVisionAttachment: Bool, doorPaused: Bool = false, hasWiredAgents: Bool = false
+    ) -> PearlActionGuide? {
+        func g(_ k: Kind, _ t: String, _ d: String, err: Bool = false) -> PearlActionGuide {
+            PearlActionGuide(kind: k, title: t, detail: d, isBlockingError: err)
+        }
+        if offlineSession {
+            return g(.offlineSession, "Strict Offline Session is active",
+                "Pearl cloud requests are paused. Local JSON validation and tool-call checks still work offline.")
+        }
+        if !allowsCloud { return g(.profileBlocked, "Pearl requires All modes (Cloud allowed)", profileRefusalMessage) }
+        if !hasAPIKey {
+            return g(.noAPIKey, "Connect your Pearl account",
+                "1. Create an account & key at platform.pearlresearch.ai (prepaid USD, no crypto). 2. Paste key below.")
+        }
+        func joinDetail(_ raw: String, _ suffix: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.lowercased().contains("platform.pearlresearch.ai") {
+                return suffix
+            }
+            let ended = [".", "!", "?"].contains(where: { trimmed.hasSuffix($0) }) ? trimmed : "\(trimmed)."
+            return "\(ended) \(suffix)"
+        }
+        if case .authFailed(let msg) = connectionState {
+            return g(.authFailed, "Pearl rejected your API key (HTTP 401)",
+                joinDetail(msg, "Replace your key below or create a new key at platform.pearlresearch.ai."), err: true)
+        }
+        if case .creditExhausted(let msg) = connectionState {
+            return g(.creditExhausted, "Pearl prepaid credits exhausted (HTTP 402)",
+                joinDetail(msg, "Top up USD credits at platform.pearlresearch.ai, then click Re-test /models."), err: true)
+        }
+        if residencyDraft == .enterpriseCustom {
+            let trimmed = customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err = PearlFormatting.validateCustomHTTPSURL(trimmed) {
+                return g(.residencyInvalid, "Enterprise Custom URL needs a valid HTTPS endpoint", err, err: true)
+            }
+            if profile.residency != .enterpriseCustom || profile.customBaseUrl != trimmed {
+                return g(.residencyUnapplied, "Unapplied Enterprise Custom endpoint",
+                    "Click Apply to activate \(trimmed) before refreshing models or sending prompts.")
+            }
+        } else if case .residencyBlocked(let msg) = connectionState {
+            return g(.residencyInvalid, "Residency endpoint rejected", msg, err: true)
+        }
+        if profile.viaTor && !torRunning {
+            return g(.torStopped, "Tor is stopped",
+                "Pearl pauses instead of switching to direct HTTPS silently. Start Tor or switch Pearl to Direct HTTPS.")
+        }
+        let models = catalog?.models ?? []
+        if models.isEmpty {
+            return g(.catalogEmpty, "Load Pearl’s live model catalog",
+                "Your key is saved in Keychain. Fetch GET /models to load the live models on your endpoint.")
+        }
+        let sel = profile.selectedModelId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if sel.isEmpty {
+            return g(.modelUnselected, "Select a Pearl model below",
+                "Choose a model explicitly from the live catalog below before sending (zero silent fallback).")
+        }
+        guard let selectedModel = models.first(where: { $0.id == sel }) else {
+            return g(.modelRemoved(sel), "Selected model is no longer in the live catalog",
+                "‘\(sel)’ is unavailable on this endpoint. Choose an available model below or refresh GET /models.", err: true)
+        }
+        if profile.dailySpendCapMicroUsd > 0 && spentTodayMicroUSD >= profile.dailySpendCapMicroUsd {
+            let spent = PearlFormatting.formatMicroUSD(spentTodayMicroUSD)
+            let cap = PearlFormatting.formatMicroUSD(profile.dailySpendCapMicroUsd)
+            return g(.spendCapReached, "Local daily spend cap reached",
+                "Estimated spend today (\(spent)) reached your \(cap) cap. Raise it below or wait for UTC midnight.")
+        }
+        if hasVisionAttachment && !selectedModel.supportsVision {
+            return g(.visionUnsupported, "Selected model doesn’t advertise Vision",
+                "‘\(selectedModel.id)’ does not support images. Filter to Vision models or remove the image.")
+        }
+        if doorPaused && hasWiredAgents {
+            return g(.doorPaused, "Cloak Incognito is paused",
+                "Wired coding agents cannot reach localhost Pearl routing until Cloak Incognito is resumed.")
+        }
+        return nil
     }
 }
 
@@ -603,18 +702,11 @@ public enum PearlFormatting {
         hasVisionImage: Bool,
         controls: PearlSamplingControls
     ) -> String? {
-        if hasVisionImage && !model.supportsVision {
-            return "Model '\(model.id)' does not advertise vision support in Pearl's live GET /models catalog."
-        }
-        if controls.topK != nil && !model.supportsTopK {
-            return "Model '\(model.id)' does not advertise 'top_k' support in Pearl's live GET /models catalog."
-        }
-        if controls.minP != nil && !model.supportsMinP {
-            return "Model '\(model.id)' does not advertise 'min_p' support in Pearl's live GET /models catalog."
-        }
-        if controls.reasoningEffort != .defaultEffort && !model.supportsReasoning {
-            return "Model '\(model.id)' does not advertise 'reasoning' effort support in Pearl's live GET /models catalog."
-        }
+        func noCap(_ c: String) -> String { "Model '\(model.id)' does not advertise \(c) support in Pearl's live GET /models catalog." }
+        if hasVisionImage && !model.supportsVision { return noCap("vision") }
+        if controls.topK != nil && !model.supportsTopK { return noCap("'top_k'") }
+        if controls.minP != nil && !model.supportsMinP { return noCap("'min_p'") }
+        if controls.reasoningEffort != .defaultEffort && !model.supportsReasoning { return noCap("'reasoning' effort") }
         return nil
     }
 
@@ -948,32 +1040,5 @@ public struct PearlSSEParser: Sendable {
             if let s = obj["content"] as? String, !s.isEmpty { return s }
         }
         return ""
-    }
-}
-
-public struct PearlBreakUISnapshot: Sendable {
-    public let profile: PearlConnectionProfileDTO
-    public let hasAPIKey: Bool
-    public let connectionState: PearlConnectionState
-    public let catalog: PearlCatalogSnapshotDTO?
-    public let receipts: [PearlUsageReceiptDTO]
-    public let toolApprovals: [PearlToolApprovalItem]
-    public let streamState: PearlStreamState
-    public let validation: PearlSchemaValidationResultDTO?
-
-    public init(
-        profile: PearlConnectionProfileDTO, hasAPIKey: Bool, connectionState: PearlConnectionState,
-        catalog: PearlCatalogSnapshotDTO?, receipts: [PearlUsageReceiptDTO],
-        toolApprovals: [PearlToolApprovalItem], streamState: PearlStreamState,
-        validation: PearlSchemaValidationResultDTO?
-    ) {
-        self.profile = profile
-        self.hasAPIKey = hasAPIKey
-        self.connectionState = connectionState
-        self.catalog = catalog
-        self.receipts = receipts
-        self.toolApprovals = toolApprovals
-        self.streamState = streamState
-        self.validation = validation
     }
 }

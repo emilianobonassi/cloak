@@ -5,12 +5,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use cloak_core::poidh::{
-    PoidhError, PoidhExecuteTxRequest, PoidhFeedFilter, PoidhFeedSort, PoidhNetwork, PoidhOpStatus,
-    PoidhPinProofRequest, PoidhPinningProvider, PoidhPrepareTxRequest, PoidhRpcPolicy,
-    PoidhTxAction, clear_poidh_pinning_config, create_poidh_wallet, decode_chainlink_eth_usd_round,
-    dismiss_prepared_poidh_op, execute_prepared_poidh_tx, fetch_poidh_bounties_feed,
-    fetch_poidh_claim_media, list_poidh_ops, pin_scrubbed_proof_for_claim, poidh_pinning_status,
-    preflight_proof_file, prepare_poidh_tx_proposal, save_poidh_pinning_config,
+    PoidhError, PoidhExecuteTxRequest, PoidhFeedFilter, PoidhFeedSort, PoidhMcpContext,
+    PoidhNetwork, PoidhOpStatus, PoidhPinProofRequest, PoidhPinningProvider, PoidhPrepareTxRequest,
+    PoidhRpcPolicy, PoidhTxAction, clear_poidh_pinning_config, create_poidh_wallet,
+    decode_chainlink_eth_usd_round, dismiss_prepared_poidh_op, dispatch_poidh_mcp_tool,
+    execute_prepared_poidh_tx, fetch_poidh_bounties_feed, fetch_poidh_claim_media, list_poidh_ops,
+    pin_scrubbed_proof_for_claim, poidh_pinning_status, preflight_proof_file,
+    prepare_poidh_tx_proposal, save_poidh_draft, save_poidh_pinning_config,
     shield_step1_transfer_base_eth_tor, sniff_safe_raster_mime, validate_resolved_media_addrs,
 };
 use cloak_core::{
@@ -803,4 +804,156 @@ async fn poidh_10x_media_direct_https_rejects_private_and_loopback_resolved_ips(
         fetch_poidh_claim_media("https://169.254.169.254/latest/meta-data", &direct_policy).await,
         Err(PoidhError::UnsafeProofUrl(_))
     ));
+}
+
+#[tokio::test]
+async fn poidh_state_machines_mcp_action_graph_zero_epoch_guard_and_default_wallet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path();
+
+    let base_ctx = PoidhMcpContext {
+        data_dir,
+        is_remote: false,
+        security_profile: SecurityProfile::PrivateCloud,
+        offline: false,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        private_terms: &[],
+        private_corpus: &[],
+        app_name: Some("TestAgent"),
+        policy_epoch: 0,
+    };
+
+    // 1. Fresh state (no wallet, no pinning, epoch 0): status reports exact blockers & canPropose=false.
+    let s0 = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &base_ctx)
+        .await
+        .unwrap();
+    assert_eq!(s0["canRead"], json!(true));
+    assert_eq!(s0["canPropose"], json!(false));
+    assert_eq!(s0["walletConfigured"], json!(false));
+    assert_eq!(s0["pinningConfigured"], json!(false));
+    assert_eq!(s0["localDraftsCount"], json!(0));
+    let blocker_codes = |v: &Value| -> Vec<String> {
+        v["actionGraph"]["blockedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["code"].as_str().map(str::to_string))
+            .collect()
+    };
+    let codes0 = blocker_codes(&s0);
+    assert!(codes0.contains(&"wallet_not_created".to_string()));
+    assert!(codes0.contains(&"pinning_not_configured".to_string()));
+
+    // Propose & default-address pending_withdrawals fail clearly with wallet_not_created.
+    let prop_no_wallet = dispatch_poidh_mcp_tool(
+        "cloak_poidh_propose_tx",
+        &json!({"action": {"kind": "withdraw", "network": "base"}, "rationale": "Test"}),
+        &base_ctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (prop_no_wallet.0, prop_no_wallet.1),
+        (400, "wallet_not_created")
+    );
+
+    let wd_no_wallet = dispatch_poidh_mcp_tool(
+        "cloak_poidh_pending_withdrawals",
+        &json!({"network": "base"}),
+        &base_ctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (wd_no_wallet.0, wd_no_wallet.1),
+        (400, "wallet_not_created")
+    );
+
+    // 2. Wallet created, but PolicyEpoch still 0: propose MUST reject 409 policy_epoch_uninitialized
+    //    WITHOUT writing a poisoned Prepared record into ops.json!
+    create_poidh_wallet(data_dir).unwrap();
+    let s1 = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &base_ctx)
+        .await
+        .unwrap();
+    assert_eq!(s1["walletConfigured"], json!(true));
+    assert_eq!(s1["canPropose"], json!(false));
+    assert!(blocker_codes(&s1).contains(&"policy_epoch_uninitialized".to_string()));
+
+    let prop_zero_epoch = dispatch_poidh_mcp_tool(
+        "cloak_poidh_propose_tx",
+        &json!({"action": {"kind": "withdraw", "network": "base"}, "rationale": "Test"}),
+        &base_ctx,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (prop_zero_epoch.0, prop_zero_epoch.1),
+        (409, "policy_epoch_uninitialized")
+    );
+    assert!(list_poidh_ops(data_dir).unwrap().is_empty());
+
+    // 3. LocalKubo configured under AnonCloud reports pinningAllowedInCurrentPosture=false & blocker.
+    save_poidh_pinning_config(
+        data_dir,
+        PoidhPinningProvider::LocalKubo,
+        None,
+        Some("http://127.0.0.1:5001"),
+    )
+    .unwrap();
+    let anon_ctx = PoidhMcpContext {
+        security_profile: SecurityProfile::AnonCloud,
+        policy_epoch: 2,
+        ..base_ctx
+    };
+    let s_anon = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &anon_ctx)
+        .await
+        .unwrap();
+    assert_eq!(s_anon["pinningConfigured"], json!(true));
+    assert_eq!(s_anon["pinningAllowedInCurrentPosture"], json!(false));
+    assert!(blocker_codes(&s_anon).contains(&"pinning_blocked_by_posture".to_string()));
+
+    // 4. Live PolicyEpoch + PrivateCloud + local draft -> canPropose=true, zero blockers, draft counted.
+    PolicyEpochStore::open(data_dir)
+        .observe(PolicyDimensions::default(), Utc::now())
+        .unwrap();
+    save_poidh_draft(
+        data_dir,
+        None,
+        PoidhNetwork::Base,
+        true,
+        "Offline draft",
+        "Saved locally",
+        "1000000000000000",
+    )
+    .unwrap();
+    let ready_ctx = PoidhMcpContext {
+        policy_epoch: 1,
+        ..base_ctx
+    };
+    let s_ready = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &ready_ctx)
+        .await
+        .unwrap();
+    assert_eq!(s_ready["canPropose"], json!(true));
+    assert_eq!(s_ready["pinningAllowedInCurrentPosture"], json!(true));
+    assert_eq!(s_ready["localDraftsCount"], json!(1));
+    assert!(blocker_codes(&s_ready).is_empty());
+    let avail: Vec<&str> = s_ready["actionGraph"]["availableActions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(avail.contains(&"cloak_poidh_propose_tx"));
+
+    // 5. Remote caller cannot propose and receives remote_caller_read_only blocker.
+    let remote_ctx = PoidhMcpContext {
+        is_remote: true,
+        ..ready_ctx
+    };
+    let s_remote = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &remote_ctx)
+        .await
+        .unwrap();
+    assert_eq!(s_remote["canPropose"], json!(false));
+    assert!(blocker_codes(&s_remote).contains(&"remote_caller_read_only".to_string()));
 }

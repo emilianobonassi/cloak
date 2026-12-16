@@ -206,6 +206,8 @@ export function evaluateCloudProviderState(
       if (creditsHidden) return creditsOff("Base $OPG balance");
       return mk(false, "Configure", "Wallet ready", "Check Base $OPG balance in Cloud AI");
     }
+    case "antseed":
+      return mk(true, "Configure", "Local proxy", "Routes through local Antseed P2P buyer (127.0.0.1:8377)");
     default:
       if (route === "chutes" && state.chutesE2eeEnabled) {
         return mk(false, "Configure", "E2EE blocked", "Chutes encrypted mode isn't ready yet — chat is blocked (501) until supported");

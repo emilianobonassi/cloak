@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { errText } from "./format";
@@ -263,4 +263,34 @@ export function useDedupedEvent<T>(windowMs = 600) {
     lastRef.current = { value, at: now };
     return true;
   }, [windowMs]);
+}
+
+/** Tracks component mount lifetime, invalidates optional sequence guard on unmount, and guards announcements. */
+export function useActiveScope(
+  announce: (msg: string) => void,
+  seqGuard?: ReturnType<typeof useSeqGuard>,
+) {
+  const active = useRef(false);
+  const onAnnounce = useCallback((message: string) => {
+    if (active.current) announce(message);
+  }, [announce]);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      seqGuard?.invalidate();
+    };
+  }, [seqGuard]);
+  return { active, onAnnounce };
+}
+
+/** Schedules a one-shot timer firing slightly after `deadlineMs` within safe timer bounds. */
+export function useDeadlineTimer(deadlineMs: number | null, onFire: () => void, capMs = 2_147_483_647) {
+  const fire = useEffectEvent(onFire);
+  useEffect(() => {
+    if (deadlineMs === null) return;
+    const delay = Math.min(capMs, Math.max(250, deadlineMs - Date.now() + 250));
+    const timer = window.setTimeout(() => fire(), delay);
+    return () => window.clearTimeout(timer);
+  }, [deadlineMs, capMs]);
 }

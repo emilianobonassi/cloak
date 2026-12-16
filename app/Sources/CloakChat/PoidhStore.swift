@@ -238,6 +238,8 @@ public final class PoidhStore {
     public var onChainClaims: [PoidhID: [PoidhOnChainClaimDTO]] { claimPages.mapValues(\.items) }
     public private(set) var loadingClaimsIDs: Set<PoidhID> = []
     public private(set) var drafts: [PoidhLocalDraftDTO] = []
+    public private(set) var savingDraft = false
+    public private(set) var deletingDraftIDs: Set<String> = []
     public var txError: String?
 
     // Wave A-C: Safe media cache, Chainlink ETH/USD quotes, user-owned IPFS pinning, My POIDH account, Watchtower
@@ -247,7 +249,8 @@ public final class PoidhStore {
     public private(set) var ethUsdRates: [PoidhID.Network: PoidhEthUsdQuoteDTO] = [:]
     public private(set) var pinningStatus: PoidhPinningStatusDTO?
     public private(set) var pinningProof = false
-    public private(set) var pinnedArtifact: PoidhPinnedClaimArtifactDTO?
+    public internal(set) var pinnedRecord: PoidhPinnedProofRecord?
+    public var pinnedArtifact: PoidhPinnedClaimArtifactDTO? { pinnedRecord?.artifact }
     public var pinningError: String?
     public private(set) var accountActivity: PoidhAccountActivityDTO?
     public private(set) var loadingAccount = false
@@ -264,6 +267,7 @@ public final class PoidhStore {
     private var pinToken: UUID?
     private var accountToken: UUID?
     private var mediaGeneration: UInt64 = 0
+    private var opsGeneration: UInt64 = 0
     private var claimMediaOrder: [String] = []
     private var loadingPriceNetworks: Set<PoidhID.Network> = []
     private var userCancelledInitialLoad = false
@@ -334,6 +338,25 @@ public final class PoidhStore {
         walletBalances.values.filter(\.hasWithdrawable).count
     }
 
+    public var allLoadedBalancesZero: Bool {
+        walletStatus?.configured == true && !walletBalances.isEmpty && walletBalances.values.allSatisfy(\.isZeroBalance)
+    }
+
+    public func matchingPinnedArtifact(
+        bountyID: PoidhID,
+        sourcePath: String,
+        claimName: String,
+        claimDescription: String
+    ) -> PoidhPinnedClaimArtifactDTO? {
+        guard let rec = pinnedRecord,
+              rec.bountyID == bountyID,
+              rec.sourcePath == sourcePath,
+              rec.claimName == claimName.trimmingCharacters(in: .whitespacesAndNewlines),
+              rec.claimDescription == claimDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
+        return rec.artifact
+    }
+
     public func start(_ read: PoidhRead) {
         if case .recent = read { userCancelledInitialLoad = false }
         removedPin = nil
@@ -388,6 +411,7 @@ public final class PoidhStore {
             accountToken = nil
             loadingAccount = false
             mediaGeneration &+= 1
+            opsGeneration &+= 1
             loadingMediaURIs.removeAll()
             loadingPriceNetworks.removeAll()
             reconcilingOpIDs.removeAll()
@@ -562,7 +586,7 @@ public final class PoidhStore {
                 } else {
                     page?.rows.insert(bounty, at: 0)
                 }
-                if focus == nil {
+                if focus == nil || (focus != bounty.id && pin != bounty.id) {
                     focus = bounty.id
                     if isLink { query = ""; network = nil }
                 }
@@ -657,6 +681,37 @@ public final class PoidhStore {
         if verifyTokens[bounty.id] == token { verifyingIDs.remove(bounty.id) }
     }
 
+    private struct PolicyRpcRequest: Encodable, Sendable {
+        let securityProfile: String
+        let offlineSessionEnforced, preferTor: Bool
+        let torSocksProxy: String?
+        let dataDir, network, address, uri, url, opId: String?
+        let offset: UInt64?
+
+        init(
+            policy: PoidhPolicyContext,
+            includeDataDir: Bool = false,
+            network: String? = nil,
+            address: String? = nil,
+            uri: String? = nil,
+            url: String? = nil,
+            opId: String? = nil,
+            offset: UInt64? = nil
+        ) {
+            self.securityProfile = policy.securityProfile.rawValue
+            self.offlineSessionEnforced = policy.offlineSessionEnforced
+            self.preferTor = policy.preferTor
+            self.torSocksProxy = policy.torSocksProxy
+            self.dataDir = includeDataDir ? policy.dataDir : nil
+            self.network = network
+            self.address = address
+            self.uri = uri
+            self.url = url
+            self.opId = opId
+            self.offset = offset
+        }
+    }
+
     public func refreshEthUsdPrice(network: PoidhID.Network = .base, policy: PoidhPolicyContext) async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
@@ -664,18 +719,7 @@ public final class PoidhStore {
         guard connection.canRead, policy.allowsEgress, !loadingPriceNetworks.contains(network) else { return }
         loadingPriceNetworks.insert(network)
         defer { loadingPriceNetworks.remove(network) }
-        struct Req: Encodable, Sendable {
-            let network, securityProfile: String
-            let offlineSessionEnforced, preferTor: Bool
-            let torSocksProxy: String?
-        }
-        let req = Req(
-            network: network.rpcKey,
-            securityProfile: policy.securityProfile.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
-        )
+        let req = PolicyRpcRequest(policy: policy, network: network.rpcKey)
         if let quote: PoidhEthUsdQuoteDTO = try? await CloakFFI.invokeDetached("poidh.eth_usd_price", params: req),
            connection.canRead
         {
@@ -694,20 +738,11 @@ public final class PoidhStore {
         loadingMediaURIs.insert(clean)
         defer { loadingMediaURIs.remove(clean) }
 
-        struct Req: Encodable, Sendable {
-            let uri, securityProfile: String
-            let offlineSessionEnforced, preferTor: Bool
-            let torSocksProxy: String?
-        }
-        let req = Req(
-            uri: clean,
-            securityProfile: policy.securityProfile.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
-        )
         do {
-            let media: PoidhClaimMediaDTO = try await CloakFFI.invokeDetached("poidh.fetch_media", params: req)
+            let media: PoidhClaimMediaDTO = try await CloakFFI.invokeDetached(
+                "poidh.fetch_media",
+                params: PolicyRpcRequest(policy: policy, uri: clean)
+            )
             guard gen == mediaGeneration, connection.canRead else { return }
             if claimMedia[clean] == nil {
                 while claimMedia.count >= 48, let oldest = claimMediaOrder.first {
@@ -742,24 +777,15 @@ public final class PoidhStore {
         defer {
             if accountToken == token { loadingAccount = false }
         }
-        struct Req: Encodable, Sendable {
-            let address, securityProfile: String
-            let offlineSessionEnforced, preferTor: Bool
-            let torSocksProxy: String?
-        }
         struct Wrapper: Decodable, Sendable {
             let account: PoidhAccountActivityDTO
             let verifiedViaTor: Bool
         }
-        let req = Req(
-            address: clean,
-            securityProfile: policy.securityProfile.rawValue,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor,
-            torSocksProxy: policy.torSocksProxy
-        )
         do {
-            let res: Wrapper = try await CloakFFI.invokeDetached("poidh.fetch_account", params: req)
+            let res: Wrapper = try await CloakFFI.invokeDetached(
+                "poidh.fetch_account",
+                params: PolicyRpcRequest(policy: policy, address: clean)
+            )
             guard accountToken == token, connection.canRead else { return }
             accountActivity = res.account
         } catch {
@@ -774,18 +800,12 @@ public final class PoidhStore {
         withdrawalToken = token
         checkingWithdrawal = true
         withdrawalError = nil
-        struct Params: Encodable, Sendable {
-            let network, address, securityProfile: String
-            let offlineSessionEnforced, preferTor: Bool
-            let torSocksProxy: String?
-        }
-        let params = Params(
-            network: network.slug, address: address.trimmingCharacters(in: .whitespacesAndNewlines),
-            securityProfile: policy.securityProfile.rawValue, offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor, torSocksProxy: policy.torSocksProxy
-        )
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let result: PoidhPendingWithdrawalDTO = try await CloakFFI.invokeDetached("poidh.pending_withdrawals", params: params)
+            let result: PoidhPendingWithdrawalDTO = try await CloakFFI.invokeDetached(
+                "poidh.pending_withdrawals",
+                params: PolicyRpcRequest(policy: policy, network: network.slug, address: clean)
+            )
             guard withdrawalToken == token else { return }
             withdrawalCheck = result
         } catch {
@@ -802,7 +822,7 @@ public final class PoidhStore {
         proofReview = nil
         proofBountyID = nil
         proofError = nil
-        pinnedArtifact = nil
+        pinnedRecord = nil
         pinningError = nil
     }
 
@@ -841,6 +861,30 @@ public final class PoidhStore {
         )
     }
 
+    private struct PreflightFileParams: Encodable, Sendable {
+        let dataDir, exportPath, reviewedSha256: String?
+        let filePath: String
+        let privateTerms: [String]
+        let privateCorpus: [[String]]
+    }
+
+    private nonisolated static func buildPrivateCorpus(
+        probeText: String,
+        policy: PoidhPolicyContext
+    ) async -> [[String]] {
+        await Task.detached(priority: .userInitiated) {
+            let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: String(probeText.prefix(8_000)),
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: policy.projectName,
+                projectNotes: policy.projectNotes,
+                folders: policy.approvedFolders
+            )
+        }.value
+    }
+
     private func runProofPreflight(
         bountyID: PoidhID,
         projectID: UUID?,
@@ -860,23 +904,15 @@ public final class PoidhStore {
         defer { if proofToken == token { proofToken = nil } }
         struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
         struct ProbeRes: Decodable, Sendable { let text: String }
-        struct Params: Encodable, Sendable {
-            let dataDir, exportPath, reviewedSha256: String?
-            let filePath: String
-            let privateTerms: [String]
-            let privateCorpus: [[String]]
-        }
-        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
-            let probed = (try? CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: policy.dataDir, sourcePath: sourcePath)) as ProbeRes)?.text ?? ""
-            let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
-            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                probeText: String(probed.prefix(8_000)), userMarkdown: mem.user, memoryMarkdown: mem.memory,
-                projectName: policy.projectName, projectNotes: policy.projectNotes, folders: policy.approvedFolders
-            )
+        let probed: String = await Task.detached(priority: .userInitiated) {
+            let req = ProbeReq(dataDir: policy.dataDir, sourcePath: sourcePath)
+            let res: ProbeRes? = try? CloakFFI.invoke("taskmarket.safe_staging_probe", params: req)
+            return res?.text ?? ""
         }.value
+        let corpus = await Self.buildPrivateCorpus(probeText: probed, policy: policy)
         guard proofToken == token else { return }
         if Task.isCancelled { clearProof(); return }
-        let params = Params(
+        let params = PreflightFileParams(
             dataDir: policy.dataDir, exportPath: exportPath, reviewedSha256: exportPath == nil ? nil : reviewedSha256,
             filePath: sourcePath,
             privateTerms: policy.privateTerms, privateCorpus: corpus
@@ -951,6 +987,7 @@ public final class PoidhStore {
 
     @discardableResult
     public func pinReviewedProof(
+        bountyID: PoidhID,
         sourcePath: String,
         reviewedSha256: String,
         claimName: String,
@@ -967,22 +1004,11 @@ public final class PoidhStore {
         pinToken = token
         pinningProof = true
         pinningError = nil
-        pinnedArtifact = nil
+        pinnedRecord = nil
         defer {
             if pinToken == token { pinningProof = false }
         }
-        let probeText = String("\(claimName)\n\(claimDescription)".prefix(8_000))
-        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
-            let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
-            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                probeText: probeText,
-                userMarkdown: mem.user,
-                memoryMarkdown: mem.memory,
-                projectName: policy.projectName,
-                projectNotes: policy.projectNotes,
-                folders: policy.approvedFolders
-            )
-        }.value
+        let corpus = await Self.buildPrivateCorpus(probeText: "\(claimName)\n\(claimDescription)", policy: policy)
         guard pinToken == token else { return nil }
         struct Req: Encodable, Sendable {
             let dataDir, torSocksProxy: String?
@@ -1007,7 +1033,13 @@ public final class PoidhStore {
         do {
             let artifact: PoidhPinnedClaimArtifactDTO = try await CloakFFI.invokeDetached("poidh.pin_proof", params: req)
             guard pinToken == token else { return nil }
-            pinnedArtifact = artifact
+            pinnedRecord = PoidhPinnedProofRecord(
+                bountyID: bountyID,
+                sourcePath: sourcePath,
+                claimName: claimName.trimmingCharacters(in: .whitespacesAndNewlines),
+                claimDescription: claimDescription.trimmingCharacters(in: .whitespacesAndNewlines),
+                artifact: artifact
+            )
             return artifact
         } catch {
             guard pinToken == token else { return nil }
@@ -1062,13 +1094,7 @@ public final class PoidhStore {
         let suffix = ext.isEmpty ? "png" : ext
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("cloak-poidh-vision-\(UUID().uuidString).\(suffix)")
-        struct Params: Encodable, Sendable {
-            let dataDir, exportPath, reviewedSha256: String?
-            let filePath: String
-            let privateTerms: [String]
-            let privateCorpus: [[String]]
-        }
-        let params = Params(
+        let params = PreflightFileParams(
             dataDir: policy.dataDir,
             exportPath: dest.path,
             reviewedSha256: review.originalSha256,
@@ -1091,13 +1117,15 @@ public final class PoidhStore {
         #endif
         if loadedDataDir != policy.dataDir {
             loadedDataDir = policy.dataDir
+            opsGeneration &+= 1
+            ops = []
             walletBalances = [:]
             accountActivity = nil
             accountError = nil
             inspectedAccountAddress = ""
             withdrawalCheck = nil
             withdrawalError = nil
-            pinnedArtifact = nil
+            pinnedRecord = nil
             pinningError = nil
             clearPreparedTransaction()
         }
@@ -1141,21 +1169,11 @@ public final class PoidhStore {
                 loadingBalanceNetworks.remove(network)
             }
         }
-        struct Req: Encodable, Sendable {
-            let network, securityProfile: String
-            let dataDir, torSocksProxy: String?
-            let offlineSessionEnforced, preferTor: Bool
-        }
-        let req = Req(
-            network: network.rpcKey,
-            securityProfile: policy.securityProfile.rawValue,
-            dataDir: policy.dataDir,
-            torSocksProxy: policy.torSocksProxy,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor
-        )
         do {
-            let bal: PoidhChainBalanceDTO = try await CloakFFI.invokeDetached("poidh.wallet_balance", params: req)
+            let bal: PoidhChainBalanceDTO = try await CloakFFI.invokeDetached(
+                "poidh.wallet_balance",
+                params: PolicyRpcRequest(policy: policy, includeDataDir: true, network: network.rpcKey)
+            )
             guard balanceTokens[network] == token else { return }
             walletBalances[network] = bal
             if bal.hasWithdrawable {
@@ -1172,20 +1190,36 @@ public final class PoidhStore {
         }
     }
 
-    public func refreshOps(policy: PoidhPolicyContext) async {
+    public typealias OpsLoader = @Sendable (PoidhPolicyContext) async throws -> [PoidhOpRecordDTO]
+
+    public func refreshOps(policy: PoidhPolicyContext, loader: OpsLoader? = nil) async {
+        opsGeneration &+= 1
+        let gen = opsGeneration
+        let runLoad: OpsLoader = loader ?? { pol in
+            try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: pol.dataDir))
+        }
         do {
-            let loaded: [PoidhOpRecordDTO] = try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: policy.dataDir))
+            let loaded = try await runLoad(policy)
+            guard opsGeneration == gen,
+                  !Task.isCancelled,
+                  loadedDataDir == nil || loadedDataDir == policy.dataDir else { return }
             ops = loaded
             let liveEpoch = walletStatus?.livePolicyEpoch
-            for prop in pendingAgentProposals where !prop.isExpired && !prop.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch) {
+            for prop in pendingAgentProposals
+                where !prop.isExpired && !prop.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
+            {
+                let who = prop.proposedBy ?? "Agent"
                 emitNotificationOnce(
                     id: "poidh-proposal-\(prop.opId)",
                     title: "POIDH Agent Proposal Ready",
-                    body: "\(prop.proposedBy ?? "Agent") proposed \(prop.actionLabel) on \(prop.network.capitalized). Review & approve with Touch ID.",
+                    body: "\(who) proposed \(prop.actionLabel) on \(prop.network.capitalized). Review & approve with Touch ID.",
                     target: "proposal:\(prop.opId)"
                 )
             }
         } catch {
+            guard opsGeneration == gen,
+                  !Task.isCancelled,
+                  loadedDataDir == nil || loadedDataDir == policy.dataDir else { return }
             txError = Self.ffiErrorMessage(error)
         }
     }
@@ -1198,12 +1232,19 @@ public final class PoidhStore {
     }
 
     public func dismissPreparedOp(_ opID: String, policy: PoidhPolicyContext) async {
+        opsGeneration &+= 1
         struct Req: Encodable, Sendable { let dataDir: String?; let opId: String }
         do {
-            let _: Bool = try await CloakFFI.invokeDetached("poidh.dismiss_op", params: Req(dataDir: policy.dataDir, opId: opID))
+            let _: Bool = try await CloakFFI.invokeDetached(
+                "poidh.dismiss_op",
+                params: Req(dataDir: policy.dataDir, opId: opID)
+            )
+            guard loadedDataDir == nil || loadedDataDir == policy.dataDir else { return }
+            opsGeneration &+= 1
             if preparedOp?.opId == opID { preparedOp = nil }
             ops.removeAll { $0.opId == opID }
         } catch {
+            guard loadedDataDir == nil || loadedDataDir == policy.dataDir else { return }
             txError = Self.ffiErrorMessage(error)
         }
     }
@@ -1246,22 +1287,10 @@ public final class PoidhStore {
         default:
             nil
         }
-        let corpus: [[String]]
-        if let probeText, preparer == nil {
-            let corpusPolicy = pre.policy
-            corpus = await Task.detached(priority: .userInitiated) {
-                let mem = corpusPolicy.useMemory ? LocalMemoryStore().load(syncHermes: corpusPolicy.syncHermesMemory) : .init()
-                return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                    probeText: probeText,
-                    userMarkdown: mem.user,
-                    memoryMarkdown: mem.memory,
-                    projectName: corpusPolicy.projectName,
-                    projectNotes: corpusPolicy.projectNotes,
-                    folders: corpusPolicy.approvedFolders
-                )
-            }.value
+        let corpus: [[String]] = if let probeText, preparer == nil {
+            await Self.buildPrivateCorpus(probeText: probeText, policy: pre.policy)
         } else {
-            corpus = []
+            []
         }
         guard prepareToken == token else { return nil }
 
@@ -1401,21 +1430,11 @@ public final class PoidhStore {
         defer { reconcilingOpIDs.remove(opID) }
 
         let previousStatus = ops.first(where: { $0.opId == opID })?.status
-        struct Req: Encodable, Sendable {
-            let opId, securityProfile: String
-            let dataDir, torSocksProxy: String?
-            let offlineSessionEnforced, preferTor: Bool
-        }
-        let req = Req(
-            opId: opID,
-            securityProfile: policy.securityProfile.rawValue,
-            dataDir: policy.dataDir,
-            torSocksProxy: policy.torSocksProxy,
-            offlineSessionEnforced: policy.offlineSessionEnforced,
-            preferTor: policy.preferTor
-        )
         do {
-            let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.reconcile_op", params: req)
+            let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached(
+                "poidh.reconcile_op",
+                params: PolicyRpcRequest(policy: policy, includeDataDir: true, opId: opID)
+            )
             upsertOp(updated)
             if previousStatus != updated.status {
                 if updated.status == .confirmed {
@@ -1458,6 +1477,7 @@ public final class PoidhStore {
                 guard let self, self.connection.canRead else { return }
                 let live = policyProvider()
                 guard live.connection.canRead, live.policy.allowsEgress else { return }
+                await self.refreshOps(policy: live.policy)
                 let inflight = self.ops.filter { $0.status.needsReconciliation }
                 if !inflight.isEmpty {
                     for op in inflight.prefix(4) {
@@ -1504,6 +1524,7 @@ public final class PoidhStore {
     }
 
     private func upsertOp(_ op: PoidhOpRecordDTO) {
+        opsGeneration &+= 1
         if let idx = ops.firstIndex(where: { $0.opId == op.opId }) {
             ops[idx] = op
         } else {
@@ -1538,21 +1559,10 @@ public final class PoidhStore {
         }
 
         let resolvedFetcher: ClaimsFetcher = fetcher ?? { id, offset, pol in
-            struct Req: Encodable, Sendable {
-                let url, securityProfile: String
-                let offset: UInt64
-                let offlineSessionEnforced, preferTor: Bool
-                let torSocksProxy: String?
-            }
-            let req = Req(
-                url: id.url.absoluteString,
-                securityProfile: pol.securityProfile.rawValue,
-                offset: offset,
-                offlineSessionEnforced: pol.offlineSessionEnforced,
-                preferTor: pol.preferTor,
-                torSocksProxy: pol.torSocksProxy
+            try await CloakFFI.invokeDetached(
+                "poidh.bounty_claims",
+                params: PolicyRpcRequest(policy: pol, url: id.url.absoluteString, offset: offset)
             )
-            return try await CloakFFI.invokeDetached("poidh.bounty_claims", params: req)
         }
 
         let task: Task<Void, Never> = Task { [weak self] in
@@ -1637,6 +1647,9 @@ public final class PoidhStore {
         amountWei: String,
         policy: PoidhPolicyContext
     ) async -> PoidhLocalDraftDTO? {
+        guard !savingDraft else { return nil }
+        savingDraft = true
+        defer { savingDraft = false }
         struct Req: Encodable, Sendable {
             let dataDir, draftId: String?
             let network, name, description, amountWei: String
@@ -1662,6 +1675,9 @@ public final class PoidhStore {
     }
 
     public func deleteDraft(_ draftID: String, policy: PoidhPolicyContext) async {
+        guard !deletingDraftIDs.contains(draftID) else { return }
+        deletingDraftIDs.insert(draftID)
+        defer { deletingDraftIDs.remove(draftID) }
         struct Req: Encodable, Sendable { let dataDir: String?; let draftId: String }
         do {
             let _: Bool = try await CloakFFI.invokeDetached(

@@ -9,41 +9,89 @@ import UniformTypeIdentifiers
 struct PearlWorkspaceView: View {
     @Bindable var settings: AppSettings
     let supervisor: Supervisor
-    @State private var store = PearlStore()
+    @State private var store: PearlStore
     @State private var showReasoning = false
     @State private var showRawVisionURI = false
     @State private var isDropTargeted = false
-    @State private var modelDisplayLimit = 50
-    @State private var approvalsLimit = 20
-    @State private var receiptDisplayLimit = 25
+    @State private var approvalQuery = ""
+    @State private var receiptQuery = ""
     @State private var pendingExternalURL: URL?
+    @FocusState private var keyFieldFocused: Bool
+    @FocusState private var dailyCapFocused: Bool
     @Environment(\.layoutDirection) private var layoutDirection
     @ScaledMetric(relativeTo: .caption) private var uiScale: CGFloat = 100
-    private var scale: CGFloat { max(1, uiScale / 100) }
-    private func clean(_ raw: String?) -> String? {
-        let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""; return t.isEmpty ? nil : t
+
+    init(settings: AppSettings, supervisor: Supervisor, store: PearlStore = PearlStore()) {
+        self.settings = settings
+        self.supervisor = supervisor
+        _store = State(initialValue: store)
     }
 
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-    private var breakSnapshot: PearlBreakUISnapshot? { BreakUIStore.shared.pearlSnapshot }
-    #else
-    private var breakSnapshot: PearlBreakUISnapshot? { nil }
-    #endif
+    private var scale: CGFloat { max(1, uiScale / 100) }
+    private func clean(_ raw: String?) -> String? {
+        let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return t.isEmpty ? nil : t
+    }
 
-    private var activeProfile: PearlConnectionProfileDTO { breakSnapshot?.profile ?? store.profile }
-    private var activeHasKey: Bool { breakSnapshot?.hasAPIKey ?? store.hasAPIKey }
-    private var activeConnState: PearlConnectionState { breakSnapshot?.connectionState ?? store.connectionState }
-    private var activeCatalog: PearlCatalogSnapshotDTO? { breakSnapshot?.catalog ?? store.catalogState.snapshot }
-    private var activeReceipts: [PearlUsageReceiptDTO] { breakSnapshot?.receipts ?? store.receipts }
-    private var activeApprovals: [PearlToolApprovalItem] { breakSnapshot?.toolApprovals ?? store.toolApprovals }
-    private var activeStream: PearlStreamState { breakSnapshot?.streamState ?? store.streamState }
-    private var activeValidation: PearlSchemaValidationResultDTO? { breakSnapshot?.validation ?? store.lastValidation }
+    private var activeProfile: PearlConnectionProfileDTO { store.profile }
+    private var activeCatalog: PearlCatalogSnapshotDTO? { store.catalogState.snapshot }
+    private var activeAllowsCloud: Bool {
+        !settings.offlineSessionEnforced && settings.effectiveSecurityProfile.allowsTokenInference
+    }
+    private var activeTorRunning: Bool { supervisor.torSocket != nil }
+    private var hasUnappliedCustomResidency: Bool {
+        store.residencyDraft == .enterpriseCustom && (
+            activeProfile.residency != .enterpriseCustom
+            || activeProfile.customBaseUrl != store.customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            || PearlFormatting.validateCustomHTTPSURL(store.customBaseURLDraft) != nil
+        )
+    }
+    private var activeActionGuide: PearlActionGuide? {
+        PearlActionGuide.evaluate(
+            offlineSession: settings.offlineSessionEnforced,
+            allowsCloud: activeAllowsCloud,
+            profileRefusalMessage: settings.effectiveSecurityProfile.refusalMessage(for: "Pearl"),
+            hasAPIKey: store.hasAPIKey,
+            connectionState: store.connectionState,
+            profile: activeProfile,
+            residencyDraft: store.residencyDraft,
+            customBaseURLDraft: store.customBaseURLDraft,
+            torRunning: activeTorRunning,
+            catalog: activeCatalog,
+            spentTodayMicroUSD: store.spentTodayMicroUSD,
+            hasVisionAttachment: !store.visionDataURIDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            doorPaused: settings.doorPaused,
+            hasWiredAgents: !store.wiredAgents.isEmpty
+        )
+    }
 
     private var filteredModels: [PearlModelRecordDTO] {
         let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return (activeCatalog?.models ?? []).filter { m in
             (q.isEmpty || m.id.lowercased().contains(q) || (m.ownedBy?.lowercased().contains(q) ?? false))
                 && (store.capabilityFilter.map { m.capabilities.contains($0) } ?? true)
+        }
+    }
+
+    private var filteredApprovals: [PearlToolApprovalItem] {
+        let q = approvalQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.toolApprovals }
+        return store.toolApprovals.filter { item in
+            item.toolName.lowercased().contains(q)
+                || item.reason.lowercased().contains(q)
+                || item.riskTier.label.lowercased().contains(q)
+                || item.canonicalArgsJSON.lowercased().contains(q)
+        }
+    }
+
+    private var filteredReceipts: [PearlUsageReceiptDTO] {
+        let q = receiptQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.receipts }
+        return store.receipts.filter { r in
+            r.modelId.lowercased().contains(q)
+                || r.endpointHost.lowercased().contains(q)
+                || r.status.lowercased().contains(q)
+                || r.redactedSummary.lowercased().contains(q)
         }
     }
 
@@ -65,10 +113,14 @@ struct PearlWorkspaceView: View {
             .contentMargins(.top, 8, for: .scrollContent)
             .textSelection(.enabled)
         }
-        .task(id: "\(settings.effectiveSecurityProfile.rawValue)-\(settings.offlineSessionEnforced)") {
+        .task(id: policyTaskKey) {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            if BreakUIStore.shared.isActive { return }
+            if BreakUIStore.shared.isActive {
+                BreakUIStore.shared.applyPearlFixture(to: store)
+                return
+            }
             #endif
+            store.syncExternalTorChange(settings.pearlTor)
             await store.handlePolicyChange(settings: settings)
         }
         .sheet(item: Binding<PearlExternalURL?>(
@@ -80,31 +132,110 @@ struct PearlWorkspaceView: View {
         }
     }
 
+    private var policyTaskKey: String {
+        let profile = settings.effectiveSecurityProfile.rawValue
+        let offline = settings.offlineSessionEnforced
+        let torUp = supervisor.torSocket != nil
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        let breakMode = BreakUIStore.shared.mode.rawValue
+        return "\(profile)-\(offline)-\(torUp)-\(settings.pearlTor)-\(breakMode)"
+        #else
+        return "\(profile)-\(offline)-\(torUp)-\(settings.pearlTor)"
+        #endif
+    }
+
+    @ViewBuilder private func noticeSection(_ text: String?, color: Color) -> some View {
+        if let text {
+            Section {
+                Text(verbatim: text).font(.caption).foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     @ViewBuilder private var bannersSection: some View {
-        let blockNotice: (String, String)? = settings.offlineSessionEnforced
-            ? ("Strict Offline Session is active — Pearl cloud requests are paused until you end the offline session.", "wifi.slash")
-            : (!settings.effectiveSecurityProfile.allowsTokenInference ? (settings.effectiveSecurityProfile.refusalMessage(for: "Pearl"), "hand.raised.fill") : nil)
-        if let (msg, icon) = blockNotice {
+        if let guide = activeActionGuide {
             Section {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                    Label(msg, systemImage: icon).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: guide.title).font(.callout.weight(.semibold))
+                            .foregroundStyle(guide.isBlockingError ? .red : .orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: guide.detail).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } trailing: {
-                    Button("Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                    actionGuideButtons(for: guide.kind)
                 }
             }
         }
-        if activeProfile.viaTor && supervisor.torSocket == nil {
-            Section {
-                InlineStartTorBanner(message: "Pearl is configured to route through Tor, and Tor is not running.", supervisor: supervisor, settings: settings)
-            }
-        }
-        if let q = store.quarantinedNotice {
-            Section { Text(verbatim: q).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-        }
+        noticeSection(store.quarantinedNotice, color: .orange)
         if let err = store.errorNotice {
-            Section { Text(verbatim: err).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
-        } else if let notice = store.statusNotice {
-            Section { Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            noticeSection(err, color: .red)
+        } else {
+            noticeSection(store.statusNotice, color: .secondary)
+        }
+    }
+
+    @ViewBuilder private func guideButton(
+        _ title: String,
+        prominent: Bool = false,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        if prominent {
+            Button(title, action: action).buttonStyle(.cloakProminent).tint(tint).controlSize(.small).fixedSize()
+        } else {
+            Button(title, action: action).controlSize(.small).fixedSize()
+        }
+    }
+
+    @ViewBuilder private func actionGuideButtons(for kind: PearlActionGuide.Kind) -> some View {
+        TMFlowLayout(spacing: 6) {
+            switch kind {
+            case .offlineSession, .profileBlocked:
+                guideButton("Connections…") { AppDelegate.current?.showSettings(on: .general) }
+            case .noAPIKey:
+                guideButton("Get Pearl Key…", prominent: true) { pendingExternalURL = PearlConstants.dashboardURL }
+                guideButton("Enter Key") { keyFieldFocused = true }
+            case .authFailed:
+                guideButton("Replace Key", prominent: true) {
+                    store.beginReplaceKey()
+                    keyFieldFocused = true
+                }
+                guideButton("Pearl Keys…") { pendingExternalURL = PearlConstants.dashboardURL }
+            case .creditExhausted:
+                guideButton("Top Up Credits…", prominent: true, tint: .orange) {
+                    pendingExternalURL = PearlConstants.dashboardURL
+                }
+                guideButton("Re-test /models") { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } }
+            case .residencyInvalid:
+                guideButton("Use Global", prominent: true) {
+                    Task { await store.handleResidencyDraftChange(.global, settings: settings) }
+                }
+            case .residencyUnapplied:
+                guideButton("Apply URL", prominent: true) { Task { await store.applyResidencyDraft(settings: settings) } }
+                guideButton("Cancel") { store.cancelResidencyDraft() }
+            case .torStopped:
+                guideButton("Start Tor", prominent: true) { supervisor.send(.start) }
+                guideButton("Use Direct HTTPS") { Task { await store.setViaTor(false, settings: settings) } }
+            case .catalogEmpty, .modelRemoved:
+                guideButton("Refresh Models", prominent: true) {
+                    Task { await store.testConnectionAndRefreshCatalog(settings: settings) }
+                }
+            case .modelUnselected:
+                EmptyView()
+            case .spendCapReached:
+                guideButton("Adjust Daily Cap") { dailyCapFocused = true }
+            case .visionUnsupported:
+                guideButton("Vision Models", prominent: true) { store.capabilityFilter = .vision }
+                guideButton("Remove Image") { store.clearVisionAttachment() }
+            case .doorPaused:
+                guideButton("Resume Incognito", prominent: true) {
+                    settings.doorPaused = false
+                    AppDelegate.current?.turnDoor()
+                }
+            }
         }
     }
 
@@ -113,18 +244,20 @@ struct PearlWorkspaceView: View {
             AdaptiveSplitRow(spacing: 10, verticalSpacing: 8) {
                 TMFlowLayout(spacing: 6) {
                     Text("Pearl Inference Platform").font(.headline)
-                    CalmStatusLabel(activeConnState.badgeTitle, connectionTone, sep: true)
+                    CalmStatusLabel(store.connectionState.badgeTitle, connectionTone, sep: true)
                     CalmStatusLabel(activeProfile.residency.shortBadge, activeProfile.residency == .enterpriseEu ? .ready : .off, sep: true)
-                    if activeProfile.viaTor { CalmStatusLabel("Tor", supervisor.torSocket != nil ? .ready : .attention, sep: true) }
+                    if activeProfile.viaTor { CalmStatusLabel("Tor", activeTorRunning ? .ready : .attention, sep: true) }
                 }
             } trailing: {
                 TMFlowLayout(spacing: 8) {
                     Button { pendingExternalURL = PearlConstants.dashboardURL } label: { Label("Top Up Credits", systemImage: "arrow.up.right.square") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.pearl.topUpButton")
-                    Button { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } } label: { Label("Refresh Models", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                        .disabled(!activeHasKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
-                        .accessibilityIdentifier("cloak.pearl.refreshModels")
+                    Button { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } } label: {
+                        Label("Refresh Models", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    .disabled(refreshDisabled)
+                    .accessibilityIdentifier("cloak.pearl.refreshModels")
                 }
             }
             Text(verbatim: "\(activeProfile.storePrompts.honestyLabel) · Endpoint: \(activeProfile.resolvedEndpointDisplay)")
@@ -137,31 +270,42 @@ struct PearlWorkspaceView: View {
     }
 
     private var connectionTone: Tone {
-        switch activeConnState {
+        switch store.connectionState {
         case .connected: .ready
         case .probing: .working
         case .unconfigured: .off
+        case .keySaved, .networkError: .attention
         case .creditExhausted, .authFailed, .residencyBlocked, .profileBlocked: .blocked
-        case .networkError: .attention
         }
+    }
+
+    private var refreshDisabled: Bool {
+        !store.hasAPIKey || !activeAllowsCloud || (activeProfile.viaTor && !activeTorRunning) || hasUnappliedCustomResidency
     }
 
     @ViewBuilder private var connectionSection: some View {
         Section {
-            if activeHasKey && store.keyDraft.isEmpty {
+            if store.hasAPIKey && !store.replacingKey && store.keyDraft.isEmpty {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                    HStack(spacing: 6) { Text("Pearl API Key").lineLimit(1); CalmStatusLabel("Keychain", .ready, truncatable: false, sep: true) }
+                    HStack(spacing: 6) {
+                        Text("Pearl API Key").lineLimit(1)
+                        CalmStatusLabel("Keychain", .ready, truncatable: false, sep: true)
+                    }
                 } trailing: {
                     TMFlowLayout(spacing: 8) {
                         Button("Test /models") { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } }
-                            .controlSize(.small).fixedSize().disabled(store.savingKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
+                            .controlSize(.small).fixedSize().disabled(store.savingKey || refreshDisabled)
+                        Button("Replace") {
+                            store.beginReplaceKey()
+                            keyFieldFocused = true
+                        }.controlSize(.small).fixedSize().disabled(store.savingKey)
                         Button("Remove", role: .destructive) { Task { await store.removeAPIKey(settings: settings) } }
                             .controlSize(.small).fixedSize().disabled(store.savingKey)
                     }
                 }
             } else {
                 let field = SecureField("Paste sk-prl-infapi-… key", text: $store.keyDraft, prompt: Text("sk-prl-infapi-…"))
-                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .labelsHidden().textFieldStyle(.roundedBorder).focused($keyFieldFocused)
                     .onSubmit { Task { await store.saveAPIKey(settings: settings) } }.disabled(store.savingKey)
                 let saveBtn = Button("Save Key") { Task { await store.saveAPIKey(settings: settings) } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
@@ -169,16 +313,13 @@ struct PearlWorkspaceView: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     Text("Pearl API Key").lineLimit(1)
                 } trailing: {
-                    HStack(spacing: 8) { field.frame(maxWidth: 260); saveBtn }
-                }
-            }
-
-            if case .creditExhausted(let msg) = activeConnState {
-                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                    Text(verbatim: "HTTP 402 Credit Exhausted: \(msg)").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                } trailing: {
-                    Button("Top Up at Pearl…") { pendingExternalURL = PearlConstants.dashboardURL }
-                        .buttonStyle(.cloakProminent).tint(.orange).controlSize(.small).fixedSize()
+                    HStack(spacing: 8) {
+                        field.frame(maxWidth: 240)
+                        saveBtn
+                        if store.replacingKey {
+                            Button("Cancel") { store.cancelReplaceKey() }.controlSize(.small).fixedSize()
+                        }
+                    }
                 }
             }
 
@@ -195,14 +336,20 @@ struct PearlWorkspaceView: View {
                 } trailing: {
                     HStack(spacing: 6) {
                         TextField("", text: $store.customBaseURLDraft, prompt: Text("https://inference.example.com/v1"))
-                            .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 280).environment(\.layoutDirection, .leftToRight)
-                        Button("Apply") { Task { await store.applyResidencyDraft(settings: settings) } }.controlSize(.small).fixedSize()
+                            .labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 260)
+                            .environment(\.layoutDirection, .leftToRight)
+                        Button("Apply") { Task { await store.applyResidencyDraft(settings: settings) } }
+                            .controlSize(.small).fixedSize()
+                        if hasUnappliedCustomResidency {
+                            Button("Cancel") { store.cancelResidencyDraft() }.controlSize(.small).fixedSize()
+                        }
                     }
                 }
                 if let urlErr = PearlFormatting.validateCustomHTTPSURL(store.customBaseURLDraft) {
-                    Text(verbatim: urlErr).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                } else if store.profile.residency != .enterpriseCustom || store.profile.customBaseUrl != store.customBaseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    Text("Click Apply to activate this custom HTTPS endpoint (prior working configuration stays active until saved).")
+                    Text(verbatim: urlErr).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if hasUnappliedCustomResidency {
+                    Text("Click Apply to activate this custom HTTPS endpoint (prior configuration stays active until saved).")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -228,13 +375,15 @@ struct PearlWorkspaceView: View {
     @ViewBuilder private var dynamicCatalogSection: some View {
         let allModels = activeCatalog?.models ?? []
         let matched = filteredModels
-        let visible = Array(matched.prefix(modelDisplayLimit))
+        let countLabel = matched.count == allModels.count
+            ? PearlFormatting.formatCount(matched.count, singular: "model", plural: "models")
+            : "\(matched.count.formatted()) of \(PearlFormatting.formatCount(allModels.count, singular: "model", plural: "models"))"
         Section {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 TextField("Search live models", text: $store.searchQuery, prompt: Text("Filter dynamic /models catalog…"))
                     .labelsHidden().textFieldStyle(.roundedBorder)
             } trailing: {
-                Text(verbatim: "Showing \(visible.count.formatted()) of \(PearlFormatting.formatCount(matched.count, singular: "model", plural: "models"))")
+                Text(verbatim: countLabel)
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
             }
 
@@ -255,11 +404,15 @@ struct PearlWorkspaceView: View {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     Text(verbatim: emptyMsg).font(.caption).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 } trailing: {
-                    Button("Clear filters") { store.searchQuery = ""; store.capabilityFilter = nil }.controlSize(.small).fixedSize()
+                    Button("Clear filters") {
+                        store.searchQuery = ""
+                        store.capabilityFilter = nil
+                    }.controlSize(.small).fixedSize()
                 }
             } else {
-                LazyVStack(alignment: .leading, spacing: 6) { ForEach(visible) { modelRow($0) } }
-                pagedRow(matched.count, limit: $modelDisplayLimit, step: 50, noun: "models")
+                virtualizedList(count: matched.count, maxHeight: 340) {
+                    ForEach(matched) { modelRow($0) }
+                }
             }
         } header: {
             Text("Dynamic Model Catalog (GET /models)")
@@ -360,8 +513,11 @@ struct PearlWorkspaceView: View {
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityLabel("Send prompt via Pearl").accessibilityIdentifier("cloak.pearl.sendButton")
-                        .disabled(activeStream.isInFlight || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil) || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if activeStream.isInFlight {
+                        .disabled(
+                            store.streamState.isInFlight || refreshDisabled || selectedModel == nil
+                            || visionUnsupported || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    if store.streamState.isInFlight {
                         Button("Stop", role: .destructive) { store.stopActiveRequest() }
                             .controlSize(.small).fixedSize().keyboardShortcut(.escape, modifiers: [])
                             .accessibilityLabel("Stop active Pearl stream").accessibilityIdentifier("cloak.pearl.stopButton")
@@ -369,7 +525,9 @@ struct PearlWorkspaceView: View {
                 }
             } trailing: {
                 if let modelID = clean(activeProfile.selectedModelId) {
-                    Text(verbatim: modelID).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    let missing = activeCatalog != nil && selectedModel == nil
+                    Text(verbatim: missing ? "\(modelID) (unavailable)" : modelID)
+                        .font(.caption.monospaced()).foregroundStyle(missing ? .orange : .secondary)
                         .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(modelID)
                 } else {
                     Text("No model selected").font(.caption).foregroundStyle(.orange)
@@ -393,11 +551,11 @@ struct PearlWorkspaceView: View {
                 Button("Validate JSON Locally") { Task { await store.validateLocalJSON() } }
                     .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     .accessibilityIdentifier("cloak.pearl.validateJsonButton")
-                if let val = activeValidation {
+                if let val = store.lastValidation {
                     CalmStatusLabel(val.valid ? "Valid · Validated by \(val.validatedBy)" : "Invalid (\(val.errors.count.formatted())) · Validated by \(val.validatedBy)", val.valid ? .ready : .blocked)
                 }
             }
-            if let val = activeValidation, !val.errors.isEmpty {
+            if let val = store.lastValidation, !val.errors.isEmpty {
                 ForEach(Array(val.errors.prefix(5).enumerated()), id: \.offset) { _, err in
                     Text(verbatim: "\(err.path): \(err.message)").font(.caption2.monospaced()).foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
@@ -493,6 +651,15 @@ struct PearlWorkspaceView: View {
         }
     }
 
+    private func samplingParamField(_ label: String, text: Binding<String>, a11y: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.caption.monospaced()).foregroundStyle(.secondary)
+            TextField("auto", text: text)
+                .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit())
+                .frame(minWidth: 68 * scale, maxWidth: 104 * scale).accessibilityLabel(a11y)
+        }
+    }
+
     @ViewBuilder
     private func capabilityControlsRow(for model: PearlModelRecordDTO) -> some View {
         TMFlowLayout(spacing: 10) {
@@ -505,27 +672,13 @@ struct PearlWorkspaceView: View {
                     .labelsHidden().controlSize(.small).accessibilityLabel("Reasoning effort")
                 }
             }
-            if model.supportsTopK {
-                HStack(spacing: 6) {
-                    Text("top_k").font(.caption.monospaced()).foregroundStyle(.secondary)
-                    TextField("auto", text: $store.topKDraft)
-                        .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit())
-                        .frame(minWidth: 68 * scale, maxWidth: 104 * scale).accessibilityLabel("Top K sampling parameter")
-                }
-            }
-            if model.supportsMinP {
-                HStack(spacing: 6) {
-                    Text("min_p").font(.caption.monospaced()).foregroundStyle(.secondary)
-                    TextField("auto", text: $store.minPDraft)
-                        .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit())
-                        .frame(minWidth: 68 * scale, maxWidth: 104 * scale).accessibilityLabel("Min P sampling parameter")
-                }
-            }
+            if model.supportsTopK { samplingParamField("top_k", text: $store.topKDraft, a11y: "Top K sampling parameter") }
+            if model.supportsMinP { samplingParamField("min_p", text: $store.minPDraft, a11y: "Min P sampling parameter") }
         }
     }
 
     @ViewBuilder private var streamResultView: some View {
-        switch activeStream {
+        switch store.streamState {
         case .idle: EmptyView()
         case .preparing: ProgressView("Sending through Cloak Privacy Shield…").controlSize(.small)
         case .streaming(let c, let r, _): resultBox(badge: ("Streaming", .working), content: c, reasoning: r, note: nil)
@@ -571,40 +724,69 @@ struct PearlWorkspaceView: View {
                 HStack(spacing: 8) { toolField.frame(maxWidth: 180); argsField.frame(minWidth: 140); checkBtn }
                 VStack(alignment: .leading, spacing: 6) { toolField; argsField; checkBtn }
             }
-            if activeApprovals.isEmpty {
+            if store.toolApprovals.isEmpty {
                 Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked automatically.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(activeApprovals.prefix(approvalsLimit)) { item in
-                        let tName = clean(item.toolName) ?? "Unnamed tool"
-                        let riskTone: Tone = item.riskTier == .secretBearing ? .blocked : (item.riskTier == .readOnly ? .ready : .attention)
-                        cardBox {
-                            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {
-                                Text(verbatim: tName).font(.callout.monospaced().weight(.semibold))
-                                    .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
-                                    .environment(\.layoutDirection, .leftToRight).help(tName)
-                            } trailing: {
-                                TMFlowLayout(spacing: 6) { CalmStatusLabel(item.riskTier.label, riskTone); approvalStatusPill(item.status, sep: true) }
-                            }
-                            Text(verbatim: item.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            ScrollView(.vertical) {
-                                Text(verbatim: item.canonicalArgsJSON).font(.caption2.monospaced())
-                                    .frame(maxWidth: .infinity, alignment: .leading).environment(\.layoutDirection, .leftToRight)
-                            }
-                            .frame(maxHeight: 96).padding(6)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                            if item.status == .pendingApproval {
-                                TMFlowLayout(spacing: 8) {
-                                    Button("Approve (Touch ID)") { Task { await store.approveToolCall(item.id) } }
-                                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                                    Button("Deny", role: .destructive) { store.denyToolCall(item.id) }.controlSize(.small).fixedSize()
+                let matchedApprovals = filteredApprovals
+                if store.toolApprovals.count > 5 {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        TextField("Filter tool approvals", text: $approvalQuery, prompt: Text("Filter queued approvals…"))
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                    } trailing: {
+                        Text(verbatim: "\(matchedApprovals.count.formatted()) of \(store.toolApprovals.count.formatted())")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    }
+                }
+                if matchedApprovals.isEmpty {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        Text(verbatim: "No tool approvals match \"\(clean(approvalQuery) ?? "")\".")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        Button("Clear filter") { approvalQuery = "" }.controlSize(.small).fixedSize()
+                    }
+                } else {
+                    virtualizedList(count: matchedApprovals.count, maxHeight: 360, spacing: 8) {
+                        ForEach(matchedApprovals) { item in
+                            let tName = clean(item.toolName) ?? "Unnamed tool"
+                            let riskTone: Tone = item.riskTier == .secretBearing
+                                ? .blocked
+                                : (item.riskTier == .readOnly ? .ready : .attention)
+                            cardBox {
+                                AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {
+                                    Text(verbatim: tName).font(.callout.monospaced().weight(.semibold))
+                                        .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
+                                        .environment(\.layoutDirection, .leftToRight).help(tName)
+                                } trailing: {
+                                    TMFlowLayout(spacing: 6) {
+                                        CalmStatusLabel(item.riskTier.label, riskTone)
+                                        approvalStatusPill(item.status, sep: true)
+                                    }
+                                }
+                                Text(verbatim: item.reason).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                ScrollView(.vertical) {
+                                    Text(verbatim: item.canonicalArgsJSON).font(.caption2.monospaced())
+                                        .frame(maxWidth: .infinity, alignment: .leading).environment(\.layoutDirection, .leftToRight)
+                                }
+                                .frame(maxHeight: 96).padding(6)
+                                .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                                if item.status == .pendingApproval {
+                                    let approveLabel = store.approvingToolID == item.id
+                                        ? "Authenticating…"
+                                        : "Approve (Touch ID)"
+                                    TMFlowLayout(spacing: 8) {
+                                        Button(approveLabel) { Task { await store.approveToolCall(item.id) } }
+                                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                                            .disabled(store.approvingToolID != nil)
+                                        Button("Deny", role: .destructive) { store.denyToolCall(item.id) }
+                                            .controlSize(.small).fixedSize()
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                pagedRow(activeApprovals.count, limit: $approvalsLimit, step: 20, noun: "approvals")
             }
         }
     }
@@ -643,20 +825,16 @@ struct PearlWorkspaceView: View {
     }
 
     @ViewBuilder private var spendAndReceiptsSection: some View {
-        let spent = breakSnapshot.map { snap in
-            snap.receipts.compactMap(\.estimatedMicroUsd).reduce(UInt64(0)) { acc, next in
-                let (s, ov) = acc.addingReportingOverflow(next); return ov ? .max : s
-            }
-        } ?? store.spentTodayMicroUSD
+        let spent = store.spentTodayMicroUSD
         let cap = activeProfile.dailySpendCapMicroUsd
         let progress = PearlFormatting.clampedSpendProgress(spentMicroUSD: spent, capMicroUSD: cap)
-        let visibleReceipts = Array(activeReceipts.prefix(receiptDisplayLimit))
+        let matchedReceipts = filteredReceipts
         Section("Spend Guardrails & Redacted Audit Receipts") {
             VStack(alignment: .leading, spacing: 6) {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                     Text("Estimated Today").font(.callout.weight(.medium))
                 } trailing: {
-                    let inFlightSuffix = (breakSnapshot == nil && store.inFlightReservedMicroUSD > 0)
+                    let inFlightSuffix = store.inFlightReservedMicroUSD > 0
                         ? " (incl. \(PearlFormatting.formatMicroUSD(store.inFlightReservedMicroUSD)) in-flight)"
                         : ""
                     let spentLabel = cap == 0
@@ -668,52 +846,69 @@ struct PearlWorkspaceView: View {
                 Text("Local spend caps are advisory estimates on this Mac; Pearl enforces prepaid USD credits authoritatively (HTTP 402).")
                     .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            AdaptiveSplitRow(spacing: 10, verticalSpacing: 6) {
-                spendLimitInputs
-            } trailing: {
-                Button("Save Limits") { Task { await store.saveSpendAndConcurrencyPolicy(settings: settings) } }
-                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.pearl.saveLimitsButton")
-            }
+            spendLimitRows
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 TMFlowLayout(spacing: 8) {
                     Button { store.exportReceiptsJSON() } label: { Label("Export Redacted JSON…", systemImage: "square.and.arrow.up") }
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                        .disabled(activeReceipts.isEmpty).accessibilityIdentifier("cloak.pearl.exportReceiptsButton")
+                        .disabled(store.receipts.isEmpty).accessibilityIdentifier("cloak.pearl.exportReceiptsButton")
                     Button("Clear Receipts", role: .destructive) { Task { await store.clearReceipts() } }
-                        .controlSize(.small).fixedSize().disabled(activeReceipts.isEmpty).accessibilityIdentifier("cloak.pearl.clearReceiptsButton")
+                        .controlSize(.small).fixedSize().disabled(store.receipts.isEmpty)
+                        .accessibilityIdentifier("cloak.pearl.clearReceiptsButton")
                 }
             } trailing: {
-                Text(verbatim: PearlFormatting.formatCount(activeReceipts.count, singular: "receipt", plural: "receipts"))
+                Text(verbatim: PearlFormatting.formatCount(store.receipts.count, singular: "receipt", plural: "receipts"))
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if visibleReceipts.isEmpty {
+            if store.receipts.isEmpty {
                 Text("No Pearl receipts recorded yet.").font(.caption).foregroundStyle(.secondary)
             } else {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(visibleReceipts) { r in
-                        let rModel = clean(r.modelId) ?? "Unknown model"
-                        cardBox {
-                            HStack(spacing: 8) {
-                                Text(verbatim: rModel).font(.caption.monospaced().weight(.medium))
-                                    .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
-                                    .environment(\.layoutDirection, .leftToRight).help(rModel)
-                                Spacer(minLength: 6)
-                                Text(verbatim: PearlFormatting.formatMicroUSD(r.estimatedMicroUsd))
-                                    .font(.caption.monospacedDigit()).fixedSize(horizontal: true, vertical: false)
-                            }
-                            TMFlowLayout(spacing: 6) {
-                                CalmStatusLabel(receiptStatusLabel(r), r.status == "completed" && !r.partialStream && !r.clientStopped ? .ready : .attention)
-                                if let host = clean(r.endpointHost) {
-                                    Text(verbatim: "· \(host)").font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(host)
+                if store.receipts.count > 5 {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        TextField("Filter receipts", text: $receiptQuery, prompt: Text("Filter receipts by model, host, or status…"))
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                    } trailing: {
+                        Text(verbatim: "\(matchedReceipts.count.formatted()) of \(store.receipts.count.formatted())")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    }
+                }
+                if matchedReceipts.isEmpty {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                        Text(verbatim: "No receipts match \"\(clean(receiptQuery) ?? "")\".")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        Button("Clear filter") { receiptQuery = "" }.controlSize(.small).fixedSize()
+                    }
+                } else {
+                    virtualizedList(count: matchedReceipts.count, maxHeight: 340) {
+                        ForEach(matchedReceipts) { r in
+                            let rModel = clean(r.modelId) ?? "Unknown model"
+                            cardBox {
+                                HStack(spacing: 8) {
+                                    Text(verbatim: rModel).font(.caption.monospaced().weight(.medium))
+                                        .lineLimit(1).truncationMode(.middle).frame(minWidth: 0, alignment: .leading)
+                                        .environment(\.layoutDirection, .leftToRight).help(rModel)
+                                    Spacer(minLength: 6)
+                                    Text(verbatim: PearlFormatting.formatMicroUSD(r.estimatedMicroUsd))
+                                        .font(.caption.monospacedDigit()).fixedSize(horizontal: true, vertical: false)
                                 }
-                                Text(verbatim: "· \(PearlFormatting.formatRelativeTimestamp(r.timestamp))").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                TMFlowLayout(spacing: 6) {
+                                    let isClean = r.status == "completed" && !r.partialStream && !r.clientStopped
+                                    CalmStatusLabel(receiptStatusLabel(r), isClean ? .ready : .attention)
+                                    if let host = clean(r.endpointHost) {
+                                        Text(verbatim: "· \(host)").font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                            .environment(\.layoutDirection, .leftToRight).help(host)
+                                    }
+                                    Text(verbatim: "· \(PearlFormatting.formatRelativeTimestamp(r.timestamp))")
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                                }
+                                Text(verbatim: r.redactedSummary).font(.caption2).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Text(verbatim: r.redactedSummary).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
-                pagedRow(activeReceipts.count, limit: $receiptDisplayLimit, step: 25, noun: "receipts")
             }
         }
     }
@@ -730,35 +925,79 @@ struct PearlWorkspaceView: View {
         }
     }
 
-    private var spendLimitInputs: some View {
-        TMFlowLayout(spacing: 10) {
-            HStack(spacing: 4) {
-                Text("Daily Cap ($)").font(.caption).foregroundStyle(.secondary)
-                TextField("25.00", text: $store.dailyCapDraft)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit())
-                    .frame(minWidth: 72 * scale, maxWidth: 108 * scale)
-                    .accessibilityLabel("Daily spend cap in USD").accessibilityIdentifier("cloak.pearl.dailyCapField")
+    private func dirtyBinding(_ source: Binding<String>) -> Binding<String> {
+        Binding(
+            get: { source.wrappedValue },
+            set: {
+                store.limitsDirty = true
+                source.wrappedValue = $0
             }
-            HStack(spacing: 4) {
-                Text("Per-Req ($)").font(.caption).foregroundStyle(.secondary)
-                TextField("2.00", text: $store.perReqCapDraft)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).font(.caption.monospacedDigit())
-                    .frame(minWidth: 68 * scale, maxWidth: 104 * scale)
-                    .accessibilityLabel("Per-request spend cap in USD").accessibilityIdentifier("cloak.pearl.perReqCapField")
+        )
+    }
+
+    private func capRow(
+        _ label: String, prompt: String, value: Binding<String>, a11y: String, id: String
+    ) -> some View {
+        LabeledContent(label) {
+            TextField("", text: dirtyBinding(value), prompt: Text(prompt))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.caption.monospacedDigit())
+                .multilineTextAlignment(.trailing)
+                .frame(width: 96 * scale)
+                .accessibilityLabel(a11y)
+                .accessibilityIdentifier(id)
+        }
+    }
+
+    @ViewBuilder private var spendLimitRows: some View {
+        capRow(
+            "Daily Cap (USD)", prompt: "25.00", value: $store.dailyCapDraft,
+            a11y: "Daily spend cap in USD", id: "cloak.pearl.dailyCapField"
+        )
+        .focused($dailyCapFocused)
+        capRow(
+            "Per-Request Cap (USD)", prompt: "2.00", value: $store.perReqCapDraft,
+            a11y: "Per-request spend cap in USD", id: "cloak.pearl.perReqCapField"
+        )
+        let conc = Binding(
+            get: { max(1, min(16, store.concurrencyDraft)) },
+            set: {
+                store.limitsDirty = true
+                store.concurrencyDraft = max(1, min(16, $0))
             }
-            let conc = Binding(get: { max(1, min(16, store.concurrencyDraft)) }, set: { store.concurrencyDraft = max(1, min(16, $0)) })
-            Stepper(value: conc, in: 1...16) { Text("Concurrency: \(conc.wrappedValue)").font(.caption.monospacedDigit()) }
-                .controlSize(.small).accessibilityIdentifier("cloak.pearl.concurrencyStepper")
+        )
+        Stepper(value: conc, in: 1...16) {
+            Text("Max Concurrency: \(conc.wrappedValue)").monospacedDigit()
+        }
+        .accessibilityIdentifier("cloak.pearl.concurrencyStepper")
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+            Text("Enter 0 to disable a local spend cap.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } trailing: {
+            Button("Save Limits") { Task { await store.saveSpendAndConcurrencyPolicy(settings: settings) } }
+                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                .accessibilityIdentifier("cloak.pearl.saveLimitsButton")
         }
     }
 
     @ViewBuilder
-    private func pagedRow(_ total: Int, limit: Binding<Int>, step: Int, noun: String) -> some View {
-        if total > step {
-            TMFlowLayout(spacing: 8) {
-                PagedListFooter(total: total, visible: limit, step: step, noun: noun)
-                if limit.wrappedValue > step { Button("Show fewer") { limit.wrappedValue = step }.controlSize(.small) }
+    private func virtualizedList<Content: View>(
+        count: Int,
+        maxHeight: CGFloat = 340,
+        spacing: CGFloat = 6,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if count > 5 {
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: spacing) { content() }
+                    .padding(.trailing, 4)
             }
+            .frame(maxHeight: maxHeight * scale)
+        } else {
+            LazyVStack(alignment: .leading, spacing: spacing) { content() }
         }
     }
 

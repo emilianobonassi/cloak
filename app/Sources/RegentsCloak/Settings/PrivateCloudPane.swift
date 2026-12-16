@@ -433,7 +433,29 @@ struct PrivateCloudPane: View {
             Section {
                 LabeledContent("Residency") { Text(verbatim: residency.title).foregroundStyle(.secondary) }
                 LabeledContent("Data Posture") { Text(verbatim: posture.pickerTitle).foregroundStyle(.secondary) }
-                LabeledContent("Tor Routing") { Text(settings.pearlTor ? "Via Tor (blocks if Tor is stopped)" : "Direct HTTPS").foregroundStyle(.secondary) }
+                LabeledContent("Tor Routing") {
+                    let torText = Text(settings.pearlTor ? "Via Tor (pauses if Tor is stopped)" : "Direct HTTPS")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if settings.pearlTor && supervisor.torSocket == nil {
+                        let directBtn = Button("Use Direct HTTPS") {
+                            settings.pearlTor = false
+                            PearlStore.syncViaTor(false)
+                        }.controlSize(.small).fixedSize()
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                torText.fixedSize()
+                                directBtn
+                            }
+                            VStack(alignment: .trailing, spacing: 4) {
+                                torText
+                                directBtn
+                            }
+                        }
+                    } else {
+                        torText
+                    }
+                }
                 TMFlowLayout(spacing: 8) {
                     Button("Configure in Pearl Workspace…") {
                         AppDelegate.current?.mainSelection.localWorkTab = .pearl

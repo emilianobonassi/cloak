@@ -164,6 +164,7 @@ html[data-window="commandwheel"], html[data-window="commandwheel"] body, html[da
 .cloak-wheel-path, .cloak-wheel-hub { fill: var(--wheel-surface); }
 .cloak-wheel-path-ring1-active { fill: var(--wheel-surface-active); stroke: var(--border-strong); }
 .cloak-wheel-path-selected { fill: var(--cta-bg); stroke: var(--cta-bg); }
+.cloak-wheel-dial-arc { fill: var(--cta-bg); opacity: 0.9; }
 .cloak-wheel-fg { color: var(--text-primary); opacity: 0.88; }
 .cloak-wheel-fg-strong { color: var(--text-primary); opacity: 1; }
 .cloak-wheel-fg-selected { color: var(--cta-text); opacity: 1; }

@@ -21,6 +21,7 @@ const SEALED_VM_WORDS: &str = "zkAPI Anon Inference needs the Sealed VM. Start i
 const SIGNATURE_INVALID_STOP: &str = "the reply was refused: response signature failed verification:";
 const SIGNATURE_REQUIRED_STOP: &str = "the reply was refused: required response signature unavailable:";
 const MAX_BUFFERED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+type SurplusCredentials = (Option<String>, Option<(String, WalletSigningKey)>);
 fn locate_sidecar(env_var: &str, stem: &str, guest_subdir: &str, extra_dev_rel: Option<&str>) -> Option<PathBuf> {
     let bin = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
     let guest_rel = format!("guest/{guest_subdir}/target/release");
@@ -802,14 +803,41 @@ fn map_venice_http_error(status: u16) -> DoorFailure { let (http, code, msg) = m
         429 => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", VeniceStopKind::RateLimit.words(false)),
         _ => (StatusCode::BAD_GATEWAY, "venice_upstream_error", "Venice couldn't answer right now. Try again in a moment."), };
     DoorFailure::new(http, code, msg).with_detail(format!("Venice answered status {status}")) }
-#[derive(Debug, Clone, PartialEq, Eq)] pub struct CloudRouteSettings { pub near_tor: bool, pub near_require_signature: bool, pub proof_age_secs: u64,
-    pub near_require_pq: bool, pub token_tor: bool, pub venice_all_tiers: bool, pub venice_pays: VenicePays, pub surplus_require_zdr: bool,
-    pub surplus_privacy_level: SurplusPrivacyLevel, pub surplus_route_objective: SurplusRouteObjective, pub surplus_min_discount_pct: Option<u8>,
-    pub surplus_provider_pin: Option<String>, pub surplus_max_turn_micro_usd: u64, pub surplus_prefer_permit2_upto: bool, pub prime_tor: bool, pub prime_team_id: Option<String>,
-    pub prime_show_gateway_models: bool, pub openrouter_require_zdr: bool, pub openrouter_allowed_hosts: Vec<String>, pub openrouter_attribution: bool, pub malibu_attribution: bool, pub engy_require_zdr: bool,
-    pub engy_allowed_regions: Vec<String>, pub engy_request_toploc: bool, pub chutes_e2ee_enabled: bool, pub orbio_tor: bool, pub pearl_residency: cloak_core::PearlResidency,
-    pub pearl_custom_base_url: Option<String>, pub pearl_tor: bool, pub spend_policy: SpendPolicy,
-    pub security_profile: cloak_core::SecurityProfile, }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudRouteSettings {
+    pub near_tor: bool,
+    pub near_require_signature: bool,
+    pub proof_age_secs: u64,
+    pub near_require_pq: bool,
+    pub token_tor: bool,
+    pub venice_all_tiers: bool,
+    pub venice_pays: VenicePays,
+    pub surplus_require_zdr: bool,
+    pub surplus_privacy_level: SurplusPrivacyLevel,
+    pub surplus_route_objective: SurplusRouteObjective,
+    pub surplus_min_discount_pct: Option<u8>,
+    pub surplus_provider_pin: Option<String>,
+    pub surplus_max_turn_micro_usd: u64,
+    pub surplus_prefer_permit2_upto: bool,
+    pub prime_tor: bool,
+    pub prime_team_id: Option<String>,
+    pub prime_show_gateway_models: bool,
+    pub openrouter_require_zdr: bool,
+    pub openrouter_allowed_hosts: Vec<String>,
+    pub openrouter_attribution: bool,
+    pub malibu_attribution: bool,
+    pub engy_require_zdr: bool,
+    pub engy_allowed_regions: Vec<String>,
+    pub engy_request_toploc: bool,
+    pub chutes_e2ee_enabled: bool,
+    pub orbio_tor: bool,
+    pub pearl_residency: cloak_core::PearlResidency,
+    pub pearl_custom_base_url: Option<String>,
+    pub pearl_tor: bool,
+    pub spend_policy: SpendPolicy,
+    pub security_profile: cloak_core::SecurityProfile,
+}
 impl Default for CloudRouteSettings {
     fn default() -> Self { Self { near_tor: false, near_require_signature: false, proof_age_secs: 600, near_require_pq: false,
             token_tor: true, venice_all_tiers: false, venice_pays: VenicePays::default(), surplus_require_zdr: true, surplus_privacy_level: SurplusPrivacyLevel::ZeroRetention,
@@ -866,14 +894,35 @@ impl CompositeUpstreamAdapter {
             (DoorRoute::Phala, true) => PHALA_TOR_STOPPED_WORDS, (DoorRoute::Phala, false) => "Phala through Tor works only in the Cloak app.",
             (_, true) => NEAR_TOR_STOPPED_WORDS, (_, false) => "NEAR AI through Tor works only in the Cloak app.", };
         NearRoute::pick(tor, self.cloak_tor.as_ref().and_then(|t| t())).ok_or_else(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "tor_not_running", words)) }
-    fn venice_payer(&self, pays: VenicePays) -> Result<VenicePayer, DoorFailure> { let guard = self.credentials.lock().ok(); match pays {
+    fn check_credentials_unlocked(&self) -> Result<(), DoorFailure> {
+        if self.credentials.lock().ok().is_some_and(|c| c.is_locked()) {
+            return Err(DoorFailure::new(
+                StatusCode::LOCKED,
+                "credentials_locked",
+                "Cloak vault credentials are locked. Unlock Cloak Desktop first, then retry.",
+            ));
+        }
+        Ok(())
+    }
+    fn venice_payer(&self, pays: VenicePays) -> Result<VenicePayer, DoorFailure> {
+        self.check_credentials_unlocked()?;
+        let guard = self.credentials.lock().ok(); match pays {
             VenicePays::Key => guard.and_then(|c| c.venice_api_key().map(str::to_string)).map(VenicePayer::Key)
                 .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "venice_api_key_missing", VENICE_KEY_WORDS)),
             VenicePays::Wallet => guard.and_then(|c| c.wallet_address_for_kind(WalletKind::Venice).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::Venice)))
                 .map(|(address, key)| VenicePayer::Wallet { address, key })
                 .ok_or_else(|| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "venice_wallet_required", VENICE_WALLET_WORDS)), } }
-    fn surplus_credentials(&self) -> (Option<String>, Option<(String, WalletSigningKey)>) { self.credentials.lock().ok().map(|c| (c.surplus_api_key().map(str::to_string),
-            c.wallet_address_for_kind(WalletKind::Surplus).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::Surplus)),)).unwrap_or((None, None)) }
+    fn surplus_credentials(&self) -> Result<SurplusCredentials, DoorFailure> {
+        self.check_credentials_unlocked()?;
+        let creds = self.credentials.lock().ok().map(|c| {
+            let wallet = c
+                .wallet_address_for_kind(WalletKind::Surplus)
+                .map(str::to_string)
+                .zip(c.wallet_signing_key_for_kind(WalletKind::Surplus));
+            (c.surplus_api_key().map(str::to_string), wallet)
+        });
+        Ok(creds.unwrap_or((None, None)))
+    }
     async fn venice_sender(&self, token_tor: bool) -> Result<Arc<SenderSidecarClient>, DoorFailure> { if token_tor { return self.vm_sender_client().ok_or_else(cloak_stopped); }
         let unavail = |w: String| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "sender_sidecar_unavailable", w); let Some(src) = &self.helper_sender else {
             return Err(unavail("Venice without Tor works only in the Cloak app.".into())); }; src().await.map_err(|s| unavail(s.message).with_detail(s.detail)) }
@@ -896,8 +945,20 @@ impl CompositeUpstreamAdapter {
     fn opengradient_service(&self) -> Arc<cloak_core::OpenGradientService> {
         crate::providers::shared_opengradient_service(self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir), self.tor_socks_proxy())
     }
-    fn is_compat_route(route: DoorRoute) -> bool {
-        matches!(route, DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl)
+    pub(crate) fn is_compat_route(route: DoorRoute) -> bool {
+        matches!(
+            route,
+            DoorRoute::PrimeInference
+                | DoorRoute::OpenRouter
+                | DoorRoute::Engy
+                | DoorRoute::DeepInfra
+                | DoorRoute::AkashMl
+                | DoorRoute::Malibu
+                | DoorRoute::Antseed
+                | DoorRoute::Chutes
+                | DoorRoute::OrbioGateway
+                | DoorRoute::Pearl
+        )
     }
     fn map_orbio_err(e: cloak_core::OrbioError) -> DoorFailure {
         DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY), e.code(), e.to_string())
@@ -914,9 +975,13 @@ impl CompositeUpstreamAdapter {
         else { Ok(self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))) }
     }
     fn require_compat_key(&self, route: DoorRoute) -> Result<String, DoorFailure> {
+        self.check_credentials_unlocked()?;
         self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
             .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "provider_api_key_missing", format!("Add your {} API key in Private Cloud.", route.provider_name()))) }
     async fn compat_transport(&self, route: DoorRoute, s: &CloudRouteSettings, identity: &str) -> Result<crate::openai_compat::CompatTransport, DoorFailure> {
+        if route == DoorRoute::Antseed {
+            return crate::openai_compat::CompatTransport::direct();
+        }
         let via_tor = if route == DoorRoute::PrimeInference { s.prime_tor } else if route == DoorRoute::Pearl { s.pearl_tor } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) { s.orbio_tor } else { s.token_tor }; if via_tor {
             Ok(crate::openai_compat::CompatTransport::via_sender(self.venice_sender(true).await?, identity, true)) } else if let Ok(sender) = self.venice_sender(false).await {
             Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false)) } else { crate::openai_compat::CompatTransport::direct() } } }
@@ -928,13 +993,13 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     self.venice_payer(s.venice_pays)?; let client = VeniceClient::new(self.venice_sender(s.token_tor).await?, fresh_64_hex_identity(), s.token_tor);
                     venice_door_list(&client.fetch_text_models().await?, s.venice_all_tiers) }
                 DoorRoute::Tempo => self.vm_sender_client().ok_or_else(cloak_stopped)?.list_boundless_models().await, DoorRoute::Surplus => { let s = self.current_settings();
-                    let (api_key, wallet) = self.surplus_credentials(); if api_key.is_none() && wallet.is_none() {
+                    let (api_key, wallet) = self.surplus_credentials()?; if api_key.is_none() && wallet.is_none() {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS)); }
                     let client = SurplusClient::new(self.venice_sender(s.token_tor).await?, fresh_64_hex_identity(), s.token_tor);
                     Ok(client.fetch_catalog(api_key.as_deref()).await?.0) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone()); match zk {
                         Some(zk) => zk.list_models().await, None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } }
                 DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => { Ok(crate::providers::opengradient_models_openai_json()) }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+                route if Self::is_compat_route(route) => {
                     let s = self.current_settings();
                     let key = self.resolve_compat_key(route, &s, route == DoorRoute::Pearl).await?;
                     let transport = self.compat_transport(route, &s, &fresh_64_hex_identity()).await?;
@@ -945,15 +1010,24 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let models = self.orbio_service().list_private_models(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor).await.map_err(Self::map_orbio_err)?;
                     let data: Vec<Value> = models.into_iter().map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model",
                         "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), })).collect();
-                    serde_json::to_vec(&json!({ "object": "list", "data": data })).map_err(|_| DoorFailure::invalid_upstream()) } } }) }
+                    serde_json::to_vec(&json!({ "object": "list", "data": data }))
+                        .map_err(|_| DoorFailure::invalid_upstream())
+                }
+                _ => Err(DoorFailure::invalid_upstream()),
+            }
+        })
+    }
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
                 DoorRoute::Local => self.local.complete(route, openai_body, identity).await, DoorRoute::Near => { let s = self.current_settings();
-                    let via = self.proof_route(route, s.near_tor)?; let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
+                    let via = self.proof_route(route, s.near_tor)?;
+                    self.check_credentials_unlocked()?;
+                    let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
                         .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
                     let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
                         .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into()); let res = self.build_near_client(route).await?
                         .ask(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, s.near_require_signature).await.map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?; Ok(res.reply_bytes) }
                 DoorRoute::Phala => { let s = self.current_settings(); let via = self.proof_route(route, s.token_tor)?;
+                    self.check_credentials_unlocked()?;
                     let key = self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
                         .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "phala_api_key_missing", PHALA_KEY_WORDS))?;
                     let res = self.build_near_client(route).await?.phala_ask(&key, &phala_door_body(&openai_body)?, via, s.proof_age_secs).await
@@ -963,6 +1037,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                         VenicePayer::Key(key) => client.chat_completions(&key, &body).await, VenicePayer::Wallet { address, key } => {
                             let sign_in = sender.venice_sign_in(&key, &address, &client.chat_url()).await.map_err(|st| venice_wallet_failure(st, s.token_tor))?;
                             client.wallet_chat_completions(&sign_in, &body).await.map_err(|st| venice_wallet_failure(st, s.token_tor)) } } } DoorRoute::Tempo => {
+                    self.check_credentials_unlocked()?;
                     let Some(key) = self.credentials.lock().ok().and_then(|c| c.wallet_signing_key_for_kind(WalletKind::Tempo)) else {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "tempo_wallet_required", "Boundless needs a Tempo wallet with USDC.e. Set one up in Private Cloud, then try again."));
                     }; let _lock = self.tempo_gate.lock().await; let sender = self.vm_sender_client().ok_or_else(cloak_stopped)?;
@@ -973,7 +1048,9 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                         else if !new_state.is_empty() && new_state.trim_ascii() != b"null" { Err("tempo_deposit_path is not configured; refusing to acknowledge unpersisted Tempo channel deposit".into()) }
                         else { Ok(()) }
                     }).await } DoorRoute::Surplus => {
-                    let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials(); if api_key.is_none() && wallet.is_none() {
+                    let s = self.current_settings();
+                    let (api_key, wallet) = self.surplus_credentials()?;
+                    if api_key.is_none() && wallet.is_none() {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS)); } let _lock = self.surplus_gate.lock().await;
                     if self.surplus_guard_reader.lock().ok().and_then(|g| g.clone()).is_some_and(|r| r().is_some()) {
                         return Err(DoorFailure::new(StatusCode::CONFLICT, "surplus_payment_uncertain", "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base USDC balance in Private Cloud and clear the alert before sending again."));
@@ -999,6 +1076,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let res = if route == DoorRoute::OpenGradientPrivate {
                         svc.run_private_ohttp(s.security_profile, &body, s.token_tor, &s.spend_policy, None).await
                     } else {
+                        self.check_credentials_unlocked()?;
                         let Some((addr, key)) = self.credentials.lock().ok().and_then(|c| c.wallet_address_for_kind(WalletKind::OpenGradient).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::OpenGradient))) else {
                             return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first."));
                         };
@@ -1006,9 +1084,9 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     }.map_err(crate::providers::map_opengradient_error)?;
                     serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream())
                 }
-                route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+                route if Self::is_compat_route(route) => {
                     let s = self.current_settings();
-                    let key = self.resolve_compat_key(route, &s, true).await?.unwrap_or_default();
+                    let key = self.resolve_compat_key(route, &s, route != DoorRoute::Antseed).await?.unwrap_or_default();
                     let transport = self.compat_transport(route, &s, identity).await?;
                     crate::providers::compat_complete(route, &s, &key, &openai_body, transport).await
                 }
@@ -1026,7 +1104,12 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                             "message": { "role": "assistant", "content": res.text }, "finish_reason": "stop" }], "usage": { "prompt_tokens": res.receipt.prompt_tokens.unwrap_or(0),
                             "completion_tokens": res.receipt.completion_tokens.unwrap_or(0),
                             "total_tokens": res.receipt.prompt_tokens.unwrap_or(0) + res.receipt.completion_tokens.unwrap_or(0), }, "x_cloak_orbio_receipt": res.receipt, });
-                    serde_json::to_vec(&body).map_err(|_| DoorFailure::invalid_upstream()) } } }) }
+                    serde_json::to_vec(&body).map_err(|_| DoorFailure::invalid_upstream())
+                }
+                _ => Err(DoorFailure::invalid_upstream()),
+            }
+        })
+    }
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<cloak_core::RedactionMap>) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             if route == DoorRoute::Local { return self.local.complete_stream(route, openai_body, identity, redaction_map).await; }
@@ -1038,6 +1121,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     return crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map);
                 }
                 let via = self.proof_route(route, s.near_tor)?;
+                self.check_credentials_unlocked()?;
                 let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
                     .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
                 let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
@@ -1048,7 +1132,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                 return Ok(handle.rx);
             }
             if route == DoorRoute::Surplus {
-                let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials();
+                let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials()?;
                 if api_key.is_none() && wallet.is_none() {
                     return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS));
                 }
@@ -1085,7 +1169,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
             }
             if Self::is_compat_route(route) {
                 let s = self.current_settings();
-                let key = self.resolve_compat_key(route, &s, true).await?.unwrap_or_default();
+                let key = self.resolve_compat_key(route, &s, route != DoorRoute::Antseed).await?.unwrap_or_default();
                 let transport = self.compat_transport(route, &s, identity).await?;
                 return crate::providers::compat_stream(route, &s, &key, openai_body, redaction_map, transport).await;
             }

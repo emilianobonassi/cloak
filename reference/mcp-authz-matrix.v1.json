@@ -151,6 +151,30 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "darkbloom-10x"
+    },
+    {
+      "domainId": "model_swarm",
+      "prefixes": ["cloak_swarm_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "openface-10x-hub"
+    },
+    {
+      "domainId": "antseed",
+      "prefixes": ["cloak_antseed_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "antseed-wave1"
+    },
+    {
+      "domainId": "aztec_zkmoney",
+      "prefixes": ["cloak_aztec_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "aztec-action-graph"
     }
   ]
 }

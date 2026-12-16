@@ -8,9 +8,13 @@ import {
   endangeredRescueHint,
   evaluateSwarmPosture,
   formatSmokeRunSummary,
+  formatSpeedBps,
   friendlySwarmError,
   groupGgufQuantOptions,
+  hardwareFitVerdict,
+  isPreviewableTextPath,
   parseGgufShardFamily,
+  recommendedQuantId,
   requiredDownloadBytes,
   seederClarityLabel,
   selectedDownloadBytes,
@@ -251,4 +255,26 @@ test("Windows installer staging & Win11 verification scripts include cloak-share
   assert.match(runtimeSubsystems, /verifyModelShareWorkerAndAppContainer/);
   assert.match(runtimeSubsystems, /get_model_share_status/);
   assert.match(runtimeSubsystems, /windows-appcontainer/);
+});
+
+test("Sprint 1-3 hardwareFitVerdict, recommendedQuantId, formatSpeedBps, and isPreviewableTextPath", () => {
+  const ram16 = 16 * 1_073_741_824;
+  assert.equal(hardwareFitVerdict(0, ram16).tone, "muted");
+  assert.equal(hardwareFitVerdict(6_000_000_000, ram16).tone, "ok");
+  assert.equal(hardwareFitVerdict(11_000_000_000, ram16).tone, "warn");
+  assert.equal(hardwareFitVerdict(20_000_000_000, ram16).tone, "err");
+
+  const opts = groupGgufQuantOptions([
+    { path: "Model-Q2_K.gguf", size: 3_000_000_000 },
+    { path: "Model-Q4_K_M.gguf", size: 5_000_000_000 },
+    { path: "Model-Q8_0.gguf", size: 12_000_000_000 },
+  ]);
+  assert.equal(recommendedQuantId(opts, ram16), "Model-Q4_K_M.gguf");
+  assert.equal(formatSpeedBps(0), "—");
+  assert.equal(formatSpeedBps(12_500_000), "12.5 MB/s");
+  assert.equal(isPreviewableTextPath("README.md"), true);
+  assert.equal(isPreviewableTextPath("modeling_custom.py"), true);
+  assert.equal(isPreviewableTextPath("../etc/passwd"), false);
+  assert.equal(isPreviewableTextPath("index.html"), false);
+  assert.equal(isPreviewableTextPath("weights.gguf"), false);
 });

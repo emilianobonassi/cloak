@@ -99,13 +99,12 @@ extension AppDelegate {
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }
         supervisor.allowDirectCloud = { AppSettings.standard.effectiveSecurityProfile == .privateCloud }
+        supervisor.isParanoidModeLocked = { AppSettings.standard.paranoidModeEnabled }
         supervisor.runtimePacks.fundsTransportResolver = { id, allowTorAutoStart in
             switch id {
             case .zcash: try await ZcashWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
             case .privacyPoolsV2: try await ShieldedWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: try await AztecWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
-            #endif
             case .zama: try await ZamaWallet.shared.runtimePackTransport()
             default: .offline
             }
@@ -114,9 +113,7 @@ extension AppDelegate {
             switch id {
             case .privacyPoolsV2: ShieldedWallet.ifInitialized?.stopTemporaryPackTorIfHidden()
             case .zcash: ZcashWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: AztecWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
-            #endif
             default: break
             }
         }
@@ -126,9 +123,7 @@ extension AppDelegate {
             switch id {
             case .privacyPoolsV2: return ShieldedWallet.currentTransportDecision == .torRequired
             case .zcash: return ZcashWallet.currentTransportDecision == .torRequired
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: return AztecWallet.currentTransportDecision == .torRequired
-            #endif
             default: return AppSettings.standard.effectiveSecurityProfile == .anonCloud
             }
         }
@@ -182,9 +177,7 @@ extension AppDelegate {
             var torPIDs: Set<pid_t> = []
             if let p = sup.torPID { torPIDs.insert(p) }
             if let p = wallet?.torPID { torPIDs.insert(p) }
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if let p = AztecWallet.ifInitialized?.torPID { torPIDs.insert(p) }
-            #endif
             if let p = ZamaWallet.ifInitialized?.torPID { torPIDs.insert(p) }
             let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor || sup.torPID != nil } else { false }
             let modelDownloading = (self?.downloads.contains(where: \.isUnderWay) ?? false)
@@ -314,7 +307,7 @@ extension AppDelegate {
             }) { syncPrimeAgentProfileIfWired() }
         }
         Task { [supervisor] in
-            for await _ in Observations({ (supervisor.phase == .running, AppSettings.standard.cover) }) { supervisor.syncCover() }
+            for await _ in Observations({ (supervisor.phase == .running, AppSettings.standard.cover, AppSettings.standard.paranoidModeEnabled) }) { supervisor.syncCover() }
         }
         Task {
             for await enabled in Observations({ AppSettings.standard.clipboardSecretGuard }) {
@@ -399,7 +392,7 @@ extension AppDelegate {
             _ = try? await PersonalAgentHomeClient.reconcileJobsOnStartup(dataDir: dir)
             for await snap in Observations({
                 PolicySyncSnapshot(
-                    rawProfile: AppSettings.standard.securityProfile.rawValue,
+                    rawProfile: AppSettings.standard.effectiveSecurityProfile.rawValue,
                     offline: AppSettings.standard.offlineSessionEnforced,
                     dimensions: AgentHomeStore.liveDimensions(settings: .standard, supervisor: supervisor)
                 )
@@ -515,7 +508,11 @@ extension AppDelegate {
                 await Task.detached(priority: .userInitiated) {
                     struct StopReq: Encodable { let dataDir: String; let id: String? }
                     struct Ignored: Decodable {}
-                    let _: Ignored? = try? CloakFFI.invoke("models.share_stop", params: StopReq(dataDir: shareDir, id: nil))
+                    let _: Ignored? = try? CloakFFI.invoke(
+                        "models.share_stop",
+                        params: StopReq(dataDir: shareDir, id: nil)
+                    )
+                    let _: Ignored? = try? CloakFFI.invoke("agent.clear")
                 }.value
                 await pendingDoor?.value
                 await door.close()

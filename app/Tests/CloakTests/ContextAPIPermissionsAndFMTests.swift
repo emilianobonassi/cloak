@@ -147,6 +147,7 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_pack_get", "cloak_pack_list_handoffs", "cloak_pack_rehearse_handoff",
             "cloak_imd_status", "cloak_imd_list_workers", "cloak_imd_get_worker",
             "cloak_imd_list_activity", "cloak_imd_get_work_detail", "cloak_imd_draft_request",
+            "cloak_imd_propose_request", "cloak_imd_reconcile_order",
             "cloak_arkhai_compare_quotes", "cloak_arkhai_route_intent", "cloak_arkhai_propose_deal",
             "cloak_arkhai_verify_hardware", "cloak_arkhai_deal_status", "cloak_arkhai_fetch_live_listings",
             "cloak_pearl_status", "cloak_pearl_list_models", "cloak_pearl_validate_json",
@@ -158,7 +159,12 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_poidh_preflight_proof", "cloak_poidh_propose_tx",
             "cloak_darkbloom_status", "cloak_darkbloom_models", "cloak_darkbloom_hardware",
             "cloak_darkbloom_earnings", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
-            "cloak_tacit_review",
+            "cloak_antseed_health", "cloak_antseed_market_search",
+            "cloak_antseed_job_status", "cloak_antseed_propose_action",
+            "cloak_swarm_search", "cloak_swarm_status", "cloak_swarm_inspect_sha256",
+            "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache", "cloak_swarm_dedupe_scan",
+            "cloak_aztec_status",
+            "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
         ]
@@ -199,6 +205,54 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(((try JSONSerialization.jsonObject(with: yukonStageDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let poidhProposeDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": ["name": "cloak_poidh_propose_tx", "arguments": ["action": ["kind": "withdraw", "network": "base"], "rationale": "Test"]]]))
         #expect(((try JSONSerialization.jsonObject(with: poidhProposeDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
+        // Verify macOS Door exposes offline Tacit/STARFISH registry + actionGraph under .readProjects.
+        let tacitRegBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": ["name": "cloak_tacit_registry", "arguments": [:]],
+        ])
+        let tacitRegRes = try await sendHTTP(
+            method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: tacitRegBody
+        )
+        let tacitRegSC = try #require(
+            (((try JSONSerialization.jsonObject(with: tacitRegRes.data) as? [String: Any])?["result"]
+                as? [String: Any])?["structuredContent"] as? [String: Any])
+        )
+        #expect((tacitRegSC["contracts"] as? [[String: Any]])?.count == 14)
+        #expect((tacitRegSC["actionGraph"] as? [[String: Any]])?.count == 5)
+        // Verify macOS Door exposes read-only Aztec Private & zk.money actionGraph + offline link/quote check under .readProjects.
+        let sampleZkReq = try #require(ZkMoneyLinkCodec.encodeV3RequestLink(
+            requesterTag: "alice.zk.money",
+            amountAtomic: "40500000000000000000",
+            note: "Coffee"
+        ))
+        let aztecStatusBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": [
+                "name": "cloak_aztec_status",
+                "arguments": [
+                    "inspectUrl": sampleZkReq,
+                    "fundingAsset": "USDC",
+                    "fundingAmountDecimal": "2499.50",
+                ],
+            ],
+        ])
+        let aztecStatusRes = try await sendHTTP(
+            method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: aztecStatusBody
+        )
+        let aztecStatusSC = try #require(
+            (((try JSONSerialization.jsonObject(with: aztecStatusRes.data) as? [String: Any])?["result"]
+                as? [String: Any])?["structuredContent"] as? [String: Any])
+        )
+        #expect(aztecStatusSC["readOnly"] as? Bool == true)
+        #expect(aztecStatusSC["canSign"] as? Bool == false)
+        #expect(aztecStatusSC["mainnetLocked"] as? Bool == true)
+        #expect((aztecStatusSC["actionGraph"] as? [[String: Any]])?.isEmpty == false)
+        let inspectedLinkObj = try #require(aztecStatusSC["inspectedLink"] as? [String: Any])
+        #expect(inspectedLinkObj["kind"] as? String == "request")
+        #expect(inspectedLinkObj["compatibleWithActiveWallet"] as? Bool == false)
+        let quoteObj = try #require(aztecStatusSC["fundingQuote"] as? [String: Any])
+        #expect(quoteObj["withinEarlyLaunchCap"] as? Bool == true)
+        #expect(quoteObj["swapsToDai"] as? Bool == true)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))

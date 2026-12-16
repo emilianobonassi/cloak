@@ -247,13 +247,13 @@ pub fn build_phase2_handoff_plan(
 
 // MARK: - Exact Base Mainnet EIP-3009 (`exact`) & Permit2 (`upto`) EIP-712 Signers
 
-fn word_addr(addr: Address) -> [u8; 32] {
+pub(crate) fn word_addr(addr: Address) -> [u8; 32] {
     let mut w = [0u8; 32];
     w[12..32].copy_from_slice(addr.as_slice());
     w
 }
 
-fn word_u64(v: u64) -> [u8; 32] {
+pub(crate) fn word_u64(v: u64) -> [u8; 32] {
     U256::from(v).to_be_bytes::<32>()
 }
 
@@ -270,7 +270,7 @@ pub(crate) fn eip712_digest(domain_sep: B256, struct_hash: B256) -> B256 {
     keccak256(preimage)
 }
 
-fn sign_eip712_65(
+pub(crate) fn sign_eip712_65(
     signer: &PrivateKeySigner,
     digest: B256,
     place: &'static str,

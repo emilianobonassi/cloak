@@ -21,6 +21,7 @@ use crate::surplus::{decimal_uint256_from_bytes, parse_decimal_uint256_be};
 pub const IMD_MAINNET_CHAIN_ID: u64 = 1;
 pub const IMD_MAINNET_NETWORK: &str = "eip155:1";
 pub const IMD_MAINNET_TOKEN: &str = "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7";
+pub const IMD_CANONICAL_PAY_TO: &str = "0x4e0fA57bDe726079356537e2f34D671e9F41adbc";
 pub const IMD_MAINNET_TOKEN_DECIMALS: u8 = 18;
 pub const IMD_MAINNET_TOKEN_SYMBOL: &str = "IMD";
 pub const IMD_PERMIT2_CONTRACT: &str = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
@@ -712,7 +713,7 @@ fn decode_hex_fixed<const N: usize>(
         })
 }
 
-pub(crate) fn parse_nonzero_address(raw: &str) -> Result<[u8; 20], ImdPaymentError> {
+pub fn parse_nonzero_address(raw: &str) -> Result<[u8; 20], ImdPaymentError> {
     let arr = decode_hex_fixed::<20>(raw, true, "address")
         .map_err(|_| ImdPaymentError::InvalidAddress(raw.into()))?;
     if arr == [0u8; 20] {
@@ -736,12 +737,8 @@ fn parse_eip155_chain_id(network: &str) -> Result<u64, ImdPaymentError> {
 }
 
 fn sign_digest(sk: &SigningKey, digest: &[u8; 32]) -> Result<String, ImdPaymentError> {
-    let (sig, recid) = sk
-        .sign_prehash_recoverable(digest)
+    let bytes = crate::credentials::sign_secp256k1_digest_65(sk, digest)
         .map_err(|e| ImdPaymentError::Signing(format!("secp256k1 sign failed: {e}")))?;
-    let mut bytes = [0u8; 65];
-    bytes[..64].copy_from_slice(&sig.to_bytes());
-    bytes[64] = 27 + recid.to_byte();
     Ok(format!("0x{}", hex::encode(bytes)))
 }
 
@@ -757,13 +754,7 @@ fn encode_address_word(addr: [u8; 20]) -> [u8; 32] {
     out
 }
 
-fn keccak_words(words: &[[u8; 32]]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(words.len() * 32);
-    for w in words {
-        buf.extend_from_slice(w);
-    }
-    keccak256(&buf)
-}
+use crate::credentials::keccak_words;
 
 fn eip712_digest(domain_separator: &[u8; 32], struct_hash: &[u8; 32]) -> [u8; 32] {
     let mut pre = [0u8; 66];

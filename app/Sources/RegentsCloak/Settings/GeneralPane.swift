@@ -6,9 +6,80 @@ import SwiftUI
 
 struct GeneralPane: View {
     @Bindable var settings: AppSettings
-    let prompt: QuickPrompt; let supervisor: Supervisor; let download: ModelDownload; let updates: Updates; let openFirewall: () -> Void
+    let prompt: QuickPrompt
+    let supervisor: Supervisor
+    let download: ModelDownload
+    let updates: Updates
+    let payer: Payer
+    let openFirewall: () -> Void
     @State private var login = LoginItem.stage
     @State private var blockedVoiceDownload: (() -> Void)?
+
+    @ViewBuilder
+    private var paranoidPrerequisitesStrip: some View {
+        let localReady = settings.externalLocalSelection != nil
+            || (AppDelegate.current?.madeChat.map { $0.llamaBlock == nil } ?? false)
+            || download.state == .installed
+        let torReady = supervisor.phase == .running && supervisor.torSocket != nil
+        let torPreparing = supervisor.phase.state == .preparing
+        let coverState = supervisor.coverSessionState
+        let coverActive = coverState == .active
+        let zkapiReady = torReady && payer.state == .ready
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Automatic prerequisite checks").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            paranoidCheckRow(
+                title: "Local AI model",
+                ready: localReady,
+                statusText: localReady ? "Ready" : "Setup needed",
+                actionTitle: localReady ? nil : "Choose Local Model…"
+            ) {
+                AppDelegate.current?.openLocalModels()
+            }
+            paranoidCheckRow(
+                title: "Tor",
+                ready: torReady,
+                statusText: torReady ? "Connected" : (torPreparing ? "Connecting…" : "Stopped"),
+                actionTitle: (torReady || torPreparing || settings.offlineSessionEnforced) ? nil : "Start Tor"
+            ) {
+                supervisor.send(.start)
+            }
+            paranoidCheckRow(
+                title: "Cover traffic",
+                ready: coverActive,
+                statusText: coverActive ? "Active" : (torReady ? coverState.rawValue : "Waiting for Tor"),
+                actionTitle: (torReady && !coverActive) ? "Restart Cover" : nil
+            ) {
+                supervisor.restartProtectedCoverSession()
+            }
+            paranoidCheckRow(
+                title: "zkAPI / Anon route",
+                ready: zkapiReady,
+                statusText: zkapiReady ? "Ready" : (payer.state == .ready ? "Waiting for Tor" : "Setup needed"),
+                actionTitle: payer.state == .ready ? nil : "Set Up zkAPI…"
+            ) {
+                AppDelegate.current?.showPrivateCloudSettings(.zkapi)
+            }
+            Text("Cloak never downloads models automatically. Turning Paranoid Mode off restores your previous Connections, Tor, Cover Traffic, and Prompt Rewriting settings.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func paranoidCheckRow(title: String, ready: Bool, statusText: String, actionTitle: String?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.caption).foregroundStyle(ready ? .green : .orange).accessibilityHidden(true)
+            Text(title).font(.caption.weight(.medium))
+            Spacer(minLength: 4)
+            Text(statusText).font(.caption).foregroundStyle(ready ? Color.secondary : Color.orange)
+            if let actionTitle {
+                Button(actionTitle, action: action).controlSize(.mini)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
 
     private static func phaseTone(_ state: CloakControl.State) -> Tone {
         switch state { case .running: .ready; case .preparing, .stopping: .working; case .ready, .paused: .off; case .needsAttention: .blocked }
@@ -32,9 +103,29 @@ struct GeneralPane: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Connections", selection: $settings.securityProfile) { ForEach(SecurityProfile.allCases) { Text($0.title).tag($0) } }
                         .pickerStyle(.segmented).labelsHidden().arrivalPulse(.settingsConnections, cornerRadius: 7)
+                        .disabled(settings.paranoidModeEnabled || settings.offlineSessionEnforced)
+                    if settings.paranoidModeEnabled {
+                        Label(
+                            settings.offlineSessionEnforced
+                                ? "Strict Offline Session is active — network connections stay off while Paranoid Mode is armed."
+                                : "Locked to Anon only (Tor) while Paranoid Mode is on.",
+                            systemImage: "lock.fill"
+                        )
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(profile.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         InfoButton("About \(profile.title)") { VStack(alignment: .leading, spacing: 0) { BulletNote("Allowed", bullets: profile.allowedItems); BulletNote("Blocked", bullets: profile.blockedItems) } }
+                    }
+                    Divider()
+                    Row(
+                        "Paranoid Mode",
+                        note: "One-click high-security posture. Locks Anon only (Tor), Cover Traffic, and mandatory Prompt Rewriting on. Keeps your files on this Mac and sends only one reviewed abstract question when needed."
+                    ) {
+                        Switch("Paranoid Mode", isOn: $settings.paranoidModeEnabled)
+                    }
+                    if settings.paranoidModeEnabled {
+                        paranoidPrerequisitesStrip
                     }
                 }.padding(.vertical, 2)
             }
@@ -86,10 +177,14 @@ struct GeneralPane: View {
                     Switch("Remote Control", isOn: $settings.remoteControlEnabled).disabled(!effectiveProfile.allowsCloudIntegrations)
                 }
             }
-            AppIconSection(settings: settings)
             RegentsAccountSection(profile: effectiveProfile)
             walletBackupHealthSection
             Section("Launch & History") {
+                LabeledContent("Show app icon") {
+                    Picker("Show app icon", selection: $settings.appIconVisibility) {
+                        ForEach(AppIconVisibility.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden().pickerStyle(.menu).fixedSize()
+                }
                 Row("Launch at login", note: "Opens Cloak ready in the menu bar — local models load on demand, and Tor starts only when you pick a Tor route.") {
                     VStack(alignment: .trailing, spacing: 4) {
                         Switch("Launch at login", isOn: Binding(get: { login.isOn }, set: { login = LoginItem.set($0) }))
@@ -167,7 +262,7 @@ struct GeneralPane: View {
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Operating EVM Wallets")
-                    Text("Venice, Boundless, Surplus, Arc, OpenGradient, Taskmarket, POIDH, Arkhai · exported via encrypted .cloakvault v1.").font(.caption).foregroundStyle(.secondary)
+                    Text("Venice, Boundless, Surplus, Arc, OpenGradient, Taskmarket, POIDH, Arkhai, IMD · exported via encrypted .cloakvault v1.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             LabeledContent {
@@ -193,72 +288,6 @@ struct GeneralPane: View {
                 }
             }
         } header: { Text("Wallet Backup Boundaries") } footer: { Text("Cloak keeps keys strictly on this Mac with zero iCloud sync. Back up each active boundary before erasing or replacing your Mac.") }
-    }
-}
-
-private struct AppIconSection: View {
-    @Bindable var settings: AppSettings
-    private static let alternates: [CloakAppIconStyle] = [.classic, .stealth, .obsidian]
-
-    var body: some View {
-        Section("App Icon") {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Dynamic").font(.caption).foregroundStyle(.secondary)
-                        iconTile(selected: settings.appIconStyle == .dynamic, width: 156) {
-                            HStack(spacing: 8) {
-                                iconThumb(.dynamic, tintOverlay: nil)
-                                iconThumb(.obsidian, tintOverlay: nil)
-                                iconThumb(.stealth, tintOverlay: Color.accentColor.opacity(0.22))
-                            }
-                        } action: { settings.appIconStyle = .dynamic }
-                        HStack(spacing: 4) {
-                            Text("Cloak").font(.caption.weight(settings.appIconStyle == .dynamic ? .semibold : .regular))
-                            Text("— Default").font(.caption).foregroundStyle(.secondary)
-                        }.frame(width: 156)
-                    }
-                    Divider().frame(height: 62).padding(.top, 20)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Alternates").font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
-                            ForEach(Self.alternates) { style in
-                                VStack(spacing: 5) {
-                                    iconTile(selected: settings.appIconStyle == style, width: 72) { iconThumb(style, tintOverlay: nil) } action: { settings.appIconStyle = style }
-                                    Text(style.title).font(.caption.weight(settings.appIconStyle == style ? .semibold : .regular))
-                                        .foregroundStyle(settings.appIconStyle == style ? .primary : .secondary)
-                                }
-                            }
-                        }
-                    }
-                }.padding(.vertical, 4)
-            }
-            LabeledContent("Show app icon") {
-                Picker("Show app icon", selection: $settings.appIconVisibility) {
-                    ForEach(AppIconVisibility.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden().pickerStyle(.menu).fixedSize()
-            }
-        }
-    }
-
-    private func iconTile<Content: View>(selected: Bool, width: CGFloat, @ViewBuilder content: () -> Content, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            ZStack {
-                LinearGradient(colors: [Color.accentColor.opacity(0.45), Color.blue.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                content()
-            }
-            .frame(width: width, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 2.5 : 0.75))
-        }.buttonStyle(.plain)
-    }
-
-    private func iconThumb(_ style: CloakAppIconStyle, tintOverlay: Color?) -> some View {
-        Image(nsImage: CloakAppIconRenderer.previewImage(for: style)).resizable().interpolation(.high)
-            .frame(width: 36, height: 36)
-            .overlay(tintOverlay ?? .clear)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }
 }
 

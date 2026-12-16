@@ -23,14 +23,14 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::set_owner_only_file_permissions;
+
 use crate::jcs::{canonical_jcs_string, parse_strict_json_no_dups};
 #[cfg(target_os = "linux")]
 use crate::models::detect_linux_vram_bytes;
 use crate::models::detect_system_memory_gib;
 use crate::security_profile::SecurityProfile;
 use crate::storage::{make_owner_only_dir, with_file_lock, write_owner_only_atomically};
-#[cfg(not(unix))]
-use crate::storage::set_owner_only_file_permissions;
 
 pub const BENCH_SCHEMA: &str = "cloak-bench/1";
 pub const BENCH_SIGNING_DOMAIN_PREFIX: &str = "cloak-bench/1:";
@@ -163,6 +163,10 @@ pub struct BenchModel {
     pub adapter_name: Option<String>,
     #[serde(default)]
     pub draft_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openface_infohash_v2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openface_repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +589,8 @@ impl BenchModel {
             weights_sha256: weights_sha256.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             adapter_name: adapter_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             draft_model: draft_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            openface_infohash_v2: None,
+            openface_repo_id: None,
         }
     }
 }
@@ -874,43 +880,15 @@ pub fn validate_strict_json_object(canonical_json: &str) -> Result<(), BenchErro
 }
 
 fn read_regular_file_no_follow(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "benchmark signing key path must be a regular file, not a symlink");
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => {
-                if !file.metadata()?.file_type().is_file() {
-                    return Err(not_regular());
-                }
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-                file
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
-            Err(e) => return Err(e),
-        }
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(not_regular());
-        }
+    let bytes = crate::storage::read_bounded_regular_file_if_present(
+        path,
+        4096,
+        "benchmark signing key",
+    )?;
+    if bytes.is_some() {
         let _ = set_owner_only_file_permissions(path);
-        fs::File::open(path)?
-    };
-    let mut buf = Vec::new();
-    io::Read::read_to_end(&mut io::Read::take(file, 4096), &mut buf)?;
-    Ok(Some(buf))
+    }
+    Ok(bytes)
 }
 
 // MARK: - Canonicalization, Signing & Verification
@@ -2327,6 +2305,8 @@ mod tests {
                 weights_sha256: None,
                 adapter_name: None,
                 draft_model: Some("Splash + RadixArk".into()),
+                openface_infohash_v2: None,
+                openface_repo_id: None,
             },
             runtime: BenchRuntime {
                 engine: "MLX".into(),

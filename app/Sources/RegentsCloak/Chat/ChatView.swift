@@ -102,17 +102,24 @@ private struct ChatDetailPane: View {
     let showDetails, showAgents, showNearSettings, showLlamaSettings, showLocalAccessSettings: () -> Void
     private enum LocalSheet: String { case phone, codingAgentQuickstart }
     private enum ActiveSheet: Identifiable {
-        case wallet, tour, phone, codingAgentQuickstart, cloudReview(Chat.CloudReviewSession), sentReceipt(SentCloudReceipt), cloudContinuation(Chat.PendingCloudContinuation)
+        case wallet, tour, phone, codingAgentQuickstart, cloudReview(Chat.CloudReviewSession), sentReceipt(SentCloudReceipt), cloudContinuation(Chat.PendingCloudContinuation), paranoidConsultation(Chat.PendingParanoidConsultation)
         var id: String {
             switch self {
             case .wallet: "wallet"; case .tour: "tour"; case .phone: "phone"; case .codingAgentQuickstart: "coding-agent-quickstart"
             case .cloudReview(let s): "cloud-review-\(s.id.uuidString)"; case .sentReceipt(let r): "sent-receipt-\(r.id.uuidString)"; case .cloudContinuation(let p): "cloud-continuation-\(p.id.uuidString)"
+            case .paranoidConsultation(let c): "paranoid-consultation-\(c.id.uuidString)"
             }
         }
     }
 
-    @State private var localSheet: LocalSheet?; @State private var deferredLocalSheet: LocalSheet?; @State private var deletingUnreadable: UUID?
-    @State private var nearTab: NearGatewayTab = .chat; @State private var retryingKeychain = false
+    private enum ChatWorkspaceTab: String, CaseIterable { case chat, agent }
+    @State private var localSheet: LocalSheet?
+    @State private var deferredLocalSheet: LocalSheet?
+    @State private var deletingUnreadable: UUID?
+    @State private var nearTab: NearGatewayTab = .chat
+    @State private var retryingKeychain = false
+    @State private var workspaceTab: ChatWorkspaceTab = .chat
+    @State private var agentStore = CloakAgentStore()
 
     private var activeConversation: Conversation? { fixedConversationID.flatMap { id in chat.conversations.first { $0.id == id } } ?? chat.selected }
     private var kind: Chat.Kind { activeConversation.map(chat.kind(of:)) ?? .llama }
@@ -124,6 +131,7 @@ private struct ChatDetailPane: View {
     }
 
     private var currentActiveSheet: ActiveSheet? {
+        if let consultation = chat.pendingParanoidConsultation, ownsConversation(consultation.sourceConversationID) { return .paranoidConsultation(consultation) }
         if let pending = chat.pendingCloudContinuation, ownsConversation(pending.sourceConversationID) { return .cloudContinuation(pending) }
         if let review = chat.reviewingCloudRequest, ownsConversation(review.prepared.conversationID) { return .cloudReview(review) }
         if let receipt = chat.inspectingSentReceipt, ownsReceipt(receipt) { return .sentReceipt(receipt) }
@@ -139,6 +147,7 @@ private struct ChatDetailPane: View {
             case .wallet: chat.showingWallet = false; chat.requestedWalletTab = nil; case .tour: chat.showingTour = false
             case .phone, .codingAgentQuickstart: localSheet = nil; case .cloudReview: chat.reviewingCloudRequest = nil; chat.cloudReviewStaleNotice = nil
             case .sentReceipt: chat.inspectingSentReceipt = nil; case .cloudContinuation: chat.pendingCloudContinuation = nil
+            case .paranoidConsultation: chat.pendingParanoidConsultation = nil
             }
         })
     }
@@ -148,15 +157,26 @@ private struct ChatDetailPane: View {
         switch kind {
         case .llama: AppDelegate.current?.openLocalModels(returnTo: returnTo); case .near: AppDelegate.current?.showPrivateCloudSettings(.near, returnTo: returnTo)
         case .token:
-            if chat.usesVenice(for: activeConversation) { AppDelegate.current?.showPrivateCloudSettings(.venice, returnTo: returnTo) }
-            else if chat.usesSurplus(for: activeConversation) { AppDelegate.current?.showPrivateCloudSettings(.surplus, returnTo: returnTo) }
-            else { AppDelegate.current?.showPrivateCloudSettings(.boundless, returnTo: returnTo) }
+            AppDelegate.current?.showPrivateCloudSettings(chat.activePayProvider(for: activeConversation).cloudTab, returnTo: returnTo)
         case .v: AppDelegate.current?.showPrivateCloudSettings(.zkapi, returnTo: returnTo)
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) { headerBar; Divider(); content }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            if !isPopout && workspaceTab == .agent {
+                AgentView(
+                    chat: chat,
+                    store: agentStore,
+                    isVisible: workspaceTab == .agent,
+                    showLlamaSettings: showLlamaSettings
+                )
+            } else {
+                content
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .sheet(item: activeSheetBinding, onDismiss: {
                 if !chat.showingWallet { chat.requestedWalletTab = nil }
                 if let deferred = deferredLocalSheet { deferredLocalSheet = nil; localSheet = deferred }
@@ -168,9 +188,37 @@ private struct ChatDetailPane: View {
                 case .tour: TourView(chat: chat, showConnectedApps: showAgents, showPhonePairing: { deferredLocalSheet = .phone; chat.showingTour = false })
                 case .phone: PhoneHandoffView(chat: chat)
                 case .codingAgentQuickstart: CodingAgentQuickstartSheet(settings: chat.settings, showConnectedApps: showAgents, showLiveTraffic: { AppDelegate.current?.showActivityDashboard() })
-                case .cloudReview(let s): CloudRequestReviewSheet(prepared: s.prepared, staleNotice: chat.cloudReviewStaleNotice, requiresLocalRewrite: chat.requiresLocalRewrite(for: kind), onRefresh: { chat.refreshCloudReview() }, onSend: { chat.sendReviewedCloudRequest() }, onCancel: { chat.reviewingCloudRequest = nil; chat.cloudReviewStaleNotice = nil })
+                case .cloudReview(let s):
+                    CloudRequestReviewSheet(
+                        prepared: s.prepared,
+                        staleNotice: chat.cloudReviewStaleNotice,
+                        requiresLocalRewrite: chat.requiresLocalRewrite(for: kind),
+                        privateTerms: chat.settings.doorPrivacyPolicy.privateTerms,
+                        spendPolicy: AppSettings.spendPolicy(in: .standard),
+                        spendSnapshot: AppDelegate.current?.door.spendSnapshot ?? .empty,
+                        onRefresh: { chat.refreshCloudReview() },
+                        onApplyEditedQuestion: { edited in
+                            if s.fromComposerDraft {
+                                chat.draft = edited
+                                chat.refreshCloudReview()
+                            }
+                        },
+                        onSend: { chat.sendReviewedCloudRequest() },
+                        onCancel: {
+                            chat.reviewingCloudRequest = nil
+                            chat.cloudReviewStaleNotice = nil
+                        }
+                    )
                 case .sentReceipt(let r): SentCloudReceiptSheet(receipt: chat.sentCloudReceipts[r.turnID] ?? r, onClose: { chat.inspectingSentReceipt = nil })
                 case .cloudContinuation(let pending): CloudContinuationSheet(chat: chat, pending: pending, showNearSettings: showNearSettings, onCancel: { chat.pendingCloudContinuation = nil })
+                case .paranoidConsultation(let consultation):
+                    ParanoidAbstractConsultationSheet(
+                        consultation: consultation,
+                        onEditDraft: { chat.updateParanoidConsultationDraft($0) },
+                        onRemoveFact: { chat.removeFactFromParanoidConsultation(factID: $0) },
+                        onSend: { chat.dispatchParanoidAbstractConsultation() },
+                        onCancel: { chat.pendingParanoidConsultation = nil }
+                    )
                 }
             }
             .task(id: chat.supervisor.phase == .running) {
@@ -200,9 +248,26 @@ private struct ChatDetailPane: View {
             } else {
                 Button { selection.toggleChatDrawer() } label: { Image(systemName: "sidebar.left").font(.body).foregroundStyle(selection.chatDrawerOpen ? Color.accentColor : .secondary).frame(width: 26, height: 26) }
                     .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip(selection.chatDrawerOpen ? "Hide Conversation Sidebar (⌘⌥S)" : "Show Conversation Sidebar (⌘⌥S)").accessibilityLabel(selection.chatDrawerOpen ? "Hide Conversation Sidebar" : "Show Conversation Sidebar")
+                workspaceModeSelector
             }
-            TitlebarModePill(chat: chat, kind: kind, conversation: activeConversation, isPopout: isPopout, showLlamaSettings: showLlamaSettings, showNearSettings: showNearSettings).layoutPriority(1)
-            if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, isPopout: isPopout, showLlamaSettings: showLlamaSettings).fixedSize() }
+            if isPopout || workspaceTab == .chat {
+                TitlebarModePill(
+                    chat: chat,
+                    kind: kind,
+                    conversation: activeConversation,
+                    isPopout: isPopout,
+                    showLlamaSettings: showLlamaSettings,
+                    showNearSettings: showNearSettings
+                ).layoutPriority(1)
+                if chat.isModeAllowed(kind) {
+                    ChatProviderModelPicker(
+                        chat: chat,
+                        kind: kind,
+                        isPopout: isPopout,
+                        showLlamaSettings: showLlamaSettings
+                    ).fixedSize()
+                }
+            }
             Spacer(minLength: 4); if !isPopout { RegentsAgentsButton() }; NetworkTrafficSigil(compact: isPopout)
             if kind != .llama && chat.settings.securityProfile.allowsAnyCloud {
                 if !isPopout, let usage = activeConversation?.cloudUsageSummary {
@@ -230,6 +295,36 @@ private struct ChatDetailPane: View {
                     .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip(kind == .llama ? "Manage Local Models" : "Manage Cloud Models & Credits").accessibilityLabel("Model Settings")
             }
         }.padding(.horizontal, 12).frame(height: 42).background(.bar)
+    }
+
+    private var workspaceModeSelector: some View {
+        HStack(spacing: 2) {
+            ForEach(ChatWorkspaceTab.allCases, id: \.self) { tab in
+                let active = workspaceTab == tab
+                Button {
+                    workspaceTab = tab
+                } label: {
+                    Text(tab == .chat ? "Chat" : "Agent")
+                        .font(.caption.weight(active ? .semibold : .medium))
+                        .foregroundStyle(active ? .primary : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(active ? Color(nsColor: .controlBackgroundColor) : .clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(tab == .chat ? "chat.tab.chat" : "chat.tab.agent")
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        )
+        .fixedSize()
     }
 
     @ViewBuilder private var phonePairingHeaderButton: some View {

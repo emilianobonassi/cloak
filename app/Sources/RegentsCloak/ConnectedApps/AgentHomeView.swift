@@ -67,6 +67,7 @@ final class AgentHomeStore {
         dims.firewallLevel = settings.firewallLevel.rawValue
         dims.neuralPiiFailClosed = settings.doorNeuralPIIFailurePolicy == .block
         dims.globalPrivateTermsDigest = privateTermsDigest(settings.doorPrivateTerms)
+        dims.paranoidModeEnabled = settings.paranoidModeEnabled ? true : nil
         return dims
     }
 
@@ -103,98 +104,105 @@ final class AgentHomeStore {
         }
     }
 
-    func upsertPack(_ pack: ProjectContextPack, settings: AppSettings, supervisor: Supervisor) async -> Bool {
-        let dir = Launch.layout.support.path
+    private var supportDir: String { Launch.layout.support.path }
+
+    private static var ownerPrincipal: AgentPrincipal {
+        let name = NSFullUserName()
+        return AgentPrincipal(kind: .owner, label: name.isEmpty ? "Owner" : name)
+    }
+
+    private func observePolicy(settings: AppSettings, supervisor: Supervisor) async throws -> PolicySnapshot {
+        try await PersonalAgentHomeClient.observePolicy(
+            dataDir: supportDir,
+            dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+        )
+    }
+
+    private func refreshAll(settings: AppSettings, supervisor: Supervisor, includeUnified: Bool = true) async {
+        await refresh(settings: settings, supervisor: supervisor)
+        if includeUnified {
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+        }
+    }
+
+    private func authenticateOwner(reason: String, cancelMessage: String) async throws -> Bool {
         do {
-            let saved = try await PersonalAgentHomeClient.upsertPack(dataDir: dir, pack: pack)
-            statusNotice = "Saved context pack \"\(saved.name)\" (v\(saved.packVersion))."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
             return true
-        } catch {
-            errorMessage = error.localizedDescription
+        } catch OwnerAuth.Failure.cancelled {
+            errorMessage = cancelMessage
             return false
         }
     }
 
-    func deletePack(_ projectId: UUID, name: String, settings: AppSettings, supervisor: Supervisor) async {
-        let dir = Launch.layout.support.path
+    private func runMutation<T>(
+        settings: AppSettings,
+        supervisor: Supervisor,
+        includeUnified: Bool = false,
+        refreshOnError: Bool = false,
+        _ work: (String) async throws -> (value: T, notice: String?)?
+    ) async -> T? {
         do {
-            _ = try await PersonalAgentHomeClient.deletePack(dataDir: dir, projectId: projectId)
-            statusNotice = "Removed context pack \"\(name)\". Your workspace folders were not modified."
+            guard let outcome = try await work(supportDir) else { return nil }
+            if let notice = outcome.notice { statusNotice = notice }
             errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
+            await refreshAll(settings: settings, supervisor: supervisor, includeUnified: includeUnified)
+            return outcome.value
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    func approveStagedProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> HandoffCommitOutcome? {
-        let dir = Launch.layout.support.path
-        do {
-            let prePolicy = try await PersonalAgentHomeClient.observePolicy(
-                dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
-            _ = try prePolicy.requireAuthoritativeHash()
-            try proposal.validateBindingV3ForApproval(livePolicy: prePolicy, expectedStage: .finalPublish)
-            do {
-                try await OwnerAuth.authenticateForSigning(
-                    reason: "Approve and save staged agent handoff",
-                    bypassGrace: true
-                )
-            } catch OwnerAuth.Failure.cancelled {
-                errorMessage = "Touch ID / password verification was cancelled — proposal was not approved."
-                return nil
+            if refreshOnError {
+                await refreshAll(settings: settings, supervisor: supervisor, includeUnified: includeUnified)
             }
-            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
-                dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
-            _ = try freshPolicy.requireAuthoritativeHash()
-            try proposal.validateBindingV3ForApproval(livePolicy: freshPolicy, expectedStage: .finalPublish)
-            let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
-            let outcome = try await PersonalAgentHomeClient.approveStagedHandoff(StagedHandoffApproveRequest(
-                dataDir: dir,
-                proposalId: proposal.proposalId,
-                expectedProposalHash: proposal.proposalHash,
-                approver: owner,
-                livePolicy: freshPolicy
-            ))
-            statusNotice = "Saved verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return outcome
-        } catch {
-            errorMessage = error.localizedDescription
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
             return nil
         }
     }
 
-    func upgradeLegacyProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> WorkProposal? {
-        let dir = Launch.layout.support.path
-        do {
-            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
+    func upsertPack(_ pack: ProjectContextPack, settings: AppSettings, supervisor: Supervisor) async -> Bool {
+        await runMutation(settings: settings, supervisor: supervisor) { dir in
+            let saved = try await PersonalAgentHomeClient.upsertPack(dataDir: dir, pack: pack)
+            return (true, "Saved context pack \"\(saved.name)\" (v\(saved.packVersion)).")
+        } ?? false
+    }
+
+    func deletePack(_ projectId: UUID, name: String, settings: AppSettings, supervisor: Supervisor) async {
+        _ = await runMutation(settings: settings, supervisor: supervisor) { dir in
+            _ = try await PersonalAgentHomeClient.deletePack(dataDir: dir, projectId: projectId)
+            return ((), "Removed context pack \"\(name)\". Your workspace folders were not modified.")
+        }
+    }
+
+    func approveStagedProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> HandoffCommitOutcome? {
+        await runMutation(settings: settings, supervisor: supervisor, includeUnified: true, refreshOnError: true) { dir in
+            let prePolicy = try await observePolicy(settings: settings, supervisor: supervisor)
+            _ = try prePolicy.requireAuthoritativeHash()
+            try proposal.validateBindingV3ForApproval(livePolicy: prePolicy, expectedStage: .finalPublish)
+            guard try await authenticateOwner(
+                reason: "Approve and save staged agent handoff",
+                cancelMessage: "Touch ID / password verification was cancelled — proposal was not approved."
+            ) else { return nil }
+            let freshPolicy = try await observePolicy(settings: settings, supervisor: supervisor)
+            _ = try freshPolicy.requireAuthoritativeHash()
+            try proposal.validateBindingV3ForApproval(livePolicy: freshPolicy, expectedStage: .finalPublish)
+            let outcome = try await PersonalAgentHomeClient.approveStagedHandoff(StagedHandoffApproveRequest(
                 dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
+                proposalId: proposal.proposalId,
+                expectedProposalHash: proposal.proposalHash,
+                approver: Self.ownerPrincipal,
+                livePolicy: freshPolicy
+            ))
+            return (outcome, "Saved verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt.")
+        }
+    }
+
+    func upgradeLegacyProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> WorkProposal? {
+        await runMutation(settings: settings, supervisor: supervisor, includeUnified: true, refreshOnError: true) { dir in
+            let freshPolicy = try await observePolicy(settings: settings, supervisor: supervisor)
             let upgraded = try await PersonalAgentHomeClient.upgradeLegacyHandoffProposal(
                 dataDir: dir,
                 proposalId: proposal.proposalId,
                 livePolicy: freshPolicy
             )
-            statusNotice = "Re-rehearsed draft under Epoch #\(freshPolicy.policyEpoch). Review and approve with Touch ID."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return upgraded
-        } catch {
-            errorMessage = error.localizedDescription
-            await refresh(settings: settings, supervisor: supervisor)
-            return nil
+            return (upgraded, "Re-rehearsed draft under Epoch #\(freshPolicy.policyEpoch). Review and approve with Touch ID.")
         }
     }
 
@@ -205,93 +213,52 @@ final class AgentHomeStore {
             errorMessage = "Job is missing its proposal reference and cannot be recovered automatically."
             return nil
         }
-        let dir = Launch.layout.support.path
-        do {
-            do {
-                try await OwnerAuth.authenticateForSigning(
-                    reason: "Recover and finish interrupted agent handoff commit",
-                    bypassGrace: true
-                )
-            } catch OwnerAuth.Failure.cancelled {
-                errorMessage = "Touch ID / password verification was cancelled — recovery did not run."
-                return nil
-            }
-            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
-                dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
-            let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
+        return await runMutation(settings: settings, supervisor: supervisor, includeUnified: true, refreshOnError: true) { dir in
+            guard try await authenticateOwner(
+                reason: "Recover and finish interrupted agent handoff commit",
+                cancelMessage: "Touch ID / password verification was cancelled — recovery did not run."
+            ) else { return nil }
+            let freshPolicy = try await observePolicy(settings: settings, supervisor: supervisor)
             let outcome = try await PersonalAgentHomeClient.recoverHandoff(
                 dataDir: dir,
                 proposalId: proposalId,
-                approver: owner,
+                approver: Self.ownerPrincipal,
                 livePolicy: freshPolicy
             )
-            statusNotice = "Recovered verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return outcome
-        } catch {
-            errorMessage = error.localizedDescription
-            await refresh(settings: settings, supervisor: supervisor)
-            return nil
+            return (outcome, "Recovered verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt.")
         }
     }
 
     func denyProposal(_ proposal: WorkProposal, reason: String?, settings: AppSettings, supervisor: Supervisor) async -> Bool {
-        let dir = Launch.layout.support.path
-        let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
-        do {
+        await runMutation(settings: settings, supervisor: supervisor, includeUnified: true) { dir in
+            let cleanReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = try await PersonalAgentHomeClient.denyProposal(
                 dataDir: dir,
                 proposalId: proposal.proposalId,
-                approver: owner,
-                reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : reason
+                approver: Self.ownerPrincipal,
+                reason: cleanReason?.isEmpty == true ? nil : reason
             )
-            statusNotice = "Dismissed proposal."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
+            return (true, "Dismissed proposal.")
+        } ?? false
     }
 
     func approveSiwaProposal(_ proposal: SiwaGrantProposalRecord, settings: AppSettings, supervisor: Supervisor) async -> SiwaGrantApprovalOutcome? {
-        let dir = Launch.layout.support.path
-        do {
+        await runMutation(settings: settings, supervisor: supervisor, includeUnified: true, refreshOnError: true) { dir in
             guard proposal.policyEpoch > 0 else {
                 errorMessage = "This SIWA grant proposal is missing a valid PolicyEpoch. Run cloak siwa grant again to re-stage."
                 return nil
             }
-            let prePolicy = try await PersonalAgentHomeClient.observePolicy(
-                dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
+            let prePolicy = try await observePolicy(settings: settings, supervisor: supervisor)
             if prePolicy.policyEpoch != proposal.policyEpoch {
                 errorMessage = "Security posture changed since Epoch #\(proposal.policyEpoch) (now #\(prePolicy.policyEpoch)). Re-propose this grant to review."
                 await refresh(settings: settings, supervisor: supervisor)
                 return nil
             }
-            do {
-                try await OwnerAuth.authenticateForSigning(
-                    reason: "Approve SIWA access grant for \(proposal.agentName)",
-                    bypassGrace: true
-                )
-            } catch OwnerAuth.Failure.cancelled {
-                errorMessage = "Touch ID / password verification was cancelled — grant was not approved."
-                return nil
-            } catch {
-                errorMessage = error.localizedDescription
-                return nil
-            }
-            let livePolicy = try await PersonalAgentHomeClient.observePolicy(
-                dataDir: dir,
-                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
-            )
+            guard try await authenticateOwner(
+                reason: "Approve SIWA access grant for \(proposal.agentName)",
+                cancelMessage: "Touch ID / password verification was cancelled — grant was not approved."
+            ) else { return nil }
+            let livePolicy = try await observePolicy(settings: settings, supervisor: supervisor)
             let outcome = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
                 dataDir: dir,
                 proposalId: proposal.proposalId,
@@ -299,65 +266,42 @@ final class AgentHomeStore {
                 livePolicyEpoch: livePolicy.policyEpoch,
                 expectedPolicyEpoch: proposal.policyEpoch
             )
-            statusNotice = "Approved SIWA access grant \(outcome.grant.grantId.uuidString.lowercased().prefix(8))… for \(proposal.agentName)."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return outcome
-        } catch {
-            errorMessage = error.localizedDescription
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return nil
+            let grantPrefix = outcome.grant.grantId.uuidString.lowercased().prefix(8)
+            return (outcome, "Approved SIWA access grant \(grantPrefix)… for \(proposal.agentName).")
         }
     }
 
     func denySiwaProposal(_ proposal: SiwaGrantProposalRecord, reason: String?, settings: AppSettings, supervisor: Supervisor) async -> Bool {
-        let dir = Launch.layout.support.path
-        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
+        await runMutation(settings: settings, supervisor: supervisor, includeUnified: true) { dir in
+            let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = try await PersonalAgentHomeClient.denySiwaGrantProposal(
                 dataDir: dir,
                 proposalId: proposal.proposalId,
                 reason: trimmed?.isEmpty == true ? nil : trimmed
             )
-            statusNotice = "Denied SIWA grant proposal for \(proposal.agentName)."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
+            return (true, "Denied SIWA grant proposal for \(proposal.agentName).")
+        } ?? false
+    }
+
+    private func runJobStop(jobId: UUID, confirm: Bool, settings: AppSettings, supervisor: Supervisor) async {
+        guard busyJobIDs.insert(jobId).inserted else { return }
+        defer { busyJobIDs.remove(jobId) }
+        _ = await runMutation(settings: settings, supervisor: supervisor) { dir in
+            if confirm {
+                _ = try await PersonalAgentHomeClient.confirmStopJob(dataDir: dir, jobId: jobId)
+                return ((), "Confirmed job stopped.")
+            }
+            _ = try await PersonalAgentHomeClient.requestStopJob(dataDir: dir, jobId: jobId)
+            return ((), "Stop requested. Waiting for confirmation.")
         }
     }
 
     func requestStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
-        guard busyJobIDs.insert(jobId).inserted else { return }
-        defer { busyJobIDs.remove(jobId) }
-        let dir = Launch.layout.support.path
-        do {
-            _ = try await PersonalAgentHomeClient.requestStopJob(dataDir: dir, jobId: jobId)
-            statusNotice = "Stop requested. Waiting for confirmation."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await runJobStop(jobId: jobId, confirm: false, settings: settings, supervisor: supervisor)
     }
 
     func confirmStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
-        guard busyJobIDs.insert(jobId).inserted else { return }
-        defer { busyJobIDs.remove(jobId) }
-        let dir = Launch.layout.support.path
-        do {
-            _ = try await PersonalAgentHomeClient.confirmStopJob(dataDir: dir, jobId: jobId)
-            statusNotice = "Confirmed job stopped."
-            errorMessage = nil
-            await refresh(settings: settings, supervisor: supervisor)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await runJobStop(jobId: jobId, confirm: true, settings: settings, supervisor: supervisor)
     }
 }
 
@@ -373,7 +317,6 @@ struct AgentHomeView: View {
     @State private var activeSheet: ActiveSheet?
     @State private var deletingPack: ProjectContextPack?
     @State private var showResolvedProposals = false
-    @State private var copiedMCPSnippet = false
     @State private var handoffError: String?
 
     enum ActiveSheet: Identifiable {
@@ -419,21 +362,14 @@ struct AgentHomeView: View {
             postureSection
             if let err = store.errorMessage ?? handoffError {
                 Section {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text(verbatim: err).font(.callout).fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Button("Dismiss") { store.errorMessage = nil; handoffError = nil }.buttonStyle(.borderless).font(.caption)
+                    InlineNoticeBanner(err, tone: .attention) {
+                        store.errorMessage = nil
+                        handoffError = nil
                     }
                 }
             } else if let notice = store.statusNotice {
                 Section {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        Text(verbatim: notice).font(.callout).fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Button("Dismiss") { store.statusNotice = nil }.buttonStyle(.borderless).font(.caption)
-                    }
+                    InlineNoticeBanner(notice, tone: .ready, onDismiss: { store.statusNotice = nil })
                 }
             }
             proposalsSection
@@ -457,19 +393,13 @@ struct AgentHomeView: View {
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .newPack:
+            case .newPack, .editPack:
+                let existing: ProjectContextPack? = if case .editPack(let pack) = sheet { pack } else { nil }
                 ContextPackEditorSheet(
-                    existing: nil,
+                    existing: existing,
                     approvedFolders: settings.localContextOptions.approvedFolders
                 ) { pack in
                     await store.upsertPack(pack, settings: settings, supervisor: supervisor)
-                }
-            case .editPack(let pack):
-                ContextPackEditorSheet(
-                    existing: pack,
-                    approvedFolders: settings.localContextOptions.approvedFolders
-                ) { updated in
-                    await store.upsertPack(updated, settings: settings, supervisor: supervisor)
                 }
             case .reviewProposal(let proposal):
                 ProposalReviewSheet(
@@ -561,14 +491,8 @@ struct AgentHomeView: View {
                 }
             } trailing: {
                 HStack(spacing: 8) {
-                    Button {
-                        Clipboard.copy(mcpConfigSnippet)
-                        copiedMCPSnippet = true
-                        Task { try? await Task.sleep(for: .seconds(1.5)); copiedMCPSnippet = false }
-                    } label: {
-                        Label(copiedMCPSnippet ? "Copied MCP" : "Copy MCP", systemImage: copiedMCPSnippet ? "checkmark" : "doc.on.doc")
-                    }
-                    .controlSize(.small)
+                    CopyActionButton("Copy MCP", copiedTitle: "Copied MCP", text: mcpConfigSnippet)
+                        .controlSize(.small)
                     Button("Refresh") {
                         Task {
                             await store.refresh(settings: settings, supervisor: supervisor)
@@ -606,9 +530,10 @@ struct AgentHomeView: View {
                     AdaptiveSplitRow(trailingWrap: .trailing) {
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
+                                let badge = siwaStatusBadge(sp, drifted: drifted)
                                 Text(verbatim: "SIWA Grant · \(sp.agentName)")
                                     .font(.callout.weight(.semibold))
-                                CalmStatusLabel(siwaStatusLabel(sp, drifted: drifted), siwaStatusTone(sp, drifted: drifted))
+                                CalmStatusLabel(badge.0, badge.1)
                                 if sp.policyEpoch > 0 { CalmStatusLabel("Epoch #\(sp.policyEpoch)", .off) }
                             }
                             Text(verbatim: "Allow \(sp.allowedActions.joined(separator: ", ")) · up to \(sp.maxCalls) call\(sp.maxCalls == 1 ? "" : "s")\(sp.ttlMinutes.map { " · \($0)m TTL" } ?? "")")
@@ -639,11 +564,12 @@ struct AgentHomeView: View {
                     AdaptiveSplitRow(trailingWrap: .trailing) {
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {
+                                let badge = proposalStatusBadge(prop, drifted: drifted, expired: expired)
                                 Text(verbatim: prop.plainEnglishSummary)
                                     .font(.callout.weight(.semibold))
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
-                                CalmStatusLabel(statusLabel(prop, drifted: drifted, expired: expired), statusTone(prop, drifted: drifted, expired: expired))
+                                CalmStatusLabel(badge.0, badge.1)
                                 CalmStatusLabel("Epoch #\(prop.policyEpoch)", .off)
                             }
                             Text(verbatim: prop.exactEffect)
@@ -810,8 +736,9 @@ struct AgentHomeView: View {
                     AdaptiveSplitRow(trailingWrap: .trailing) {
                         VStack(alignment: .leading, spacing: 2) {
                             TMFlowLayout(spacing: 6) {
+                                let badge = jobStateBadge(job.state)
                                 Text(verbatim: job.opId).font(.caption.weight(.semibold).monospaced())
-                                CalmStatusLabel(jobStateLabel(job.state), jobStateTone(job.state))
+                                CalmStatusLabel(badge.0, badge.1)
                             }
                             if let reason = job.stopUnconfirmedReason, !reason.isEmpty {
                                 Text(verbatim: reason).font(.caption2).foregroundStyle(.orange)
@@ -909,70 +836,44 @@ struct AgentHomeView: View {
         return prop.policyEpoch != live.policyEpoch
     }
 
-    private func siwaStatusLabel(_ prop: SiwaGrantProposalRecord, drifted: Bool) -> String {
+    private func siwaStatusBadge(_ prop: SiwaGrantProposalRecord, drifted: Bool) -> (String, Tone) {
         switch prop.status {
-        case .pending: drifted ? "Stale (posture drifted)" : "Needs Touch ID"
-        case .approved: "Approved"
-        case .denied: "Denied"
+        case .pending: drifted ? ("Stale (posture drifted)", .blocked) : ("Needs Touch ID", .attention)
+        case .approved: ("Approved", .ready)
+        case .denied: ("Denied", .off)
         }
     }
 
-    private func siwaStatusTone(_ prop: SiwaGrantProposalRecord, drifted: Bool) -> Tone {
-        switch prop.status {
-        case .pending: drifted ? .blocked : .attention
-        case .approved: .ready
-        case .denied: .off
-        }
-    }
-
-    private func statusLabel(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> String {
+    private func proposalStatusBadge(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> (String, Tone) {
         switch prop.status {
         case .pending:
-            if prop.isLegacyPreV3Proposal { return "Needs re-rehearsal (pre-V3)" }
-            if expired { return "Expired" }
-            if drifted { return "Stale (posture drifted)" }
-            return "Needs approval"
-        case .stale: return "Stale"
-        case .approved: return "Approved"
-        case .rejected: return "Denied"
-        case .expired: return "Expired"
+            if prop.isLegacyPreV3Proposal { return ("Needs re-rehearsal (pre-V3)", .blocked) }
+            if expired { return ("Expired", .blocked) }
+            if drifted { return ("Stale (posture drifted)", .blocked) }
+            return ("Needs approval", .attention)
+        case .stale: return ("Stale", .blocked)
+        case .approved: return ("Approved", .ready)
+        case .rejected: return ("Denied", .off)
+        case .expired: return ("Expired", .blocked)
         }
     }
 
-    private func statusTone(_ prop: WorkProposal, drifted: Bool, expired: Bool) -> Tone {
-        switch prop.status {
-        case .pending: (prop.isLegacyPreV3Proposal || expired || drifted) ? .blocked : .attention
-        case .approved: .ready
-        case .stale, .expired: .blocked
-        case .rejected: .off
-        }
-    }
-
-    private func jobStateLabel(_ state: JobState) -> String {
+    private func jobStateBadge(_ state: JobState) -> (String, Tone) {
         switch state {
-        case .drafted: "Drafted"
-        case .rehearsing: "Rehearsing"
-        case .awaitingApproval: "Awaiting approval"
-        case .queued: "Queued"
-        case .running: "Running"
-        case .suspendedOnSleep: "Suspended"
-        case .reconciling: "Reconciling"
-        case .stopRequested: "Stop requested"
-        case .stopUnconfirmed: "Stop unconfirmed"
-        case .stopped: "Stopped"
-        case .completed: "Completed"
-        case .partialCompleted: "Partially completed"
-        case .failed: "Failed"
-        case .cancelled: "Cancelled"
-        }
-    }
-
-    private func jobStateTone(_ state: JobState) -> Tone {
-        switch state {
-        case .completed: .ready
-        case .rehearsing, .running, .queued, .reconciling, .stopRequested, .awaitingApproval, .partialCompleted: .attention
-        case .stopUnconfirmed, .failed: .blocked
-        case .drafted, .suspendedOnSleep, .stopped, .cancelled: .off
+        case .drafted: ("Drafted", .off)
+        case .rehearsing: ("Rehearsing", .attention)
+        case .awaitingApproval: ("Awaiting approval", .attention)
+        case .queued: ("Queued", .attention)
+        case .running: ("Running", .attention)
+        case .suspendedOnSleep: ("Suspended", .off)
+        case .reconciling: ("Reconciling", .attention)
+        case .stopRequested: ("Stop requested", .attention)
+        case .stopUnconfirmed: ("Stop unconfirmed", .blocked)
+        case .stopped: ("Stopped", .off)
+        case .completed: ("Completed", .ready)
+        case .partialCompleted: ("Partially completed", .attention)
+        case .failed: ("Failed", .blocked)
+        case .cancelled: ("Cancelled", .off)
         }
     }
 
@@ -1076,8 +977,7 @@ private struct ProposalReviewSheet: View {
                     }
                     .padding(10)
                     .frame(minHeight: 180, maxHeight: 280)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+                    .cloakTextWell()
                 }
             }
 
@@ -1248,8 +1148,7 @@ private struct VerifiedHandoffSheet: View {
             }
             .padding(10)
             .frame(minHeight: 220, maxHeight: 360)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
+            .cloakTextWell()
             HStack {
                 Button("Copy Content") { Clipboard.copy(result.content) }
                 Spacer()

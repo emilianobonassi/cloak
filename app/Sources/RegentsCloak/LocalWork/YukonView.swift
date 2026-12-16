@@ -19,6 +19,49 @@ struct YukonView: View {
     private static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi"]
     private static let teeRoutes: Set<Door.MacRoute> = [.phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified]
 
+    private func actionSteps(at now: Date) -> [YukonActionStep] {
+        let ready = YukonIncognitoReadiness(door: door, settings: settings, agentName: agentName)
+        var ctx = YukonActionGraph.Context()
+        ctx.online = online
+        ctx.needsTor = policy.needsTor
+        ctx.blockedMessage = policy.blockedMessage
+        ctx.hasCatalog = !store.cache.tracks.isEmpty
+        ctx.selectedTrack = store.cache.selected
+        ctx.selectedInCatalog = store.selectedInCatalog
+        ctx.evaluationIssue = store.evaluationIssue
+        ctx.canPreflightInspect = store.canPreflightInspect
+        ctx.currentCandidate = store.trackState.candidates.first
+        ctx.stagedOps = store.stagedOps
+        ctx.gatewayOpen = ready.gatewayOpen
+        ctx.preferredAppRegistered = ready.singleApp != nil
+        ctx.preferredAppPaused = ready.singleApp?.policy.isPaused == true
+        ctx.spendCapSet = ready.dailyCap != nil
+        ctx.spendCorrupt = door.spendSnapshot.corruption != nil
+        ctx.privateMaskOn = settings.doorBlockSecrets
+        ctx.stealthWanted = store.cache.campaign.stealthPrivateCloudOnly
+        ctx.stealthRouteReady = ready.stealthReady
+        ctx.privateFundsReady = ready.privateFundsReady
+        ctx.yukonCLIPath = tools?.yukonPath
+        ctx.now = now
+        return YukonActionGraph.evaluate(ctx)
+    }
+
+    private func handleAction(_ target: YukonActionStep.Target) {
+        switch target {
+        case .openGeneral: AppDelegate.current?.showSettings(on: .general)
+        case .refreshCatalog: store.refresh(results: false)
+        case .refreshResults: store.refresh(results: true)
+        case .openChallenges: store.page = .challenges
+        case .openRuns: store.page = .runs
+        case .openSubmissions: store.page = .submissions
+        case .openConnectedApps: AppDelegate.current?.showAgents()
+        case .openLocalModels: AppDelegate.current?.openLocalModels()
+        case .openCloudAI: AppDelegate.current?.showCloudAndFunds()
+        case .openPrivateFunds: AppDelegate.current?.showShieldedWallet()
+        case .openYukonSetup: onExternalURL(URL(string: "https://www.yukon.org/")!)
+        }
+    }
+
     private var policy: YukonStore.TransportPolicy {
         .init(
             visible: visible,
@@ -62,7 +105,7 @@ struct YukonView: View {
                     access(at: clock.date)
                     switch store.page {
                     case .challenges: challenges(at: clock.date)
-                    case .runs: runs
+                    case .runs: runs(at: clock.date)
                     case .submissions: submissions(at: clock.date)
                     case .settings: preferences(at: clock.date)
                     }
@@ -74,6 +117,9 @@ struct YukonView: View {
         }
         .onChange(of: policy, initial: true) { _, new in store.connect(new) }
         .onChange(of: YukonDraftPrivacy(settings)) { store.cancelDraft() }
+        .task(id: store.cache.selected?.id) {
+            if let id = store.cache.selected?.id { await store.refreshOps(for: id) }
+        }
         .onDisappear { store.disconnect() }
     }
 
@@ -128,13 +174,11 @@ struct YukonView: View {
             banner(icon: "info.circle", text: notice, tint: .secondary, button: "Dismiss") { store.notice = nil }
         }
         if store.hasUnsavedChanges {
-            banner(
-                icon: "exclamationmark.triangle",
-                text: "Offline storage couldn’t save recent Yukon changes. Check available space and retry before closing Work.",
-                tint: .orange,
-                button: "Retry saving"
-            ) { store.retrySave() }
+            banner(icon: "exclamationmark.triangle",
+                   text: "Offline storage couldn’t save recent Yukon changes. Check available space and retry before closing Work.",
+                   tint: .orange, button: "Retry saving") { store.retrySave() }
         }
+        if store.page != .settings { YukonActionGraphSection(steps: actionSteps(at: now), onAction: handleAction) }
         if store.page == .challenges || (store.page == .submissions && store.cache.selected != nil) {
             let results = store.page == .submissions
             let date = results ? store.trackState.resultsDate : store.cache.catalogDate
@@ -175,17 +219,26 @@ struct YukonView: View {
             }
         }
         let matches = store.matchingTracks(at: now)
+        if !store.cache.tracks.isEmpty && matches.count != store.cache.tracks.count {
+            Section {
+                AdaptiveSplitRow(spacing: 8, minSpacer: nil) {
+                    Text("\(matches.count.formatted()) of \(store.cache.tracks.count.formatted()) tracks")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } trailing: { Button("Clear filters") { store.resetCatalogFilters() }.controlSize(.small).fixedSize() }
+            }
+        }
         if matches.isEmpty && !store.isBusy {
             Section {
                 if store.cache.tracks.isEmpty {
-                    YukonLine(text: store.cache.catalogDate == nil ? "No saved catalog. Refresh challenges when online." : "Yukon returned no public tracks.")
+                    YukonLine(text: store.cache.catalogDate == nil
+                        ? "No saved catalog. Refresh challenges when online." : "Yukon returned no public tracks.")
                 } else {
                     YukonLine(text: "No matching tracks. Try the exact benchmark name or clear filters.")
                     Button("Clear filters") { store.resetCatalogFilters() }
                 }
             }
         }
-        ForEach(matches.prefix(store.catalogLimit)) { track in
+        ForEach(matches) { track in
             let isSelected = track.id == store.cache.selected?.id
             Section {
                 Button { store.select(track) } label: {
@@ -196,9 +249,6 @@ struct YukonView: View {
                 }.buttonStyle(.plain).accessibilityHint("Show requirements and results").accessibilityAddTraits(isSelected ? .isSelected : [])
                 if isSelected { details(track) }
             }
-        }
-        if matches.count > store.catalogLimit {
-            Section { PagedListFooter(total: matches.count, visible: $store.catalogLimit, step: 50, verb: "Show") }
         }
     }
 
@@ -276,7 +326,7 @@ struct YukonView: View {
         }
     }
 
-    @ViewBuilder private var runs: some View {
+    @ViewBuilder private func runs(at now: Date) -> some View {
         Section {
             Label {
                 YukonLine(text: "Managed runs are unavailable. Cloak must verify that trace capture is off, the runner is isolated, and spending is capped per run.")
@@ -294,20 +344,34 @@ struct YukonView: View {
                     if store.canInspect {
                         inspectButton(track)
                     } else {
-                        YukonLine(text: "This catalog entry is missing or differs from the supported source and folder. Refresh challenges to check again.")
+                        YukonLine(
+                            text: "This catalog entry is missing or differs from the supported source and folder. "
+                                + "Refresh challenges to check again."
+                        )
                     }
+                } else if let paths = track.editablePaths, !paths.isEmpty {
+                    YukonLine(
+                        text: "Unpinned pre-flight inspection checks \(paths.joined(separator: ", ")) for upload byte budget, "
+                            + "SHA-256 inventory, and Privacy Shield secrets. Source revision remains unverified and no code runs."
+                    )
+                    if store.canPreflightInspect { inspectButton(track, label: "Inspect checkout (unpinned pre-flight)…") }
+                }
+                if track.labinius || (track.editablePaths?.isEmpty == false) {
                     Button("Draft a Local Chat brief") {
-                        openDraft("Plan one local labinius.fast \(arm ? "ARM" : "x86") experiment for benchmark \(track.id.uuidString).\nOnly \(arm ? "solution-arm/" : "solution/") is editable. Minimize median prover time over five trials.\n\(track.requirements)\nPropose one hypothesis, a baseline and a stop condition. Keep estimates separate from official results.\nThis is planning only. Do not run tools, change files or publish.")
+                        let scope = track.labinius
+                            ? (track.isArmPilot ? "solution-arm/" : "solution/")
+                            : (track.editablePaths ?? []).joined(separator: ", ")
+                        let prompt = [
+                            "Plan one local Yukon experiment for \(track.displayTitle) (\(track.id.uuidString)).",
+                            "Editable paths: \(scope). Metric: \(track.measure).",
+                            track.requirements,
+                            "Propose one falsifiable hypothesis, a baseline, and a stop condition. "
+                                + "Keep local estimates separate from official results.",
+                            "This is planning only. Do not run tools, change files or publish.",
+                        ].joined(separator: "\n")
+                        openDraft(prompt)
                     }.disabled(!chatAvailable)
                     if !chatAvailable { YukonLine(text: "Open Local Chat first, then return to draft a brief.", secondary: true) }
-                } else if let paths = track.editablePaths, !paths.isEmpty {
-                    YukonLine(text: "Unpinned pre-flight inspection checks \(paths.joined(separator: ", ")) for upload byte budget, SHA-256 inventory, and Privacy Shield secrets. Source revision remains unverified and no code runs.")
-                    if store.canPreflightInspect {
-                        inspectButton(track, label: "Inspect checkout (unpinned pre-flight)…")
-                    }
-                    Button("Draft a Local Chat brief") {
-                        openDraft("Plan one local Yukon experiment for \(track.title) (\(track.id.uuidString)).\nEditable paths: \(paths.joined(separator: ", ")). Metric: \(track.measure).\nPropose one falsifiable hypothesis, a baseline, and a stop condition. Keep local estimates separate from official results.\nThis is planning only. Do not run tools, change files or publish.")
-                    }.disabled(!chatAvailable)
                 }
             }
             if let current = store.trackState.candidates.first {
@@ -324,30 +388,32 @@ struct YukonView: View {
                     } else {
                         YukonLine(text: "Historical inventory only. Review unavailable for this catalog entry.")
                     }
+                    let overBudget = track.maxSubmissionBytes.map { UInt64(current.totalBytes) > $0 } == true
+                    let trackClosed = track.state(at: now) == "Closed"
                     if let findings = current.preflightFindings, findings.isEmpty {
-                        Button("Freeze candidate for review") {
-                            Task { @MainActor in _ = await store.stageCandidate(current, for: track) }
-                        }.disabled(store.isBusy || store.pickingFolder || store.stagingOp)
+                        if overBudget, let maxB = track.maxSubmissionBytes {
+                            let over = (UInt64(current.totalBytes) - maxB).formatted()
+                            YukonLine(text: "Over upload limit by \(over) bytes. Trim files and re-inspect.", secondary: true, digits: true)
+                        } else {
+                            if trackClosed {
+                                YukonLine(text: "Track deadline passed. Local archive only; approval is blocked.", secondary: true)
+                            }
+                            Button("Freeze candidate for review") {
+                                Task { @MainActor in _ = await store.stageCandidate(current, for: track) }
+                            }.disabled(store.isBusy || store.pickingFolder || store.stagingOp)
+                        }
+                    } else if current.preflightFindings == nil {
+                        YukonLine(text: "Re-inspect this checkout to run Privacy Shield secret detection before freezing.", secondary: true)
+                    } else {
+                        YukonLine(text: "Remove flagged secrets above and re-inspect to unlock candidate freezing.", secondary: true)
                     }
                 }
             }
-            YukonExperimentLedgerSection(
-                store: store,
-                track: track,
-                attribution: observedAttribution,
-                settings: settings,
-                chatAvailable: chatAvailable,
-                openDraft: openDraft
-            )
+            YukonExperimentLedgerSection(store: store, track: track, attribution: observedAttribution,
+                                         settings: settings, chatAvailable: chatAvailable, openDraft: openDraft)
         }
-        YukonCrossCloakStackSection(
-            store: store,
-            settings: settings,
-            track: store.cache.selected,
-            agentName: agentName,
-            attribution: observedAttribution,
-            door: door
-        )
+        YukonCrossCloakStackSection(store: store, settings: settings, track: store.cache.selected,
+                                    agentName: agentName, attribution: observedAttribution, door: door)
     }
 
     @ViewBuilder private func submissions(at now: Date) -> some View {
@@ -357,14 +423,9 @@ struct YukonView: View {
         selection
         if let track = store.cache.selected {
             let state = store.trackState
-            YukonProposalsSection(
-                store: store,
-                track: track,
-                now: now,
-                defaultHarness: settings.yukonRunnerConfig.agentCLI,
-                observedModel: observedAttribution.models.first,
-                privateTerms: YukonDraftPrivacy(settings).terms
-            ).task(id: track.id) { await store.refreshOps(for: track.id) }
+            YukonProposalsSection(store: store, track: track, now: now, defaultHarness: settings.yukonRunnerConfig.agentCLI,
+                                  observedModel: observedAttribution.models.first, privateTerms: YukonDraftPrivacy(settings).terms)
+                .task(id: track.id) { await store.refreshOps(for: track.id) }
             if let pinned = state.savedReceipt {
                 let saved = pinned.receipt
                 Section("Saved receipt") {
@@ -403,14 +464,14 @@ struct YukonView: View {
                     }
                 }
                 Section("Public submissions") {
-                    TextField("Solver or receipt ID", text: $store.resultQuery).textFieldStyle(.roundedBorder)
                     let q = store.resultQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                     let rows = history.submissions.filter { $0.matches(q) }
+                    YukonInlineFilterBar(prompt: "Filter by solver or receipt ID", query: $store.resultQuery,
+                                         shownCount: rows.count, totalCount: history.submissions.count, alwaysVisible: true)
                     if rows.isEmpty {
                         YukonLine(text: q.isEmpty ? "No public submissions returned." : "No match. Clear the search to see all results.")
-                        if !q.isEmpty { Button("Clear search") { store.resultQuery = "" }.controlSize(.small) }
                     }
-                    ForEach(rows.prefix(store.limit)) { row in
+                    ForEach(rows) { row in
                         DisclosureGroup {
                             YukonLine(text: row.id.uuidString, mono: true)
                             YukonReceiptProvenanceView(receipt: row) {
@@ -434,7 +495,6 @@ struct YukonView: View {
                             }
                         }
                     }
-                    PagedListFooter(total: rows.count, visible: $store.limit, step: 30, verb: "Show")
                 }
             } else if !store.isBusy {
                 Section { YukonLine(text: "No saved results. Refresh results to read public history for this track. Large histories can take a moment.") }
@@ -449,7 +509,10 @@ struct YukonView: View {
                 if let detected = tools {
                     YukonLine(text: "Yukon CLI · \(detected.yukonPath ?? "Not found")", ltr: detected.yukonPath != nil)
                     YukonLine(text: "Regents CLI · \(detected.regentsPath ?? "Not found")", ltr: detected.regentsPath != nil)
-                    Button("Recheck paths") { tools = nil; toolCheckToken &+= 1 }.controlSize(.small)
+                    Button("Recheck paths") {
+                        tools = nil
+                        toolCheckToken &+= 1
+                    }.controlSize(.small)
                 } else {
                     YukonLine(text: "Checking CLI locations…", secondary: true)
                 }
@@ -564,50 +627,69 @@ private struct YukonInventory: View {
     let previous: YukonCandidate?
     let maxBytes: UInt64?
     @State private var filter = ""
-    @State private var fileLimit = 50
-    @State private var changeLimit = 50
+    @State private var changeFilter = ""
 
     var body: some View {
         let binaryCount = current.files.filter(\.binary).count
-        Section("Local inspection · \(validTimestamp(current.date)?.formatted(date: .abbreviated, time: .standard) ?? "Time unknown")") {
-            YukonLine(text: "\(current.folder)/ · \(current.files.count.formatted()) \(current.files.count == 1 ? "file" : "files") · \(binaryCount.formatted()) binary", digits: true, ltr: true)
+        let tsText = validTimestamp(current.date)?.formatted(date: .abbreviated, time: .standard) ?? "Time unknown"
+        let fileWord = current.files.count == 1 ? "file" : "files"
+        Section("Local inspection · \(tsText)") {
+            YukonLine(
+                text: "\(current.folder)/ · \(current.files.count.formatted()) \(fileWord) · \(binaryCount.formatted()) binary",
+                digits: true, ltr: true
+            )
             YukonScopePreflightCard(current: current, previous: previous, maxBytes: maxBytes)
-            YukonLine(text: "No local score. The source revision and Yukon upload contents are unverified. This inspection cannot authorize publication.", secondary: true)
+            YukonLine(text: "No local score. Source revision and upload contents are unverified; cannot publish.", secondary: true)
             if let previous {
                 let old = Dictionary(previous.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                let diffRows = current.files.filter { old[$0.id] != $0 }.map { ($0.id, "\(old[$0.id] == nil ? "Added" : "Changed") · \($0.id)") }
-                    + Set(old.keys).subtracting(current.files.map(\.id)).sorted().map { ("del:\($0)", "Removed · \($0)") }
-                DisclosureGroup("Changes since \(validTimestamp(previous.date)?.formatted(date: .abbreviated, time: .standard) ?? "prior inspection")") {
+                let updatedRows = current.files.filter { old[$0.id] != $0 }.map {
+                    ("cur:\($0.id)", "\(old[$0.id] == nil ? "Added" : "Changed") · \($0.id)")
+                }
+                let removedRows = Set(old.keys).subtracting(current.files.map(\.id)).sorted().map { ("del:\($0)", "Removed · \($0)") }
+                let diffRows = updatedRows + removedRows
+                let cq = changeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shownDiffs = diffRows.filter { cq.isEmpty || $0.1.localizedCaseInsensitiveContains(cq) }
+                let prevTs = validTimestamp(previous.date)?.formatted(date: .abbreviated, time: .standard) ?? "prior inspection"
+                DisclosureGroup("Changes since \(prevTs)") {
                     if previous.files.first?.executable == nil {
                         YukonLine(text: "Earlier inspections omitted executable flags. Recording them counts as a change.", secondary: true)
                     }
+                    YukonInlineFilterBar(
+                        prompt: "Filter changes by path", query: $changeFilter, shownCount: shownDiffs.count, totalCount: diffRows.count
+                    )
                     if diffRows.isEmpty { YukonLine(text: "No inventory changes.") }
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(diffRows.prefix(changeLimit), id: \.0) { YukonLine(text: $0.1) }
-                    }
-                    PagedListFooter(total: diffRows.count, visible: $changeLimit, step: 50, verb: "Show")
-                }
-            }
-            DisclosureGroup("File list and SHA-256") {
-                YukonLine(text: current.isManifestVerified ? "benchmark.json · \(current.manifest)" : "Manifest · Unpinned (local editablePaths pre-flight only)", mono: true)
-                TextField("Filter by path", text: $filter).environment(\.layoutDirection, .leftToRight)
-                    .onChange(of: filter) { _, v in if v.count > 256 { filter = String(v.prefix(256)) }; fileLimit = 50 }
-                let matches = current.files.filter { filter.isEmpty || $0.id.localizedCaseInsensitiveContains(filter) }
-                if matches.isEmpty {
-                    YukonLine(text: "No matching files. Clear the path filter.")
-                    if !filter.isEmpty { Button("Clear filter") { filter = "" }.controlSize(.small) }
-                }
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(matches.prefix(fileLimit)) { file in
-                        VStack(alignment: .leading, spacing: 2) {
-                            YukonLine(text: file.id, mono: true)
-                            YukonLine(text: "\(file.bytes.formatted()) \(file.bytes == 1 ? "byte" : "bytes")\(file.binary ? " · Binary" : "")\(file.executable == true ? " · Executable" : "")", mono: true, digits: true)
-                            YukonLine(text: file.digest, mono: true, secondary: true)
+                    else if shownDiffs.isEmpty { YukonLine(text: "No changes match this filter.", secondary: true) }
+                    else {
+                        YukonBoundedList(count: shownDiffs.count, threshold: 6, height: 220, spacing: 4) {
+                            ForEach(shownDiffs, id: \.0) { YukonLine(text: $0.1) }
                         }
                     }
                 }
-                PagedListFooter(total: matches.count, visible: $fileLimit, step: 50, verb: "Show")
             }
+            DisclosureGroup("File list and SHA-256") {
+                YukonLine(
+                    text: current.isManifestVerified ? "benchmark.json · \(current.manifest)" : "Manifest · Unpinned (local editablePaths)",
+                    mono: true
+                )
+                let fq = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = current.files.filter { fq.isEmpty || $0.id.localizedCaseInsensitiveContains(fq) }
+                YukonInlineFilterBar(
+                    prompt: "Filter files by path", query: $filter, shownCount: matches.count, totalCount: current.files.count, ltr: true
+                )
+                if matches.isEmpty { YukonLine(text: "No matching files. Clear the path filter.") }
+                else { YukonBoundedList(count: matches.count, threshold: 5, height: 280, spacing: 10) { ForEach(matches) { fileRow($0) } } }
+            }
+        }
+    }
+
+    private func fileRow(_ file: YukonCandidate.Entry) -> some View {
+        let byteWord = file.bytes == 1 ? "byte" : "bytes"
+        let binTag = file.binary ? " · Binary" : ""
+        let execTag = file.executable == true ? " · Executable" : ""
+        return VStack(alignment: .leading, spacing: 2) {
+            YukonLine(text: file.id, mono: true)
+            YukonLine(text: "\(file.bytes.formatted()) \(byteWord)\(binTag)\(execTag)", mono: true, digits: true)
+            YukonLine(text: file.digest, mono: true, secondary: true)
         }
     }
 }

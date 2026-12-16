@@ -426,12 +426,12 @@ public enum CloudServingAction: Equatable, Sendable {
 public struct CloudModelServingOption: Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
-    public let badge: String?
+    public var badge: String? = nil
     public let isPrivate: Bool
-    public let isRecommended: Bool
-    public let requiresSetup: Bool
-    public let disablesSharedTor: Bool
-    public let scopeNote: String?
+    public var isRecommended: Bool = false
+    public var requiresSetup: Bool = false
+    public var disablesSharedTor: Bool = false
+    public var scopeNote: String? = nil
     public let costSummary: String
     public let costTooltip: String
     public let latencySummary: String
@@ -451,40 +451,6 @@ public struct CloudModelServingOption: Identifiable, Equatable, Sendable {
             lines.append("• Scope: \(scopeNote)")
         }
         return lines.joined(separator: "\n")
-    }
-
-    public init(
-        id: String,
-        title: String,
-        badge: String? = nil,
-        isPrivate: Bool,
-        isRecommended: Bool = false,
-        requiresSetup: Bool = false,
-        disablesSharedTor: Bool = false,
-        scopeNote: String? = nil,
-        costSummary: String,
-        costTooltip: String,
-        latencySummary: String,
-        latencyTooltip: String,
-        securitySummary: String,
-        securityTooltip: String,
-        action: CloudServingAction
-    ) {
-        self.id = id
-        self.title = title
-        self.badge = badge
-        self.isPrivate = isPrivate
-        self.isRecommended = isRecommended
-        self.requiresSetup = requiresSetup
-        self.disablesSharedTor = disablesSharedTor
-        self.scopeNote = scopeNote
-        self.costSummary = costSummary
-        self.costTooltip = costTooltip
-        self.latencySummary = latencySummary
-        self.latencyTooltip = latencyTooltip
-        self.securitySummary = securitySummary
-        self.securityTooltip = securityTooltip
-        self.action = action
     }
 }
 
@@ -664,181 +630,126 @@ public enum CloudModelServingPlanner {
         switch ctx.providerID {
         case "venice":
             let isTEE = ctx.veniceTier == .tee
-            let isPrivate = (ctx.veniceTier ?? .private) != .anonymous
-            if isPrivate {
+            if (ctx.veniceTier ?? .private) != .anonymous {
                 let tierLabel = isTEE ? "Private (TEE)" : "Private (Zero-retention)"
-                let sharedTorNote = "Applies to shared cloud Tor (Venice, Phala, Surplus, Boundless, OpenGradient)."
-                options.append(CloudModelServingOption(
-                    id: "venice-tor",
-                    title: "\(tierLabel) · Over Tor",
-                    badge: "Recommended",
-                    isPrivate: true,
-                    isRecommended: true,
-                    scopeNote: sharedTorNote,
-                    costSummary: baseCost,
-                    costTooltip: "Same Venice token price (\(baseCost)). Routing over Tor adds $0 extra.",
-                    latencySummary: "+1–3s (Tor)",
-                    latencyTooltip: "Streams tokens through Tor to hide your IP address, adding roughly 1–3 seconds to first token.",
-                    securitySummary: "Zero-retention + hidden IP",
-                    securityTooltip: isTEE
-                        ? "Venice states sealed TEE hardware + zero retention by contract, and shared cloud Tor hides your Mac's IP address. Cloak does not verify Venice's TEE quote locally."
-                        : "Venice states zero data retention by contract (prompts are not stored or trained on), and shared cloud Tor hides your Mac's IP address.",
-                    action: .keepModel(torEnabled: true)
-                ))
-                options.append(CloudModelServingOption(
-                    id: "venice-direct",
-                    title: "\(tierLabel) · Direct",
-                    badge: "Cloud Tor off",
-                    isPrivate: true,
-                    disablesSharedTor: true,
-                    scopeNote: "Warning: turns off shared cloud Tor for Venice, Phala, Surplus, Boundless, and OpenGradient.",
-                    costSummary: baseCost,
-                    costTooltip: "Same Venice token price (\(baseCost)).",
-                    latencySummary: "Fastest streaming",
-                    latencyTooltip: "Direct TLS streaming to Venice for lowest latency.",
-                    securitySummary: "Zero-retention · turns off cloud Tor",
-                    securityTooltip: "Same Venice zero-retention tier, but turns off shared cloud Tor across Venice, Phala, Surplus, Boundless, and OpenGradient so providers see your IP address.",
-                    action: .keepModel(torEnabled: false)
-                ))
+                options += torOptionPair(
+                    .init(
+                        idPrefix: "venice", titlePrefix: tierLabel, rateName: "Venice token price",
+                        baseCost: baseCost,
+                        scope: .shared(
+                            order: "Venice, Phala, Surplus, Boundless, OpenGradient",
+                            warningOrder: "Venice, Phala, Surplus, Boundless, and OpenGradient"
+                        ),
+                        torCostSuffix: " Routing over Tor adds $0 extra.",
+                        torLatency: "+1–3s (Tor)",
+                        torLatencyTip: "Streams tokens through Tor to hide your IP address, adding roughly 1–3 seconds to first token.",
+                        torSecurity: "Zero-retention + hidden IP",
+                        torSecurityTip: isTEE
+                            ? "Venice states sealed TEE hardware + zero retention by contract, and shared cloud Tor "
+                                + "hides your Mac's IP address. Cloak does not verify Venice's TEE quote locally."
+                            : "Venice states zero data retention by contract (prompts are not stored or trained on), "
+                                + "and shared cloud Tor hides your Mac's IP address.",
+                        directLatency: "Fastest streaming",
+                        directLatencyTip: "Direct TLS streaming to Venice for lowest latency.",
+                        directSecurity: "Zero-retention · turns off cloud Tor",
+                        directSecurityTip: "Same Venice zero-retention tier, but turns off shared cloud Tor across "
+                            + "Venice, Phala, Surplus, Boundless, and OpenGradient so providers see your IP address."
+                    )
+                )
                 appendCrossProviderOptions(into: &options, from: ctx.privateMatches.filter { $0.strength == .verifiedTEE }, currentCost: baseCost, maxCount: 1)
             } else {
-                appendCrossProviderOptions(into: &options, from: ctx.privateMatches, currentCost: baseCost, maxCount: 2)
-                if !options.isEmpty {
-                    options.append(standardContinueOption(ctx: ctx, baseCost: baseCost))
-                }
+                appendCrossProviderFallback(into: &options, ctx: ctx, baseCost: baseCost)
             }
 
         case "near":
-            let nearScope = "Applies to all NEAR AI models (NEAR Tor setting)."
-            options.append(CloudModelServingOption(
-                id: "near-tor",
-                title: "Verified TEE · Over Tor",
-                badge: "Max privacy",
-                isPrivate: true,
-                isRecommended: ctx.torEnabled,
-                scopeNote: nearScope,
-                costSummary: baseCost,
-                costTooltip: "Same NEAR AI token price (\(baseCost)). Tor adds $0 extra.",
-                latencySummary: "Buffered · +5–30s Tor",
-                latencyTooltip: "Non-streaming: buffers the complete reply for local signature verification and routes attestation + request over Tor (~5–30s if exits are busy).",
-                securitySummary: "Hardware TEE E2EE + hidden IP",
-                securityTooltip: "Locally verifies Intel TDX + NVIDIA GPU attestation, end-to-end encrypts prompts to the enclave, and hides your IP over Tor.",
-                action: .keepModel(torEnabled: true)
-            ))
-            options.append(CloudModelServingOption(
-                id: "near-direct",
-                title: "Verified TEE · Direct",
-                badge: ctx.torEnabled ? "Faster" : "Recommended",
-                isPrivate: true,
-                isRecommended: !ctx.torEnabled,
-                scopeNote: nearScope,
-                costSummary: baseCost,
-                costTooltip: "Same NEAR AI token price (\(baseCost)).",
-                latencySummary: "Buffered · direct TLS",
-                latencyTooltip: "Direct TLS to NEAR's verified enclave (faster than Tor), still buffers the complete reply for local signature verification before display (non-streaming).",
-                securitySummary: "Hardware TEE E2EE · IP visible",
-                securityTooltip: "Prompts remain end-to-end encrypted inside locally verified TEE hardware, but turns off NEAR's Tor setting so NEAR sees your IP address.",
-                action: .keepModel(torEnabled: false)
-            ))
+            options += torOptionPair(
+                .init(
+                    idPrefix: "near", titlePrefix: "Verified TEE", rateName: "NEAR AI token price",
+                    baseCost: baseCost,
+                    scope: .provider(note: "Applies to all NEAR AI models (NEAR Tor setting).", torEnabled: ctx.torEnabled),
+                    torLatency: "Buffered · +5–30s Tor",
+                    torLatencyTip: "Non-streaming: buffers the complete reply for local signature verification and "
+                        + "routes attestation + request over Tor (~5–30s if exits are busy).",
+                    torSecurity: "Hardware TEE E2EE + hidden IP",
+                    torSecurityTip: "Locally verifies Intel TDX + NVIDIA GPU attestation, end-to-end encrypts "
+                        + "prompts to the enclave, and hides your IP over Tor.",
+                    directLatency: "Buffered · direct TLS",
+                    directLatencyTip: "Direct TLS to NEAR's verified enclave (faster than Tor), still buffers the "
+                        + "complete reply for local signature verification before display (non-streaming).",
+                    directSecurity: "Hardware TEE E2EE · IP visible",
+                    directSecurityTip: "Prompts remain end-to-end encrypted inside locally verified TEE hardware, "
+                        + "but turns off NEAR's Tor setting so NEAR sees your IP address."
+                )
+            )
 
         case "phala":
-            let sharedTorNote = "Applies to shared cloud Tor (Phala, Venice, Surplus, Boundless, OpenGradient)."
-            options.append(CloudModelServingOption(
-                id: "phala-tor",
-                title: "Attested Gateway · Over Tor",
-                badge: "Recommended",
-                isPrivate: true,
-                isRecommended: true,
-                scopeNote: sharedTorNote,
-                costSummary: baseCost,
-                costTooltip: "Same Phala token price (\(baseCost)). Tor adds $0 extra.",
-                latencySummary: "Buffered · +2–6s Tor",
-                latencyTooltip: "Non-streaming: buffers the complete reply to verify Phala's signed receipt and routes through shared cloud Tor to hide your IP.",
-                securitySummary: "Attested gateway + hidden IP",
-                securityTooltip: "Checks Phala's dstack gateway attestation and signed receipts, requests contractual no-retention, and hides your IP over Tor. Note: gateway and serving host still read plaintext (not GPU-enclave E2EE).",
-                action: .keepModel(torEnabled: true)
-            ))
-            options.append(CloudModelServingOption(
-                id: "phala-direct",
-                title: "Attested Gateway · Direct",
-                badge: "Cloud Tor off",
-                isPrivate: true,
-                disablesSharedTor: true,
-                scopeNote: "Warning: turns off shared cloud Tor for Phala, Venice, Surplus, Boundless, and OpenGradient.",
-                costSummary: baseCost,
-                costTooltip: "Same Phala token price (\(baseCost)).",
-                latencySummary: "Buffered · direct TLS",
-                latencyTooltip: "Direct TLS to Phala's attested gateway (faster than Tor), still buffers the complete reply to verify the signed receipt (non-streaming).",
-                securitySummary: "Attested gateway · turns off cloud Tor",
-                securityTooltip: "Gateway attestation and signed receipts stay verified (gateway and serving host still read plaintext), but turns off shared cloud Tor across Phala, Venice, Surplus, Boundless, and OpenGradient.",
-                action: .keepModel(torEnabled: false)
-            ))
+            options += torOptionPair(
+                .init(
+                    idPrefix: "phala", titlePrefix: "Attested Gateway", rateName: "Phala token price",
+                    baseCost: baseCost,
+                    scope: .shared(
+                        order: "Phala, Venice, Surplus, Boundless, OpenGradient",
+                        warningOrder: "Phala, Venice, Surplus, Boundless, and OpenGradient"
+                    ),
+                    torLatency: "Buffered · +2–6s Tor",
+                    torLatencyTip: "Non-streaming: buffers the complete reply to verify Phala's signed receipt "
+                        + "and routes through shared cloud Tor to hide your IP.",
+                    torSecurity: "Attested gateway + hidden IP",
+                    torSecurityTip: "Checks Phala's dstack gateway attestation and signed receipts, requests "
+                        + "contractual no-retention, and hides your IP over Tor. Note: gateway and serving "
+                        + "host still read plaintext (not GPU-enclave E2EE).",
+                    directLatency: "Buffered · direct TLS",
+                    directLatencyTip: "Direct TLS to Phala's attested gateway (faster than Tor), still buffers "
+                        + "the complete reply to verify the signed receipt (non-streaming).",
+                    directSecurity: "Attested gateway · turns off cloud Tor",
+                    directSecurityTip: "Gateway attestation and signed receipts stay verified (gateway and serving "
+                        + "host still read plaintext), but turns off shared cloud Tor across Phala, Venice, "
+                        + "Surplus, Boundless, and OpenGradient."
+                )
+            )
 
         case "orbioIncognito":
-            let orbioScope = "Applies to Orbio Incognito and Orbio Gateway (Orbio Tor setting)."
-            options.append(CloudModelServingOption(
-                id: "orbioIncognito-tor",
-                title: "Attested TEE · Over Tor",
-                badge: "Max privacy",
-                isPrivate: true,
-                isRecommended: ctx.torEnabled,
-                scopeNote: orbioScope,
-                costSummary: baseCost,
-                costTooltip: "Same Orbio Incognito rate (\(baseCost)). Tor adds $0 extra.",
-                latencySummary: "Buffered · +2–6s Tor",
-                latencyTooltip: "Non-streaming (Orbio Incognito verifies complete replies and does not support streaming); routes through Orbio's Tor setting to hide your IP.",
-                securitySummary: "Attested TEE E2EE + hidden IP",
-                securityTooltip: "Prompts are encrypted to a locally verified enclave (Phala v2 / NEAR v3 / Orbio-Private; keyCustodyAppraised=false) and Orbio's Tor setting hides your IP.",
-                action: .keepModel(torEnabled: true)
-            ))
-            options.append(CloudModelServingOption(
-                id: "orbioIncognito-direct",
-                title: "Attested TEE · Direct",
-                badge: ctx.torEnabled ? "Faster" : "Recommended",
-                isPrivate: true,
-                isRecommended: !ctx.torEnabled,
-                scopeNote: orbioScope,
-                costSummary: baseCost,
-                costTooltip: "Same Orbio Incognito rate (\(baseCost)).",
-                latencySummary: "Buffered · direct TLS",
-                latencyTooltip: "Direct TLS to Orbio Incognito (faster than Tor), still buffers complete replies for verification (non-streaming).",
-                securitySummary: "Attested TEE E2EE · IP visible",
-                securityTooltip: "Prompts remain encrypted to the attested enclave (keyCustodyAppraised=false), but turns off Orbio's Tor setting so Orbio sees your IP.",
-                action: .keepModel(torEnabled: false)
-            ))
+            options += torOptionPair(
+                .init(
+                    idPrefix: "orbioIncognito", titlePrefix: "Attested TEE", rateName: "Orbio Incognito rate",
+                    baseCost: baseCost,
+                    scope: .provider(note: "Applies to Orbio Incognito and Orbio Gateway (Orbio Tor setting).", torEnabled: ctx.torEnabled),
+                    torLatency: "Buffered · +2–6s Tor",
+                    torLatencyTip: "Non-streaming (Orbio Incognito verifies complete replies and does not support "
+                        + "streaming); routes through Orbio's Tor setting to hide your IP.",
+                    torSecurity: "Attested TEE E2EE + hidden IP",
+                    torSecurityTip: "Prompts are encrypted to a locally verified enclave (Phala v2 / NEAR v3 / "
+                        + "Orbio-Private; keyCustodyAppraised=false) and Orbio's Tor setting hides your IP.",
+                    directLatency: "Buffered · direct TLS",
+                    directLatencyTip: "Direct TLS to Orbio Incognito (faster than Tor), still buffers complete "
+                        + "replies for verification (non-streaming).",
+                    directSecurity: "Attested TEE E2EE · IP visible",
+                    directSecurityTip: "Prompts remain encrypted to the attested enclave (keyCustodyAppraised=false), "
+                        + "but turns off Orbio's Tor setting so Orbio sees your IP."
+                )
+            )
 
         case "openGradientPrivate":
-            let sharedTorNote = "Applies to shared cloud Tor (OpenGradient, Venice, Phala, Surplus, Boundless)."
-            options.append(CloudModelServingOption(
-                id: "og-private-tor",
-                title: "Confidential OHTTP · Over Tor",
-                badge: "Recommended",
-                isPrivate: true,
-                isRecommended: true,
-                scopeNote: sharedTorNote,
-                costSummary: baseCost,
-                costTooltip: "Same OpenGradient Private rate (\(baseCost)). Tor adds $0 extra.",
-                latencySummary: "+1–3s (Tor + OHTTP)",
-                latencyTooltip: "HPKE-encrypts your prompt to the attested Nitro TEE proxy and hides your IP over shared cloud Tor.",
-                securitySummary: "OHTTP TEE proxy + hidden IP",
-                securityTooltip: "Relay sees ciphertext only and shared cloud Tor hides your IP. Note: the upstream commercial model lab still processes plaintext from the enclave.",
-                action: .keepModel(torEnabled: true)
-            ))
-            options.append(CloudModelServingOption(
-                id: "og-private-direct",
-                title: "Confidential OHTTP · Direct",
-                badge: "Cloud Tor off",
-                isPrivate: true,
-                disablesSharedTor: true,
-                scopeNote: "Warning: turns off shared cloud Tor for OpenGradient, Venice, Phala, Surplus, and Boundless.",
-                costSummary: baseCost,
-                costTooltip: "Same OpenGradient Private rate (\(baseCost)).",
-                latencySummary: "Fastest OHTTP",
-                latencyTooltip: "Direct HTTPS to the OHTTP relay without Tor hop latency.",
-                securitySummary: "OHTTP proxy · turns off cloud Tor",
-                securityTooltip: "Prompt is still HPKE-encrypted to the attested Nitro TEE proxy, but turns off shared cloud Tor across OpenGradient, Venice, Phala, Surplus, and Boundless.",
-                action: .keepModel(torEnabled: false)
-            ))
+            options += torOptionPair(
+                .init(
+                    idPrefix: "og-private", titlePrefix: "Confidential OHTTP", rateName: "OpenGradient Private rate",
+                    baseCost: baseCost,
+                    scope: .shared(
+                        order: "OpenGradient, Venice, Phala, Surplus, Boundless",
+                        warningOrder: "OpenGradient, Venice, Phala, Surplus, and Boundless"
+                    ),
+                    torLatency: "+1–3s (Tor + OHTTP)",
+                    torLatencyTip: "HPKE-encrypts your prompt to the attested Nitro TEE proxy and hides your IP over shared cloud Tor.",
+                    torSecurity: "OHTTP TEE proxy + hidden IP",
+                    torSecurityTip: "Relay sees ciphertext only and shared cloud Tor hides your IP. Note: the "
+                        + "upstream commercial model lab still processes plaintext from the enclave.",
+                    directLatency: "Fastest OHTTP",
+                    directLatencyTip: "Direct HTTPS to the OHTTP relay without Tor hop latency.",
+                    directSecurity: "OHTTP proxy · turns off cloud Tor",
+                    directSecurityTip: "Prompt is still HPKE-encrypted to the attested Nitro TEE proxy, but turns off "
+                        + "shared cloud Tor across OpenGradient, Venice, Phala, Surplus, and Boundless."
+                )
+            )
 
         case "openRouter", "engy":
             let isOpenRouter = ctx.providerID == "openRouter"
@@ -911,22 +822,86 @@ public enum CloudModelServingPlanner {
                     action: .keepModel(zdrEnabled: false)
                 ))
             } else {
-                appendCrossProviderOptions(into: &options, from: ctx.privateMatches, currentCost: baseCost, maxCount: 2)
-                if !options.isEmpty {
-                    options.append(standardContinueOption(ctx: ctx, baseCost: baseCost))
-                }
+                appendCrossProviderFallback(into: &options, ctx: ctx, baseCost: baseCost)
             }
 
         default:
             // Any standard/other cloud provider (DeepInfra, Orbio Gateway, AkashML, Prime, Pearl,
             // Malibu, Chutes, Boundless, zkAPI, OpenGradient Verified) whose model also exists privately!
-            appendCrossProviderOptions(into: &options, from: ctx.privateMatches, currentCost: baseCost, maxCount: 2)
-            if !options.isEmpty {
-                options.append(standardContinueOption(ctx: ctx, baseCost: baseCost))
-            }
+            appendCrossProviderFallback(into: &options, ctx: ctx, baseCost: baseCost)
         }
 
         return options
+    }
+
+    private static func appendCrossProviderFallback(
+        into options: inout [CloudModelServingOption],
+        ctx: Context,
+        baseCost: String
+    ) {
+        appendCrossProviderOptions(into: &options, from: ctx.privateMatches, currentCost: baseCost, maxCount: 2)
+        if !options.isEmpty {
+            options.append(standardContinueOption(ctx: ctx, baseCost: baseCost))
+        }
+    }
+
+    private struct TorOptionSpec {
+        enum Scope {
+            case shared(order: String, warningOrder: String)
+            case provider(note: String, torEnabled: Bool)
+        }
+
+        let idPrefix, titlePrefix, rateName, baseCost: String
+        let scope: Scope
+        var torCostSuffix: String = " Tor adds $0 extra."
+        let torLatency, torLatencyTip, torSecurity, torSecurityTip: String
+        let directLatency, directLatencyTip, directSecurity, directSecurityTip: String
+    }
+
+    private static func torOptionPair(_ s: TorOptionSpec) -> [CloudModelServingOption] {
+        let (torBadge, torRec, torScope, directBadge, directRec, disablesShared, directScope):
+            (String, Bool, String, String, Bool, Bool, String) = switch s.scope {
+            case .shared(let order, let warningOrder):
+                (
+                    "Recommended", true, "Applies to shared cloud Tor (\(order)).",
+                    "Cloud Tor off", false, true, "Warning: turns off shared cloud Tor for \(warningOrder)."
+                )
+            case .provider(let note, let torEnabled):
+                ("Max privacy", torEnabled, note, torEnabled ? "Faster" : "Recommended", !torEnabled, false, note)
+            }
+        return [
+            CloudModelServingOption(
+                id: "\(s.idPrefix)-tor",
+                title: "\(s.titlePrefix) · Over Tor",
+                badge: torBadge,
+                isPrivate: true,
+                isRecommended: torRec,
+                scopeNote: torScope,
+                costSummary: s.baseCost,
+                costTooltip: "Same \(s.rateName) (\(s.baseCost)).\(s.torCostSuffix)",
+                latencySummary: s.torLatency,
+                latencyTooltip: s.torLatencyTip,
+                securitySummary: s.torSecurity,
+                securityTooltip: s.torSecurityTip,
+                action: .keepModel(torEnabled: true)
+            ),
+            CloudModelServingOption(
+                id: "\(s.idPrefix)-direct",
+                title: "\(s.titlePrefix) · Direct",
+                badge: directBadge,
+                isPrivate: true,
+                isRecommended: directRec,
+                disablesSharedTor: disablesShared,
+                scopeNote: directScope,
+                costSummary: s.baseCost,
+                costTooltip: "Same \(s.rateName) (\(s.baseCost)).",
+                latencySummary: s.directLatency,
+                latencyTooltip: s.directLatencyTip,
+                securitySummary: s.directSecurity,
+                securityTooltip: s.directSecurityTip,
+                action: .keepModel(torEnabled: false)
+            ),
+        ]
     }
 
     private static func crossProviderBadge(

@@ -5,19 +5,40 @@ export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" |
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
 export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl";
 export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed", "taskmarket", "arkhai", "yukon", "pearl"];
-export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
-export type LocalPage = "models" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
+export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
+export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
   | "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "pearl"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
   | "malibu" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
+export const REGENTS_SLUGS = [
+  "gallery",
+  "today",
+  "keyfleet",
+  "patchbay",
+  "siwa",
+  "autolaunch",
+  "techtree",
+  "chainagent",
+  "defend",
+  "protocol",
+  "mobile",
+] as const;
+export type RegentsSlug = (typeof REGENTS_SLUGS)[number];
 export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; localWorkTab?: LocalWorkTab; cloudTab?: CloudProviderTab; label: string; }
 export interface SphereMeta { id: CloakSphere; railLabel: string; fullTitle: string; shortcutHint: string; }
 export interface ScreenDestination {
-  sphere: CloakSphere; localPage?: LocalPage; cloudTab?: CloudProviderTab;
-  appsTab?: "apps" | "agentHome" | "activity" | "permissions"; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab;
-  openTrustProofs?: boolean; openTour?: boolean; checkUpdates?: boolean;
+  sphere: CloakSphere;
+  localPage?: LocalPage;
+  cloudTab?: CloudProviderTab;
+  appsTab?: "apps" | "agentHome" | "activity" | "permissions";
+  localWorkTab?: LocalWorkTab;
+  regentsSlug?: RegentsSlug;
+  settingsTab?: SettingsTab;
+  openTrustProofs?: boolean;
+  openTour?: boolean;
+  checkUpdates?: boolean;
 }
 
 export const OPERATIONAL_SPHERES: readonly SphereMeta[] = (
@@ -41,6 +62,7 @@ const pillar = (id: LocalPillar, label: string, subPages: ReadonlyArray<[LocalPa
   ({ id, label, defaultPage: subPages[0][0], subPages: subPages.map(([pid, plabel]) => ({ id: pid, label: plabel })) });
 export const LOCAL_PILLARS: ReadonlyArray<{ id: LocalPillar; label: string; defaultPage: LocalPage; subPages: ReadonlyArray<{ id: LocalPage; label: string }> }> = [
   pillar("models", "Models", [["models", "Models"]]),
+  pillar("swarm", "Swarm", [["swarm", "Swarm"]]),
   pillar("files", "Files", [["library", "Files & Search"], ["websites", "Websites"]]),
   pillar("voiceMedia", "Voice & Media", [["voice", "Voice & Media"]]),
   pillar("inboxProfile", "Inbox & Profile", [["inbox", "Private Inbox"], ["aiProfile", "AI Profile"], ["memoryProjects", "Memory & Projects"]]),
@@ -77,6 +99,7 @@ export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "deepinfra", doorRoute: "deepinfra", cloudTab: "deepinfra", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "akashml", doorRoute: "akashml", cloudTab: "akashml", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "malibu", doorRoute: "malibu", cloudTab: "malibu", clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "active" },
+  { catalogId: "antseed", doorRoute: "antseed", cloudTab: null, clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "pending_workspace" },
   { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "phala", doorRoute: "phala", cloudTab: "phala", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "pearl", doorRoute: "pearl", cloudTab: "pearl", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
@@ -127,7 +150,7 @@ const PRIVATE_FUNDS: ScreenDestination = { sphere: "privateFunds" };
 const PREFS: ScreenDestination = { sphere: "settings", settingsTab: "preferences" };
 const SCREEN_ROUTES = {
   tour: { sphere: "chat", openTour: true }, chat: { sphere: "chat" },
-  local: LOCAL_MODELS, "local-models": LOCAL_MODELS, library: { sphere: "local", localPage: "library" },
+  local: LOCAL_MODELS, "local-models": LOCAL_MODELS, swarm: { sphere: "local", localPage: "swarm" }, library: { sphere: "local", localPage: "library" },
   websites: { sphere: "local", localPage: "websites" }, voice: { sphere: "local", localPage: "voice" },
   inbox: { sphere: "local", localPage: "inbox" }, profile: { sphere: "local", localPage: "aiProfile" },
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },
@@ -141,14 +164,21 @@ const SCREEN_ROUTES = {
   taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
   yukon: { sphere: "localWork", localWorkTab: "yukon" },
   pearl: { sphere: "localWork", localWorkTab: "pearl" },
-  regents: { sphere: "regents" },
+  regents: { sphere: "regents", regentsSlug: "gallery" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },
   advanced: { sphere: "settings", settingsTab: "advanced" }, feedback: { sphere: "settings", settingsTab: "feedback" },
 } as const satisfies Record<string, ScreenDestination>;
 export type ScreenRouteId = keyof typeof SCREEN_ROUTES;
 export const SCREEN_ROUTE_IDS = Object.keys(SCREEN_ROUTES) as ScreenRouteId[];
-export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen as ScreenRouteId] } : null);
+export function resolveScreenRoute(screen: string): ScreenDestination | null {
+  if (Object.hasOwn(SCREEN_ROUTES, screen)) return { ...SCREEN_ROUTES[screen as ScreenRouteId] };
+  if (screen.startsWith("regents:")) {
+    const slug = screen.slice("regents:".length);
+    if ((REGENTS_SLUGS as readonly string[]).includes(slug)) return { sphere: "regents", regentsSlug: slug as RegentsSlug };
+  }
+  return null;
+}
 
 export function moveRovingFocus(
   event: ReactKeyboardEvent,

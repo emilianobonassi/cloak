@@ -136,11 +136,12 @@ struct CloudActivityView: View {
 
     private func exportReport(_ s: CloudSpendAnalytics.Summary, csv: Bool) {
         Task {
-            let panel = NSSavePanel(), stamp = Date.now.formatted(.iso8601.year().month().day())
-            panel.title = csv ? "Export Cloud Activity (CSV)" : "Export Cloud Activity (JSON)"
-            panel.allowedContentTypes = [csv ? .commaSeparatedText : .json]
-            panel.nameFieldStringValue = "cloak-cloud-activity-\(stamp).\(csv ? "csv" : "json")"
-            guard await panel.presentAsync() == .OK, let url = panel.url else { return }
+            let stamp = Date.now.formatted(.iso8601.year().month().day())
+            guard let url = await CloakFilePanel.pickAsync(CloakFilePanel.save(
+                title: csv ? "Export Cloud Activity (CSV)" : "Export Cloud Activity (JSON)",
+                name: "cloak-cloud-activity-\(stamp).\(csv ? "csv" : "json")",
+                types: [csv ? .commaSeparatedText : .json]
+            )) else { return }
             do {
                 if csv { try CloudSpendAnalytics.saveCSVOwnerOnly(summary: s, to: url) } else { try CloudSpendAnalytics.saveJSONOwnerOnly(summary: s, to: url) }
                 exportFailed = false; exportStatus = "Exported \(s.events.count.formatted()) \(s.events.count == 1 ? "entry" : "entries") to \(url.lastPathComponent)."

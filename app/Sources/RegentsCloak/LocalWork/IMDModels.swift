@@ -242,6 +242,270 @@ struct IMDDraftCheckReply: Decodable, Equatable, Sendable {
     let boundaryNotice: String
 }
 
+struct IMDSecretBackingStatus: Codable, Equatable, Sendable {
+    let backing, label, description: String
+    let isOsManaged, degradedFallback: Bool
+    let warning: String?
+}
+
+struct IMDLocalWalletStatus: Codable, Equatable, Sendable {
+    let configured: Bool
+    let address: String?
+    let backing: IMDSecretBackingStatus
+}
+
+struct IMDOnChainWalletStatus: Codable, Equatable, Sendable {
+    let chainId: UInt64
+    let payerAddress, payerKind, tokenAddress, tokenSymbol: String
+    let tokenDecimals: UInt8
+    let tokenBalanceAtomic, tokenBalanceDisplay: String
+    let permit2AllowanceAtomic, permit2AllowanceDisplay: String
+    let unlimitedAllowanceDetected: Bool
+    let ethBalanceWei, ethBalanceDisplay: String
+    let hasMinimumGas: Bool
+}
+
+struct IMDPermit2TxReceipt: Codable, Equatable, Sendable {
+    let txHash: String
+    let chainId: UInt64
+    let payer, tokenAddress, spender, amountAtomic: String
+    let isRevoke: Bool
+}
+
+struct IMDTokenCapRule: Codable, Equatable, Sendable {
+    let chainId: UInt64
+    let tokenAddress, perRequestCapAtomic, cumulativeCapAtomic, cumulativeSpentAtomic: String
+}
+
+struct IMDTokenSpendPolicy: Codable, Equatable, Sendable {
+    let allowedChains: [UInt64]
+    let allowedRecipients: [String]
+    let mainnetOptInRequired: Bool
+    let rules: [String: IMDTokenCapRule]
+}
+
+struct IMDGoalBounds: Codable, Equatable, Sendable {
+    let maxSteps: UInt32
+    let allowPurchasedChildJobs: Bool
+}
+
+struct IMDProposalStateDTO: Codable, Equatable, Sendable {
+    let state: String
+    let operationId: String?
+    let reason: String?
+}
+
+struct IMDRequestProposal: Codable, Equatable, Identifiable, Sendable {
+    let proposalId, outputKind, brief: String
+    let publicSourceUrl: String?
+    let goalBounds: IMDGoalBounds?
+    let draftCheckToken, boundaryNotice: String
+    let state: IMDProposalStateDTO
+    let createdAt, updatedAt: String
+
+    var id: String { proposalId }
+    var isPending: Bool { state.state == "prepared" }
+}
+
+struct IMDRemotePreflightResult: Codable, Equatable, Sendable {
+    let kind, normalizedInputHash: String
+    let blockers, suggestions: [String]
+    let planSummary: String?
+    let effectiveMaxSteps: UInt32?
+    let proposesPurchasedChildJobs: Bool
+}
+
+struct IMDReviewedPaymentInput: Codable, Equatable, Sendable {
+    let normalizedInputHash, payer, quoteId, quoteHash, action: String
+    let chainId: UInt64
+    let tokenAddress, amountAtomic, payTo: String
+    let expiresAt: UInt64
+}
+
+struct IMDPreparedQuote: Codable, Equatable, Sendable {
+    let operationId, requestKey, orderId, bearerSecretId: String
+    let resource, requesterScopeHash, policyVersion: String
+    let validAfter: UInt64
+    let review: IMDReviewedPaymentInput
+    let reviewedPayloadHash: String
+}
+
+struct IMDOrderPaymentTrackDTO: Codable, Equatable, Sendable {
+    let state: String
+    let txHash: String?
+    let amountAtomic: String?
+    let payer: String?
+    let reason: String?
+}
+
+struct IMDOrderAdmissionTrackDTO: Codable, Equatable, Sendable {
+    let state: String
+    let jobId: UUID?
+    let goalId: UUID?
+    let reason: String?
+    let refundStatus: String?
+}
+
+struct IMDOrderStatusSummary: Codable, Equatable, Identifiable, Sendable {
+    let operationId: String
+    let orderId: String?
+    let chainId: UInt64
+    let tokenAddress, amountAtomic, payTo: String
+    let paymentTrack: IMDOrderPaymentTrackDTO
+    let admissionTrack: IMDOrderAdmissionTrackDTO
+    let createdAt, updatedAt: String
+
+    var id: String { operationId }
+    var isUncertain: Bool {
+        paymentTrack.state == "signedPending" || paymentTrack.state == "uncertain"
+    }
+    var needsReconcile: Bool {
+        if paymentTrack.state == "refunded" { return false }
+        if paymentTrack.state == "confirmed" && admissionTrack.state == "accepted"
+            && (admissionTrack.jobId != nil || admissionTrack.goalId != nil)
+        {
+            return false
+        }
+        return isUncertain
+            || (paymentTrack.state == "confirmed" && admissionTrack.state == "refusedAfterPayment")
+            || (paymentTrack.state == "confirmed" && admissionTrack.state == "accepted")
+    }
+    var targetRoute: IMDRoute? {
+        if let jid = admissionTrack.jobId { return .job(jid) }
+        if let gid = admissionTrack.goalId { return .goal(gid) }
+        return nil
+    }
+}
+
+struct IMDJournalSnapshot: Codable, Equatable, Sendable {
+    let policy: IMDTokenSpendPolicy
+    let orders: [IMDOrderStatusSummary]
+    let proposals: [IMDRequestProposal]
+    let hasUncertain: Bool
+}
+
+/// Verified Ethereum Mainnet IMD treasury recipient (`api.imd.fun/openapi.json`).
+let imdCanonicalPayTo = "0x4e0fA57bDe726079356537e2f34D671e9F41adbc"
+
+enum IMDWatchPortfolioState: Equatable, Sendable {
+    case empty
+    case walletsOnly(Int)
+    case seatsOnly(Int)
+    case both(wallets: Int, seats: Int)
+}
+
+enum IMDWalletSeatOwnership: Equatable, Sendable {
+    case unchecked
+    case noneOwned
+    case ownsSeats([UInt64])
+}
+
+enum IMDLocalAccountReadiness: Equatable, Sendable {
+    case corrupted(String)
+    case notCreated
+    case createdUnchecked
+    case contractUnsupported
+    case needsFunding(missingIMD: Bool, missingGas: Bool)
+    case needsSpendPolicy
+    case lockedByUncertainOrders(Int)
+    case unlimitedPermit2
+    case needsPermit2
+    case ready
+}
+
+/// Parses a single target or a batch of comma/semicolon/whitespace-separated external `0x`
+/// wallets and/or numeric `#seat` IDs (1..50 items). Returns `nil` if empty or any item is invalid.
+func imdParseWatchBatch(_ raw: String) -> [IMDRoute]? {
+    let tokens = raw
+        .split { $0 == "," || $0 == ";" || $0.isWhitespace }
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    guard !tokens.isEmpty, tokens.count <= 50 else { return nil }
+    var out: [IMDRoute] = []
+    for tok in tokens {
+        guard let route = IMDRoute.lookup(tok), route.isWatchTarget else { return nil }
+        if !out.contains(route) { out.append(route) }
+    }
+    return out
+}
+
+func imdCount(_ n: Int, _ singular: String, _ plural: String? = nil) -> String {
+    "\(n.formatted()) \(n == 1 ? singular : (plural ?? "\(singular)s"))"
+}
+
+/// Exact unsigned integer string comparison (zero Double coercion).
+func imdCompareAtomic(_ lhs: String, _ rhs: String) -> ComparisonResult {
+    let aRaw = lhs.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "0" })
+    let bRaw = rhs.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "0" })
+    let a = aRaw.isEmpty ? "0" : String(aRaw)
+    let b = bRaw.isEmpty ? "0" : String(bRaw)
+    if a.count != b.count { return a.count < b.count ? .orderedAscending : .orderedDescending }
+    if a == b { return .orderedSame }
+    return a < b ? .orderedAscending : .orderedDescending
+}
+
+private func imdGroupWholeDigits(_ whole: String) -> String {
+    guard whole.count > 3 else { return whole }
+    var grouped = ""
+    let chars = Array(whole)
+    for (idx, ch) in chars.enumerated() {
+        let remaining = chars.count - idx
+        if idx > 0 && remaining % 3 == 0 { grouped.append(",") }
+        grouped.append(ch)
+    }
+    return grouped
+}
+
+/// Exact decimal string to atomic integer string converter (zero Double/f64 coercion).
+func imdDecimalToAtomicString(_ raw: String, decimals: Int = 18) -> String? {
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "")
+    guard !t.isEmpty, !t.hasPrefix("-"), !t.hasPrefix("+") else { return nil }
+    let parts = t.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+    guard parts.count <= 2 else { return nil }
+    let whole = String(parts[0])
+    let frac = parts.count == 2 ? String(parts[1]) : ""
+    guard (!whole.isEmpty || !frac.isEmpty),
+          whole.allSatisfy({ $0.isASCII && $0.isNumber }),
+          frac.allSatisfy({ $0.isASCII && $0.isNumber }),
+          frac.count <= decimals
+    else { return nil }
+    let paddedFrac = frac + String(repeating: "0", count: decimals - frac.count)
+    let combined = (whole.isEmpty ? "0" : whole) + paddedFrac
+    let trimmed = String(combined.drop(while: { $0 == "0" }))
+    return trimmed.isEmpty ? "0" : trimmed
+}
+
+/// Exact atomic integer string to human-readable token display (zero Double/f64 coercion).
+func imdFormatAtomicDisplay(
+    _ atomic: String,
+    decimals: Int = 18,
+    symbol: String = "IMD",
+    grouped: Bool = true
+) -> String {
+    let digits = atomic.trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffix = symbol.isEmpty ? "" : " \(symbol)"
+    guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        return "\(atomic)\(suffix)"
+    }
+    if decimals == 0 {
+        let clean = String(digits.drop(while: { $0 == "0" }))
+        let shown = clean.isEmpty ? "0" : (grouped ? imdGroupWholeDigits(clean) : clean)
+        return "\(shown)\(suffix)"
+    }
+    let padded = digits.count <= decimals
+        ? String(repeating: "0", count: decimals - digits.count + 1) + digits
+        : digits
+    let splitIdx = padded.index(padded.endIndex, offsetBy: -decimals)
+    let whole = String(padded[..<splitIdx]).drop(while: { $0 == "0" })
+    let wholeRaw = whole.isEmpty ? "0" : String(whole)
+    let wholeStr = grouped ? imdGroupWholeDigits(wholeRaw) : wholeRaw
+    let fracRaw = String(padded[splitIdx...])
+    let fracTrimmed = String(fracRaw.reversed().drop(while: { $0 == "0" }).reversed())
+    if fracTrimmed.isEmpty { return "\(wholeStr)\(suffix)" }
+    let shownFrac = fracTrimmed.count > 6 ? String(fracTrimmed.prefix(6)) : fracTrimmed
+    return "\(wholeStr).\(shownFrac)\(suffix)"
+}
+
 private let imdISOFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
 private let imdISOStandard = Date.ISO8601FormatStyle()
 

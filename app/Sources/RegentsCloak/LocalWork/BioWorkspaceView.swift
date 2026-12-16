@@ -35,47 +35,23 @@ struct BioWorkspaceView: View {
         self._store = State(initialValue: BioStore(settings: settings, supervisor: supervisor))
     }
 
-    private var activeSnap: ScienceWorkspaceSnapshotDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakTuple?.0 { return mock }
-        #endif
-        return store.snap
-    }
-
-    private var activeLabFiles: [LabFileEntryDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakTuple?.1 { return mock }
-        #endif
-        return store.labFiles
-    }
-
-    private var activeLabRoles: [LabRoleAssignmentDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.roles { return mock }
-        #endif
-        return store.labRoles
-    }
-
-    private var activeLabProvenance: [LabProvenanceRecordDTO] {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.provenance { return mock }
-        #endif
-        return store.labProvenance
-    }
-
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    private var activeSnap: ScienceWorkspaceSnapshotDTO? { BreakUIStore.shared.bioBreakTuple?.0 ?? store.snap }
+    private var activeLabFiles: [LabFileEntryDTO] { BreakUIStore.shared.bioBreakTuple?.1 ?? store.labFiles }
+    private var activeLabRoles: [LabRoleAssignmentDTO] { BreakUIStore.shared.bioBreakExtras?.roles ?? store.labRoles }
+    private var activeLabProvenance: [LabProvenanceRecordDTO] { BreakUIStore.shared.bioBreakExtras?.provenance ?? store.labProvenance }
     private var activeResearchPreview: BioResearchPreviewResponseDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.researchPreview { return mock }
-        #endif
-        return store.researchPreview
+        BreakUIStore.shared.bioBreakExtras?.researchPreview ?? store.researchPreview
     }
-
-    private var activeStagedPayload: StagedSciencePayloadDTO? {
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        if let mock = BreakUIStore.shared.bioBreakExtras?.stagedPayload { return mock }
-        #endif
-        return store.stagedPayload
-    }
+    private var activeStagedPayload: StagedSciencePayloadDTO? { BreakUIStore.shared.bioBreakExtras?.stagedPayload ?? store.stagedPayload }
+    #else
+    private var activeSnap: ScienceWorkspaceSnapshotDTO? { store.snap }
+    private var activeLabFiles: [LabFileEntryDTO] { store.labFiles }
+    private var activeLabRoles: [LabRoleAssignmentDTO] { store.labRoles }
+    private var activeLabProvenance: [LabProvenanceRecordDTO] { store.labProvenance }
+    private var activeResearchPreview: BioResearchPreviewResponseDTO? { store.researchPreview }
+    private var activeStagedPayload: StagedSciencePayloadDTO? { store.stagedPayload }
+    #endif
 
     var body: some View {
         @Bindable var store = store
@@ -90,6 +66,7 @@ struct BioWorkspaceView: View {
                     if let note = store.noticeText {
                         InlineNoticeBanner(note, tone: .working, symbol: "checkmark.shield.fill", onDismiss: { store.noticeText = nil })
                     }
+                    pendingActionsBanner
                     switch store.selectedSubTab {
                     case .explore: exploreWorkbench
                     case .research:
@@ -235,14 +212,7 @@ struct BioWorkspaceView: View {
                             settings: settings,
                             isBusy: store.isBusy,
                             onAnalyze: {
-                                Task {
-                                    await store.analyzeInNotebook(
-                                        title: ScienceUI.nonEmpty(proj.title, "Bio Analysis"),
-                                        summary: proj.hypothesisSummary,
-                                        citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
-                                        onOpenNotebook: openNotebook
-                                    )
-                                }
+                                Task { await store.analyzeOpenLabsProject(proj, onOpenNotebook: openNotebook) }
                             },
                             onExternalURL: onExternalURL
                         )
@@ -253,10 +223,102 @@ struct BioWorkspaceView: View {
         }
     }
 
+    @ViewBuilder
+    private var pendingActionsBanner: some View {
+        let actionable = (activeSnap?.operations ?? []).filter { op in
+            op.phase == "prepared"
+                || op.phase == "reconciling"
+                || op.phase == "challengeRequested"
+                || (op.phase == "approved" && op.kind == "stageOpenLabsPost")
+        }
+        if !actionable.isEmpty {
+            AppleSettingsGroup {
+                VStack(alignment: .leading, spacing: 0) {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.badge.shield.checkmark")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                            Text(verbatim: "Pending Approval (\(actionable.count.formatted()))")
+                                .font(.callout.weight(.semibold))
+                                .monospacedDigit()
+                        }
+                    } trailing: {
+                        AppleBlueLink(title: showGovernanceDrawer ? "Hide Activity" : "All Activity") {
+                            showGovernanceDrawer.toggle()
+                        }
+                        .font(.caption)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    ForEach(Array(actionable.prefix(5).enumerated()), id: \.element.id) { _, op in
+                        Divider().padding(.leading, 14)
+                        operationSettingsRow(op)
+                    }
+                    if actionable.count > 5 {
+                        Divider().padding(.leading, 14)
+                        Text(verbatim: "+ \((actionable.count - 5).formatted()) more in Setup, Keys & Activity below")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                    }
+                }
+            }
+            .accessibilityIdentifier("cloak.bio.pendingActionsGroup")
+        }
+    }
+
+    @ViewBuilder
+    private func opActionButton(_ title: String, prominent: Bool = false, _ work: @escaping () async -> Void) -> some View {
+        let btn = Button(title) { Task { await work() } }.controlSize(.small).fixedSize().disabled(store.isBusy)
+        if prominent { btn.buttonStyle(.cloakProminent) } else { btn.buttonStyle(.cloakPush) }
+    }
+
+    @ViewBuilder
+    private func operationSettingsRow(_ op: ScienceOperationDTO) -> some View {
+        let isLegalHandoff = op.privacyProfile == "legal" || op.kind == "moleculeTokenizationProposal"
+        let isOpenLabsApproved = op.phase == "approved" && op.kind == "stageOpenLabsPost"
+        let phase = isLegalHandoff && op.phase == "prepared"
+            ? (title: "Browser Handoff", tone: Tone.attention)
+            : ScienceUI.opPhaseStatus(op.phase)
+        let title = ScienceUI.singleLine(op.summary, op.opId)
+        let rawSub = ScienceUI.nonEmpty(op.exactEffect, "Fingerprint \(op.payloadSha256.prefix(12))…")
+        let proposedNote = op.proposedBy.map { ScienceUI.singleLine($0, "") }.flatMap { $0.isEmpty ? nil : "Proposed by \($0)" }
+        let subtitle = ScienceUI.joinedNonEmpty([proposedNote ?? "", rawSub])
+        AppleSettingsRow(title, subtitle: subtitle) {
+            TMFlowLayout(spacing: 6) {
+                Text(verbatim: phase.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(op.phase == "prepared" || op.phase == "reconciling" ? Color.orange : .secondary)
+                if op.phase == "prepared" && isLegalHandoff {
+                    if let url = URL(string: "https://app.molecule.xyz") {
+                        AppleBlueLink(title: "Open Molecule", external: true) { onExternalURL(url) }.font(.caption)
+                    }
+                    opActionButton("Dismiss") { await store.cancelOperation(opID: op.opId) }
+                } else {
+                    if op.phase == "prepared" {
+                        opActionButton("Approve", prominent: true) { await store.approveOperation(op) }
+                    }
+                    if isOpenLabsApproved {
+                        if let url = URL(string: "https://openlabs.bio") {
+                            AppleBlueLink(title: "Open OpenLabs", external: true) { onExternalURL(url) }.font(.caption)
+                        }
+                        opActionButton("Mark Posted", prominent: true) { await store.reconcileOperation(op, remoteCompleted: true) }
+                    }
+                    if op.phase == "reconciling" || op.phase == "challengeRequested" {
+                        opActionButton("Mark Failed") { await store.reconcileOperation(op, remoteCompleted: false) }
+                    }
+                    if ["prepared", "approved", "reconciling", "challengeRequested"].contains(op.phase) {
+                        opActionButton("Cancel") { await store.cancelOperation(opID: op.opId) }
+                    }
+                }
+            }
+        }
+    }
+
     private var openLabsDraftCard: some View {
         @Bindable var store = store
         let canScan = !store.openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !store.openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let recentDrafts = activeSnap?.openlabsDrafts ?? []
         return VStack(alignment: .leading, spacing: 8) {
             Text("New OpenLabs Draft").font(.subheadline.weight(.semibold))
             TextField("Study or hypothesis title…", text: $store.openLabsDraftTitle)
@@ -270,40 +332,58 @@ struct BioWorkspaceView: View {
                 Button("Check Draft") { Task { await store.stageOpenLabsDraft() } }
                     .buttonStyle(.cloakProminent).controlSize(.small)
                     .disabled(!canScan || store.isBusy)
-                ScienceUI.wrappedNote("Checks for secrets and private terms on this Mac before opening OpenLabs in your browser.")
+                ScienceUI.wrappedNote(
+                    canScan && store.stagedOpenLabsDraft == nil
+                        ? "Draft edited — click Check Draft to run an on-device privacy check before saving."
+                        : "Checks for secrets and private terms on this Mac before opening OpenLabs in your browser."
+                )
             }
-            if let draft = store.stagedOpenLabsDraft ?? activeSnap?.openlabsDrafts?.first {
-                AppleSettingsGroup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text(verbatim: draft.title).font(.callout.weight(.medium)).lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text(draft.readyForReview ? "Ready" : "Held back")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(draft.readyForReview ? Color.green : Color.red)
-                        }
-                        Text("Fingerprint verified locally")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .help("SHA-256: \(draft.frozenSha256)")
-                        TMFlowLayout(spacing: 10) {
-                            Button("Save for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
-                                .buttonStyle(.cloakPush).controlSize(.small)
-                                .disabled(!draft.readyForReview || store.isBusy)
-                            if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
-                                AppleBlueLink(title: "Copy & Open OpenLabs", external: true) {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(draft.disclosure?.exactPreview ?? draft.body, forType: .string)
-                                    store.noticeText = "Copied OpenLabs draft to clipboard."
-                                    onExternalURL(url)
-                                }
-                            }
-                        }
-                    }
-                    .padding(12)
-                }
+            if let draft = store.stagedOpenLabsDraft {
+                openLabsCheckedDraftCard(draft, headingPrefix: nil)
+            } else if let latest = recentDrafts.first {
+                openLabsCheckedDraftCard(latest, headingPrefix: "Last Checked Draft")
             }
         }
         .bioCard(pad: 14, radius: 10, fill: 0.035)
+    }
+
+    private func openLabsCheckedDraftCard(_ draft: OpenLabsPostDraftDTO, headingPrefix: String?) -> some View {
+        let cleanTitle = ScienceUI.singleLine(draft.title, "Untitled Draft")
+        return AppleSettingsGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                if let headingPrefix {
+                    Text(verbatim: headingPrefix)
+                        .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                    Text(verbatim: cleanTitle)
+                        .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(cleanTitle)
+                } trailing: {
+                    Text(draft.readyForReview ? "Ready" : "Held back")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(draft.readyForReview ? Color.green : Color.red)
+                }
+                Text(draft.readyForReview
+                     ? "Privacy check passed locally"
+                     : "Held back — remove flagged secrets or private terms and click Check Draft again.")
+                    .font(.caption).foregroundStyle(draft.readyForReview ? .secondary : Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("SHA-256: \(draft.frozenSha256)")
+                TMFlowLayout(spacing: 10) {
+                    Button("Save for Review") { Task { await store.proposeOpenLabsDraft(draft) } }
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                        .disabled(!draft.readyForReview || store.isBusy)
+                    if draft.readyForReview, let url = URL(string: draft.browserUrl), url.scheme == "https" {
+                        AppleBlueLink(title: "Copy & Open OpenLabs", external: true) {
+                            Clipboard.copy(draft.disclosure?.exactPreview ?? draft.body)
+                            store.noticeText = "Copied OpenLabs draft to clipboard."
+                            onExternalURL(url)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
     }
 
     private var identitiesAndOpsDisclosure: some View {
@@ -332,35 +412,50 @@ struct BioWorkspaceView: View {
             if showGovernanceDrawer {
                 Divider()
                 VStack(alignment: .leading, spacing: 0) {
-                    AppleSettingsRow(
-                        "Local Science Runtime",
-                        subtitle: store.envChecks.map { "\($0.name) (\($0.ready ? "Ready" : "Not installed"))" }.joined(separator: " · ")
-                    ) {
-                        HStack(spacing: 8) {
+                    let envSubtitle = store.envChecks.map { "\($0.name) (\($0.ready ? "Ready" : "Setup"))" }.joined(separator: " · ")
+                    let marimoReady = store.envChecks.first(where: { $0.name == "marimo" })?.ready == true
+                    AppleSettingsRow("Local Science Runtime", subtitle: envSubtitle) {
+                        TMFlowLayout(spacing: 8) {
                             Text(verbatim: "\(readyCount)/\(store.envChecks.count) ready")
                                 .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            if !marimoReady {
+                                AppleBlueLink(title: "Install in Notebooks") {
+                                    AppDelegate.current?.showLocalWorkspace(page: .notebooks, returnTo: ScienceUI.bioReturnLink)
+                                }
+                                .font(.caption)
+                            }
                             Button(copiedRuntimeSetup ? "Copied" : "Copy Setup") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(setupCmd, forType: .string)
+                                Clipboard.copy(setupCmd)
                                 copiedRuntimeSetup = true
                             }
                             .buttonStyle(.cloakPush).controlSize(.small)
                             .help(setupCmd)
                         }
                     }
+                    .help(envSubtitle)
                     Divider().padding(.leading, 14)
                     ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
                         if idx > 0 { Divider().padding(.leading, 14) }
                         let identLabel = ScienceUI.singleLine(ident.label, ident.kind)
-                        let hintText = ScienceUI.nonEmpty(ident.configuredHint ?? "", ident.configured ? "Saved locally" : "Not configured")
+                        let defaultHint = ident.configured
+                            ? "Saved locally"
+                            : "Optional — not needed for offline work"
+                        let baseHint = ScienceUI.singleLine(ident.configuredHint ?? "", defaultHint)
+                        let purpose = identityPurposeText(ident.kind, configured: ident.configured)
+                        let subtitle = ScienceUI.joinedNonEmpty([baseHint, purpose])
                         AppleSettingsRow(
                             identLabel,
-                            subtitle: hintText
+                            subtitle: subtitle
                         ) {
-                            HStack(spacing: 8) {
-                                Text(ident.configured ? "Set" : "Not set")
+                            TMFlowLayout(spacing: 8) {
+                                Text(ident.configured ? "Set" : (ident.kind == "cloakWallet" ? "Wallet" : "Optional"))
                                     .font(.callout).foregroundStyle(.secondary)
-                                if ident.configurableInGui == true {
+                                if ident.kind == "cloakWallet" {
+                                    AppleBlueLink(title: "Open Wallet") {
+                                        AppDelegate.current?.showCloudAndFunds(returnTo: ScienceUI.bioReturnLink)
+                                    }
+                                    .font(.caption)
+                                } else if ident.configurableInGui == true {
                                     Button(ident.configured ? "Edit…" : "Set…") {
                                         identitySecretInput = ""
                                         editingIdentity = ident
@@ -385,32 +480,7 @@ struct BioWorkspaceView: View {
                     } else {
                         ForEach(Array(ops.prefix(opsLimit).enumerated()), id: \.element.id) { idx, op in
                             if idx > 0 { Divider().padding(.leading, 14) }
-                            let phase = ScienceUI.opPhaseStatus(op.phase)
-                            AppleSettingsRow(
-                                ScienceUI.singleLine(op.summary, op.opId),
-                                subtitle: ScienceUI.nonEmpty(op.exactEffect, "Fingerprint \(op.payloadSha256.prefix(12))…")
-                            ) {
-                                HStack(spacing: 8) {
-                                    Text(verbatim: phase.title)
-                                        .font(.caption)
-                                        .foregroundStyle(op.phase == "prepared" ? Color.orange : .secondary)
-                                    if op.phase == "prepared" {
-                                        Button("Approve") { Task { await store.approveOperation(op) } }
-                                            .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                                            .disabled(store.isBusy)
-                                    }
-                                    if op.phase == "reconciling" || op.phase == "challengeRequested" {
-                                        Button("Mark Failed") { Task { await store.reconcileOperation(op, remoteCompleted: false) } }
-                                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                            .disabled(store.isBusy)
-                                    }
-                                    if op.phase == "prepared" || op.phase == "approved" || op.phase == "reconciling" || op.phase == "challengeRequested" {
-                                        Button("Cancel") { Task { await store.cancelOperation(opID: op.opId) } }
-                                            .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
-                                            .disabled(store.isBusy)
-                                    }
-                                }
-                            }
+                            operationSettingsRow(op)
                         }
                         if ops.count > opsLimit {
                             BioPagedFooter(total: ops.count, limit: $opsLimit, step: 20, noun: "actions")
@@ -435,6 +505,17 @@ struct BioWorkspaceView: View {
             ),
             settings: settings
         )
+    }
+
+    private func identityPurposeText(_ kind: String, configured: Bool) -> String {
+        switch kind {
+        case "cloakUser": "Approves local lab changes with Touch ID"
+        case "bioServiceIdentity": configured ? "Ready for BIOS/OpenLabs sync" : "Needed only for live BIOS sync"
+        case "moleculeApiCredential": configured ? "Ready for Molecule owner sync" : "Needed only for remote Molecule Lab sync"
+        case "moleculeAgentContributor": configured ? "Attributes agent lab drafts" : "Optional attribution for connected agents"
+        case "cloakWallet": "Managed in Cloud & Funds when paid x402 or Launchpad writes open"
+        default: ""
+        }
     }
 
     private func identityCredentialSheet(_ ident: ScienceIdentityStatusDTO) -> some View {

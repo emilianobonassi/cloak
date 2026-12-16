@@ -152,15 +152,18 @@ struct PqaiEthereumView: View {
         let hegota = PqFramesHegotaManifest.pinned
         let daisugi = PqFramesDaisugiManifest.pinned
         Section {
-            Picker("Active Devnet-0", selection: Binding(
-                get: { session.selectedDevnet },
-                set: { session.selectDevnet($0) }
-            )) {
+            AdaptiveSegmentedPicker(
+                title: "Active Devnet-0",
+                selection: Binding(
+                    get: { session.selectedDevnet },
+                    set: { session.selectDevnet($0) }
+                ),
+                labelsHidden: false
+            ) {
                 ForEach(PqaiEthereumSession.SelectedDevnet.allCases) { devnet in
                     Text(devnet.rawValue).tag(devnet)
                 }
             }
-            .pickerStyle(.segmented)
             .accessibilityLabel("Select PQAI Ethereum Devnet-0 manifest")
 
             if session.selectedDevnet == .hegota {

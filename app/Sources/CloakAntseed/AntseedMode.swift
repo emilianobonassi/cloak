@@ -33,6 +33,25 @@ public final class AntseedMode {
         public var releaseWorkLease: @MainActor @Sendable (UInt64) -> Void
 
         var colonyDirectories: [URL] = []
+        public var colonyCrypto: any ColonyCryptoClient = LiveColonyCryptoClient()
+        public var colonyTransport: any ColonyPoolTransport = URLSessionColonyTransport()
+        public var colonyInference: any ColonyLocalInferenceClient = LoopbackColonyInferenceClient()
+        public var colonyKeyLoader: (@Sendable (Bool) throws -> ColonyWorkerKeys)?
+        public var colonyChainFactory: (@Sendable ([URL]) -> ColonyChainClient)?
+        public var policySnapshot: @MainActor @Sendable () async -> (epoch: UInt64, postureHash: String) = {
+            (1, "sha256:" + String(repeating: "0", count: 64))
+        }
+        public var detectExternalColony: @MainActor @Sendable () -> ColonyExternalAppStatus = {
+            ColonyExternalAppStatus()
+        }
+        public var detectNetworkConflicts: @Sendable () -> ColonyNetworkConflictStatus = {
+            ColonyNetworkConflictStatus()
+        }
+        public var sampleHostConditions: @Sendable (UInt64) -> AntseedHostConditions = { _ in
+            AntseedHostConditions()
+        }
+        public var colonyProbeTimeout: Duration = .seconds(15)
+        public var agentRuntimeDirectory: URL? = nil
 
         public init(
             find: @escaping @Sendable () async throws(AntseedFailure) -> Antseed.Lookup,
@@ -72,9 +91,11 @@ public final class AntseedMode {
             localModels: @escaping @Sendable () async -> [AntseedLocalModel], openURL: @escaping @MainActor @Sendable (URL) -> Void,
             loadProcesses: @escaping @MainActor @Sendable () -> [String: AntseedProcess], saveProcesses: @escaping @MainActor @Sendable ([String: AntseedProcess]) -> Void,
             acquireWorkLease: @escaping @MainActor @Sendable (UInt64) async -> Result<UInt64, WorkLeaseFailure> = { _ in .success(0) },
-            releaseWorkLease: @escaping @MainActor @Sendable (UInt64) -> Void = { _ in }
+            releaseWorkLease: @escaping @MainActor @Sendable (UInt64) -> Void = { _ in },
+            policySnapshot: (@MainActor @Sendable () async -> (epoch: UInt64, postureHash: String))? = nil,
+            agentRuntimeDirectory: URL? = nil
         ) -> Parts {
-            Parts(
+            var built = Parts(
                 find: { () async throws(AntseedFailure) in try await Antseed.find(searchDirectories: searchDirectories) },
                 run: { tool, args, limit throws(AntseedFailure) in try await Antseed.run(tool, args, timeout: limit) },
                 perform: { await Antseed.perform($0, $1) },
@@ -89,6 +110,12 @@ public final class AntseedMode {
                 openURL: openURL, loadProcesses: loadProcesses, saveProcesses: saveProcesses,
                 acquireWorkLease: acquireWorkLease, releaseWorkLease: releaseWorkLease,
                 colonyDirectories: searchDirectories)
+            if let policySnapshot { built.policySnapshot = policySnapshot }
+            built.agentRuntimeDirectory = agentRuntimeDirectory
+            built.detectExternalColony = { ColonyEnvironmentDiagnostics.detectExternalColony() }
+            built.detectNetworkConflicts = { ColonyEnvironmentDiagnostics.detectNetworkConflicts() }
+            built.sampleHostConditions = { AntseedLiveHostMonitor.sample(requiredMemoryBytes: $0) }
+            return built
         }
     }
 
@@ -134,12 +161,24 @@ public final class AntseedMode {
     @ObservationIgnored private var antsRequest: UUID?; @ObservationIgnored private var antsTask: Task<Void, Never>?
     @ObservationIgnored private var question: Task<Void, Never>?; @ObservationIgnored private var questionID: UUID?
     @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var sellerLaunch: Task<Void, Never>?
+    @ObservationIgnored private var sellerWorkLeaseId: UInt64?
+    @ObservationIgnored private var sellerConsecutiveMisses = 0
+    public private(set) var sellerWorkLeaseBytes: UInt64?
 
     public let colony: ColonyWorker
 
     public init(parts: Parts, colonyDefaults: UserDefaults? = nil) {
         self.parts = parts
-        colony = ColonyWorker(parts: parts, defaults: colonyDefaults)
+        colony = ColonyWorker(
+            parts: parts,
+            defaults: colonyDefaults,
+            crypto: parts.colonyCrypto,
+            transport: parts.colonyTransport,
+            inference: parts.colonyInference,
+            keyLoader: parts.colonyKeyLoader,
+            chainFactory: parts.colonyChainFactory
+        )
         adopt()
         if !procs.isEmpty, !parts.allowsCloud() || !parts.allowsServing() {
             Task { await enforce(allowsCloud: parts.allowsCloud(), allowsServing: parts.allowsServing()) }
@@ -164,7 +203,10 @@ public final class AntseedMode {
     public var restoredSeller: Bool { servingActive && startedAt[.seller] == nil }
     public var canUseWallet: Bool { address != nil && parts.allowsCloud() }
     public func state(of role: Role) -> Run { self[role] }
-    public func stop(_ role: Role) async { await halt(role) }
+    public func stop(_ role: Role) async {
+        if role == .seller { _ = await stopSellerAndConfirm() }
+        else { await halt(role) }
+    }
     private var tool: Antseed.Tool? { if case .ready(let tool) = setup { tool } else { nil } }
     private var address: String? { if case .ready(let address) = wallet { address } else { nil } }
     private static let blocked = "Your privacy mode keeps Cloak off the Antseed network."
@@ -185,8 +227,10 @@ public final class AntseedMode {
     public func reapIfNeeded() { colony.reap(); reap() }
 
     func tick() async {
+        defer { syncAgentRuntimeHealth() }
         colony.reap()
         reap()
+        if isDue("env", every: .seconds(15)) { colony.refreshEnvironmentDiagnostics() }
         if dashboard == .starting, overdue(.dashboard) {
             dashboard = .failed(AntseedFailure("Dashboard did not open", detail: "Stop it and open it again."))
         }
@@ -240,7 +284,11 @@ public final class AntseedMode {
             procs[role] = nil
             startedAt[role] = nil
             if role == .buyer { clearBuyer() }
-            if role == .seller { sellerStatus = nil; sellerPaymentsOff = false }
+            if role == .seller {
+                sellerStatus = nil
+                sellerPaymentsOff = false
+                releaseSellerWorkLeaseIfHeld()
+            }
             save()
         }
     }
@@ -317,9 +365,19 @@ public final class AntseedMode {
         let status = try? await read(["seller", "status", "--json"], as: AntseedSellerStatus.self)
         guard !Task.isCancelled, seller != .stopping, child == procs[.seller], wallet == owner, parts.allowsServing() else { return }
         sellerStatus = status
-        if status?.health?.running == true { seller = child != nil ? .on : .outside }
-        else if seller == .outside { seller = .off }
-        else if (seller == .on && (status == nil || status?.health?.running == false)) || (seller == .starting && overdue(.seller)) {
+        if status?.health?.running == true {
+            sellerConsecutiveMisses = 0
+            seller = child != nil ? .on : .outside
+        } else if seller == .outside {
+            sellerConsecutiveMisses = 0
+            seller = .off
+        } else if seller == .on && (status == nil || status?.health?.running == false) {
+            let dead = child.map { !parts.isAlive($0) } ?? true
+            sellerConsecutiveMisses += 1
+            if dead || sellerConsecutiveMisses >= 2 {
+                seller = .failed(AntseedFailure("Seller not responding", detail: "Stop the seller and check its log."))
+            }
+        } else if seller == .starting && overdue(.seller) {
             seller = .failed(AntseedFailure("Seller not responding", detail: "Stop the seller and check its log."))
         }
     }
@@ -358,6 +416,7 @@ public final class AntseedMode {
                     marketFailure = AntseedFailure("Antscan could not confirm current offers")
                 } else {
                     market = response; marketFailure = nil; marketNeedsTor = false; marketFetchedAt = .now
+                    syncAgentMarketCache(response)
                 }
             } catch {
                 if !Task.isCancelled, marketRequest == request, parts.allowsCloud() {
@@ -373,13 +432,74 @@ public final class AntseedMode {
     public func startBuyer() { if parts.allowsCloud() { start(.buyer, ["buyer", "start"]) } }
 
     public func startSeller(paymentsOff: Bool) {
-        if parts.allowsServing(), start(.seller, ["seller", "start"], env: paymentsOff ? ["ANTSEED_ENABLE_SETTLEMENT": "false"] : [:]) { sellerPaymentsOff = paymentsOff }
+        guard parts.allowsServing(), tool != nil, procs[.seller] == nil, seller != .outside, sellerLaunch == nil else { return }
+        if colony.active {
+            seller = .failed(AntseedFailure(
+                "Colony is active",
+                detail: "Stop Antseed Colony before starting the direct P2P Seller so both do not compete for unified memory."
+            ))
+            return
+        }
+        sellerConsecutiveMisses = 0
+        let serviceNames = sellerConfig?.providers?["local-llm"]?.services?.keys.joined(separator: " ") ?? ""
+        let modelNames = localModels.map(\.model).joined(separator: " ")
+        let requiredBytes = ColonyMemorySizing.estimatedLeaseBytes(
+            service: serviceNames,
+            pin: "",
+            modelName: modelNames
+        )
+        seller = .starting
+        sellerLaunch = Task {
+            defer { sellerLaunch = nil }
+            switch await parts.acquireWorkLease(requiredBytes) {
+            case .success(let leaseId):
+                guard !Task.isCancelled, parts.allowsServing(), procs[.seller] == nil, seller != .outside else {
+                    parts.releaseWorkLease(leaseId)
+                    if seller == .starting { seller = .off }
+                    return
+                }
+                sellerWorkLeaseId = leaseId
+                sellerWorkLeaseBytes = requiredBytes
+                if start(.seller, ["seller", "start"], env: paymentsOff ? ["ANTSEED_ENABLE_SETTLEMENT": "false"] : [:]) {
+                    sellerPaymentsOff = paymentsOff
+                } else {
+                    releaseSellerWorkLeaseIfHeld(expectedLeaseId: leaseId)
+                    if seller == .starting { seller = .off }
+                }
+            case .failure(let denial):
+                if !Task.isCancelled {
+                    seller = .failed(AntseedFailure("Cannot start seller", detail: denial.message))
+                }
+            }
+        }
+    }
+
+    private func releaseSellerWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
+        guard let leaseId = sellerWorkLeaseId else { return }
+        if let expectedLeaseId, expectedLeaseId != leaseId { return }
+        sellerWorkLeaseId = nil
+        sellerWorkLeaseBytes = nil
+        parts.releaseWorkLease(leaseId)
+    }
+
+    public func stopSellerAndConfirm(expectedLeaseId: UInt64? = nil) async -> Bool {
+        if let expectedLeaseId, sellerWorkLeaseId != expectedLeaseId {
+            return true
+        }
+        sellerConsecutiveMisses = 0
+        sellerLaunch?.cancel()
+        await sellerLaunch?.value
+        await halt(.seller)
+        if let p = procs[.seller], parts.isAlive(p) { return false }
+        releaseSellerWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
+        syncAgentRuntimeHealth()
+        return true
     }
 
     public func openDashboard() { if parts.allowsCloud() { start(.dashboard, ["ants", "--no-open"]) } }
 
     public func stopBuyer() async { await halt(.buyer) }
-    public func stopSeller() async { await halt(.seller) }
+    public func stopSeller() async { _ = await stopSellerAndConfirm() }
 
     public func enforce(allowsCloud: Bool, allowsServing: Bool) async {
         if !allowsCloud {
@@ -389,12 +509,15 @@ public final class AntseedMode {
             antsTask?.cancel(); antsTask = nil; antsRequest = nil; loadingAnts = false
             clearBuyer()
         }
-        if !allowsServing { cancelSellerUpdate() }
+        if !allowsServing {
+            cancelSellerUpdate()
+            sellerLaunch?.cancel()
+        }
         await withDiscardingTaskGroup { group in
             if !allowsCloud || !allowsServing {
                 group.addTask { await self.colony.stop(reason: "Privacy mode changed. Choose All modes to share again.") }
             }
-            if !allowsServing { group.addTask { await self.halt(.seller) } }
+            if !allowsServing { group.addTask { _ = await self.stopSellerAndConfirm() } }
             if !allowsCloud { group.addTask { await self.halt(.buyer) }; group.addTask { await self.halt(.dashboard) } }
         }
     }
@@ -404,11 +527,13 @@ public final class AntseedMode {
         cancelMarketRefresh()
         cancelQuestion()
         cancelSellerUpdate()
+        sellerLaunch?.cancel()
         balanceTask?.cancel(); balanceTask = nil; balanceRequest = nil
         antsTask?.cancel(); antsTask = nil; antsRequest = nil; loadingAnts = false
         await withDiscardingTaskGroup { group in
             group.addTask { await self.colony.stop() }
-            for role in Role.allCases { group.addTask { await self.halt(role) } }
+            group.addTask { _ = await self.stopSellerAndConfirm() }
+            for role in Role.allCases where role != .seller { group.addTask { await self.halt(role) } }
         }
     }
 
@@ -623,9 +748,60 @@ public final class AntseedMode {
 
     public func press(_ action: AntseedAction, title: String, reason: String, id: UUID = UUID()) async {
         guard let tool, action.valid, canUseWallet else { return }
+        guard !activity.contains(where: { $0.id == id }) else { return }
         let owner = wallet
-        if action.movesValue, !(await parts.authorize(reason)) { return }
-        guard !Task.isCancelled, parts.allowsCloud(), self.tool == tool, owner == wallet else { return }
+        var approvedBinding: ApprovalBindingV3?
+        let actionStage = AntseedApprovalPreflight.stage(for: action)
+        let actionDestination = Self.bindingDestination(for: action)
+        let actionArgs = Self.bindingArguments(for: action, wallet: owner)
+        if action.movesValue {
+            let livePolicy = await parts.policySnapshot()
+            approvedBinding = AntseedApprovalPreflight.makeBinding(
+                opId: "antseed.value_action",
+                stage: actionStage,
+                destination: actionDestination,
+                arguments: actionArgs,
+                policyEpoch: livePolicy.epoch,
+                postureHash: livePolicy.postureHash
+            )
+            guard await parts.authorize(reason) else { return }
+        }
+        guard !Task.isCancelled else { return }
+        if !parts.allowsCloud() || self.tool != tool || owner != wallet {
+            let reason = !parts.allowsCloud()
+                ? "Security posture changed during owner authorization. Choose All modes and retry."
+                : "Antseed setup or wallet changed during owner authorization. Review and retry."
+            activity.insert(
+                Entry(
+                    id: id, action: action, title: title, startedAt: .now, owner: owner,
+                    state: .failed, lines: [reason], transactions: []
+                ),
+                at: 0
+            )
+            trimActivity()
+            return
+        }
+        if let binding = approvedBinding {
+            let postPolicy = await parts.policySnapshot()
+            if let drift = AntseedApprovalPreflight.revalidateBeforeExecution(
+                binding,
+                expectedStage: actionStage,
+                liveDestination: actionDestination,
+                liveArguments: Self.bindingArguments(for: action, wallet: wallet),
+                livePolicyEpoch: postPolicy.epoch,
+                livePostureHash: postPolicy.postureHash
+            ) {
+                activity.insert(
+                    Entry(
+                        id: id, action: action, title: title, startedAt: .now, owner: owner,
+                        state: .failed, lines: [drift], transactions: []
+                    ),
+                    at: 0
+                )
+                trimActivity()
+                return
+            }
+        }
         activity.insert(Entry(id: id, action: action, title: title, startedAt: .now, owner: owner, state: .running, lines: [], transactions: []), at: 0)
         trimActivity()
         let result = await parts.perform(tool, action)
@@ -637,6 +813,22 @@ public final class AntseedMode {
         guard !Task.isCancelled, parts.allowsCloud(), address != nil else { return }
         await refreshBalance()
         if action.arguments.first == "ants", parts.allowsCloud(), address != nil { await refreshAnts() }
+    }
+
+    private static func bindingDestination(for action: AntseedAction) -> String {
+        switch action {
+        case .authorizeSelf, .buyerWithdraw: "antseed://buyer-deposits"
+        case .sellerRegister: "antseed://seller-registry"
+        case .stake, .extend, .maxLock, .claimRewards, .withdraw, .withdrawPreview: "antseed://ants-staking"
+        }
+    }
+
+    private static func bindingArguments(for action: AntseedAction, wallet: Wallet) -> [String: String] {
+        let addr: String = if case .ready(let a) = wallet { a.lowercased() } else { "" }
+        return [
+            "args": action.arguments.joined(separator: " "),
+            "wallet": addr,
+        ]
     }
 
     private func trimActivity() {
@@ -687,6 +879,68 @@ public final class AntseedMode {
 
     private func tail(_ role: Role) -> String { (log[role] ?? []).suffix(12).joined(separator: "\n") }
     private func save() { parts.saveProcesses(Dictionary(uniqueKeysWithValues: procs.map { ($0.key.rawValue, $0.value) })) }
+
+    /// Syncs strict Plane-A (zero financial fields) operational health to `<support>/antseed/runtime-health.json`
+    /// so Rust `cloak_antseed_health` and connected coding agents see live readiness and action-graph blockers.
+    public func syncAgentRuntimeHealth() {
+        guard let root = parts.agentRuntimeDirectory else { return }
+        let version: String? = if case .ready(let t) = setup { t.version } else { nil }
+        let chosenColonyModel = localModels.first { $0.id == colony.plan.modelID }
+        var payload: [String: Any] = [
+            "toolInstalled": version != nil,
+            "nativeColonyReady": colony.installed,
+            "buyerState": AntseedOperationalHealthDTO.runLabel(buyer),
+            "sellerState": AntseedOperationalHealthDTO.runLabel(seller),
+            "colonyPhase": AntseedOperationalHealthDTO.colonyLabel(colony.phase),
+            "availableModelIds": models.map(\.id),
+            "localModelCount": localModels.count,
+            "colonyPlanReady": colony.plan.problem(model: chosenColonyModel) == nil,
+            "externalColonyRunning": colony.externalColony.isRunning,
+            "colonyFreeLimitNeeded": colony.poolIsFreePool && colony.plan.freePerHour == 0,
+            "servingYieldState": "inactive",
+            "activeDeviceReservation": false,
+            "lastObservedAt": ISO8601DateFormatter().string(from: .now),
+        ]
+        if let version { payload["toolVersion"] = version }
+        if let peers = buyerStatus?.peerCount { payload["peerCount"] = peers }
+        writeOwnerOnlyJSON(payload, to: root.appending(path: "antseed/runtime-health.json"))
+    }
+
+    private func syncAgentMarketCache(_ snapshot: AntseedMarket) {
+        guard let root = parts.agentRuntimeDirectory else { return }
+        let offers: [[String: Any]] = snapshot.offerings.prefix(250).map { offer in
+            [
+                "id": offer.id,
+                "service": offer.service,
+                "displayName": offer.serviceDisplayName ?? offer.service,
+                "sellerName": offer.sellerName,
+                "provider": offer.provider,
+                "route": offer.route,
+                "inputUsdPerMillion": offer.inputUsdPerMillion,
+                "outputUsdPerMillion": offer.outputUsdPerMillion,
+                "isFree": offer.isFree,
+                "spareCapacity": offer.maxConcurrency > 0 && offer.currentLoad >= 0 && offer.currentLoad < offer.maxConcurrency,
+                "categories": offer.categories,
+                "protocols": offer.protocols,
+            ]
+        }
+        let payload: [String: Any] = [
+            "updatedAt": snapshot.updatedAt,
+            "status": snapshot.status,
+            "offers": offers,
+        ]
+        writeOwnerOnlyJSON(payload, to: root.appending(path: "antseed/market-cache.json"))
+    }
+
+    private func writeOwnerOnlyJSON(_ object: [String: Any], to url: URL) {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        try? data.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
 
     private subscript(role: Role) -> Run {
         get { switch role { case .buyer: buyer; case .seller: seller; case .dashboard: dashboard } }

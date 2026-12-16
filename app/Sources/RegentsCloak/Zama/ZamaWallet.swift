@@ -283,21 +283,7 @@ enum ZamaAmountFormatter {
     }
 
     static func parseDecimalToAtomic(_ input: String, decimals: UInt8) -> String? {
-        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count <= 2 else { return nil }
-        let wholeRaw = String(parts[0])
-        let fracRaw = parts.count == 2 ? String(parts[1]) : ""
-        guard (!wholeRaw.isEmpty || !fracRaw.isEmpty),
-              wholeRaw.allSatisfy({ $0.isASCII && $0.isNumber }),
-              fracRaw.allSatisfy({ $0.isASCII && $0.isNumber }),
-              fracRaw.count <= Int(decimals) else {
-            return nil
-        }
-        let fracPadded = fracRaw + String(repeating: "0", count: Int(decimals) - fracRaw.count)
-        let combined = ((wholeRaw.isEmpty ? "0" : wholeRaw) + fracPadded).drop(while: { $0 == "0" })
-        return combined.isEmpty ? nil : String(combined)
+        AztecAmountFormatter.parseDecimalToAtomic(input, decimals: Int(decimals))
     }
 }
 
@@ -828,20 +814,26 @@ final class ZamaWallet {
         idleMonitor.touchActivity()
     }
 
-    func prepareMakeConfidential(asset: ZamaCuratedAssetDTO, amountAtomic: String) async {
-        struct WrapP: Encodable, Sendable {
-            let network: String
-            let underlyingToken: String
-            let wrapperAddress: String
-            let recipient: String
-            let amountAtomic: String
-            let wrapperVerificationStatus: String
-        }
-        struct DigestR: Decodable, Sendable { let preparedTxDigest: String }
+    private struct DigestR: Decodable, Sendable { let preparedTxDigest: String }
+    private struct EmptyR: Decodable, Sendable {}
+
+    private func runVerifiedAssetEngineOp(
+        for asset: ZamaCuratedAssetDTO,
+        _ work: (UUID, String, ZamaVerifiedWrapperDTO, ZamaWalletEngine, [String: String]) async throws -> Void
+    ) async {
         await runBusy { opID in
             try ensureLiveAllowed()
             let (holder, verified) = try verifiedAssetContext(for: asset)
             let eng = try await startEngine()
+            try await work(opID, holder, verified, eng, pinnedEndpoints())
+        }
+    }
+
+    func prepareMakeConfidential(asset: ZamaCuratedAssetDTO, amountAtomic: String) async {
+        struct WrapP: Encodable, Sendable {
+            let network, underlyingToken, wrapperAddress, recipient, amountAtomic, wrapperVerificationStatus: String
+        }
+        await runVerifiedAssetEngineOp(for: asset) { opID, holder, verified, eng, _ in
             let reply: DigestR = try await eng.call(
                 "prepare_wrap",
                 params: WrapP(
@@ -878,12 +870,7 @@ final class ZamaWallet {
         maxFeeWei: String,
         sourceProposalId: String? = nil
     ) async {
-        struct DigestR: Decodable, Sendable { let preparedTxDigest: String }
-        await runBusy { opID in
-            try ensureLiveAllowed()
-            let (holder, verified) = try verifiedAssetContext(for: asset)
-            let eng = try await startEngine()
-            let eps = pinnedEndpoints()
+        await runVerifiedAssetEngineOp(for: asset) { opID, holder, verified, eng, eps in
             let reply: DigestR = try await eng.call(
                 "prepare_confidential_transfer",
                 params: WorkerTransferP(
@@ -918,15 +905,9 @@ final class ZamaWallet {
 
     func prepareConvertToPublic(asset: ZamaCuratedAssetDTO, amountAtomic: String) async {
         struct UnwrapR: Decodable, Sendable {
-            let unwrapRequestId: String
-            let burntAmountHandle: String
-            let preparedTxDigest: String
+            let unwrapRequestId, burntAmountHandle, preparedTxDigest: String
         }
-        await runBusy { opID in
-            try ensureLiveAllowed()
-            let (holder, verified) = try verifiedAssetContext(for: asset)
-            let eng = try await startEngine()
-            let eps = pinnedEndpoints()
+        await runVerifiedAssetEngineOp(for: asset) { opID, holder, verified, eng, eps in
             let reply: UnwrapR = try await eng.call(
                 "prepare_unwrap",
                 params: WorkerTransferP(
@@ -1127,12 +1108,11 @@ final class ZamaWallet {
     }
 
     func reconcileInterruptedOperations() async {
-        struct MarkP: Encodable, Sendable { let dataDir: String }
         struct MarkR: Decodable, Sendable { let markedCount: Int }
         await runBusy { _ in
             let reply: MarkR = try await CloakFFI.invokeDetached(
                 "zama.mark_interrupted_reconcile",
-                params: MarkP(dataDir: Launch.layout.support.path)
+                params: CloakFFIDataDirParams(dataDir: Launch.layout.support.path)
             )
             await refreshStatus()
             lastAttentionNotice = reply.markedCount == 0
@@ -1150,15 +1130,10 @@ final class ZamaWallet {
         expiresAtUnix: Int64? = nil
     ) async {
         struct GrantP: Encodable, Sendable {
-            let dataDir: String
-            let action: String
-            let network: String
-            let wrapperAddress: String?
-            let label: String?
-            let grantId: String?
+            let dataDir, action, network: String
+            let wrapperAddress, label, grantId: String?
             let expiresAtUnix: Int64?
         }
-        struct EmptyR: Decodable, Sendable {}
         await runBusy { opID in
             try await OwnerAuth.authenticateForSigning(
                 reason: "update local Zama agent balance disclosure grant",

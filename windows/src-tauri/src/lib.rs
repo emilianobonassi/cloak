@@ -60,7 +60,7 @@ macro_rules! rt_cmds {
     (emit $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$app:ident, $rt:ident| $b:expr;)*) => { $(tauri_emit_cmd!($n($($a: $t),*) -> $r, |$app, $rt| $b);)* };
 }
 
-mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
+mod agent; mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
@@ -265,6 +265,7 @@ pub struct CloakRuntime {
     active_tripwire_reply: Mutex<Option<(String, oneshot::Sender<TripwireDecision>)>>,
     tripwire_gate: tokio::sync::Mutex<()>,
     workspace_runs: recipes::WorkspaceRuns, agent_tasks: agent_tasks::AgentTasks, guest_tor: agent_tasks::GuestTor,
+    pub(crate) project_agent: Arc<cloak_agent_client::AgentService>,
     chat_turns: Mutex<HashMap<Uuid, (DoorRoute, watch::Sender<bool>)>>, chat_identities: Mutex<HashMap<String, (DoorRoute, String, Instant)>>,
     downloads: Mutex<HashMap<String, Option<oneshot::Sender<DownloadStop>>>>, model_stop: Mutex<Option<ModelStopDto>>,
     quick_bar_refusal: Mutex<Option<String>>, update_found: Mutex<Option<String>>, trust_state: trust_proofs::TrustState,
@@ -366,7 +367,8 @@ fn build_custom_override_model_dto(ov: &UserModelOverride, path: &Path, pinned: 
     let filename = path.file_name().map_or_else(|| format!("{}.gguf", ov.id), |n| n.to_string_lossy().into_owned());
     GgufModelStatusDto {
         id: ov.id.clone(), name: ov.display_name.clone().or_else(|| meta.and_then(|m| m.name)).unwrap_or_else(|| ov.id.clone()),
-        role: "specialist".into(), quant: "Custom GGUF".into(), repo: "local/models.user.toml".into(), filename, download_gb,
+        role: "specialist".into(), catalog_category: "everydayAgentic".into(), engine: "llama.cpp".into(), external_runtime_note: None,
+        quant: "Custom GGUF".into(), repo: "local/models.user.toml".into(), filename, download_gb,
         working_memory_gb, needs_memory_gb: (working_memory_gb + 6.0).ceil() as u64, tested_context: format!("{}k", (ctx / 1024).max(1)),
         capabilities: vec!["Custom override".into()], has_vision_mmproj: gguf_capabilities.iter().any(|c| c == "vision"),
         recommended: false, installed, downloaded_bytes: if installed { total_bytes } else { 0 }, total_bytes, has_partials: false,
@@ -527,6 +529,7 @@ impl CloakRuntime {
             managed_llama: Arc::new(ManagedLlamaRuntime::new()), tor_manager, helper, zkapi_client: Default::default(), door: Mutex::new(DoorStateDto::Closed),
             door_server: Default::default(), door_nudge: Default::default(), persisted_apps: Mutex::new(loaded_apps), tool_app_links: Default::default(),
             ui_activity: Default::default(), active_tripwire: Default::default(), active_tripwire_reply: Default::default(), tripwire_gate: Default::default(), workspace_runs: Default::default(), agent_tasks: Default::default(),
+            project_agent: agent::new_agent_service(cloak_agent_client::locate_agent_worker_binary()),
             guest_tor: Default::default(), chat_turns: Default::default(), chat_identities: Default::default(), downloads: Default::default(),
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
@@ -746,7 +749,7 @@ impl CloakRuntime {
         let cfg = self.door_state.config();
         let (profile, sw) = (cfg.effective_security_profile(), &cfg.firewall_snapshot);
         let ok = |r: DoorRoute| profile.allows_route(r) && match r {
-            DoorRoute::Local => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
+            DoorRoute::Local | DoorRoute::Antseed => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
             DoorRoute::Pearl => !cfg.pearl_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
@@ -825,7 +828,10 @@ impl CloakRuntime {
             prime_tor: cfg.prime_tor, prime_team_id: cfg.prime_team_id, prime_show_gateway_models: cfg.prime_show_gateway_models,
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
-            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
+            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled,
+            offline_session_enforced: cfg.offline_session_enforced,
+            paranoid_mode_enabled: cfg.paranoid_mode_enabled,
+            orbio_tor: cfg.orbio_tor,
             pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cloak_core::load_pearl_state(&self.data_dir).profile.store_prompts {
                 cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
                 cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
@@ -1103,7 +1109,7 @@ impl CloakRuntime {
         let detected = LocalToolDetector::detect_installed(&self.home_dir, &base_url, &openai_base_url, None, true).into_iter().find(|t| t.id == spec.id)
             .unwrap_or_else(|| DetectedCodingTool { id: spec.id.into(), name: spec.name.into(), path: spec.binaries.first().copied().unwrap_or(spec.id).into(), wired: false, wsl: false });
         let one_time_api_key = generate_app_api_key();
-        let record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
+        let mut record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
         let prime_profile = (spec.id == "prime-agent").then(|| self.current_prime_model_profile(&self.door_state.config()));
@@ -1112,6 +1118,9 @@ impl CloakRuntime {
         let linked = self.tool_app_links.lock().ok().and_then(|m| m.get(spec.id).copied());
         let old_ids: Vec<Uuid> = {
             let mut g = lock_state(&self.persisted_apps)?;
+            if let Some(prev) = g.iter().find(|r| Some(r.id) == linked || r.name == spec.name) {
+                record.policy = prev.policy.clone();
+            }
             let mut old: Vec<Uuid> = g.iter().filter(|r| r.name == spec.name || Some(r.id) == linked).map(|r| r.id).collect();
             for a in self.door_state.list_apps() { if a.name == spec.name && !old.contains(&a.id) { old.push(a.id); } }
             let mut next = g.clone();
@@ -1169,24 +1178,59 @@ impl CloakRuntime {
     pub fn wire_hermes_privacy_internal(&self, options: cloak_core::HermesWireOptions) -> Result<cloak_core::HermesWireOutcome, AppError> {
         let port = self.door_port();
         let (base_url, openai_base_url, mcp_url) = (format!("http://127.0.0.1:{port}"), format!("http://127.0.0.1:{port}/v1"), format!("http://127.0.0.1:{port}/v1/context/mcp"));
-        let existing_key = cloak_core::wired_hermes_api_key(&self.home_dir).filter(|k| self.door_state.list_apps().iter().any(|a| a.name == "Hermes") && !k.is_empty());
+        let existing_key = cloak_core::wired_hermes_api_key_for_profile(options.profile_name.as_deref(), &self.home_dir)
+            .or_else(|| cloak_core::wired_hermes_api_key(&self.home_dir))
+            .filter(|k| {
+                !k.is_empty()
+                    && self
+                        .persisted_apps
+                        .lock()
+                        .ok()
+                        .is_some_and(|apps| apps.iter().any(|r| r.name == "Hermes" && r.matches_key(k)))
+            });
         let api_key = match existing_key {
             Some(k) => k,
             None => {
+                let prev_policy = self
+                    .persisted_apps
+                    .lock()
+                    .ok()
+                    .and_then(|apps| apps.iter().find(|r| r.name == "Hermes").map(|r| r.policy.clone()));
                 let _ = self.remove_apps_matching_tool("hermes", "Hermes")?;
                 let created = self.create_connected_app_internal("Hermes".into())?;
-                if let Ok(id) = Uuid::parse_str(&created.app.id) && let Ok(mut links) = self.tool_app_links.lock() { links.insert("hermes".into(), id); }
+                if let Ok(id) = Uuid::parse_str(&created.app.id) {
+                    if let Some(policy) = prev_policy {
+                        let _ = self.update_app_policy(id, |p| *p = policy);
+                    }
+                    if let Ok(mut links) = self.tool_app_links.lock() {
+                        links.insert("hermes".into(), id);
+                    }
+                }
                 created.one_time_api_key
             }
         };
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
-        cloak_core::wire_hermes(&options, &base_url, &openai_base_url, &mcp_url, &api_key, &self.home_dir, Some(&self.backups_dir()), cloak_core::TargetShell::current(), active_spec.as_ref())
-            .map_err(logged("apps", AppError::AgentWire))
+        let out = cloak_core::wire_hermes(
+            &options,
+            &base_url,
+            &openai_base_url,
+            &mcp_url,
+            &api_key,
+            &self.home_dir,
+            Some(&self.backups_dir()),
+            cloak_core::TargetShell::current(),
+            active_spec.as_ref(),
+        )
+        .map_err(logged("apps", AppError::AgentWire))?;
+        self.emit_apps_changed();
+        Ok(out)
     }
     pub fn unwire_hermes_privacy_internal(&self, profile_name: Option<String>) -> Result<bool, AppError> {
         let restored = cloak_core::unwire_hermes(profile_name.as_deref(), &self.home_dir, Some(&self.backups_dir())).map_err(logged("apps", AppError::AgentWire))?;
-        let removed = self.remove_apps_matching_tool("hermes", "Hermes")?;
+        let still_wired_elsewhere = cloak_core::wired_hermes_api_key(&self.home_dir).is_some();
+        let removed = if still_wired_elsewhere { false } else { self.remove_apps_matching_tool("hermes", "Hermes")? };
+        self.emit_apps_changed();
         Ok(restored || removed)
     }
     pub fn audit_hermes_cloud_migration_internal(&self, profile_name: Option<String>) -> cloak_core::HermesCloudAuditReport {
@@ -1297,7 +1341,11 @@ impl CloakRuntime {
         Ok(dto)
     }
 
-    pub fn preflight_chain_bridge_prompt(&self, req: &BridgeExecuteRequestDto) -> Result<String, AppError> {
+    fn validate_cached_bridge_quote(
+        &self,
+        req: &BridgeExecuteRequestDto,
+        consume: bool,
+    ) -> Result<(CachedBridgeQuote, CloakConfig, WalletKind, u64), AppError> {
         let cfg = self.door_state.config();
         funds::ensure_wallet_terms(&cfg)?;
         if cfg.offline_session_enforced {
@@ -1309,13 +1357,18 @@ impl CloakRuntime {
         if !is_valid_relay_request_id(trimmed_id) {
             return Err(AppError::InvalidInput(BAD_QUOTE_WORDS.into()));
         }
-        let cached = lock_state(&self.cached_bridge_quotes)?
-            .get(trimmed_id)
-            .filter(|q| q.cached_at.elapsed() < BRIDGE_QUOTE_TTL)
-            .cloned()
-            .ok_or_else(|| {
-                AppError::Bridge("This quote expired or was already used. Get a new quote.".into())
-            })?;
+        let cached = {
+            let mut cache = lock_state(&self.cached_bridge_quotes)?;
+            if consume {
+                cache.remove(trimmed_id)
+            } else {
+                cache.get(trimmed_id).cloned()
+            }
+        }
+        .filter(|q| q.cached_at.elapsed() < BRIDGE_QUOTE_TTL)
+        .ok_or_else(|| {
+            AppError::Bridge("This quote expired or was already used. Get a new quote.".into())
+        })?;
         if cached.origin != req.quote.origin || cached.destination != req.quote.destination {
             return Err(AppError::Bridge(
                 "The networks changed after this quote. Get a new quote.".into(),
@@ -1355,7 +1408,7 @@ impl CloakRuntime {
                     .into(),
             )
         })?;
-        let _amount_micros = cached
+        let amount_micros = cached
             .amount_micros
             .or_else(|| cached.origin.parse_stablecoin_micros(&req.quote.amount_text))
             .ok_or_else(|| {
@@ -1364,6 +1417,11 @@ impl CloakRuntime {
         if let Some(err) = lock_state(&self.bridge_journal)?.corruption_error() {
             return Err(AppError::Storage(err.into()));
         }
+        Ok((cached, cfg, origin_kind, amount_micros))
+    }
+
+    pub fn preflight_chain_bridge_prompt(&self, req: &BridgeExecuteRequestDto) -> Result<String, AppError> {
+        let (cached, _, origin_kind, _) = self.validate_cached_bridge_quote(req, false)?;
         if lock_state(&self.credentials)?.wallet_private_key_for_kind(origin_kind).is_none() {
             return Err(missing_bridge_wallet(cached.origin));
         }
@@ -1378,24 +1436,9 @@ impl CloakRuntime {
     }
 
     pub async fn execute_chain_bridge_internal(&self, req: BridgeExecuteRequestDto) -> Result<BridgeTransferRecordDto, AppError> {
-        let trimmed_id = req.request_id.trim();
-        if !is_valid_relay_request_id(trimmed_id) { return Err(AppError::InvalidInput(BAD_QUOTE_WORDS.into())); }
-        let cached = lock_state(&self.cached_bridge_quotes)?.remove(trimmed_id)
-            .filter(|q| q.cached_at.elapsed() < BRIDGE_QUOTE_TTL)
-            .ok_or_else(|| AppError::Bridge("This quote expired or was already used. Get a new quote.".into()))?;
-        if cached.origin != req.quote.origin || cached.destination != req.quote.destination { return Err(AppError::Bridge("The networks changed after this quote. Get a new quote.".into())); }
-        if req.quote.custom_recipient.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some_and(|c| !c.eq_ignore_ascii_case(&cached.recipient)) { return Err(AppError::Bridge("The recipient changed after this quote. Get a new quote.".into())); }
-        if let Some(req_micros) = req.quote.origin.parse_stablecoin_micros(&req.quote.amount_text) && cached.amount_micros.is_some_and(|cm| cm != req_micros) {
-            return Err(AppError::Bridge("The amount changed after this quote. Get a new quote.".into()));
-        }
-        let cfg = self.door_state.config();
+        let (cached, cfg, origin_kind, amount_micros) =
+            self.validate_cached_bridge_quote(&req, true)?;
         let profile = cfg.security_profile();
-        funds::ensure_wallet_terms(&cfg)?;
-        if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("Cross-rail bridging is disabled while Offline Session is enabled.".into())); }
-        CrossRailBridgePolicy::validate(profile, &cfg.spend_policy, cached.origin, cached.destination, &cached.recipient, &cached.quote).map_err(|v| AppError::SecurityProfileBlocked(v.to_string()))?;
-        let origin_kind = wallet_kind_for_asset(cached.origin).ok_or_else(|| AppError::Bridge("Bridging from ETH isn't available on Windows yet. Choose another network to send from.".into()))?;
-        let amount_micros = cached.amount_micros.or_else(|| cached.origin.parse_stablecoin_micros(&req.quote.amount_text)).ok_or_else(|| AppError::InvalidInput("Bridge amount must be a positive stablecoin value.".into()))?;
-        if let Some(err) = lock_state(&self.bridge_journal)?.corruption_error() { return Err(AppError::Storage(err.into())); }
         let _tempo_lock = if cached.origin == BridgeAsset::TempoUsdce { Some(self.tempo_gate.lock().await) } else { None };
         let key = Zeroizing::new(lock_state(&self.credentials)?.wallet_private_key_for_kind(origin_kind).map(str::to_string).ok_or_else(|| missing_bridge_wallet(cached.origin))?);
         let make_bridge_record = |origin_tx_hash: Option<String>, status: String, now: chrono::DateTime<Utc>| BridgeTransferRecord {
@@ -1618,9 +1661,14 @@ fn missing_bridge_wallet(a: BridgeAsset) -> AppError { AppError::Bridge(format!(
 fn format_key_fingerprint(sha256_hex: &str) -> String { format!("cloak-•••{}", sha256_hex.chars().take(6).collect::<String>()) }
 
 fn enforce_core_profile_invariants(cfg: &mut CloakConfig) {
-    let profile = cfg.security_profile();
+    cfg.enforce_paranoid_locks();
+    let profile = cfg.effective_security_profile();
     if profile.enforces_tor_and_cover() { cfg.firewall_snapshot.token_tor = true; cfg.firewall_snapshot.cover = true; cfg.firewall_snapshot.boundless_attribution = false; }
-    if profile.enforces_prompt_rewriting() && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off { cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Automatic; }
+    if profile.enforces_prompt_rewriting()
+        && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off
+    {
+        cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review;
+    }
     if !profile.allows_boundless_attribution() { cfg.firewall_snapshot.boundless_attribution = false; }
     if !profile.allows_route(cfg.default_route) { cfg.default_route = DoorRoute::Local; }
 }
@@ -1693,9 +1741,90 @@ fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntim
     runtime.regents_account.clear_pending();
 }
 
+fn teardown_if_cloud_restricted(app: &AppHandle, runtime: &CloakRuntime, cfg: &CloakConfig) {
+    if !cfg.effective_security_profile().allows_cloud_integrations() || cfg.offline_session_enforced
+    {
+        teardown_restricted_cloud_integrations(app, runtime);
+    }
+}
+
+async fn teardown_offline_or_local(
+    app: &AppHandle,
+    runtime: &Arc<CloakRuntime>,
+    cancel_imports: bool,
+) -> AppStateSnapshot {
+    runtime.stop_cloud_chat_turns(false);
+    shutdown_near_helper();
+    if let Some(c) = app.try_state::<Arc<Control>>() {
+        c.force_local_only().await;
+        return runtime.snapshot();
+    }
+    if cancel_imports {
+        if let Some(i) = app.try_state::<websites::ActiveImport>() {
+            i.cancel_all();
+        }
+        if let Some(o) = app.try_state::<offline_data::OfflineData>() {
+            o.cancel_all();
+        }
+        teardown_restricted_cloud_integrations(app, runtime);
+    }
+    let rt = Arc::clone(runtime);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = rt.stop_zkapi_vm_internal();
+        let _ = rt.stop_tor_daemon_internal();
+    })
+    .await;
+    runtime.invalidate_sender_client().await;
+    stop_all_wallet_sessions(app).await;
+    runtime.door_nudge.notify_one();
+    let snap = emit_snapshot(app, runtime);
+    let _ = app.emit(EVENT_TOR_CHANGED, ());
+    snap
+}
+
+#[tauri::command]
+async fn set_paranoid_mode(
+    enabled: bool,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+    cover_ctrl: State<'_, Arc<Mutex<cloak_core::CoverSessionController>>>,
+) -> Result<AppStateSnapshot, AppError> {
+    let prev = runtime.door_state.config();
+    let updated = runtime.door_state.update_config(|c| {
+        c.set_paranoid_mode(enabled);
+        enforce_core_profile_invariants(c);
+    });
+    if !updated.effective_security_profile().allows_near() {
+        runtime.trust_state.clear_checks();
+    }
+    runtime.save_config_and_sync(&updated)?;
+    sync_model_share_policy(&runtime.data_dir, &updated).await;
+    teardown_if_cloud_restricted(&app, &runtime, &updated);
+    if enabled && let Ok(mut guard) = cover_ctrl.lock() {
+        guard.resume_protected_session();
+    }
+    if updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor {
+        runtime.invalidate_sender_client().await;
+    }
+    stop_all_wallet_sessions(&app).await;
+    let snap = emit_snapshot(&app, &runtime);
+    if updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor
+        || updated.effective_security_profile() != prev.effective_security_profile()
+    {
+        let _ = app.emit(EVENT_TOR_CHANGED, ());
+    }
+    Ok(snap)
+}
+
 #[tauri::command]
 async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
-    let prev_tor = runtime.door_state.config().firewall_snapshot.token_tor;
+    let prev = runtime.door_state.config();
+    if prev.paranoid_mode_enabled && profile != SecurityProfile::AnonCloud {
+        return Err(AppError::SecurityProfileBlocked(
+            "Connections are locked to Anonymous Cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first.".into(),
+        ));
+    }
+    let prev_tor = prev.firewall_snapshot.token_tor;
     let updated = runtime.door_state.update_config(|c| { c.set_security_profile(profile); enforce_core_profile_invariants(c); });
     if !updated.security_profile().allows_near() {
         runtime.trust_state.clear_checks();
@@ -1704,21 +1833,9 @@ async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime:
     }
     runtime.save_config_and_sync(&updated)?;
     sync_model_share_policy(&runtime.data_dir, &updated).await;
-    if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
-        teardown_restricted_cloud_integrations(&app, &runtime);
-    }
+    teardown_if_cloud_restricted(&app, &runtime, &updated);
     if !updated.security_profile().allows_any_cloud() {
-        runtime.stop_cloud_chat_turns(false);
-        shutdown_near_helper();
-        if let Some(c) = app.try_state::<Arc<Control>>() { c.force_local_only().await; return Ok(runtime.snapshot()); }
-        let rt = Arc::clone(&runtime);
-        let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_tor_daemon_internal(); let _ = rt.stop_zkapi_vm_internal(); }).await;
-        runtime.invalidate_sender_client().await;
-        stop_all_wallet_sessions(&app).await;
-        runtime.door_nudge.notify_one();
-        let snap = emit_snapshot(&app, &runtime);
-        let _ = app.emit(EVENT_TOR_CHANGED, ());
-        return Ok(snap);
+        return Ok(teardown_offline_or_local(&app, &runtime, false).await);
     }
     if updated.firewall_snapshot.token_tor != prev_tor { runtime.invalidate_sender_client().await; }
     stop_all_wallet_sessions(&app).await;
@@ -1730,19 +1847,13 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
     let updated = runtime.door_state.update_config(|c| { c.apply_firewall_preset(preset); enforce_core_profile_invariants(c); });
     runtime.save_config_and_sync(&updated)?;
     let tor_changed = updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor;
+    let profile_changed = updated.security_profile() != prev.security_profile();
     if tor_changed { runtime.invalidate_sender_client().await; }
-    if updated.security_profile() != prev.security_profile() {
-        let _ = cloak_model_share::runtime::global_share_runtime()
-            .sync_policy(&runtime.data_dir, updated.security_profile(), updated.offline_session_enforced)
-            .await;
+    if profile_changed {
+        sync_model_share_policy(&runtime.data_dir, &updated).await;
     }
-    if updated.security_profile() != prev.security_profile() || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
-        if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
-            teardown_restricted_cloud_integrations(&app, &runtime);
-        }
-        if updated.security_profile() != prev.security_profile() {
-            sync_model_share_policy(&runtime.data_dir, &updated).await;
-        }
+    if profile_changed || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
+        teardown_if_cloud_restricted(&app, &runtime, &updated);
         stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
     }
@@ -1753,7 +1864,15 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
 #[tauri::command]
 async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev = runtime.door_state.config();
-    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (prev.firewall_snapshot.token_tor, patch.token_tor.is_some(), prev.security_profile(), patch.neural_pii);
+    if let Err(msg) = prev.validate_firewall_patch(&patch) {
+        return Err(AppError::SecurityProfileBlocked(msg.into()));
+    }
+    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (
+        prev.firewall_snapshot.token_tor,
+        patch.token_tor.is_some(),
+        prev.effective_security_profile(),
+        patch.neural_pii,
+    );
     for (blocked, msg) in [
         (patch.rewrite_mode == Some(FirewallRewriteMode::Off) && profile.enforces_prompt_rewriting(), "Rewrite wording stays on under zkAPI only."),
         (patch.token_tor == Some(false) && profile.enforces_tor_and_cover(), "Tor for Boundless & Venice stays on under zkAPI only."),
@@ -1775,12 +1894,17 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
 tauri_rt_cmd!(get_neural_pii_status() -> NeuralPiiStatusSnapshot, |rt| Ok(rt.neural_pii.snapshot()));
 tauri_emit_cmd!(download_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
     require_clearnet_session(&rt.door_state.config(), "Smart masking model download")?;
-    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
-    rt.neural_pii.download_and_load().await.map_err(AppError::Model)
+    let snap = rt.neural_pii.download_and_load().await.map_err(AppError::Model)?;
+    if matches!(snap.status, cloak_core::NeuralPiiStatus::Ready) {
+        update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
+    }
+    Ok(snap)
 });
-tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |_app, rt| {
-    rt.update_and_save_cfg(|cfg| cfg.neural_pii = false)?;
-    let _ = rt.neural_pii.remove_model();
+tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
+    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = false)?;
+    if let cloak_core::NeuralPiiStatus::Failed { message } = rt.neural_pii.remove_model() {
+        return Err(AppError::Model(message));
+    }
     Ok(rt.neural_pii.snapshot())
 });
 tauri_emit_cmd!(update_spend_policy(patch: SpendPolicyPatch) -> AppStateSnapshot, |_app, rt| {
@@ -1828,6 +1952,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if patch.clear_surplus_uncertain_payment == Some(true) { cfg.surplus_uncertain_payment = None; }
         if let Some(p) = patch.surplus_provider_pin { cfg.surplus_provider_pin = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
         if let Some(t) = patch.prime_team_id { cfg.prime_team_id = t.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+        enforce_core_profile_invariants(cfg);
     })?;
     if let Some(via_tor) = pearl_tor_patch {
         crate::pearl::sync_pearl_tor_setting(&runtime.data_dir, via_tor)?;
@@ -1841,25 +1966,11 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             let voice = Arc::clone(&runtime.supertonic_voice);
             tauri::async_runtime::spawn(async move { let _ = voice.pause_download_async().await; });
             runtime.trust_state.clear_checks();
-            runtime.stop_cloud_chat_turns(false);
-            shutdown_near_helper();
             if !was_offline {
-                if let Some(c) = app.try_state::<Arc<Control>>() {
-                    c.force_local_only().await;
-                    snap = runtime.snapshot();
-                } else {
-                    if let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
-                    if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
-                    teardown_restricted_cloud_integrations(&app, &runtime);
-                    let rt = Arc::clone(&runtime);
-                    let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_zkapi_vm_internal(); let _ = rt.stop_tor_daemon_internal(); }).await;
-                    runtime.invalidate_sender_client().await;
-                    stop_all_wallet_sessions(&app).await;
-                    runtime.door_nudge.notify_one();
-                    snap = emit_snapshot(&app, &runtime);
-                    let _ = app.emit(EVENT_TOR_CHANGED, ());
-                }
+                snap = teardown_offline_or_local(&app, &runtime, true).await;
             } else {
+                runtime.stop_cloud_chat_turns(false);
+                shutdown_near_helper();
                 teardown_restricted_cloud_integrations(&app, &runtime);
                 runtime.invalidate_sender_client().await;
                 stop_all_wallet_sessions(&app).await;
@@ -2069,16 +2180,35 @@ rt_cmds! { async
         if cfg.door_paused || app_uuid.is_some_and(|id| rt.door_state.list_apps().iter().any(|a| a.id == id && a.policy.is_paused)) {
             return Ok(DoorConnectionCheck { ok: false, status_code: 503, latency_ms: 0, model_count: 0, summary: "Paused · requests blocked".into() });
         }
-        let wired_key = if let Some(tid) = tool_id.filter(|s| !s.trim().is_empty()) {
+        let tool_id_clean = tool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let wired_key = if let Some(tid) = tool_id_clean.clone() {
             let home = rt.home_dir.clone();
-            tokio::task::spawn_blocking(move || AgentAutoWirer::wired_api_key(&tid, &home)).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                if tid == "hermes" { cloak_core::wired_hermes_api_key(&home) } else { AgentAutoWirer::wired_api_key(&tid, &home) }
+            }).await.ok().flatten()
         } else { None };
+        if tool_id_clean.is_some() && wired_key.is_none() {
+            return Ok(DoorConnectionCheck {
+                ok: false,
+                status_code: 401,
+                latency_ms: 0,
+                model_count: 0,
+                summary: "Key missing in tool config · click Reconnect".into(),
+            });
+        }
         let live = verify_door_connection(port, wired_key.as_deref()).await;
         if !live.ok { return Ok(live); }
         let fw = &cfg.firewall_snapshot;
         let shield = if fw.block_secrets && fw.mask_entities { "Firewall on" } else if fw.block_secrets { "Secrets blocked" } else { "Firewall custom" };
         let models = if live.model_count > 0 { format!(" · {} models", live.model_count) } else { String::new() };
-        Ok(DoorConnectionCheck { ok: true, status_code: live.status_code, latency_ms: live.latency_ms, model_count: live.model_count, summary: format!("Working · {}ms{models} · {shield}", live.latency_ms) })
+        let label = if wired_key.is_some() { "Working" } else { "Reachable (key stored in app)" };
+        Ok(DoorConnectionCheck {
+            ok: true,
+            status_code: live.status_code,
+            latency_ms: live.latency_ms,
+            model_count: live.model_count,
+            summary: format!("{label} · {}ms{models} · {shield}", live.latency_ms),
+        })
     };
 }
 
@@ -2189,7 +2319,15 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
     let sent = SentRequestDto {
         turn_id: request.turn_id.to_string(), sent_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         route: request.route, model: request.model.clone(), destination: request.route.destination_host().into(),
-        via_tor: match request.route { DoorRoute::Near => fw.near_tor, DoorRoute::Zkapi => true, DoorRoute::PrimeInference => cfg.prime_tor, DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor, DoorRoute::Pearl => cfg.pearl_tor, _ => fw.token_tor },
+        via_tor: match request.route {
+            DoorRoute::Local | DoorRoute::Antseed => false,
+            DoorRoute::Near => fw.near_tor,
+            DoorRoute::Zkapi => true,
+            DoorRoute::PrimeInference => cfg.prime_tor,
+            DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor,
+            DoorRoute::Pearl => cfg.pearl_tor,
+            _ => fw.token_tor,
+        },
         message: protected_prompt(&protected.data).ok_or_else(unreadable_message)?,
         rewritten_locally: matches!(request.wording, TurnWording::Reworded { .. }),
         masked_count: protected.masked_count as u32, masked_kinds: masked_kinds(&redaction_map),
@@ -2267,6 +2405,9 @@ async fn resolve_compat_route_auth(
     cfg: &CloakConfig,
     route: DoorRoute,
 ) -> Result<(bool, Option<String>), AppError> {
+    if route == DoorRoute::Antseed {
+        return Ok((false, Some(String::new())));
+    }
     let via_tor = match route {
         DoorRoute::PrimeInference => cfg.prime_tor,
         DoorRoute::OrbioGateway => cfg.orbio_tor,
@@ -2607,7 +2748,17 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
             }
         }
-        route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+        route
+        @ (DoorRoute::PrimeInference
+        | DoorRoute::OpenRouter
+        | DoorRoute::Engy
+        | DoorRoute::DeepInfra
+        | DoorRoute::AkashMl
+        | DoorRoute::Malibu
+        | DoorRoute::Antseed
+        | DoorRoute::Chutes
+        | DoorRoute::OrbioGateway
+        | DoorRoute::Pearl) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -2617,7 +2768,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
                 Err(err) => return Err(err),
             };
-            let mut base = vec![transport_chip(via_tor)];
+            let mut base = vec![if route == DoorRoute::Antseed { "Local P2P buyer (127.0.0.1:8377)" } else { transport_chip(via_tor) }];
             if route == DoorRoute::Chutes { base.push("Standard HTTPS (not client-encrypted)"); }
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
@@ -2626,6 +2777,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 base.push(cfg.pearl_residency.label());
                 base.push(cloak_core::load_pearl_state(&rt.data_dir).profile.store_prompts.honesty_label());
             }
+            if route == DoorRoute::Antseed { base.push("P2P peer sees plaintext · Base USDC buyer deposit"); }
             let g = ctx.chips(&base);
             match key {
                 None if lock_state(&rt.credentials)?.is_locked() => ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked"),
@@ -2640,7 +2792,11 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                     } else {
                         None
                     };
-                    match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
+                    match if route == DoorRoute::Antseed {
+                        cloak_door::CompatTransport::direct().map_err(|e| AppError::Runtime(e.message))
+                    } else {
+                        compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await
+                    } {
                         Err(_) => {
                             crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
                             ctx.not_sent(&format!("{} couldn't start on this PC. Restart Cloak, then try again.", route.display_name()), g, &format!("{} couldn't start", route.display_name()))
@@ -2814,6 +2970,7 @@ fn record_cloud_usage_receipt(rt: &CloakRuntime, turn_id: &str, route: DoorRoute
         DoorRoute::DeepInfra => (FK::AccountCredit, CS::Unknown, nz, "DeepInfra"),
         DoorRoute::AkashMl => (FK::AccountCredit, CS::Unknown, nz, "AkashML"),
         DoorRoute::Malibu => (FK::AccountCredit, CS::Unknown, nz, "Malibu"),
+        DoorRoute::Antseed => (FK::WalletPayment, CS::Unknown, nz, "Antseed P2P (Base USDC)"),
         DoorRoute::Chutes => (FK::AccountCredit, CS::Unknown, nz, "Chutes (SN64)"),
         DoorRoute::OrbioIncognito => (FK::AccountCredit, CS::Unknown, nz, "Orbio Incognito (Attested)"),
         DoorRoute::OrbioGateway => (FK::AccountCredit, CS::Unknown, nz, "Orbio Gateway"),
@@ -3369,10 +3526,25 @@ rt_cmds! { async
                     .map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model", "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), "name": m.name })).collect();
                 Ok(serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap_or_default())
             }
-            route @ (DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl) => {
+            route
+            @ (DoorRoute::PrimeInference
+            | DoorRoute::OpenRouter
+            | DoorRoute::Engy
+            | DoorRoute::DeepInfra
+            | DoorRoute::AkashMl
+            | DoorRoute::Malibu
+            | DoorRoute::Antseed
+            | DoorRoute::Chutes
+            | DoorRoute::OrbioGateway
+            | DoorRoute::Pearl) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
-                let tr = compat_transport(rt, via_tor, fresh_64_hex_identity()).await?;
+                let tr = if route == DoorRoute::Antseed {
+                    cloak_door::CompatTransport::direct()
+                        .map_err(|e| AppError::Runtime(e.message))?
+                } else {
+                    compat_transport(rt, via_tor, fresh_64_hex_identity()).await?
+                };
                 cloak_door::compat_list_models(route, &CloudRouteSettings::from_config(&cfg), api_key.as_deref(), tr).await
             }
             DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => Ok(cloak_door::providers::opengradient_models_openai_json()),
@@ -3789,6 +3961,78 @@ pub(crate) async fn run_arkhai_action_with_app(
     Ok(out)
 }
 #[tauri::command]
+async fn paranoid_action(
+    action: String,
+    params: Value,
+    runtime: State<'_, Arc<CloakRuntime>>,
+    cover_ctrl: State<'_, Arc<Mutex<cloak_core::CoverSessionController>>>,
+) -> Result<Value, AppError> {
+    let payload = if action == "status" || action == "paranoid.status" {
+        let cfg = runtime.door_state.config();
+        let eff_profile = cfg.effective_security_profile();
+        let tor_ready = runtime.tor_manager.status().state == cloak_core::TorState::Bootstrapped;
+        let cover_state = cover_ctrl
+            .lock()
+            .map(|g| g.state)
+            .unwrap_or(cloak_core::CoverLiveState::Off);
+        let models_dir = default_models_dir(&runtime.data_dir);
+        let installed_local = scan_installed_models(&models_dir, None)
+            .ok()
+            .is_some_and(|models| models.iter().any(|m| m.installed));
+        let local_ready =
+            runtime.managed_llama.status().running || cfg.local_server_url.is_some() || installed_local;
+        let spend_snap = runtime.door_state.spend_snapshot();
+        let budget_enforceable = cfg.spend_policy.enabled && spend_snap.corruption.is_none();
+        let rem = budget_enforceable
+            .then(|| spend_snap.remaining_today_micro_usd(cfg.spend_policy.daily_limit_micro_usd));
+        serde_json::to_value(cloak_core::ParanoidReadinessInput {
+            paranoid_enabled: cfg.paranoid_mode_enabled,
+            security_profile: eff_profile,
+            offline_session_enforced: cfg.offline_session_enforced,
+            platform: cloak_core::PlatformKind::current(),
+            local_model_ready: local_ready,
+            installed_model_label: (!cfg.default_model.trim().is_empty())
+                .then(|| cfg.default_model.clone()),
+            host_ram_gb: cloak_core::detect_system_memory_gib().unwrap_or(16),
+            remote_route: params
+                .get("remoteRoute")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(cloak_core::DoorRoute::Zkapi),
+            tor_ready,
+            cover_required: cfg.paranoid_mode_enabled || eff_profile.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
+            cover_state,
+            zkapi_ready: runtime.current_zkapi_client().is_some(),
+            rewriter_ready: installed_local,
+            budget_enforceable,
+            remaining_budget_micro_usd: rem,
+            pending_question_review: params
+                .get("pendingQuestionReview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            caller_requested_remote: false,
+        })
+        .map_err(|e| AppError::Runtime(e.to_string()))?
+    } else if action == "prepare_live_consultation" || action == "paranoid.prepare_live_consultation" {
+        let cfg = runtime.door_state.config();
+        let measured_notes_chars = if cfg.local_use_memory {
+            let (u, m) = local_memory::read_memory_pair(&runtime.data_dir, &cfg);
+            u.trim().chars().count() + m.trim().chars().count()
+        } else {
+            0
+        };
+        let mut enriched = params;
+        if let Some(obj) = enriched.as_object_mut() {
+            obj.insert("localNotesCharCount".into(), Value::from(measured_notes_chars));
+        }
+        enriched
+    } else {
+        params
+    };
+    cloak_core::dispatch_paranoid_action(&action, payload)
+        .map_err(|(_, m)| AppError::InvalidInput(m))
+}
+
+#[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     let dir = runtime.data_dir.clone();
     let mut pre_policy: Option<cloak_core::PolicySnapshot> = None;
@@ -4002,97 +4246,152 @@ async fn show_model_share_install(install_id: String, app: AppHandle, runtime: S
     app.opener().reveal_item_in_dir(&view_dir).map_err(|e| { session_log::note("model", format!("could not show shared bundle {found_id}: {e:?}")); AppError::Model("Cloak couldn't open the bundle's folder. Try again.".into()) })
 }
 
-fn share_control_ctx<'a>(cfg: &CloakConfig, tor_proxy: Option<&'a str>, via_tor: Option<bool>) -> cloak_model_share::openface::ControlPlaneContext<'a> {
+fn share_tor_routed(via_tor: Option<bool>, mirror: Option<&str>) -> bool {
+    via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror)
+}
+
+fn share_control_ctx<'a>(
+    cfg: &CloakConfig,
+    tor_proxy: Option<&'a str>,
+    via_tor: Option<bool>,
+) -> cloak_model_share::openface::ControlPlaneContext<'a> {
     cloak_model_share::openface::ControlPlaneContext {
-        tor_socks_proxy: tor_proxy, via_tor: via_tor.unwrap_or(false),
-        profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced,
+        tor_socks_proxy: tor_proxy,
+        via_tor: via_tor.unwrap_or(false),
+        profile: cfg.security_profile(),
+        offline_session_enforced: cfg.offline_session_enforced,
     }
+}
+
+fn share_json<T: serde::Serialize, E: ToString>(res: Result<T, E>) -> Result<Value, AppError> {
+    platform_io::to_json_value(res.map_err(|e| AppError::Runtime(e.to_string()))?)
 }
 
 rt_cmds! {
     async
     browse_openface_catalog(
-        mirror_url: Option<String>, query: Option<String>, health: Option<String>, limit: Option<u32>, offset: Option<u32>,
+        mirror_url: Option<String>,
+        query: Option<String>,
+        category: Option<String>,
+        health: Option<String>,
+        sort_by: Option<String>,
+        limit: Option<u32>,
+        offset: Option<u32>,
         max_size_bytes: Option<u64>, safe_only: Option<bool>, official_only: Option<bool>, via_tor: Option<bool>, offline_snapshot_only: Option<bool>
     ) -> Value, |rt| {
         let cfg = rt.door_state.config();
         let q = cloak_model_share::openface::OpenFaceBrowseQuery {
-            mirror_url: mirror_url.clone(), query: query.unwrap_or_default(), repo_type: Some("model".into()), health,
-            sort_by: Some("seeders_desc".into()), limit: Some(limit.unwrap_or(25).clamp(1, 50)), offset, max_size_bytes,
+            mirror_url: mirror_url.clone(), query: query.unwrap_or_default(), repo_type: Some("all".into()), category, health,
+            sort_by: sort_by.or_else(|| Some("recommended".into())), limit: Some(limit.unwrap_or(25).clamp(1, 50)), offset, max_size_bytes,
             safe_only: safe_only.unwrap_or(false), official_only: official_only.unwrap_or(false),
         };
         if offline_snapshot_only.unwrap_or(false) {
             let data_dir = rt.data_dir.clone();
-            let res = tokio::task::spawn_blocking(move || cloak_model_share::snapshot::search_local_snapshot(&data_dir, &q))
-                .await?.map_err(|e| AppError::Runtime(e.to_string()))?;
-            return platform_io::to_json_value(res);
+            let res = tokio::task::spawn_blocking(move || cloak_model_share::snapshot::search_local_snapshot(&data_dir, &q)).await?;
+            return share_json(res);
         }
         let tor_proxy = platform_io::tor_socks5h_proxy(rt);
-        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
-        let res = cloak_model_share::openface::fetch_openface_browse_with_options(&q, cfg.security_profile(), cfg.offline_session_enforced, tor_proxy.as_deref(), tor_routed)
-            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let tor_routed = share_tor_routed(via_tor, mirror_url.as_deref());
+        share_json(cloak_model_share::openface::fetch_openface_browse_with_options(
+            &q, cfg.security_profile(), cfg.offline_session_enforced, tor_proxy.as_deref(), tor_routed,
+        ).await)
     };
     sync_openface_snapshot(mirror_url: Option<String>, via_tor: Option<bool>, force_refresh: Option<bool>, offline_only: Option<bool>) -> Value, |rt| {
         let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
-        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
-        let res = cloak_model_share::snapshot::sync_openface_snapshot(&rt.data_dir, mirror_url.as_deref(), force_refresh.unwrap_or(false), offline_only.unwrap_or(false), share_control_ctx(&cfg, tor_proxy.as_deref(), Some(tor_routed)))
-            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), Some(share_tor_routed(via_tor, mirror_url.as_deref())));
+        share_json(cloak_model_share::snapshot::sync_openface_snapshot(
+            &rt.data_dir, mirror_url.as_deref(), force_refresh.unwrap_or(false), offline_only.unwrap_or(false), ctx,
+        ).await)
     };
     find_openface_sha256(sha256: String, include_pirateface: Option<bool>, pirateface_api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
         let cfg = rt.door_state.config();
         let include_pf = include_pirateface.unwrap_or(false);
         let tor_proxy = if include_pf { platform_io::tor_socks5h_proxy(rt) } else { None };
         let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), Some(include_pf && via_tor.unwrap_or(false)));
-        let res = cloak_model_share::pirateface::find_sha256_provenance(&rt.data_dir, &sha256, include_pf, pirateface_api_base.as_deref(), ctx)
-            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let res = cloak_model_share::pirateface::find_sha256_provenance(
+            &rt.data_dir, &sha256, include_pf, pirateface_api_base.as_deref(), ctx,
+        ).await;
+        share_json(res)
     };
     get_pirateface_home(api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
         let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
-        let res = cloak_model_share::pirateface::fetch_pirateface_home(Some(&rt.data_dir), api_base.as_deref(), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
-            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor);
+        share_json(cloak_model_share::pirateface::fetch_pirateface_home(Some(&rt.data_dir), api_base.as_deref(), ctx).await)
     };
     lookup_pirateface_repo(repo_id: String, quant: Option<String>, api_base: Option<String>, via_tor: Option<bool>) -> Value, |rt| {
         let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
-        let res = cloak_model_share::pirateface::lookup_pirateface_repo(Some(&rt.data_dir), api_base.as_deref(), &repo_id, quant.as_deref(), share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor))
-            .await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), via_tor);
+        let res = cloak_model_share::pirateface::lookup_pirateface_repo(
+            Some(&rt.data_dir), api_base.as_deref(), &repo_id, quant.as_deref(), ctx,
+        ).await;
+        share_json(res)
     };
     start_pirateface_download(
         repo_id: String, quant: Option<String>, include_patterns: Option<Vec<String>>, license_hint: Option<String>,
         expected_revision: Option<String>, expected_infohash: Option<String>, expected_manifest_fingerprint: Option<String>,
-        api_base: Option<String>, use_p2p: bool, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool
+        api_base: Option<String>,
+        use_p2p: bool,
+        transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
+        allow_dht: Option<bool>,
+        via_tor: Option<bool>,
+        explicit_p2p_consent: bool
     ) -> Value, |rt| {
         let cfg = rt.door_state.config();
-        let st = cloak_model_share::runtime::global_share_runtime()
-            .start_pirateface_download(cloak_model_share::runtime::PirateFaceDownloadRequest {
-                data_dir: rt.data_dir.clone(), api_base, repo_id, quant, include_patterns: include_patterns.unwrap_or_default(),
-                license_hint, expected_revision, expected_infohash, expected_manifest_fingerprint, use_p2p,
-                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: via_tor.unwrap_or(false),
-                profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
-            }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(st)
+        let req = cloak_model_share::runtime::PirateFaceDownloadRequest {
+            data_dir: rt.data_dir.clone(), api_base, repo_id, quant, include_patterns: include_patterns.unwrap_or_default(),
+            license_hint, expected_revision, expected_infohash, expected_manifest_fingerprint, use_p2p, transport_mode,
+            allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: via_tor.unwrap_or(false),
+            profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
+        };
+        share_json(cloak_model_share::runtime::global_share_runtime().start_pirateface_download(req).await)
     };
-    start_openface_download(selection: cloak_model_share::openface::OpenFaceSelection, include_patterns: Option<Vec<String>>, use_p2p: bool, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool) -> Value, |rt| {
+    start_openface_download(
+        selection: cloak_model_share::openface::OpenFaceSelection,
+        include_patterns: Option<Vec<String>>,
+        use_p2p: bool,
+        transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
+        allow_dht: Option<bool>,
+        via_tor: Option<bool>,
+        explicit_p2p_consent: bool
+    ) -> Value, |rt| {
         let cfg = rt.door_state.config();
-        let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&selection.mirror_url));
-        let st = cloak_model_share::runtime::global_share_runtime()
-            .start_openface_download_with_options(cloak_model_share::runtime::OpenFaceDownloadRequest {
-                data_dir: rt.data_dir.clone(), selection, include_patterns: include_patterns.unwrap_or_default(), use_p2p,
-                allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: tor_routed,
-                profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
-            }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(st)
+        let tor_routed = share_tor_routed(via_tor, Some(&selection.mirror_url));
+        let req = cloak_model_share::runtime::OpenFaceDownloadRequest {
+            data_dir: rt.data_dir.clone(), selection, include_patterns: include_patterns.unwrap_or_default(), use_p2p, transport_mode,
+            allow_dht: allow_dht.unwrap_or(true), tor_socks_proxy: platform_io::tor_socks5h_proxy(rt), via_tor: tor_routed,
+            profile: cfg.security_profile(), offline_session_enforced: cfg.offline_session_enforced, explicit_p2p_consent,
+        };
+        share_json(cloak_model_share::runtime::global_share_runtime().start_openface_download_with_options(req).await)
+    };
+    preview_openface_file(
+        mirror_url: Option<String>, repo_type: Option<String>, repo_id: String, revision: String, subset: Option<String>,
+        path: String, expected_sha256: String, via_tor: Option<bool>
+    ) -> Value, |rt| {
+        let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
+        let req = cloak_model_share::openface::OpenFacePreviewRequest {
+            data_dir: Some(&rt.data_dir),
+            mirror_url: mirror_url.as_deref(),
+            repo_type: repo_type.as_deref().unwrap_or("model"),
+            repo_id: &repo_id,
+            revision: &revision,
+            subset: subset.as_deref().unwrap_or(""),
+            rel_path: &path,
+            expected_sha256: &expected_sha256,
+        };
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), Some(share_tor_routed(via_tor, mirror_url.as_deref())));
+        share_json(cloak_model_share::openface::fetch_verified_file_preview(req, ctx).await)
+    };
+    get_openface_endangered_slim(mirror_url: Option<String>, limit: Option<u32>, via_tor: Option<bool>) -> Value, |rt| {
+        let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
+        let ctx = share_control_ctx(&cfg, tor_proxy.as_deref(), Some(share_tor_routed(via_tor, mirror_url.as_deref())));
+        share_json(cloak_model_share::openface::fetch_openface_endangered_slim(mirror_url.as_deref(), limit, ctx).await)
     };
     start_model_share_seed(install_id: String, upload_cap_bps: Option<u64>, allow_dht: Option<bool>, explicit_seed_consent: bool) -> Value, |rt| {
         let cfg = rt.door_state.config();
-        let st = cloak_model_share::runtime::global_share_runtime()
-            .start_seed_for_install(rt.data_dir.clone(), install_id, upload_cap_bps, allow_dht.unwrap_or(true), cfg.security_profile(), cfg.offline_session_enforced, explicit_seed_consent)
-            .await.map_err(AppError::Runtime)?;
-        platform_io::to_json_value(st)
+        share_json(cloak_model_share::runtime::global_share_runtime().start_seed_for_install(
+            rt.data_dir.clone(), install_id, upload_cap_bps, allow_dht.unwrap_or(true),
+            cfg.security_profile(), cfg.offline_session_enforced, explicit_seed_consent,
+        ).await)
     };
     stop_model_share(id: Option<String>) -> Value, |rt| {
         let stopped = cloak_model_share::runtime::global_share_runtime()
@@ -4105,22 +4404,67 @@ rt_cmds! {
     blocking
     export_model_share_hf_cache(install_id: String, hub_dir: Option<String>, preserve_existing_ref: Option<bool>) -> Value, |rt| {
         let hub = hub_dir.map(PathBuf::from);
-        let res = cloak_model_share::storage_interop::export_install_to_hf_cache(&rt.data_dir, &install_id, hub.as_deref(), preserve_existing_ref.unwrap_or(false))
-            .map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        let preserve = preserve_existing_ref.unwrap_or(false);
+        share_json(cloak_model_share::storage_interop::export_install_to_hf_cache(&rt.data_dir, &install_id, hub.as_deref(), preserve))
     };
     scan_cross_seed_dirs(dirs: Vec<String>, min_anchor_bytes: Option<u64>) -> Value, |rt| {
         let paths: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
-        let res = cloak_model_share::storage_interop::scan_local_dirs_for_cross_seed(&rt.data_dir, &paths, min_anchor_bytes)
-            .map_err(|e| AppError::Runtime(e.to_string()))?;
-        platform_io::to_json_value(res)
+        share_json(cloak_model_share::storage_interop::scan_local_dirs_for_cross_seed(&rt.data_dir, &paths, min_anchor_bytes))
     };
     ingest_cross_seed_match(infohash_v2: String, matched_files: Vec<cloak_model_share::storage_interop::CrossSeedMatchedFile>) -> Value, |rt| {
-        let res = cloak_model_share::runtime::global_share_runtime()
-            .ingest_cross_seed_repo(&rt.data_dir, &infohash_v2, &matched_files)
-            .map_err(|e| AppError::Runtime(e.to_string()))?;
+        share_json(cloak_model_share::runtime::global_share_runtime().ingest_cross_seed_repo(&rt.data_dir, &infohash_v2, &matched_files))
+    };
+    adopt_model_share_for_chat(install_id: String, set_active: Option<bool>) -> Value, |rt| {
+        let ram = cloak_core::detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);
+        let free_disk = cloak_model_share::runtime::available_volume_bytes(&rt.data_dir);
+        let res = cloak_model_share::runtime::adopt_install_for_local_chat(
+            &rt.data_dir,
+            &install_id,
+            ram,
+            free_disk,
+            set_active.unwrap_or(true),
+        )
+            .map_err(AppError::Model)?;
         platform_io::to_json_value(res)
     };
+    set_model_share_seeding_policy(policy: cloak_model_share::runtime::SeedingPolicyConfig) -> Value, |rt| {
+        let saved = cloak_model_share::runtime::save_seeding_policy(&rt.data_dir, policy).map_err(AppError::Storage)?;
+        platform_io::to_json_value(saved)
+    };
+    dedupe_local_model_weights(dirs: Option<Vec<String>>, apply_cow: Option<bool>) -> Value, |rt| {
+        let paths: Vec<PathBuf> = dirs.unwrap_or_default().into_iter().map(PathBuf::from).collect();
+        share_json(cloak_model_share::storage_interop::scan_and_dedupe_local_weights(&rt.data_dir, &paths, apply_cow.unwrap_or(false)))
+    };
+    export_model_share_ollama(install_id: String, model_name: Option<String>, invoke_cli: Option<bool>) -> Value, |rt| {
+        let invoke = invoke_cli.unwrap_or(false);
+        share_json(cloak_model_share::storage_interop::export_install_to_ollama(&rt.data_dir, &install_id, model_name.as_deref(), invoke))
+    };
+    pack_local_dir_for_sharing(source_dir: String, repo_id: String, revision_sha: String, license_spdx: String) -> Value, |rt| {
+        let res = cloak_model_share::runtime::global_share_runtime()
+            .pack_local_dir_for_sharing(&rt.data_dir, Path::new(&source_dir), &repo_id, &revision_sha, &license_spdx);
+        share_json(res)
+    };
+    resolve_swarm_proposal(proposal_id: String, status: String) -> Value, |rt| {
+        let updated = cloak_model_share::mcp::resolve_swarm_proposal(&rt.data_dir, &proposal_id, &status).map_err(AppError::Storage)?;
+        Ok(json!({ "updated": updated }))
+    };
+}
+
+#[tauri::command]
+async fn verify_openface_serverless(
+    payload_json: String,
+    expected_repo_type: Option<String>,
+    expected_repo_id: Option<String>,
+    expected_subset: Option<String>,
+) -> Result<Value, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let expected = expected_repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|id| {
+            (expected_repo_type.as_deref().unwrap_or("model"), id, expected_subset.as_deref().unwrap_or(""))
+        });
+        let verified = cloak_model_share::serverless::verify_serverless_pointer_json(&payload_json, expected)
+            .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+        platform_io::to_json_value(verified)
+    }).await?
 }
 
 #[tauri::command]
@@ -4177,10 +4521,22 @@ async fn open_user_model_overrides(app: AppHandle, runtime: State<'_, Arc<CloakR
     Ok(runtime.user_model_overrides_internal())
 }
 
+pub(crate) fn ensure_provisioning_allowed(
+    rt: &CloakRuntime,
+    label: &str,
+) -> Result<(), AppError> {
+    let cfg = rt.door_state.config();
+    cloak_core::check_provisioning_allowed(
+        cfg.security_profile(),
+        cfg.offline_session_enforced,
+        label,
+    )
+    .map_err(AppError::SecurityProfileBlocked)
+}
+
 #[tauri::command]
 async fn download_gguf_model(model_id: String, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<GgufModelStatusDto, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Model download").map_err(AppError::SecurityProfileBlocked)?;
+    ensure_provisioning_allowed(&runtime, "Model download")?;
     let (spec, dir) = (find_curated_model(model_id.trim(), None).map_err(logged("model", AppError::Model))?, default_models_dir(&runtime.data_dir));
     run_download(&app, &runtime, &spec.id, &spec.display_name, &spec.files, || GgufModelStatusDto::from(&inspect_model_on_disk(&dir, spec.clone())).downloaded_bytes).await?;
     Ok(GgufModelStatusDto::from(&inspect_model_on_disk(&dir, spec)))
@@ -4210,8 +4566,7 @@ async fn install_hf_model_artifact(
     app: AppHandle,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<cloak_core::PinnedArtifactStoreData, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Hugging Face model download").map_err(AppError::SecurityProfileBlocked)?;
+    ensure_provisioning_allowed(&runtime, "Hugging Face model download")?;
     if files.is_empty() { return Err(AppError::InvalidInput("Selected artifact has no verified downloadable file specs.".into())); }
     let outcome = run_download(&app, &runtime, &artifact.artifact_id, &artifact.display_name, &files, || 0).await?;
     finalize_hf_artifact_install(&runtime.data_dir, artifact, &outcome)
@@ -4219,8 +4574,7 @@ async fn install_hf_model_artifact(
 
 #[tauri::command]
 async fn download_unfiltered_adapter(model_id: String, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<UnfilteredAdapterDto, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Unfiltered adapter download").map_err(AppError::SecurityProfileBlocked)?;
+    ensure_provisioning_allowed(&runtime, "Unfiltered adapter download")?;
     let spec = find_curated_model(model_id.trim(), None).map_err(logged("model", AppError::Model))?;
     let adapter = spec.unfiltered_lora.ok_or_else(|| AppError::InvalidInput(format!("{} has no Unfiltered adapter.", spec.display_name)))?;
     let dir = default_models_dir(&runtime.data_dir);
@@ -4376,10 +4730,23 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
     let live_policy = taskmarket_auth::observe_live_policy(rt, &cfg)?;
-    let (profile, tor_port, tor_unix) = (cfg.effective_security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
-    let effective_port = c.config.tor_socks_port.or(tor_port);
-    if c.config.security_profile != profile || c.config.tor_socks_port != effective_port || c.config.tor_socks_unix_path != tor_unix {
-        c.config.security_profile = profile; c.config.tor_socks_port = effective_port; c.config.tor_socks_unix_path = tor_unix.clone();
+    let (profile, tor_port, tor_unix) = (
+        cfg.effective_security_profile(),
+        rt.tor_manager.socks_addr().map(|a| a.port()),
+        rt.tor_manager.status().unix_socks_path,
+    );
+    let effective_port = tor_port;
+    let profile_changed = c.config.security_profile != profile;
+    if profile_changed
+        || c.config.tor_socks_port != effective_port
+        || c.config.tor_socks_unix_path != tor_unix
+    {
+        c.config.security_profile = profile;
+        c.config.tor_socks_port = effective_port;
+        c.config.tor_socks_unix_path = tor_unix.clone();
+        if profile_changed {
+            c.invalidate_cache();
+        }
         let _ = c.save_config();
     }
     if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
@@ -4419,7 +4786,8 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         TaskmarketHostCmd::UpdateConfig(mut p) => {
             if app.is_some() && p.require_biometric_on_financial_ops == Some(false) {
                 return Err(AppError::Vault(format!(
-                    "{} verification is always required for consequential Taskmarket actions and cannot be disabled.",
+                    "{} verification is always required for Taskmarket actions that spend funds \
+                     or change agreements and cannot be turned off.",
                     taskmarket_auth::owner_auth_os_label()
                 )));
             }
@@ -4472,7 +4840,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
                 taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
             }
             let pk = load_cloud_wallet_key(rt, &kind, "unsupported Cloak wallet kind")?;
-            tm_val(c.import_dedicated_wallet(pk.to_string())?)
+            tm_val(c.reuse_cloak_wallet(pk.to_string())?)
         }
         TaskmarketHostCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
             if gas_sponsor_kind.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -4548,6 +4916,14 @@ async fn start_managed_llama_internal(runtime: &Arc<CloakRuntime>, model_id: &st
     let user_ov = runtime.user_model_overrides_internal().overrides.into_iter().find(|o| o.id == trimmed_id);
     let (resolved_id, display_name, weights_path, mmproj_path, lora_path, spec_ctx, est_bytes, drafter_path, drafter_spec_type, engram_ssd) =
         if let Ok(spec) = find_curated_model(trimmed_id, None) {
+            if !spec.is_gguf {
+                return Err(AppError::Model(format!(
+                    "{} uses {} weights and cannot run inside Cloak's built-in llama.cpp engine. \
+                     Serve it via vLLM or SGLang on an NVIDIA Blackwell GPU (/v1/systemone) \
+                     and Cloak will detect it under Local Servers.",
+                    spec.display_name, spec.engine
+                )));
+            }
             let inspected = inspect_model_on_disk(&models_dir, spec.clone());
             let wp = match (inspected.installed, inspected.weights_path) {
                 (true, Some(p)) => p,
@@ -4695,7 +5071,11 @@ tauri_async_cmd!(open_chat_with_draft(app: AppHandle, text: String) -> Result<()
 tauri_async_cmd!(open_main_window(app: AppHandle, screen: String) -> Result<(), AppError> => match screen.as_str() {
     "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline"
     | "cloud" | "zkapi" | "apps" | "agentHome" | "activity" | "permissions" | "secrets-broker" | "memory"
-    | "privateFunds" | "shieldedWallet" | "local-work" | "darkbloom" | "taskmarket" | "yukon" | "arkhai" | "antseed" | "malibu" | "regents"
+    | "privateFunds" | "shieldedWallet" | "local-work" | "darkbloom" | "taskmarket" | "yukon"
+    | "arkhai" | "antseed" | "malibu" | "pearl" | "regents" | "regents:gallery" | "regents:today"
+    | "regents:keyfleet" | "regents:patchbay" | "regents:siwa" | "regents:autolaunch"
+    | "regents:techtree" | "regents:chainagent" | "regents:defend" | "regents:protocol"
+    | "regents:mobile"
     | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates" => { open_screen(&app, &screen); Ok(()) }
     other => Err(AppError::InvalidInput(format!("No screen named {other}."))),
 });
@@ -4971,7 +5351,7 @@ fn ensure_utility_window(app: &AppHandle, label: &str) -> Option<(WebviewWindow,
         "traypanel" => ("Cloak", (360.0, 560.0), false, false, false),
         "tripwire" => ("Cloak Private Data Mask", (440.0, 170.0), false, true, false),
         "permission" => ("Cloak Permission Request", (440.0, 290.0), false, true, false),
-        "commandwheel" => ("Cloak Command Wheel", (464.0, 464.0), true, false, true),
+        "commandwheel" => ("Cloak Command Wheel", (504.0, 504.0), true, false, true),
         _ => return None,
     };
     cancel_window_hibernation(app, label);
@@ -5245,7 +5625,9 @@ fn shutdown_app_resources(app: &AppHandle, cancel_imports: bool) {
     if cancel_imports && let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
     if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() {
         let dir = rt.data_dir.clone();
+        let project_agent = Arc::clone(&rt.project_agent);
         tauri::async_runtime::block_on(async move {
+            let _ = project_agent.clear().await;
             let _ = cloak_model_share::runtime::global_share_runtime().stop_transfers(&dir, None).await;
         });
         rt.shutdown_subprocesses();
@@ -5418,14 +5800,20 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             chat_history::read_chats, chat_history::create_chat, chat_history::delete_chat, chat_history::set_chat_saving, chat_history::save_chat_message,
             websites::start_website_import, websites::control_website_import, websites::list_websites, websites::save_website, websites::read_website, websites::remove_website,
-            get_app_state, acknowledge_corrupt_config, quit_app, update_settings, set_security_profile, apply_firewall_preset, update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
+            get_app_state, acknowledge_corrupt_config, quit_app, update_settings,
+            set_paranoid_mode, set_security_profile, apply_firewall_preset,
+            update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
             clear_spend_receipts, reveal_ledger_backup, reset_spend_ledger, get_cloud_spend_summary, export_cloud_spend_report, restore_defaults, set_chat_model, set_default_route,
             detect_coding_tools, wire_coding_tool, unwire_coding_tool, wire_tool_context_mcp, unwire_tool_context_mcp, get_hermes_status, wire_hermes_privacy, unwire_hermes_privacy, audit_hermes_cloud_migration, export_hermes_cloud_bundle, get_hermes_remote_mcp_status, create_hermes_remote_mcp_lease, revoke_hermes_remote_mcp_lease, test_door_connection, probe_connected_app, list_connected_apps, create_connected_app, remove_connected_app, set_app_pinned, set_app_paused, set_app_rules,
             list_recent_activity, scrub_preview, send_chat_turn, review_chat_turn, stop_chat_turn, get_neural_pii_status, download_neural_pii_model, remove_neural_pii_model,
             trust_proofs::export_chat_receipt, discover_local_servers, set_local_server, upsert_project_profile, delete_project_profile, set_active_project_profile,
             workspace_voice::list_voice_notes, workspace_voice::save_voice_transcript, workspace_voice::summarize_voice_note, workspace_voice::transcribe_voice_wav, workspace_voice::delete_voice_note,
             near_traces::list_near_traces, near_traces::export_near_trace, near_traces::remove_near_trace, near_traces::set_near_share_traces, near_traces::open_near_traces_folder,
-            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard, clipboard_guard::copy_private_key, cover_traffic::get_cover_log, cover_traffic::clear_cover_log, session_log::read_session_log,
+            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard,
+            clipboard_guard::copy_private_key, cover_traffic::get_cover_log,
+            cover_traffic::clear_cover_log, cover_traffic::get_paranoid_cover_status,
+            cover_traffic::set_paranoid_cover_cap, paranoid_action,
+            session_log::read_session_log,
             login_item::get_launch_at_login, login_item::set_launch_at_login, offline_data::get_offline_data, offline_data::set_offline_data_level, offline_data::download_offline_data, offline_data::cancel_offline_data, offline_data::remove_offline_data, offline_data::open_offline_data_folder,
             local_memory::read_local_memory, local_memory::save_local_memory, local_memory::import_hermes_memory, local_memory::open_local_memory_folder,
             diagnostics::check_latest_crash, diagnostics::generate_diagnostic_report, diagnostics::read_license_notices, feedback::submit_cloak_feedback, feedback::scrub_feedback_secrets,
@@ -5445,6 +5833,15 @@ pub fn run() {
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,
             get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, sync_openface_snapshot, find_openface_sha256, get_pirateface_home, lookup_pirateface_repo, start_pirateface_download, start_openface_download, start_model_share_seed, stop_model_share, export_model_share_hf_cache, list_cross_seed_roots, scan_cross_seed_dirs, ingest_cross_seed_match,
+            preview_openface_file,
+            get_openface_endangered_slim,
+            verify_openface_serverless,
+            adopt_model_share_for_chat,
+            set_model_share_seeding_policy,
+            dedupe_local_model_weights,
+            export_model_share_ollama,
+            pack_local_dir_for_sharing,
+            resolve_swarm_proposal,
             get_platform_isolation_posture, run_local_model_extended_eval, compare_local_model_profiles, check_local_offline_readiness, export_model_recipe_bundle, import_model_recipe_bundle, build_owned_device_scope,
             download_gguf_model, pause_gguf_download, cancel_gguf_download, download_unfiltered_adapter, delete_gguf_model, started_commands, show_gguf_model,
             get_managed_llama_status, start_managed_llama, stop_managed_llama, get_phase3_runtime_status, start_tor_daemon, stop_tor_daemon, start_zkapi_vm, stop_zkapi_vm,
@@ -5459,7 +5856,11 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer,
+            regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan,
+            yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
+            agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
+            opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });
@@ -5962,8 +6363,11 @@ mod tests {
         let (_tmp, rt) = test_rt("gguf");
         let cat = rt.list_gguf_catalog_internal().unwrap();
         let ids: Vec<&str> = cat.models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (11, 8, 3));
-        for id in ["qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"] { assert!(ids.contains(&id)); }
+        assert_eq!((cat.models.len(), cat.models.iter().filter(|m| m.role != "specialist").count(), cat.models.iter().filter(|m| m.role == "specialist").count()), (12, 9, 3));
+        for id in ["nvidia-nemotron-3.5-decision-8b-nvfp4", "qwen3-4b", "qwen4-35b-a3b-ud-q3", "inkling-2-mini-2.6", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"] { assert!(ids.contains(&id)); }
+        let nemotron = cat.models.iter().find(|m| m.id == "nvidia-nemotron-3.5-decision-8b-nvfp4").unwrap();
+        assert_eq!((nemotron.catalog_category.as_str(), nemotron.engine.as_str()), ("fastDecisions", "vllm/sglang"));
+        assert!(nemotron.external_runtime_note.as_deref().is_some_and(|n| n.contains("Blackwell") && n.contains("/v1/systemone")));
         let dsv4 = cat.models.iter().find(|m| m.id == "deepseek-v41-flash-1214-iq1s").unwrap();
         assert_eq!(dsv4.needs_memory_gb, 64);
         assert!(dsv4.capabilities.iter().any(|c| c == "Thinking depth") && !dsv4.capabilities.iter().any(|c| c == "Cybersecurity"));
@@ -6675,5 +7079,68 @@ mod tests {
         assert_eq!(ws_offline["walletAddress"], json!(arkhai_addr));
         assert_eq!(ws_offline["balanceChecked"], json!(false));
         assert_eq!(cloak_core::arkhai::DEFAULT_ARKHAI_REGISTRY_URL, "https://registry.arkhai.io");
+    }
+
+    #[test]
+    fn paranoid_mode_toggle_locks_posture_and_restores_in_tauri_runtime() {
+        let (_tmp, rt) = test_rt("paranoid-phase2");
+        rt.update_and_save_cfg(|c| {
+            c.set_security_profile(SecurityProfile::PrivateCloud);
+            c.firewall_snapshot.token_tor = false;
+            c.firewall_snapshot.cover = false;
+            c.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Off;
+            c.firewall_snapshot.boundless_attribution = true;
+        })
+        .unwrap();
+
+        rt.update_and_save_cfg(|c| {
+            c.set_paranoid_mode(true);
+            enforce_core_profile_invariants(c);
+        })
+        .unwrap();
+        let locked = rt.snapshot();
+        assert!(locked.paranoid_mode_enabled);
+        assert_eq!(locked.security_profile, SecurityProfile::AnonCloud);
+        assert!(locked.firewall_snapshot.token_tor);
+        assert!(locked.firewall_snapshot.cover);
+        assert_eq!(locked.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Review);
+        assert!(!locked.firewall_snapshot.boundless_attribution);
+
+        let cfg_now = rt.door_state.config();
+        let dims = agent_home_policy::build_live_policy_dimensions(
+            &cfg_now,
+            &agent_home_policy::HostPolicyContext {
+                tor_running: true,
+                active_device_reservations: vec![],
+                spend_daily_remaining_micro_usd: Some(1_000_000),
+            },
+        );
+        assert!(dims.paranoid_mode_enabled);
+        assert_eq!(dims.security_profile, SecurityProfile::AnonCloud);
+        assert!(dims.cover_traffic_enabled && dims.local_rewriter_required && dims.require_tor_for_cloud);
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { cover: Some(false), ..Default::default() }).is_err());
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { token_tor: Some(false), ..Default::default() }).is_err());
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { rewrite_mode: Some(FirewallRewriteMode::Off), ..Default::default() }).is_err());
+
+        rt.update_and_save_cfg(|c| {
+            c.set_paranoid_mode(false);
+            enforce_core_profile_invariants(c);
+        })
+        .unwrap();
+        let restored = rt.snapshot();
+        assert!(!restored.paranoid_mode_enabled);
+        assert_eq!(restored.security_profile, SecurityProfile::PrivateCloud);
+        assert!(!restored.firewall_snapshot.token_tor);
+        assert!(!restored.firewall_snapshot.cover);
+        assert_eq!(restored.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Off);
+        assert!(restored.firewall_snapshot.boundless_attribution);
+
+        // Real local memory measurement: empty vault reports 0 chars (never fabricated 1,200).
+        let cfg_empty = rt.door_state.config();
+        let (u0, m0) = local_memory::read_memory_pair(&rt.data_dir, &cfg_empty);
+        assert_eq!(u0.trim().chars().count() + m0.trim().chars().count(), 0);
+        local_memory::write_memory_pair(&rt.data_dir, &cfg_empty, "Role: Engineer", "Project notes").unwrap();
+        let (u1, m1) = local_memory::read_memory_pair(&rt.data_dir, &cfg_empty);
+        assert_eq!(u1.trim().chars().count() + m1.trim().chars().count(), "Role: Engineer".len() + "Project notes".len());
     }
 }

@@ -365,7 +365,7 @@ async fn onchain_status_and_bounded_permit2_approve_enforce_privacy_locks_caps_a
         Err(ImdWalletError::Rpc(msg)) if msg.contains("500 gwei")
     ));
 
-    // Valid bounded revoke (cap = 0) signs EIP-1559 tx and broadcasts cleanly
+    // Valid bounded revoke (cap = 0) succeeds even when mainnet_opt_in == false (strictly reduces risk)
     let good_prep = serde_json::to_vec(&json!([
         {"jsonrpc":"2.0","id":1,"result":"0x"},
         {"jsonrpc":"2.0","id":2,"result":"0x3"},
@@ -384,7 +384,7 @@ async fn onchain_status_and_bounded_permit2_approve_enforce_privacy_locks_caps_a
             token_address: IMD_MAINNET_TOKEN.into(),
             expected_payer: TEST_PAYER.into(),
             amount_atomic: "0".into(),
-            mainnet_opt_in: true,
+            mainnet_opt_in: false,
         },
         &policy,
         || policy.clone(),

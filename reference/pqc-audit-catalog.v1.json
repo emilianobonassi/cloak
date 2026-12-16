@@ -1,0 +1,888 @@
+{
+  "schemaVersion": "cloak.pqc-catalog.v1",
+  "asOf": "2026-12-14",
+  "attribution": {
+    "inspiredBy": "https://github.com/disler/post-quantum-cryptography-migrator",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 IndyDevDan",
+    "notice": "Signal taxonomy and migration cookbooks inspired by disler/post-quantum-cryptography-migrator (MIT License) and Regents Patchbay ECC/PQC audit guidance."
+  },
+  "prunedDirs": [
+    ".git",
+    "node_modules",
+    "target",
+    ".build",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    ".next",
+    ".terraform",
+    "pq-migrate"
+  ],
+  "skippedExts": [
+    "lock",
+    "map",
+    "svg",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "ico",
+    "pdf",
+    "zip",
+    "tar",
+    "gz",
+    "xz",
+    "dylib",
+    "so",
+    "a",
+    "o",
+    "wasm",
+    "gguf",
+    "safetensors",
+    "bin",
+    "md",
+    "html"
+  ],
+  "macosOpensslPaths": [
+    "/opt/homebrew/opt/openssl@3/bin/openssl",
+    "/opt/homebrew/bin/openssl",
+    "/usr/local/opt/openssl@3/bin/openssl",
+    "/usr/local/bin/openssl"
+  ],
+  "wireguardDirs": [
+    "/private/etc/wireguard",
+    "/opt/homebrew/etc/wireguard",
+    "/usr/local/etc/wireguard",
+    "/etc/wireguard"
+  ],
+  "toolVersionRules": [
+    {
+      "technology": "openssh",
+      "bin": "ssh",
+      "args": ["-V"],
+      "minPqVersion": [9, 9, 0],
+      "readySummary": "OpenSSH 9.9+ includes hybrid mlkem768x25519-sha256 support.",
+      "upgradeSummary": "OpenSSH below 9.9 lacks standard mlkem768x25519-sha256 support; upgrade macOS or install Homebrew openssh."
+    },
+    {
+      "technology": "curl-git-https",
+      "bin": "curl",
+      "args": ["--version"],
+      "readySummary": "curl links a post-quantum capable TLS library.",
+      "upgradeSummary": "System curl links LibreSSL/SecureTransport (classical). Install Homebrew curl or use Git over PQ SSH."
+    },
+    {
+      "technology": "age",
+      "bin": "age",
+      "args": ["--version"],
+      "minPqVersion": [1, 3, 0],
+      "readySummary": "age 1.3+ supports hybrid ML-KEM-768 + X25519 (age1pq1) recipients.",
+      "upgradeSummary": "Upgrade age to 1.3.0+ to generate hybrid age1pq1 recipients."
+    },
+    {
+      "technology": "sops",
+      "bin": "sops",
+      "args": ["--version"],
+      "minPqVersion": [3, 12, 0],
+      "readySummary": "SOPS 3.12+ accepts hybrid age1pq1 recipients.",
+      "upgradeSummary": "Upgrade SOPS to 3.12.0+ for hybrid age1pq1 secret wrapping."
+    },
+    {
+      "technology": "gpg",
+      "bin": "gpg",
+      "args": ["--version"],
+      "minPqVersion": [2, 5, 23],
+      "minVersionManualOnly": true,
+      "readySummary": "GnuPG 2.5.23+ adds RFC 9980 support; verify active encryption subkeys are not classical RSA/ECDH.",
+      "upgradeSummary": "Installed GnuPG predates RFC 9980 composite ML-KEM; prefer age 1.3+ for long-lived encrypted files."
+    },
+    {
+      "technology": "1password",
+      "bin": "op",
+      "args": ["--version"],
+      "manualSummary": "1Password transport uses hybrid TLS, while vault key wrapping remains vendor-managed RSA-2048."
+    },
+    {
+      "technology": "tailscale",
+      "bin": "tailscale",
+      "args": ["version"],
+      "minPqVersion": [1, 106, 0],
+      "readySummary": "Tailscale 1.106+ supports hybrid ML-KEM peer tunnels (verify all peers are 1.106+).",
+      "upgradeSummary": "Upgrade Tailscale to 1.106+ for hybrid post-quantum WireGuard tunnels."
+    },
+    {
+      "technology": "wireguard",
+      "bin": "wg",
+      "args": ["--version"],
+      "manualSummary": "Plain WireGuard requires a per-peer PresharedKey exchanged over a quantum-safe channel."
+    },
+    {
+      "technology": "docker",
+      "bin": "docker",
+      "args": ["--version"],
+      "minPqVersion": [29, 10, 2],
+      "readySummary": "Docker 29.10.2+ supports hybrid TLS (still verify container base images).",
+      "upgradeSummary": "Docker CLI <= 29.10.1 can default to tlsmlkem=0; upgrade Docker and check container OpenSSL base images."
+    },
+    {
+      "technology": "rust",
+      "bin": "cargo",
+      "args": ["--version"],
+      "manualSummary": "Cargo toolchain detected; scan Rust project folders to confirm rustls uses aws-lc-rs instead of ring."
+    },
+    {
+      "technology": "go",
+      "bin": "go",
+      "args": ["version"],
+      "minPqVersion": [1, 24, 0],
+      "readySummary": "Go 1.24+ enables X25519MLKEM768 by default (confirm go.mod is also >= 1.24).",
+      "upgradeSummary": "Upgrade Go to 1.24+ so crypto/tls offers X25519MLKEM768 by default."
+    },
+    {
+      "technology": "nodejs",
+      "bin": "node",
+      "args": ["-p", "'node ' + process.version + ' (OpenSSL ' + process.versions.openssl + ')'"],
+      "readySummary": "Node.js bundles OpenSSL 3.5+ with hybrid X25519MLKEM768.",
+      "upgradeSummary": "Upgrade Node.js to 24.5+ (or 22.20+) for bundled OpenSSL 3.5+."
+    },
+    {
+      "technology": "python",
+      "bin": "python3",
+      "args": ["-I", "-c", "import ssl, sys; print(sys.version.split()[0], ssl.OPENSSL_VERSION)"],
+      "readySummary": "Python links OpenSSL 3.5+ with hybrid X25519MLKEM768.",
+      "upgradeSummary": "Python links LibreSSL or OpenSSL < 3.5; use a build linked to OpenSSL 3.5+."
+    },
+    {
+      "technology": "os-defaults",
+      "bin": "sw_vers",
+      "args": ["-productVersion"],
+      "minPqVersion": [26, 0, 0],
+      "readySummary": "macOS 26+ enables hybrid X25519MLKEM768 in URLSession and Safari by default.",
+      "upgradeSummary": "macOS below 26 uses classical URLSession defaults; upgrade macOS when ready."
+    }
+  ],
+  "repoFileRules": [
+    {
+      "technology": "rust",
+      "patterns": ["Cargo.toml"],
+      "note": "Rust project manifest"
+    },
+    {
+      "technology": "go",
+      "patterns": ["go.mod"],
+      "note": "Go module manifest"
+    },
+    {
+      "technology": "nodejs",
+      "patterns": ["package.json", ".nvmrc", ".node-version"],
+      "note": "Node.js project manifest"
+    },
+    {
+      "technology": "python",
+      "patterns": ["pyproject.toml", "requirements*.txt", "Pipfile", "setup.py"],
+      "note": "Python project manifest"
+    },
+    {
+      "technology": "swift-apple",
+      "patterns": ["Package.swift", "Podfile"],
+      "note": "Swift / Apple package manifest"
+    },
+    {
+      "technology": "docker",
+      "patterns": ["Dockerfile", "Dockerfile.*", "*.dockerfile", "docker-compose.yml", "compose.yaml", "compose.yml"],
+      "note": "Container build files determine bundled OpenSSL"
+    },
+    {
+      "technology": "sops",
+      "patterns": [".sops.yaml", ".sops.yml"],
+      "note": "SOPS secret encryption config"
+    }
+  ],
+  "repoPatternRules": [
+    {
+      "technology": "go",
+      "fileNames": ["go.mod"],
+      "regex": "^[[:space:]]*go[[:space:]]+1\\.(1[0-9]|2[0-3]|[0-9])(\\.[0-9]+)?([[:space:]]|$)",
+      "status": "upgradeRecommended",
+      "label": "go.mod targets Go < 1.24 (pins tlsmlkem=0)"
+    },
+    {
+      "technology": "go",
+      "fileNames": ["go.mod"],
+      "regex": "^[[:space:]]*go[[:space:]]+(1\\.(2[4-9]|[3-9][0-9])|[2-9]\\.[0-9]+)(\\.[0-9]+)?([[:space:]]|$)",
+      "status": "quantumReady",
+      "label": "go.mod targets Go 1.24+ (hybrid TLS default)"
+    },
+    {
+      "technology": "swift-apple",
+      "fileNames": ["Package.swift"],
+      "regex": "\\.macOS\\((?:\\.v|\"v?)(1[0-9]|2[0-5]|[0-9])\\b",
+      "status": "upgradeRecommended",
+      "label": "macOS deployment target below 26"
+    },
+    {
+      "technology": "swift-apple",
+      "fileNames": ["Package.swift"],
+      "regex": "\\.macOS\\((?:\\.v|\"v?)(2[6-9]|[3-9][0-9])\\b",
+      "status": "quantumReady",
+      "label": "macOS 26+ deployment target (hybrid URLSession default)"
+    },
+    {
+      "technology": "docker",
+      "fileNames": ["Dockerfile", "Dockerfile.*", "*.dockerfile"],
+      "regex": "(?i)^[[:space:]]*FROM[[:space:]].*(bookworm|bullseye|ubuntu:22\\.04|ubuntu:24\\.04)",
+      "status": "upgradeRecommended",
+      "label": "container base image with OpenSSL < 3.5"
+    },
+    {
+      "technology": "docker",
+      "fileNames": ["Dockerfile", "Dockerfile.*", "*.dockerfile"],
+      "regex": "(?i)^[[:space:]]*FROM[[:space:]].*(trixie|ubuntu:26\\.04)",
+      "status": "quantumReady",
+      "label": "container base image with OpenSSL 3.5+"
+    },
+    {
+      "technology": "sops",
+      "fileNames": [".sops.yaml", ".sops.yml"],
+      "regex": "\\bage1[a-z0-9]{58}\\b|\\bpgp:",
+      "status": "upgradeRecommended",
+      "label": "classical SOPS age1 or PGP recipient"
+    },
+    {
+      "technology": "sops",
+      "fileNames": [".sops.yaml", ".sops.yml"],
+      "regex": "\\bage1pq1[a-z0-9]{20,}\\b",
+      "status": "quantumReady",
+      "label": "hybrid post-quantum SOPS age1pq1 recipient"
+    },
+    {
+      "technology": "pins",
+      "regex": "\\b(KexAlgorithms|ssl_ecdh_curve|ssl-default-bind-curves|CurvePreferences|ecdhCurve|jdk\\.tls\\.namedGroups|tlsmlkem=0|tlssecpmlkem=0|NIOTLSCurve)\\b",
+      "status": "upgradeRecommended",
+      "label": "explicit curve or key-exchange pin"
+    },
+    {
+      "technology": "key-material",
+      "regex": "BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY",
+      "status": "upgradeRecommended",
+      "label": "classical private key block (location only)"
+    },
+    {
+      "technology": "age",
+      "regex": "\\bage1pq1[a-z0-9]{20,}\\b",
+      "status": "quantumReady",
+      "label": "hybrid post-quantum age1pq1 recipient"
+    },
+    {
+      "technology": "age",
+      "regex": "\\bage1[a-z0-9]{58}\\b|AGE-SECRET-KEY",
+      "status": "upgradeRecommended",
+      "label": "classical X25519 age recipient or identity reference"
+    },
+    {
+      "technology": "sops",
+      "regex": "kind:[[:space:]]*SealedSecret|\\bgit-crypt\\b",
+      "status": "upgradeRecommended",
+      "label": "classical SealedSecret or git-crypt wrapping"
+    },
+    {
+      "technology": "gpg",
+      "regex": "BEGIN PGP (PUBLIC|PRIVATE) KEY|gpg --(encrypt|sign|import)",
+      "status": "manualCheck",
+      "label": "OpenPGP key block or gpg command reference"
+    },
+    {
+      "technology": "1password",
+      "regex": "\\bop://[A-Za-z0-9._-]+/|\\bop (run|inject|read)\\b",
+      "status": "manualCheck",
+      "label": "1Password secret reference"
+    },
+    {
+      "technology": "wireguard",
+      "regex": "^\\[Interface\\]|\\bwg-quick\\b|\\bPresharedKey\\b",
+      "status": "manualCheck",
+      "label": "WireGuard configuration reference"
+    },
+    {
+      "technology": "tailscale",
+      "regex": "tailscale/tailscale|tailscale up|tailscale_tailnet",
+      "status": "manualCheck",
+      "label": "Tailscale mesh configuration reference"
+    },
+    {
+      "technology": "nginx",
+      "regex": "\\b(ssl_protocols|ssl_ecdh_curve|ssl_certificate_key)\\b",
+      "status": "manualCheck",
+      "label": "nginx TLS directive"
+    },
+    {
+      "technology": "haproxy",
+      "regex": "ssl-default-bind|^[[:space:]]*bind[[:space:]].*[[:space:]]ssl\\b",
+      "status": "manualCheck",
+      "label": "HAProxy TLS bind configuration"
+    },
+    {
+      "technology": "jwt-jose",
+      "regex": "\\b(RS256|RS384|RS512|PS256|ES256|ES384|EdDSA|RSA-OAEP|ECDH-ES)\\b",
+      "status": "manualCheck",
+      "label": "classical JWT / JOSE algorithm reference"
+    },
+    {
+      "technology": "symmetric",
+      "regex": "\\b(aes-128|AES128|AES_128|A128GCM|A128KW)\\b",
+      "status": "manualCheck",
+      "label": "128-bit symmetric cipher reference (prefer 256-bit for long-lived secrets)"
+    },
+    {
+      "technology": "release-signing",
+      "regex": "\\b(electron-updater|autoUpdater|SUPublicEDKey|tauri-plugin-updater|minisign)\\b",
+      "status": "manualCheck",
+      "label": "classical software-update signing config"
+    }
+  ],
+  "cookbooks": [
+    {
+      "technology": "openssh",
+      "title": "OpenSSH & Git over SSH",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "OpenSSH 9.9+ supports hybrid mlkem768x25519-sha256 key exchange, but older clients or macOS system defaults can still prefer classical curves first.",
+      "problemAlgorithm": "Classical curve25519 / NIST P-256 SSH key exchange",
+      "solutionAlgorithm": "Hybrid ML-KEM-768 + X25519 (mlkem768x25519-sha256)",
+      "steps": [
+        "Check your effective key-exchange order with `ssh -G github.com | grep -i '^kexalgorithms'`.",
+        "On macOS, /etc/ssh/crypto/apple.conf can list ecdh-sha2-nistp256 ahead of post-quantum algorithms. Do not edit system files; prepend the hybrid algorithm in ~/.ssh/config under `Host *`: `KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512`.",
+        "If OpenSSH is below 9.9, upgrade macOS or install Homebrew OpenSSH (`brew install openssh`) alongside /usr/bin/ssh."
+      ],
+      "verifyCommand": "ssh -G github.com | grep -i '^kexalgorithms'",
+      "quietFailures": [
+        "macOS /etc/ssh/crypto/apple.conf can put ecdh-sha2-nistp256 first even on OpenSSH 10.x.",
+        "Hardening guides that pinned `KexAlgorithms curve25519-sha256` silently disable hybrid PQ.",
+        "Jump hosts and bastions negotiate their own key exchange separately."
+      ],
+      "sources": [
+        "https://www.openssh.com/pq.html",
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "pins",
+      "title": "Classical Algorithm Pin",
+      "bucket": "key-exchange",
+      "urgency": "fix_now",
+      "owner": "you",
+      "summary": "An explicit curve or key-exchange pin overrides modern defaults and forces classical cryptography even on upgraded tools.",
+      "problemAlgorithm": "Pinned classical curve or KexAlgorithms list",
+      "solutionAlgorithm": "Put hybrid ML-KEM first or remove legacy pins",
+      "steps": [
+        "Inspect the reported file and line number for hardcoded classical curves (`ecdh-sha2-nistp256`, `X25519`, `CurvePreferences`, `ecdhCurve`, or `tlsmlkem=0`).",
+        "For SSH on macOS, override apple.conf safely in ~/.ssh/config under `Host *` with `KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512`.",
+        "For TLS servers and apps, remove obsolete curve pins or list `X25519MLKEM768` first."
+      ],
+      "verifyCommand": "ssh -G example.invalid | grep -i '^kexalgorithms'",
+      "quietFailures": [
+        "macOS /etc/ssh/crypto/apple.conf overrides OpenSSH's upstream hybrid default unless ~/.ssh/config prepends mlkem768x25519-sha256.",
+        "Setting GODEBUG=tlsmlkem=0 silently reverts Go 1.24+ binaries to classical X25519."
+      ],
+      "sources": [
+        "https://www.openssh.com/pq.html",
+        "https://www.rfc-editor.org/rfc/rfc10024"
+      ]
+    },
+    {
+      "technology": "openssl",
+      "title": "OpenSSL & TLS Tooling",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "OpenSSL 3.5+ enables hybrid X25519MLKEM768 by default. macOS /usr/bin/openssl is LibreSSL and cannot negotiate or probe hybrid post-quantum TLS.",
+      "problemAlgorithm": "LibreSSL or OpenSSL < 3.5 (classical X25519 / P-256 only)",
+      "solutionAlgorithm": "OpenSSL 3.5+ with hybrid X25519MLKEM768",
+      "steps": [
+        "Install Homebrew OpenSSL 3.5+ alongside macOS LibreSSL: `brew install openssl@3`.",
+        "Call `$(brew --prefix openssl@3)/bin/openssl` for TLS checks and builds without replacing /usr/bin/openssl.",
+        "Upgrade container base images to Debian 13 (Trixie), Ubuntu 26.04, or a current Alpine shipping OpenSSL 3.5+."
+      ],
+      "verifyCommand": "openssl version && openssl list -kem-algorithms 2>/dev/null | grep -iE 'ML-KEM|X25519MLKEM768'",
+      "quietFailures": [
+        "macOS /usr/bin/openssl is LibreSSL and stays classical even on current macOS releases.",
+        "Services linked against OpenSSL must restart after upgrading the library."
+      ],
+      "sources": [
+        "https://www.rfc-editor.org/rfc/rfc10024",
+        "https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/"
+      ]
+    },
+    {
+      "technology": "curl-git-https",
+      "title": "curl & Git over HTTPS",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "macOS system /usr/bin/curl and Apple Git link LibreSSL and negotiate classical TLS. Prefer SSH with hybrid ML-KEM for Git remotes or Homebrew curl with OpenSSL 3.5+.",
+      "problemAlgorithm": "System LibreSSL / SecureTransport classical TLS",
+      "solutionAlgorithm": "Homebrew curl (OpenSSL 3.5+) or Git over post-quantum SSH",
+      "steps": [
+        "Check which TLS library curl uses with `curl --version | head -n 1`.",
+        "Install Homebrew curl (`brew install curl`) and put its keg-only bin directory ahead of /usr/bin on PATH if scripts need hybrid HTTPS.",
+        "For GitHub and other Git hosts that support hybrid SSH key exchange, prefer SSH remotes after verifying OpenSSH."
+      ],
+      "verifyCommand": "curl --version | head -n 1",
+      "quietFailures": [
+        "Homebrew git still links macOS /usr/lib/libcurl.4.dylib (LibreSSL) by default.",
+        "Passing `--curves` with only classical groups overrides hybrid defaults."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "age",
+      "title": "age / rage File Encryption",
+      "bucket": "encryption",
+      "urgency": "fix_now",
+      "owner": "you",
+      "summary": "Files encrypted to classical `age1...` recipients sit in repos and backups for years, creating high Harvest-Now-Decrypt-Later exposure. age 1.3+ supports hybrid `age1pq1...` recipients.",
+      "problemAlgorithm": "Classical X25519 age1 recipient",
+      "solutionAlgorithm": "Hybrid ML-KEM-768 + X25519 (age1pq1...)",
+      "steps": [
+        "Upgrade age to 1.3.0+ (`brew upgrade age`).",
+        "Generate a hybrid identity with `age-keygen -pq -o key-pq.txt` and derive its recipient with `age-keygen -y key-pq.txt`.",
+        "Re-encrypt files strictly to `age1pq1...` recipients (never mix classical and PQ recipients) and rotate secrets if older ciphertexts were ever pushed publicly."
+      ],
+      "verifyCommand": "age --version",
+      "quietFailures": [
+        "Old ciphertext remains in Git history even after re-encrypting HEAD.",
+        "Hardware plugins (YubiKey/TPM) may still wrap keys classically."
+      ],
+      "sources": [
+        "https://github.com/FiloSottile/age/releases"
+      ]
+    },
+    {
+      "technology": "sops",
+      "title": "SOPS, Sealed Secrets & git-crypt",
+      "bucket": "encryption",
+      "urgency": "fix_now",
+      "owner": "you",
+      "summary": "SOPS wraps symmetric data keys to asymmetric recipients stored in Git. Upgrade to SOPS 3.12+ with hybrid `age1pq1...` recipients instead of classical age, PGP, or RSA SealedSecrets.",
+      "problemAlgorithm": "Classical age1 / OpenPGP / RSA data-key wrapping",
+      "solutionAlgorithm": "SOPS 3.12+ with hybrid age1pq1 recipients",
+      "steps": [
+        "Upgrade SOPS to 3.12.0+ (`brew upgrade sops`).",
+        "Replace classical `age1...` or `pgp:` entries in .sops.yaml with hybrid `age1pq1...` recipients.",
+        "Re-key existing encrypted files with `sops updatekeys <file>` and rotate exposed secrets."
+      ],
+      "verifyCommand": "sops --version",
+      "quietFailures": [
+        "Updating .sops.yaml alone does not re-wrap already encrypted files until `sops updatekeys` runs."
+      ],
+      "sources": [
+        "https://github.com/getsops/sops/blob/main/CHANGELOG.md"
+      ]
+    },
+    {
+      "technology": "gpg",
+      "title": "GPG / OpenPGP",
+      "bucket": "encryption",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Classic OpenPGP encryption subkeys rely on RSA or ECDH. Prefer age 1.3+ hybrid recipients for stored secrets, or verify RFC 9980 composite ML-KEM support (GnuPG 2.5.23+).",
+      "problemAlgorithm": "RSA / ECDH OpenPGP encryption subkeys",
+      "solutionAlgorithm": "Hybrid age1pq1 or RFC 9980 composite ML-KEM + ECDH",
+      "steps": [
+        "Check your installed GnuPG version and whether encryption subkeys are actively used for long-lived files.",
+        "For repo and backup encryption, migrate to age 1.3+ (`age1pq1...`).",
+        "Signing-only commit keys are lower urgency than encrypted archives (track and plan)."
+      ],
+      "verifyCommand": "gpg --version | head -n 2",
+      "quietFailures": [
+        "GnuPG's LibrePGP Kyber format is not interoperable with RFC 9980 OpenPGP tools.",
+        "Re-encrypting new archives does not protect old encrypted backups."
+      ],
+      "sources": [
+        "https://datatracker.ietf.org/doc/draft-ietf-openpgp-pqc-17"
+      ]
+    },
+    {
+      "technology": "1password",
+      "title": "1Password CLI & Vaults",
+      "bucket": "key-exchange",
+      "urgency": "track_and_plan",
+      "owner": "vendor",
+      "summary": "1Password sync and API transport supports hybrid X25519MLKEM768 TLS, while internal shared-vault key wrapping still uses vendor-managed RSA-2048.",
+      "problemAlgorithm": "Vendor-managed RSA-2048 vault key wrapping",
+      "solutionAlgorithm": "Hybrid TLS on wire + track 1Password vault PQC roadmap",
+      "steps": [
+        "Keep 1Password Desktop and `op` CLI updated so outbound TLS connections negotiate hybrid X25519MLKEM768.",
+        "Use Cloak Secrets & SSH Broker so local agents never receive raw 1Password credentials on disk.",
+        "No user setting can change 1Password's internal vault key wrapping today; monitor 1Password's PQC announcements."
+      ],
+      "verifyCommand": "op --version",
+      "quietFailures": [
+        "SSH keys stored inside 1Password remain classical Ed25519/RSA until vendor composite ML-DSA support ships."
+      ],
+      "sources": [
+        "https://1password.com/blog/post-quantum-cryptography"
+      ]
+    },
+    {
+      "technology": "tailscale",
+      "title": "Tailscale Mesh VPN",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Tailscale 1.106+ adds an ephemeral ML-KEM-768 step to WireGuard peer handshakes, but silently falls back to classical if either peer runs an older version.",
+      "problemAlgorithm": "Classical WireGuard peer handshake (< 1.106)",
+      "solutionAlgorithm": "Tailscale 1.106+ hybrid ML-KEM-768 peer tunnel",
+      "steps": [
+        "Upgrade Tailscale on this Mac to 1.106 or later.",
+        "Upgrade every remote peer and CI runner on your tailnet to 1.106+ and enable auto-updates.",
+        "Verify peer sessions show `hybrid-pq` with `tailscale status --verbose`."
+      ],
+      "verifyCommand": "tailscale version | head -n 1",
+      "quietFailures": [
+        "One older peer causes silent classical fallback on that tunnel without a warning.",
+        "Traffic exiting a subnet router or exit node is only as protected as its outer protocol."
+      ],
+      "sources": [
+        "https://tailscale.com/blog/pqc-key-exchange"
+      ]
+    },
+    {
+      "technology": "wireguard",
+      "title": "WireGuard VPN",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Plain WireGuard uses classical Curve25519 key exchange. Its post-quantum defense is a unique symmetric PresharedKey per peer distributed over a quantum-safe channel.",
+      "problemAlgorithm": "Classical Curve25519 handshake without PresharedKey",
+      "solutionAlgorithm": "Per-peer symmetric PresharedKey (`wg genpsk`) exchanged over PQ SSH",
+      "steps": [
+        "Check whether every `[Peer]` has a `PresharedKey` (never print keys in logs).",
+        "Generate a fresh key per peer pair with `wg genpsk` and copy it over a verified post-quantum SSH session.",
+        "Reload with `wg syncconf` and rotate keys periodically."
+      ],
+      "verifyCommand": "wg --version",
+      "quietFailures": [
+        "A PresharedKey sent over a classical channel does not protect against recorded traffic.",
+        "Never commit WireGuard config files containing PrivateKey or PresharedKey to Git."
+      ],
+      "sources": [
+        "https://www.wireguard.com/"
+      ]
+    },
+    {
+      "technology": "docker",
+      "title": "Docker Engine, CLI & Containers",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Docker Engine 28.5+ uses Go 1.24+ hybrid TLS, while Docker CLI <= 29.10.1 had `tlsmlkem=0` baked in. Container base images independently control OpenSSL inside workloads.",
+      "problemAlgorithm": "Older Docker CLI/Engine or Debian Bookworm / Ubuntu 24.04 base images",
+      "solutionAlgorithm": "Docker Engine 28.5+, CLI 29.10.2+, and Debian Trixie / Ubuntu 26.04 images",
+      "steps": [
+        "Upgrade Docker Desktop / Engine (>= 28.5) and Docker CLI (>= 29.10.2); until upgraded, prefix remote CLI calls with `GODEBUG=tlsmlkem=1`.",
+        "Move Dockerfile `FROM` lines off Debian 12 (Bookworm) or Ubuntu 24.04 to Debian 13 (Trixie), Ubuntu 26.04, or current Alpine with OpenSSL 3.5+.",
+        "Prefer `ssh://` Docker contexts over raw TCP TLS for remote daemons."
+      ],
+      "verifyCommand": "docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'",
+      "quietFailures": [
+        "Upgrading Docker on your Mac does not upgrade OpenSSL inside existing container images."
+      ],
+      "sources": [
+        "https://www.docker.com/blog/docker-and-the-move-to-post-quantum-cryptography/"
+      ]
+    },
+    {
+      "technology": "rust",
+      "title": "Rust (rustls)",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "rustls 0.23.27+ supports hybrid X25519MLKEM768 with the `aws-lc-rs` crypto provider, while the `ring` provider remains classical.",
+      "problemAlgorithm": "rustls with `ring` provider or `native-tls` on LibreSSL",
+      "solutionAlgorithm": "rustls 0.23.48+ (or `prefer-post-quantum`) with `aws-lc-rs`",
+      "steps": [
+        "Switch Cargo.toml rustls/reqwest/sqlx features from `ring` or `native-tls` to `aws-lc-rs`.",
+        "Update rustls to 0.23.48+ (or enable `prefer-post-quantum` on 0.23.27–0.23.47).",
+        "Set `[net] git-fetch-with-cli = true` in ~/.cargo/config.toml so Cargo Git fetches use your post-quantum OpenSSH."
+      ],
+      "verifyCommand": "cargo --version --verbose",
+      "quietFailures": [
+        "Passing `default-features = false` on rustls < 0.23.48 drops `prefer-post-quantum`.",
+        "Cargo's bundled libcurl on macOS links SecureTransport/LibreSSL unless git-fetch-with-cli is set."
+      ],
+      "sources": [
+        "https://github.com/rustls/rustls/releases"
+      ]
+    },
+    {
+      "technology": "go",
+      "title": "Go (crypto/tls)",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Go 1.24+ negotiates X25519MLKEM768 by default, but a `go 1.23` (or older) line in go.mod still compiles in `tlsmlkem=0` even on a newer Go toolchain.",
+      "problemAlgorithm": "Go < 1.24 toolchain, go.mod < 1.24, or custom CurvePreferences",
+      "solutionAlgorithm": "Go 1.24+ toolchain and go.mod directive with default CurvePreferences",
+      "steps": [
+        "Upgrade Go to 1.24 or later and raise the `go` line in go.mod to at least `go 1.24`.",
+        "Remove `CurvePreferences` pins that omit `tls.X25519MLKEM768`, and remove `GODEBUG=tlsmlkem=0`.",
+        "For Go SSH code, upgrade `golang.org/x/crypto` to v0.38.0+."
+      ],
+      "verifyCommand": "go version",
+      "quietFailures": [
+        "Building a `go 1.23` module with Go 1.25 silently disables ML-KEM via compatibility defaults."
+      ],
+      "sources": [
+        "https://go.dev/doc/godebug"
+      ]
+    },
+    {
+      "technology": "nodejs",
+      "title": "Node.js",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Node.js bundles its own OpenSSL. Node 24.5+ and 22.20+ ship OpenSSL 3.5 with hybrid X25519MLKEM768 enabled by default.",
+      "problemAlgorithm": "Node < 22.20 / < 24.5 (bundled OpenSSL < 3.5)",
+      "solutionAlgorithm": "Node 24.5+ or 22.20+ (bundled OpenSSL 3.5+)",
+      "steps": [
+        "Upgrade Node.js to 24.5+ (or LTS 22.20+) locally, in .nvmrc, CI, and container images.",
+        "Remove explicit `ecdhCurve` or `groups` options in `tls`/`https` calls unless X25519MLKEM768 is first."
+      ],
+      "verifyCommand": "node -v && node -p process.versions.openssl",
+      "quietFailures": [
+        "Native addons or packaged CLIs may bundle an older OpenSSL/BoringSSL independently."
+      ],
+      "sources": [
+        "https://nodejs.org/en/blog/release/v24.6.0"
+      ]
+    },
+    {
+      "technology": "python",
+      "title": "Python (ssl & cryptography)",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Python inherits TLS from the OpenSSL library it was compiled against. macOS /usr/bin/python3 links LibreSSL; use a Homebrew/pyenv/uv Python linked to OpenSSL 3.5+.",
+      "problemAlgorithm": "Python linked to LibreSSL or OpenSSL < 3.5",
+      "solutionAlgorithm": "Python linked to OpenSSL 3.5+ (and cryptography >= 50.0.2 for PQC primitives)",
+      "steps": [
+        "Check `python3 -I -c 'import ssl; print(ssl.OPENSSL_VERSION)'` inside the interpreter your project actually runs.",
+        "Use a Homebrew or rebuilt Python linked against OpenSSL 3.5+ rather than macOS /usr/bin/python3.",
+        "Upgrade container images to Debian 13 (Trixie) and `cryptography` to 50.0.2+ when using PQC primitives."
+      ],
+      "verifyCommand": "python3 -I -c 'import ssl; print(ssl.OPENSSL_VERSION)'",
+      "quietFailures": [
+        "Virtualenvs keep the OpenSSL of the interpreter that created them.",
+        "Binary wheels such as grpcio or psycopg-binary may bundle their own TLS stack."
+      ],
+      "sources": [
+        "https://aws.amazon.com/blogs/security/post-quantum-tls-in-python"
+      ]
+    },
+    {
+      "technology": "swift-apple",
+      "title": "Swift & Apple Platforms",
+      "bucket": "key-exchange",
+      "urgency": "track_and_plan",
+      "owner": "you",
+      "summary": "macOS 26+ and iOS 26+ URLSession and Network.framework negotiate hybrid X25519MLKEM768 by default. Older deployment targets still permit classical connections on older OS devices.",
+      "problemAlgorithm": "Deployment targets below macOS/iOS 26 or legacy SecureTransport / NIOSSL < 2.37.1",
+      "solutionAlgorithm": "macOS/iOS 26+ URLSession defaults (and swift-nio-ssl 2.37.1+ on Linux)",
+      "steps": [
+        "Keep macOS updated to macOS 26+ so system URLSession and Network.framework offer X25519MLKEM768 automatically.",
+        "Avoid legacy `SSLCreateContext` (SecureTransport) or custom `NIOTLSCurve` pins.",
+        "For server-side Swift on Linux, upgrade `swift-nio-ssl` to 2.37.1+."
+      ],
+      "verifyCommand": "sw_vers -productVersion && swift --version | head -n 1",
+      "quietFailures": [
+        "The user's runtime OS version decides URLSession TLS, not only the Xcode SDK used to compile."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "nginx",
+      "title": "nginx TLS Configuration",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "nginx on OpenSSL 3.5+ supports hybrid X25519MLKEM768 once TLS 1.3 is enabled and classical `ssl_ecdh_curve` pins are removed or updated.",
+      "problemAlgorithm": "TLS 1.2 fallback or classical `ssl_ecdh_curve` pin",
+      "solutionAlgorithm": "OpenSSL 3.5+ with `ssl_protocols TLSv1.3;` and `X25519MLKEM768` first",
+      "steps": [
+        "Ensure nginx links OpenSSL 3.5+ and allows TLSv1.3.",
+        "Remove classical `ssl_ecdh_curve` pins or set `ssl_ecdh_curve X25519MLKEM768:X25519;`.",
+        "Reload nginx and verify with an OpenSSL 3.5+ endpoint probe."
+      ],
+      "verifyCommand": "nginx -V 2>&1 | grep -i openssl",
+      "quietFailures": [
+        "Pinning `ssl_ecdh_curve prime256v1` silently prevents hybrid negotiation even on OpenSSL 3.5+."
+      ],
+      "sources": [
+        "https://www.rfc-editor.org/rfc/rfc10024"
+      ]
+    },
+    {
+      "technology": "haproxy",
+      "title": "HAProxy TLS Configuration",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "HAProxy inherits OpenSSL 3.5+ hybrid groups unless `ssl-default-bind-curves` pins classical curves.",
+      "problemAlgorithm": "Classical `ssl-default-bind-curves` or OpenSSL < 3.5",
+      "solutionAlgorithm": "OpenSSL 3.5+ with `X25519MLKEM768` listed first",
+      "steps": [
+        "Confirm HAProxy is linked against OpenSSL 3.5+ (`haproxy -vv`).",
+        "Update or remove classical `ssl-default-bind-curves` settings so `X25519MLKEM768` is preferred."
+      ],
+      "verifyCommand": "haproxy -vv 2>&1 | grep -i openssl",
+      "quietFailures": [
+        "Global defaults can be overridden on individual `bind ... ssl` lines."
+      ],
+      "sources": [
+        "https://www.rfc-editor.org/rfc/rfc10024"
+      ]
+    },
+    {
+      "technology": "jwt-jose",
+      "title": "JWT / JOSE Signatures",
+      "bucket": "signatures",
+      "urgency": "track_and_plan",
+      "owner": "you",
+      "summary": "Short-lived JWT auth signatures (RS256/ES256/EdDSA) are not exposed to Harvest-Now-Decrypt-Later confidentiality attacks. Keep tokens short-lived and track ML-DSA JOSE standards.",
+      "problemAlgorithm": "Classical RSA / ECDSA / EdDSA token signatures",
+      "solutionAlgorithm": "Keep tokens short-lived today; plan ML-DSA JOSE migration once standardized",
+      "steps": [
+        "Verify JWTs are used for short-lived authentication rather than long-term confidentiality.",
+        "Avoid RSA-OAEP / ECDH-ES JWE for multi-year encrypted storage; use hybrid age or KMS envelope encryption instead."
+      ],
+      "verifyCommand": "echo 'Review JWT token lifetimes and JWE usage manually'",
+      "quietFailures": [
+        "Encrypted JWE payloads stored long-term face HNDL exposure even though short-lived JWS tokens do not."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "symmetric",
+      "title": "Symmetric Key Length (128-bit)",
+      "bucket": "hygiene",
+      "urgency": "track_and_plan",
+      "owner": "you",
+      "summary": "AES-128 remains practical today, while AES-256-GCM or ChaCha20-Poly1305 gives full 128-bit post-quantum security margin under Grover's algorithm for long-lived archives.",
+      "problemAlgorithm": "128-bit symmetric encryption on long-lived data",
+      "solutionAlgorithm": "AES-256-GCM or ChaCha20-Poly1305 for new long-lived storage",
+      "steps": [
+        "Review whether the flagged 128-bit cipher protects multi-year archives or only ephemeral sessions.",
+        "Prefer AES-256-GCM or ChaCha20-Poly1305 for new at-rest vaults and backups."
+      ],
+      "verifyCommand": "echo 'Inspect flagged file:line for AES-128 usage'",
+      "quietFailures": [
+        "Prioritize asymmetric key-exchange and long-lived ciphertext fixes ahead of ephemeral AES-128 TLS cipher suites."
+      ],
+      "sources": [
+        "https://www.rfc-editor.org/rfc/rfc10024"
+      ]
+    },
+    {
+      "technology": "release-signing",
+      "title": "Software Update & Release Signing",
+      "bucket": "signatures",
+      "urgency": "track_and_plan",
+      "owner": "you",
+      "summary": "Release-signing schemes (Sparkle Ed25519, Tauri minisign) are signature-only and lower urgency than HNDL confidentiality, though dual-signing with ML-DSA-65 strengthens long-term trust.",
+      "problemAlgorithm": "Classical Ed25519 release signatures",
+      "solutionAlgorithm": "Track composite / dual ML-DSA-65 release signing",
+      "steps": [
+        "Verify update channels use HTTPS over hybrid TLS and pin signing public keys.",
+        "Plan additive ML-DSA-65 release verification as updater ecosystems adopt composite signatures."
+      ],
+      "verifyCommand": "echo 'Verify pinned release keys in build config'",
+      "quietFailures": [
+        "Update feeds served over HTTP or unpinned mirrors create immediate classical risks."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "key-material",
+      "title": "Private Key Block in Folder",
+      "bucket": "hygiene",
+      "urgency": "fix_now",
+      "owner": "you",
+      "summary": "A classical private key block was detected in this folder (reported by location only — Cloak never reads or prints key material). Keep private keys out of source repositories.",
+      "problemAlgorithm": "Private key stored inside project folder",
+      "solutionAlgorithm": "Move keys to 1Password / Cloak Secrets Broker and rotate if committed",
+      "steps": [
+        "Inspect the flagged file:line locally to check whether it is a real key or a synthetic test fixture.",
+        "Move real private keys out of the repository into 1Password / Cloak Secrets & SSH Broker and rotate any committed key.",
+        "Run `cloak scrub --check` before committing."
+      ],
+      "verifyCommand": "cloak scrub --check",
+      "quietFailures": [
+        "Deleting a committed private key in a new commit does not remove it from Git history."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "os-defaults",
+      "title": "macOS Cryptographic Posture",
+      "bucket": "key-exchange",
+      "urgency": "track_and_plan",
+      "owner": "you",
+      "summary": "macOS 26+ enables hybrid X25519MLKEM768 in URLSession and Safari, while Apple's bundled /usr/bin/openssl, /usr/bin/curl, and /usr/bin/python3 still link classical LibreSSL.",
+      "problemAlgorithm": "macOS bundled LibreSSL CLI tools & apple.conf SSH default",
+      "solutionAlgorithm": "macOS 26+ for native apps + ~/.ssh/config override & Homebrew OpenSSL 3.5+ for CLI",
+      "steps": [
+        "Keep macOS updated to 26+ for native URLSession/Safari hybrid PQ TLS.",
+        "Add the ~/.ssh/config `KexAlgorithms ^mlkem768x25519-sha256,sntrup761x25519-sha512` override for Apple SSH.",
+        "Use Homebrew OpenSSL 3.5+ and curl/Python builds for CLI workflows."
+      ],
+      "verifyCommand": "sw_vers -productVersion",
+      "quietFailures": [
+        "macOS security updates do not switch /usr/bin/openssl away from LibreSSL."
+      ],
+      "sources": [
+        "https://github.com/disler/post-quantum-cryptography-migrator"
+      ]
+    },
+    {
+      "technology": "tls-endpoint",
+      "title": "Live HTTPS / TLS Endpoint",
+      "bucket": "key-exchange",
+      "urgency": "prepare_soon",
+      "owner": "you",
+      "summary": "Tests whether a public HTTPS server negotiates TLS 1.3 hybrid X25519MLKEM768 key exchange. Disabled automatically in Local-only and Offline Session modes.",
+      "problemAlgorithm": "Classical TLS 1.3 X25519/P-256 or TLS 1.2 only",
+      "solutionAlgorithm": "TLS 1.3 with hybrid X25519MLKEM768 preferred",
+      "steps": [
+        "Run the OpenSSL 3.5+ probe command below to confirm whether the server accepts X25519MLKEM768.",
+        "If the server handles multi-year sensitive data (HNDL), enable X25519MLKEM768 on your edge/CDN or upgrade your origin proxy to OpenSSL 3.5+.",
+        "If the site serves only public pages or short-lived tokens, keep TLS 1.3 clean and track platform support without rushing a proxy change."
+      ],
+      "verifyCommand": "openssl s_client -connect example.com:443 -servername example.com -tls1_3 -groups X25519MLKEM768 </dev/null 2>&1 | grep -E 'New, |Negotiated TLS1.3 group|alert'",
+      "quietFailures": [
+        "Older firewalls or TLS-inspecting proxies can drop the larger ~1.2 KB hybrid ClientHello.",
+        "Running `/usr/bin/openssl` (LibreSSL) on macOS cannot negotiate X25519MLKEM768; use Homebrew `openssl@3`."
+      ],
+      "sources": [
+        "https://www.rfc-editor.org/rfc/rfc10024",
+        "https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/"
+      ]
+    }
+  ]
+}

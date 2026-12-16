@@ -622,19 +622,9 @@ impl ScienceOpJournal {
         changed
     }
 
-    fn boot_key(data_dir: &Path) -> PathBuf {
-        fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
-    }
-
     /// Runs file-locked crash recovery at most once per process boot per `data_dir`.
     pub fn recover_once_per_boot(data_dir: &Path) -> Result<(), ScienceError> {
-        let key = Self::boot_key(data_dir);
-        let set = SCIENCE_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
-        let already = set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
-        if !already {
-            let _ = Self::open(data_dir)?;
-        }
-        Ok(())
+        storage::recover_once_per_boot(&SCIENCE_BOOT_RECOVERED, data_dir, || Self::open(data_dir).map(|_| ()))
     }
 
     /// Explicit restart/boot open: atomically recovers any interrupted in-flight ops under file lock.
@@ -643,9 +633,7 @@ impl ScienceOpJournal {
         let (ops, _) = OwnerOnlyJournal::<Vec<ScienceOperation>>::new(path.clone())
             .read_or_reconcile(|ops| Self::recover_interrupted_ops(ops))
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        let key = Self::boot_key(data_dir);
-        let set = SCIENCE_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
-        set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        storage::mark_boot_recovered(&SCIENCE_BOOT_RECOVERED, data_dir);
         Ok(Self { path, ops })
     }
 
@@ -674,78 +662,40 @@ impl ScienceOpJournal {
     where
         F: FnOnce(&mut ScienceOperation) -> Result<bool, ScienceError>,
     {
-        let path = self.path.clone();
-        reject_symlink_path(&path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
-        if let Some(parent) = path.parent() {
-            storage::make_owner_only_dir(parent)
-                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        }
-        let mut inner_err: Option<ScienceError> = None;
-        let lock_res = storage::with_file_lock::<Option<(Vec<ScienceOperation>, ScienceOperation)>, std::io::Error>(
-            &path,
-            || {
-                let mut cur: Vec<ScienceOperation> =
-                    read_bounded_json(&path, crate::app_platform::DEFAULT_JOURNAL_MAX_BYTES)?
-                        .unwrap_or_default();
-                let Some(slot) = cur.iter_mut().find(|x| x.op_id == op_id) else {
-                    inner_err = Some(ScienceError::InvalidState(format!("op {op_id} not found")));
-                    return Ok(None);
-                };
-                match f(slot) {
-                    Ok(changed) => {
-                        let out = slot.clone();
-                        if changed {
-                            let bytes = serde_json::to_vec_pretty(&cur).map_err(std::io::Error::other)?;
-                            storage::write_owner_only_atomically(&path, &bytes)?;
-                        }
-                        Ok(Some((cur, out)))
-                    }
-                    Err(e) => {
-                        inner_err = Some(e);
-                        Ok(None)
-                    }
-                }
+        let (merged, saved) = OwnerOnlyJournal::<Vec<ScienceOperation>>::new(self.path.clone()).mutate_typed(
+            |cur| {
+                let slot = cur
+                    .iter_mut()
+                    .find(|x| x.op_id == op_id)
+                    .ok_or_else(|| ScienceError::InvalidState(format!("op {op_id} not found")))?;
+                let changed = f(slot)?;
+                Ok((changed, slot.clone()))
             },
-        )
-        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        if let Some(e) = inner_err {
-            return Err(e);
-        }
-        let (merged, saved) = lock_res
-            .ok_or_else(|| ScienceError::InvalidState(format!("op {op_id} not found")))?;
+            |e| ScienceError::UnsafePath(e.to_string()),
+            |e| ScienceError::JournalPersistence(e.to_string()),
+        )?;
         self.ops = merged;
         Ok(saved)
     }
 
     pub fn upsert(&mut self, op: ScienceOperation) -> Result<ScienceOperation, ScienceError> {
-        let path = self.path.clone();
-        reject_symlink_path(&path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
-        if let Some(parent) = path.parent() {
-            storage::make_owner_only_dir(parent)
-                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        }
-        let (merged, saved) = storage::with_file_lock::<(Vec<ScienceOperation>, ScienceOperation), std::io::Error>(
-            &path,
-            || {
-                let mut cur: Vec<ScienceOperation> =
-                    read_bounded_json(&path, crate::app_platform::DEFAULT_JOURNAL_MAX_BYTES)?
-                        .unwrap_or_default();
+        let (merged, saved) = OwnerOnlyJournal::<Vec<ScienceOperation>>::new(self.path.clone()).mutate_typed(
+            |cur| {
                 if let Some(slot) = cur.iter_mut().find(|x| x.op_id == op.op_id) {
                     *slot = op.clone();
                 } else if let Some(existing) = cur.iter().find(|x| {
                     x.idempotency_key == op.idempotency_key
                         && !matches!(x.phase, ScienceOpPhase::Failed | ScienceOpPhase::Cancelled)
                 }) {
-                    return Ok((cur.clone(), existing.clone()));
+                    return Ok((false, existing.clone()));
                 } else {
                     cur.insert(0, op.clone());
                 }
-                let bytes = serde_json::to_vec_pretty(&cur).map_err(std::io::Error::other)?;
-                storage::write_owner_only_atomically(&path, &bytes)?;
-                Ok((cur, op.clone()))
+                Ok((true, op.clone()))
             },
-        )
-        .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+            |e| ScienceError::UnsafePath(e.to_string()),
+            |e| ScienceError::JournalPersistence(e.to_string()),
+        )?;
         self.ops = merged;
         Ok(saved)
     }
@@ -1499,6 +1449,31 @@ impl ScienceController {
         self
     }
 
+    fn mutate_journal<T, R>(
+        &self,
+        file: &str,
+        f: impl FnOnce(&mut T) -> Result<R, String>,
+    ) -> Result<R, ScienceError>
+    where
+        T: Serialize + DeserializeOwned + Default,
+    {
+        self.journal::<T>(file)
+            .mutate_typed(
+                |v| f(v).map(|r| (true, r)).map_err(ScienceError::JournalPersistence),
+                |e| ScienceError::JournalPersistence(e.to_string()),
+                |e| ScienceError::JournalPersistence(e.to_string()),
+            )
+            .map(|(_, r)| r)
+    }
+
+    fn clean_actor(raw: Option<&str>) -> Option<String> {
+        raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    fn clean_citations(citations: Vec<String>) -> Vec<String> {
+        citations.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).take(50).collect()
+    }
+
     fn journal<T: Serialize + DeserializeOwned + Default>(&self, file: &str) -> OwnerOnlyJournal<T> {
         OwnerOnlyJournal::new(self.data_dir.join("science").join(file))
     }
@@ -1720,12 +1695,7 @@ impl ScienceController {
             ));
         }
         check_disallowed_bio_text(synth)?;
-        let clean_cites: Vec<String> = citations
-            .into_iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .take(50)
-            .collect();
+        let clean_cites = Self::clean_citations(citations);
         let entry = BiosResearchResult {
             research_id: format!("bio-res-{}", &Uuid::new_v4().simple().to_string()[..12]),
             mode: BiosResearchMode::LiteratureEvidenceOnly,
@@ -1745,13 +1715,11 @@ impl ScienceController {
             correctness_assessment: "Not Evaluated by Cloak".into(),
             citations: clean_cites,
         };
-        self.journal::<Vec<BiosResearchResult>>("research-cache.json")
-            .mutate(|list| {
-                list.insert(0, entry.clone());
-                list.truncate(MAX_LOCAL_RESEARCH_NOTES);
-                Ok(())
-            })
-            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        self.mutate_journal::<Vec<BiosResearchResult>, _>("research-cache.json", |list| {
+            list.insert(0, entry.clone());
+            list.truncate(MAX_LOCAL_RESEARCH_NOTES);
+            Ok(())
+        })?;
         Ok(entry)
     }
 
@@ -1872,6 +1840,19 @@ impl ScienceController {
             })
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
         Ok(lab)
+    }
+
+    fn ensure_lab_writable(&self, lab: &MoleculeLab, action: &str) -> Result<(), ScienceError> {
+        if lab.category == "localDraft" {
+            return Ok(());
+        }
+        verify_manifest_contract(lab.chain_id, &lab.contract_address, true).map_err(|_| {
+            ScienceError::UnverifiedContract(format!(
+                "Lab '{}' is a read-only observed Base contract until verified against an official Molecule deployment registry. {action}",
+                lab.name
+            ))
+        })?;
+        Ok(())
     }
 
     pub fn get_lab(&self, lab_id: &str) -> Result<MoleculeLab, ScienceError> {
@@ -2052,7 +2033,7 @@ impl ScienceController {
         visibility: &str,
         proposed_by: Option<&str>,
     ) -> Result<ScienceOperation, ScienceError> {
-        let _ = self.get_lab(lab_id)?;
+        let lab = self.get_lab(lab_id)?;
         let all: Vec<StagedSciencePayload> = self
             .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
             .load_read_only()
@@ -2072,14 +2053,27 @@ impl ScienceController {
         }
         if !staged.ready_for_review {
             return Err(ScienceError::DisclosureBlocked(
-                "Staged Lab artifact blocked by PrivacyShield.".into(),
+                concat!(
+                    "Staged Lab artifact blocked by PrivacyShield. Remove flagged secrets, ",
+                    "personal info, or private terms and re-stage before proposing.",
+                )
+                .into(),
             ));
         }
+        self.ensure_lab_writable(
+            &lab,
+            "Switch to or create a local room (e.g. 'mol-local-draft-lab') to stage and commit files.",
+        )?;
         if visibility.eq_ignore_ascii_case("privateEncryptedLocally")
             && !UnverifiedProtocolEnvelope.is_upstream_verified()
         {
             return Err(ScienceError::UpstreamCryptoSpecRequired(
-                "Cannot publish PrivateEncryptedLocally until upstream MoleculeEnvelope spec is verified.".into(),
+                concat!(
+                    "Cannot publish PrivateEncryptedLocally until upstream MoleculeEnvelope ",
+                    "spec is verified. Use visibility 'localConfidential' for local rooms ",
+                    "or 'public' for intentionally public artifacts.",
+                )
+                .into(),
             ));
         }
         let mut op = ScienceOperation::new_prepared(
@@ -2105,10 +2099,7 @@ impl ScienceController {
         op.target_lab_id = Some(lab_id.into());
         op.stage_id = Some(stage_id.into());
         op.target_visibility = Some(visibility.into());
-        op.proposed_by = proposed_by
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        op.proposed_by = Self::clean_actor(proposed_by);
         ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
@@ -2128,7 +2119,11 @@ impl ScienceController {
         role: &str,
         proposed_by: Option<&str>,
     ) -> Result<ScienceOperation, ScienceError> {
-        let _ = self.get_lab(lab_id)?;
+        let lab = self.get_lab(lab_id)?;
+        self.ensure_lab_writable(
+            &lab,
+            "Role updates are only enabled on local rooms (e.g. 'mol-local-draft-lab').",
+        )?;
         let clean_member = member_id.trim();
         if clean_member.is_empty() || clean_member.len() > 120 {
             return Err(ScienceError::InvalidState(
@@ -2149,10 +2144,7 @@ impl ScienceController {
         op.target_lab_id = Some(lab_id.into());
         op.target_member_id = Some(clean_member.into());
         op.target_role = Some(target);
-        op.proposed_by = proposed_by
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        op.proposed_by = Self::clean_actor(proposed_by);
         ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
@@ -2188,26 +2180,56 @@ impl ScienceController {
         }
     }
 
-    pub fn cancel_op_with_ledger(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
-        let mut journal = ScienceOpJournal::open_live(&self.data_dir)?;
+    fn cleanup_stage_if_unreferenced(
+        &self,
+        journal: &ScienceOpJournal,
+        exclude_op_id: Uuid,
+        stage_id: &str,
+    ) {
+        let still_referenced = journal.list().iter().any(|other| {
+            other.op_id != exclude_op_id
+                && other.stage_id.as_deref() == Some(stage_id)
+                && matches!(other.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved)
+        });
+        if !still_referenced {
+            self.cleanup_consumed_stage(stage_id);
+        }
+    }
+
+    fn open_op_journal_and_ledger(
+        &self,
+        op_id: Uuid,
+    ) -> Result<(ScienceOpJournal, Option<SpendLedger>), ScienceError> {
+        let journal = ScienceOpJournal::open_live(&self.data_dir)?;
         let needs_ledger = journal
             .get(op_id)
             .and_then(|o| o.spend_reservation_id)
             .is_some();
-        let mut ledger = needs_ledger
+        let ledger = needs_ledger
             .then(|| SpendLedger::open_live(Some(self.data_dir.join("spend-ledger.json")), 200));
+        Ok((journal, ledger))
+    }
+
+    fn mark_op_completed(
+        journal: &mut ScienceOpJournal,
+        op_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ScienceOperation, ScienceError> {
+        journal.mutate_op_locked(op_id, |slot| {
+            slot.phase = ScienceOpPhase::Completed;
+            slot.action_outcome = ScienceOutcomeTrack::Confirmed;
+            slot.updated_at = now;
+            Ok(true)
+        })
+    }
+
+    pub fn cancel_op_with_ledger(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
+        let (mut journal, mut ledger) = self.open_op_journal_and_ledger(op_id)?;
         let op = journal.cancel_op(op_id, ledger.as_mut())?;
         if op.kind == ScienceOpKind::MoleculeStageUpload
             && let Some(ref sid) = op.stage_id
         {
-            let still_referenced = journal.list().iter().any(|other| {
-                other.op_id != op.op_id
-                    && other.stage_id.as_deref() == Some(sid.as_str())
-                    && matches!(other.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved)
-            });
-            if !still_referenced {
-                self.cleanup_consumed_stage(sid);
-            }
+            self.cleanup_stage_if_unreferenced(&journal, op.op_id, sid);
         }
         Ok(op)
     }
@@ -2219,13 +2241,7 @@ impl ScienceController {
         tx_hash: Option<String>,
         via_mcp: bool,
     ) -> Result<ScienceOperation, ScienceError> {
-        let mut journal = ScienceOpJournal::open_live(&self.data_dir)?;
-        let needs_ledger = journal
-            .get(op_id)
-            .and_then(|o| o.spend_reservation_id)
-            .is_some();
-        let mut ledger = needs_ledger
-            .then(|| SpendLedger::open_live(Some(self.data_dir.join("spend-ledger.json")), 200));
+        let (mut journal, mut ledger) = self.open_op_journal_and_ledger(op_id)?;
         journal.reconcile_op(op_id, remote_completed, tx_hash, via_mcp, ledger.as_mut())
     }
 
@@ -2318,6 +2334,8 @@ impl ScienceController {
                             ));
                         }
                         verified_local_stage = Some((lab_id, staged));
+                    } else {
+                        self.ensure_lab_writable(&lab, "Use a local room to commit files.")?;
                     }
                 }
             }
@@ -2444,20 +2462,8 @@ impl ScienceController {
                 })
                 .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
             let consumed_stage = staged.stage_id.clone();
-            op = journal.mutate_op_locked(op_id, |slot| {
-                slot.phase = ScienceOpPhase::Completed;
-                slot.action_outcome = ScienceOutcomeTrack::Confirmed;
-                slot.updated_at = now;
-                Ok(true)
-            })?;
-            let still_referenced = journal.list().iter().any(|other| {
-                other.op_id != op_id
-                    && other.stage_id.as_deref() == Some(consumed_stage.as_str())
-                    && matches!(other.phase, ScienceOpPhase::Prepared | ScienceOpPhase::Approved)
-            });
-            if !still_referenced {
-                self.cleanup_consumed_stage(&consumed_stage);
-            }
+            op = Self::mark_op_completed(&mut journal, op_id, now)?;
+            self.cleanup_stage_if_unreferenced(&journal, op_id, &consumed_stage);
             return Ok(op);
         }
         if let Some((lab_id, member_id, role)) = verified_role_apply {
@@ -2481,12 +2487,7 @@ impl ScienceController {
                     Ok(())
                 })
                 .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-            return journal.mutate_op_locked(op_id, |slot| {
-                slot.phase = ScienceOpPhase::Completed;
-                slot.action_outcome = ScienceOutcomeTrack::Confirmed;
-                slot.updated_at = now;
-                Ok(true)
-            });
+            return Self::mark_op_completed(&mut journal, op_id, now);
         }
         Ok(op)
     }
@@ -2516,12 +2517,7 @@ impl ScienceController {
             query_kind: "evidenceSynthesis".into(),
             raw_capability_override: None,
         })?;
-        let clean_cites: Vec<String> = citations
-            .into_iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .take(50)
-            .collect();
+        let clean_cites = Self::clean_citations(citations);
         let cite_section = if clean_cites.is_empty() {
             String::new()
         } else {
@@ -2554,13 +2550,11 @@ impl ScienceController {
             browser_url: "https://openlabs.bio".into(),
             created_at: Utc::now(),
         };
-        self.journal::<Vec<OpenLabsPostDraft>>("staged-openlabs.json")
-            .mutate(|all| {
-                all.insert(0, draft.clone());
-                all.truncate(MAX_OPENLABS_DRAFTS);
-                Ok(())
-            })
-            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        self.mutate_journal::<Vec<OpenLabsPostDraft>, _>("staged-openlabs.json", |all| {
+            all.insert(0, draft.clone());
+            all.truncate(MAX_OPENLABS_DRAFTS);
+            Ok(())
+        })?;
         Ok(draft)
     }
 
@@ -2601,10 +2595,7 @@ impl ScienceController {
             None,
         );
         op.stage_id = Some(draft_id.into());
-        op.proposed_by = proposed_by
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        op.proposed_by = Self::clean_actor(proposed_by);
         ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
@@ -2634,16 +2625,14 @@ impl ScienceController {
                 "Bio Launchpad listing '{launch_id}' not found"
             )));
         }
-        self.journal::<Vec<String>>("launch-watchlist.json")
-            .mutate(|list| {
-                if let Some(pos) = list.iter().position(|x| x == launch_id) {
-                    list.remove(pos);
-                } else {
-                    list.push(launch_id.to_string());
-                }
-                Ok(())
-            })
-            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
+        self.mutate_journal::<Vec<String>, _>("launch-watchlist.json", |list| {
+            if let Some(pos) = list.iter().position(|x| x == launch_id) {
+                list.remove(pos);
+            } else {
+                list.push(launch_id.to_string());
+            }
+            Ok(())
+        })?;
         Ok(self.list_launches())
     }
 
@@ -2735,11 +2724,77 @@ impl ScienceController {
             None,
         );
         op.target_lab_id = Some(lab_id.into());
-        op.proposed_by = proposed_by
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        op.proposed_by = Self::clean_actor(proposed_by);
         ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
+    }
+
+    /// Structured action-graph readiness summary so agents and UI never hit dead ends blindly.
+    pub fn action_graph_readiness(&self) -> Value {
+        let gate = self.network_gate();
+        let labs = self.list_labs();
+        let (writable, readonly): (Vec<&MoleculeLab>, Vec<&MoleculeLab>) =
+            labs.iter().partition(|l| l.category == "localDraft");
+        let ops = ScienceOpJournal::open_live(&self.data_dir)
+            .map(|j| j.list().to_vec())
+            .unwrap_or_default();
+        let is_legal = |o: &ScienceOperation| o.privacy_profile == SciencePrivacyProfile::Legal;
+        let pending_approval = ops.iter().filter(|o| o.phase == ScienceOpPhase::Prepared && !is_legal(o)).count();
+        let pending_legal = ops.iter().filter(|o| o.phase == ScienceOpPhase::Prepared && is_legal(o)).count();
+        let reconciling = ops
+            .iter()
+            .filter(|o| matches!(o.phase, ScienceOpPhase::Reconciling | ScienceOpPhase::ChallengeRequested))
+            .count();
+        let idents = self.identities();
+        let configured: Vec<&str> = idents.iter().filter(|i| i.configured).map(|i| i.label.as_str()).collect();
+        let missing: Vec<Value> = idents
+            .iter()
+            .filter(|i| !i.configured)
+            .map(|i| {
+                let unblock = match i.kind {
+                    ScienceIdentityKind::CloakWallet => "Create or fund a wallet in Cloud & Funds when live paid writes open.",
+                    ScienceIdentityKind::CloakUser => "Uses macOS Touch ID / owner sign-in.",
+                    _ => "Optional: set in Work → Bio → Setup, Keys & Activity when live remote sync is needed.",
+                };
+                json!({ "kind": i.kind, "label": i.label, "unblock": unblock })
+            })
+            .collect();
+        let mut next_steps: Vec<String> = Vec::new();
+        if !gate.allowed {
+            let why = gate.reason.as_deref().unwrap_or("Local-only mode");
+            next_steps.push(format!("Outbound research preview paused ({why}). Open Settings → General → Security, or continue offline."));
+        }
+        if pending_approval > 0 {
+            next_steps.push(format!("{pending_approval} operation(s) awaiting human Touch ID approval in Work → Bio."));
+        }
+        if pending_legal > 0 {
+            next_steps.push(format!("{pending_legal} legal handoff item(s) require browser review at https://app.molecule.xyz."));
+        }
+        if reconciling > 0 {
+            next_steps.push(format!(
+                "{reconciling} interrupted operation(s) need reconciliation in Work → Bio or cloak_science_reconcile_op."
+            ));
+        }
+        json!({
+            "networkGate": gate,
+            "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+            "envelopeHint": concat!(
+                "Use 'localConfidential' or 'public' for local rooms; ",
+                "'privateEncryptedLocally' awaits upstream MoleculeEnvelope verification.",
+            ),
+            "writableLabIds": writable.iter().map(|l| l.lab_id.as_str()).collect::<Vec<_>>(),
+            "readOnlyLabIds": readonly.iter().map(|l| l.lab_id.as_str()).collect::<Vec<_>>(),
+            "pendingApprovalCount": pending_approval,
+            "pendingLegalHandoffCount": pending_legal,
+            "reconcilingCount": reconciling,
+            "configuredIdentities": configured,
+            "missingIdentities": missing,
+            "worksOfflineWithZeroAccountOrFunds": [
+                "cloak_bio_search_research", "cloak_bio_stage_openlabs_post",
+                "cloak_mol_list_labs", "cloak_mol_stage_upload", "cloak_mol_propose_upload",
+                "cloak_mol_propose_role_change", "cloak_bio_list_launches", "cloak_mol_get_tokenization"
+            ],
+            "nextSteps": next_steps,
+        })
     }
 
     pub fn get_op(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
@@ -2779,15 +2834,12 @@ pub struct ScienceMcpContext {
     pub require_tor: Option<bool>,
     pub tor_socks_port: Option<u16>,
     pub tor_socks_unix_path: Option<String>,
+    pub private_terms: Vec<String>,
     pub private_corpus: Vec<(String, String)>,
 }
 
 pub(crate) fn mcp_tool_def(name: &str, desc: &str, props: Value, req: &[&str]) -> Value {
-    let mut schema = json!({ "type": "object", "properties": props });
-    if !req.is_empty() {
-        schema["required"] = json!(req);
-    }
-    json!({ "name": name, "description": desc, "inputSchema": schema })
+    crate::app_platform::mcp_tool_def(name, desc, props, req, false)
 }
 
 pub(crate) fn mcp_req_str<'a>(args: &'a Value, k: &str) -> Result<&'a str, (u16, &'static str, String)> {
@@ -2806,18 +2858,18 @@ pub(crate) fn build_string_props(keys: &[&str]) -> Value {
     )
 }
 
+pub(crate) fn extend_unique_terms<S: AsRef<str>>(dst: &mut Vec<String>, src: impl IntoIterator<Item = S>) {
+    for raw in src {
+        let t = raw.as_ref().trim();
+        if !t.is_empty() && !dst.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            dst.push(t.into());
+        }
+    }
+}
+
 fn merge_arg_private_terms(cfg: &mut ScienceRuntimeConfig, args: &Value) {
     if let Some(terms) = args.get("privateTerms").and_then(Value::as_array) {
-        for t in terms
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !cfg.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                cfg.private_terms.push(t.into());
-            }
-        }
+        extend_unique_terms(&mut cfg.private_terms, terms.iter().filter_map(Value::as_str));
     }
 }
 
@@ -2904,10 +2956,12 @@ pub fn dispatch_science_mcp_tool_with_context(
             || ctx.require_tor.unwrap_or(ctrl.config.require_tor);
     }
     let actor = ctx.caller_label.as_deref();
+    extend_unique_terms(&mut ctrl.config.private_terms, &ctx.private_terms);
     let out = match name {
         "cloak_bio_search_research" => json!({"results": ctrl.search_research(req("query")?, args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize).map_err(err)?}),
         "cloak_bio_get_project" => json!({"project": ctrl.get_project(req("projectId")?).map_err(err)?}),
         "cloak_bio_research" => {
+            merge_arg_private_terms(&mut ctrl.config, args);
             let r = BioResearchRequest {
                 question: req("question")?.into(),
                 query_kind: opt("queryKind").unwrap_or("papers").into(),
@@ -2930,10 +2984,38 @@ pub fn dispatch_science_mcp_tool_with_context(
             let cid = args.get("chainId").and_then(Value::as_u64);
             json!({"operation": ctrl.propose_launch_action(req("launchId")?, req("action")?, opt("contractAddress"), cid).map_err(err)?})
         }
-        "cloak_mol_list_labs" => json!({"labs": ctrl.list_labs()}),
+        "cloak_mol_list_labs" => {
+            let labs = ctrl.list_labs();
+            let writable_ids: Vec<&str> = labs.iter().filter(|l| l.category == "localDraft").map(|l| l.lab_id.as_str()).collect();
+            json!({
+                "labs": labs,
+                "writableLabIds": writable_ids,
+                "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+            })
+        }
         "cloak_mol_get_lab" => {
             let lab_id = req("labId")?;
-            json!({"lab": ctrl.get_lab(lab_id).map_err(err)?, "roles": ctrl.list_roles(lab_id).map_err(err)?})
+            let lab = ctrl.get_lab(lab_id).map_err(err)?;
+            let writable = lab.category == "localDraft";
+            let blocked: Vec<&str> = if writable {
+                vec![
+                    "privateEncryptedLocally upload (awaiting upstream MoleculeEnvelope verification)",
+                    "owner role transfer (legal non-delegable)",
+                ]
+            } else {
+                vec![
+                    "propose_upload (observed Base contract is read-only)",
+                    "propose_role_change (observed Base contract is read-only)",
+                    "owner role transfer (legal non-delegable)",
+                ]
+            };
+            json!({
+                "lab": lab,
+                "roles": ctrl.list_roles(lab_id).map_err(err)?,
+                "writableLocally": writable,
+                "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+                "blockedActions": blocked,
+            })
         }
         "cloak_mol_list_files" => json!({"files": ctrl.list_files(req("labId")?).map_err(err)?}),
         "cloak_mol_get_provenance" => json!({"provenance": ctrl.get_provenance(req("labId")?, opt("fileId")).map_err(err)?}),
@@ -2951,7 +3033,10 @@ pub fn dispatch_science_mcp_tool_with_context(
                 .unwrap_or(false);
             json!({"operation": ctrl.propose_tokenization(req("labId")?, opt("summary").unwrap_or(""), accept_legal, actor).map_err(err)?})
         }
-        "cloak_science_list_ops" => json!({"operations": ScienceOpJournal::open_live(data_dir).map_err(err)?.list()}),
+        "cloak_science_list_ops" => json!({
+            "operations": ScienceOpJournal::open_live(data_dir).map_err(err)?.list(),
+            "readiness": ctrl.action_graph_readiness(),
+        }),
         "cloak_science_get_op" => {
             let id = Uuid::parse_str(req("opId")?).map_err(|e| (400, "invalid_request", e.to_string()))?;
             json!({"operation": ctrl.get_op(id).map_err(err)?})

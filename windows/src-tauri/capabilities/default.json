@@ -55,6 +55,7 @@
         { "url": "https://darkbloom.dev/*" },
         { "url": "https://console.darkbloom.dev/*" },
         { "url": "https://antscan.co/*" },
+        { "url": "https://antseed.ai" },
         { "url": "https://venice.ai" },
         { "url": "https://venice.ai/*" },
         { "url": "https://diem-calculator.venice.ai" },

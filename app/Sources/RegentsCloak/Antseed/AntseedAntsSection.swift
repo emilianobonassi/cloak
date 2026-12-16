@@ -8,8 +8,14 @@ struct AntseedAntsSection: View {
         var id: String { switch self { case .stake(let pool): "stake \(pool.id)"; case .extend(let position): "extend \(position.id)" } }
     }
 
-    let mode: AntseedMode; let confirm: (AntseedConfirm) -> Void
+    let mode: AntseedMode
+    let openUse: () -> Void
+    let confirm: (AntseedConfirm) -> Void
     @State private var lock: Lock?; @State private var leaving: Int?; @State private var acceptBurn = false
+
+    private var knownNoGas: Bool {
+        Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false
+    }
 
     @State private var previewID: UUID?
     @State private var positionLimit = 20; @State private var poolLimit = 20; @State private var noticeLimit = 10
@@ -32,10 +38,25 @@ struct AntseedAntsSection: View {
 
     var body: some View {
         Group {
+            AntseedActionGuideSection(steps: AntseedActionGraph.antsSteps(mode: mode)) { intent in
+                switch intent {
+                case .switchToUse: openUse()
+                case .checkCliSetup: Task { await mode.recheck() }
+                case .copyWalletAddress:
+                    if case .ready(let addr) = mode.wallet { _ = Clipboard.copy(addr) }
+                default: break
+                }
+            }
             Section {
             if !mode.canUseWallet {
-                Text("An available Antseed wallet is required. Check setup in Use.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AntseedAdaptiveRow {
+                    Text("An available Antseed wallet is required. Start Antseed in Use to create one.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    if mode.wallet == .missing {
+                        Button("Go to Use", action: openUse).buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    }
+                }
             } else if let failure = mode.antsFailure { AntseedFailureRow(failure: failure) { Task { await mode.refreshAnts() } } }
             if let ants = mode.ants {
                 LabeledContent("ANTS") { tokenText(ants.wallet?.ants, "ANTS") }
@@ -66,22 +87,30 @@ struct AntseedAntsSection: View {
             let knownNoRewards = Antseed.hasPositiveUnits(mode.ants?.rewards?.total) == false
             AntseedAdaptiveRow {
                 if knownNoRewards {
-                    Text("No pending rewards to claim.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    CaptionNote("No pending rewards to claim.")
+                } else if knownNoGas {
+                    CaptionNote("Add a little ETH on Base for gas before claiming rewards.", color: .orange)
                 }
             } trailing: {
                 HStack(spacing: 8) {
                     AntseedPressPill(mode: mode) { $0 == .claimRewards }
                     Button("Claim Rewards") {
                         confirm(AntseedConfirm(title: "Claim rewards?", message: "Your pending ANTS rewards move to your wallet. The transaction needs a little ETH on Base.", button: "Claim Rewards", action: .claimRewards, reason: "Authenticate to claim ANTS rewards."))
-                    }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || mode.ants == nil || knownNoRewards)
+                    }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || mode.ants == nil || knownNoRewards || knownNoGas)
                 }
             }
             AntseedProcessRow(mode: mode, role: .dashboard, start: mode.openDashboard)
         } header: {
-            HStack {
-                Text("Staking"); Spacer()
-                if mode.loadingAnts { ProgressView().controlSize(.mini).accessibilityLabel("Loading ANTS") }
-                Button("Refresh") { Task { await mode.refreshAnts() } }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || mode.loadingAnts)
+            AntseedAdaptiveRow {
+                Text("Staking")
+            } trailing: {
+                HStack(spacing: 8) {
+                    if mode.loadingAnts { ProgressView().controlSize(.mini).accessibilityLabel("Loading ANTS") }
+                    Button("Refresh") { Task { await mode.refreshAnts() } }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(!mode.canUseWallet || mode.loadingAnts)
+                }
             }
         }
         if let positions = mode.positions?.positions {
@@ -113,9 +142,10 @@ struct AntseedAntsSection: View {
                             TMFlowLayout(spacing: 8) {
                                 if pool.stakeable == false { Text("Not open for stake").font(.caption).foregroundStyle(.secondary) }
                                 else if knownNoAnts { Text("No ANTS balance").font(.caption).foregroundStyle(.secondary) }
+                                else if knownNoGas { Text("Needs Base ETH gas").font(.caption).foregroundStyle(.orange) }
                                 AntseedPressPill(mode: mode) { if case .stake(_, pool.agentId, _) = $0 { true } else { false } }
                                 Button("Stake") { lock = .stake(pool) }.controlSize(.small).fixedSize()
-                                    .disabled(!mode.canUseWallet || pool.stakeable == false || knownNoAnts)
+                                    .disabled(!mode.canUseWallet || pool.stakeable == false || knownNoAnts || knownNoGas)
                             }
                         }
                     }
@@ -156,9 +186,12 @@ struct AntseedAntsSection: View {
             }
             TMFlowLayout(spacing: 8) {
                 AntseedPressPill(mode: mode) { if case .extend(position.id, _) = $0 { true } else { false } }
-                Button("Extend") { lock = .extend(position) }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet)
+                Button("Extend") { lock = .extend(position) }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || knownNoGas)
                 AntseedPressPill(mode: mode) { if case .maxLock(position.id, _) = $0 { true } else { false } }
-                Button(position.maxLocked == true ? "Max Lock Off" : "Max Lock") { maxLock(position) }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet)
+                Button(position.maxLocked == true ? "Max Lock Off" : "Max Lock") { maxLock(position) }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!mode.canUseWallet || knownNoGas)
                 AntseedPressPill(mode: mode) { $0 == .withdrawPreview(positions: [position.id]) }
                 Button("Withdraw") {
                     guard mode.canUseWallet, !previewing else { return }
@@ -175,26 +208,27 @@ struct AntseedAntsSection: View {
         let check = mode.activity.first { $0.owner == mode.wallet && $0.id == previewID && $0.action == .withdrawPreview(positions: [position.id]) }
         let reviewed = check?.state == .succeeded && check?.lines.isEmpty == false
         if let check, !check.lines.isEmpty {
-            ScrollView {
-                Text(verbatim: check.lines.joined(separator: "\n")).font(.caption.monospaced())
-                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight).frame(maxHeight: min(previewMaxHeight, 320))
-            .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            AntseedLogBox(lines: check.lines, maxHeight: min(previewMaxHeight, 320))
         }
         if !reviewed {
             Text(check?.state == .running ? "Checking withdrawal…" : "A successful withdrawal check is required. Choose Withdraw to retry.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
+        Toggle(isOn: $acceptBurn) {
+            Text("I accept the early-exit burn").fixedSize(horizontal: false, vertical: true)
+        }.toggleStyle(.checkbox).disabled(!reviewed)
+        if knownNoGas {
+            Text("Add a little ETH on Base for gas before withdrawing ANTS.")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
         TMFlowLayout(spacing: 8) {
-            Toggle("I accept the early-exit burn", isOn: $acceptBurn).toggleStyle(.checkbox).disabled(!reviewed)
             AntseedPressPill(mode: mode) { if case .withdraw(let ids, _) = $0 { ids == [position.id] } else { false } }
             Button("Withdraw ANTS", role: .destructive) {
                 confirm(AntseedConfirm(
                     title: "Withdraw position #\(position.id)?",
                     message: acceptBurn ? "The ANTS returns to your wallet. Leaving before the lock ends burns part of it, as the check above shows." : "The ANTS returns to your wallet. If the lock hasn't ended, Antseed refuses unless you accept the burn.",
                     button: "Withdraw ANTS", action: .withdraw(positions: [position.id], acceptBurn: acceptBurn), reason: "Authenticate to withdraw ANTS position \(position.id).", destructive: true))
-            }.controlSize(.small).fixedSize().disabled(!reviewed || !mode.canUseWallet)
+            }.controlSize(.small).fixedSize().disabled(!reviewed || !mode.canUseWallet || knownNoGas)
             Button("Close") { leaving = nil; previewID = nil; acceptBurn = false }.controlSize(.small).fixedSize()
         }
     }
@@ -241,8 +275,9 @@ private struct AntseedLockSheet: View {
             guard case .stake = lock, let valid, let walletAntsExact else { return false }
             return Antseed.compareDecimal(valid, walletAntsExact) == .orderedDescending
         }()
+        let knownNoGas = Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false
         let canSubmit: Bool = {
-            guard mode.canUseWallet else { return false }
+            guard mode.canUseWallet, !knownNoGas else { return false }
             if case .stake = lock { return valid != nil && !exceedsBalance }
             return true
         }()
@@ -251,13 +286,21 @@ private struct AntseedLockSheet: View {
                 switch lock {
                 case .stake(let pool):
                     Text("Stake ANTS").font(.headline)
-                    LabeledContent("Seller") {
+                    AntseedAdaptiveRow(alignment: .top) {
+                        Text("Seller").foregroundStyle(.secondary)
+                    } trailing: {
                         Text(verbatim: sellerName(pool)).lineLimit(2).truncationMode(.middle).help(sellerName(pool))
                     }
-                    LabeledContent("Amount") {
+                    AntseedAdaptiveRow {
+                        Text("Amount").foregroundStyle(.secondary)
+                    } trailing: {
                         HStack(spacing: 6) {
-                            TextField("Amount", text: $amount, prompt: Text("100")).labelsHidden().textFieldStyle(.roundedBorder)
-                                .monospacedDigit().environment(\.layoutDirection, .leftToRight).frame(minWidth: 110, idealWidth: 150, maxWidth: 180)
+                            TextField("Amount", text: $amount, prompt: Text("100"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .monospacedDigit()
+                                .environment(\.layoutDirection, .leftToRight)
+                                .frame(minWidth: 100, idealWidth: 150, maxWidth: 180)
                             Text("ANTS").foregroundStyle(.secondary).fixedSize()
                         }
                     }
@@ -272,6 +315,8 @@ private struct AntseedLockSheet: View {
                 Text(verbatim: consequence(clamped, valid)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 let hint: Text? = if !mode.canUseWallet {
                     Text("Wallet unavailable").font(.caption).foregroundStyle(.orange)
+                } else if knownNoGas {
+                    Text("Needs Base ETH for gas").font(.caption).foregroundStyle(.orange)
                 } else if case .stake = lock, valid == nil {
                     Text("Enter an ANTS amount").font(.caption).foregroundStyle(.secondary)
                 } else { nil }

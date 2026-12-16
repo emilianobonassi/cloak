@@ -88,6 +88,7 @@ public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
     public var neuralPiiFailClosed = true
     public var globalPrivateTermsDigest = ""
     public var spendDailyRemainingMicroUsd: UInt64?
+    public var paranoidModeEnabled: Bool? = nil
 
     public init(
         securityProfile: String = "localOnly",
@@ -496,7 +497,13 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         self.approvalBindingV3 = approvalBindingV3
     }
 
-    public static let v3RequiredOperationIds: Set<String> = ["cloak_pack_save_handoff"]
+    public static let v3RequiredOperationIds: Set<String> = [
+        "cloak_pack_save_handoff",
+        "cloak_antseed_propose_action",
+        "antseed.payout_link",
+        "antseed.value_action",
+        "agent_patch_apply",
+    ]
 
     public var requiresApprovalBindingV3: Bool {
         Self.v3RequiredOperationIds.contains(opId)
@@ -839,11 +846,6 @@ public protocol CloakCapabilityProvider: Sendable {
     func execute(job: DurableJob, proposal: WorkProposal?, argumentsJSON: Data, context: CapabilityContext) async throws -> CapabilityExecutionResult
     func reconcile(job: DurableJob, context: CapabilityContext) async throws -> JobState
     func stop(job: DurableJob) async -> JobStopResult
-}
-
-public protocol WorkInboxSubmitting: Sendable {
-    func submitProposal(_ proposal: WorkProposal) async throws
-    func reportAttention(jobId: UUID, summary: String, actionHint: String) async
 }
 
 // MARK: - Detached Async FFI Facade (Zero @MainActor Blocking I/O)

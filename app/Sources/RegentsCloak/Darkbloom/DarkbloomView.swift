@@ -36,11 +36,18 @@ struct DarkbloomView: View {
     @State private var flashDownload = false
     @State private var flashTask: Task<Void, Never>?
 
-    private var networkServingAllowed: Bool {
-        settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
+    private var networkServingAllowed: Bool { settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced }
+    private var actionGraph: DarkbloomActionGraph {
+        mode.actionGraph(
+            networkServingAllowed: networkServingAllowed,
+            offlineSessionEnforced: settings.offlineSessionEnforced,
+            securityProfileTitle: settings.securityProfile.title,
+            idleMaxRAMGB: settings.servingIdleMaxRAMGB
+        )
     }
 
     var body: some View {
+        let graph = actionGraph
         Group {
             if mode.state == .unsupported {
                 ContentUnavailableView("Needs macOS 27", systemImage: "exclamationmark.triangle",
@@ -55,13 +62,18 @@ struct DarkbloomView: View {
                     }
                     DarkbloomBrandHeader()
                     if (!settings.securityProfile.allowsNetworkServing || settings.offlineSessionEnforced) && !mode.connected {
+                        let pauseText = settings.offlineSessionEnforced
+                            ? "Offline Session turns off Darkbloom Earn until turned off in Settings → General."
+                            : "\(settings.securityProfile.title) turns off Darkbloom Earn. "
+                                + "Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn."
+                        let pauseSymbol = settings.offlineSessionEnforced ? "wifi.slash" : settings.securityProfile.symbol
                         Section {
-                            if settings.offlineSessionEnforced {
-                                Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
+                            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                                Label(pauseText, systemImage: pauseSymbol)
                                     .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
-                                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            } trailing: {
+                                Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }
+                                    .controlSize(.small).fixedSize()
                             }
                         }
                     }
@@ -74,8 +86,19 @@ struct DarkbloomView: View {
                         }
                         switch tab {
                         case .serve:
+                            if let nextStep = graph.nextStep {
+                                DarkbloomActionGuideSection(nextStep: nextStep, onRemediate: performRemediation)
+                            }
                             DarkbloomHardwareStrip(topology: mode.hardwareTopology, sample: mode.hardwareSample)
-                            DarkbloomServingSection(mode: mode, settings: settings, onSelectMode: selectServingMode, onOpenModels: { tab = .models })
+                            DarkbloomServingSection(
+                                mode: mode,
+                                settings: settings,
+                                fundingNote: graph.fundingNote,
+                                onSelectMode: selectServingMode,
+                                onOpenModels: { tab = .models },
+                                onOpenHardware: { tab = .hardware },
+                                onOpenSettings: { AppDelegate.current?.showSettings(on: .general) }
+                            )
                             if !mode.changes.isEmpty { DarkbloomCurrentSetupSection(changes: mode.changes) }
                             DarkbloomNetworksSection()
                         case .models:
@@ -85,10 +108,18 @@ struct DarkbloomView: View {
                                 networkServingAllowed: networkServingAllowed,
                                 flashDownload: flashDownload,
                                 onRequestSwitch: requestModelSwitch,
-                                onRequestCancelDownload: { cancellingOp = $0 }
+                                onRequestCancelDownload: { cancellingOp = $0 },
+                                onOpenHardware: { tab = .hardware },
+                                onOpenSettings: { AppDelegate.current?.showSettings(on: .general) }
                             )
                         case .activity:
-                            DarkbloomActivitySection(mode: mode, idleMaxRAMGB: settings.servingIdleMaxRAMGB, networkServingAllowed: networkServingAllowed)
+                            DarkbloomActivitySection(
+                                mode: mode,
+                                idleMaxRAMGB: settings.servingIdleMaxRAMGB,
+                                networkServingAllowed: networkServingAllowed,
+                                onOpenSettings: { AppDelegate.current?.showSettings(on: .general) },
+                                onRunChecks: runVerificationChecks
+                            )
                         case .hardware:
                             DarkbloomHardwareStrip(topology: mode.hardwareTopology, sample: mode.hardwareSample)
                             DarkbloomHardwareControlsSection(mode: mode)
@@ -108,6 +139,7 @@ struct DarkbloomView: View {
         }
         .frame(minWidth: embedded ? nil : 500, minHeight: embedded ? nil : 520)
         .textSelection(.enabled)
+        .onChange(of: networkServingAllowed, initial: true) { _, allowed in mode.enforceSecurityProfile(allowsNetworkServing: allowed) }
         .onChange(of: isVisible, initial: true) { _, visible in
             if embedded {
                 if visible {
@@ -187,6 +219,85 @@ struct DarkbloomView: View {
     }
 
     private var confirmed: [DarkbloomMode.Change] { pendingMode == nil ? mode.changes : mode.changes.filter { $0 != .network } }
+
+    private func runVerificationChecks() {
+        tab = .hardware
+        mode.runDiagnostic("doctor")
+    }
+
+    private func performRemediation(_ remediation: DarkbloomActionGraph.Remediation) {
+        switch remediation {
+        case .updateMacOS: break
+        case .openSecuritySettings: AppDelegate.current?.showSettings(on: .general)
+        case .installVerifiedRuntime: mode.installVerifiedRuntime()
+        case .connectRuntime: mode.connect()
+        case .retryConnection: mode.open()
+        case .refreshModels: mode.refreshModels()
+        case .openHardwareLimits, .openAutoPauseSettings: tab = .hardware
+        case .openModelsTab: tab = .models
+        case .downloadRecommendedModel(let modelID, _):
+            mode.downloadModel(modelID)
+            tab = .models
+        case .linkAccount: mode.linkAccount()
+        case .continueBrowserSignIn: mode.continueInBrowser()
+        case .cancelSignIn: mode.cancelSignIn()
+        case .signInDashboard: mode.signInAccount()
+        case .runVerificationChecks: runVerificationChecks()
+        case .applyResourceLimits: mode.start()
+        case .startLocalServing: selectServingMode(.localOnly)
+        case .startEarning: selectServingMode(.network)
+        case .openDashboardPayouts: tab = .serve
+        case .dismissFailure: mode.dismissFailure()
+        }
+    }
+}
+
+private struct DarkbloomActionGuideSection: View {
+    let nextStep: DarkbloomActionGraph.NextStep
+    let onRemediate: (DarkbloomActionGraph.Remediation) -> Void
+
+    private var style: (icon: String, tint: Color) {
+        switch nextStep.tone {
+        case .info: ("arrow.right.circle.fill", .accentColor)
+        case .attention: ("exclamationmark.triangle.fill", .orange)
+        case .blocked: ("xmark.octagon.fill", .red)
+        case .ready: ("checkmark.circle.fill", .green)
+        }
+    }
+
+    var body: some View {
+        Section {
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, trailingWrap: .flow) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: style.icon).foregroundStyle(style.tint).padding(.top, 2).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: nextStep.title)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, alignment: .leading)
+                            .help(nextStep.title)
+                        Text(verbatim: nextStep.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 0, alignment: .leading)
+                            .help(nextStep.detail)
+                    }.frame(minWidth: 0, alignment: .leading)
+                }
+            } trailing: {
+                TMFlowLayout(spacing: 6) {
+                    if let sTitle = nextStep.secondaryTitle, let sAction = nextStep.secondaryRemediation {
+                        Button(sTitle) { onRemediate(sAction) }.controlSize(.small).fixedSize()
+                    }
+                    if let pTitle = nextStep.primaryTitle, let pAction = nextStep.primaryRemediation {
+                        Button(pTitle) { onRemediate(pAction) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    }
+                }
+            }.padding(.vertical, 2)
+        }.accessibilityElement(children: .contain).accessibilityIdentifier("darkbloom.actionGuide")
+    }
 }
 
 private struct DarkbloomSetupSection: View {
@@ -243,21 +354,27 @@ private struct DarkbloomSetupSection: View {
             if let progress = mode.installProgress {
                 installProgressDetail(progress)
             } else if case .notSetUp = mode.state {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(networkServingAllowed
-                         ? "Install with one click above (SHA-256 + Apple Developer ID SLDQ2GJ6TL verified, zero shell scripts), or download manually from darkbloom.dev."
-                         : "Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
-                }
+                setupDownloadFooter(
+                    networkServingAllowed
+                        ? "Install with one click above (SHA-256 + Apple Developer ID SLDQ2GJ6TL verified, "
+                            + "zero shell scripts), or download manually from darkbloom.dev."
+                        : "Install the Apple-signed Darkbloom app manually, then click Check Again. "
+                            + "Cloak verifies team SLDQ2GJ6TL before connecting."
+                )
             } else if case .needsUpdate(let version) = mode.state {
                 let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; update with one click above, run `darkbloom update` in Terminal, or download manually.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
-                }
+                setupDownloadFooter(
+                    "\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; "
+                        + "update with one click above, run `darkbloom update` in Terminal, or download manually."
+                )
             }
+        }
+    }
+
+    private func setupDownloadFooter(_ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CaptionNote(note)
+            DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
         }
     }
 
@@ -284,35 +401,36 @@ private struct DarkbloomSetupSection: View {
                 } else {
                     ProgressView().controlSize(.small)
                 }
-                Text("Downloading signed Darkbloom bundle from darkbloom.dev…").font(.caption).foregroundStyle(.secondary)
+                CaptionNote("Downloading signed Darkbloom bundle from darkbloom.dev…")
             case .checking:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Fetching latest Darkbloom release manifest…").font(.caption).foregroundStyle(.secondary)
-                }
+                spinnerProgressRow("Fetching latest Darkbloom release manifest…")
             case .verifying:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Verifying SHA-256 digests and Apple Developer ID SLDQ2GJ6TL…").font(.caption).foregroundStyle(.secondary)
-                }
+                spinnerProgressRow("Verifying SHA-256 digests and Apple Developer ID SLDQ2GJ6TL…")
             case .staging:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Staging verified Darkbloom.app into ~/.darkbloom…").font(.caption).foregroundStyle(.secondary)
-                }
+                spinnerProgressRow("Staging verified Darkbloom.app into ~/.darkbloom…")
             case .installed(let v):
-                Label("Installed verified Darkbloom \(v). Connecting…", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                Label("Installed verified Darkbloom \(v). Connecting…", systemImage: "checkmark.circle.fill")
+                    .font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 2)
+    }
+
+    private func spinnerProgressRow(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            CaptionNote(text)
+        }
     }
 }
 
 struct DarkbloomFailureBadge: View {
     let failure: DarkbloomFailure
+    var onDismiss: (() -> Void)? = nil
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             CalmStatusLabel(failure.words, .blocked)
             if let detail = failure.detail { InfoButton("About \(failure.words)", note: detail) }
+            if let onDismiss { SymbolButton("Dismiss Error", symbol: "xmark.circle", action: onDismiss).overhanging() }
         }
     }
 }

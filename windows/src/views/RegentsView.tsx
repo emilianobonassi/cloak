@@ -43,17 +43,35 @@ async function localStatus(op: string) {
   return [llamaServerAvailable ? "Model runner available" : "Model runner unavailable", names.length ? `Installed · ${names.join(", ")}` : "No built-in model installed"].join("\n");
 }
 
-export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgents, onAsk, onAnnounce, onOpenModels, onOpenPhone }: {
-  torRunning: boolean; agentsOpen: boolean; onOpenAgents: (id?: string) => void;
+export default function RegentsView({
+  state,
+  torRunning,
+  agentsOpen,
+  requestedSlug,
+  onOpenAgents,
+  onAsk,
+  onAnnounce,
+  onOpenModels,
+  onOpenPhone,
+}: {
+  torRunning: boolean;
+  agentsOpen: boolean;
+  requestedSlug?: { slug: string; seq: number } | null;
+  onOpenAgents: (id?: string) => void;
   state: AppStateSnapshot; onAsk: (text: string) => void; onAnnounce: (msg: string) => void; onOpenModels: () => void; onOpenPhone: () => void;
 }) {
-  const [catalog, setCatalog] = useState<RegentsItem[]>([]), [slug, setSlug] = useState("gallery");
+  const [catalog, setCatalog] = useState<RegentsItem[]>([]);
+  const [slug, setSlug] = useState(
+    !requestedSlug?.slug || requestedSlug.slug === "today" ? "gallery" : requestedSlug.slug,
+  );
   const [pages, setPages] = useState<Record<string, Page>>({}), [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [editing, setEditing] = useState(false), [query, setQuery] = useState(""), [lane, setLane] = useState("");
   const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
   const prevAgentsOpen = useRef(agentsOpen), reloadSiwaOnAgentsClose = useRef(false);
+  const lastReqSeq = useRef(requestedSlug?.seq ?? 0), catalogLenRef = useRef(0);
+  catalogLenRef.current = catalog.length;
   const { copy } = useCopyText(onAnnounce);
   const { online, local, torNeeded } = evaluateRegentsAccess({ securityProfile: state.securityProfile, offlineSessionEnforced: state.offlineSessionEnforced, tokenTor: state.firewallSnapshot.tokenTor, torRunning }, slug);
   const profile = state.offlineSessionEnforced ? "Offline session" : SECURITY_PROFILE_META[state.securityProfile].title;
@@ -111,6 +129,14 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   useEffect(() => {
     if (torNeeded) cancel();
   }, [torNeeded]);
+
+  useEffect(() => {
+    if (!requestedSlug?.slug || requestedSlug.seq === lastReqSeq.current) return;
+    lastReqSeq.current = requestedSlug.seq;
+    const target = requestedSlug.slug === "today" ? "gallery" : requestedSlug.slug;
+    if (catalogLenRef.current > 0) show(target);
+    else setSlug(target);
+  }, [requestedSlug]);
 
   useEffect(() => () => cancel(), []);
   useEffect(() => {

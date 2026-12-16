@@ -1,8 +1,8 @@
 # Regents Cloak: agent instructions
 
-Live desktop release line as of `2026-12-15`:
-- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.2` release line superseding `0.11.1 (1277)` (integrates DeepSeek-V4.1-Flash-1214, Darkbloom 10x, Bio/Molecule/marimo, Arkhai SCM + dedicated Arkhai Wallet, Pearl B9–B11, NEAR E2EE v4, Yukon Phase 2–3, POIDH 10x, IMD PR4/5, official logos, `0.11.2` Screen QA polish, and `50` TLA+ models / `233` configs; dev-gated Zama/Tacit/SEAL remain excluded from production bundles).
-- **Windows 11 & Linux (`0.11.1`):** Published Beta prereleases (`windows-0.11.1`, `linux-0.11.1`) via `windows-hyperv-boot.yml` and `linux-release.yml` (next synchronized cut follows `0.11.2`).
+Live desktop release line as of `2026-12-16`:
+- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.5` 3-OS release line superseding `0.11.4 (1496)` (ships Cloak Agent v1 with native `llama-worker` structured tool calling across all 10/10 `.llama` models + live `PolicyEpoch` sync + monotonic `(generation, revision)` snapshots, Taskmarket 10x Workbench with Action-Graph readiness + native virtualized scrolling + P0–P2 state-machine fixes, Privacy Shield / `mcp-proxy` / `mcp-bridge` / agent wirers P0–P1 hardening, split legacy + desktop GPUI LOC budgets, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
+- **Windows 11 & Linux (`0.11.5` source / live prereleases):** Source manifests aligned at `0.11.5` for `windows-hyperv-boot.yml` and `linux-release.yml` (published prereleases remain on their live tags until `windows-0.11.5` / `linux-0.11.5` publish).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.
 

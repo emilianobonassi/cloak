@@ -187,7 +187,7 @@ struct MalibuWorkspaceView: View {
             }
 
             if let err = store.networkError {
-                Text(verbatim: err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                CaptionNote(err, color: .orange)
             }
 
             if let status = store.status {
@@ -200,7 +200,7 @@ struct MalibuWorkspaceView: View {
                 }
 
                 if status.models.isEmpty {
-                    Text("No models reported in this pool snapshot.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    CaptionNote("No models reported in this pool snapshot.")
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(status.models.prefix(visibleModels)) { model in
@@ -210,8 +210,11 @@ struct MalibuWorkspaceView: View {
                     }
                 }
             } else if allowed {
-                Text(store.isRefreshing ? "Loading live pool capacity from api.malibu.tech…" : "Press Refresh to inspect live Malibu pool capacity and 24h latency stats.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                CaptionNote(
+                    store.isRefreshing
+                        ? "Loading live pool capacity from api.malibu.tech…"
+                        : "Press Refresh to inspect live Malibu pool capacity and 24h latency stats."
+                )
             }
         }
         .padding(14)
@@ -277,10 +280,11 @@ struct MalibuWorkspaceView: View {
             }
 
             if case .rejected(let candidatePath, let reason) = store.localProbe.codesignStatus {
-                Text(verbatim: "Refused unverified binary at \(candidatePath): \(reason). Cloak requires Apple Developer ID + Hardened Runtime signing for macprovider-cli.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(
+                    "Refused unverified binary at \(candidatePath): \(reason). "
+                        + "Cloak requires Apple Developer ID + Hardened Runtime signing for macprovider-cli.",
+                    color: .orange
+                )
             }
 
             // Keychain-only invite key storage — never echoes stored key!
@@ -315,12 +319,12 @@ struct MalibuWorkspaceView: View {
                     }
                 }
                 if let inviteFeedback {
-                    Text(verbatim: inviteFeedback).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(inviteFeedback)
                 } else if store.hasInviteKey {
-                    Text("Saved in macOS Keychain. When you run the verified installer below, Cloak hands it off via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroizes it immediately on exit.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(
+                        "Saved in macOS Keychain. When you run the verified installer below, Cloak hands it off "
+                            + "via an ephemeral 0600 MACPROVIDER_REFERRAL_CODE_FILE and zeroizes it immediately on exit."
+                    )
                 }
             }
 
@@ -347,12 +351,7 @@ struct MalibuWorkspaceView: View {
                             if let code = store.lastCLIExitCode { CalmStatusLabel("exit \(code)", code == 0 ? .ready : .attention, sep: true) }
                             Spacer()
                         }
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: store.lastCLIOutput).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
-                        .frame(maxHeight: min(logBoxHeight, 320)).padding(8)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        monospacedLogBox(store.lastCLIOutput, maxHeight: min(logBoxHeight, 320))
                     }
                 }
             }
@@ -367,10 +366,11 @@ struct MalibuWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Verified Script Installer (No curl | bash)", systemImage: "lock.doc")
                 .font(.headline)
-            Text("Cloak fetches scripts once to an owner-only 0600 file, computes SHA-256, and runs parse-only bash -n (zero execution during inspect). Dry-run and execution both require your explicit approval and pipe verified in-memory bytes via bash -s.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            CaptionNote(
+                "Cloak fetches scripts once to an owner-only 0600 file, computes SHA-256, and runs parse-only "
+                    + "bash -n (zero execution during inspect). Dry-run and execution both require your explicit "
+                    + "approval and pipe verified in-memory bytes via bash -s."
+            )
 
             TMFlowLayout(spacing: 8) {
                 Button(store.isStagingScript ? "Fetching & Checking Syntax…" : "Fetch & Inspect install.sh") {
@@ -386,11 +386,9 @@ struct MalibuWorkspaceView: View {
                 .disabled(!allowed || store.isStagingScript || store.isRunningDryRun || store.isExecutingScript)
 
                 if store.stagedScript != nil {
-                    Button("Discard Staged File") {
-                        store.discardStagedScript()
-                    }
-                    .controlSize(.small)
-                    .disabled(store.isRunningDryRun || store.isExecutingScript)
+                    Button("Discard Staged File") { store.discardStagedScript() }
+                        .controlSize(.small)
+                        .disabled(store.isRunningDryRun || store.isExecutingScript)
                 }
             }
 
@@ -405,20 +403,12 @@ struct MalibuWorkspaceView: View {
                     Text(verbatim: classification.userMessage)
                         .font(.caption.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
-                    if let next = classification.nextAction {
-                        Text(verbatim: next)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    if let next = classification.nextAction { CaptionNote(next) }
                 }
                 .padding(10)
                 .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else if let msg = store.installerMessage {
-                Text(verbatim: msg)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                CaptionNote(msg)
             }
 
             if let script = store.stagedScript {
@@ -440,24 +430,20 @@ struct MalibuWorkspaceView: View {
 
                     if let dryRun = script.dryRunOutput {
                         Text("Dry-Run Output:").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: dryRun).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
-                        .frame(maxHeight: min(logBoxHeight * 0.85, 280)).padding(8)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        monospacedLogBox(dryRun, maxHeight: min(logBoxHeight * 0.85, 280))
                     } else {
-                        Text("Script has NOT been executed yet (bash -n is parse-only). Review the preview and SHA-256, then optionally approve --dry-run or full execution.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        CaptionNote(
+                            "Script has NOT been executed yet (bash -n is parse-only). Review the preview and "
+                                + "SHA-256, then optionally approve --dry-run or full execution."
+                        )
                     }
 
                     DisclosureGroup("Inspect Script Preview (first 40 lines)", isExpanded: $showScriptPreview) {
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(verbatim: script.previewLines).font(.system(.caption2, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
-                        .frame(maxHeight: min(logBoxHeight, 320)).padding(8)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        monospacedLogBox(
+                            script.previewLines,
+                            font: .system(.caption2, design: .monospaced),
+                            maxHeight: min(logBoxHeight, 320)
+                        )
                     }
                     .font(.caption)
 
@@ -482,5 +468,14 @@ struct MalibuWorkspaceView: View {
         }
         .padding(14)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func monospacedLogBox(_ text: String, font: Font = .system(.caption, design: .monospaced), maxHeight: CGFloat) -> some View {
+        ScrollView([.vertical, .horizontal]) {
+            Text(verbatim: text).font(font).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollIndicators(.visible).environment(\.layoutDirection, .leftToRight)
+        .frame(maxHeight: maxHeight).padding(8)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }

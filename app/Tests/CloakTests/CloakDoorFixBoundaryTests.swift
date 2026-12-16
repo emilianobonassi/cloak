@@ -85,6 +85,78 @@ struct CloakDoorFixBoundaryTests {
         }
         await door.close()
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    func t6ProjectAgentPolicyPinsLocalModelAndRejectsRepairedToolCalls() async throws {
+        let localCalls = OSAllocatedUnfairLock(initialState: 0)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cloak-door-agent-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let key = SymmetricKey(size: .bits256)
+        let standIn = PayTests.StandIn(answers: ["GET /v1/models": Self.modelsPayload])
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue(line: standIn.line),
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { key },
+            macRoute: { .local },
+            routeAllowed: { $0 == .local ? nil : "Local only." },
+            localModels: { Data(#"{"object":"list","data":[{"id":"inkling-mini-jangh2"}]}"#.utf8) },
+            localComplete: { body in
+                localCalls.withLock { $0 += 1 }
+                let text = String(decoding: body, as: UTF8.self)
+                if text.contains("PROSE_ONLY_TOOL") {
+                    return Data(#"{"id":"local-prose","object":"chat.completion","model":"inkling-mini-jangh2","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>"}}],"usage":{"prompt_tokens":10,"completion_tokens":8}}"#.utf8)
+                }
+                return Data(#"{"id":"local-real","object":"chat.completion","model":"inkling-mini-jangh2","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_r1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":8}}"#.utf8)
+            }
+        )
+        let door = Door(file: folder.appendingPathComponent("apps.json"), wallet: folder.appendingPathComponent("wallet"), parts: parts, port: { 0 })
+        await door.open()
+        try #require(door.state == .open)
+        let pass = try #require(await door.add("ProjectAgentTest"))
+        let strictHeaders = ["X-Cloak-Agent-Policy": "project_agent"]
+
+        // 1. Removed/missing pinned model must return 404 local_model_not_found (no substitution).
+        let missing = try await Self.httpPost(
+            port: door.port,
+            path: "/v1/responses",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: strictHeaders,
+            body: #"{"model":"removed-model","input":"Read README.md","tools":[{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object"}}]}"#
+        )
+        #expect(missing.status == 404)
+        #expect(missing.body.contains("local_model_not_found"))
+        #expect(localCalls.withLock { $0 } == 0)
+
+        // 2. Prose mimicking a tool call must NOT be healed/repaired under project_agent policy.
+        let prose = try await Self.httpPost(
+            port: door.port,
+            path: "/v1/responses",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: strictHeaders,
+            body: #"{"model":"inkling-mini-jangh2","input":"PROSE_ONLY_TOOL","tools":[{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object"}}]}"#
+        )
+        #expect(prose.status == 200)
+        #expect(!prose.body.contains(#""type":"function_call""#))
+
+        // 3. Genuine structured tool call passes through Responses SSE cleanly.
+        let structured = try await Self.httpPost(
+            port: door.port,
+            path: "/v1/responses",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: strictHeaders,
+            body: #"{"model":"inkling-mini-jangh2","stream":true,"input":"REAL_STRUCTURED","tools":[{"type":"function","name":"read_file","description":"Read","parameters":{"type":"object"}}]}"#
+        )
+        #expect(structured.status == 200)
+        #expect(structured.body.contains(#""type":"function_call""#))
+        #expect(structured.body.contains(#""call_id":"call_r1""#))
+
+        await door.close()
+    }
     @Test(.timeLimit(.minutes(1)))
     func t4NeuralPIIFailClosedSendsZeroBytesAndExplicitDegradedEmitsHeader() async throws {
         let mockUpstream = try await LoopbackMockUpstreamServer.start { _ in

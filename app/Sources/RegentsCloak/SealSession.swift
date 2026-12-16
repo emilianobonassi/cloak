@@ -98,21 +98,14 @@ final class SealSession {
         Launch.layout.support.appending(path: "seal-sepolia-dev", directoryHint: .isDirectory)
     }
 
-    var selectedDepositPosition: SealPositionDTO? {
-        registry?.positions.first { $0.cliSpec == depositPositionSpec }
+    private func position(for spec: String) -> SealPositionDTO? {
+        registry?.positions.first { $0.cliSpec == spec }
     }
 
-    var selectedSendPosition: SealPositionDTO? {
-        registry?.positions.first { $0.cliSpec == sendPositionSpec }
-    }
-
-    var selectedConvertPosition: SealPositionDTO? {
-        registry?.positions.first { $0.cliSpec == convertSourceSpec }
-    }
-
-    var selectedWithdrawPosition: SealPositionDTO? {
-        registry?.positions.first { $0.cliSpec == withdrawPositionSpec }
-    }
+    var selectedDepositPosition: SealPositionDTO? { position(for: depositPositionSpec) }
+    var selectedSendPosition: SealPositionDTO? { position(for: sendPositionSpec) }
+    var selectedConvertPosition: SealPositionDTO? { position(for: convertSourceSpec) }
+    var selectedWithdrawPosition: SealPositionDTO? { position(for: withdrawPositionSpec) }
 
     var convertiblePositions: [SealPositionDTO] {
         (registry?.positions ?? []).filter { $0.symbol != "ETH" }
@@ -326,12 +319,7 @@ final class SealSession {
     }
 
     private func chooseFile(prompt: String, jsonOnly: Bool = false) async -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.prompt = prompt
-        if jsonOnly { panel.allowedContentTypes = [.json] }
-        return await panel.presentAsync() == .OK ? panel.url : nil
+        await CloakFilePanel.pickAsync(CloakFilePanel.open(prompt: prompt, types: jsonOnly ? [.json] : []))
     }
 
     func stagePinnedBinary(expectedSha256: String) async {
@@ -558,6 +546,51 @@ final class SealSession {
         }
     }
 
+    private func runQuotedAction<Action: Encodable & Sendable>(
+        execute: Bool,
+        quoteKey: String,
+        quote: ReferenceWritableKeyPath<SealSession, SealBoundQuote?>,
+        minimumKey: KeyPath<SealReviewDetailDTO, String?>,
+        expiredHint: String,
+        touchIdReason: String,
+        staleReason: String,
+        quoteLabel: String,
+        minLabel: String,
+        confirmedMessage: @escaping (SealExecuteResultDTO) -> String,
+        onExecuted: (() -> Void)? = nil,
+        makeAction: (String?) -> Action
+    ) async {
+        var minimum: String?
+        if execute {
+            guard let bound = self[keyPath: quote],
+                  bound.isValid(for: quoteKey),
+                  let minVal = bound.review[keyPath: minimumKey]
+            else {
+                self[keyPath: quote] = nil
+                errorMessage = "Quote expired or inputs changed. Run \(expiredHint) again."
+                return
+            }
+            minimum = minVal
+        }
+        let action = makeAction(minimum)
+        await performBusy {
+            let res = try await runConfined(
+                action: action,
+                touchIdReason: execute ? touchIdReason : nil,
+                unloadModels: execute
+            )
+            if execute {
+                self[keyPath: quote] = nil
+                onExecuted?()
+                setBackupState(.staleAfterActivity(reason: staleReason))
+                statusMessage = confirmedMessage(res)
+            } else if let review = res.data.review {
+                self[keyPath: quote] = SealBoundQuote(review: review, key: quoteKey)
+                statusMessage = "\(quoteLabel) quote ready (\(minLabel): \(review[keyPath: minimumKey] ?? "—"))."
+            }
+        }
+    }
+
     func runDeposit(execute: Bool) async {
         guard let pos = selectedDepositPosition,
               let amount = resolveAtomic(humanInput: depositAmountInput, position: pos)
@@ -565,46 +598,26 @@ final class SealSession {
             errorMessage = "Enter a valid positive amount for the selected deposit asset."
             return
         }
-        let quoteKey = "\(depositPositionSpec)|\(amount)"
-        var minShares: String?
-        if execute {
-            guard let bound = pendingDepositQuote,
-                  bound.isValid(for: quoteKey),
-                  let min = bound.review.minShares
-            else {
-                pendingDepositQuote = nil
-                errorMessage = "Quote expired or inputs changed. Run Preview Deposit again."
-                return
-            }
-            minShares = min
-        }
         struct Act: Encodable, Sendable {
             let kind = "deposit"
-            let position: String
-            let amount_atomic: String
+            let position, amount_atomic: String
             let min_shares: String?
             let execute: Bool
         }
-        await performBusy {
-            let res = try await runConfined(
-                action: Act(
-                    position: depositPositionSpec,
-                    amount_atomic: amount,
-                    min_shares: minShares,
-                    execute: execute
-                ),
-                touchIdReason: execute ? "execute public Sepolia deposit into SEAL pool" : nil,
-                unloadModels: execute
-            )
-            if execute {
-                pendingDepositQuote = nil
-                depositIntent = nil
-                setBackupState(.staleAfterActivity(reason: "Sepolia deposit executed"))
-                statusMessage = "Sepolia deposit confirmed (\(res.data.txHash ?? "mined"))."
-            } else if let review = res.data.review {
-                pendingDepositQuote = SealBoundQuote(review: review, key: quoteKey)
-                statusMessage = "Deposit quote ready (min shares: \(review.minShares ?? "—"))."
-            }
+        await runQuotedAction(
+            execute: execute,
+            quoteKey: "\(depositPositionSpec)|\(amount)",
+            quote: \.pendingDepositQuote,
+            minimumKey: \.minShares,
+            expiredHint: "Preview Deposit",
+            touchIdReason: "execute public Sepolia deposit into SEAL pool",
+            staleReason: "Sepolia deposit executed",
+            quoteLabel: "Deposit",
+            minLabel: "min shares",
+            confirmedMessage: { "Sepolia deposit confirmed (\($0.data.txHash ?? "mined"))." },
+            onExecuted: { self.depositIntent = nil }
+        ) { minShares in
+            Act(position: depositPositionSpec, amount_atomic: amount, min_shares: minShares, execute: execute)
         }
     }
 
@@ -616,47 +629,25 @@ final class SealSession {
             errorMessage = "Choose a USDC, USDT, DAI, or WBTC position and enter a positive amount."
             return
         }
-        let quoteKey = "\(pos.cliSpec)|\(dest)|\(shares)"
-        var minShares: String?
-        if execute {
-            guard let bound = pendingConvertQuote,
-                  bound.isValid(for: quoteKey),
-                  let min = bound.review.minShares
-            else {
-                pendingConvertQuote = nil
-                errorMessage = "Quote expired or inputs changed. Run Quote Convert again."
-                return
-            }
-            minShares = min
-        }
         struct Act: Encodable, Sendable {
             let kind = "convert"
-            let source: String
-            let destination: String
-            let shares: String
+            let source, destination, shares: String
             let min_shares: String?
             let execute: Bool
         }
-        await performBusy {
-            let res = try await runConfined(
-                action: Act(
-                    source: pos.cliSpec,
-                    destination: dest,
-                    shares: shares,
-                    min_shares: minShares,
-                    execute: execute
-                ),
-                touchIdReason: execute ? "convert SEAL shares between Private Cash and Aave V3 Earn" : nil,
-                unloadModels: execute
-            )
-            if execute {
-                pendingConvertQuote = nil
-                setBackupState(.staleAfterActivity(reason: "Aave V3 conversion executed"))
-                statusMessage = "Converted \(pos.symbol) position (\(res.data.txHash ?? "mined"))."
-            } else if let review = res.data.review {
-                pendingConvertQuote = SealBoundQuote(review: review, key: quoteKey)
-                statusMessage = "Conversion quote ready (min shares: \(review.minShares ?? "—"))."
-            }
+        await runQuotedAction(
+            execute: execute,
+            quoteKey: "\(pos.cliSpec)|\(dest)|\(shares)",
+            quote: \.pendingConvertQuote,
+            minimumKey: \.minShares,
+            expiredHint: "Quote Convert",
+            touchIdReason: "convert SEAL shares between Private Cash and Aave V3 Earn",
+            staleReason: "Aave V3 conversion executed",
+            quoteLabel: "Conversion",
+            minLabel: "min shares",
+            confirmedMessage: { "Converted \(pos.symbol) position (\($0.data.txHash ?? "mined"))." }
+        ) { minShares in
+            Act(source: pos.cliSpec, destination: dest, shares: shares, min_shares: minShares, execute: execute)
         }
     }
 
@@ -668,47 +659,31 @@ final class SealSession {
             return
         }
         let rec = withdrawRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
-        let quoteKey = "\(withdrawPositionSpec)|\(shares)|\(rec.lowercased())"
-        var minAssets: String?
-        if execute {
-            guard let bound = pendingWithdrawQuote,
-                  bound.isValid(for: quoteKey),
-                  let min = bound.review.minAssets
-            else {
-                pendingWithdrawQuote = nil
-                errorMessage = "Quote expired or inputs changed. Run Quote Withdraw again."
-                return
-            }
-            minAssets = min
-        }
         struct Act: Encodable, Sendable {
             let kind = "withdraw"
-            let position: String
-            let shares: String
-            let recipient_evm: String?
-            let min_assets: String?
+            let position, shares: String
+            let recipient_evm, min_assets: String?
             let execute: Bool
         }
-        await performBusy {
-            let res = try await runConfined(
-                action: Act(
-                    position: withdrawPositionSpec,
-                    shares: shares,
-                    recipient_evm: rec.isEmpty ? nil : rec,
-                    min_assets: minAssets,
-                    execute: execute
-                ),
-                touchIdReason: execute ? "withdraw private SEAL shares publicly on Sepolia" : nil,
-                unloadModels: execute
+        await runQuotedAction(
+            execute: execute,
+            quoteKey: "\(withdrawPositionSpec)|\(shares)|\(rec.lowercased())",
+            quote: \.pendingWithdrawQuote,
+            minimumKey: \.minAssets,
+            expiredHint: "Quote Withdraw",
+            touchIdReason: "withdraw private SEAL shares publicly on Sepolia",
+            staleReason: "public Sepolia withdrawal",
+            quoteLabel: "Withdrawal",
+            minLabel: "min assets",
+            confirmedMessage: { "Withdrawal confirmed (\($0.data.txHash ?? "mined"))." }
+        ) { minAssets in
+            Act(
+                position: withdrawPositionSpec,
+                shares: shares,
+                recipient_evm: rec.isEmpty ? nil : rec,
+                min_assets: minAssets,
+                execute: execute
             )
-            if execute {
-                pendingWithdrawQuote = nil
-                setBackupState(.staleAfterActivity(reason: "public Sepolia withdrawal"))
-                statusMessage = "Withdrawal confirmed (\(res.data.txHash ?? "mined"))."
-            } else if let review = res.data.review {
-                pendingWithdrawQuote = SealBoundQuote(review: review, key: quoteKey)
-                statusMessage = "Withdrawal quote ready (min assets: \(review.minAssets ?? "—"))."
-            }
         }
     }
 
@@ -886,10 +861,9 @@ final class SealSession {
             guard verifiedBinary != nil else {
                 throw sealError("Verify a pinned seal binary under Account, Signer & Worker Details before exporting.")
             }
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "seal-sepolia-backup.json"
-            panel.allowedContentTypes = [.json]
-            guard await panel.presentAsync() == .OK, let dest = panel.url else { return }
+            guard let dest = await CloakFilePanel.pickAsync(
+                CloakFilePanel.save(name: "seal-sepolia-backup.json", types: [.json])
+            ) else { return }
             guard teardownEpoch == epoch else { throw CancellationError() }
             let res = try await runConfined(
                 action: Act(),
@@ -901,13 +875,17 @@ final class SealSession {
             guard let receipt = res.backupReceipt else {
                 throw sealError("Export returned no backup receipt.")
             }
-            setBackupState(.verified(
-                path: receipt.path,
-                sha256Prefix: String(receipt.sha256Hex.prefix(12)),
-                exportedAt: .now
-            ))
+            markBackupVerified(receipt)
             statusMessage = "Encrypted backup saved offline (\(receipt.bytes) B, mode 0600)."
         }
+    }
+
+    private func markBackupVerified(_ receipt: SealBackupReceiptDTO) {
+        setBackupState(.verified(
+            path: receipt.path,
+            sha256Prefix: String(receipt.sha256Hex.prefix(12)),
+            exportedAt: .now
+        ))
     }
 
     func verifyBackupFile() async {
@@ -920,11 +898,7 @@ final class SealSession {
                 params: Params(backupPath: src.path)
             )
             guard teardownEpoch == epoch else { throw CancellationError() }
-            setBackupState(.verified(
-                path: receipt.path,
-                sha256Prefix: String(receipt.sha256Hex.prefix(12)),
-                exportedAt: .now
-            ))
+            markBackupVerified(receipt)
             statusMessage = "Verified encrypted seal-account backup (\(receipt.bytes) B, mode \(receipt.modeOctal))."
         }
     }

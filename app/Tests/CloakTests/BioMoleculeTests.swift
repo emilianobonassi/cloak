@@ -761,5 +761,58 @@ struct BioMoleculeAndNotebookFFITests {
         } catch let err as CloakFFIError {
             #expect(err.code == "approval_required")
         }
+
+        // Pass-2 FFI regression: watched Base lab rejects proposals immediately (no zombie Prepared ops),
+        // and app_platform.mcp_call forwards top-level privateTerms into Science + Notebooks disclosure checks.
+        struct RolePropReq: Encodable { let dataDir, labId, memberId, role: String }
+        struct OpStub: Decodable { let opId: String }
+        do {
+            let _: OpStub = try CloakFFI.invoke("molecule.propose_role_change", params: RolePropReq(
+                dataDir: dir.path, labId: "mol-watched-base-lab-01", memberId: "bob.eth", role: "contributor"
+            ))
+            Issue.record("Expected watched Base lab role proposal to fail immediately with unverified_contract")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "unverified_contract")
+        }
+
+        struct PlatformMcpReq: Encodable {
+            let dataDir, name, securityProfile: String
+            let offlineSessionEnforced, requireTor: Bool
+            let privateTerms: [String]
+            let arguments: [String: String]
+        }
+        struct StageWrap: Decodable {
+            let staged: StagedInner
+            struct StagedInner: Decodable { let readyForReview: Bool }
+        }
+        let blockedStage: StageWrap = try CloakFFI.invoke("app_platform.mcp_call", params: PlatformMcpReq(
+            dataDir: dir.path,
+            name: "cloak_mol_stage_upload",
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false,
+            requireTor: false,
+            privateTerms: ["CMPD-409"],
+            arguments: ["labId": "mol-local-draft-lab", "fileName": "memo.md", "inlineContent": "Study on CMPD-409"]
+        ))
+        #expect(blockedStage.staged.readyForReview == false)
+
+        struct ListOpsRes: Decodable {
+            let readiness: Readiness
+            struct Readiness: Decodable {
+                let envelopeVerified: Bool
+                let writableLabIds: [String]
+            }
+        }
+        let opsRes: ListOpsRes = try CloakFFI.invoke("app_platform.mcp_call", params: PlatformMcpReq(
+            dataDir: dir.path,
+            name: "cloak_science_list_ops",
+            securityProfile: "localOnly",
+            offlineSessionEnforced: false,
+            requireTor: true,
+            privateTerms: [],
+            arguments: [:]
+        ))
+        #expect(opsRes.readiness.envelopeVerified == false)
+        #expect(opsRes.readiness.writableLabIds.contains("mol-local-draft-lab"))
     }
 }

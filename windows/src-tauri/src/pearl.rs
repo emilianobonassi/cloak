@@ -8,11 +8,12 @@ use std::time::Instant;
 use chrono::Utc;
 use cloak_core::{
     AgentAutoWirer, DoorRoute, NormalizedTokenUsage, PEARL_DASHBOARD_URL, PearlConnectionProfile,
-    PearlPersistedState, PearlReceiptInput, PearlReservationGuard, PearlResidency,
-    PearlUsageReceipt, canonicalize_and_gate_tool_call, clear_pearl_receipts_preserving_spend,
-    commit_pearl_catalog_if_matching, enforce_pearl_profile, key_fingerprint_prefix,
-    load_pearl_state, mutate_pearl_state, parse_models_response, pearl_active_spend_summary,
-    validate_custom_base_url, validate_json_against_schema,
+    PearlMcpDispatchContext, PearlPersistedState, PearlReceiptInput, PearlReservationGuard,
+    PearlResidency, PearlUsageReceipt, canonicalize_and_gate_tool_call,
+    clear_pearl_receipts_preserving_spend, commit_pearl_catalog_if_matching, enforce_pearl_profile,
+    evaluate_pearl_readiness, key_fingerprint_prefix, load_pearl_state, mutate_pearl_state,
+    parse_models_response, pearl_active_spend_summary, validate_custom_base_url,
+    validate_json_against_schema,
 };
 use cloak_door::CloudRouteSettings;
 use serde_json::{Value, json};
@@ -194,7 +195,17 @@ fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
     let allowed =
         !cfg.offline_session_enforced && enforce_pearl_profile(cfg.security_profile()).is_ok();
     let tor_running = is_tor_running(rt);
-    let spend = pearl_active_spend_summary(&rt.data_dir, Utc::now());
+    let now = Utc::now();
+    let spend = pearl_active_spend_summary(&rt.data_dir, now);
+    let r_ctx = PearlMcpDispatchContext {
+        data_dir: &rt.data_dir,
+        security_profile: cfg.security_profile(),
+        has_api_key,
+        is_remote_lease: false,
+        offline_session_enforced: cfg.offline_session_enforced,
+        tor_running,
+    };
+    let readiness = evaluate_pearl_readiness(&r_ctx, &state, now);
     Ok(json!({
         "state": state,
         "hasApiKey": has_api_key,
@@ -208,6 +219,7 @@ fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
         "settledTodayMicroUsd": spend.settled_today_micro_usd,
         "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
         "wiredAgents": wired_pearl_agents(rt),
+        "readiness": readiness,
     }))
 }
 
@@ -229,63 +241,32 @@ pub async fn pearl_action(
     match action.as_str() {
         "load_state" => pearl_snapshot_json(&rt),
         "save_profile" => {
-            let saved_profile: PearlConnectionProfile = if let Some(patch_obj) =
-                p.get("patch").and_then(Value::as_object)
-            {
-                let patch_clone = patch_obj.clone();
-                mutate_pearl_state(&rt.data_dir, |state| {
-                    let prev_residency = state.profile.residency;
-                    let prev_custom_url = state.profile.custom_base_url.clone();
+            let patch_opt = p.get("patch").and_then(Value::as_object).cloned();
+            let full_opt = p.get("profile").cloned();
+            let saved_profile: PearlConnectionProfile = mutate_pearl_state(&rt.data_dir, |state| {
+                let mut next: PearlConnectionProfile = if let Some(patch) = patch_opt {
                     let mut merged = serde_json::to_value(&state.profile)
                         .map_err(|e| cloak_core::PearlError::Storage(e.to_string()))?;
                     if let Some(target) = merged.as_object_mut() {
-                        for (k, v) in patch_clone {
-                            target.insert(k, v);
-                        }
+                        target.extend(patch);
                     }
-                    let mut next: PearlConnectionProfile =
-                        serde_json::from_value(merged).map_err(|e| {
-                            cloak_core::PearlError::BadRequest(format!("Invalid Pearl patch: {e}"))
-                        })?;
-                    if next.residency == PearlResidency::EnterpriseCustom {
-                        let raw = next.custom_base_url.as_deref().unwrap_or("");
-                        let normalized = validate_custom_base_url(raw)?;
-                        next.custom_base_url = Some(normalized);
-                    }
-                    next.max_concurrency = next.effective_concurrency();
-                    if prev_residency != next.residency || prev_custom_url != next.custom_base_url {
-                        state.cached_catalog = None;
-                    }
-                    state.profile = next.clone();
-                    Ok(next)
-                })
-                .map_err(|e| AppError::InvalidInput(e.to_string()))?
-            } else {
-                let mut profile: PearlConnectionProfile =
-                    serde_json::from_value(p.get("profile").cloned().unwrap_or_else(|| json!({})))
-                        .map_err(|e| {
-                            AppError::InvalidInput(format!("Invalid Pearl profile: {e}"))
-                        })?;
-                if profile.residency == PearlResidency::EnterpriseCustom {
-                    let raw = profile.custom_base_url.as_deref().unwrap_or("");
-                    let normalized = validate_custom_base_url(raw)
-                        .map_err(|e| AppError::InvalidInput(e.to_string()))?;
-                    profile.custom_base_url = Some(normalized);
+                    serde_json::from_value(merged)
+                        .map_err(|e| cloak_core::PearlError::BadRequest(format!("Invalid Pearl patch: {e}")))?
+                } else {
+                    serde_json::from_value(full_opt.unwrap_or_else(|| json!({})))
+                        .map_err(|e| cloak_core::PearlError::BadRequest(format!("Invalid Pearl profile: {e}")))?
+                };
+                if next.residency == PearlResidency::EnterpriseCustom {
+                    next.custom_base_url = Some(validate_custom_base_url(next.custom_base_url.as_deref().unwrap_or(""))?);
                 }
-                profile.max_concurrency = profile.effective_concurrency();
-                let next_profile = profile.clone();
-                mutate_pearl_state(&rt.data_dir, |state| {
-                    if state.profile.residency != next_profile.residency
-                        || state.profile.custom_base_url != next_profile.custom_base_url
-                    {
-                        state.cached_catalog = None;
-                    }
-                    state.profile = next_profile;
-                    Ok(())
-                })
-                .map_err(|e| AppError::Runtime(e.to_string()))?;
-                profile
-            };
+                next.max_concurrency = next.effective_concurrency();
+                if state.profile.residency != next.residency || state.profile.custom_base_url != next.custom_base_url {
+                    state.cached_catalog = None;
+                }
+                state.profile = next.clone();
+                Ok(next)
+            })
+            .map_err(|e| AppError::InvalidInput(e.to_string()))?;
 
             let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
                 cfg.pearl_residency = saved_profile.residency;
@@ -349,7 +330,13 @@ pub async fn pearl_action(
                 tr,
             )
             .await
-            .map_err(|e| AppError::Runtime(e.message))?;
+            .map_err(|e| match e.code {
+                "pearl_unauthorized"
+                | "pearl_credit_exhausted"
+                | "pearl_residency_mismatch"
+                | "pearl_tor_required" => AppError::Runtime(format!("[{}] {}", e.code, e.message)),
+                _ => AppError::Runtime(e.message),
+            })?;
             let origin = https_host_of(&resolved_url);
             let snap =
                 parse_models_response(&raw, req_residency, origin, req_key_fp.clone(), Utc::now())

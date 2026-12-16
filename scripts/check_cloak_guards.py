@@ -6,15 +6,19 @@ optional diff-mode checks (`--base origin/main` or `--diff-file <path>`).
 
 Checks enforced:
   1. Public Copy Jargon Linter:
-     Bans internal "fail-closed" / "fail closed" / "fails closed" / "failing closed"
-     jargon across public docs, provider catalog, and user-facing Swift/TSX copy
-     (while explicitly allowing internal source comments `//`/`///`, tests, and
-     `docs/internal/**`).
+     Bans internal "fail-closed" / "fail closed" / "fails closed" / "failed closed" /
+     "failing closed" jargon across public docs, provider catalog, and user-facing
+     Swift/TSX/GPUI (`desktop/`) copy (while explicitly allowing internal source
+     comments `//`/`///`, tests, and `docs/internal/**`).
   2. Anti-LOC-Gaming Detector (diff mode):
-     - Swift added lines: rejects >= 2 semicolons outside strings/comments, or
-       > 160-char lines packing multiple declarations.
-     - Rust added production lines: rejects > 140-char lines outside raw strings,
-       URLs, comments, and `#[cfg(test)]` / `tests/`.
+     - Added production lines > 140 chars across `.rs`, `.swift`, `.ts`, `.tsx`
+       (exempting comments, URLs, raw strings, Tailwind/SVG string-literal-only
+       tags, and test/Dev files).
+     - Swift added production lines: rejects >= 1 semicolon outside strings/comments
+       and >= 3-variable tuple-packing assignments `(a, b, c) = (x, y, z)`.
+     - Rust added production lines: rejects >= 2 `pub <field>:` declarations on one line.
+     - TypeScript/TSX added production lines: rejects >= 2 semicolons outside
+       strings/comments (exempting standard `for (...; ...; ...)` loop headers).
      - Test relocation guard: rejects removing `#[cfg(test)]` blocks from existing
        production `.rs` files without an `# APPROVED_TEST_MOVE:` trailer.
   3. Single-Source Metadata & Count Parity:
@@ -34,6 +38,15 @@ Checks enforced:
        `URLSessionConfiguration.ephemeral` in Private Funds / Work Swift modules.
      - Full-tree ratchet: Rust `#!?[allow(` count in `core/crates/` and
        `windows/src-tauri/src/` locked at or below verified baseline.
+  5. Wave 3 God-File Guardrail:
+     - Full-tree ceiling: monitors line ceilings on `core/crates/cloak-ffi/src/dispatch.rs`,
+       `windows/src-tauri/src/lib.rs`, and
+       `app/Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift`.
+     - Diff mode: blocks large net growth (`> 80` net lines) in those 3 monitored
+       god files (without `# APPROVED_GOD_FILE_GROWTH:`) and blocks creating new
+       top-level monolithic source files (`> 800` lines directly under
+       `app/Sources/RegentsCloak/`, `core/crates/cloak-ffi/src/`, or
+       `windows/src-tauri/src/`).
 
 Usage:
   python3 scripts/check_cloak_guards.py
@@ -58,8 +71,24 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_RUST_ALLOW_CORE = 119
 MAX_RUST_ALLOW_TAURI = 25
 
+# Wave 3 God-File Guardrails (downward-only ceilings; leave modest wiring runway for
+# in-flight Wave 2B/Agent v1 branches while blocking new monolithic dumps).
+GOD_FILE_LINE_CEILINGS: dict[str, int] = {
+    "core/crates/cloak-ffi/src/dispatch.rs": 3_950,
+    "windows/src-tauri/src/lib.rs": 7_200,
+    "app/Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift": 2_350,
+}
+MAX_GOD_FILE_NET_DIFF_LINES = 80
+MAX_NEW_TOP_LEVEL_FILE_LINES = 800
+APPROVED_GOD_FILE_GROWTH_MARKER = "# APPROVED_GOD_FILE_GROWTH:"
+TOP_LEVEL_MONOLITH_DIRS: tuple[tuple[str, str], ...] = (
+    ("app/Sources/RegentsCloak/", ".swift"),
+    ("core/crates/cloak-ffi/src/", ".rs"),
+    ("windows/src-tauri/src/", ".rs"),
+)
+
 BANNED_PUBLIC_COPY_RE = re.compile(
-    r"\bfail[- ]?closed\b|\bfails\s+closed\b|\bfailing\s+closed\b",
+    r"\bfail(?:s|ed|ing)?[- ]?closed\b",
     re.IGNORECASE,
 )
 PUBLIC_COPY_FIX_HINT = (
@@ -79,6 +108,19 @@ HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
 RUST_CFG_TEST_LINE_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 RUST_RAW_STRING_RE = re.compile(r'(?:^|[^A-Za-z0-9_])(?:b|c)?r#*"')
+SWIFT_RAW_STRING_RE = re.compile(r'#+"""|#+"|"""')
+MAX_ADDED_PROD_LINE_CHARS = 140
+RUST_PUB_FIELD_RE = re.compile(
+    r"\bpub(?:\s*\([^)]*\))?\s+"
+    r"(?!(?:fn|const|static|type|struct|enum|trait|mod|use|impl|extern|unsafe|async|crate|super|self|in)\b)"
+    r"[A-Za-z_][A-Za-z0-9_]*\s*:(?!:)"
+)
+_TS_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);")
+_TS_FOR_START_RE = re.compile(r"\bfor\s*(?:await\s*)?\(")
+_TS_INLINE_PAIR_TYPE_RE = re.compile(r"(?<=[:<,|&])\s*\{[^{};]+;[^{};]+\}")
+_TS_TAILWIND_OR_SVG_ATTR_RE = re.compile(
+    r"""\b(?:className|d|points)\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+)
 APPROVED_TEST_MOVE_MARKER = "# APPROVED_TEST_MOVE:"
 
 PUBLIC_ROOT_DOCS = (
@@ -129,6 +171,7 @@ class GuardViolation:
             "metadata-parity": "Metadata Parity",
             "security-tripwire": "Security & UI Tripwire",
             "rust-allow-ratchet": "Rust Lint Ratchet",
+            "god-file-guard": "God-File Guardrail",
         }
         return {
             "severity": self.severity,
@@ -822,6 +865,112 @@ def strip_rust_non_code(text: str) -> str:
     return "".join(out)
 
 
+def extract_rust_string_literals(text: str) -> list[tuple[int, str]]:
+    """Return `(line_no, literal_text)` for non-test Rust string literals, skipping comments."""
+    out: list[tuple[int, str]] = []
+    test_lines = rust_cfg_test_line_numbers(text)
+    n = len(text)
+    i = 0
+    line = 1
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        # Line comment // ...
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            line += 1
+            i = nl + 1
+            continue
+        # Nested block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "\n":
+                    line += 1
+                    j += 1
+                elif text[j] == "/" and j + 1 < n and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif text[j] == "*" and j + 1 < n and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            i = j
+            continue
+        # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_start = -1
+        if ch == "r":
+            raw_start = i + 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+            raw_start = i + 2
+        if raw_start != -1 and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = 0
+            j = raw_start
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start_line = line
+                j += 1
+                closing = '"' + ("#" * hashes)
+                end = text.find(closing, j)
+                if end == -1:
+                    val = text[j:]
+                    line += val.count("\n")
+                    if start_line not in test_lines:
+                        out.append((start_line, val))
+                    break
+                val = text[j:end]
+                line += val.count("\n")
+                if start_line not in test_lines:
+                    out.append((start_line, val))
+                i = end + len(closing)
+                continue
+        # Regular / byte / c string "...", b"...", c"..."
+        str_start = -1
+        if ch == '"':
+            str_start = i + 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == '"' and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            str_start = i + 2
+        if str_start != -1:
+            start_line = line
+            j = str_start
+            buf: list[str] = []
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    nxt = text[j + 1]
+                    if nxt == "\n":
+                        line += 1
+                    buf.append(nxt)
+                    j += 2
+                    continue
+                if c == "\n":
+                    line += 1
+                if c == '"':
+                    j += 1
+                    break
+                buf.append(c)
+                j += 1
+            if start_line not in test_lines:
+                out.append((start_line, "".join(buf)))
+            i = j
+            continue
+        i += 1
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Repository file discovery
 # ---------------------------------------------------------------------------
@@ -911,7 +1060,7 @@ def check_public_copy(root: Path = ROOT, files: list[str] | None = None) -> list
                         )
                     )
         elif (
-            rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/"))
+            rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/", "app/Sources/CloakDoor/"))
             and rel.endswith(".swift")
         ):
             text = full.read_text(encoding="utf-8", errors="replace")
@@ -930,7 +1079,32 @@ def check_public_copy(root: Path = ROOT, files: list[str] | None = None) -> list
                             fix=PUBLIC_COPY_FIX_HINT,
                         )
                     )
-        elif rel.startswith("windows/src/") and rel.endswith((".ts", ".tsx")):
+        elif (
+            rel.startswith(("desktop/", "desktop-gpui/"))
+            and rel.endswith(".rs")
+            and not _is_rust_test_file(rel)
+        ):
+            text = full.read_text(encoding="utf-8", errors="replace")
+            if not BANNED_PUBLIC_COPY_RE.search(text):
+                continue
+            for line_no, literal in extract_rust_string_literals(text):
+                match = BANNED_PUBLIC_COPY_RE.search(literal)
+                if match:
+                    violations.append(
+                        GuardViolation(
+                            check="public-copy",
+                            severity="P1",
+                            file=rel,
+                            line=line_no,
+                            issue=f"Banned public-facing jargon {match.group(0)!r} in Desktop GPUI string literal.",
+                            fix=PUBLIC_COPY_FIX_HINT,
+                        )
+                    )
+        elif (
+            rel.startswith(("windows/src/", "desktop/", "desktop-gpui/"))
+            and rel.endswith((".ts", ".tsx"))
+            and not _is_ts_test_or_dev_file(rel)
+        ):
             text = full.read_text(encoding="utf-8", errors="replace")
             if not BANNED_PUBLIC_COPY_RE.search(text):
                 continue
@@ -1154,6 +1328,44 @@ def check_rust_allow_ratchet(root: Path = ROOT, files: list[str] | None = None) 
     return violations
 
 
+def check_god_file_ceilings(root: Path = ROOT) -> list[GuardViolation]:
+    """Full-tree check enforcing downward-only line ceilings on monitored god files."""
+    violations: list[GuardViolation] = []
+    for rel, limit in sorted(GOD_FILE_LINE_CEILINGS.items()):
+        full = root / rel
+        if not full.is_file():
+            continue
+        data = full.read_bytes()
+        line_count = 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+        if line_count > limit:
+            violations.append(
+                GuardViolation(
+                    check="god-file-guard",
+                    severity="P1",
+                    file=rel,
+                    line=line_count,
+                    issue=(
+                        f"Monitored god file `{rel}` reached {line_count:,} lines "
+                        f"(ceiling: {limit:,} lines)."
+                    ),
+                    fix=(
+                        "Extract new handlers/commands/views into a dedicated submodule file "
+                        "and wire only a thin route entry here."
+                    ),
+                )
+            )
+    return violations
+
+
+def _is_top_level_monolith_target(rel: str) -> bool:
+    for prefix, ext in TOP_LEVEL_MONOLITH_DIRS:
+        if rel.startswith(prefix) and rel.endswith(ext):
+            remainder = rel[len(prefix) :]
+            if "/" not in remainder:
+                return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Checks 2 & 4 (diff mode): Anti-LOC-Gaming + Security/UI Tripwires
 # ---------------------------------------------------------------------------
@@ -1233,6 +1445,233 @@ def _is_swift_test_or_dev_file(rel: str) -> bool:
     )
 
 
+def _is_ts_test_or_dev_file(rel: str) -> bool:
+    parts = rel.split("/")
+    return (
+        "tests" in parts
+        or "dev-fixtures" in parts
+        or rel.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".d.ts"))
+    )
+
+
+def strip_rust_strings_and_comments_single_line(line: str) -> str:
+    """Strip string/char/raw literals and comments from a single Rust line."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ni, _, skipped = _skip_rust_non_code(line, i, 1)
+        if skipped:
+            out.append(" ")
+            i = ni
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out)
+
+
+def strip_ts_strings_and_comments_single_line(line: str) -> str:
+    """Strip comments, string/template/regex literals, and JSX HTML entities from one TS/TSX line."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            end = line.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append(" ")
+            i = end + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append('""')
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                    continue
+                if line[j] == "$" and j + 1 < n and line[j + 1] == "{":
+                    j += 2
+                    depth = 1
+                    while j < n and depth > 0:
+                        c = line[j]
+                        if c == "\\":
+                            j += 2
+                            continue
+                        if c in ('"', "'"):
+                            q = c
+                            j += 1
+                            while j < n and line[j] != q:
+                                j += 2 if line[j] == "\\" else 1
+                            if j < n:
+                                j += 1
+                            continue
+                        if c == "{":
+                            depth += 1
+                        elif c == "}":
+                            depth -= 1
+                        j += 1
+                    continue
+                if line[j] == "`":
+                    j += 1
+                    break
+                j += 1
+            out.append('""')
+            i = j
+            continue
+        if (
+            ch == "/"
+            and i + 1 < n
+            and line[i + 1] not in ("/", "*", ">")
+            and not (i > 0 and line[i - 1] == "<")
+        ):
+            k = i - 1
+            while k >= 0 and line[k] in " \t":
+                k -= 1
+            prev = line[k] if k >= 0 else ""
+            is_regex = k < 0 or not (prev.isalnum() or prev in "_$)]<\"'`")
+            if not is_regex and (prev.isalnum() or prev in "_$"):
+                word_end = k + 1
+                while k >= 0 and (line[k].isalnum() or line[k] in "_$"):
+                    k -= 1
+                is_regex = line[k + 1 : word_end] in _JSX_PRECEDING_KEYWORDS
+            if is_regex:
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n:
+                    rc = line[j]
+                    if rc == "\\":
+                        j += 2
+                        continue
+                    if rc == "[":
+                        in_class = True
+                    elif rc == "]" and in_class:
+                        in_class = False
+                    elif rc == "/" and not in_class:
+                        j += 1
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    while j < n and line[j].isalpha():
+                        j += 1
+                    out.append("//")
+                    i = j
+                    continue
+        out.append(ch)
+        i += 1
+    return _TS_HTML_ENTITY_RE.sub("", "".join(out))
+
+
+def _strip_ts_for_headers(stripped: str) -> str:
+    """Replace standard `for (...; ...; ...)` headers with spaces before counting semicolons."""
+    out: list[str] = []
+    pos = 0
+    n = len(stripped)
+    while pos < n:
+        m = _TS_FOR_START_RE.search(stripped, pos)
+        if not m:
+            out.append(stripped[pos:])
+            break
+        out.append(stripped[pos : m.start()])
+        j = m.end()
+        depth = 1
+        while j < n and depth > 0:
+            if stripped[j] == "(":
+                depth += 1
+            elif stripped[j] == ")":
+                depth -= 1
+            j += 1
+        out.append("for ()")
+        pos = j
+    return "".join(out)
+
+
+def _is_exempt_ts_long_line(raw_line: str) -> bool:
+    """Allow >140-char TS/TSX lines caused solely by Tailwind `className` or SVG `d`/`points` strings."""
+    if not _TS_TAILWIND_OR_SVG_ATTR_RE.search(raw_line):
+        return False
+    without_attrs = _TS_TAILWIND_OR_SVG_ATTR_RE.sub("", raw_line)
+    stripped = strip_ts_strings_and_comments_single_line(without_attrs)
+    if "=>" in stripped or ";" in stripped:
+        return False
+    return len(without_attrs) <= 80
+
+
+def _split_top_level_tuple(expr: str) -> list[str] | None:
+    """If `expr` is a single parenthesized tuple `(a, b, ...)`, return its top-level items."""
+    s = expr.strip()
+    if len(s) < 2 or s[0] != "(" or s[-1] != ")":
+        return None
+    depth = 0
+    items: list[str] = []
+    start = 1
+    for idx, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+            if depth == 0 and idx != len(s) - 1:
+                return None
+        elif ch == "," and depth == 1:
+            items.append(s[start:idx].strip())
+            start = idx + 1
+    if depth != 0:
+        return None
+    items.append(s[start:-1].strip())
+    return items if len(items) >= 2 and all(items) else None
+
+
+def _is_swift_tuple_packing(stripped: str) -> bool:
+    """Return True if a Swift line assigns a >=3-element tuple literal to a >=3-element tuple LHS."""
+    s = re.sub(
+        r"^(?:(?:public|private|fileprivate|internal|static)\s+)*(?:let|var)\s+",
+        "",
+        stripped.strip(),
+    )
+    if not s.startswith("("):
+        return False
+    depth = 0
+    close_idx = -1
+    for idx, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                close_idx = idx
+                break
+    if close_idx <= 0:
+        return False
+    lhs = s[: close_idx + 1]
+    rest = s[close_idx + 1 :].lstrip()
+    if not rest.startswith("=") or rest.startswith(("==", "=>")):
+        return False
+    rhs = rest[1:].strip()
+    lhs_items = _split_top_level_tuple(lhs)
+    rhs_items = _split_top_level_tuple(rhs)
+    return bool(lhs_items and rhs_items and len(lhs_items) >= 3 and len(rhs_items) >= 3)
+
+
 def _swift_decl_count(stripped_code: str) -> int:
     # Avoid false positives on single `if let a = x, let b = y` or `guard let ...` headers
     if _SWIFT_CONTROL_BINDING_RE.match(stripped_code) and ";" not in stripped_code:
@@ -1260,9 +1699,26 @@ def check_diff_text(
         APPROVED_TEST_MOVE_MARKER in diff_text
         or APPROVED_TEST_MOVE_MARKER in commit_messages
     )
+    approved_god_file_growth = (
+        APPROVED_GOD_FILE_GROWTH_MARKER in diff_text
+        or APPROVED_GOD_FILE_GROWTH_MARKER in commit_messages
+    )
 
     hunks = parse_unified_diff(diff_text)
+    new_files_in_diff: set[str] = set()
+    prev_minus_dev_null = False
+    for raw_line in diff_text.splitlines():
+        if raw_line == "--- /dev/null":
+            prev_minus_dev_null = True
+        elif raw_line.startswith("+++ b/"):
+            if prev_minus_dev_null:
+                new_files_in_diff.add(raw_line[6:].strip())
+            prev_minus_dev_null = False
+        elif raw_line.startswith("diff --git "):
+            prev_minus_dev_null = False
+
     cfg_test_delta: dict[str, tuple[int, int, int]] = {}  # file -> (removed, added, first_removed_ln)
+    file_line_delta: dict[str, tuple[int, int, int]] = {}  # file -> (added, removed, first_added_ln)
     rust_cfg_test_cache: dict[str, set[int]] = {}
 
     def get_rust_cfg_test_lines(rel: str) -> set[int]:
@@ -1279,6 +1735,9 @@ def check_diff_text(
         rel = hunk.file
         hunk_all_lines = sorted(hunk.added + hunk.context, key=lambda pair: pair[0])
         hunk_line_map = dict(hunk_all_lines)
+        prev_add, prev_rem, prev_first = file_line_delta.get(rel, (0, 0, 0))
+        first_ln = prev_first if prev_first > 0 else (hunk.added[0][0] if hunk.added else 1)
+        file_line_delta[rel] = (prev_add + len(hunk.added), prev_rem + len(hunk.removed), first_ln)
 
         # Track #[cfg(test)] removals in production Rust files
         if rel.endswith(".rs") and not _is_rust_test_file(rel):
@@ -1311,7 +1770,7 @@ def check_diff_text(
                             )
                         )
             elif (
-                rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/"))
+                rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/", "app/Sources/CloakDoor/"))
                 and rel.endswith(".swift")
             ):
                 for ln, txt in hunk.added:
@@ -1328,7 +1787,33 @@ def check_diff_text(
                                     fix=PUBLIC_COPY_FIX_HINT,
                                 )
                             )
-            elif rel.startswith("windows/src/") and rel.endswith((".ts", ".tsx")):
+            elif (
+                rel.startswith(("desktop/", "desktop-gpui/"))
+                and rel.endswith(".rs")
+                and not _is_rust_test_file(rel)
+            ):
+                cfg_test_lines = get_rust_cfg_test_lines(rel)
+                for ln, txt in hunk.added:
+                    if ln in cfg_test_lines:
+                        continue
+                    for _, lit in extract_rust_string_literals(txt):
+                        m = BANNED_PUBLIC_COPY_RE.search(lit)
+                        if m:
+                            violations.append(
+                                GuardViolation(
+                                    check="public-copy",
+                                    severity="P1",
+                                    file=rel,
+                                    line=ln,
+                                    issue=f"Added banned public-facing jargon {m.group(0)!r} in Desktop GPUI string literal.",
+                                    fix=PUBLIC_COPY_FIX_HINT,
+                                )
+                            )
+            elif (
+                rel.startswith(("windows/src/", "desktop/", "desktop-gpui/"))
+                and rel.endswith((".ts", ".tsx"))
+                and not _is_ts_test_or_dev_file(rel)
+            ):
                 for ln, txt in hunk.added:
                     for _, lit in extract_ts_user_strings(txt, is_tsx=rel.endswith(".tsx")):
                         m = BANNED_PUBLIC_COPY_RE.search(lit)
@@ -1352,15 +1837,26 @@ def check_diff_text(
                     continue
 
                 # Check 2: Swift LOC gaming
-                if stripped.count(";") >= 2:
+                if ";" in stripped:
                     violations.append(
                         GuardViolation(
                             check="loc-gaming",
                             severity="P1",
                             file=rel,
                             line=ln,
-                            issue=f"Added Swift line packs {stripped.count(';')} semicolons on one line (LOC gaming).",
+                            issue=f"Added Swift line packs statement(s) with {stripped.count(';')} semicolon(s) on one line (LOC gaming).",
                             fix="Split statements onto separate idiomatic lines; never compress lines to fit `MAX_PROD_LOC`.",
+                        )
+                    )
+                elif _is_swift_tuple_packing(stripped):
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue="Added Swift line packs >= 3 variable assignments via tuple literal (LOC gaming).",
+                            fix="Assign each variable on its own idiomatic line instead of packing unrelated assignments into a tuple.",
                         )
                     )
                 elif len(raw_line) > 160 and _swift_decl_count(stripped) >= 2:
@@ -1372,6 +1868,21 @@ def check_diff_text(
                             line=ln,
                             issue=f"Added Swift line ({len(raw_line)} chars) packs multiple declarations (LOC gaming).",
                             fix="Place each declaration on its own line; never compress lines to fit `MAX_PROD_LOC`.",
+                        )
+                    )
+                elif (
+                    len(raw_line) > MAX_ADDED_PROD_LINE_CHARS
+                    and not HTTP_URL_RE.search(raw_line)
+                    and not SWIFT_RAW_STRING_RE.search(raw_line)
+                ):
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added Swift production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
+                            fix="Wrap long Swift statements idiomatically across multiple lines instead of compressing onto one line.",
                         )
                     )
 
@@ -1472,19 +1983,75 @@ def check_diff_text(
                 if ln in cfg_test_lines:
                     continue
                 trimmed = raw_line.lstrip()
-                if trimmed.startswith("//"):
+                if trimmed.startswith(("//", "/*", "*")):
                     continue
-                if HTTP_URL_RE.search(raw_line) or RUST_RAW_STRING_RE.search(raw_line):
-                    continue
-                if len(raw_line) > 140:
+                stripped_rs = strip_rust_strings_and_comments_single_line(raw_line)
+                pub_fields = RUST_PUB_FIELD_RE.findall(stripped_rs)
+                if len(pub_fields) >= 2:
                     violations.append(
                         GuardViolation(
                             check="loc-gaming",
                             severity="P1",
                             file=rel,
                             line=ln,
-                            issue=f"Added Rust production line is {len(raw_line)} chars (> 140 char LOC-gaming ceiling).",
+                            issue=f"Added Rust line packs {len(pub_fields)} `pub` struct fields on one line (LOC gaming).",
+                            fix="Format struct definitions with `rustfmt` (one field per line); never pack multiple `pub` fields onto one line.",
+                        )
+                    )
+                    continue
+                if HTTP_URL_RE.search(raw_line) or RUST_RAW_STRING_RE.search(raw_line):
+                    continue
+                if len(raw_line) > MAX_ADDED_PROD_LINE_CHARS:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added Rust production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
                             fix="Format idiomatically with `rustfmt` / multi-line wrapping instead of compressing statements onto one line.",
+                        )
+                    )
+
+        # TypeScript / TSX diff checks (LOC gaming)
+        if rel.endswith((".ts", ".tsx")) and not _is_ts_test_or_dev_file(rel):
+            for ln, raw_line in hunk.added:
+                trimmed = raw_line.lstrip()
+                if (
+                    not trimmed
+                    or trimmed.startswith(("//", "/*", "*"))
+                    or (trimmed.startswith("{/*") and trimmed.endswith("*/}"))
+                ):
+                    continue
+                stripped_ts = strip_ts_strings_and_comments_single_line(raw_line)
+                if not stripped_ts.strip():
+                    continue
+                semicolons = _TS_INLINE_PAIR_TYPE_RE.sub(
+                    "", _strip_ts_for_headers(stripped_ts)
+                ).count(";")
+                if semicolons >= 2:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added TypeScript/TSX line packs {semicolons} semicolons on one line (LOC gaming).",
+                            fix="Split statements or interface fields onto separate idiomatic lines instead of semicolon-packing.",
+                        )
+                    )
+                    continue
+                if HTTP_URL_RE.search(raw_line) or _is_exempt_ts_long_line(raw_line):
+                    continue
+                if len(raw_line) > MAX_ADDED_PROD_LINE_CHARS:
+                    violations.append(
+                        GuardViolation(
+                            check="loc-gaming",
+                            severity="P1",
+                            file=rel,
+                            line=ln,
+                            issue=f"Added TypeScript/TSX production line is {len(raw_line)} chars (> {MAX_ADDED_PROD_LINE_CHARS} char LOC-gaming ceiling).",
+                            fix="Wrap long TypeScript/JSX lines cleanly across multiple lines (<= 140 chars).",
                         )
                     )
 
@@ -1505,6 +2072,50 @@ def check_diff_text(
                         fix=(
                             "Keep existing inline `#[cfg(test)]` blocks in place (they are already excluded from prod LOC); "
                             "or include `# APPROVED_TEST_MOVE: <reason>` if intentionally refactoring."
+                        ),
+                    )
+                )
+
+    # Emit god-file net-growth and new top-level monolith violations
+    if not approved_god_file_growth:
+        for rel, (add_c, rem_c, first_ln) in sorted(file_line_delta.items()):
+            net = add_c - rem_c
+            if rel in GOD_FILE_LINE_CEILINGS and net > MAX_GOD_FILE_NET_DIFF_LINES:
+                violations.append(
+                    GuardViolation(
+                        check="god-file-guard",
+                        severity="P1",
+                        file=rel,
+                        line=first_ln,
+                        issue=(
+                            f"Added +{net} net lines (+{add_c}/-{rem_c}) to monitored god file `{rel}` "
+                            f"(diff limit: +{MAX_GOD_FILE_NET_DIFF_LINES} net lines)."
+                        ),
+                        fix=(
+                            "Place new handlers/commands/views in a focused submodule file and wire a thin route, "
+                            "or include `# APPROVED_GOD_FILE_GROWTH: <reason>` if genuinely required."
+                        ),
+                    )
+                )
+            elif (
+                rel in new_files_in_diff
+                and _is_top_level_monolith_target(rel)
+                and add_c > MAX_NEW_TOP_LEVEL_FILE_LINES
+            ):
+                violations.append(
+                    GuardViolation(
+                        check="god-file-guard",
+                        severity="P1",
+                        file=rel,
+                        line=first_ln,
+                        issue=(
+                            f"Created new top-level monolithic file `{rel}` ({add_c:,} lines > "
+                            f"{MAX_NEW_TOP_LEVEL_FILE_LINES:,}-line limit)."
+                        ),
+                        fix=(
+                            "Split new features into modular files inside a feature subdirectory "
+                            "(e.g. `app/Sources/RegentsCloak/<Feature>/`, `core/crates/cloak-ffi/src/<domain>/`, "
+                            "or `windows/src-tauri/src/<domain>/`)."
                         ),
                     )
                 )
@@ -1557,6 +2168,7 @@ def run_all_checks(
     violations.extend(check_public_copy(root, files))
     violations.extend(check_metadata_parity(root, files))
     violations.extend(check_rust_allow_ratchet(root, files))
+    violations.extend(check_god_file_ceilings(root))
 
     if diff_text is not None:
         violations.extend(

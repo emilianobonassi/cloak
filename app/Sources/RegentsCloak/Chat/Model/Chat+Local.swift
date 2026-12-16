@@ -306,9 +306,17 @@ extension Chat {
         if let maxTokens { payload["max_tokens"] = maxTokens }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
         let kind = DiscoveredLocalModel.ServerKind(rawValue: external.serverName)
+        let bearerToken = await AppDelegate.resolveExternalBearerToken(
+            for: kind,
+            baseURL: external.baseURL
+        )
         return try await LocalServerDiscovery.complete(
-            baseURL: external.baseURL, modelID: external.modelID, body: body,
-            serverKind: kind, onPartial: onPartial
+            baseURL: external.baseURL,
+            modelID: external.modelID,
+            body: body,
+            bearerToken: bearerToken,
+            serverKind: kind,
+            onPartial: onPartial
         )
     }
 

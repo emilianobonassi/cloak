@@ -218,6 +218,13 @@ extension Chat {
                             storePromptsPosture: pearlPosture, redactedSummary: summary
                         )
                     }
+                    let finishCancelledPearl: () async -> Void = {
+                        guard let handle = pearlHandle else { return }
+                        let wasSent = handle.wasSent
+                        let stopMsg = "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"
+                        let stopReceipt = wasSent ? makePearlReceipt(nil, nil, nil, "client_stopped", true, stopMsg) : nil
+                        _ = await handle.settle(receipt: stopReceipt, sentToUpstream: wasSent)
+                    }
                     do {
                         let reqData = try Self.compatRequestBody(from: shielded.wire, turn: turn, modelID: modelID, stream: false)
                         if provider == .pearl {
@@ -237,13 +244,17 @@ extension Chat {
                                 self.finish(turn, in: id, .failure(.compat(provider: provider.shortTitle, message: error.localizedDescription, sent: false)))
                                 return
                             }
-                            pearlHandle?.markSent()
                         }
-                        let (resData, evidenceNote) = try await AppDelegate.compatDoorHTTPWithEvidence(route: provider.macRoute, suffix: "/chat/completions", method: "POST", body: reqData)
+                        let activePearlHandle = pearlHandle
+                        let (resData, evidenceNote) = try await AppDelegate.compatDoorHTTPWithEvidence(
+                            route: provider.macRoute,
+                            suffix: "/chat/completions",
+                            method: "POST",
+                            body: reqData,
+                            onBeforeNetworkSend: { activePearlHandle?.markSent() }
+                        )
                         guard !Task.isCancelled else {
-                            if let handle = pearlHandle {
-                                _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
-                            }
+                            await finishCancelledPearl()
                             self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
                         }
@@ -277,15 +288,11 @@ extension Chat {
                         }
                         self.completeTurn(turn, in: id, rawText: rawText, restoreMap: shielded.map, tokens: tokens, usage: usage)
                     } catch is CancellationError {
-                        if let handle = pearlHandle {
-                            _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
-                        }
+                        await finishCancelledPearl()
                         self.sent(turn, in: id, answer: nil, tokens: nil)
                     } catch {
                         if Task.isCancelled {
-                            if let handle = pearlHandle {
-                                _ = await handle.settle(receipt: makePearlReceipt(nil, nil, nil, "client_stopped", true, "Chat turn stopped via Pearl \(pearlResidency.shortBadge)"), sentToUpstream: true)
-                            }
+                            await finishCancelledPearl()
                             self.sent(turn, in: id, answer: nil, tokens: nil)
                             return
                         }

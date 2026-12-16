@@ -43,7 +43,11 @@ extension AgentsView {
                     HStack(spacing: 8) {
                         Label("Add the \(neural.formattedSize) name detector to catch unfamiliar names of people and companies.", systemImage: "cpu").font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Download") { settings.doorNeuralPII = true; neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) }.controlSize(.mini).disabled(!settings.regentsOnline)
+                        Button("Download") {
+                            neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) {
+                                settings.doorNeuralPII = true
+                            }
+                        }.controlSize(.mini).disabled(!settings.regentsOnline || neural.status == .downloading)
                     }
                 }
             }.padding(.vertical, 2)
@@ -233,18 +237,38 @@ extension AgentsView {
             ]))
         if settings.doorMaskEntities { neuralPIIRow }
         VStack(alignment: .leading, spacing: 2) {
-            SettingsMenuRow("Rewrite wording", value: settings.promptRewriting.title, selection: $settings.promptRewriting) {
-                ForEach(PromptRewriting.allCases.filter { !settings.securityProfile.enforcesPromptRewriting || $0 != .off }) { Text($0.title).tag($0) }
+            SettingsMenuRow("Rewrite wording", value: settings.promptRewriting.title, selection: $settings.promptRewriting, enabled: !settings.paranoidModeEnabled) {
+                ForEach(PromptRewriting.allCases.filter { (!settings.securityProfile.enforcesPromptRewriting && !settings.paranoidModeEnabled) || $0 != .off }) { Text($0.title).tag($0) }
             }
-            Text(settings.securityProfile.enforcesPromptRewriting
+            Text(settings.paranoidModeEnabled
+                 ? "Locked to Review before sending while Paranoid Mode is on. Rewords prompts locally and requires pre-send review."
+                 : settings.securityProfile.enforcesPromptRewriting
                  ? "Always on under \(settings.securityProfile.title). Rewords prompts on this Mac so your writing style is harder to recognize."
                  : "Rewords prompts on this Mac, keeping code, paths, links and meaning.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if settings.securityProfile.allowsAnyCloud {
-            ruleToggle("Route cloud providers through Tor", subtitle: "Hides your IP from the cloud provider, but causes slower requests.", isOn: $settings.tokenTor)
+            ruleToggle(
+                "Route cloud providers through Tor",
+                subtitle: settings.paranoidModeEnabled
+                    ? "Locked on while Paranoid Mode is on."
+                    : settings.securityProfile.enforcesTorAndCover
+                    ? "Always on under \(settings.securityProfile.title). Hides your IP from cloud providers."
+                    : "Hides your IP from the cloud provider, but causes slower requests.",
+                isOn: $settings.tokenTor,
+                disabled: settings.paranoidModeEnabled || settings.securityProfile.enforcesTorAndCover
+            )
             ruleToggle("Tor for NEAR AI", subtitle: "Hides your IP address from NEAR and Intel's check servers. The hardware check takes about 30 s.", isOn: $settings.nearTor)
-            ruleToggle("Cover traffic", subtitle: settings.securityProfile.enforcesTorAndCover ? "Always on under \(settings.securityProfile.title). Visits random public pages over Tor to blur when you send." : "Visits random public pages over Tor while Cloak runs.", isOn: $settings.cover, disabled: settings.securityProfile.enforcesTorAndCover)
+            ruleToggle(
+                "Cover traffic",
+                subtitle: settings.paranoidModeEnabled
+                    ? "Locked on while Paranoid Mode is on. Visits random public pages over Tor to blur when you send."
+                    : settings.securityProfile.enforcesTorAndCover
+                    ? "Always on under \(settings.securityProfile.title). Visits random public pages over Tor to blur when you send."
+                    : "Visits random public pages over Tor while Cloak runs.",
+                isOn: $settings.cover,
+                disabled: settings.paranoidModeEnabled || settings.securityProfile.enforcesTorAndCover
+            )
         }
         ruleToggle("Clipboard Guard", subtitle: "Watches on this Mac for copied API or private keys, skipping password managers, and offers Scrub or Clear.", isOn: $settings.clipboardSecretGuard)
         LabeledContent { CalmStatusLabel(settings.doorMaskEntities ? "On" : "Off", settings.doorMaskEntities ? .ready : .off) } label: {
@@ -261,10 +285,22 @@ extension AgentsView {
         VStack(alignment: .leading, spacing: 6) {
             LabeledContent {
                 Toggle("Smart masking", isOn: Binding(get: { settings.doorNeuralPII }, set: { enabled in
-                    settings.doorNeuralPII = enabled
-                    if enabled { if neural.isInstalledOnDisk { neural.refreshInstallState(loadIfPresent: true) } else { neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) } }
-                    else { neural.unloadModel() }
+                    if enabled {
+                        if neural.isInstalledOnDisk {
+                            settings.doorNeuralPII = true
+                            neural.refreshInstallState(loadIfPresent: true)
+                        } else {
+                            neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) {
+                                settings.doorNeuralPII = true
+                            }
+                        }
+                    } else {
+                        settings.doorNeuralPII = false
+                        neural.cancelDownload()
+                        neural.unloadModel()
+                    }
                 })).toggleStyle(.switch).labelsHidden()
+                    .disabled(!settings.doorNeuralPII && !neural.isInstalledOnDisk && !settings.regentsOnline)
             } label: {
                 HStack(spacing: 2) {
                     Text("Smart masking")
@@ -282,11 +318,18 @@ extension AgentsView {
                 switch neural.status {
                 case .notDownloaded:
                     CalmStatusLabel("Not downloaded", .off); Spacer()
-                    Button("Download \(neural.formattedSize)") { settings.doorNeuralPII = true; neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) }.controlSize(.small).disabled(!settings.regentsOnline)
+                    Button("Download \(neural.formattedSize)") {
+                        neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) {
+                            settings.doorNeuralPII = true
+                        }
+                    }.controlSize(.small).disabled(!settings.regentsOnline)
                 case .installed:
                     CalmStatusLabel("Off", .off); Spacer()
                     Button("Remove", role: .destructive) { settings.doorNeuralPII = false; neural.removeModel() }.controlSize(.small)
-                case .downloading: CalmStatusLabel("Downloading", .working); Spacer()
+                case .downloading:
+                    CalmStatusLabel("Downloading", .working)
+                    Spacer()
+                    Button("Cancel") { neural.cancelDownload() }.controlSize(.small)
                 case .loading: CalmStatusLabel("Loading", .working); Spacer()
                 case .ready:
                     CalmStatusLabel(settings.doorNeuralPII ? "On" : "Off", settings.doorNeuralPII ? .ready : .off); Spacer()
@@ -294,7 +337,11 @@ extension AgentsView {
                 case .failed(let message):
                     CalmStatusLabel("Failed", .attention)
                     Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2); Spacer()
-                    Button("Try Again") { settings.doorNeuralPII = true; neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) }.controlSize(.small).disabled(!settings.regentsOnline)
+                    Button("Try Again") {
+                        neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) {
+                            settings.doorNeuralPII = true
+                        }
+                    }.controlSize(.small).disabled(!settings.regentsOnline)
                 }
             }
             if settings.doorNeuralPII {

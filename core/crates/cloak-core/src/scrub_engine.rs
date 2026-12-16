@@ -131,21 +131,29 @@ impl ScrubEngine {
         ScrubTextResult { scrubbed, secret_count, entity_count }
     }
 
-    /// Installs or appends a reversible `cloak scrub --staged` block in `.git/hooks/pre-commit`.
+    /// Installs or appends a reversible `cloak scrub --staged` block in `.git/hooks/pre-commit`
+    /// (also supports Git worktrees/submodules where `.git` is a pointer file).
     pub fn install_git_pre_commit_hook(repo_root: &Path, cloak_executable: &str) -> Result<GitHookInstallResult, ScrubError> {
-        let git_dir = repo_root.join(".git");
-        if !git_dir.exists() {
-            return Err(ScrubError::NotAGitRepository(repo_root.display().to_string()));
-        }
-        let hooks_dir = git_dir.join("hooks");
+        let hooks_dir = resolve_git_hooks_dir(repo_root)?;
         fs::create_dir_all(&hooks_dir)?;
         let hook_path = hooks_dir.join("pre-commit");
 
-        let bin = cloak_executable.replace('"', "\\\"");
+        let bin = shell_single_quote(cloak_executable);
         let block = format!(
-            "{}\nif command -v \"{bin}\" >/dev/null 2>&1; then\n  \"{bin}\" scrub --staged || exit 2\nelif command -v cloak.exe >/dev/null 2>&1; then\n  cloak.exe scrub --staged || exit 2\nelif [ -x \"/Applications/Cloak.app/Contents/MacOS/cloak\" ]; then\n  \"/Applications/Cloak.app/Contents/MacOS/cloak\" scrub --staged || exit 2\nfi\n{}",
+            concat!(
+                "{}\n",
+                "if command -v {bin} >/dev/null 2>&1; then\n",
+                "  {bin} scrub --staged || exit 2\n",
+                "elif command -v cloak.exe >/dev/null 2>&1; then\n",
+                "  cloak.exe scrub --staged || exit 2\n",
+                "elif [ -x '/Applications/Cloak.app/Contents/MacOS/cloak' ]; then\n",
+                "  '/Applications/Cloak.app/Contents/MacOS/cloak' scrub --staged || exit 2\n",
+                "fi\n",
+                "{}"
+            ),
             Self::HOOK_MANAGED_START,
-            Self::HOOK_MANAGED_END
+            Self::HOOK_MANAGED_END,
+            bin = bin
         );
 
         let appended_to_existing = if hook_path.exists() {
@@ -171,7 +179,10 @@ impl ScrubEngine {
 
     /// Reversibly removes Cloak's managed block from `.git/hooks/pre-commit`.
     pub fn uninstall_git_pre_commit_hook(repo_root: &Path) -> Result<bool, ScrubError> {
-        let hook_path = repo_root.join(".git").join("hooks").join("pre-commit");
+        let Ok(hooks_dir) = resolve_git_hooks_dir(repo_root) else {
+            return Ok(false);
+        };
+        let hook_path = hooks_dir.join("pre-commit");
         if !hook_path.exists() { return Ok(false); }
         let existing = fs::read_to_string(&hook_path)?;
         let Some(start) = existing.find(Self::HOOK_MANAGED_START) else { return Ok(false) };
@@ -187,6 +198,62 @@ impl ScrubEngine {
         }
         Ok(true)
     }
+}
+
+fn resolve_git_hooks_dir(repo_root: &Path) -> Result<PathBuf, ScrubError> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Ok(dot_git.join("hooks"));
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git)?;
+        if let Some(rel) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty() {
+                let candidate = Path::new(trimmed);
+                let git_dir = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    repo_root.join(candidate)
+                };
+                let common_file = git_dir.join("commondir");
+                if common_file.is_file()
+                    && let Ok(common_raw) = fs::read_to_string(&common_file)
+                    && let Some(common_rel) = common_raw
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let common_path = Path::new(common_rel);
+                    let common_dir = if common_path.is_absolute() {
+                        common_path.to_path_buf()
+                    } else {
+                        git_dir.join(common_path)
+                    };
+                    let mut normalized = PathBuf::new();
+                    for comp in common_dir.components() {
+                        match comp {
+                            std::path::Component::ParentDir => {
+                                normalized.pop();
+                            }
+                            std::path::Component::CurDir => {}
+                            other => normalized.push(other.as_os_str()),
+                        }
+                    }
+                    return Ok(normalized.join("hooks"));
+                }
+                return Ok(git_dir.join("hooks"));
+            }
+        }
+    }
+    Err(ScrubError::NotAGitRepository(
+        repo_root.display().to_string(),
+    ))
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn parse_unified_hunk_new_start(header: &str) -> Option<usize> {

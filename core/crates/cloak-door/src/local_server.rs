@@ -240,12 +240,24 @@ pub fn parse_target_evidence_from_models_list(provider_id: &str, endpoint_id: &s
             ("supports_tools", "tools"), ("supports_function_calling", "tools"), ("supportsFunctionCalling", "tools"),
             ("supports_structured_output", "structured_output"), ("supportsResponseSchema", "structured_output"), ("supports_response_schema", "structured_output"),] {
             if let Some(b) = item.get(flag).or_else(|| spec.get(flag)).and_then(Value::as_bool) { has_declared = true; if b { declared.insert(cap.into()); } } }
+        if let Some(arches) = item.get("architectures").or_else(|| spec.get("architectures")).and_then(Value::as_array) {
+            for arch in arches.iter().filter_map(Value::as_str) {
+                let low = arch.to_ascii_lowercase();
+                if low.contains("nemotronfordecision") || low.contains("decision") {
+                    has_declared = true;
+                    declared.insert("decision".into());
+                }
+            }
+        }
         let serving_context_limit = ["serving_context_limit", "context_length", "max_model_len", "max_context_length", "availableContextTokens", "n_ctx"].into_iter()
             .find_map(|k| item.get(k).or_else(|| spec.get(k)).and_then(Value::as_u64)).filter(|&n| n > 0).map(|n| n.min(u32::MAX as u64) as u32);
-        if serving_context_limit.is_some() { has_declared = true; } let revision_or_artifact_id = ["digest", "sha256", "revision", "artifact_id"]
+        let revision_or_artifact_id = ["digest", "sha256", "revision", "artifact_id"]
             .into_iter().find_map(|k| item.get(k).and_then(Value::as_str)).map(str::to_string);
         let runtime_instance_id = item.get("runtime_instance_id").and_then(Value::as_str).map(str::to_string); let (advertised_capabilities, source) = if has_declared {
-            if declared.is_empty() { declared.insert("chat".into()); } (declared.into_iter().collect(), EvidenceSource::ProviderDeclared) } else {
+            if declared.is_empty() {
+                for cap in classify_discovered_model_capabilities(id) { declared.insert(cap); }
+            }
+            (declared.into_iter().collect(), EvidenceSource::ProviderDeclared) } else {
             let inferred = classify_discovered_model_capabilities(id); let src = if inferred.is_empty() { EvidenceSource::Unknown } else { EvidenceSource::NameInferred };
             (inferred, src) }; out.push(TargetEvidence { provider_id: provider_id.to_string(), endpoint_id: endpoint_id.to_string(), runtime_instance_id,
             exact_model_id: id.to_string(), revision_or_artifact_id, advertised_capabilities, qualified_capabilities: Vec::new(), serving_context_limit, observed_at_unix: now_unix,
@@ -254,7 +266,8 @@ fn normalize_cap_token(raw: &str) -> String { let low = raw.trim().to_ascii_lowe
         "image" | "images" | "vision" | "supportsvision" | "supports_vision" | "multimodal" => "vision".into(), "audio" | "supportsaudio" | "supports_audio" => "audio".into(),
         "tool" | "tools" | "tool_use" | "function_calling" | "supportsfunctioncalling" | "supports_function_calling" | "supports_tools" => "tools".into(),
         "structured_output" | "json_schema" | "response_schema" | "supportsresponseschema" | "supports_response_schema" => "structured_output".into(),
-        "embedding" | "embeddings" => "embeddings".into(), other => other.to_string(), } }
+        "embedding" | "embeddings" => "embeddings".into(),
+        "decision" | "decisions" | "systemone" => "decision".into(), other => other.to_string(), } }
 /// Evaluates candidate targets against `ExecutionRequirements` without ever copying Mesh's
 /// unsafe `media_capable_targets` fallback (strict mode returns `selected: None` when no target
 /// proves eligibility). Also reports shadow-mode differences from legacy first-candidate selection.
@@ -589,6 +602,8 @@ async fn identify_server(http: &Client, base: &str, hint: &'static str, models: 
         "mlx-serve" | "mlx_serve" => ("mlx-serve", None),
         "omlx" => ("oMLX", None),
         "mlx-exl3" | "mlx_exl3" | "exl3" => ("mlx-exl3", None),
+        "vllm" => ("vLLM", None),
+        "sglang" => ("SGLang", None),
         _ => (hint, None),
     }
 }
@@ -599,6 +614,8 @@ fn classify_server_tag(raw: &str) -> Option<&'static str> {
         "mlx-serve" | "mlx_serve" => Some("mlx-serve"),
         "omlx" => Some("oMLX"),
         "mlx-exl3" | "mlx_exl3" | "exl3" => Some("mlx-exl3"),
+        "vllm" => Some("vLLM"),
+        "sglang" => Some("SGLang"),
         _ => None,
     }
 }
@@ -690,6 +707,7 @@ pub async fn discover_loopback_servers_with_custom(
         ("LM Studio", "http://127.0.0.1:1234".into()),
         (GENERIC_SERVER, "http://127.0.0.1:8080".into()),
         ("Splash", "http://127.0.0.1:8000".into()),
+        ("SGLang", "http://127.0.0.1:30000".into()),
         ("Jan", "http://127.0.0.1:1337".into()),
         ("mlx-serve", "http://127.0.0.1:11234".into()),
     ];
@@ -777,10 +795,26 @@ pub async fn discover_loopback_servers_with_custom(
     for handle in handles { if let Ok(Some(item)) = handle.await { discovered.push(item); } }
     discovered
 }
-pub fn classify_discovered_model_capabilities(model_id: &str) -> Vec<String> { let low = model_id.to_ascii_lowercase(); let mut caps: Vec<String> = [
-        (["embed", "bge-", "nomic", "e5-"].iter().any(|k| low.contains(k)), "embeddings"), (["decision", "systemone", "jev"].iter().any(|k| low.contains(k)), "decision"),
-        (low.contains("rerank"), "rerank"), (["vl", "vision", "inkling"].iter().any(|k| low.contains(k)), "vision"),
-    ].into_iter().filter(|(on, _)| *on).map(|(_, c)| c.into()).collect(); if caps.is_empty() || caps == ["vision"] { caps.push("chat".into()); } caps }
+pub fn classify_discovered_model_capabilities(model_id: &str) -> Vec<String> {
+    let low = model_id.to_ascii_lowercase();
+    let is_decision = ["decision", "systemone", "jev", "nemotron-3.5-decision", "nemotronfordecision"]
+        .iter()
+        .any(|k| low.contains(k));
+    let mut caps: Vec<String> = [
+        (["embed", "bge-", "nomic", "e5-"].iter().any(|k| low.contains(k)), "embeddings"),
+        (is_decision, "decision"),
+        (low.contains("rerank"), "rerank"),
+        (["vl", "vision", "inkling"].iter().any(|k| low.contains(k)), "vision"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, c)| c.into())
+    .collect();
+    if caps.is_empty() || caps == ["vision"] {
+        caps.push("chat".into());
+    }
+    caps
+}
 #[cfg(test)]
 mod tests { use super::*;
     #[test]
@@ -791,6 +825,13 @@ mod tests { use super::*;
     #[test]
     fn capability_tagging_and_mesh_peer_registry_pinning() { assert!(classify_discovered_model_capabilities("nomic-embed-text-v1.5").contains(&"embeddings".to_string()));
         assert!(classify_discovered_model_capabilities("jev-systemone-0.6b").contains(&"decision".to_string()));
+        let nemotron_caps = classify_discovered_model_capabilities("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+        assert!(nemotron_caps.contains(&"decision".to_string()) && !nemotron_caps.contains(&"chat".to_string()));
+        assert!(classify_discovered_model_capabilities("NemotronForDecision").contains(&"decision".to_string()));
+        let vllm_models = serde_json::json!({ "data": [{ "id": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", "owned_by": "vllm", "max_model_len": 131072, "architectures": ["NemotronForDecision"] }] });
+        let vllm_ev = parse_target_evidence_from_models_list("vLLM", "http://127.0.0.1:8000", &vllm_models, 100, 300);
+        assert_eq!(vllm_ev.len(), 1);
+        assert!(vllm_ev[0].advertised_capabilities.contains(&"decision".to_string()) && vllm_ev[0].serving_context_limit == Some(131072));
         assert!(classify_discovered_model_capabilities("qwen3-8b").contains(&"chat".to_string())); let dir = tempfile::tempdir().unwrap();
         let reg = MeshPeerRegistry::open(dir.path().join("mesh-peers.json")); let mut peer = MeshPeerConfig {
             id: "home-rig".into(), name: "Home 4090".into(), base_url: "http://100.64.0.1:9443".into(), spki_sha256_pin: "a".repeat(64), ed25519_pubkey_hex: "b".repeat(64),
@@ -870,7 +911,12 @@ mod tests { use super::*;
         apply_llama_server_props_metadata(&mut ll_ev, &serde_json::json!({ "default_generation_settings": {"n_ctx": 32768}, "modalities": {"vision": false, "audio": false},
             "chat_template_caps": {"supports_tools": true}, "model_path": "/models/qwen3-text.gguf" })); assert_eq!(ll_ev[0].source, EvidenceSource::ProviderDeclared);
         assert_eq!(ll_ev[0].serving_context_limit, Some(32768)); assert!(!ll_ev[0].advertised_capabilities.contains(&"vision".into()));
-        assert!(evaluate_target_candidates(&ll_ev, &req, 110).selected.is_none()); }
+        assert!(evaluate_target_candidates(&ll_ev, &req, 110).selected.is_none());
+        // 3. llama-server router /v1/models with context_length only MUST NOT fabricate ProviderDeclared ["chat"]-only capability claims.
+        let router_list = serde_json::json!({"data": [{"id": "Qwen4-35B-A3B-UD-Q4_K_XL-Vision", "owned_by": "llamacpp", "context_length": 1_048_576}]});
+        let router_ev = parse_target_evidence_from_models_list("On this Mac", "local", &router_list, 100, 60);
+        assert_eq!(router_ev[0].source, EvidenceSource::NameInferred);
+        assert_eq!(router_ev[0].serving_context_limit, Some(1_048_576)); }
     #[test]
     fn external_locality_and_network_exposure_guard_revoke_on_network_change() { assert!(external_loopback_locality_note("LM Studio").contains("LM Link"));
         assert!(external_loopback_locality_note("Ollama").contains("not verified")); let mut guard = NetworkExposureGuard::new();

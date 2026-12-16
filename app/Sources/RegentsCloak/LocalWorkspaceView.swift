@@ -82,7 +82,7 @@ struct LocalWorkspaceView: View {
         switch active {
         case .models: LlamaPane(settings: chat.settings, downloads: downloads, adapterDownloads: adapterDownloads, rewording: supervisor.manifest.rewordingModel, onOpenSwarm: { selection.page = .swarm }).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
         case .benchmarks: LocalBenchmarksView(settings: chat.settings, downloads: downloads, door: door).formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
-        case .swarm: Form { ModelSharingSection(settings: chat.settings, chatDownloads: downloads.filter { !$0.rewords }, initialExpanded: true, standalonePage: true) }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled)
+        case .swarm: ModelSwarmHubView(settings: chat.settings, chatDownloads: downloads.filter { !$0.rewords }, onOpenChat: showChat, onOpenBenchmarks: { selection.page = .benchmarks })
         case .overview: overview
         case .library: LibraryAnswersView(chat: chat) { openModelsFromCurrentPage() }
         case .notebooks: NotebookLibraryView(settings: chat.settings, selection: selection)

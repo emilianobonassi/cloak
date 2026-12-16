@@ -1,6 +1,6 @@
-import { useCallback, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { AlertTriangle, Eye, KeyRound, LoaderCircle, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
-import { DOOR_ROUTE_META, type CloudCostEstimate, type NearSignature, type PhalaProof, type PhalaReceipt, type ReviewMessage, type SentRequest, type SurplusTurnReceipt } from "../types/cloak";
+import { DOOR_ROUTE_META, type CloudCostEstimate, type NearSignature, type PhalaProof, type PhalaReceipt, type ReviewMessage, type SentRequest, type SpendPolicyDto, type SpendSnapshot, type SurplusTurnReceipt } from "../types/cloak";
 import { cloakIpc, isTauriRuntime, plural } from "../lib/ipc";
 import { formatDateTime, formatDecimalString, formatInt } from "../lib/format";
 import { usePolling } from "../lib/hooks";
@@ -40,6 +40,7 @@ const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   deepinfra: "Direct DeepInfra server with no gateway middleman.",
   akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
   malibu: "Malibu Client — Apple Silicon inference pool with your API key (1M free tokens/day; hosts see plaintext, no compute proofs).",
+  antseed: "Antseed P2P Buyer — local loopback proxy (127.0.0.1:8377) paid from your Base USDC buyer deposit; serving peers read prompt plaintext.",
   chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
   orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
   orbio_gateway: "Standard Orbio cloud models (streaming, tools, and vision — not privately verified).",
@@ -117,15 +118,77 @@ function RequestSections({ request, sent, earlier = [], costEstimate }: { reques
   );
 }
 
-export const ReviewDialog = ({ review, stale, busy, onRefresh, onSend, onClose }: { review: { request: SentRequest; earlier: ReviewMessage[]; costEstimate?: CloudCostEstimate | null } | null; stale: boolean; busy: boolean; onRefresh: () => void; onSend: () => void; onClose: () => void }) => (
-  <Modal open={review !== null} title="Review" subtitle={review?.request.destination} onClose={onClose} maxWidth="max-w-xl"
-    footer={<div className="flex items-center gap-2"><button type="button" className="cloak-btn-secondary" onClick={onClose}>Cancel</button><button type="button" className="cloak-btn-secondary" disabled={busy} onClick={onRefresh}>Refresh</button><button type="button" className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5" disabled={busy} onClick={onSend}><Send aria-hidden="true" className="h-3.5 w-3.5" />Send</button></div>}>
-    {review && <div className="space-y-3">
-      {stale && <AlertBanner tone="warn" role="status" icon={<RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />} title="Request updated"><p className="text-sec">The text, route, or context changed after preview. Review the updated request before sending.</p></AlertBanner>}
-      <RequestSections request={review.request} sent={false} earlier={review.earlier} costEstimate={review.costEstimate} />
-    </div>}
-  </Modal>
-);
+function paranoidBoundaryNoteForRoute(route: string): string {
+  const lower = route.toLowerCase();
+  if (lower.includes("zkapi") || lower.includes("anon")) {
+    return "zkAPI separates payment credentials from inference. The provider can still read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence.";
+  }
+  if (lower.includes("near")) {
+    return "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only locally observed signatures and cannot independently audit host retention.";
+  }
+  if (lower.includes("phala") || lower.includes("orbio") || lower.includes("opengradient")) {
+    return "Routed to a TEE or gateway provider; Cloak reports only locally observed checks and cannot certify provider hardware or non-logging behavior.";
+  }
+  return "The selected cloud provider can read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence.";
+}
+
+export function ReviewDialog({ review, stale, busy, privateTermsRaw = "", spendPolicy, spendSnapshot, onRefresh, onApplyEditedQuestion, onSend, onClose }: { review: { request: SentRequest; earlier: ReviewMessage[]; costEstimate?: CloudCostEstimate | null } | null; stale: boolean; busy: boolean; privateTermsRaw?: string; spendPolicy?: SpendPolicyDto; spendSnapshot?: SpendSnapshot; onRefresh: () => void; onApplyEditedQuestion?: (text: string) => void; onSend: () => void; onClose: () => void }) {
+  const [pReview, setPReview] = useState<{ questionSent: string; staysHere: string[]; stillReveals: Array<{ id: string; category: string; excerpt: string; reason: string; isCombination: boolean }>; blockedReason: string | null; quote: { privacyBoundaryNote: string } } | null>(null);
+  const parseTerms = (raw: string) => raw.split(/[\n,]/).map((s) => s.trim()).filter((s) => s.length >= 3);
+  useEffect(() => {
+    if (!review) { setPReview(null); return; }
+    const terms = parseTerms(privateTermsRaw);
+    const ceilingEnforceable = Boolean(spendPolicy?.enabled) && !spendSnapshot?.corruptLedgerReason;
+    const maxChargeMicroUsd = ceilingEnforceable ? spendPolicy!.perCallLimitMicroUsd : null;
+    const remainingBudgetMicroUsd = ceilingEnforceable && spendSnapshot
+      ? Math.max(0, spendPolicy!.dailyLimitMicroUsd - (spendSnapshot.spentTodayMicroUsd + spendSnapshot.reservedMicroUsd))
+      : null;
+    void cloakIpc.paranoidAction("prepare_review", {
+      proposedQuestion: review.request.message,
+      staysHere: ["Local notes, files, and prior local turns stay on this device."],
+      policy: { blockSecrets: true, maskEntities: true, privateTerms: terms },
+      priorUserTurns: review.earlier.filter((m) => m.role === "user").map((m) => m.content),
+      viaTor: review.request.viaTor,
+      quote: {
+        model: review.request.model,
+        provider: review.request.route,
+        destination: review.request.destination,
+        maxChargeMicroUsd,
+        remainingBudgetMicroUsd,
+        ceilingEnforceable,
+        stoppableNow: true,
+        privacyBoundaryNote: paranoidBoundaryNoteForRoute(review.request.route),
+      },
+    }).then((r) => setPReview(r as typeof pReview)).catch(() => setPReview(null));
+  }, [review, privateTermsRaw, spendPolicy, spendSnapshot]);
+  const removeFact = (factId: string) => {
+    if (!pReview || !review) return;
+    void cloakIpc.paranoidAction("remove_fact", {
+      review: pReview,
+      factId,
+      policy: { blockSecrets: true, maskEntities: true, privateTerms: parseTerms(privateTermsRaw) },
+      priorUserTurns: review.earlier.filter((m) => m.role === "user").map((m) => m.content),
+    }).then((next) => {
+      const updated = next as NonNullable<typeof pReview>;
+      setPReview(updated); onApplyEditedQuestion?.(updated.questionSent);
+    }).catch(() => undefined);
+  };
+  return (
+    <Modal open={review !== null} title="Review" subtitle={review?.request.destination} onClose={onClose} maxWidth="max-w-xl"
+      footer={<div className="flex items-center gap-2"><button type="button" className="cloak-btn-secondary" onClick={onClose}>Cancel</button><button type="button" className="cloak-btn-secondary" disabled={busy} onClick={onRefresh}>Refresh</button><button type="button" className="cloak-btn-primary ml-auto inline-flex items-center gap-1.5" disabled={busy || Boolean(pReview?.blockedReason)} onClick={onSend}><Send aria-hidden="true" className="h-3.5 w-3.5" />Send</button></div>}>
+      {review && <div className="space-y-3">
+        {stale && <AlertBanner tone="warn" role="status" icon={<RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />} title="Request updated"><p className="text-sec">The text, route, or context changed after preview. Review the updated request before sending.</p></AlertBanner>}
+        <RequestSections request={pReview ? { ...review.request, message: pReview.questionSent } : review.request} sent={false} earlier={review.earlier} costEstimate={review.costEstimate} />
+        {pReview && <LabeledBox label="Stays here & Still reveals">
+          {pReview.staysHere.map((s) => <p key={s} className="text-[11.5px] text-sec">{s}</p>)}
+          {pReview.stillReveals.length === 0 ? <p className="text-[11.5px] text-ok">No additional quasi-identifiers detected. Cancel prevents sending before submission.</p> : pReview.stillReveals.map((f) => <div key={f.id} className="flex items-start justify-between gap-2 text-[11.5px]"><span className="text-warn"><strong>{f.isCombination ? "Combination risk" : f.category}:</strong> {f.excerpt} — {f.reason}</span>{!f.isCombination && <button type="button" className="cloak-btn-secondary shrink-0 text-[11px]" onClick={() => removeFact(f.id)}>Remove</button>}</div>)}
+          {pReview.blockedReason && <p className="text-[11.5px] font-medium text-warn">{pReview.blockedReason}</p>}
+          <p className="text-[11px] text-muted">{pReview.quote.privacyBoundaryNote}</p>
+        </LabeledBox>}
+      </div>}
+    </Modal>
+  );
+}
 
 export function SurplusReceiptLine({ receipt, onAnnounce }: { receipt: SurplusTurnReceipt; onAnnounce?: (msg: string) => void }) {
   const report = `=== Regents Cloak · Surplus Model Mismatch Report (Secret-Free) ===\nRequested model: ${receipt.requestedModel ?? "unknown"}\nActual model:    ${receipt.actualModel ?? "unknown"}\nProvider:        ${receipt.provider ?? "unknown"}\nProvider family: ${receipt.providerFamily ?? "n/a"}\nPayment scheme:  ${formatPaymentScheme(receipt.paymentScheme)}\nRequest ID:      ${receipt.requestId ?? "n/a"}\nCost USD:        ${receipt.costUsd ?? "n/a"}\nNote: Contains zero prompts, replies, API keys, or private keys.`;
@@ -151,6 +214,7 @@ export function SentDialog({ request, signature, surplusReceipt, phalaReceipt, p
     <Modal open={request !== undefined} title="Sent" subtitle={request?.destination} onClose={onClose} maxWidth="max-w-xl"
       footer={<div className="flex items-center gap-3"><button type="button" className="cloak-btn-secondary" disabled={!isTauriRuntime()} onClick={() => void exportReceipt()}>Export Receipt…</button>{saved && <span className="min-w-0 truncate text-[12px] text-sec">{saved}</span>}<button type="button" className="cloak-btn-primary ml-auto" onClick={onClose}>Done</button></div>}>
       {request && <div className="space-y-4">
+        <p className="text-[11.5px] text-muted">Local observation record only. A receipt records what Cloak observed on this device and cannot certify provider retention, hardware, or non-logging behavior.</p>
         <RequestSections request={request} sent />
         {request.route === "near" && <LabeledBox label="Response signature">{signature ? <><p className={`flex items-center gap-1.5 text-[12.5px] font-semibold ${signatureVerified(signature) ? "text-info" : "text-err"}`}><SigIcon s={signature} className="h-3.5 w-3.5 shrink-0" />{SIG_COPY[signature.state][0]}</p>{sigPairs(signature).length > 0 && kv(sigPairs(signature), true)}</> : <p className="text-[12.5px] text-sec">{waiting ? "Waiting" : "None"}</p>}</LabeledBox>}
         {request.route === "phala" && <LabeledBox label="Receipt">{phalaReceipt ? kv([["ID", phalaReceipt.id], ["Time", formatDateTime(phalaReceipt.servedAt * 1000, { dateStyle: "medium", timeStyle: "medium" })], ["Hosts", [...new Set(phalaReceipt.upstream.map((u) => u.host))].join(", "), phalaReceipt.upstream.length > 0]], true) : <p className="text-[12.5px] text-sec">{waiting ? "Waiting" : "None"}</p>}</LabeledBox>}
@@ -164,6 +228,113 @@ export function SentDialog({ request, signature, surplusReceipt, phalaReceipt, p
           ], true)}</LabeledBox>
         )}
       </div>}
+    </Modal>
+  );
+}
+
+export interface LiveConsultationPreviewDto {
+  review: {
+    questionSent: string;
+    staysHere: string[];
+    stillReveals: Array<{ id: string; category: string; excerpt: string; reason: string; isCombination: boolean }>;
+    blockedReason: string | null;
+    questionSha256: string;
+    quote: { privacyBoundaryNote: string; destination: string; model: string };
+  };
+  whatStaysLocal: string[];
+  fullContextTokens: number;
+  outboundTokens: number;
+  tokensSaved: number;
+  tokenReductionPct: number;
+  questionSha256: string;
+}
+
+export function ParanoidConsultationModal({
+  open,
+  draftText,
+  preview,
+  platform,
+  onEditDraft,
+  onRemoveFact,
+  onCopyScrubbed,
+  onClose,
+}: {
+  open: boolean;
+  draftText: string;
+  preview: LiveConsultationPreviewDto | null;
+  platform: string;
+  onEditDraft: (nextText: string) => void;
+  onRemoveFact: (factId: string) => void;
+  onCopyScrubbed: (text: string) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal
+      open={open && preview !== null}
+      title="Abstract Remote Consultation"
+      subtitle="Keep your files local and inspect the exact scrubbed question before anything leaves over Tor"
+      onClose={onClose}
+      maxWidth="max-w-2xl"
+      footer={
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="cloak-btn-secondary" onClick={onClose}>Close</button>
+          {preview && (
+            <button
+              type="button"
+              className="cloak-btn-secondary ml-auto"
+              disabled={Boolean(preview.review.blockedReason) || !preview.review.questionSent.trim()}
+              onClick={() => onCopyScrubbed(preview.review.questionSent)}
+            >
+              Copy Scrubbed Question
+            </button>
+          )}
+        </div>
+      }
+    >
+      {preview && (
+        <div className="space-y-3.5">
+          <div className="cloak-subtle p-3 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+              <span className="font-semibold tabular-nums">~{preview.outboundTokens} outbound tokens vs ~{preview.fullContextTokens} full local context tokens</span>
+              <span className="rounded-full bg-ok-bg px-2 py-0.5 text-[11px] font-semibold text-ok tabular-nums">{preview.tokenReductionPct}% smaller</span>
+            </div>
+            <p className="font-mono-cloak text-[11px] text-muted break-all">SHA-256: {preview.questionSha256}</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <LabeledBox label="What stays on this device">
+              {preview.whatStaysLocal.map((item) => <p key={item} className="text-[12px] text-sec">{item}</p>)}
+            </LabeledBox>
+            <LabeledBox label="Exact scrubbed prompt leaving over Tor">
+              <p className="whitespace-pre-wrap rounded-[6px] border border-hairline bg-card px-2.5 py-2 font-mono-cloak text-[11.5px] [overflow-wrap:anywhere]">{preview.review.questionSent}</p>
+              <label htmlFor="paranoid-abstract-editor" className="block pt-1 text-[11px] text-muted">Refine abstract question</label>
+              <textarea
+                id="paranoid-abstract-editor"
+                rows={3}
+                value={draftText}
+                onChange={(e) => onEditDraft(e.target.value)}
+                className="cloak-input w-full resize-none text-[12px]"
+              />
+            </LabeledBox>
+          </div>
+          <LabeledBox label="Remaining identifying risk">
+            {preview.review.stillReveals.length === 0 ? (
+              <p className="text-[12px] text-ok">No additional quasi-identifiers detected in this abstract question.</p>
+            ) : (
+              preview.review.stillReveals.map((f) => (
+                <div key={f.id} className="flex items-start justify-between gap-2 text-[11.5px]">
+                  <span className="text-warn"><strong>{f.isCombination ? "Combination risk" : f.category}:</strong> {f.excerpt} — {f.reason}</span>
+                  {!f.isCombination && <button type="button" className="cloak-btn-secondary shrink-0 text-[11px]" onClick={() => onRemoveFact(f.id)}>Remove</button>}
+                </div>
+              ))
+            )}
+            {preview.review.blockedReason && <p className="text-[12px] font-medium text-warn">{preview.review.blockedReason}</p>}
+            <p className="text-[11.5px] text-muted">{preview.review.quote.privacyBoundaryNote}</p>
+            {platform !== "macos" && (
+              <p className="text-[11.5px] text-warn">zkAPI Sealed VM remote dispatch is currently available on macOS only. Cloak pauses remote sending here instead of substituting an account-linked provider; continue answering locally.</p>
+            )}
+          </LabeledBox>
+        </div>
+      )}
     </Modal>
   );
 }

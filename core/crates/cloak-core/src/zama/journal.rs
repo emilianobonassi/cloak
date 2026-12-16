@@ -307,36 +307,53 @@ pub fn record_zama_operation(
         })
 }
 
+fn mutate_zama_journal<R>(
+    data_dir: &Path,
+    f: impl FnOnce(&mut ZamaJournal) -> std::io::Result<R>,
+) -> Result<R, ZamaError> {
+    OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir))
+        .mutate(f)
+        .map_err(|e| ZamaError::JournalIo(e.to_string()))
+}
+
+fn mutate_zama_op(
+    data_dir: &Path,
+    op_id: &str,
+    f: impl FnOnce(&mut ZamaOperationRecord) -> std::io::Result<()>,
+) -> Result<ZamaOperationRecord, ZamaError> {
+    mutate_zama_journal(data_dir, |j| {
+        let Some(op) = j.operations.iter_mut().find(|o| o.op_id == op_id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("unknown Zama operation '{op_id}'"),
+            ));
+        };
+        f(op)?;
+        Ok(op.clone())
+    })
+}
+
 pub fn advance_unwrap_to_ready_to_finish(
     data_dir: &Path,
     op_id: &str,
     burnt_amount_handle: &str,
     now: DateTime<Utc>,
 ) -> Result<ZamaOperationRecord, ZamaError> {
-    let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
-    journal
-        .mutate(|j| {
-            let Some(op) = j.operations.iter_mut().find(|o| o.op_id == op_id) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("unknown Zama operation '{op_id}'"),
-                ));
-            };
-            if op.kind != ZamaOperationKind::ConvertToPublic {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "only ConvertToPublic operations support unwrap finalization",
-                ));
-            }
-            if op.phase != ZamaOperationPhase::Complete {
-                op.phase = ZamaOperationPhase::ReadyToFinish;
-                op.burnt_amount_handle = Some(burnt_amount_handle.to_string());
-                op.needs_reconcile_on_reopen = false;
-                op.updated_at = now.to_rfc3339();
-            }
-            Ok(op.clone())
-        })
-        .map_err(|e| ZamaError::JournalIo(e.to_string()))
+    mutate_zama_op(data_dir, op_id, |op| {
+        if op.kind != ZamaOperationKind::ConvertToPublic {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "only ConvertToPublic operations support unwrap finalization",
+            ));
+        }
+        if op.phase != ZamaOperationPhase::Complete {
+            op.phase = ZamaOperationPhase::ReadyToFinish;
+            op.burnt_amount_handle = Some(burnt_amount_handle.to_string());
+            op.needs_reconcile_on_reopen = false;
+            op.updated_at = now.to_rfc3339();
+        }
+        Ok(())
+    })
 }
 
 /// Completes a two-phase Convert-to-Public operation. Requires a valid 32-byte `finalize_tx_hash`
@@ -352,36 +369,23 @@ pub fn complete_unwrap_finalization(
     let validated_hash = match finalize_tx_hash {
         Some(raw) => Some(validate_tx_hash(raw, "finalizeTxHash")?),
         None if already_finalized_onchain => None,
-        None => {
-            return Err(ZamaError::OnchainTxHashRequired {
-                action: "finalizeUnwrap",
-            });
-        }
+        None => return Err(ZamaError::OnchainTxHashRequired { action: "finalizeUnwrap" }),
     };
-    let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
-    journal
-        .mutate(|j| {
-            let Some(op) = j.operations.iter_mut().find(|o| o.op_id == op_id) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("unknown Zama operation '{op_id}'"),
-                ));
-            };
-            op.phase = ZamaOperationPhase::Complete;
-            op.needs_reconcile_on_reopen = false;
-            if let Some(h) = validated_hash {
-                op.finalize_tx_hash = Some(h);
-            }
-            if let Some(digest) = approval_binding_digest {
-                op.approval_binding_digest = Some(digest.to_string());
-            }
-            if already_finalized_onchain {
-                op.note = Some("Confirmed already finalized onchain during reconciliation.".into());
-            }
-            op.updated_at = now.to_rfc3339();
-            Ok(op.clone())
-        })
-        .map_err(|e| ZamaError::JournalIo(e.to_string()))
+    mutate_zama_op(data_dir, op_id, |op| {
+        op.phase = ZamaOperationPhase::Complete;
+        op.needs_reconcile_on_reopen = false;
+        if let Some(h) = validated_hash {
+            op.finalize_tx_hash = Some(h);
+        }
+        if let Some(digest) = approval_binding_digest {
+            op.approval_binding_digest = Some(digest.to_string());
+        }
+        if already_finalized_onchain {
+            op.note = Some("Confirmed already finalized onchain during reconciliation.".into());
+        }
+        op.updated_at = now.to_rfc3339();
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +977,28 @@ pub struct ZamaAccessGrantRequest {
     pub broadcast_tx_hash: Option<String>,
 }
 
+fn push_zama_grant<T: Serialize + Clone>(
+    data_dir: &Path,
+    grant: T,
+    select: impl FnOnce(&mut ZamaJournal) -> &mut Vec<T>,
+) -> Result<serde_json::Value, ZamaError> {
+    let saved = mutate_zama_journal(data_dir, |j| {
+        let list = select(j);
+        list.insert(0, grant.clone());
+        list.truncate(ZAMA_MAX_GRANTS);
+        Ok(grant)
+    })?;
+    serde_json::to_value(saved).map_err(|e| ZamaError::JournalIo(e.to_string()))
+}
+
+fn revoke_zama_grant(
+    data_dir: &Path,
+    revoke_fn: impl FnOnce(&mut ZamaJournal) -> bool,
+) -> Result<serde_json::Value, ZamaError> {
+    let revoked = mutate_zama_journal(data_dir, |j| Ok(revoke_fn(j)))?;
+    Ok(json!({ "revoked": revoked }))
+}
+
 /// Manages local agent balance grants directly, while requiring a real `broadcast_tx_hash` for
 /// any onchain ERC-7984 operator or delegated-decryption change so Cloak never fakes revocation.
 pub fn manage_zama_access_grant(
@@ -980,7 +1006,6 @@ pub fn manage_zama_access_grant(
     req: ZamaAccessGrantRequest,
     now: DateTime<Utc>,
 ) -> Result<serde_json::Value, ZamaError> {
-    let journal = OwnerOnlyJournal::<ZamaJournal>::new(default_zama_journal_path(data_dir));
     let require_onchain_tx = |action: &'static str| -> Result<String, ZamaError> {
         let raw = req
             .broadcast_tx_hash
@@ -988,6 +1013,7 @@ pub fn manage_zama_access_grant(
             .ok_or(ZamaError::OnchainTxHashRequired { action })?;
         validate_tx_hash(raw, "broadcastTxHash")
     };
+    let grant_id = req.grant_id.as_deref().unwrap_or("");
     match req.action.as_str() {
         "grant_decryption" => {
             let _tx = require_onchain_tx("grant_decryption")?;
@@ -1021,28 +1047,17 @@ pub fn manage_zama_access_grant(
                 status: ZamaGrantStatus::Active,
                 holder_revocable: true,
             };
-            let saved = journal
-                .mutate(|j| {
-                    j.decryption_grants.insert(0, grant.clone());
-                    j.decryption_grants.truncate(ZAMA_MAX_GRANTS);
-                    Ok(grant)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            serde_json::to_value(saved).map_err(|e| ZamaError::JournalIo(e.to_string()))
+            push_zama_grant(data_dir, grant, |j| &mut j.decryption_grants)
         }
         "revoke_decryption" => {
             let _tx = require_onchain_tx("revoke_decryption")?;
-            let id = req.grant_id.as_deref().unwrap_or("");
-            let revoked = journal
-                .mutate(|j| {
-                    if let Some(g) = j.decryption_grants.iter_mut().find(|x| x.grant_id == id) {
-                        g.status = ZamaGrantStatus::Revoked;
-                        return Ok(true);
-                    }
-                    Ok(false)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            Ok(json!({ "revoked": revoked }))
+            revoke_zama_grant(data_dir, |j| {
+                j.decryption_grants
+                    .iter_mut()
+                    .find(|x| x.grant_id == grant_id)
+                    .map(|g| g.status = ZamaGrantStatus::Revoked)
+                    .is_some()
+            })
         }
         "grant_operator" => {
             let _tx = require_onchain_tx("grant_operator")?;
@@ -1054,9 +1069,7 @@ pub fn manage_zama_access_grant(
                 req.wrapper_address.as_deref().unwrap_or(""),
                 "wrapperAddress",
             )?;
-            let valid_until = req
-                .expires_at_unix
-                .ok_or(ZamaError::ExpiryRequiredByDefault)?;
+            let valid_until = req.expires_at_unix.ok_or(ZamaError::ExpiryRequiredByDefault)?;
             let grant = ZamaOperatorGrant {
                 grant_id: format!("zop_{}", Uuid::new_v4().simple()),
                 operator_address: operator,
@@ -1067,28 +1080,17 @@ pub fn manage_zama_access_grant(
                 holder_revocable: true,
                 budget_cap_caveat: "A time-limited ERC-7984 operator grant does not enforce a spending budget onchain.".into(),
             };
-            let saved = journal
-                .mutate(|j| {
-                    j.operator_grants.insert(0, grant.clone());
-                    j.operator_grants.truncate(ZAMA_MAX_GRANTS);
-                    Ok(grant)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            serde_json::to_value(saved).map_err(|e| ZamaError::JournalIo(e.to_string()))
+            push_zama_grant(data_dir, grant, |j| &mut j.operator_grants)
         }
         "revoke_operator" => {
             let _tx = require_onchain_tx("revoke_operator")?;
-            let id = req.grant_id.as_deref().unwrap_or("");
-            let revoked = journal
-                .mutate(|j| {
-                    if let Some(g) = j.operator_grants.iter_mut().find(|x| x.grant_id == id) {
-                        g.status = ZamaGrantStatus::Revoked;
-                        return Ok(true);
-                    }
-                    Ok(false)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            Ok(json!({ "revoked": revoked }))
+            revoke_zama_grant(data_dir, |j| {
+                j.operator_grants
+                    .iter_mut()
+                    .find(|x| x.grant_id == grant_id)
+                    .map(|g| g.status = ZamaGrantStatus::Revoked)
+                    .is_some()
+            })
         }
         "grant_agent_balance" => {
             let network = req
@@ -1106,9 +1108,7 @@ pub fn manage_zama_access_grant(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or(ZamaError::InvalidAmount {
-                    field: "callerLabel",
-                })?
+                .ok_or(ZamaError::InvalidAmount { field: "callerLabel" })?
                 .to_string();
             let expires = req
                 .expires_at_unix
@@ -1123,28 +1123,15 @@ pub fn manage_zama_access_grant(
                 expires_at: expires.to_rfc3339(),
                 revoked: false,
             };
-            let saved = journal
-                .mutate(|j| {
-                    j.agent_balance_grants.insert(0, grant.clone());
-                    j.agent_balance_grants.truncate(ZAMA_MAX_GRANTS);
-                    Ok(grant)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            serde_json::to_value(saved).map_err(|e| ZamaError::JournalIo(e.to_string()))
+            push_zama_grant(data_dir, grant, |j| &mut j.agent_balance_grants)
         }
-        "revoke_agent_balance" => {
-            let id = req.grant_id.as_deref().unwrap_or("");
-            let revoked = journal
-                .mutate(|j| {
-                    if let Some(g) = j.agent_balance_grants.iter_mut().find(|x| x.grant_id == id) {
-                        g.revoked = true;
-                        return Ok(true);
-                    }
-                    Ok(false)
-                })
-                .map_err(|e| ZamaError::JournalIo(e.to_string()))?;
-            Ok(json!({ "revoked": revoked }))
-        }
+        "revoke_agent_balance" => revoke_zama_grant(data_dir, |j| {
+            j.agent_balance_grants
+                .iter_mut()
+                .find(|x| x.grant_id == grant_id)
+                .map(|g| g.revoked = true)
+                .is_some()
+        }),
         other => Err(ZamaError::ApprovalRevalidationFailed {
             code: "unknown_access_action".into(),
             message: format!("unknown Zama access action '{other}'"),

@@ -582,3 +582,184 @@ fn domain_catalog_remote_propose_gate_and_live_agent_home_packs_pickup() {
     let expired = dedup.items.iter().find(|i| i.id == "expired-legacy-prop").expect("expired proposal");
     assert_eq!(expired.status, PendingProposalStatus::Stale);
 }
+
+#[test]
+fn yukon_ops_expired_approval_epoch_drift_and_unparseable_deadline_surface_as_stale() {
+    use chrono::{Duration, Utc};
+    use cloak_core::yukon::{YukonCheckoutEntry, YukonCheckoutInspectReply};
+    use cloak_core::yukon_ops::{
+        YukonProposeSubmissionInput, YukonStageCandidateInput, approve_proposal,
+        policy_snapshot_from_posture, propose_submission, stage_candidate,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let track_id = uuid::Uuid::new_v4();
+    let mk_insp = || YukonCheckoutInspectReply {
+        inspected_at: "2026-12-15T00:00:00Z".into(),
+        scope_label: "solution-arm".into(),
+        manifest_sha256: Some("a".repeat(64)),
+        manifest_verified: true,
+        total_bytes: 128,
+        files: vec![YukonCheckoutEntry {
+            id: "solution-arm/lib.rs".into(),
+            digest: "b".repeat(64),
+            bytes: 128,
+            binary: false,
+            executable: Some(false),
+        }],
+        preflight_findings: vec![],
+    };
+
+    // 1. Expired Approved op surfaces as Stale instead of disappearing from pending proposals.
+    let exp_op = stage_candidate(
+        d,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/expired".into(),
+            track_title: Some("Expired Approval Bench".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: mk_insp(),
+        },
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    let _ = propose_submission(
+        d,
+        YukonProposeSubmissionInput {
+            op_id: exp_op.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Note".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        Some("Claude Code".into()),
+    )
+    .unwrap();
+    let past = Utc::now() - Duration::seconds(600);
+    let past_pol =
+        policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 3, past).unwrap();
+    let _ = approve_proposal(
+        d,
+        exp_op.op_id,
+        &past_pol,
+        uuid::Uuid::new_v4(),
+        "mac-1",
+        60,
+        past,
+    )
+    .unwrap();
+
+    // 2. Non-expired Approved op with PolicyEpoch drift surfaces as Stale.
+    let drift_op = stage_candidate(
+        d,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/drift".into(),
+            track_title: Some("Drifted Epoch Bench".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: mk_insp(),
+        },
+        None,
+    )
+    .unwrap();
+    let _ = propose_submission(
+        d,
+        YukonProposeSubmissionInput {
+            op_id: drift_op.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Note".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        None,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let pol3 = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 3, now).unwrap();
+    let _ = approve_proposal(
+        d,
+        drift_op.op_id,
+        &pol3,
+        uuid::Uuid::new_v4(),
+        "mac-1",
+        600,
+        now,
+    )
+    .unwrap();
+
+    // 3. Staged op with unparseable non-empty closes_at surfaces as Stale (matching check_deadline_open).
+    let bad_dl_op = stage_candidate(
+        d,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/bad-dl".into(),
+            track_title: Some("Unparseable Deadline Bench".into()),
+            evaluation_id: None,
+            closes_at: Some("not-a-timestamp".into()),
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: mk_insp(),
+        },
+        None,
+    )
+    .unwrap();
+
+    let snap = collect_pending_proposals(d, SecurityProfile::PrivateCloud, false, 4);
+    let found_exp = snap
+        .items
+        .iter()
+        .find(|i| i.id == exp_op.op_id.to_string())
+        .expect("expired approved surfaced");
+    assert_eq!(found_exp.status, PendingProposalStatus::Stale);
+    assert!(
+        found_exp
+            .stale_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("expired")
+    );
+    assert!(found_exp.exact_effect.contains("1 file ("));
+
+    let found_drift = snap
+        .items
+        .iter()
+        .find(|i| i.id == drift_op.op_id.to_string())
+        .expect("drifted approved surfaced");
+    assert_eq!(found_drift.status, PendingProposalStatus::Stale);
+    assert!(
+        found_drift
+            .stale_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("posture changed")
+    );
+
+    let found_dl = snap
+        .items
+        .iter()
+        .find(|i| i.id == bad_dl_op.op_id.to_string())
+        .expect("bad deadline surfaced");
+    assert_eq!(found_dl.status, PendingProposalStatus::Stale);
+    assert!(
+        found_dl
+            .stale_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("deadline")
+    );
+}

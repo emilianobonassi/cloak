@@ -51,14 +51,24 @@ fn mul_div_u128(a: u128, b: u128, denom: u128) -> Option<u128> {
     }
     Some(q)
 }
-fn deviation_bps_ceil(fair: u128, actual: u128) -> Option<i32> {
-    if fair == 0 { return None; }
-    let diff = fair.abs_diff(actual);
-    if diff == 0 { return Some(0); }
-    let floor = mul_div_u128(diff, 10_000, fair)?;
-    let exact = diff.checked_mul(10_000);
-    let ceil = if exact.is_none_or(|e| floor.checked_mul(fair).is_none_or(|c| c < e)) { floor.saturating_add(1) } else { floor };
+fn ratio_bps_ceil(num: u128, denom: u128) -> Option<i32> {
+    if denom == 0 {
+        return None;
+    }
+    if num == 0 {
+        return Some(0);
+    }
+    let floor = mul_div_u128(num, 10_000, denom)?;
+    let exact = num.checked_mul(10_000);
+    let ceil = if exact.is_none_or(|e| floor.checked_mul(denom).is_none_or(|c| c < e)) {
+        floor.saturating_add(1)
+    } else {
+        floor
+    };
     Some(i32::try_from(ceil).unwrap_or(i32::MAX))
+}
+fn deviation_bps_ceil(fair: u128, actual: u128) -> Option<i32> {
+    ratio_bps_ceil(fair.abs_diff(actual), fair)
 }
 fn format_e18_compact(val: u128) -> String {
     let (w, frac) = (val / DECIMAL_UNIT, val % DECIMAL_UNIT);
@@ -274,32 +284,15 @@ impl QuoteVerifier {
         if let Some(floor) = mul_div_u128(base, u128::try_from(keep_bps.max(0)).unwrap_or(0), 10_000) && actual < floor { self.reject(code, format!("Minimum received ({raw}) is below the {label} ({}).", format_e18_compact(floor))); }
     }
     fn check_fee_ratio(&mut self, base: Option<u128>, fee: Option<u128>, max_bps: i32, kind: &str) {
-        let (Some(amount), Some(fee_val)) = (base, fee) else { return };
-        match mul_div_u128(fee_val, 10_000, amount) {
-            Some(floor_bps) => {
-                let exact = fee_val.checked_mul(10_000);
-                let ceil = if exact.is_none_or(|e| floor_bps.checked_mul(amount).is_none_or(|c| c < e)) {
-                    floor_bps.saturating_add(1)
-                } else {
-                    floor_bps
-                };
-                self.require(
-                    i32::try_from(ceil).unwrap_or(i32::MAX) <= max_bps,
-                    "fee_exceeds_ceiling",
-                    format!(
-                        "Estimated {kind} fee exceeds Cloak's {:.2}% safety cap.",
-                        f64::from(max_bps) / 100.0
-                    ),
-                );
-            }
-            None => self.reject(
-                "fee_exceeds_ceiling",
-                format!(
-                    "Estimated {kind} fee exceeds Cloak's {:.2}% safety cap.",
-                    f64::from(max_bps) / 100.0
-                ),
-            ),
-        }
+        let (Some(amount), Some(fee_val)) = (base, fee) else {
+            return;
+        };
+        let ok = ratio_bps_ceil(fee_val, amount).is_some_and(|bps| bps <= max_bps);
+        let msg = format!(
+            "Estimated {kind} fee exceeds Cloak's {:.2}% safety cap.",
+            f64::from(max_bps) / 100.0
+        );
+        self.require(ok, "fee_exceeds_ceiling", msg);
     }
     fn check_tor(&mut self, required: bool, tor_active: bool, circuit: Option<&str>, msg: &str) {
         let t = circuit.unwrap_or("").trim();

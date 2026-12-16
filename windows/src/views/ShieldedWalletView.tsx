@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, BarChart3, Clock, Download,
   Eye, EyeOff, History, KeyRound, Layers, Loader2, Send, Shield,
@@ -23,7 +23,7 @@ import { FALLBACK_SHIELDED_CHAINS, chainIdToNetworkKey, formatShieldedUnits, net
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { deviceNoun, secretAccountLabel, secretBackingName, type CloakPlatform } from "../lib/platform";
 import { errText, formatDateTime, formatInt } from "../lib/format";
-import { useAsyncAction, useGuardedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
+import { useActiveScope, useAsyncAction, useGuardedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { shouldAutoOpenShieldedWallet } from "../lib/stateHelpers";
 import { settleAll } from "../lib/uiHelpers";
 
@@ -154,10 +154,8 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
 }
 
 function EvmWalletView({ platform, secretBacking, termsAcceptedAt, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce: announce }: WalletProps) {
-  const active = useRef(false);
-  const onAnnounce = useCallback((message: string) => {
-    if (active.current) announce(message);
-  }, [announce]);
+  const statusSeq = useSeqGuard();
+  const { active, onAnnounce } = useActiveScope(announce, statusSeq);
   const [status, setStatus] = useState<ShieldedWalletStatusDto | null>(null);
   const [phase2, setPhase2] = useState<{ pool: PoolStatsResponseDto | null; notes: NotesAndUtxosResponseDto | null; activity: ActivityHistoryResponseDto | null; chains: SupportedChainsResponseDto | null }>({ pool: null, notes: null, activity: null, chains: null });
   const [stealth, setStealth] = useState<StealthAddressInfoDto | null>(null), [advisory, setAdvisory] = useState<Bn254AdvisoryDto | null>(null), [advisoryOpen, setAdvisoryOpen] = useState(false), [proverOpen, setProverOpen] = useState(false);
@@ -171,7 +169,8 @@ function EvmWalletView({ platform, secretBacking, termsAcceptedAt, onOpenPrivate
   const [fundedWallets, setFundedWallets] = useState<CloakBaseWalletDto[]>([]), [depositModalKind, setDepositModalKind] = useState<CloakBaseWalletDto["kind"] | null>(null);
   const loadFundedWallets = useCallback(() => { void cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).then((r) => setFundedWallets((r.wallets ?? []).filter((w) => w.stableMicroUsd > 0 || (w.nativeWei && w.nativeWei !== "0"))), () => {}); }, []);
   useEffect(() => { if (status?.transportMode === "tor") loadFundedWallets(); }, [status?.transportMode, loadFundedWallets]);
-  const statusSeq = useSeqGuard(), netSwitchRef = useRef(false), [switchingNet, setSwitchingNet] = useState(false);
+  const netSwitchRef = useRef(false);
+  const [switchingNet, setSwitchingNet] = useState(false);
   const dev = deviceNoun(platform), sb = status?.secretBacking ?? secretBacking ?? null, vaultDegraded = Boolean(sb?.degradedFallback);
   const vaultName = sb?.backingLabel || secretBackingName(platform), acctLabel = vaultDegraded ? vaultName : secretAccountLabel(platform);
 
@@ -215,13 +214,6 @@ function EvmWalletView({ platform, secretBacking, termsAcceptedAt, onOpenPrivate
     } catch (err) { if (statusSeq.isCurrent(seq)) setErrorMsg(errText(err)); }
   }, [openAndSync, statusSeq]);
 
-  useLayoutEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-      statusSeq.invalidate();
-    };
-  }, [statusSeq]);
   useEffect(() => {
     void refreshStatus();
     return () => { void shieldedWalletIpc.clearClipboard().catch(() => {}); };

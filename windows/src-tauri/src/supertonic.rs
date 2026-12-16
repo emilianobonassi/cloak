@@ -360,8 +360,7 @@ fn emit_voice(app: &AppHandle, status: OfflineVoiceStatusDto) -> Result<OfflineV
 }
 tauri_rt_cmd!(pub get_offline_voice_status() -> OfflineVoiceStatusDto, |rt| Ok(rt.supertonic_voice.status()));
 #[tauri::command] pub async fn download_offline_voice(app: AppHandle, runtime: tauri::State<'_, Arc<CloakRuntime>>) -> Result<OfflineVoiceStatusDto, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Offline voice download").map_err(AppError::SecurityProfileBlocked)?;
+    crate::ensure_provisioning_allowed(&runtime, "Offline voice download")?;
     let (voice, emit_app) = (Arc::clone(&runtime.supertonic_voice), app.clone());
     emit_voice(&app, voice.download(move |p| { let _ = emit_app.emit(EVENT_VOICE_DOWNLOAD_PROGRESS, p); }).await.map_err(AppError::Model)?)
 }

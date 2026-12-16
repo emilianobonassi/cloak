@@ -45,31 +45,6 @@ struct SphereGallerySearchBar: View {
     }
 }
 
-struct SphereFilterPill: View {
-    let title: String
-    let active: Bool
-    var symbol: String? = nil
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if let symbol { Image(systemName: symbol).font(.caption2) }
-                Text(verbatim: title).lineLimit(1)
-            }
-            .font(.caption.weight(active ? .semibold : .medium))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(active ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(active ? 0.16 : 0.08), lineWidth: 0.75))
-            .foregroundStyle(active ? Color.primary : Color.secondary)
-            .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-}
-
 struct PinToggleButton: View {
     let pinned: Bool
     let title: String

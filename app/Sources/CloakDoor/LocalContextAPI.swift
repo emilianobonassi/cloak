@@ -22,6 +22,7 @@ public struct LocalContextSnapshot: Sendable {
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
     public let onDomainProposal: (@MainActor @Sendable (String) -> Void)?
+    public let aztecStatusProvider: (@MainActor @Sendable (String?, String?, String?) -> [String: Any])?
 
     public init(
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
@@ -35,7 +36,8 @@ public struct LocalContextSnapshot: Sendable {
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
-        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil
+        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil,
+        aztecStatusProvider: (@MainActor @Sendable (String?, String?, String?) -> [String: Any])? = nil
     ) {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
@@ -54,6 +56,7 @@ public struct LocalContextSnapshot: Sendable {
         self.taskmarketTorSocketProvider = taskmarketTorSocketProvider
         self.onTaskmarketProposal = onTaskmarketProposal
         self.onDomainProposal = onDomainProposal
+        self.aztecStatusProvider = aztecStatusProvider
     }
 
     public static let empty = LocalContextSnapshot()
@@ -221,7 +224,8 @@ enum LocalContextAPI {
                     return .failure(APIError(
                         status: 403,
                         code: "folder_not_approved",
-                        message: "This tool may only write drafts to Private Inbox, not folder-scoped grants."
+                        message: "This tool may only write drafts to Private Inbox, not folder-scoped grants. "
+                            + "Grant unscoped write_drafts (Private Inbox) in Cloak Permission Center to unblock."
                     ))
                 }
                 if let resolved, resolved != gf { return .failure(APIError(status: 403, code: "folder_not_approved", message: "This grant only allows writing drafts to \(URL(filePath: gf).lastPathComponent).")) }
@@ -351,8 +355,75 @@ enum LocalContextAPI {
                     outcome = .failure(APIError(
                         status: 400,
                         code: "invalid_path",
-                        message: "Choose Pay, STARFISH, Prove, or PQ."
+                        message: "Choose Pay, STARFISH, Prove, or PQ (case-insensitive)."
                     ))
+                }
+            case "cloak_aztec_status" where remoteLease == nil && allowedTools == nil:
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Read Aztec Private & zk.money action-graph readiness and optional offline link/quote check",
+                    auditDetail: "Returned read-only Aztec Private & zk.money action-graph status."
+                ) {
+                    let inspectUrl = (args["inspectUrl"] as? String) ?? (args["inspect_url"] as? String)
+                    let fundAsset = (args["fundingAsset"] as? String) ?? (args["funding_asset"] as? String)
+                    let fundAmt = (args["fundingAmountDecimal"] as? String)
+                        ?? (args["funding_amount_decimal"] as? String)
+                    if let provider = snapshot.aztecStatusProvider {
+                        return .success(provider(inspectUrl, fundAsset, fundAmt))
+                    }
+                    let online = !snapshot.offlineSessionEnforced && snapshot.securityProfile != "localOnly"
+                    let fallbackInput = AztecActionGraphInput(
+                        network: .testnet, online: online, offlineSessionEnforced: snapshot.offlineSessionEnforced
+                    )
+                    return .success(AztecActionGraph.evaluate(fallbackInput).toAgentJSON(
+                        input: fallbackInput, inspectUrl: inspectUrl,
+                        fundingAsset: fundAsset, fundingAmountDecimal: fundAmt
+                    ))
+                }
+            case "cloak_tacit_registry" where remoteLease == nil && allowedTools == nil:
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Read Tacit/STARFISH registry and action-graph preconditions",
+                    auditDetail: "Returned pinned Tacit/STARFISH registry and action-graph preconditions."
+                ) {
+                    guard let data = try? CloakFFI.invokeRawJSONData("starfish.registry"),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        return .failure(APIError(
+                            status: 500, code: "registry_unavailable",
+                            message: "Could not load pinned Tacit/STARFISH registry."
+                        ))
+                    }
+                    return .success(obj)
+                }
+            case "cloak_starfish_verify_archive" where remoteLease == nil && allowedTools == nil:
+                struct ArchiveReq: Encodable { let rawJson: String }
+                let rawJson = (args["rawJson"] as? String) ?? (args["raw_json"] as? String) ?? ""
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Verify public STARFISH V2 migration archive offline",
+                    auditDetail: "Verified public STARFISH archive offline."
+                ) {
+                    do {
+                        let reqData = try JSONEncoder().encode(ArchiveReq(rawJson: rawJson))
+                        let reqStr = String(decoding: reqData, as: UTF8.self)
+                        let outData = try await Task.detached(priority: .userInitiated) {
+                            try CloakFFI.invokeRawJSONData("starfish.verify_archive", rawParamsJSON: reqStr)
+                        }.value
+                        let reportObj = (try? JSONSerialization.jsonObject(with: outData)) ?? [:]
+                        return .success([
+                            "report": reportObj,
+                            "zkProofsVerifiedOffline": false,
+                            "note": "Verified SHA-256 tacit-v2-list commitments, state chain, and "
+                                + "u128 totals offline. SP1/Ziren ZK proofs are NOT verified offline.",
+                        ])
+                    } catch {
+                        return .failure(APIError(
+                            status: 400, code: "invalid_archive",
+                            message: "\(error.localizedDescription) Provide a complete public "
+                                + "STARFISH JSON archive from genesis (<= 1 MiB) and do not retry "
+                                + "an uncertain move."
+                        ))
+                    }
                 }
             case let zamaTool where (
                 zamaTool == "cloak_zama_status"
@@ -373,7 +444,7 @@ enum LocalContextAPI {
                 )
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_"):
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_") || sci.hasPrefix("cloak_swarm_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -394,8 +465,22 @@ enum LocalContextAPI {
             case .success(let payload):
                 var text = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 if let remoteLease {
-                    if let scrubbed = try? CloakFFI.scrubAndRecordHermesRemoteMCP(dataDir: remoteLease.dataDir, leaseID: remoteLease.leaseID, jsonUTF8: text) {
+                    do {
+                        let scrubbed = try CloakFFI.scrubAndRecordHermesRemoteMCP(
+                            dataDir: remoteLease.dataDir,
+                            leaseID: remoteLease.leaseID,
+                            jsonUTF8: text
+                        )
+                        if let blockReason = scrubbedRemoteMCPBlockReason(scrubbed.jsonUTF8) {
+                            return mcpError(id: id, code: -32003, message: blockReason)
+                        }
                         text = scrubbed.jsonUTF8
+                    } catch {
+                        return mcpError(
+                            id: id,
+                            code: -32003,
+                            message: "Blocked Remote MCP response: secret redaction could not complete."
+                        )
                     }
                     return mcpResult(id: id, result: ["content": [["type": "text", "text": text]], "isError": false])
                 }
@@ -407,6 +492,18 @@ enum LocalContextAPI {
         default:
             return mcpError(id: id, code: -32601, message: "Unsupported MCP method: \(method)")
         }
+    }
+
+    static func scrubbedRemoteMCPBlockReason(_ jsonUTF8: String) -> String? {
+        guard let data = jsonUTF8.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return "Blocked Remote MCP response: redacted payload could not be verified."
+        }
+        if let obj = parsed as? [String: Any],
+           (obj["error"] as? String) == "remote_mcp_redaction_failed" {
+            return "Blocked Remote MCP response: unredactable secret pattern detected."
+        }
+        return nil
     }
 
     private static func mcpTool(_ name: String, _ desc: String, required: [String] = [], props: [String: Any] = [:]) -> [String: Any] {
@@ -581,6 +678,7 @@ enum LocalContextAPI {
                     "name": name, "arguments": args, "profile": snapshot.securityProfile,
                     "hasApiKey": snapshot.pearlHasAPIKey, "isRemoteLease": isRemote,
                     "offlineSessionEnforced": snapshot.offlineSessionEnforced,
+                    "torRunning": (snapshot.taskmarketTorSocketProvider?() ?? "").isEmpty == false,
                 ]
                 if let dir = snapshot.pearlDataDir ?? snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 return payload
@@ -592,6 +690,8 @@ enum LocalContextAPI {
                 case "pearl_not_configured", "pearl_unauthorized": 401
                 case "pearl_credit_exhausted", "pearl_spend_cap_exceeded": 402
                 case "pearl_model_not_found": 404
+                case "pearl_concurrency_limit", "pearl_rate_limited": 429
+                case "pearl_tor_required": 503
                 default: 400
                 }
             }
@@ -602,22 +702,52 @@ enum LocalContextAPI {
         return result
     }
 
-    private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
-        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
-        struct ProbeRes: Decodable, Sendable { let text: String }
-        let probed = await taskmarketGate.run {
-            try CloakFFI.invoke("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dataDir, sourcePath: sourcePath)) as ProbeRes
+    private static func runAuthorizedRead(
+        app: AgentApp, pc: PermissionCenter, endpoint: String,
+        purpose: String?, defaultPurpose: String, auditDetail: String,
+        body: () async -> Result<[String: Any], APIError>
+    ) async -> Result<[String: Any], APIError> {
+        switch await pc.authorize(
+            appID: app.id, appName: app.name, scope: .readProjects,
+            endpoint: endpoint, purpose: purpose ?? defaultPurpose
+        ) {
+        case .denied(let c, let m):
+            return .failure(APIError(status: 403, code: c, message: m))
+        case .allowed:
+            let result = await body()
+            if case .success = result {
+                pc.appendOutcomeAudit(
+                    appID: app.id, appName: app.name, endpoint: endpoint,
+                    scope: .readProjects, purpose: purpose, detail: auditDetail
+                )
+            }
+            return result
         }
+    }
+
+    private struct ProbeRes: Decodable, Sendable {
+        let text: String
+    }
+
+    private static func probeFFIText<P: Encodable & Sendable>(_ op: String, params: P) async -> String {
+        let probed = await taskmarketGate.run { try CloakFFI.invoke(op, params: params) as ProbeRes }
         return (try? probed.get().text) ?? ""
     }
 
-    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
-        struct ProbeReq: Encodable, Sendable { let dataDir: String?; let documentId: String }
-        struct ProbeRes: Decodable, Sendable { let text: String }
-        let probed = await taskmarketGate.run {
-            try CloakFFI.invoke("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId)) as ProbeRes
+    private static func probeStagingText(dataDir: String?, sourcePath: String) async -> String {
+        struct ProbeReq: Encodable, Sendable {
+            let dataDir: String?
+            let sourcePath: String
         }
-        return (try? probed.get().text) ?? ""
+        return await probeFFIText("taskmarket.safe_staging_probe", params: ProbeReq(dataDir: dataDir, sourcePath: sourcePath))
+    }
+
+    private static func probeNotebookSource(dataDir: String?, documentId: String) async -> String {
+        struct ProbeReq: Encodable, Sendable {
+            let dataDir: String?
+            let documentId: String
+        }
+        return await probeFFIText("notebooks.safe_source_probe", params: ProbeReq(dataDir: dataDir, documentId: documentId))
     }
 
     private static func buildPrivateCorpus(probeText: String, snapshot: LocalContextSnapshot) async -> [[String]] {
@@ -629,16 +759,21 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_")) {
+        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_") || name.hasPrefix("cloak_swarm_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
         case "cloak_mol_stage_upload": [(isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles]
-        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout": [.readLibraryFiles]
+        case "cloak_notebook_attach_file", "cloak_yukon_inspect_checkout", "cloak_swarm_dedupe_scan": [.readLibraryFiles]
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action", "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization", "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
+        case "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_propose_launch_action",
+             "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_mol_propose_tokenization",
+             "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request",
+             "cloak_imd_propose_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission",
+             "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
+             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache": [.writeDrafts]
         case "cloak_zama_propose_payment": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]
@@ -656,28 +791,55 @@ enum LocalContextAPI {
                 var payload: [String: Any] = ["name": name, "arguments": args, "principalId": app.id.uuidString, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
                 if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
-                let effectiveTerms = !snapshot.privateTerms.isEmpty ? snapshot.privateTerms : (snapshot.scopedProject?.parsedPrivateTerms ?? [])
+                let effectiveTerms: [String] = {
+                    var seen = Set<String>()
+                    var merged: [String] = []
+                    for term in snapshot.privateTerms + (snapshot.scopedProject?.parsedPrivateTerms ?? []) {
+                        let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let key = clean.lowercased()
+                        if !clean.isEmpty, seen.insert(key).inserted { merged.append(clean) }
+                    }
+                    return merged
+                }()
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
                 if op == "imd.mcp_call" { payload["viaTor"] = snapshot.tokenTor }
                 else { payload["requireTor"] = snapshot.tokenTor }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
                 let probe: String?
-                if op == "imd.mcp_call", name == "cloak_imd_draft_request" {
+                if op == "imd.mcp_call",
+                   name == "cloak_imd_draft_request" || name == "cloak_imd_propose_request" {
                     let terms = Array(
                         Set(snapshot.privateTerms + (snapshot.scopedProject?.parsedPrivateTerms ?? []))
                     ).sorted()
                     if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
-                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                } else if op != "imd.mcp_call",
+                          name == "cloak_bio_research"
+                          || name == "cloak_bio_stage_openlabs_post"
+                          || name == "cloak_mol_stage_upload" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
+                    if name == "cloak_mol_stage_upload",
+                       (args["inlineContent"] as? String) == nil,
+                       !isRemote,
+                       let sp = (args["sourcePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !sp.isEmpty {
+                        probe = await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: sp)
+                    } else if name == "cloak_bio_research" {
+                        probe = (args["question"] as? String) ?? ""
+                    } else {
+                        let title = (args["title"] as? String) ?? ""
+                        let body = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                        probe = "\(title) \(body)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                 } else if op != "imd.mcp_call", name == "cloak_notebook_publish_proposal" {
                     let docId = (args["documentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let srcPart = docId.isEmpty ? "" : await probeNotebookSource(dataDir: snapshot.taskmarketDataDir, documentId: docId)
                     let projPart = (args["remoteProject"] as? String) ?? ""
                     probe = "\(srcPart)\n\(projPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     var mergedTerms = (args["privateTerms"] as? [String]) ?? []
-                    if let projTerms = snapshot.scopedProject?.parsedPrivateTerms {
-                        for t in projTerms where !mergedTerms.contains(t) { mergedTerms.append(t) }
+                    for t in effectiveTerms where !mergedTerms.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) {
+                        mergedTerms.append(t)
                     }
                     if !mergedTerms.isEmpty {
                         var updatedArgs = args
@@ -707,15 +869,12 @@ enum LocalContextAPI {
                 } else if op != "imd.mcp_call", name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
+                } else if name == "cloak_zama_propose_payment" {
+                    probe = (args["rationale"] as? String) ?? ""
                 } else {
                     probe = nil
                 }
                 if let probe {
-                    let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
-                    if !corpus.isEmpty { payload["privateCorpus"] = corpus }
-                }
-                if name == "cloak_zama_propose_payment" {
-                    let probe = (args["rationale"] as? String) ?? ""
                     let corpus = await buildPrivateCorpus(probeText: String(probe.prefix(8_000)), snapshot: snapshot)
                     if !corpus.isEmpty { payload["privateCorpus"] = corpus }
                 }
@@ -725,7 +884,10 @@ enum LocalContextAPI {
             statusForCode: { domainForbiddenCodes.contains($0) ? 403 : 400 }
         )
         if case .success = result,
-           name.contains("_propose_") || name == "cloak_pack_rehearse_handoff" || name == "cloak_imd_draft_request" {
+           name.contains("_propose_")
+            || name == "cloak_notebook_publish_proposal"
+            || name == "cloak_pack_rehearse_handoff"
+            || name == "cloak_imd_draft_request" {
             snapshot.onDomainProposal?(name)
         }
         return result
@@ -735,10 +897,38 @@ enum LocalContextAPI {
         var list = mcpToolDefinitions
         if includeLocalOnly {
             list.append(mcpTool(
+                "cloak_aztec_status",
+                "Read Aztec Private & zk.money workspace phase, structured human/agent actionGraph unblock preconditions, "
+                    + "pinned Oxide/zk.money v6 contracts, and optionally decode a wallet.zk.money link or quote DAI/USDC/USDT funding caps offline. "
+                    + "Zero wallet keys, zero decrypted balances, zero bearer secrets.",
+                props: [
+                    "inspectUrl": ["type": "string", "description": "Optional wallet.zk.money/request# or /paylink# URL to inspect offline."],
+                    "fundingAsset": ["type": "string", "enum": ["DAI", "USDC", "USDT"]],
+                    "fundingAmountDecimal": ["type": "string", "description": "Optional positive decimal amount to check against zk.money caps."],
+                ]
+            ))
+            list.append(mcpTool(
                 "cloak_tacit_review",
                 "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
                 required: ["path"],
                 props: ["path": ["type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]]]
+            ))
+            list.append(mcpTool(
+                "cloak_tacit_registry",
+                "Read Cloak's pinned Tacit/STARFISH V2 + ERC-8810 mainnet contract registry, "
+                    + "quantum status notice, and action-graph unblock preconditions. "
+                    + "Offline, zero wallet access."
+            ))
+            list.append(mcpTool(
+                "cloak_starfish_verify_archive",
+                "Verify a public STARFISH V2 migration archive offline (SHA-256 tacit-v2-list, "
+                    + "state chain, u128 totals). Does not verify SP1/Ziren ZK proofs; "
+                    + "zero wallet access or network.",
+                required: ["rawJson"],
+                props: ["rawJson": [
+                    "type": "string",
+                    "description": "Complete public STARFISH JSON archive from genesis (up to 1 MiB).",
+                ]]
             ))
         }
         if let data = try? CloakFFI.invokeRawJSONData("app_platform.mcp_tools"),

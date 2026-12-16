@@ -156,7 +156,7 @@ impl ImdGoalBounds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ImdProposalState {
     Prepared,
     ApprovedByHuman { operation_id: String },
@@ -1310,6 +1310,13 @@ impl ImdPaidController {
             },
         )?;
 
+        let rollback_payment_failed = |reason: String| {
+            let _ = ImdOperationJournal::reconcile_order(
+                ctx.data_dir,
+                &prepared.operation_id,
+                ImdReconcileSnapshot::PaymentFailed { reason },
+            );
+        };
         let submit_path = format!("/requests/{order_id}/submit");
         let signed = match Self::fetch_402_and_sign(
             ctx,
@@ -1325,13 +1332,7 @@ impl ImdPaidController {
             Ok(s) => s,
             Err(err) => {
                 // Nothing left the device yet; release in-flight cap reservation cleanly.
-                let _ = ImdOperationJournal::reconcile_order(
-                    ctx.data_dir,
-                    &prepared.operation_id,
-                    ImdReconcileSnapshot::PaymentFailed {
-                        reason: err.to_string(),
-                    },
-                );
+                rollback_payment_failed(err.to_string());
                 return Err(err);
             }
         };
@@ -1345,13 +1346,7 @@ impl ImdPaidController {
             &signed.payment_hash_hex,
             Some(signed.permit2_deadline),
         ) {
-            let _ = ImdOperationJournal::reconcile_order(
-                ctx.data_dir,
-                &prepared.operation_id,
-                ImdReconcileSnapshot::PaymentFailed {
-                    reason: err.to_string(),
-                },
-            );
+            rollback_payment_failed(err.to_string());
             return Err(err.into());
         }
 
@@ -1361,16 +1356,13 @@ impl ImdPaidController {
             && let Err(err) =
                 ImdProposalStore::mark_approved(ctx.data_dir, pid, &prepared.operation_id)
         {
-            let _ = ImdOperationJournal::reconcile_order(
-                ctx.data_dir,
-                &prepared.operation_id,
-                ImdReconcileSnapshot::PaymentFailed {
-                    reason: err.to_string(),
-                },
-            );
+            rollback_payment_failed(err.to_string());
             return Err(err);
         }
 
+        let mark_uncertain = |msg: String| {
+            let _ = ImdOperationJournal::mark_uncertain(ctx.data_dir, &prepared.operation_id, &msg);
+        };
         let submit_body = json!({ "quoteSignature": signed.quote_signature_hex });
         let raw = match ctx
             .http_transport
@@ -1384,11 +1376,7 @@ impl ImdPaidController {
         {
             Ok(r) => r,
             Err(err) => {
-                let _ = ImdOperationJournal::mark_uncertain(
-                    ctx.data_dir,
-                    &prepared.operation_id,
-                    &format!("Signed submit interrupted; reconcile before retrying: {err}"),
-                );
+                mark_uncertain(format!("Signed submit interrupted; reconcile before retrying: {err}"));
                 return Err(err);
             }
         };
@@ -1397,11 +1385,7 @@ impl ImdPaidController {
             let snapshot = match parse_order_status_snapshot(&raw.body, &order_id) {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = ImdOperationJournal::mark_uncertain(
-                        ctx.data_dir,
-                        &prepared.operation_id,
-                        &format!("Unparseable 2xx submit response; reconcile via GET: {err}"),
-                    );
+                    mark_uncertain(format!("Unparseable 2xx submit response; reconcile via GET: {err}"));
                     return Err(err);
                 }
             };
@@ -1426,14 +1410,10 @@ impl ImdPaidController {
                 }),
             });
         }
-        let _ = ImdOperationJournal::mark_uncertain(
-            ctx.data_dir,
-            &prepared.operation_id,
-            &format!(
-                "Ambiguous HTTP {} after signed submit; reconcile via GET",
-                raw.status
-            ),
-        );
+        mark_uncertain(format!(
+            "Ambiguous HTTP {} after signed submit; reconcile via GET",
+            raw.status
+        ));
         check_rate_limit_or_http(&raw, params.now)?;
         Err(ImdPaidFlowError::Http {
             status: raw.status,

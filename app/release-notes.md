@@ -1,5 +1,5 @@
-Cloak 0.11.2 for Mac
+Cloak 0.11.5 for Mac
 
-- Adds DeepSeek-V4.1-Flash-1214 (64 GB+), Darkbloom 10x Console, Bio/marimo, Arkhai SCM, Yukon, POIDH 10x, and NEAR v4.
-- Hardens OwnerAuth, Secrets Broker, Pearl spend accounting, IMD isolation, Agent Home PolicyEpoch, and 50 TLA+ models.
-- Ships official integration logos, verified Techtree downloads, and strict Local-only & offline enforcement across rails.
+- Launches Cloak Agent v1 with native llama-worker structured tool calling (10/10 local models) & live PolicyEpoch sync.
+- Upgrades Taskmarket 10x Workbench with Action-Graph readiness, native virtualized scrolling, and state-machine fixes.
+- Hardens Privacy Shield, mcp-proxy/bridge, and coding agent wirers with strict remote policy and Hermes routing checks.

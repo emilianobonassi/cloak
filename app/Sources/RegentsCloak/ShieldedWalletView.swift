@@ -91,10 +91,8 @@ struct ShieldedWalletView: View {
                 onSelectRail: { rail = $0 },
                 onExternalURL: { confirmExternalURL = $0 }
             )
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec:
-            AztecWalletView()
-        #endif
+            AztecWalletView(onOpenEvmWallet: { rail = .privacyPools })
         case .tacit:
             TacitWorkspaceView()
         case .seal:
@@ -164,9 +162,7 @@ private struct PrivateRailIcon: View {
         case .railgun: .railgun
         case .zcash: .zcash
         case .pqaiEthereum: nil
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: .aztec
-        #endif
         case .tacit: .tacit
         case .seal: .seal
         case .zama: nil
@@ -186,7 +182,7 @@ private struct PrivateRailIcon: View {
     }
 }
 
-private struct PrivateFundsSidebar: View {
+struct PrivateFundsSidebar: View {
     @Binding var selection: PrivateFundsRail
     private let settings = AppSettings.standard
 
@@ -205,9 +201,7 @@ private struct PrivateFundsSidebar: View {
                 sidebarButton(.pqaiEthereum)
                 sidebarButton(.tacit)
                 sidebarButton(.seal)
-                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                 sidebarButton(.aztec)
-                #endif
                 sidebarButton(.zama)
             }
             .padding(10)
@@ -259,7 +253,7 @@ private struct PrivateRailCatalogItem: Identifiable {
     var id: PrivateFundsRail { rail }
 }
 
-private struct PrivateFundsOverviewView: View {
+struct PrivateFundsOverviewView: View {
     let onSelect: (PrivateFundsRail) -> Void
     let onExternalURL: (URL) -> Void
     private let settings = AppSettings.standard
@@ -328,18 +322,14 @@ private struct PrivateFundsOverviewView: View {
                 subtitle: "Confidential tokens — encrypted amounts with Cloak review, Access view, and agent proposals (addresses stay public).",
                 websiteURL: URL(string: "https://docs.zama.org")
             ),
-        ]
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-        items.append(
             PrivateRailCatalogItem(
                 rail: .aztec,
-                badge: "Dev Alpha · Tor",
+                badge: "Testnet & Sandbox · Tor",
                 badgeColor: .purple,
-                subtitle: "Sandboxed Aztec v6 private notes, BN254 UltraHonk, and single-use receive requests over Tor.",
-                websiteURL: URL(string: "https://docs.aztec.network")
-            )
-        )
-        #endif
+                subtitle: "Native zk.money handles & paylinks, Oxide enclave verification, and sandboxed Aztec v6 private notes over Tor.",
+                websiteURL: URL(string: "https://wallet.zk.money")
+            ),
+        ]
         return items
     }()
 
@@ -518,7 +508,7 @@ enum ShieldedWalletTab: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-private enum EvmRailMode: Equatable {
+enum EvmRailMode: Equatable {
     case privacyPools
     case railgun
 
@@ -558,7 +548,7 @@ private enum EvmRailMode: Equatable {
     }
 }
 
-private struct WalletScreens: View {
+struct WalletScreens: View {
     private enum NoWalletSheet: String, Identifiable { case add, hardware; var id: String { rawValue } }
     let wallet: ShieldedWallet
     let mode: EvmRailMode
@@ -995,39 +985,44 @@ private struct WalletForm: View {
             TMFlowLayout(spacing: 8, lineSpacing: 8) {
                 if opened.canSend {
                     Button(loadingPhrase ? "Waiting for Touch ID…" : "Recovery phrase") {
-                        loadingPhrase = true
-                        let gen = PrivateFundsLifecycle.shared.sessionGeneration
-                        let expectedID = opened.walletID
-                        Task {
-                            defer { loadingPhrase = false }
-                            let loaded = await wallet.recoveryPhrase()
-                            guard PrivateFundsLifecycle.shared.sessionGeneration == gen,
-                                  case .ready(let cur) = wallet.phase,
-                                  cur.walletID == expectedID,
-                                  let loaded else { return }
-                            activeSheet = .recoveryPhrase(loaded)
-                        }
+                        loadProtectedVaultSecret(
+                            loading: $loadingPhrase,
+                            fetch: { await wallet.recoveryPhrase() },
+                            sheet: { .recoveryPhrase($0) }
+                        )
                     }.disabled(loadingPhrase || loadingViewingKey).fixedSize()
                 }
                 if includeViewingKey {
                     Button(loadingViewingKey ? "Waiting for Touch ID…" : "Export viewing key") {
-                        loadingViewingKey = true
-                        let gen = PrivateFundsLifecycle.shared.sessionGeneration
-                        let expectedID = opened.walletID
-                        Task {
-                            defer { loadingViewingKey = false }
-                            let vk = await wallet.exportViewingKey()
-                            guard PrivateFundsLifecycle.shared.sessionGeneration == gen,
-                                  case .ready(let cur) = wallet.phase,
-                                  cur.walletID == expectedID,
-                                  let vk else { return }
-                            activeSheet = .viewingKey(vk)
-                        }
+                        loadProtectedVaultSecret(
+                            loading: $loadingViewingKey,
+                            fetch: { await wallet.exportViewingKey() },
+                            sheet: { .viewingKey($0) }
+                        )
                     }.disabled(loadingViewingKey || loadingPhrase).fixedSize()
                 }
                 if loadingPhrase || loadingViewingKey { ProgressView().controlSize(.small) }
             }
             ProblemText(wallet: wallet, place: .recoveryPhrase)
+        }
+    }
+
+    private func loadProtectedVaultSecret(
+        loading: Binding<Bool>,
+        fetch: @escaping @MainActor () async -> String?,
+        sheet: @escaping (String) -> ActiveSheet
+    ) {
+        loading.wrappedValue = true
+        let gen = PrivateFundsLifecycle.shared.sessionGeneration
+        let expectedID = opened.walletID
+        Task {
+            defer { loading.wrappedValue = false }
+            let value = await fetch()
+            guard PrivateFundsLifecycle.shared.sessionGeneration == gen,
+                  case .ready(let cur) = wallet.phase,
+                  cur.walletID == expectedID,
+                  let value else { return }
+            activeSheet = sheet(value)
         }
     }
 
@@ -1589,46 +1584,3 @@ struct ShieldedWalletAddress: View {
         let rest = v.dropFirst(pre.count); return rest.count > 8 ? "\(pre)\(rest.prefix(4))..\(rest.suffix(4))" : v
     }
 }
-
-#if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-extension ShieldedWalletView {
-    static func breakUIOverview(searchQuery: String = "") -> AnyView {
-        AnyView(PrivateFundsOverviewView(onSelect: { _ in }, onExternalURL: { _ in }, initialSearchQuery: searchQuery))
-    }
-    static func breakUIDevShell(rail: PrivateFundsRail, wallet: ShieldedWallet? = nil) -> AnyView {
-        AnyView(
-            GeometryReader { geo in
-                let showSidebar = geo.size.width >= 900
-                HStack(spacing: 0) {
-                    if showSidebar {
-                        PrivateFundsSidebar(selection: .constant(rail))
-                            .frame(width: 196)
-                            .background(.bar)
-                        Divider()
-                    }
-                    VStack(spacing: 0) {
-                        if rail == .overview {
-                            PrivateFundsOverviewView(onSelect: { _ in }, onExternalURL: { _ in })
-                        } else if rail == .privacyPools, let wallet {
-                            WalletScreens(previewWallet: wallet, mode: .privacyPools, initialTab: .privacyPools)
-                        } else if rail == .railgun, let wallet {
-                            WalletScreens(previewWallet: wallet, mode: .railgun, initialTab: .overview)
-                        } else if rail == .pqaiEthereum {
-                            PqaiEthereumView(onSelectRail: { _ in }, onExternalURL: nil)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        )
-    }
-    static func breakUIPrivacyPools(wallet: ShieldedWallet, tab: Int) -> AnyView {
-        let t: ShieldedWalletTab = tab == 1 ? .fundAI : (tab == 2 ? .walletAndNodes : .privacyPools)
-        return AnyView(WalletScreens(previewWallet: wallet, mode: .privacyPools, initialTab: t))
-    }
-    static func breakUIRailgun(wallet: ShieldedWallet, tab: Int) -> AnyView {
-        let t: ShieldedWalletTab = tab == 1 ? .poolAndNotes : (tab == 2 ? .swap : (tab == 3 ? .fundAI : .overview))
-        return AnyView(WalletScreens(previewWallet: wallet, mode: .railgun, initialTab: t))
-    }
-}
-#endif

@@ -408,9 +408,13 @@ final class MalibuStore {
         }
     }
 
-    /// Stage 3 (Explicit Human-Approved Dry-Run): Re-reads & verifies exact staged bytes into memory via `O_NOFOLLOW`,
-    /// then pipes verified bytes to `/bin/bash -s -- --dry-run` (zero verify->close->exec path TOCTOU).
-    func runVerifiedDryRun(settings: AppSettings) async {
+    private func runWithVerifiedStagedBytes(
+        phase: InstallerPhase,
+        abortNoun: String,
+        clearClassification: Bool = false,
+        settings: AppSettings,
+        work: (MalibuStagedScript, Data) async -> Void
+    ) async {
         guard installerPhase == .idle else { return }
         guard let script = stagedScript, script.canExecuteVerified else {
             installerMessage = "Fetch and verify the script first."
@@ -420,16 +424,17 @@ final class MalibuStore {
             installerMessage = blockMessage(settings: settings)
             return
         }
-        installerPhase = .dryRunning
+        installerPhase = phase
         installerMessage = nil
-        defer { if installerPhase == .dryRunning { installerPhase = .idle } }
+        if clearClassification { lastInstallClassification = nil }
+        defer { if installerPhase == phase { installerPhase = .idle } }
         let path = script.stagedPath
         let expectedSHA = script.sha256Hex
         let verifiedBytes = await Task.detached(priority: .userInitiated) {
             MalibuVerifiedInstaller.readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA)
         }.value
         guard let verifiedBytes else {
-            installerMessage = "Staged script hash changed on disk — dry-run aborted. Re-fetch to inspect."
+            installerMessage = "Staged script hash changed on disk — \(abortNoun) aborted. Re-fetch to inspect."
             discardStagedScript()
             return
         }
@@ -437,31 +442,38 @@ final class MalibuStore {
             installerMessage = blockMessage(settings: settings)
             return
         }
+        await work(script, verifiedBytes)
+    }
 
-        let dry = await Self.runProcess(
-            executablePath: "/bin/bash",
-            arguments: ["-s", "--"] + script.kind.dryRunArguments,
-            extraEnvironment: script.kind.dryRunEnvironment,
-            useCleanInstallerEnv: true,
-            stdinData: verifiedBytes,
-            timeoutSeconds: 20
-        )
-        let output = dry.combinedOutput.isEmpty
-            ? "Dry-run exited with status \(dry.exitCode)."
-            : dry.combinedOutput
-        stagedScript = MalibuStagedScript(
-            kind: script.kind,
-            sourceURL: script.sourceURL,
-            stagedPath: script.stagedPath,
-            byteCount: script.byteCount,
-            sha256Hex: script.sha256Hex,
-            syntaxCheckPassed: script.syntaxCheckPassed,
-            syntaxCheckOutput: script.syntaxCheckOutput,
-            dryRunOutput: output,
-            previewLines: script.previewLines,
-            fetchedAt: script.fetchedAt
-        )
-        installerMessage = "Verified dry-run completed (exit \(dry.exitCode))."
+    /// Stage 3 (Explicit Human-Approved Dry-Run): Re-reads & verifies exact staged bytes into memory via `O_NOFOLLOW`,
+    /// then pipes verified bytes to `/bin/bash -s -- --dry-run` (zero verify->close->exec path TOCTOU).
+    func runVerifiedDryRun(settings: AppSettings) async {
+        await runWithVerifiedStagedBytes(phase: .dryRunning, abortNoun: "dry-run", settings: settings) { script, verifiedBytes in
+            let dry = await Self.runProcess(
+                executablePath: "/bin/bash",
+                arguments: ["-s", "--"] + script.kind.dryRunArguments,
+                extraEnvironment: script.kind.dryRunEnvironment,
+                useCleanInstallerEnv: true,
+                stdinData: verifiedBytes,
+                timeoutSeconds: 20
+            )
+            let output = dry.combinedOutput.isEmpty
+                ? "Dry-run exited with status \(dry.exitCode)."
+                : dry.combinedOutput
+            stagedScript = MalibuStagedScript(
+                kind: script.kind,
+                sourceURL: script.sourceURL,
+                stagedPath: script.stagedPath,
+                byteCount: script.byteCount,
+                sha256Hex: script.sha256Hex,
+                syntaxCheckPassed: script.syntaxCheckPassed,
+                syntaxCheckOutput: script.syntaxCheckOutput,
+                dryRunOutput: output,
+                previewLines: script.previewLines,
+                fetchedAt: script.fetchedAt
+            )
+            installerMessage = "Verified dry-run completed (exit \(dry.exitCode))."
+        }
     }
 
     /// Stage 4 (Explicit Human-Approved Execution): Re-reads & verifies exact staged bytes via `O_NOFOLLOW`,
@@ -469,105 +481,85 @@ final class MalibuStore {
     /// and when installing with a Keychain invite key, hands it off via an ephemeral `0600` `MACPROVIDER_REFERRAL_CODE_FILE`
     /// that is zeroized and unlinked immediately on exit.
     func executeVerifiedStagedScript(settings: AppSettings) async {
-        guard installerPhase == .idle else { return }
-        guard let script = stagedScript, script.canExecuteVerified else {
-            installerMessage = "Fetch and verify the script first."
-            return
-        }
-        guard canUseNetwork(settings: settings) else {
-            installerMessage = blockMessage(settings: settings)
-            return
-        }
-        installerPhase = .executing
-        installerMessage = nil
-        lastInstallClassification = nil
-        defer { if installerPhase == .executing { installerPhase = .idle } }
-        let path = script.stagedPath
-        let expectedSHA = script.sha256Hex
-        let verifiedBytes = await Task.detached(priority: .userInitiated) {
-            MalibuVerifiedInstaller.readVerifiedStagedBytes(path: path, expectedSHA256Hex: expectedSHA)
-        }.value
-        guard let verifiedBytes else {
-            installerMessage = "Staged script hash changed on disk — execution aborted. Re-fetch to inspect."
-            discardStagedScript()
-            return
-        }
-        guard canUseNetwork(settings: settings) else {
-            installerMessage = blockMessage(settings: settings)
-            return
-        }
-        var acquiredLeaseForInstall: UInt64?
-        if script.kind == .install, activeWorkLeaseId == nil {
-            switch await acquireWorkLease(4 * 1_073_741_824) {
-            case .success(let leaseId):
-                activeWorkLeaseId = leaseId
-                acquiredLeaseForInstall = leaseId
-            case .failure(let denial):
-                installerMessage = "Cannot start Malibu host right now: \(denial.message)"
-                return
+        await runWithVerifiedStagedBytes(
+            phase: .executing,
+            abortNoun: "execution",
+            clearClassification: true,
+            settings: settings
+        ) { script, verifiedBytes in
+            var acquiredLeaseForInstall: UInt64?
+            if script.kind == .install, activeWorkLeaseId == nil {
+                switch await acquireWorkLease(4 * 1_073_741_824) {
+                case .success(let leaseId):
+                    activeWorkLeaseId = leaseId
+                    acquiredLeaseForInstall = leaseId
+                case .failure(let denial):
+                    installerMessage = "Cannot start Malibu host right now: \(denial.message)"
+                    return
+                }
             }
-        }
 
-        let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
-        var referralFile: EphemeralSecretFile?
-        if script.kind == .install && hasInviteKey {
-            do {
-                referralFile = try await Task.detached(priority: .userInitiated) {
-                    let key = try ProviderKeychain.malibuInvite.key()
-                    return try EphemeralSecretFile.create(
-                        secret: key,
-                        inDirectory: stagingDir,
-                        prefix: "malibu-referral"
-                    )
-                }.value
-            } catch {
-                if let leaseId = acquiredLeaseForInstall {
+            let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
+            var referralFile: EphemeralSecretFile?
+            if script.kind == .install && hasInviteKey {
+                do {
+                    referralFile = try await Task.detached(priority: .userInitiated) {
+                        let key = try ProviderKeychain.malibuInvite.key()
+                        return try EphemeralSecretFile.create(
+                            secret: key,
+                            inDirectory: stagingDir,
+                            prefix: "malibu-referral"
+                        )
+                    }.value
+                } catch {
+                    if let leaseId = acquiredLeaseForInstall {
+                        releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
+                    }
+                    installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
+                    return
+                }
+            }
+            defer {
+                referralFile?.zeroizeAndRemove()
+            }
+
+            var env: [String: String] = ["MACPROVIDER_NO_PROMPT": "1"]
+            if let referralFile {
+                env["MACPROVIDER_REFERRAL_CODE_FILE"] = referralFile.url.path
+            }
+
+            let result = await Self.runProcess(
+                executablePath: "/bin/bash",
+                arguments: ["-s"],
+                extraEnvironment: env,
+                useCleanInstallerEnv: true,
+                stdinData: verifiedBytes,
+                timeoutSeconds: 120
+            )
+            lastCLIAction = nil
+            lastCLIExitCode = result.exitCode
+            lastCLIOutput = result.combinedOutput
+            if script.kind == .install {
+                if result.exitCode != 0, let leaseId = acquiredLeaseForInstall {
                     releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 }
-                installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
-                return
+                let classified = MalibuInstallExitClassifier.classify(
+                    exitCode: result.exitCode,
+                    repairExistingInstall: localProbe.installDirPresent || localProbe.installManifestPresent
+                )
+                lastInstallClassification = classified
+                installerMessage = classified?.userMessage ?? "\(script.kind.title) finished (exit 0)."
+            } else {
+                if result.exitCode == 0 {
+                    hostDaemonRunning = false
+                    await syncWorkLease(running: false)
+                }
+                installerMessage = result.exitCode == 0
+                    ? "\(script.kind.title) finished (exit 0)."
+                    : "\(script.kind.title) exited with status \(result.exitCode)."
             }
+            await refreshLocalHostProbe()
         }
-        defer {
-            referralFile?.zeroizeAndRemove()
-        }
-
-        var env: [String: String] = ["MACPROVIDER_NO_PROMPT": "1"]
-        if let referralFile {
-            env["MACPROVIDER_REFERRAL_CODE_FILE"] = referralFile.url.path
-        }
-
-        let result = await Self.runProcess(
-            executablePath: "/bin/bash",
-            arguments: ["-s"],
-            extraEnvironment: env,
-            useCleanInstallerEnv: true,
-            stdinData: verifiedBytes,
-            timeoutSeconds: 120
-        )
-        lastCLIAction = nil
-        lastCLIExitCode = result.exitCode
-        lastCLIOutput = result.combinedOutput
-        if script.kind == .install {
-            if result.exitCode != 0, let leaseId = acquiredLeaseForInstall {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-            }
-            let classified = MalibuInstallExitClassifier.classify(
-                exitCode: result.exitCode,
-                repairExistingInstall: localProbe.installDirPresent || localProbe.installManifestPresent
-            )
-            lastInstallClassification = classified
-            installerMessage = classified?.userMessage ?? "\(script.kind.title) finished (exit 0)."
-        } else {
-            if result.exitCode == 0 {
-                hostDaemonRunning = false
-                await syncWorkLease(running: false)
-            }
-            installerMessage = result.exitCode == 0
-                ? "\(script.kind.title) finished (exit 0)."
-                : "\(script.kind.title) exited with status \(result.exitCode)."
-        }
-        await refreshLocalHostProbe()
     }
 
     func discardStagedScript() {

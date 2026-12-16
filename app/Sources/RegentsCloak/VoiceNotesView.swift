@@ -215,11 +215,11 @@ struct VoiceNotesView: View {
     }
 
     private func importAudioFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Recording"; panel.message = "Transcribed on this Mac. The audio never leaves it."
-        panel.allowsMultipleSelection = false; panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.audio, .movie, .mpeg4Audio, .mp3, .wav, .aiff]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(
+            title: "Import Recording",
+            message: "Transcribed on this Mac. The audio never leaves it.",
+            types: [.audio, .movie, .mpeg4Audio, .mp3, .wav, .aiff]
+        )) else { return }
         errorMessage = nil; statusMessage = nil; isImportingAudio = true
         importTask = Task {
             defer { isImportingAudio = false; importTask = nil }

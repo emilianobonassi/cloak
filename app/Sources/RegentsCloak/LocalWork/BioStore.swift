@@ -131,6 +131,108 @@ enum ScienceUI {
         """
     }
 
+    static let scienceTemplates: [(id: String, title: String, subtitle: String)] = [
+        (
+            "bioemu2-mlx",
+            "BioEmu2-MLX · Conformational Studio",
+            "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser"
+        ),
+        (
+            "biodao-portfolio",
+            "Bio Protocol BioDAOs · Research Portfolio",
+            "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX"
+        ),
+        (
+            "bio-ai-evidence",
+            "Bio × AI · Evidence & Meta-Analysis",
+            "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity"
+        ),
+        (
+            "local-bio-models",
+            "Local Apple Silicon Bio Models",
+            "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit"
+        ),
+    ]
+
+    nonisolated static func marimoCandidatePaths(supportPath: String, homeDir: String) -> [String] {
+        [
+            URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,
+            homeDir + "/.local/bin/marimo",
+            homeDir + "/.local/share/uv/tools/marimo/bin/marimo",
+            "/opt/homebrew/bin/marimo",
+            "/usr/local/bin/marimo",
+        ]
+    }
+
+    @MainActor
+    static func authenticateOwner(reason: String, onError: (String) -> Void) async -> Bool {
+        do {
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            return true
+        } catch {
+            if error != .cancelled { onError(error.localizedDescription) }
+            return false
+        }
+    }
+
+    static let bioReturnLink = CloakReturnLink(
+        sphere: .localWork,
+        localWorkTabRaw: LocalWorkTab.bio.rawValue,
+        label: "Bio & Molecule"
+    )
+
+    @MainActor
+    static func globalNetworkSummary(settings: AppSettings) -> String {
+        if settings.offlineSessionEnforced { return "Offline session" }
+        switch settings.effectiveSecurityProfile {
+        case .localOnly: return "Local only"
+        case .anonCloud: return "Tor"
+        case .privateCloud: return "Allow all"
+        }
+    }
+
+    @MainActor
+    static func buildDisclosureContext(
+        settings: AppSettings,
+        extraTerms: [String] = [],
+        probeText: String,
+        sourcePath: String? = nil
+    ) async -> (terms: [String], corpus: [[String]]) {
+        let project = settings.activeProjectProfile
+        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
+            active: project, globalTermsRaw: settings.doorPrivateTerms
+        )
+        var terms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
+        for extra in extraTerms where !terms.contains(where: { $0.caseInsensitiveCompare(extra) == .orderedSame }) {
+            terms.append(extra)
+        }
+        let folders = ProjectProfileResolver.effectiveApprovedFolders(
+            active: project, globalFolders: settings.localApprovedFolders
+        )
+        let useMemory = settings.localUseMemory
+        let syncHermes = settings.localSyncHermesMemory
+        let (projectName, projectNotes) = (project?.name, project?.localNotes)
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let diskText: String = {
+                guard let path = sourcePath, !path.isEmpty,
+                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
+                else { return "" }
+                return text
+            }()
+            let probe = String((diskText.isEmpty ? probeText : diskText).prefix(8_000))
+            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: probe,
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: projectName,
+                projectNotes: projectNotes,
+                folders: folders
+            )
+        }.value
+        return (terms, corpus)
+    }
+
     @MainActor
     static func externalLinkButton(
         _ title: String,
@@ -181,14 +283,7 @@ final class BioStore {
     var labProvenance: [LabProvenanceRecordDTO] = []
 
     /// Derived strictly from Cloak's single global Security Profile (Local / Tor / Allow All) — never a per-app selector.
-    var globalNetworkSummary: String {
-        if settings.offlineSessionEnforced { return "Offline session" }
-        switch settings.effectiveSecurityProfile {
-        case .localOnly: return "Local only"
-        case .anonCloud: return "Tor"
-        case .privateCloud: return "Allow all"
-        }
-    }
+    var globalNetworkSummary: String { ScienceUI.globalNetworkSummary(settings: settings) }
 
     var researchQuestion = "" {
         didSet {
@@ -270,13 +365,7 @@ final class BioStore {
         let packDir = URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook")
         let pyOK = has([packDir.appendingPathComponent("bin/python3").path, "/opt/homebrew/bin/python3", "/usr/bin/python3"])
         let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", homeDir + "/.local/bin/uv"])
-        let marimoOK = has([
-            packDir.appendingPathComponent("bin/marimo").path,
-            homeDir + "/.local/bin/marimo",
-            homeDir + "/.local/share/uv/tools/marimo/bin/marimo",
-            "/opt/homebrew/bin/marimo",
-            "/usr/local/bin/marimo",
-        ])
+        let marimoOK = has(ScienceUI.marimoCandidatePaths(supportPath: supportPath, homeDir: homeDir))
         let packOK = fm.isExecutableFile(atPath: packDir.appendingPathComponent("bin/marimo").path)
         let siteCandidates = [
             packDir.appendingPathComponent("lib/python3.12/site-packages"),
@@ -387,50 +476,14 @@ final class BioStore {
             .filter { !$0.isEmpty }
     }
 
-    /// Builds merged global + project + local custom private terms AND local-folder RAG corpus
-    /// so Desktop GUI Molecule Lab & OpenLabs airlock match MCP disclosure protection 1:1.
     private func buildDisclosureContext(probeText: String, sourcePath: String? = nil) async -> (terms: [String], corpus: [[String]]) {
-        let project = settings.activeProjectProfile
-        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
-            active: project, globalTermsRaw: settings.doorPrivateTerms
+        await ScienceUI.buildDisclosureContext(
+            settings: settings, extraTerms: parsedPrivateTerms(), probeText: probeText, sourcePath: sourcePath
         )
-        var terms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
-        for extra in parsedPrivateTerms() where !terms.contains(where: { $0.caseInsensitiveCompare(extra) == .orderedSame }) {
-            terms.append(extra)
-        }
-        let folders = ProjectProfileResolver.effectiveApprovedFolders(
-            active: project, globalFolders: settings.localApprovedFolders
-        )
-        let useMemory = settings.localUseMemory
-        let syncHermes = settings.localSyncHermesMemory
-        let (projectName, projectNotes) = (project?.name, project?.localNotes)
-        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
-            let diskText: String = {
-                guard let path = sourcePath, !path.isEmpty,
-                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
-                else { return "" }
-                return text
-            }()
-            let probe = String((diskText.isEmpty ? probeText : diskText).prefix(8_000))
-            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
-            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                probeText: probe,
-                userMarkdown: mem.user,
-                memoryMarkdown: mem.memory,
-                projectName: projectName,
-                projectNotes: projectNotes,
-                folders: folders
-            )
-        }.value
-        return (terms, corpus)
     }
 
     func pickAndStageLabFile() async {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.prompt = "Choose File"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = CloakFilePanel.pickModal(CloakFilePanel.open(prompt: "Choose File")) else { return }
         await stageLabFile(at: url)
     }
 
@@ -498,59 +551,90 @@ final class BioStore {
         )
     }
 
-    func saveLocalResearchNote() async {
-        let q = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        let cites = noteCitationsDraft
-            .split(whereSeparator: { $0 == "\n" || $0 == "," })
+    private func callFFI<R: Decodable & Sendable>(
+        _ op: String,
+        _ extra: [String: Any] = [:]
+    ) async -> R? {
+        var args = extra
+        args["dataDir"] = dataDir
+        return await tracked { try await ScienceFFI.call(op, args) }
+    }
+
+    @discardableResult
+    private func mutateAndSync<R: Decodable & Sendable>(
+        _ op: String,
+        _ extra: [String: Any] = [:],
+        authReason: String? = nil,
+        onSuccess: (R) -> String?
+    ) async -> Bool {
+        if let authReason {
+            guard await authenticateOwner(reason: authReason) else { return false }
+        }
+        guard let res: R = await callFFI(op, extra) else { return false }
+        if let note = onSuccess(res) { setNotice(note) }
+        await syncAndLoad()
+        return true
+    }
+
+    private func openNotebookOp(
+        _ op: String,
+        _ extra: [String: Any],
+        notice: String? = nil,
+        onOpenNotebook: @MainActor (String) -> Void
+    ) async {
+        struct Created: Decodable, Sendable { let documentId: String }
+        guard let doc: Created = await callFFI(op, extra) else { return }
+        if let notice { noticeText = notice }
+        onOpenNotebook(doc.documentId)
+    }
+
+    private func splitCommaOrNewline(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0 == "\n" || $0 == "," })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let args: [String: Any] = [
-            "dataDir": dataDir,
+    }
+
+    func saveLocalResearchNote() async {
+        let rawQ = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSynth = noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = rawSynth
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+            .map { String($0.prefix(120)) } ?? ""
+        let q = rawQ.isEmpty ? fallbackTitle : rawQ
+        guard !q.isEmpty else { return }
+        await mutateAndSync("bio.save_research_note", [
             "question": q,
             "queryKind": researchQueryKind,
-            "synthesisMarkdown": noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines),
-            "citations": cites,
-        ]
-        if let saved: BiosResearchResultDTO = await tracked({
-            try await ScienceFFI.call("bio.save_research_note", args)
-        }) {
+            "synthesisMarkdown": rawSynth,
+            "citations": splitCommaOrNewline(noteCitationsDraft),
+        ]) { (saved: BiosResearchResultDTO) in
             noteSynthesisDraft = ""
             noteCitationsDraft = ""
-            setNotice("Saved '\(saved.question.prefix(64))' to your local research notebook.")
-            await syncAndLoad()
+            return "Saved '\(saved.question.prefix(64))' to your local research notebook."
         }
     }
 
     func deleteLocalResearchNote(id: String) async {
         struct DelRes: Decodable, Sendable { let deleted: Bool }
-        if let res: DelRes = await tracked({
-            try await ScienceFFI.call("bio.delete_research_note", ["dataDir": dataDir, "researchId": id])
-        }), res.deleted {
-            setNotice("Removed local research note.")
-            await syncAndLoad()
-        }
+        guard let res: DelRes = await callFFI("bio.delete_research_note", ["researchId": id]), res.deleted else { return }
+        setNotice("Removed local research note.")
+        await syncAndLoad()
     }
 
     func stageOpenLabsDraft() async {
         let title = openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !body.isEmpty else { return }
-        let cites = openLabsDraftCitations
-            .split(whereSeparator: { $0 == "\n" || $0 == "," })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let cites = splitCommaOrNewline(openLabsDraftCitations)
         let ctx = await buildDisclosureContext(probeText: "\(title)\n\(body)")
         guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
               openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
-        var args: [String: Any] = [
-            "dataDir": dataDir, "title": title, "body": body, "citations": cites,
-        ]
+        var args: [String: Any] = ["title": title, "body": body, "citations": cites]
         if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
         if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
-        if let draft: OpenLabsPostDraftDTO = await tracked({
-            try await ScienceFFI.call("bio.stage_openlabs_post", args)
-        }) {
+        if let draft: OpenLabsPostDraftDTO = await callFFI("bio.stage_openlabs_post", args) {
             guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
                   openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
             stagedOpenLabsDraft = draft
@@ -562,182 +646,142 @@ final class BioStore {
     }
 
     func proposeOpenLabsDraft(_ draft: OpenLabsPostDraftDTO) async {
-        if let op: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("bio.propose_openlabs_post", ["dataDir": dataDir, "draftId": draft.draftId])
-        }) {
+        await mutateAndSync("bio.propose_openlabs_post", ["draftId": draft.draftId]) { (op: ScienceOperationDTO) in
             stagedOpenLabsDraft = nil
-            setNotice("Queued '\(op.summary)' for human review before browser handoff.")
-            await syncAndLoad()
+            return "Queued '\(op.summary)' for human review before browser handoff."
         }
     }
 
     func createLocalLab(name: String, summary: String) async {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        if let created: MoleculeLabDTO = await tracked({
-            try await ScienceFFI.call("molecule.create_local_lab", [
-                "dataDir": dataDir, "name": clean, "summary": summary.trimmingCharacters(in: .whitespacesAndNewlines),
-            ])
-        }) {
+        await mutateAndSync("molecule.create_local_lab", [
+            "name": clean,
+            "summary": summary.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]) { (created: MoleculeLabDTO) in
             selectedLabID = created.labId
-            setNotice("Created local confidential data room '\(created.name)'.")
-            await syncAndLoad()
+            return "Created local confidential data room '\(created.name)'."
         }
     }
 
     func toggleLaunchWatchlist(launchID: String) async {
         struct WatchRes: Decodable, Sendable { let launches: [BioLaunchListingDTO] }
-        if let _: WatchRes = await tracked({
-            try await ScienceFFI.call("bio.toggle_launch_watchlist", ["dataDir": dataDir, "launchId": launchID])
-        }) {
-            await syncAndLoad()
-        }
+        await mutateAndSync("bio.toggle_launch_watchlist", ["launchId": launchID]) { (_: WatchRes) in nil }
     }
 
     private func authenticateOwner(reason: String) async -> Bool {
         inFlightCount += 1
         defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
-            return true
-        } catch {
-            if error != .cancelled {
-                setError(error.localizedDescription)
-            }
-            return false
-        }
+        return await ScienceUI.authenticateOwner(reason: reason) { setError($0) }
     }
 
     func configureIdentity(kind: String, secret: String) async -> Bool {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        guard await authenticateOwner(reason: "Save isolated Bio/Molecule credential (\(kind))") else {
-            return false
+        return await mutateAndSync(
+            "science.configure_identity",
+            ["kind": kind, "secret": trimmed],
+            authReason: "Save isolated Bio/Molecule credential (\(kind))"
+        ) { (updated: ScienceIdentityStatusDTO) in
+            "Saved isolated credential for \(updated.label) (owner-only 0600, never exposed to agents)."
         }
-        if let updated: ScienceIdentityStatusDTO = await tracked({
-            try await ScienceFFI.call("science.configure_identity", ["dataDir": dataDir, "kind": kind, "secret": trimmed])
-        }) {
-            setNotice("Saved isolated credential for \(updated.label) (owner-only 0600, never exposed to agents).")
-            await syncAndLoad()
-            return true
-        }
-        return false
     }
 
     func clearIdentity(kind: String) async {
-        guard await authenticateOwner(reason: "Clear isolated Bio/Molecule credential (\(kind))") else {
-            return
-        }
-        if let updated: ScienceIdentityStatusDTO = await tracked({
-            try await ScienceFFI.call("science.clear_identity", ["dataDir": dataDir, "kind": kind])
-        }) {
-            setNotice("Cleared local credential for \(updated.label).")
-            await syncAndLoad()
+        await mutateAndSync(
+            "science.clear_identity",
+            ["kind": kind],
+            authReason: "Clear isolated Bio/Molecule credential (\(kind))"
+        ) { (updated: ScienceIdentityStatusDTO) in
+            "Cleared local credential for \(updated.label)."
         }
     }
 
     func proposeStagedUpload() async {
         guard let staged = stagedPayload else { return }
-        let args: [String: Any] = [
-            "dataDir": dataDir, "labId": selectedLabID,
-            "stageId": staged.stageId, "visibility": stageVisibility,
-        ]
-        if let op: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("molecule.propose_upload", args)
-        }) {
+        await mutateAndSync(
+            "molecule.propose_upload",
+            ["labId": selectedLabID, "stageId": staged.stageId, "visibility": stageVisibility]
+        ) { (op: ScienceOperationDTO) in
             stagedPayload = nil
-            setNotice("Prepared ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
-            await syncAndLoad()
+            return "Prepared ‘\(op.summary)’ — approve in Pending Approval above."
         }
     }
 
     func proposeRoleChange(memberID: String, role: String) async {
         let trimmed = memberID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let args: [String: Any] = [
-            "dataDir": dataDir, "labId": selectedLabID,
-            "memberId": trimmed, "role": role,
-        ]
-        if let op: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("molecule.propose_role_change", args)
-        }) {
-            setNotice("Prepared role request ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
-            await syncAndLoad()
+        await mutateAndSync(
+            "molecule.propose_role_change",
+            ["labId": selectedLabID, "memberId": trimmed, "role": role]
+        ) { (op: ScienceOperationDTO) in
+            "Prepared role request ‘\(op.summary)’ — approve in Pending Approval above."
         }
     }
 
     func approveOperation(_ op: ScienceOperationDTO) async {
-        guard await authenticateOwner(reason: "Approve \(op.summary) (sha256:\(op.payloadSha256.prefix(12)))") else {
-            return
-        }
-        let args: [String: Any] = [
-            "dataDir": dataDir, "opId": op.opId,
-            "expectedPayloadSha256": op.payloadSha256, "humanConfirmed": true,
-        ]
-        if let updated: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("science.approve_op", args)
-        }) {
-            setNotice("Approved ‘\(updated.summary)’.")
-            await syncAndLoad()
+        await mutateAndSync(
+            "science.approve_op",
+            ["opId": op.opId, "expectedPayloadSha256": op.payloadSha256, "humanConfirmed": true],
+            authReason: "Approve \(op.summary) (sha256:\(op.payloadSha256.prefix(12)))"
+        ) { (updated: ScienceOperationDTO) in
+            "Approved ‘\(updated.summary)’."
         }
     }
 
     func reconcileOperation(_ op: ScienceOperationDTO, remoteCompleted: Bool) async {
-        guard await authenticateOwner(reason: "Reconcile \(op.summary)") else { return }
-        let args: [String: Any] = [
-            "dataDir": dataDir,
-            "opId": op.opId,
-            "remoteCompleted": remoteCompleted,
-        ]
-        if let updated: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("science.reconcile_op", args)
-        }) {
-            setNotice(remoteCompleted ? "Confirmed ‘\(updated.summary)’." : "Marked ‘\(updated.summary)’ as failed.")
-            await syncAndLoad()
+        await mutateAndSync(
+            "science.reconcile_op",
+            ["opId": op.opId, "remoteCompleted": remoteCompleted],
+            authReason: "Reconcile \(op.summary)"
+        ) { (updated: ScienceOperationDTO) in
+            remoteCompleted ? "Confirmed ‘\(updated.summary)’." : "Marked ‘\(updated.summary)’ as failed."
         }
     }
 
     func cancelOperation(opID: String) async {
-        if let op: ScienceOperationDTO = await tracked({
-            try await ScienceFFI.call("science.cancel_op", ["dataDir": dataDir, "opId": opID])
-        }) {
-            setNotice("Cancelled operation '\(op.summary)' cleanly.")
-            await syncAndLoad()
+        await mutateAndSync("science.cancel_op", ["opId": opID]) { (op: ScienceOperationDTO) in
+            "Cancelled operation '\(op.summary)' cleanly."
         }
     }
 
     func analyzeInNotebook(title: String, summary: String, citations: [String], onOpenNotebook: @MainActor (String) -> Void) async {
-        struct Created: Decodable, Sendable { let documentId: String }
-        let args: [String: Any] = ["dataDir": dataDir, "title": title, "contextSummary": summary, "citations": citations]
-        if let created: Created = await tracked({ try await ScienceFFI.call("notebooks.create_bio_analysis", args) }) {
-            onOpenNotebook(created.documentId)
-        }
+        await openNotebookOp(
+            "notebooks.create_bio_analysis",
+            ["title": title, "contextSummary": summary, "citations": citations],
+            onOpenNotebook: onOpenNotebook
+        )
+    }
+
+    func analyzeOpenLabsProject(_ proj: OpenLabsProjectDTO, onOpenNotebook: @MainActor (String) -> Void) async {
+        await analyzeInNotebook(
+            title: ScienceUI.nonEmpty(proj.title, "Bio Analysis"),
+            summary: proj.hypothesisSummary,
+            citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
+            onOpenNotebook: onOpenNotebook
+        )
     }
 
     func openScienceTemplate(templateID: String, onOpenNotebook: @MainActor (String) -> Void) async {
-        struct NBRes: Decodable, Sendable { let documentId: String }
-        if let doc: NBRes = await tracked({
-            try await ScienceFFI.call("notebooks.create_from_template", ["dataDir": dataDir, "templateId": templateID])
-        }) {
-            onOpenNotebook(doc.documentId)
-        }
+        await openNotebookOp(
+            "notebooks.create_from_template",
+            ["templateId": templateID],
+            onOpenNotebook: onOpenNotebook
+        )
     }
 
     func openBioEmu2Notebook(pdbURL: URL? = nil, summary: String? = nil, onOpenNotebook: @MainActor (String) -> Void) async {
-        struct Created: Decodable, Sendable { let documentId: String }
-        var args: [String: Any] = ["dataDir": dataDir]
+        var args: [String: Any] = [:]
         if let pdbURL {
             args["title"] = "BioEmu2-MLX: \(pdbURL.lastPathComponent)"
             args["pdbPath"] = pdbURL.path
             args["pdbLabel"] = summary ?? pdbURL.lastPathComponent
         }
-        if let created: Created = await tracked({
-            try await ScienceFFI.call("notebooks.create_bioemu2_analysis", args)
-        }) {
-            if let pdbURL {
-                noticeText = "Opened BioEmu2-MLX notebook with read-only grant to \(pdbURL.lastPathComponent)."
-            }
-            onOpenNotebook(created.documentId)
-        }
+        await openNotebookOp(
+            "notebooks.create_bioemu2_analysis",
+            args,
+            notice: pdbURL.map { "Opened BioEmu2-MLX notebook with read-only grant to \($0.lastPathComponent)." },
+            onOpenNotebook: onOpenNotebook
+        )
     }
 }

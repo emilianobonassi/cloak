@@ -1004,6 +1004,11 @@ async fn phase_4a_abi_posture_and_live_alkahest_escrow_reclaim_over_direct_https
     server.abort();
 }
 
+fn orderbook_cache_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test]
 async fn phase_4b_live_scm_registry_scrubbing_cache_and_live_router_pricing() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -1011,6 +1016,7 @@ async fn phase_4b_live_scm_registry_scrubbing_cache_and_live_router_pricing() {
     use cloak_core::arkhai::registry;
     use serde_json::json;
 
+    let _cache_guard = orderbook_cache_test_lock().lock().await;
     registry::clear_live_orderbook_cache();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
@@ -1140,6 +1146,7 @@ async fn state_machine_audit_invariants_duplicate_broadcast_live_isolation_and_r
     use serde_json::json;
     use zeroize::Zeroizing;
 
+    let _cache_guard = orderbook_cache_test_lock().lock().await;
     let dir = tempdir().unwrap();
     let j = ArkhaiJournal::open(dir.path()).unwrap();
     let now = Utc::now();
@@ -1357,4 +1364,101 @@ async fn state_machine_audit_invariants_duplicate_broadcast_live_isolation_and_r
     let _ = j.update_config(None, None, Some(Some("https://registry-one.example.org".into())), None).unwrap();
     let _ = j.update_config(None, None, Some(Some("https://registry-two.example.org".into())), None).unwrap();
     assert!(registry::best_live_per_gpu_hourly_cents(ArkhaiGpu::H200, now).is_none());
+}
+
+#[test]
+fn action_graph_covers_user_states_and_dismiss_deal_invariants() {
+    use cloak_core::arkhai::{
+        ArkhaiLiveDealGuard, ArkhaiNetwork, BroadcastEscrowOutcome, dispatch_arkhai_action, evm,
+    };
+    use serde_json::json;
+
+    let _cache_guard = orderbook_cache_test_lock().blocking_lock();
+    let dir = tempdir().unwrap();
+    let j = ArkhaiJournal::open(dir.path()).unwrap();
+    let now = Utc::now();
+    let priv_posture = evaluate_arkhai_network_posture(SecurityProfile::PrivateCloud, false, false);
+    let local_posture = evaluate_arkhai_network_posture(SecurityProfile::LocalOnly, false, false);
+
+    // 1. Fresh empty user: readyToCompare, verify_hardware + fetch_live_listings blocked until setup.
+    let s0 = j.snapshot(priv_posture.clone(), now).unwrap();
+    assert_eq!(s0.action_graph.stage, "readyToCompare");
+    assert!(s0.action_graph.blocked_agent_tools.iter().any(|b| b.code == "cloak_arkhai_fetch_live_listings"));
+    assert!(s0.action_graph.blocked_agent_tools.iter().any(|b| b.code == "cloak_arkhai_verify_hardware"));
+
+    // 2. Saving a registry URL unblocks fetch_live_listings under PrivateCloud, while LocalOnly blocks it.
+    j.update_config(None, None, Some(Some("https://registry.arkhai.io".into())), None).unwrap();
+    let s1 = j.snapshot(priv_posture.clone(), now).unwrap();
+    assert!(s1.action_graph.available_agent_tools.iter().any(|t| t == "cloak_arkhai_fetch_live_listings"));
+    let s1_local = j.snapshot(local_posture.clone(), now).unwrap();
+    assert!(s1_local.action_graph.blocked_agent_tools.iter().any(|b| b.code == "cloak_arkhai_fetch_live_listings"));
+
+    // 3. Live mode + LocalOnly -> postureBlocked; Live mode + BaseMainnet -> readOnlyNetwork.
+    j.update_config(Some(ArkhaiNetwork::BaseMainnet), Some(true), None, None).unwrap();
+    assert_eq!(j.snapshot(local_posture.clone(), now).unwrap().action_graph.stage, "postureBlocked");
+    assert_eq!(j.snapshot(priv_posture.clone(), now).unwrap().action_graph.stage, "readOnlyNetwork");
+
+    // 4. Switch back to Ethereum Mainnet simulation, stage a demand, expire it, test in-flight guard, and dismiss.
+    j.update_config(Some(ArkhaiNetwork::EthereumMainnet), Some(false), None, None).unwrap();
+    let exp_deal = j.create_deal(CreateDealRequest {
+        reference: "exp-demand".into(), gpu: ArkhaiGpu::H200, gpu_count: 1, hours: 1, hourly_vm_cents: 300, fees_cents: 0,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe, reclaim_deadline_utc: Some((now + Duration::minutes(30)).to_rfc3339()),
+        contract_address: None, chain_id: None, live_broadcast: false, proposal_source: None,
+    }, now).unwrap();
+    assert_eq!(j.snapshot(priv_posture.clone(), now).unwrap().action_graph.stage, "readyToLock");
+    let after_exp = j.snapshot(priv_posture.clone(), now + Duration::hours(1)).unwrap();
+    assert_eq!(after_exp.action_graph.expired_demand_count, 1);
+    assert!(after_exp.action_graph.blockers.iter().any(|b| b.code == "expired_demand"));
+
+    // P0-4: Concurrent dismiss_deal MUST fail with in_flight while ArkhaiLiveDealGuard is held.
+    {
+        let _guard = ArkhaiLiveDealGuard::acquire(dir.path(), &exp_deal.deal_id).unwrap();
+        let err = dispatch_arkhai_action(
+            dir.path(), "dismiss_deal", json!({ "dealId": exp_deal.deal_id }),
+            SecurityProfile::PrivateCloud, false, false, now + Duration::hours(1),
+        ).unwrap_err();
+        assert_eq!(err.code(), "in_flight");
+    }
+    let dismissed = dispatch_arkhai_action(
+        dir.path(), "dismiss_deal", json!({ "dealId": exp_deal.deal_id }),
+        SecurityProfile::PrivateCloud, false, false, now + Duration::hours(1),
+    ).unwrap();
+    assert_eq!(dismissed["dismissed"], json!(true));
+    assert!(j.get_deal(&exp_deal.deal_id).is_err());
+
+    // 5. Locked deal or deal with tx hash CANNOT be dismissed; live disputed before deadline reports disputed_awaiting_deadline.
+    let live_deal = j.create_deal(CreateDealRequest {
+        reference: "live-disputed".into(), gpu: ArkhaiGpu::H200, gpu_count: 1, hours: 1, hourly_vm_cents: 300, fees_cents: 0,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe, reclaim_deadline_utc: Some((now + Duration::hours(2)).to_rfc3339()),
+        contract_address: None, chain_id: Some(evm::ETH_MAINNET_CHAIN_ID), live_broadcast: true, proposal_source: None,
+    }, now).unwrap();
+    let _ = j.approve_step_a(&live_deal.deal_id, &live_deal.terms.approval_digest_a, now).unwrap();
+    let _ = j.record_live_escrow_outcome(&live_deal.deal_id, &BroadcastEscrowOutcome {
+        network: ArkhaiNetwork::EthereumMainnet, chain_id: evm::ETH_MAINNET_CHAIN_ID,
+        escrow_contract: evm::ETH_MAINNET_ERC20_ESCROW.into(), token_address: evm::ETH_MAINNET_USDC.into(),
+        arbiter_address: evm::ETH_MAINNET_ORACLE_ARBITER.into(), approve_tx_hash: None,
+        escrow_tx_hash: Some(format!("0x{}", "ab".repeat(32))), escrow_uid: Some(format!("0x{}", "cd".repeat(32))),
+        confirmed: true, status: "confirmed".into(),
+    }, now).unwrap();
+    assert_eq!(j.dismiss_deal(&live_deal.deal_id).unwrap_err().code(), "invalid_transition");
+    let _ = j.record_hardware_probe(&live_deal.deal_id, &HardwareProbeInput {
+        raw_text: Some("NVIDIA L40S, 48 GiB, ECC Off".into()), ..Default::default()
+    }, now).unwrap();
+    let before_dl = j.snapshot(priv_posture.clone(), now + Duration::minutes(10)).unwrap();
+    assert_eq!(before_dl.action_graph.disputed_awaiting_deadline_count, 1);
+    assert!(before_dl.action_graph.blockers.iter().any(|b| b.code == "disputed_awaiting_deadline"));
+    let after_dl = j.snapshot(priv_posture.clone(), now + Duration::hours(3)).unwrap();
+    assert_eq!(after_dl.action_graph.disputed_awaiting_deadline_count, 0);
+    assert_eq!(after_dl.action_graph.stage, "reclaimAttention");
+
+    // 6. Expired agent proposal surfaces expired_proposal blocker.
+    let prop_req = CreateDealRequest {
+        reference: "exp-prop".into(), gpu: ArkhaiGpu::H200, gpu_count: 1, hours: 1, hourly_vm_cents: 300, fees_cents: 0,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe, reclaim_deadline_utc: Some((now + Duration::minutes(15)).to_rfc3339()),
+        contract_address: None, chain_id: None, live_broadcast: false, proposal_source: Some("Codex".into()),
+    };
+    let _ = j.record_agent_proposal("Codex", false, &prop_req, "Test expiry", now).unwrap();
+    let prop_exp = j.snapshot(priv_posture, now + Duration::hours(1)).unwrap();
+    assert_eq!(prop_exp.action_graph.expired_proposal_count, 1);
+    assert!(prop_exp.action_graph.blockers.iter().any(|b| b.code == "expired_proposal"));
 }

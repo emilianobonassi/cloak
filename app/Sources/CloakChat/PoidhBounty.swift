@@ -146,11 +146,30 @@ public enum PoidhMoney {
         guard date.timeIntervalSince1970 >= 1_577_836_800 else { return "Date unknown" }
         let delta = now.timeIntervalSince(date)
         if abs(delta) < 60 { return "Just now" }
-        if abs(delta) >= 7 * 86_400 {
+        if delta < 0 || delta >= 7 * 86_400 {
             return date.formatted(date: .abbreviated, time: .omitted)
         }
-        return date.formatted(.relative(presentation: .named))
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f.localizedString(for: date, relativeTo: now)
     }
+
+    public static func compactCount(_ value: Int) -> String {
+        let absVal = abs(value)
+        if absVal >= 1_000_000 {
+            return String(format: "%.1fM", Double(value) / 1_000_000.0).replacingOccurrences(of: ".0M", with: "M")
+        }
+        if absVal >= 10_000 {
+            return String(format: "%.1fK", Double(value) / 1_000.0).replacingOccurrences(of: ".0K", with: "K")
+        }
+        return value.formatted()
+    }
+}
+
+public enum PoidhSchemaLimits {
+    public static let maxTitleChars = 200
+    public static let maxDescriptionChars = 4_000
+    public static let maxProofUrlChars = 2_048
 }
 
 public struct PoidhFlexTimestamp: Decodable, Sendable {
@@ -650,6 +669,22 @@ public struct PoidhChainVerificationDTO: Codable, Equatable, Sendable {
     public let everHadExternalContributor: Bool?
     public let participantCount: UInt64?
     public let mismatches: [String]
+
+    public var resolvedStage: PoidhBounty.Stage? {
+        switch onChainStage?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "open": .open
+        case "voting": .voting
+        case "accepted": .accepted
+        case "canceled", "cancelled": .canceled
+        case "completed": .completed
+        default: nil
+        }
+    }
+
+    public var resolvedVoteDeadline: Date? {
+        guard let ts = voteTracker?.deadlineUnix, ts > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(ts))
+    }
 }
 
 public struct PoidhEthUsdQuoteDTO: Codable, Equatable, Sendable {
@@ -671,12 +706,30 @@ public struct PoidhPinningStatusDTO: Codable, Equatable, Sendable {
     public let provider, endpointDisplay: String?
     public let secretBacking: String
     public let secretBackingOsManaged: Bool
+
+    public func isAllowed(under policy: PoidhPolicyContext) -> Bool {
+        guard configured else { return false }
+        switch provider?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "localKubo":
+            return !policy.offlineSessionEnforced && policy.securityProfile == .privateCloud
+        case "pinataJwt":
+            return policy.allowsEgress
+        default:
+            return false
+        }
+    }
 }
 
 public struct PoidhPinnedClaimArtifactDTO: Codable, Equatable, Sendable {
     public let provider, mediaCid, mediaUri, metadataCid, metadataUri, gatewayPreviewUrl, scrubbedSha256: String
     public let removedMetadataFields: [String]
     public let verifiedViaTor: Bool
+}
+
+public struct PoidhPinnedProofRecord: Equatable, Sendable {
+    public let bountyID: PoidhID
+    public let sourcePath, claimName, claimDescription: String
+    public let artifact: PoidhPinnedClaimArtifactDTO
 }
 
 public struct PoidhAccountActivityDTO: Decodable, Equatable, Sendable {
@@ -860,6 +913,19 @@ public struct PoidhChainBalanceDTO: Codable, Equatable, Sendable {
     public let pendingWithdrawalWei, pendingWithdrawalEth, rpcEndpoint, checkedAtUtc: String
     public let chainId: UInt64
     public let hasWithdrawable, isEoa, verifiedViaTor: Bool
+
+    public var isZeroBalance: Bool {
+        let trimmed = balanceWei.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed.allSatisfy { $0 == "0" }
+    }
+
+    public func hasAtLeast(wei requiredWei: String) -> Bool {
+        let lhs = String(balanceWei.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "0" })
+        let rhs = String(requiredWei.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "0" })
+        guard lhs.allSatisfy(\.isNumber), rhs.allSatisfy(\.isNumber) else { return false }
+        if lhs.count != rhs.count { return lhs.count > rhs.count }
+        return lhs >= rhs
+    }
 }
 
 public enum PoidhOpStatusDTO: String, Codable, Equatable, Sendable {

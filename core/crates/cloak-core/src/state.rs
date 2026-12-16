@@ -422,10 +422,25 @@ pub struct CloakConfig {
     pub pearl_tor: bool,
     #[serde(default)]
     pub offline_session_enforced: bool,
+    #[serde(default)]
+    pub paranoid_mode_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paranoid_saved_posture: Option<ParanoidSavedPosture>,
     #[serde(skip)]
     pub config_load_error: Option<String>,
     #[serde(skip)]
     pub quarantined_config_path: Option<PathBuf>,
+}
+
+/// Snapshot of user posture saved before enabling Paranoid Mode so turning it off restores cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParanoidSavedPosture {
+    pub security_profile: SecurityProfile,
+    pub token_tor: bool,
+    pub cover: bool,
+    pub rewrite_mode: FirewallRewriteMode,
+    pub boundless_attribution: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -570,6 +585,8 @@ impl Default for CloakConfig {
             pearl_custom_base_url: None,
             pearl_tor: false,
             offline_session_enforced: false,
+            paranoid_mode_enabled: false,
+            paranoid_saved_posture: None,
             config_load_error: None,
             quarantined_config_path: None,
         }
@@ -608,7 +625,10 @@ impl CloakConfig {
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(cfg) => cfg,
+                Ok(mut cfg) => {
+                    cfg.enforce_paranoid_locks();
+                    cfg
+                }
                 Err(err) => {
                     let backup = storage::quarantine_corrupt_file(path, &bytes, "config");
                     Self::fail_closed_default(format!("Could not parse {}: {err}", path.display()), backup)
@@ -635,16 +655,102 @@ impl CloakConfig {
     }
 
     /// Returns the runtime-enforced security profile, coercing to `LocalOnly` whenever
-    /// an Offline Session is active so network gates can never drift from offline mode.
+    /// an Offline Session is active and locking to `AnonCloud` whenever Paranoid Mode is active.
     pub fn effective_security_profile(&self) -> SecurityProfile {
         if self.offline_session_enforced {
             SecurityProfile::LocalOnly
+        } else if self.paranoid_mode_enabled {
+            SecurityProfile::AnonCloud
         } else {
             self.security_profile()
         }
     }
 
+    /// Re-applies all Paranoid Mode hard locks whenever `paranoid_mode_enabled` is true.
+    pub fn enforce_paranoid_locks(&mut self) {
+        if !self.paranoid_mode_enabled {
+            return;
+        }
+        self.firewall_snapshot.security_profile = SecurityProfile::AnonCloud;
+        self.firewall_snapshot.token_tor = true;
+        self.firewall_snapshot.cover = true;
+        self.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review;
+        self.firewall_snapshot.boundless_attribution = false;
+        if !SecurityProfile::AnonCloud.allows_route(self.default_route) {
+            self.default_route = DoorRoute::Local;
+        }
+    }
+
+    /// Toggles Paranoid Mode on or off, saving the prior posture on enable and restoring it on disable.
+    pub fn set_paranoid_mode(&mut self, enabled: bool) {
+        if enabled {
+            if !self.paranoid_mode_enabled {
+                self.paranoid_saved_posture = Some(ParanoidSavedPosture {
+                    security_profile: self.firewall_snapshot.security_profile,
+                    token_tor: self.firewall_snapshot.token_tor,
+                    cover: self.firewall_snapshot.cover,
+                    rewrite_mode: self.firewall_snapshot.rewrite_mode,
+                    boundless_attribution: self.firewall_snapshot.boundless_attribution,
+                });
+                self.paranoid_mode_enabled = true;
+            }
+            self.enforce_paranoid_locks();
+        } else {
+            self.paranoid_mode_enabled = false;
+            if let Some(saved) = self.paranoid_saved_posture.take() {
+                self.firewall_snapshot.security_profile = saved.security_profile;
+                self.firewall_snapshot.token_tor = saved.token_tor;
+                self.firewall_snapshot.cover = saved.cover;
+                self.firewall_snapshot.rewrite_mode = saved.rewrite_mode;
+                self.firewall_snapshot.boundless_attribution =
+                    saved.boundless_attribution && saved.security_profile.allows_boundless_attribution();
+                if saved.security_profile == SecurityProfile::AnonCloud {
+                    self.firewall_snapshot.token_tor = true;
+                    self.firewall_snapshot.cover = true;
+                    if self.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off {
+                        self.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Validates and applies a `SecurityProfile` transition, refusing changes away from `AnonCloud`
+    /// while Paranoid Mode is active.
+    pub fn try_set_security_profile(&mut self, profile: SecurityProfile) -> Result<(), &'static str> {
+        if self.paranoid_mode_enabled && profile != SecurityProfile::AnonCloud {
+            return Err("Connections are locked to Anonymous Cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first.");
+        }
+        self.set_security_profile(profile);
+        Ok(())
+    }
+
+    /// Rejects any firewall patch that would weaken Tor, cover traffic, prompt rewriting,
+    /// or attribution headers while Paranoid Mode is active.
+    pub fn validate_firewall_patch(&self, patch: &FirewallRulePatch) -> Result<(), &'static str> {
+        if !self.paranoid_mode_enabled {
+            return Ok(());
+        }
+        if matches!(patch.rewrite_mode, Some(FirewallRewriteMode::Off | FirewallRewriteMode::Automatic)) {
+            return Err("Prompt rewriting stays locked to Review before sending while Paranoid Mode is on.");
+        }
+        if patch.token_tor == Some(false) {
+            return Err("Tor routing stays on while Paranoid Mode is on.");
+        }
+        if patch.cover == Some(false) {
+            return Err("Cover traffic stays on while Paranoid Mode is on.");
+        }
+        if patch.boundless_attribution == Some(true) {
+            return Err("Boundless attribution stays off while Paranoid Mode is on.");
+        }
+        Ok(())
+    }
+
     pub fn set_security_profile(&mut self, profile: SecurityProfile) {
+        if self.paranoid_mode_enabled {
+            self.enforce_paranoid_locks();
+            return;
+        }
         self.firewall_snapshot.security_profile = profile;
         if profile == SecurityProfile::AnonCloud {
             self.firewall_snapshot.token_tor = true;
@@ -658,6 +764,7 @@ impl CloakConfig {
     pub fn apply_firewall_preset(&mut self, preset: FirewallPreset) {
         self.firewall_snapshot = FirewallLevel::applying(preset, &self.firewall_snapshot);
         self.spend_policy.enabled = self.firewall_snapshot.spend_guard_enabled;
+        self.enforce_paranoid_locks();
     }
 
     pub fn apply_firewall_patch(&mut self, patch: FirewallRulePatch) {
@@ -685,6 +792,7 @@ impl CloakConfig {
             self.firewall_snapshot.boundless_attribution =
                 v && self.firewall_snapshot.security_profile.allows_boundless_attribution();
         }
+        self.enforce_paranoid_locks();
     }
 
     pub fn apply_spend_policy_patch(&mut self, patch: SpendPolicyPatch) {
@@ -814,5 +922,81 @@ mod tests {
         assert_eq!(cfg.effective_security_profile(), SecurityProfile::LocalOnly);
         cfg.offline_session_enforced = false;
         assert_eq!(cfg.effective_security_profile(), SecurityProfile::AnonCloud);
+    }
+
+    #[test]
+    fn paranoid_mode_hard_locks_posture_rejects_downgrades_and_restores_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+
+        let mut cfg = CloakConfig::default();
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        cfg.firewall_snapshot.token_tor = false;
+        cfg.firewall_snapshot.cover = false;
+        cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Off;
+        cfg.firewall_snapshot.boundless_attribution = true;
+
+        cfg.set_paranoid_mode(true);
+        assert!(cfg.paranoid_mode_enabled);
+        assert_eq!(cfg.security_profile(), SecurityProfile::AnonCloud);
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::AnonCloud);
+        assert!(cfg.firewall_snapshot.token_tor);
+        assert!(cfg.firewall_snapshot.cover);
+        assert_eq!(cfg.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Review);
+        assert!(!cfg.firewall_snapshot.boundless_attribution);
+
+        cfg.set_paranoid_mode(true);
+        assert_eq!(
+            cfg.paranoid_saved_posture.as_ref().map(|s| s.security_profile),
+            Some(SecurityProfile::PrivateCloud)
+        );
+
+        assert!(cfg.try_set_security_profile(SecurityProfile::PrivateCloud).is_err());
+        assert!(cfg.try_set_security_profile(SecurityProfile::LocalOnly).is_err());
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        assert_eq!(cfg.security_profile(), SecurityProfile::AnonCloud);
+
+        for bad_patch in [
+            FirewallRulePatch { cover: Some(false), ..Default::default() },
+            FirewallRulePatch { token_tor: Some(false), ..Default::default() },
+            FirewallRulePatch { rewrite_mode: Some(FirewallRewriteMode::Off), ..Default::default() },
+            FirewallRulePatch { rewrite_mode: Some(FirewallRewriteMode::Automatic), ..Default::default() },
+            FirewallRulePatch { boundless_attribution: Some(true), ..Default::default() },
+        ] {
+            assert!(cfg.validate_firewall_patch(&bad_patch).is_err());
+            cfg.apply_firewall_patch(bad_patch);
+            assert!(cfg.firewall_snapshot.cover);
+            assert!(cfg.firewall_snapshot.token_tor);
+            assert_eq!(cfg.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Review);
+            assert!(!cfg.firewall_snapshot.boundless_attribution);
+        }
+
+        cfg.offline_session_enforced = true;
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::LocalOnly);
+        cfg.offline_session_enforced = false;
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::AnonCloud);
+
+        cfg.save(&cfg_path).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        raw["firewallSnapshot"]["securityProfile"] = serde_json::json!("privateCloud");
+        raw["firewallSnapshot"]["cover"] = serde_json::json!(false);
+        raw["firewallSnapshot"]["tokenTor"] = serde_json::json!(false);
+        raw["firewallSnapshot"]["rewriteMode"] = serde_json::json!("off");
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let mut reloaded = CloakConfig::load_or_default(&cfg_path);
+        assert!(reloaded.paranoid_mode_enabled);
+        assert_eq!(reloaded.security_profile(), SecurityProfile::AnonCloud);
+        assert!(reloaded.firewall_snapshot.cover);
+        assert!(reloaded.firewall_snapshot.token_tor);
+        assert_eq!(reloaded.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Review);
+
+        reloaded.set_paranoid_mode(false);
+        assert!(!reloaded.paranoid_mode_enabled);
+        assert!(reloaded.paranoid_saved_posture.is_none());
+        assert_eq!(reloaded.security_profile(), SecurityProfile::PrivateCloud);
+        assert!(!reloaded.firewall_snapshot.token_tor);
+        assert!(!reloaded.firewall_snapshot.cover);
+        assert_eq!(reloaded.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Off);
+        assert!(reloaded.firewall_snapshot.boundless_attribution);
     }
 }

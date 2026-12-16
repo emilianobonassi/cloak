@@ -19,6 +19,7 @@ struct WalletRecoverySheet: View {
     @State private var taskmarketWalletAddress: String?
     @State private var poidhWalletAddress: String?
     @State private var arkhaiWalletAddress: String?
+    @State private var imdWalletAddress: String?
     @State private var restoreLimit = 50
     private var trimmedPassphraseCount: Int { passphrase.trimmingCharacters(in: .whitespacesAndNewlines).count }
     private var exportableWallets: [(kind: WalletRecoveryVault.WalletKind, address: String)] {
@@ -31,6 +32,7 @@ struct WalletRecoverySheet: View {
             (.taskmarket, taskmarketWalletAddress),
             (.poidh, poidhWalletAddress),
             (.arkhai, arkhaiWalletAddress),
+            (.imd, imdWalletAddress),
         ]
         .compactMap { k, a in a.map { (k, $0) } }
     }
@@ -39,7 +41,7 @@ struct WalletRecoverySheet: View {
             title: "Wallet Recovery", subtitle: "An encrypted backup of the wallet keys on this Mac.",
             symbol: "lock.shield", width: 580, height: 520, onDismissRequest: { if !busy { dismiss() } }
         ) {
-            InfoButton("Encryption", note: "PBKDF2-HMAC-SHA512 (600,000 rounds) with ChaChaPoly, in a file only you can read. It covers all 8 self-custodial EVM wallets (Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, POIDH, and Arkhai).")
+            InfoButton("Encryption", note: "PBKDF2-HMAC-SHA512 (600,000 rounds) with ChaChaPoly, in a file only you can read. It covers all 9 self-custodial EVM wallets (Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, POIDH, Arkhai, and IMD).")
         } content: {
             Form {
                 Section {
@@ -63,6 +65,7 @@ struct WalletRecoverySheet: View {
             taskmarketWalletAddress = Self.loadTaskmarketWalletAddress(dataDir: Launch.layout.support.path)
             poidhWalletAddress = Self.loadPoidhWalletAddress(dataDir: Launch.layout.support.path)
             arkhaiWalletAddress = try? await ArkhaiWalletKeychain.address()
+            imdWalletAddress = Self.loadImdWalletAddress(dataDir: Launch.layout.support.path)
         }
         .onChange(of: mode) { errorMessage = nil; successMessage = nil }
         .modalEditingGuard(busy || !passphrase.isEmpty || !confirmPassphrase.isEmpty || !restorePassphrase.isEmpty)
@@ -71,7 +74,7 @@ struct WalletRecoverySheet: View {
     @ViewBuilder private var exportSections: some View {
         Section("Wallets") {
             if exportableWallets.isEmpty {
-                Text("No EVM wallets on this Mac yet. Create a Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, POIDH, or Arkhai wallet first.")
+                Text("No EVM wallets on this Mac yet. Create a Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, POIDH, Arkhai, or IMD wallet first.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(exportableWallets, id: \.kind) { item in
@@ -147,6 +150,7 @@ struct WalletRecoverySheet: View {
         let tmPresence: WalletPresence = taskmarketWalletAddress.map { .held(address: $0) } ?? .absent
         let poidhPresence: WalletPresence = poidhWalletAddress.map { .held(address: $0) } ?? .absent
         let arkPresence: WalletPresence = arkhaiWalletAddress.map { .held(address: $0) } ?? .absent
+        let imdPresence: WalletPresence = imdWalletAddress.map { .held(address: $0) } ?? .absent
         let p: WalletPresence? = switch entry.kind {
         case .venice: veniceMode.presence
         case .surplus: surplusMode?.presence
@@ -156,6 +160,7 @@ struct WalletRecoverySheet: View {
         case .taskmarket: tmPresence
         case .poidh: poidhPresence
         case .arkhai: arkPresence
+        case .imd: imdPresence
         }
         guard let p else { return ("Unavailable", .off, false) }
         switch p {
@@ -191,6 +196,12 @@ struct WalletRecoverySheet: View {
                             }
                             return poidh
                         }
+                        if item.kind == .imd {
+                            guard let imd = WalletRecoveryVault.exportImdEntry(dataDir: dataDir) else {
+                                throw WalletRecoveryVault.VaultError.invalidEntry("IMD wallet is not sealed in vault.")
+                            }
+                            return imd
+                        }
                         var keyData: Data = switch item.kind {
                         case .venice: try VeniceWalletKeychain.key()
                         case .surplus: try SurplusWalletKeychain.key()
@@ -198,7 +209,7 @@ struct WalletRecoverySheet: View {
                         case .arc: try ArcWalletKeychain.key()
                         case .opengradient: try OpenGradientWalletKeychain.key()
                         case .arkhai: try ArkhaiWalletKeychain.key()
-                        case .taskmarket, .poidh: Data()
+                        case .taskmarket, .poidh, .imd: Data()
                         }
                         defer { Places.zeroize(&keyData) }
                         return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.cloakHexString)
@@ -206,11 +217,11 @@ struct WalletRecoverySheet: View {
                     return try WalletRecoveryVault.seal(entries: entries, passphrase: secretPass)
                 }.value
             } catch { errorMessage = error.localizedDescription; return }
-            let panel = NSSavePanel()
             let tag = ISO8601DateFormatter.string(from: .now, timeZone: .current, formatOptions: [.withFullDate])
-            panel.nameFieldStringValue = "Regents-Cloak-Wallets-\(tag).\(WalletRecoveryVault.fileExtension)"
-            panel.canCreateDirectories = true; panel.isExtensionHidden = false
-            guard await panel.presentAsync() == .OK, let dest = panel.url else { return }
+            guard let dest = await CloakFilePanel.pickAsync(CloakFilePanel.save(
+                name: "Regents-Cloak-Wallets-\(tag).\(WalletRecoveryVault.fileExtension)",
+                isExtensionHidden: false
+            )) else { return }
             do {
                 try WalletRecoveryVault.write(sealedData, to: dest)
             } catch { errorMessage = "Could not write backup file: \(error.localizedDescription)"; return }
@@ -229,9 +240,8 @@ struct WalletRecoverySheet: View {
         busy = true
         Task {
             defer { busy = false }
-            let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-            if let t = UTType(filenameExtension: WalletRecoveryVault.fileExtension) { panel.allowedContentTypes = [t, .json] }
-            guard await panel.presentAsync() == .OK, let url = panel.url else { return }
+            let types = UTType(filenameExtension: WalletRecoveryVault.fileExtension).map { [$0, .json] } ?? []
+            guard let url = await CloakFilePanel.pickAsync(CloakFilePanel.open(types: types)) else { return }
             selectedBackupURL = url; unlockedPayload = nil; restoreLimit = 50; errorMessage = nil; successMessage = nil
         }
     }
@@ -265,6 +275,7 @@ struct WalletRecoverySheet: View {
                     case .arkhai: try await ArkhaiWalletKeychain.store(key: keyData, address: entry.address)
                     case .taskmarket: try WalletRecoveryVault.importTaskmarketWallet(privateKeyHex: entry.privateKeyHex, dataDir: Launch.layout.support.path)
                     case .poidh: try WalletRecoveryVault.importPoidhWallet(privateKeyHex: entry.privateKeyHex, dataDir: Launch.layout.support.path)
+                    case .imd: try WalletRecoveryVault.importImdWallet(privateKeyHex: entry.privateKeyHex, dataDir: Launch.layout.support.path)
                     }
                     restored += 1
                 } catch { failure = "Failed restoring \(entry.kind.title): \(error.localizedDescription)"; break }
@@ -273,6 +284,7 @@ struct WalletRecoverySheet: View {
             taskmarketWalletAddress = Self.loadTaskmarketWalletAddress(dataDir: Launch.layout.support.path)
             poidhWalletAddress = Self.loadPoidhWalletAddress(dataDir: Launch.layout.support.path)
             arkhaiWalletAddress = try? await ArkhaiWalletKeychain.address()
+            imdWalletAddress = Self.loadImdWalletAddress(dataDir: Launch.layout.support.path)
             if let failure { errorMessage = failure }
             else { successMessage = "Restored \(restored.formatted()) \(restored == 1 ? "wallet" : "wallets") into macOS Keychain\(skipped > 0 ? " (\(skipped.formatted()) skipped)" : "")." }
         }
@@ -289,6 +301,13 @@ struct WalletRecoverySheet: View {
         struct WalletRes: Decodable { let walletAddress: String?; let keyStoredInVault: Bool }
         guard let ws: WalletRes = try? CloakFFI.invoke("poidh.wallet_status", params: DirReq(dataDir: dataDir)),
               ws.keyStoredInVault, let addr = ws.walletAddress, !addr.isEmpty else { return nil }
+        return addr
+    }
+    private static func loadImdWalletAddress(dataDir: String) -> String? {
+        struct DirReq: Encodable { let dataDir: String }
+        struct WS: Decodable { let configured: Bool; let address: String? }
+        guard let ws: WS = try? CloakFFI.invoke("imd.wallet_status", params: DirReq(dataDir: dataDir)),
+              ws.configured, let addr = ws.address, !addr.isEmpty else { return nil }
         return addr
     }
 }

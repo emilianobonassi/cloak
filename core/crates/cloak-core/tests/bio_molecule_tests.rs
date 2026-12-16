@@ -757,12 +757,72 @@ fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
     assert_eq!(committed.phase, ScienceOpPhase::Completed);
     assert!(!clean_stage.staged_path.exists(), "consumed stage must be unlinked");
 
-    // SM-I7: Non-local watched lab role change cannot mutate lab-roles.json.
-    let watched_role_op = ctrl
-        .propose_role_change("mol-watched-base-lab-01", "bob.eth", "contributor")
+    // SM-I7 & Pass-2 BUG-3: Non-local watched lab rejects role changes and uploads immediately at propose time
+    // AND retains defense-in-depth rejection at approve_and_apply_op if manually injected into ops-journal.json.
+    assert!(matches!(
+        ctrl.propose_role_change("mol-watched-base-lab-01", "bob.eth", "contributor"),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+    let watched_stage = ctrl
+        .stage_upload(
+            "mol-watched-base-lab-01",
+            "watched-note.md",
+            "text/markdown",
+            None,
+            Some(b"Clean watched lab draft"),
+            false,
+            &[],
+        )
         .unwrap();
     assert!(matches!(
-        ctrl.approve_and_apply_op(watched_role_op.op_id, &watched_role_op.payload_sha256, true, false),
+        ctrl.propose_upload("mol-watched-base-lab-01", &watched_stage.stage_id, "localConfidential"),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+    let mut injected_watched_role = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeRoleChange,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::MoleculeApiCredential,
+        "mol-role-watched-defense".into(),
+        "a".repeat(64),
+        "Injected watched role".into(),
+        "Injected".into(),
+        None,
+    );
+    injected_watched_role.target_lab_id = Some("mol-watched-base-lab-01".into());
+    injected_watched_role.target_member_id = Some("bob.eth".into());
+    injected_watched_role.target_role = Some(MoleculeRole::Contributor);
+    let saved_injected = ScienceOpJournal::open_live(dir.path())
+        .unwrap()
+        .upsert(injected_watched_role)
+        .unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(saved_injected.op_id, &saved_injected.payload_sha256, true, false),
+        Err(ScienceError::UnverifiedContract(_))
+    ));
+    let mut injected_watched_upload = ScienceOperation::new_prepared(
+        ScienceOpKind::MoleculeStageUpload,
+        SciencePrivacyProfile::Publish,
+        ScienceIdentityKind::CloakUser,
+        "mol-upload-watched-defense".into(),
+        watched_stage.frozen_sha256.clone(),
+        "Injected watched upload".into(),
+        "Injected".into(),
+        None,
+    );
+    injected_watched_upload.target_lab_id = Some("mol-watched-base-lab-01".into());
+    injected_watched_upload.stage_id = Some(watched_stage.stage_id.clone());
+    injected_watched_upload.target_visibility = Some("localConfidential".into());
+    let saved_injected_upload = ScienceOpJournal::open_live(dir.path())
+        .unwrap()
+        .upsert(injected_watched_upload)
+        .unwrap();
+    assert!(matches!(
+        ctrl.approve_and_apply_op(
+            saved_injected_upload.op_id,
+            &saved_injected_upload.payload_sha256,
+            true,
+            false
+        ),
         Err(ScienceError::UnverifiedContract(_))
     ));
     assert!(!ctrl
@@ -855,4 +915,107 @@ fn state_machine_audit_p0_corpus_boot_recovery_disk_hash_and_cas_locks() {
     )
     .unwrap_err();
     assert_eq!(tor_err_live.1, "tor_required");
+}
+
+#[test]
+fn pass2_science_mcp_private_terms_propagation_and_action_graph_readiness() {
+    let dir = tempdir().unwrap();
+    let dctx = cloak_core::DomainMcpCallContext {
+        caller_label: Some("claude-code".into()),
+        is_remote: false,
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        offline_session_enforced: false,
+        require_tor: Some(false),
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: vec!["CMPD-409".into()],
+        private_corpus: vec![],
+    };
+    // Global/project private_terms propagate through app_platform into cloak_mol_stage_upload,
+    // cloak_bio_stage_openlabs_post, and cloak_bio_research even when caller omits args.privateTerms.
+    let staged = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_mol_stage_upload",
+        &json!({
+            "labId": "mol-local-draft-lab",
+            "fileName": "draft.md",
+            "inlineContent": "Assay notes referencing CMPD-409 cohort"
+        }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(staged["staged"]["readyForReview"], json!(false));
+    assert_eq!(
+        staged["staged"]["disclosure"]["leakScan"]["privateTermHits"],
+        json!(["CMPD-409"])
+    );
+
+    let ol = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_bio_stage_openlabs_post",
+        &json!({
+            "title": "Public note",
+            "body": "Contains secret codename CMPD-409 in draft"
+        }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(ol["draft"]["readyForReview"], json!(false));
+
+    let res_prev = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_bio_research",
+        &json!({ "question": "Published papers mentioning CMPD-409", "queryKind": "papers" }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(
+        res_prev["disclosurePreview"]["leakScan"]["privateTermHits"],
+        json!(["CMPD-409"])
+    );
+
+    // Action-graph readiness & lab writability metadata.
+    let labs = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_mol_list_labs",
+        &json!({}),
+        &dctx,
+    )
+    .unwrap();
+    assert!(labs["writableLabIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "mol-local-draft-lab"));
+    assert_eq!(labs["envelopeVerified"], json!(false));
+
+    let watched = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_mol_get_lab",
+        &json!({ "labId": "mol-watched-base-lab-01" }),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(watched["writableLocally"], json!(false));
+    assert!(!watched["blockedActions"].as_array().unwrap().is_empty());
+
+    let ops = cloak_core::dispatch_domain_mcp_tool_sync(
+        dir.path(),
+        dir.path(),
+        "cloak_science_list_ops",
+        &json!({}),
+        &dctx,
+    )
+    .unwrap();
+    assert_eq!(ops["readiness"]["envelopeVerified"], json!(false));
+    assert!(!ops["readiness"]["worksOfflineWithZeroAccountOrFunds"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(cloak_core::domain_needs_private_corpus("cloak_bio_research"));
 }

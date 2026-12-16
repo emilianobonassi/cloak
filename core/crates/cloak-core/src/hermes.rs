@@ -92,10 +92,47 @@ pub fn is_hermes_wired(base_url: &str, openai_base_url: &str, home: &Path) -> bo
     fs::read_to_string(fallback).is_ok_and(|t| t.contains(openai_base_url) || t.contains(base_url)) }
 pub fn is_hermes_context_mcp_wired(context_mcp_url: &str, home: &Path) -> bool { let prof_dir = hermes_home_for_profile(home, None);
     fs::read_to_string(prof_dir.join("config.yaml")).is_ok_and(|t| t.contains(HERMES_MCP_START) && t.contains(context_mcp_url)) }
-pub fn wired_hermes_api_key(home: &Path) -> Option<String> { let prof_dir = hermes_home_for_profile(home, None); if let Ok(text) = fs::read_to_string(prof_dir.join("config.yaml"))
-        && let Some(start) = text.find(HERMES_PROVIDER_START) && let Some(end_rel) = text[start..].find(HERMES_PROVIDER_END) { let block = &text[start..start + end_rel];
-        for line in block.lines() { if let Some(rest) = line.trim().strip_prefix("api_key:") { let cleaned = rest.trim().trim_matches(['"', '\'']);
-                if !cleaned.is_empty() { return Some(cleaned.to_string()); } } } } None }
+pub fn wired_hermes_api_key_for_profile(profile_name: Option<&str>, home: &Path) -> Option<String> {
+    let prof_dir = hermes_home_for_profile(home, profile_name);
+    let text = fs::read_to_string(prof_dir.join("config.yaml")).ok()?;
+    let start = text.find(HERMES_PROVIDER_START)?;
+    let end_rel = text[start..].find(HERMES_PROVIDER_END)?;
+    let block = &text[start..start + end_rel];
+    for line in block.lines() {
+        if let Some(rest) = line.trim().strip_prefix("api_key:") {
+            let cleaned = rest.trim().trim_matches(['"', '\'']);
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+pub fn wired_hermes_api_key(home: &Path) -> Option<String> {
+    if let Some(key) = wired_hermes_api_key_for_profile(None, home) {
+        return Some(key);
+    }
+    if let Some(key) = wired_hermes_api_key_for_profile(Some("default"), home) {
+        return Some(key);
+    }
+    let profiles_dir = home.join(".hermes").join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles_dir) else {
+        return None;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| !n.starts_with('.') && n != "default")
+        .collect();
+    names.sort();
+    for name in names {
+        if let Some(key) = wired_hermes_api_key_for_profile(Some(&name), home) {
+            return Some(key);
+        }
+    }
+    None
+}
 // ---- Comment-Preserving Indentation-Aware YAML Helpers ----
 fn strip_lines_between(text: &str, start_marker: &str, end_marker: &str) -> String { let mut out = Vec::new(); let mut skipping = false; for line in text.lines() {
         let trimmed = line.trim(); if trimmed == start_marker { skipping = true; continue; }
@@ -113,7 +150,13 @@ fn extract_child_block(lines: &mut Vec<String>, sec_start: usize, sec_end: &mut 
     let prefix = format!("  {child_key}:"); while idx < *sec_end { if lines[idx].starts_with(&prefix) { let mut c_end = idx + 1; while c_end < *sec_end { let l = &lines[c_end];
                 if !l.trim().is_empty() && !l.trim_start().starts_with('#') { let indent = l.len() - l.trim_start_matches(' ').len(); if indent <= 2 { break; } } c_end += 1; }
             let removed = lines.drain(idx..c_end).collect::<Vec<_>>().join("\n"); *sec_end -= c_end - idx; return Some(removed); } idx += 1; } None }
-fn upsert_yaml_mapping_child(text: &str, top_key: &str, child_keys: &[&str], start_marker: &str, end_marker: &str, indented_block: &str,
+pub(crate) fn upsert_yaml_mapping_child(
+    text: &str,
+    top_key: &str,
+    child_keys: &[&str],
+    start_marker: &str,
+    end_marker: &str,
+    indented_block: &str,
 ) -> (String, bool, BTreeMap<String, String>) { let stripped = strip_lines_between(text, start_marker, end_marker);
     let mut lines: Vec<String> = stripped.lines().map(ToString::to_string).collect(); let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let mut displaced = BTreeMap::new(); if let Some((start, mut end)) = find_top_section(&refs, top_key) {
@@ -124,7 +167,14 @@ fn upsert_yaml_mapping_child(text: &str, top_key: &str, child_keys: &[&str], sta
         lines.splice(insert_at..insert_at, block_lines); let mut out = lines.join("\n").trim_end_matches('\n').to_string(); out.push('\n'); (out, false, displaced) } else {
         let mut out = stripped.trim_end_matches('\n').to_string(); if !out.is_empty() { out.push_str("\n\n"); } out.push_str(&format!("{top_key}:\n{indented_block}\n"));
         (out, true, displaced) } }
-fn remove_yaml_mapping_child(text: &str, top_key: &str, start_marker: &str, end_marker: &str, restore_children: &BTreeMap<String, String>, created_section: bool,) -> String {
+pub(crate) fn remove_yaml_mapping_child(
+    text: &str,
+    top_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    restore_children: &BTreeMap<String, String>,
+    created_section: bool,
+) -> String {
     let stripped = strip_lines_between(text, start_marker, end_marker); let mut lines: Vec<String> = stripped.lines().map(ToString::to_string).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect(); if let Some((start, end)) = find_top_section(&refs, top_key) { if !restore_children.is_empty() {
             let mut insert_lines = Vec::new(); for block in restore_children.values() { insert_lines.extend(block.lines().map(ToString::to_string)); }

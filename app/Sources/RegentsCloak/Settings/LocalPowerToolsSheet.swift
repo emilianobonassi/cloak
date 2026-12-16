@@ -559,10 +559,7 @@ struct LocalPowerToolsSheet: View {
     }
 
     private func pickFolder(_ done: (String) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = CloakFilePanel.pickModal(CloakFilePanel.open(directories: true)) {
             done(url.path)
         }
     }

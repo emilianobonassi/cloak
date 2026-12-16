@@ -111,6 +111,266 @@ export type YukonLens = "profiler" | "transfer" | "systems" | "contrarian";
 export interface YukonExperiment {
   id: string; createdAt: string; lens: YukonLens; hypothesis: string; targetFile: string;
   baselineMs?: number | null; trialsMs: number[]; status: YukonExperimentStatus; notes: string;
+  recordedBy?: string | null;
+}
+
+export interface YukonSharedLedgerEntry {
+  id: string;
+  trackId: string;
+  createdAt: string;
+  lens: string;
+  hypothesis: string;
+  targetFile: string;
+  baselineMs?: number | null;
+  trialsMs: number[];
+  status: string;
+  notes: string;
+  recordedBy?: string | null;
+}
+
+const OP_PHASE_LABELS: Record<string, string> = {
+  staged: "Staged",
+  pendingOwnerApproval: "Awaiting review",
+  approved: "Approved locally",
+  dispatched: "Dispatched",
+  checkingSubmission: "Checking receipt",
+  needsAttention: "Needs attention",
+  accepted: "Accepted",
+  rejected: "Rejected",
+  promoted: "Promoted",
+  cancelled: "Cancelled",
+  withdrawn: "Withdrawn",
+};
+export const yukonOpPhaseLabel = (phase: string): string => OP_PHASE_LABELS[phase] ?? "Unknown";
+
+export function isApprovalExpired(op: YukonSubmissionOp, nowMs: number): boolean {
+  if (op.phase !== "approved" || !op.approval?.expiresAtRfc3339) return false;
+  const exp = Date.parse(op.approval.expiresAtRfc3339);
+  return !Number.isFinite(exp) || exp <= nowMs;
+}
+
+const LEDGER_STATUS_PAIRS: ReadonlyArray<readonly [string, YukonExperimentStatus]> = [
+  ["planned", "Planned"],
+  ["running", "Running"],
+  ["deadEnd", "Dead end"],
+  ["win", "Frontier win"],
+  ["promoted", "Promoted"],
+];
+export const toSharedLedgerEntry = (exp: YukonExperiment, trackId: string): YukonSharedLedgerEntry => ({
+  id: exp.id,
+  trackId: trackId.toLowerCase(),
+  createdAt: exp.createdAt,
+  lens: exp.lens,
+  hypothesis: exp.hypothesis,
+  targetFile: exp.targetFile,
+  baselineMs: exp.baselineMs ?? null,
+  trialsMs: validTrials(exp.trialsMs),
+  status: LEDGER_STATUS_PAIRS.find(([, ui]) => ui === exp.status)?.[0] ?? "planned",
+  notes: exp.notes,
+  recordedBy: exp.recordedBy ?? null,
+});
+
+export function patchExperimentList(
+  list: YukonExperiment[],
+  expId: string,
+  fn: (e: YukonExperiment) => YukonExperiment | null,
+): { next: YukonExperiment[]; updated: YukonExperiment | null; removed: boolean } {
+  let updated: YukonExperiment | null = null;
+  let removed = false;
+  const next = list.flatMap((x) => {
+    if (x.id !== expId) return [x];
+    const res = fn(x);
+    if (!res) {
+      removed = true;
+      return [];
+    }
+    updated = res;
+    return [res];
+  });
+  return { next, updated, removed };
+}
+
+export function mergeSharedLedger(
+  local: YukonExperiment[],
+  incoming: YukonSharedLedgerEntry[],
+  deletedIds?: ReadonlySet<string>,
+): YukonExperiment[] {
+  if (!incoming.length) return local;
+  const out = [...local];
+  for (const e of incoming) {
+    if (deletedIds?.has(e.id)) continue;
+    const mapped: YukonExperiment = {
+      id: e.id,
+      createdAt: e.createdAt || new Date().toISOString(),
+      lens: (["profiler", "transfer", "systems", "contrarian"].includes(e.lens) ? e.lens : "profiler") as YukonLens,
+      hypothesis: e.hypothesis,
+      targetFile: e.targetFile || "",
+      baselineMs: e.baselineMs ?? null,
+      trialsMs: Array.isArray(e.trialsMs) ? e.trialsMs : [],
+      status: LEDGER_STATUS_PAIRS.find(([k]) => k === e.status)?.[1] ?? "Planned",
+      notes: e.notes || "",
+      recordedBy: e.recordedBy ?? null,
+    };
+    const idx = out.findIndex((x) => x.id === mapped.id);
+    if (idx >= 0) {
+      const prev = out[idx];
+      out[idx] = {
+        ...prev,
+        status: mapped.status,
+        notes: mapped.notes,
+        recordedBy: prev.recordedBy ?? mapped.recordedBy,
+        trialsMs: mapped.trialsMs.length > prev.trialsMs.length ? mapped.trialsMs : prev.trialsMs,
+      };
+    } else {
+      out.unshift(mapped);
+    }
+  }
+  return out.slice(0, 100);
+}
+
+export function nextYukonBoundaryMs(opts: {
+  nowMs: number;
+  retryUntil: number | null;
+  catalogDate?: string;
+  resultsDate?: string;
+  tracks: YukonTrack[];
+  ops: YukonSubmissionOp[];
+}): number | null {
+  let next: number | null = null;
+  const add = (ms: number) => {
+    if (Number.isFinite(ms) && ms > opts.nowMs && (next === null || ms < next)) {
+      next = ms;
+    }
+  };
+  if (opts.retryUntil !== null) add(opts.retryUntil);
+  if (opts.catalogDate) add(Date.parse(opts.catalogDate) + 300_000);
+  if (opts.resultsDate) add(Date.parse(opts.resultsDate) + 300_000);
+  for (const t of opts.tracks) {
+    if (t.closesAt) add(Date.parse(t.closesAt));
+  }
+  for (const o of opts.ops) {
+    if (o.phase === "approved" && o.approval?.expiresAtRfc3339) {
+      add(Date.parse(o.approval.expiresAtRfc3339));
+    }
+  }
+  return next;
+}
+
+export type YukonActionTarget =
+  | "openGeneral"
+  | "startTor"
+  | "refreshCatalog"
+  | "refreshResults"
+  | "openChallenges"
+  | "openRuns"
+  | "openSubmissions"
+  | "openApps"
+  | "openModels"
+  | "openCloud"
+  | "openFunds"
+  | "openYukonSetup";
+
+export interface YukonActionStep {
+  id: string;
+  title: string;
+  detail: string;
+  state: "ready" | "needsAction" | "blocked" | "unavailable";
+  ctaLabel?: string;
+  ctaTarget?: YukonActionTarget;
+}
+
+export function evaluateYukonActionGraph(ctx: {
+  online: boolean;
+  needsTor: boolean;
+  blockedReason: string | null;
+  hasCatalog: boolean;
+  selectedTrack: YukonTrack | null;
+  evaluationIssue: string | null;
+  currentInspection?: YukonCheckoutInspectReply;
+  stagedOps: YukonSubmissionOp[];
+  gatewayOpen: boolean;
+  spendCapSet: boolean;
+  spendCorrupt: boolean;
+  privateMaskOn: boolean;
+  hasLocalModel: boolean;
+  nowMs: number;
+}): YukonActionStep[] {
+  const mk = (
+    id: string, title: string, detail: string, state: YukonActionStep["state"],
+    ctaLabel?: string, ctaTarget?: YukonActionTarget,
+  ): YukonActionStep => ({ id, title, detail, state, ctaLabel, ctaTarget });
+  const pl = (n: number, s: string, p: string) => n === 1 ? `1 ${s}` : `${n.toLocaleString()} ${p}`;
+
+  const access = ctx.blockedReason
+    ? mk("access", "Public catalog & results", `${ctx.blockedReason} Offline pre-flight and ledger still work.`,
+      "blocked", "Open Settings", "openGeneral")
+    : ctx.needsTor
+      ? mk("access", "Public catalog & results", "Start Tor to read public Yukon data (no account or funds needed).",
+        "blocked", "Start Tor", "startTor")
+      : !ctx.hasCatalog
+        ? mk("access", "Public catalog & results", "No catalog saved yet. Refresh challenges (no account or funds needed).",
+          "needsAction", "Refresh challenges", "refreshCatalog")
+        : mk("access", "Public catalog & results", "Ready — browsing and offline pre-flight need no account or funds.", "ready");
+
+  const t = ctx.selectedTrack;
+  const closed = t ? trackStateLabel(t, ctx.nowMs) === "Closed" : false;
+  const curr = ctx.currentInspection;
+  const trackStep = !t
+    ? mk("track", "Choose a benchmark track", "Pick a track in Challenges for pre-flight, ledger, and rankings.",
+      "needsAction", "Choose track", "openChallenges")
+    : ctx.evaluationIssue
+      ? mk("track", "Track rankings", ctx.evaluationIssue, "needsAction", "Refresh results", "refreshResults")
+      : curr
+        ? curr.preflightFindings.length > 0
+          ? mk("preflight", "Local pre-flight",
+            `Blocked by ${pl(curr.preflightFindings.length, "flagged secret", "flagged secrets")}. Remove secrets and re-inspect.`,
+            "blocked", "Open Runs", "openRuns")
+          : t.maxSubmissionBytes && curr.totalBytes > t.maxSubmissionBytes
+            ? mk("preflight", "Upload byte budget",
+              `Over upload limit by ${(curr.totalBytes - t.maxSubmissionBytes).toLocaleString()} bytes. Trim files and re-inspect.`,
+              "blocked", "Open Runs", "openRuns")
+            : closed
+              ? mk("preflight", "Track deadline passed", "Local archive is clean, but approval is blocked on closed tracks.",
+                "blocked", "Choose track", "openChallenges")
+              : mk("preflight", "Local pre-flight", "Clean inventory within upload budget — ready to freeze for review.", "ready")
+        : (t.canInspect || Boolean(t.editablePaths?.length))
+          ? mk("preflight", "Local pre-flight",
+            closed ? "Track is closed; you can still inspect locally for archival research."
+              : "Inspect your local checkout to hash files, check byte budget, and scan for secrets offline.",
+            "needsAction", "Open Runs", "openRuns")
+          : mk("preflight", "Local pre-flight", "Track declared no editablePaths for local pre-flight.", "unavailable");
+
+  const agentIssues = [
+    !ctx.gatewayOpen && "gateway closed or paused", !ctx.spendCapSet && "daily spend cap off",
+    ctx.spendCorrupt && "spend ledger needs attention", !ctx.privateMaskOn && "Private Data Mask off",
+  ].filter(Boolean) as string[];
+  const agentStep = agentIssues.length > 0
+    ? mk("agent", "Coding agent & Incognito",
+      `Needs setup before agent runs: ${agentIssues.join(", ")}. Local Models run at $0 offline.`,
+      "needsAction", "Connected Apps", "openApps")
+    : mk("agent", "Coding agent & inference", ctx.hasLocalModel
+      ? "Cloak Incognito and local model route ready ($0 offline). Open Private Funds or Cloud AI for cloud R&D."
+      : "Cloak Incognito guardrails ready. Configure a Local Model ($0 offline) or Cloud AI route before running agents.",
+      "ready", ctx.hasLocalModel ? "Cloud AI" : "Local Models", ctx.hasLocalModel ? "openCloud" : "openModels");
+
+  const attention = ctx.stagedOps.filter((o) => o.phase === "needsAttention").length;
+  const expired = ctx.stagedOps.filter((o) => isApprovalExpired(o, ctx.nowMs)).length;
+  const pending = ctx.stagedOps.filter((o) => o.phase === "pendingOwnerApproval").length;
+  const staged = ctx.stagedOps.filter((o) => o.phase === "staged").length;
+  const rev = (title: string, detail: string, st: YukonActionStep["state"]) =>
+    mk("ops", title, detail, st, "Review submissions", "openSubmissions");
+  const opsStep = attention > 0
+    ? rev("Submission recovery", `${pl(attention, "attempt needs", "attempts need")} reconciliation against Yukon history.`, "blocked")
+    : expired > 0
+      ? rev("Expired local approval", `${pl(expired, "approval expired", "approvals expired")}. Re-open in Submissions.`, "needsAction")
+      : pending > 0
+        ? rev("Owner review waiting", `${pl(pending, "proposal awaits", "proposals await")} approval in Submissions.`, "needsAction")
+        : staged > 0
+          ? rev("Staged candidate", `${pl(staged, "candidate needs", "candidates need")} model/harness attribution.`, "needsAction")
+          : mk("ops", "Managed CLI submit",
+            "Unavailable until trace capture can be verified off. Browse & pre-flight without an account; submit outside Cloak.",
+            "unavailable", ctx.online ? "Yukon setup" : undefined, ctx.online ? "openYukonSetup" : undefined);
+  return [access, trackStep, agentStep, opsStep];
 }
 
 export interface YukonPinnedReceipt { receipt: YukonReceipt; savedAt: string; lastSeenAt: string; missingSince?: string | null; }

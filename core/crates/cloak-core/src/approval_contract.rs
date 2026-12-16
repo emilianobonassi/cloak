@@ -24,7 +24,13 @@ pub const APPROVAL_BINDING_SCHEMA_VERSION: u32 = 3;
 /// Operations advertised as requiring exact-effect `ApprovalBindingV3` before execution.
 /// Stored pre-V3 proposals for these operations keep their draft content readable but MUST
 /// be re-rehearsed under the live policy before owner approval and execution.
-pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &["cloak_pack_save_handoff"];
+pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
+    "cloak_pack_save_handoff",
+    "cloak_antseed_propose_action",
+    "antseed.payout_link",
+    "antseed.value_action",
+    "agent_patch_apply",
+];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.
 pub fn requires_approval_binding_v3(op_id: &str) -> bool {
@@ -51,6 +57,7 @@ impl ApprovalStage {
             || lower.contains("publish")
             || lower.contains("submit")
             || lower.contains("post")
+            || lower.contains("register")
         {
             Self::FinalPublish
         } else if lower.contains("claim")
@@ -58,6 +65,11 @@ impl ApprovalStage {
             || lower.contains("transfer")
             || lower.contains("sweep")
             || lower.contains("stake")
+            || lower.contains("withdraw")
+            || lower.contains("payout")
+            || lower.contains("deposit")
+            || lower.contains("authorize_self")
+            || lower.contains("lock")
         {
             Self::ClaimOrFund
         } else if lower.contains("config")
@@ -538,6 +550,11 @@ mod tests {
         );
         assert_eq!(
             ApprovalStage::from_op_id("malibu.start"),
+            ApprovalStage::Execute
+        );
+        assert!(requires_approval_binding_v3("agent_patch_apply"));
+        assert_eq!(
+            ApprovalStage::from_op_id("agent_patch_apply"),
             ApprovalStage::Execute
         );
     }

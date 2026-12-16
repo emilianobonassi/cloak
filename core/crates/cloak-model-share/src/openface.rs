@@ -307,6 +307,12 @@ pub struct OpenFaceAuditedItem {
     pub seeding_denial_reason: Option<String>,
     pub summary: String,
     pub torrent_url: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -315,6 +321,7 @@ pub struct OpenFaceBrowseQuery {
     #[serde(default)] pub mirror_url: Option<String>,
     #[serde(default)] pub query: String,
     #[serde(default)] pub repo_type: Option<String>,
+    #[serde(default)] pub category: Option<String>,
     #[serde(default)] pub health: Option<String>,
     #[serde(default)] pub sort_by: Option<String>,
     #[serde(default)] pub limit: Option<u32>,
@@ -674,7 +681,7 @@ pub fn verify_openface_attestation(manifest: &OpenFaceManifest, att: &OpenFaceAt
 }
 
 /// Upstream `DefaultTrustedWitnessKeys` (`pkg/manifest/witness.go`, openface-ai/openface @ v0.3.7).
-const OFFICIAL_OPENFACE_WITNESS_KEYS: &[&str] = &[
+pub const OFFICIAL_OPENFACE_WITNESS_KEYS: &[&str] = &[
     "1040fc46439a75614f4efeda20008ee3774a859080b1646e64fa0580fd636e71", // openface-epyc-datasets
     "61c4c7ba48d414f6a3b191271d2e08e8ab2bfb9a7b22bc3e12c047838c0c0837", // openface-witness-1
 ];
@@ -835,6 +842,9 @@ pub fn audit_openface_entry_for_transport(
         seeding_denial_reason,
         summary: m.summary.clone(),
         torrent_url,
+        tags: m.tags.clone(),
+        category: classify_repo_category(&m.repo_type, &m.repo_id, &m.summary, &m.tags).into(),
+        created_at: m.created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
     }
 }
 
@@ -1337,6 +1347,11 @@ pub async fn fetch_openface_browse_with_options(
         let item = audit_openface_entry_for_transport(&winner, &entry, tor_routed);
         if query.safe_only && (!item.pickle_warning_files.is_empty() || entry.manifest.security.has_pickle_files || item.has_python_code) { continue; }
         if query.official_only && !item.is_official_org { continue; }
+        if let Some(cat) = query.category.as_deref().map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("all"))
+            && !item.category.eq_ignore_ascii_case(cat)
+        {
+            continue;
+        }
         let files = if download_issue.is_some() { Vec::new() } else {
             entry.manifest.files.iter().map(|f| {
                 let spec = entry.manifest.file_spec(f);
@@ -2091,6 +2106,471 @@ pub fn collect_local_dir_for_packing(dir: &Path) -> Result<Vec<(String, PathBuf,
     walk(dir, dir, &mut visited, &mut out)?;
     out.sort_by(|a, b| compare_canonical_paths(&a.0, &b.0));
     Ok(out)
+}
+
+/// Deterministic task-category classifier shared across SQLite FTS5 local catalog search and live
+/// mirror browse (`chat`, `coding`, `vision`, `audio`, `embeddings`, `image`, `dataset`).
+pub fn classify_repo_category(repo_type: &str, repo_id: &str, summary: &str, tags: &[String]) -> &'static str {
+    if repo_type.eq_ignore_ascii_case("dataset") {
+        return "dataset";
+    }
+    let hay = format!(
+        "{} {} {}",
+        repo_id.to_ascii_lowercase(),
+        summary.to_ascii_lowercase(),
+        tags.iter().map(|t| t.to_ascii_lowercase()).collect::<Vec<_>>().join(" ")
+    );
+    if ["embed", "bge-", "e5-", "rerank", "sentence-transformers"].iter().any(|k| hay.contains(k)) {
+        "embeddings"
+    } else if ["whisper", "parakeet", "tts", "kokoro", "audio", "speech", "asr"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "audio"
+    } else if [
+        "flux",
+        "sdxl",
+        "stable-diffusion",
+        "diffusers",
+        "text-to-image",
+        "video",
+        "wan2",
+        "ltx",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
+        "image"
+    } else if [
+        "vision",
+        "-vl",
+        "vl-",
+        "llava",
+        "pixtral",
+        "ocr",
+        "multimodal",
+        "image-text",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
+        "vision"
+    } else if ["coder", "code", "codestral", "starcoder", "deepseek-coder", "devstral"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
+        "coding"
+    } else {
+        "chat"
+    }
+}
+
+pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+const MAX_PREVIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ENDANGERED_SLIM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Strict text/code preview allowlist matching `openface/cmd/openface-api/preview.go`.
+pub fn is_previewable_text_path(rel_path: &str) -> bool {
+    if validate_safe_relative_path(rel_path).is_err() {
+        return false;
+    }
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let base_lower = base.to_ascii_lowercase();
+    if matches!(base_lower.as_str(), "readme" | "license" | "notice" | ".gitattributes") {
+        return true;
+    }
+    let Some(ext) = Path::new(&base_lower).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext,
+        "md" | "txt" | "json" | "py" | "yaml" | "yml" | "jinja" | "cfg" | "toml" | "ini" | "sh" | "rst" | "csv"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFaceFilePreview {
+    pub repo_id: String,
+    pub revision: String,
+    pub path: String,
+    pub size_bytes: usize,
+    pub sha256: String,
+    pub verified: bool,
+    pub from_cache: bool,
+    pub is_python_code: bool,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+struct PreviewLruCache {
+    entries: std::collections::VecDeque<(String, OpenFaceFilePreview)>,
+    total_bytes: usize,
+}
+
+impl PreviewLruCache {
+    fn get(&mut self, key: &str) -> Option<OpenFaceFilePreview> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, mut v) = self.entries.remove(pos)?;
+        v.from_cache = true;
+        self.entries.push_back((k, v.clone()));
+        Some(v)
+    }
+
+    fn insert(&mut self, key: String, val: OpenFaceFilePreview) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key)
+            && let Some((_, old)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.content.len());
+        }
+        let sz = val.content.len();
+        while self.total_bytes.saturating_add(sz) > MAX_PREVIEW_CACHE_BYTES
+            && let Some((_, evicted)) = self.entries.pop_front()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.content.len());
+        }
+        if sz <= MAX_PREVIEW_CACHE_BYTES {
+            self.total_bytes = self.total_bytes.saturating_add(sz);
+            self.entries.push_back((key, val));
+        }
+    }
+}
+
+fn preview_cache() -> &'static std::sync::Mutex<PreviewLruCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PreviewLruCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(PreviewLruCache {
+            entries: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+fn try_read_verified_local_preview(
+    data_dir: Option<&Path>,
+    rel_path: &str,
+    expected_sha256: &str,
+) -> Option<Vec<u8>> {
+    let dir = data_dir?;
+    let journal = crate::coordinator::ModelDistributionCoordinator::read_journal(dir).ok()?;
+    for inst in journal.installs.values() {
+        let candidate = inst.payload_dir.join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES as u64 {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&candidate)
+            && hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(expected_sha256)
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpenFacePreviewRequest<'a> {
+    pub data_dir: Option<&'a Path>,
+    pub mirror_url: Option<&'a str>,
+    pub repo_type: &'a str,
+    pub repo_id: &'a str,
+    pub revision: &'a str,
+    pub subset: &'a str,
+    pub rel_path: &'a str,
+    pub expected_sha256: &'a str,
+}
+
+/// Fetches a single small text/code file (`README.md`, `config.json`, `*.py`, `LICENSE`) up to
+/// 512 KiB, verifies `SHA-256(bytes) == expected_sha256` locally before returning text, and
+/// enforces strict Cloak control-plane policy (zero clearnet fallback under Tor/`AnonCloud` or
+/// `LocalOnly`, while still serving committed local files offline).
+pub async fn fetch_verified_file_preview(
+    req: OpenFacePreviewRequest<'_>,
+    ctx: ControlPlaneContext<'_>,
+) -> Result<OpenFaceFilePreview, OpenFaceError> {
+    let OpenFacePreviewRequest {
+        data_dir,
+        mirror_url,
+        repo_type,
+        repo_id,
+        revision,
+        subset,
+        rel_path,
+        expected_sha256,
+    } = req;
+    if !is_previewable_text_path(rel_path) {
+        return Err(OpenFaceError::InvalidPayload(format!(
+            "File '{rel_path}' is not an allowed text/code preview type (binaries, HTML, SVG, and JS are blocked)."
+        )));
+    }
+    let sha_lower = expected_sha256.trim().to_ascii_lowercase();
+    if sha_lower.len() != 64 || !sha_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OpenFaceError::InvalidPayload(
+            "Preview verification requires a pinned 64-hex SHA-256 digest from the manifest.".into(),
+        ));
+    }
+    let clean_repo = repo_id.trim();
+    let mut parts = clean_repo.split('/');
+    if !matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(r), None) if !o.is_empty() && !r.is_empty())
+        || clean_repo.contains("..")
+    {
+        return Err(OpenFaceError::InvalidPayload("Invalid repository identifier.".into()));
+    }
+    let rtype = if repo_type.eq_ignore_ascii_case("dataset") { "dataset" } else { "model" };
+    let cache_key = format!("{rtype}:{clean_repo}@{}:{rel_path}:{sha_lower}", revision.trim());
+    if let Ok(mut cache) = preview_cache().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return Ok(hit);
+    }
+
+    let mut raw_opt = try_read_verified_local_preview(data_dir, rel_path, &sha_lower);
+    if raw_opt.is_none() {
+        let tor_routed = ctx.via_tor || mirror_url_is_tor_onion(mirror_url);
+        check_control_plane_policy(ctx.profile, ctx.offline_session_enforced, tor_routed, "OpenFace file preview")?;
+        let mirror = validate_openface_mirror_url_with_tor(mirror_url, tor_routed)?;
+        let client = build_control_plane_client(
+            ctx.tor_socks_proxy,
+            tor_routed,
+            Duration::from_secs(if tor_routed { 35 } else { 15 }),
+        )?;
+        let candidates = mirror_candidates(&mirror, tor_routed);
+        let mut q = url::Url::parse("https://placeholder.invalid/preview").expect("const");
+        {
+            let mut qp = q.query_pairs_mut();
+            qp.append_pair("path", rel_path);
+            if !subset.trim().is_empty() {
+                qp.append_pair("subset", subset.trim());
+            }
+        }
+        let path_and_query = format!(
+            "/api/v1/preview/{rtype}/{clean_repo}?{}",
+            q.query().unwrap_or("")
+        );
+        let mirror_res = get_with_mirror_failover(&client, &candidates, &path_and_query, &[]).await;
+        match mirror_res {
+            Ok((resp, _)) if resp.status().is_success() => {
+                raw_opt = Some(read_bounded_bytes(resp, MAX_PREVIEW_BYTES).await?);
+            }
+            Ok((resp, winner)) if tor_routed => {
+                return Err(OpenFaceError::Network(format!(
+                    concat!(
+                        "Preview is unavailable on Tor mirror {} ",
+                        "(HTTP {}; .onion mirrors disable live preview to avoid clearnet correlation)."
+                    ),
+                    winner,
+                    resp.status()
+                )));
+            }
+            Ok((resp, _)) if !tor_routed && revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                // Direct verified fallback to immutable Hugging Face commit URL ONLY on clearnet PrivateCloud.
+                let hf_base = if rtype == "dataset" {
+                    "https://huggingface.co/datasets"
+                } else {
+                    cloak_core::models::DEFAULT_HUGGINGFACE_BASE_URL
+                };
+                let mut hf_url = Url::parse(hf_base).expect("const HF base");
+                {
+                    let mut segs = hf_url.path_segments_mut().expect("HF path");
+                    for s in clean_repo.split('/') { segs.push(s); }
+                    segs.push("resolve");
+                    segs.push(revision);
+                    for s in rel_path.split('/') { segs.push(s); }
+                }
+                let mut cur = hf_url;
+                let mut fetched = None;
+                for _ in 0..=6 {
+                    let r = client.get(cur.clone()).send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
+                    if r.status().is_redirection()
+                        && let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                    {
+                        let next = cur.join(loc.trim()).map_err(|e| OpenFaceError::InvalidMirror(e.to_string()))?;
+                        cur = crate::fastfetch::validate_fastfetch_url(next.as_str(), false)?;
+                        continue;
+                    }
+                    if r.status().is_success() {
+                        fetched = Some(read_bounded_bytes(r, MAX_PREVIEW_BYTES).await?);
+                    } else {
+                        return Err(OpenFaceError::Network(format!(
+                            "Preview unavailable from mirror (HTTP {}) and upstream (HTTP {})",
+                            resp.status(),
+                            r.status()
+                        )));
+                    }
+                    break;
+                }
+                raw_opt = fetched;
+            }
+            Ok((resp, winner)) => {
+                return Err(OpenFaceError::Network(format!(
+                    "Preview request to {winner} returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let raw = raw_opt.ok_or_else(|| OpenFaceError::Network("Could not fetch file preview.".into()))?;
+    let actual_sha = hex::encode(Sha256::digest(&raw));
+    if !actual_sha.eq_ignore_ascii_case(&sha_lower) {
+        return Err(OpenFaceError::VerificationFailed(format!(
+            "Preview SHA-256 mismatch for '{rel_path}': expected {sha_lower}, got {actual_sha}"
+        )));
+    }
+    if raw.contains(&0u8) {
+        return Err(OpenFaceError::InvalidPayload(format!(
+            "Preview for '{rel_path}' contains binary NUL bytes and cannot be displayed as text."
+        )));
+    }
+    let content = String::from_utf8(raw)
+        .map_err(|_| OpenFaceError::InvalidPayload(format!("Preview for '{rel_path}' is not valid UTF-8 text.")))?;
+    let is_python_code = rel_path.to_ascii_lowercase().ends_with(".py");
+    let preview = OpenFaceFilePreview {
+        repo_id: clean_repo.to_string(),
+        revision: revision.to_string(),
+        path: rel_path.to_string(),
+        size_bytes: content.len(),
+        sha256: actual_sha,
+        verified: true,
+        from_cache: false,
+        is_python_code,
+        content,
+        warning: is_python_code.then(|| {
+            "This file contains Python code executed if trust_remote_code is enabled. Inspect every line before running.".into()
+        }),
+    };
+    if let Ok(mut cache) = preview_cache().lock() {
+        cache.insert(cache_key, preview.clone());
+    }
+    Ok(preview)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFaceEndangeredItem {
+    pub repo_id: String,
+    #[serde(default)]
+    pub repo_type: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub total_size_bytes: u64,
+    #[serde(default)]
+    pub seeder_count: u64,
+    #[serde(default)]
+    pub infohash_v1: String,
+    #[serde(default)]
+    pub infohash_v2: String,
+    #[serde(default)]
+    pub magnet_uri: String,
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub is_official_org: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typosquat_of: Option<String>,
+    #[serde(default)]
+    pub seeding_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeding_denial_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFaceEndangeredResponse {
+    pub mirror_url: String,
+    pub via_tor: bool,
+    pub total: usize,
+    pub items: Vec<OpenFaceEndangeredItem>,
+}
+
+/// Fetches OpenFace's lightweight `/api/v1/swarm/endangered?slim=1` feed (capped at 2 MiB) for
+/// Endangered Model Rescue (`< 3` seeders), enriching with official-org & permissive-SPDX checks.
+pub async fn fetch_openface_endangered_slim(
+    mirror_url: Option<&str>,
+    limit: Option<u32>,
+    ctx: ControlPlaneContext<'_>,
+) -> Result<OpenFaceEndangeredResponse, OpenFaceError> {
+    let tor_routed = ctx.via_tor || mirror_url_is_tor_onion(mirror_url);
+    check_control_plane_policy(ctx.profile, ctx.offline_session_enforced, tor_routed, "OpenFace endangered swarm feed")?;
+    let mirror = validate_openface_mirror_url_with_tor(mirror_url, tor_routed)?;
+    let client = build_control_plane_client(
+        ctx.tor_socks_proxy,
+        tor_routed,
+        Duration::from_secs(if tor_routed { 40 } else { 20 }),
+    )?;
+    let candidates = mirror_candidates(&mirror, tor_routed);
+    let lim = limit.unwrap_or(50).clamp(1, 100);
+    let path_and_query = format!("/api/v1/swarm/endangered?slim=1&limit={lim}");
+    let (resp, winner) = get_with_mirror_failover(&client, &candidates, &path_and_query, &[]).await?;
+    if !resp.status().is_success() {
+        return Err(OpenFaceError::Network(format!(
+            "endangered feed returned HTTP {} from {winner}",
+            resp.status()
+        )));
+    }
+    let body = read_bounded_bytes(resp, MAX_ENDANGERED_SLIM_BYTES).await?;
+    let val: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| OpenFaceError::InvalidPayload(format!("invalid endangered feed JSON: {e}")))?;
+    let raw_items = val
+        .as_array()
+        .or_else(|| val.get("items").and_then(serde_json::Value::as_array))
+        .or_else(|| val.get("repos").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| OpenFaceError::InvalidPayload("endangered feed missing items array".into()))?;
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    for entry in raw_items.iter().take(lim as usize) {
+        let m = entry.get("manifest").unwrap_or(entry);
+        let repo_id = m.get("repo_id").or_else(|| m.get("repoId")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if repo_id.is_empty() {
+            continue;
+        }
+        let repo_type = m.get("repo_type").or_else(|| m.get("repoType")).and_then(|v| v.as_str()).unwrap_or("model").to_string();
+        let revision = m.get("revision").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let lic = m.get("license").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let total_size_bytes = m.get("total_size_bytes").or_else(|| m.get("totalSizeBytes")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let seeder_count = entry.get("seeder_count").or_else(|| entry.get("seederCount")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let infohash_v1 = m.get("infohash_v1").or_else(|| m.get("infohashV1")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let infohash_v2 = m.get("infohash_v2").or_else(|| m.get("infohashV2")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let magnet_uri = m.get("magnet_uri").or_else(|| m.get("magnetUri")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let health = entry.get("health").and_then(|v| v.as_str()).unwrap_or("endangered").to_string();
+        let (seeding_eligible, seeding_denial_reason) = match lic.as_deref() {
+            Some(l) if is_permissive_spdx_for_seeding(l) => (true, None),
+            other => (
+                false,
+                Some(format!(
+                    "License '{}' is not in Cloak's permissive redistribution SPDX allowlist (download-only)",
+                    other.unwrap_or("missing")
+                )),
+            ),
+        };
+        items.push(OpenFaceEndangeredItem {
+            is_official_org: crate::orgs::is_official_org(&repo_id),
+            typosquat_of: crate::orgs::typosquat_target(&repo_id),
+            repo_id,
+            repo_type,
+            revision,
+            license: lic,
+            total_size_bytes,
+            seeder_count,
+            infohash_v1,
+            infohash_v2,
+            magnet_uri,
+            health,
+            seeding_eligible,
+            seeding_denial_reason,
+        });
+    }
+    Ok(OpenFaceEndangeredResponse {
+        mirror_url: winner,
+        via_tor: tor_routed,
+        total: items.len(),
+        items,
+    })
 }
 
 #[cfg(test)]

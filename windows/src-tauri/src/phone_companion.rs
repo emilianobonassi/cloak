@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{SecondsFormat, Utc};
 use cloak_core::{
     DoorRoute as CoreDoorRoute, ProcessJobObject, SecurityProfile, TaskmarketController, VaultEntry, VaultEnvelope, VenicePays,
-    WalletKind, WalletRecoveryVault, companion_resolve_taskmarket_approval, companion_taskmarket_control,
+    WalletKind, WalletRecoveryVault, companion_resolve_taskmarket_approval_with_runtime, companion_taskmarket_control,
     companion_taskmarket_status, companion_taskmarket_task_action, format_micro_usd, is_valid_evm_address, write_owner_only_atomically,
 };
 use cloak_door::{LocalLoopbackClient, MeshPeerConfig, locate_handoff_sidecar};
@@ -245,13 +245,22 @@ impl PhoneCompanionRuntime {
         let Some(val) = self.run_if_running(json!({ "command": "approval-list" })).await else { return; };
         let Some(list) = val.get("approvals").and_then(Value::as_array) else { return; };
         let policy = runtime.door_state.config().spend_policy;
+        let (eff_profile, tor_port, tor_unix, _) = taskmarket_runtime_inputs(runtime);
         for rec in list {
             if rec.get("kind").and_then(Value::as_str) != Some("taskmarket_action") { continue; }
             let Some(status) = rec.get("status").and_then(Value::as_str).filter(|s| *s != "pending") else { continue; };
             let Some(id) = rec.get("id").and_then(Value::as_str) else { continue; };
             let bio = rec.get("biometricVerified").and_then(Value::as_bool).unwrap_or(false);
             let _tm_lock = runtime.taskmarket_gate.lock().await;
-            let _ = companion_resolve_taskmarket_approval(&runtime.data_dir, id, status, bio, &policy).await;
+            let _ = companion_resolve_taskmarket_approval_with_runtime(
+                &runtime.data_dir,
+                id,
+                status,
+                bio,
+                &policy,
+                Some((eff_profile, tor_port, tor_unix.clone())),
+            )
+            .await;
         }
     }
     async fn send_companion_reply(self: &Arc<Self>, ticket: &str, code: u16, body: Option<Vec<u8>>) {
@@ -670,6 +679,7 @@ fn wallet_kind_wire_name(k: WalletKind) -> &'static str {
         WalletKind::Taskmarket => "taskmarket",
         WalletKind::Poidh => "poidh",
         WalletKind::Arkhai => "arkhai",
+        WalletKind::Imd => "imd",
     }
 }
 fn build_guardian_bundle_value(entries: &[VaultEntry], passphrase: &str, device_name: &str, rounds: u32) -> Result<Value, AppError> {

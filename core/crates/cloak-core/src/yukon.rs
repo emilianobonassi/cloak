@@ -1030,6 +1030,265 @@ pub struct YukonMcpLedger {
     pub entries: Vec<YukonLedgerEntry>,
 }
 
+pub fn shared_ledger_journal(data_dir: &Path) -> OwnerOnlyJournal<YukonMcpLedger> {
+    OwnerOnlyJournal::new(data_dir.join("yukon").join("ledger.json"))
+}
+
+fn clean_ledger_field(raw: &str, max: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
+pub fn list_shared_ledger(
+    data_dir: &Path,
+    track_id: Option<&str>,
+) -> Result<Vec<YukonLedgerEntry>, YukonError> {
+    let ledger = shared_ledger_journal(data_dir)
+        .load_read_only()
+        .map_err(|e| YukonError::new("yukon_ledger_error", e.to_string()))?;
+    let filter = track_id.map(str::trim).filter(|s| !s.is_empty());
+    Ok(ledger
+        .entries
+        .into_iter()
+        .filter(|e| filter.is_none_or(|t| e.track_id.eq_ignore_ascii_case(t)))
+        .collect())
+}
+
+fn valid_lens(s: &str) -> Option<&'static str> {
+    ["profiler", "transfer", "systems", "contrarian"]
+        .into_iter()
+        .find(|&v| v == s)
+}
+
+fn valid_ledger_status(s: &str) -> Option<&'static str> {
+    ["planned", "running", "deadEnd", "win", "promoted"]
+        .into_iter()
+        .find(|&v| v == s)
+}
+
+pub fn upsert_shared_ledger(
+    data_dir: &Path,
+    mut e: YukonLedgerEntry,
+) -> Result<YukonLedgerEntry, YukonError> {
+    e.track_id = clean_ledger_field(&e.track_id, 128);
+    e.hypothesis = clean_ledger_field(&e.hypothesis, 240);
+    if e.track_id.is_empty() || e.hypothesis.is_empty() {
+        return Err(YukonError::new(
+            "invalid_params",
+            "trackId and hypothesis are required.",
+        ));
+    }
+    e.lens = valid_lens(&e.lens).unwrap_or("profiler").into();
+    e.status = valid_ledger_status(&e.status).unwrap_or("planned").into();
+    e.target_file = clean_ledger_field(&e.target_file, 160);
+    e.notes = clean_ledger_field(&e.notes, 600);
+    e.baseline_ms = e.baseline_ms.filter(|v| v.is_finite() && *v > 0.0);
+    e.trials_ms = e
+        .trials_ms
+        .into_iter()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .take(20)
+        .collect();
+    if e.created_at.trim().is_empty() {
+        e.created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
+    e.recorded_by = e
+        .recorded_by
+        .map(|s| clean_ledger_field(&s, 80))
+        .filter(|s| !s.is_empty());
+    shared_ledger_journal(data_dir)
+        .mutate(|ledger| {
+            if let Some(pos) = ledger.entries.iter().position(|x| x.id == e.id) {
+                ledger.entries[pos] = e.clone();
+            } else {
+                ledger.entries.insert(0, e.clone());
+                ledger.entries.truncate(200);
+            }
+            Ok(e)
+        })
+        .map_err(|err| YukonError::new("yukon_ledger_error", err.to_string()))
+}
+
+pub fn delete_shared_ledger(data_dir: &Path, entry_id: Uuid) -> Result<bool, YukonError> {
+    shared_ledger_journal(data_dir)
+        .mutate(|ledger| {
+            let before = ledger.entries.len();
+            ledger.entries.retain(|e| e.id != entry_id);
+            Ok(ledger.entries.len() < before)
+        })
+        .map_err(|e| YukonError::new("yukon_ledger_error", e.to_string()))
+}
+
+pub fn clear_shared_ledger(data_dir: &Path) -> Result<(), YukonError> {
+    if !data_dir.join("yukon").join("ledger.json").exists() {
+        return Ok(());
+    }
+    shared_ledger_journal(data_dir)
+        .mutate(|l| {
+            l.entries.clear();
+            Ok(())
+        })
+        .map_err(|e| YukonError::new("yukon_ledger_error", e.to_string()))
+}
+
+fn build_yukon_action_graph(
+    data_dir: &Path,
+    eff_profile: SecurityProfile,
+    offline: bool,
+) -> (Value, Value) {
+    use crate::yukon_ops::YukonOpPhase as P;
+    let now = Utc::now();
+    let ops = crate::yukon_ops::ops_journal(data_dir)
+        .load_read_only()
+        .unwrap_or_default()
+        .ops;
+    let ledger_count = shared_ledger_journal(data_dir)
+        .load_read_only()
+        .unwrap_or_default()
+        .entries
+        .len();
+    let cnt = |f: fn(&crate::yukon_ops::YukonSubmissionOp, chrono::DateTime<Utc>) -> bool| {
+        ops.iter().filter(|o| f(o, now)).count()
+    };
+    let (staged, pending) = (
+        cnt(|o, _| o.phase == P::Staged),
+        cnt(|o, _| o.phase == P::PendingOwnerApproval),
+    );
+    let (approved, expired) = (
+        cnt(|o, n| o.phase == P::Approved && !o.is_approval_expired(n)),
+        cnt(|o, n| o.is_approval_expired(n)),
+    );
+    let reconciling = cnt(|o, _| matches!(o.phase, P::Dispatched | P::CheckingSubmission));
+    let attention = cnt(|o, _| o.phase == P::NeedsAttention);
+    let step = |a: &str, s: &str, b: Option<&str>, r: &str| json!({ "action": a, "status": s, "blockerCode": b, "remediation": r });
+    let online_blocker = if offline {
+        Some((
+            "offline_session",
+            "Turn off Offline Session in Settings → General to read Yukon data or approve submissions.",
+        ))
+    } else if eff_profile != SecurityProfile::PrivateCloud {
+        Some((
+            "security_profile_blocked",
+            "Switch Security Profile to All modes (PrivateCloud) in Settings → General.",
+        ))
+    } else {
+        None
+    };
+    let browse = match online_blocker {
+        Some((c, m)) => step("browse_public_catalog", "blocked", Some(c), m),
+        None => step(
+            "browse_public_catalog",
+            "ready",
+            None,
+            "Public challenges and leaderboards are readable (no account or funds).",
+        ),
+    };
+    let propose = if staged > 0 || expired > 0 {
+        step(
+            "propose_submission",
+            "ready",
+            None,
+            "Call cloak_yukon_propose_submission with model, harness, and checked publicNote.",
+        )
+    } else {
+        step(
+            "propose_submission",
+            "blocked",
+            Some("no_staged_candidate"),
+            "Freeze a clean checkout with cloak_yukon_stage_candidate.",
+        )
+    };
+    let owner_approval = match (online_blocker, expired > 0, pending > 0) {
+        (Some((c, m)), _, _) => step("owner_approval", "blocked", Some(c), m),
+        (None, true, _) => step(
+            "owner_approval",
+            "needs_owner",
+            Some("approval_expired"),
+            "Re-open expired approval in Submissions.",
+        ),
+        (None, false, true) => step(
+            "owner_approval",
+            "needs_owner",
+            Some("owner_review_required"),
+            "Owner must confirm in Submissions.",
+        ),
+        _ => step(
+            "owner_approval",
+            "blocked",
+            Some("no_pending_proposal"),
+            "Call cloak_yukon_propose_submission before owner review.",
+        ),
+    };
+    let reconcile = if attention > 0 {
+        step(
+            "reconcile_submission",
+            "needs_owner",
+            Some("needs_attention"),
+            "Owner must reconcile on Yukon history without re-sending.",
+        )
+    } else if reconciling > 0 {
+        step(
+            "reconcile_submission",
+            "needs_owner",
+            Some("checking_submission"),
+            "Refresh public results and reconcile in Submissions.",
+        )
+    } else {
+        step(
+            "reconcile_submission",
+            "ready",
+            None,
+            "No ambiguous or in-flight submissions need recovery.",
+        )
+    };
+    let graph = Value::Array(vec![
+        browse,
+        step(
+            "inspect_local_checkout",
+            "ready",
+            None,
+            "Inspect a workspace checkout inside home (offline; no account needed).",
+        ),
+        step(
+            "preflight_scan",
+            "ready",
+            None,
+            "Detect secrets in candidate text files and scrub drafts offline.",
+        ),
+        step(
+            "research_ledger",
+            "ready",
+            None,
+            "Read or log hypotheses, unverified 5-trial timings, and dead ends.",
+        ),
+        step(
+            "stage_candidate",
+            "ready",
+            None,
+            "Freeze a secret-free workspace checkout within the upload byte budget.",
+        ),
+        propose,
+        owner_approval,
+        reconcile,
+        step(
+            "managed_cli_submit",
+            "unavailable",
+            Some("cli_contract_unverified"),
+            "Disabled until trace capture is verified off.",
+        ),
+    ]);
+    let summary = json!({
+        "staged": staged, "pendingOwnerApproval": pending, "approved": approved, "approvedExpired": expired,
+        "reconciling": reconciling, "needsAttention": attention, "ledgerEntries": ledger_count
+    });
+    (summary, graph)
+}
+
 pub const YUKON_MCP_READ_TOOLS: &[&str] = &[
     "cloak_yukon_describe",
     "cloak_yukon_preflight_scan",
@@ -1199,6 +1458,7 @@ pub fn dispatch_yukon_mcp_tool(
             let egress = evaluate_egress_policy(
                 eff_profile, ctx.offline_session_enforced, false, has_tor, EgressTransport::DirectPrivateCloudOnly,
             );
+            let (live_summary, action_graph) = build_yukon_action_graph(data_dir, eff_profile, ctx.offline_session_enforced);
             Ok(json!({
                 "domain": "yukon",
                 "postureSupport": "privateCloudOnly",
@@ -1207,6 +1467,14 @@ pub fn dispatch_yukon_mcp_tool(
                 "torAvailable": has_tor,
                 "egress": egress,
                 "apiBase": DEFAULT_API_BASE,
+                "requirements": {
+                    "yukonAccountRequiredForBrowseOrPreflight": false,
+                    "walletOrFundsRequiredForBrowseOrPreflight": false,
+                    "localInferenceWorksOffline": true,
+                    "cliSetupUrl": "https://www.yukon.org/"
+                },
+                "liveSummary": live_summary,
+                "actionGraph": action_graph,
                 "disclosures": {
                     "traceCapture": "Unknown",
                     "cliTelemetry": "Unknown",
@@ -1294,15 +1562,35 @@ pub fn dispatch_yukon_mcp_tool(
             }))
         }
         "cloak_yukon_ledger" => {
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-            let journal = OwnerOnlyJournal::<YukonMcpLedger>::new(data_dir.join("yukon").join("ledger.json"));
-            match action {
+            let opt = |k: &str| args.get(k).and_then(Value::as_str);
+            let req_entry_id = || {
+                opt("entryId")
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| (400u16, "invalid_params", "Valid entryId UUID is required.".into()))
+            };
+            let guard = |k: &str, max: usize| {
+                guard_ledger_text(data_dir, opt(k).unwrap_or(""), max, &ctx.private_terms, &ctx.private_corpus)
+            };
+            let journal = shared_ledger_journal(data_dir);
+            let mutate_entry = |entry_id: Uuid, f: Box<dyn FnOnce(&mut YukonLedgerEntry)>| {
+                journal
+                    .mutate(|ledger| {
+                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id).ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found.")
+                        })?;
+                        f(item);
+                        Ok(item.clone())
+                    })
+                    .map_err(|e| {
+                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
+                        (st, "yukon_ledger_error", e.to_string())
+                    })
+            };
+            match opt("action").unwrap_or("") {
                 "list" => {
-                    let ledger = journal.load_read_only().map_err(|e| (500, "yukon_ledger_error", e.to_string()))?;
-                    let track_filter = args.get("trackId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    let status_filter = args.get("status").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    let items: Vec<Value> = ledger.entries.iter()
-                        .filter(|e| track_filter.is_none_or(|t| e.track_id.eq_ignore_ascii_case(t)))
+                    let entries = list_shared_ledger(data_dir, opt("trackId")).map_err(|e| (500, e.code(), e.to_string()))?;
+                    let status_filter = opt("status").map(str::trim).filter(|s| !s.is_empty());
+                    let items: Vec<Value> = entries.iter()
                         .filter(|e| status_filter.is_none_or(|s| e.status == s))
                         .map(|e| json!({
                             "id": e.id, "trackId": e.track_id, "createdAt": e.created_at,
@@ -1315,17 +1603,14 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "count": items.len(), "entries": items }))
                 }
                 "add_hypothesis" => {
-                    let track_id = guard_ledger_text(data_dir, args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_terms, &ctx.private_corpus)?;
-                    let hypothesis = guard_ledger_text(data_dir, args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_terms, &ctx.private_corpus)?;
+                    let (track_id, hypothesis) = (guard("trackId", 128)?, guard("hypothesis", 240)?);
                     if track_id.is_empty() || hypothesis.is_empty() {
                         return Err((400, "invalid_params", "trackId and hypothesis are required.".into()));
                     }
-                    let lens = match args.get("lens").and_then(Value::as_str).unwrap_or("profiler") {
-                        l @ ("profiler" | "transfer" | "systems" | "contrarian") => l.to_owned(),
-                        _ => return Err((400, "invalid_params", "Unsupported lens.".into())),
-                    };
-                    let target_file = guard_ledger_text(data_dir, args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_terms, &ctx.private_corpus)?;
-                    let notes = guard_ledger_text(data_dir, args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_terms, &ctx.private_corpus)?;
+                    let lens = valid_lens(opt("lens").unwrap_or("profiler"))
+                        .ok_or_else(|| (400, "invalid_params", "Unsupported lens.".into()))?
+                        .to_owned();
+                    let (target_file, notes) = (guard("targetFile", 160)?, guard("notes", 600)?);
                     let baseline_ms = args.get("baselineMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
                     let entry = YukonLedgerEntry {
                         id: Uuid::new_v4(), track_id,
@@ -1333,54 +1618,30 @@ pub fn dispatch_yukon_mcp_tool(
                         lens, hypothesis, target_file, baseline_ms, trials_ms: Vec::new(),
                         status: "planned".into(), notes, recorded_by: ctx.caller_label.clone(),
                     };
-                    let created = journal.mutate(|ledger| {
-                        ledger.entries.insert(0, entry.clone());
-                        if ledger.entries.len() > 200 { ledger.entries.truncate(200); }
-                        Ok(entry)
-                    }).map_err(|e| (500, "yukon_ledger_error", e.to_string()))?;
+                    let created = upsert_shared_ledger(data_dir, entry).map_err(|e| (500, e.code(), e.to_string()))?;
                     Ok(json!({ "entry": created, "unverifiedLocalEstimate": true }))
                 }
                 "record_trial" => {
-                    let entry_id = args.get("entryId").and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .ok_or_else(|| (400, "invalid_params", "Valid entryId UUID is required.".into()))?;
+                    let entry_id = req_entry_id()?;
                     let trial = args.get("trialMs").and_then(Value::as_f64)
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .ok_or_else(|| (400, "invalid_params", "Positive finite trialMs is required.".into()))?;
-                    let updated = journal.mutate(|ledger| {
-                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found."))?;
+                    let updated = mutate_entry(entry_id, Box::new(move |item| {
                         if item.trials_ms.len() >= 20 { item.trials_ms.remove(0); }
                         item.trials_ms.push(trial);
-                        Ok(item.clone())
-                    }).map_err(|e| {
-                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
-                        (st, "yukon_ledger_error", e.to_string())
-                    })?;
+                    }))?;
                     Ok(json!({ "entry": updated, "medianMs": updated.median_ms(), "unverifiedLocalEstimate": true }))
                 }
                 "set_status" => {
-                    let entry_id = args.get("entryId").and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .ok_or_else(|| (400, "invalid_params", "Valid entryId UUID is required.".into()))?;
-                    let status = match args.get("status").and_then(Value::as_str).unwrap_or("") {
-                        s @ ("planned" | "running" | "deadEnd" | "win" | "promoted") => s.to_owned(),
-                        _ => return Err((400, "invalid_params", "Valid status is required.".into())),
-                    };
-                    let notes = match args.get("notes").and_then(Value::as_str) {
-                        Some(raw) => Some(guard_ledger_text(data_dir, raw, 600, &ctx.private_terms, &ctx.private_corpus)?),
-                        None => None,
-                    };
-                    let updated = journal.mutate(|ledger| {
-                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found."))?;
+                    let entry_id = req_entry_id()?;
+                    let status = valid_ledger_status(opt("status").unwrap_or(""))
+                        .ok_or_else(|| (400, "invalid_params", "Valid status is required.".into()))?
+                        .to_owned();
+                    let notes = opt("notes").map(|_| guard("notes", 600)).transpose()?;
+                    let updated = mutate_entry(entry_id, Box::new(move |item| {
                         item.status = status;
                         if let Some(n) = notes { item.notes = n; }
-                        Ok(item.clone())
-                    }).map_err(|e| {
-                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
-                        (st, "yukon_ledger_error", e.to_string())
-                    })?;
+                    }))?;
                     Ok(json!({ "entry": updated }))
                 }
                 _ => Err((400, "invalid_params", "action must be one of list, add_hypothesis, record_trial, set_status.".into())),

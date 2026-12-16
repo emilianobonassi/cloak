@@ -63,7 +63,6 @@ if [ -z "$pack_mode" ]; then
 fi
 
 identity=$(plutil -extract identity raw app/release.json)
-if [ -n "$dev" ]; then export CLOAK_WORKSPACE_AGENT=1; else unset CLOAK_WORKSPACE_AGENT; fi
 sign() {
 	codesign -s "$identity" -f -o runtime --timestamp "$@"
 }
@@ -126,6 +125,7 @@ fi
 # shellcheck disable=SC2086
 lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_BUILD_JOBS="$build_jobs" ./scripts/build_cloak_ffi.sh release $ffi_extra_flags
 (cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-share-worker)
+(cd agent-worker && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-agent)
 # Unquoted: two words or none.
 # shellcheck disable=SC2086
 lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j "$build_jobs" -Xlinker -dead_strip $darkbloom $wallet_flags
@@ -157,17 +157,17 @@ sign "$app/Contents/Helpers/cloak-wallet"
 install -m 0755 core/target/release/cloak-share-worker "$app/Contents/Helpers/"
 strip -x "$app/Contents/Helpers/cloak-share-worker"
 sign "$app/Contents/Helpers/cloak-share-worker"
+install -m 0755 agent-worker/target/release/cloak-agent "$app/Contents/Helpers/"
+strip -x "$app/Contents/Helpers/cloak-agent"
+sign "$app/Contents/Helpers/cloak-agent"
+mkdir -p "$app/Contents/Resources/Nanocode-Licenses"
+cp agent-worker/THIRD_PARTY_LICENSES/nanocode/LICENSE-APACHE agent-worker/THIRD_PARTY_LICENSES/nanocode/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
 if [ -n "$dev" ]; then
-	mkdir -p "$app/Contents/Resources/Nanocode-Licenses"
 	install -m 0755 wallet/target/release/cloak-wallet-testchain "$app/Contents/Helpers/"
 	sign "$app/Contents/Helpers/cloak-wallet-testchain"
-	cp "$bin/cloak-workspace-agent" "$app/Contents/Helpers/"
-	strip -x "$app/Contents/Helpers/cloak-workspace-agent"
-	ditto "$bin/Nanocode_Nanocode.bundle" "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
-	sign "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
-	cp app/.build/checkouts/nanocode-swift/LICENSE-APACHE app/.build/checkouts/nanocode-swift/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
-	cp app/Sources/RegentsCloak/Dev/Logos/*.png "$app/Contents/Resources/Logos/"
-	sign "$app/Contents/Helpers/cloak-workspace-agent"
+	if compgen -G "app/Sources/RegentsCloak/Dev/Logos/*.png" >/dev/null; then
+		cp app/Sources/RegentsCloak/Dev/Logos/*.png "$app/Contents/Resources/Logos/"
+	fi
 fi
 (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../$app/Contents/MacOS/cloak-handoff" .)
 sign "$app/Contents/MacOS/cloak-handoff"
@@ -439,12 +439,51 @@ if [ "$pack_mode" = "slim" ]; then
 			mv "$mlx_serve_tmp" "$mlx_serve_archive"
 		fi
 	fi
+	# Pack 7 (optional): Aztec Private Runtime (`anon_funds_aztec`) — never bundled in slim Cloak.app
+	aztec_archive=""
+	aztec_bin="${CLOAK_AZTEC_HELPER_BIN:-}"
+	if [ -z "$aztec_bin" ]; then
+		for cand in "app/build/staging/anon_funds_aztec/cloak-aztec-helper" "../cloak-aztec-helper/target/release/cloak-aztec-helper"; do
+			if [ -f "$cand" ]; then aztec_bin="$cand"; break; fi
+		done
+	fi
+	if [ -n "$aztec_bin" ] && [ -f "$aztec_bin" ]; then
+		mkdir -p "$packs_stage/anon_funds_aztec"
+		install -m 0755 "$aztec_bin" "$packs_stage/anon_funds_aztec/cloak-aztec-helper"
+		sign "$packs_stage/anon_funds_aztec/cloak-aztec-helper"
+		if [ -n "${CLOAK_AZTEC_BB_BIN:-}" ] && [ -f "$CLOAK_AZTEC_BB_BIN" ]; then
+			install -m 0755 "$CLOAK_AZTEC_BB_BIN" "$packs_stage/anon_funds_aztec/bb"
+			sign "$packs_stage/anon_funds_aztec/bb"
+		fi
+		if [ -n "${CLOAK_AZTEC_CRS_DIR:-}" ] && [ -f "$CLOAK_AZTEC_CRS_DIR/bn254_g1_compressed.dat" ]; then
+			mkdir -p "$packs_stage/anon_funds_aztec/crs"
+			for crs_f in bn254_g1_compressed.dat bn254_g2.dat grumpkin_g1_v2.flat.dat; do
+				[ -f "$CLOAK_AZTEC_CRS_DIR/$crs_f" ] && install -m 0644 "$CLOAK_AZTEC_CRS_DIR/$crs_f" "$packs_stage/anon_funds_aztec/crs/$crs_f"
+			done
+		fi
+		aztec_node="${CLOAK_AZTEC_NODE_BIN:-$ppv2_node}"
+		aztec_worker="${CLOAK_AZTEC_WORKER_SCRIPT:-../cloak-aztec-helper/worker/prover-worker.mjs}"
+		if [ -n "$aztec_node" ] && [ -f "$aztec_node" ] && [ -f "$aztec_worker" ]; then
+			if file -L "$aztec_node" | grep -q 'arm64' && ! otool -L "$aztec_node" | grep -qE '/opt/homebrew|/usr/local'; then
+				mkdir -p "$packs_stage/anon_funds_aztec/worker"
+				cp -L "$aztec_node" "$packs_stage/anon_funds_aztec/node"
+				chmod 755 "$packs_stage/anon_funds_aztec/node"
+				sign --entitlements app/CloakNode.entitlements "$packs_stage/anon_funds_aztec/node"
+				install -m 0644 "$aztec_worker" "$packs_stage/anon_funds_aztec/worker/prover-worker.mjs"
+			fi
+		fi
+		aztec_tmp="$packs_out/anon_funds_aztec.tar.gz"
+		COPYFILE_DISABLE=1 tar -czf "$aztec_tmp" -C "$packs_stage" anon_funds_aztec
+		aztec_sha8=$(shasum -a 256 "$aztec_tmp" | awk '{print substr($1, 1, 8)}')
+		aztec_archive="$packs_out/Cloak-Runtime-anon-funds-aztec-$aztec_sha8.tar.gz"
+		mv "$aztec_tmp" "$aztec_archive"
+	fi
 	[ -n "$dev" ] || [ "${CLOAK_ALLOW_PARTIAL_PACKS:-0}" = "1" ] || { [ -f "$vm_archive" ] && [ -f "$vmlx_archive" ] && [ -f "$ppv2_archive" ] && [ -f "$orbio_archive" ]; } || { echo "ERROR: incomplete slim runtime packs (vm='$vm_archive' vmlx='$vmlx_archive' ppv2='$ppv2_archive' orbio='$orbio_archive')." >&2; exit 1; }
 
 	runtime_packs_manifest="$packs_out/packs.json"
-	python3 - "$runtime_packs_manifest" "$downloads_base" "$packs_stage" "$vmlx_archive" "$vm_archive" "$ppv2_archive" "$zcash_archive" "$orbio_archive" "$mlx_serve_archive" <<'PY'
+	python3 - "$runtime_packs_manifest" "$downloads_base" "$packs_stage" "$vmlx_archive" "$vm_archive" "$ppv2_archive" "$zcash_archive" "$orbio_archive" "$mlx_serve_archive" "$aztec_archive" <<'PY'
 import json, os, sys
-out_path, base_url, stage_root, vmlx_archive, vm_archive, ppv2_archive, zcash_archive, orbio_archive, mlx_serve_archive = sys.argv[1:10]
+out_path, base_url, stage_root, vmlx_archive, vm_archive, ppv2_archive, zcash_archive, orbio_archive, mlx_serve_archive, aztec_archive = sys.argv[1:11]
 packs = []
 if vmlx_archive:
     packs.append({
@@ -533,6 +572,27 @@ if mlx_serve_archive:
             "mlx_serve_bin": "mlx_serve/mlx-serve",
             "mlx_serve_metallib": "mlx_serve/lib/mlx.metallib",
         },
+    })
+if aztec_archive:
+    a_parts = ["aztec_helper"]
+    a_files = {"aztec_helper": "anon_funds_aztec/cloak-aztec-helper"}
+    bb_p = os.path.join(stage_root, "anon_funds_aztec/bb")
+    crs_p = os.path.join(stage_root, "anon_funds_aztec/crs/bn254_g1_compressed.dat")
+    if os.path.isfile(bb_p):
+        a_parts.append("aztec_prover")
+        a_files["aztec_prover"] = "anon_funds_aztec/bb"
+    if os.path.isfile(crs_p):
+        a_parts.append("aztec_crs")
+        a_files["aztec_crs"] = "anon_funds_aztec/crs/bn254_g1_compressed.dat"
+    packs.append({
+        "id": "anon_funds_aztec",
+        "title": "Aztec Private Runtime (Testnet & Sandbox)",
+        "summary": "Sandboxed cloak-aztec-helper, native Apple Silicon Barretenberg prover, and BN254 CRS downloaded over Tor.",
+        "archive_path": aztec_archive,
+        "archive_url": f"{base_url}/{os.path.basename(aztec_archive)}",
+        "staging_dir": stage_root,
+        "parts": a_parts,
+        "part_files": a_files,
     })
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(packs, f, indent=2)

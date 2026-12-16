@@ -50,7 +50,8 @@ fn audit_swap_18_decimals_oracle_heartbeat_underflow_and_decimals_guard() {
         sell_token_symbol: "ETH".into(), sell_token_address: None, buy_token_symbol: "USDC".into(),
         buy_token_address: None, sell_amount_decimal: req.sell_amount_decimal.clone(),
         expected_buy_amount_decimal: "2.5000000000000025".into(),
-        min_buy_amount_decimal: "2.475000000000002475".into(), fee_decimal: "0.001".into(),
+        min_buy_amount_decimal: "2.475000000000002475".into(),
+        fee_decimal: "0.00001".into(),
         slippage_bps: 100, price_impact_bps: 5, chainlink_oracle: sample_oracle(now, "2500", 3600),
         isolated_tor_circuit_id: Some("tor-1".into()), router_address: None, recipient_address: None,
         expires_at_unix: now + 180, exact_quote_sha256: String::new(),
@@ -58,8 +59,17 @@ fn audit_swap_18_decimals_oracle_heartbeat_underflow_and_decimals_guard() {
     q.exact_quote_sha256 = compute_swap_quote_sha256(&q);
     verify_swap_quote(&req, &q, now, &[]).expect("18-decimal ETH swap quote must verify");
 
+    let mut bad_fee = q.clone();
+    bad_fee.fee_decimal = "0.001".into();
+    bad_fee.exact_quote_sha256 = compute_swap_quote_sha256(&bad_fee);
+    assert_eq!(
+        verify_swap_quote(&req, &bad_fee, now, &[]).unwrap_err().place,
+        "swap fee ratio"
+    );
+
     let mut tiny = q.clone();
     tiny.sell_amount_decimal = "0.000000000000000001".into();
+    tiny.fee_decimal = "0".into();
     tiny.chainlink_oracle.reference_rate_decimal = "0.00000001".into();
     tiny.exact_quote_sha256 = compute_swap_quote_sha256(&tiny);
     assert_eq!(verify_swap_quote(&req, &tiny, now, &[]).unwrap_err().place, "swap oracle underflow");

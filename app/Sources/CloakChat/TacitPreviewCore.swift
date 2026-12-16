@@ -145,3 +145,97 @@ public struct TacitCeremonyPreFlight: Codable, Equatable, Sendable {
         return actual == expected
     }
 }
+
+/// Pure action-graph blocker checklists and validation helpers shared by UI and tests.
+public enum TacitActionBlockers {
+    public static func isValidNonZeroBytes32Hex(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("0x"), trimmed.count == 66 else { return false }
+        let hex = trimmed.dropFirst(2)
+        guard hex.allSatisfy(\.isHexDigit) else { return false }
+        return hex.contains { $0 != "0" }
+    }
+
+    public static func groupedDecimalString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let whole = parts.first,
+              !whole.isEmpty,
+              whole.allSatisfy(\.isWholeNumber),
+              let wholeVal = UInt64(whole) else {
+            return trimmed
+        }
+        let grouped = wholeVal.formatted()
+        return parts.count == 2 ? "\(grouped).\(parts[1])" : grouped
+    }
+
+    public static func proverBlockers(
+        hasVerifiedBinary: Bool,
+        networkBlocked: Bool,
+        clearnetAllowed: Bool,
+        poolMiningOptIn: Bool,
+        payoutAddressValid: Bool,
+        qosPauseReason: String?
+    ) -> [String] {
+        var reasons: [String] = []
+        if !hasVerifiedBinary {
+            reasons.append("Verify & stage tacit-prover-v0.7.1 tar.gz above.")
+        }
+        if networkBlocked {
+            reasons.append("Switch out of Local only / Offline mode to start managed proving.")
+        }
+        if poolMiningOptIn && !clearnetAllowed {
+            reasons.append("Remote pool mining requires All modes — switch Security Profile or uncheck pool mining for loopback-only.")
+        } else if poolMiningOptIn && !payoutAddressValid {
+            reasons.append("Enter a valid non-zero EIP-55 payout address for remote pool mining.")
+        }
+        if let qos = qosPauseReason {
+            reasons.append(qos)
+        }
+        return reasons
+    }
+
+    public static func ceremonyBlockers(
+        preFlight: TacitCeremonyPreFlight,
+        hasVerifiedBinary: Bool,
+        clearnetAllowed: Bool
+    ) -> [String] {
+        var reasons: [String] = []
+        if !clearnetAllowed {
+            reasons.append("Switch Security Profile to All modes (raw HTTP 18518 is blocked in Anon only and Local only).")
+        }
+        if !hasVerifiedBinary {
+            reasons.append("Verify your local tacit-p1ceremony-darwin-arm64 binary.")
+        }
+        if !preFlight.diskReady {
+            reasons.append("Free at least 22 GB of disk space for ~20 GB ceremony streaming.")
+        }
+        if !preFlight.cpuReady {
+            reasons.append("Requires at least 4 active CPU cores (detected \(preFlight.cpuCores)).")
+        }
+        if let qos = preFlight.qosPauseReason {
+            reasons.append(qos)
+        }
+        if !preFlight.transportOptIn {
+            reasons.append("Confirm the ~20 GB raw HTTP transport disclosure checkbox above.")
+        }
+        return reasons
+    }
+
+    public static func pqCheckBlockers(
+        networkBlocked: Bool,
+        addressTrimmed: String,
+        addressValid: Bool
+    ) -> [String] {
+        var reasons: [String] = []
+        if networkBlocked {
+            reasons.append("Switch out of Local only / Offline mode to query 4 chains over Tor.")
+        }
+        if addressTrimmed.isEmpty {
+            reasons.append("Enter a 42-character 0x Ethereum address to audit.")
+        } else if !addressValid {
+            reasons.append("Fix the Ethereum address format or EIP-55 mixed-case checksum (non-zero 0x + 40 hex).")
+        }
+        return reasons
+    }
+}

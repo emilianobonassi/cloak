@@ -400,15 +400,9 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
     /// Parses RFC3339 deal reclaim deadlines and returns unique sorted future instants (capped at 256)
     /// so `TimelineView(.explicit(...))` transitions expired escrows to Reclaimable automatically.
     public static func upcomingDealDeadlines(from isoDeadlines: [String], after now: Date) -> [Date] {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        let dates = Set(isoDeadlines.compactMap { raw -> Date? in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { return nil }
-            return withFrac.date(from: t) ?? plain.date(from: t)
-        }.filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture })
+        let dates = Set(isoDeadlines.compactMap(parseISO).filter {
+            $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture
+        })
         return Array(dates.sorted().prefix(256))
     }
 }
@@ -424,15 +418,24 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
     public private(set) var wallet: UInt64 = 0
     public private(set) var orderbook: UInt64 = 0
     public private(set) var route: UInt64 = 0
+    public private(set) var env: UInt64 = 0
 
     public init() {}
 
     public mutating func begin(_ domain: Domain) -> UInt64 {
         switch domain {
-        case .snapshot: snapshot &+= 1; return snapshot
-        case .wallet: wallet &+= 1; return wallet
-        case .orderbook: orderbook &+= 1; return orderbook
-        case .route: route &+= 1; return route
+        case .snapshot:
+            snapshot &+= 1
+            return snapshot
+        case .wallet:
+            wallet &+= 1
+            return wallet
+        case .orderbook:
+            orderbook &+= 1
+            return orderbook
+        case .route:
+            route &+= 1
+            return route
         }
     }
 
@@ -445,6 +448,10 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
         }
     }
 
+    public func isCurrentEnv(_ token: UInt64) -> Bool {
+        token == env
+    }
+
     public mutating func invalidateNetworkBound() {
         wallet &+= 1
         orderbook &+= 1
@@ -452,6 +459,7 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
     }
 
     public mutating func invalidateAll() {
+        env &+= 1
         snapshot &+= 1
         invalidateNetworkBound()
     }
@@ -464,5 +472,211 @@ public enum ArkhaiWalletPolicy: Sendable {
 
     public static func liveSigningBlockReason(walletTermsAccepted: Bool) -> String? {
         walletTermsAccepted ? nil : "Review and accept Wallet Terms before signing live on-chain Arkhai transactions."
+    }
+}
+
+public enum ArkhaiDealActionState: Equatable, Sendable {
+    case demandExpired
+    case awaitingApproveTx
+    case readyToLock(resumeAfterApprove: Bool)
+    case awaitingEscrowConfirm
+    case readyToVerifyHardware
+    case fulfilledSim
+    case fulfilledLive
+    case disputedWaitingDeadline(remaining: String)
+    case readyToReclaim
+    case awaitingReclaimConfirm
+    case terminal(settled: Bool)
+
+    public var isReadyToLock: Bool {
+        if case .readyToLock = self { return true }
+        return false
+    }
+
+    public static func evaluate(
+        stage: String, isLive: Bool, broadcastStatus: String?, escrowUid: String?,
+        reclaimDeadlineUtc: String?, now: Date
+    ) -> Self {
+        let expired = ArkhaiDraft.isDeadlineExpired(reclaimDeadlineUtc, at: now)
+        if isLive, broadcastStatus == "reclaimPending" || broadcastStatus == "reclaimSubmitting" { return .awaitingReclaimConfirm }
+        switch stage {
+        case "demand":
+            if isLive, broadcastStatus == "approvePending" || broadcastStatus == "lockSubmitting" { return .awaitingApproveTx }
+            if expired { return .demandExpired }
+            return .readyToLock(resumeAfterApprove: isLive && broadcastStatus == "approveConfirmed")
+        case "escrowLocked", "arbiterCheck":
+            if isLive, broadcastStatus != "confirmed", escrowUid == nil { return .awaitingEscrowConfirm }
+            return .readyToVerifyHardware
+        case "fulfilled": return isLive ? .fulfilledLive : .fulfilledSim
+        case "disputed":
+            if isLive, !expired, let dl = ArkhaiDraft.parseISO(reclaimDeadlineUtc) {
+                let countdown = ArkhaiDraft.formatExpiryCountdown(until: dl, now: now).text
+                    .replacingOccurrences(of: "Expires ", with: "")
+                return .disputedWaitingDeadline(remaining: countdown)
+            }
+            return .readyToReclaim
+        case "reclaimable": return .readyToReclaim
+        case "settled": return .terminal(settled: true)
+        case "reclaimed": return .terminal(settled: false)
+        default: return .readyToLock(resumeAfterApprove: false)
+        }
+    }
+}
+
+public struct ArkhaiNextAction: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case reviewWalletTerms, createWallet, openPrivacySettings, switchToMainnet, checkBalances, fundWallet,
+             checkPendingTx, reclaimDeal, reviewProposals, verifyHardware, lockDeal, compareOffers, none
+    }
+    public let kind: Kind
+    public let headline: String
+    public let detail: String
+    public let primaryLabel: String
+    public let isAttention: Bool
+}
+
+public extension ArkhaiDraft {
+    static func parseISO(_ raw: String?) -> Date? {
+        guard let raw = cleanDisplay(raw) else { return nil }
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = frac.date(from: raw) { return d }
+        let whole = ISO8601DateFormatter()
+        whole.formatOptions = [.withInternetDateTime]
+        return whole.date(from: raw)
+    }
+
+    static func isDeadlineExpired(_ utc: String?, at now: Date) -> Bool {
+        guard let dl = parseISO(utc) else { return false }
+        return now >= dl
+    }
+
+    /// Merges a registry quote line into existing normalized quotes (max 3), replacing matching references.
+    static func mergeListingQuote(existing: String, newLine: String) -> String {
+        let canonicalRef: (String) -> String = { line in
+            let raw = line.split(separator: "|", maxSplits: 1).first ?? ""
+            return raw
+                .trimmingCharacters(in: .whitespaces)
+                .precomposedStringWithCanonicalMapping
+                .lowercased()
+        }
+        let newRef = canonicalRef(newLine)
+        var lines = existing
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        lines.removeAll { !newRef.isEmpty && canonicalRef($0) == newRef }
+        return (lines.prefix(2) + [newLine]).joined(separator: "\n")
+    }
+
+    static func canDismissDeal(
+        stage: String,
+        approveTxHash: String?,
+        escrowTxHash: String?,
+        reclaimTxHash: String?,
+        escrowUid: String?,
+        broadcastStatus: String?
+    ) -> Bool {
+        let inFlight: Set<String> = [
+            "lockSubmitting", "approvePending", "pendingReceipt", "reclaimPending", "reclaimSubmitting",
+        ]
+        let isBusyStatus = broadcastStatus.map { inFlight.contains($0) } ?? false
+        return stage == "demand"
+            && approveTxHash == nil
+            && escrowTxHash == nil
+            && reclaimTxHash == nil
+            && escrowUid == nil
+            && !isBusyStatus
+    }
+
+    static func resolvedRestageLiveMode(
+        requestedLive: Bool?,
+        liveModeEnabled: Bool,
+        network: String
+    ) -> Bool {
+        let supported = network == "ethereumMainnet" || network == "baseSepolia"
+        return (requestedLive ?? liveModeEnabled) && supported
+    }
+
+    static func nextAction(
+        liveMode: Bool,
+        network: String,
+        postureAllowed: Bool,
+        walletTermsAccepted: Bool,
+        hasWallet: Bool,
+        walletChecked: Bool,
+        hasMinGas: Bool,
+        usdcMicro: UInt64,
+        dealStates: [ArkhaiDealActionState],
+        pendingLiveProposals: Int,
+        hasQuotes: Bool
+    ) -> ArkhaiNextAction? {
+        let netName = network == "baseSepolia" ? "Base Sepolia" : "Ethereum Mainnet"
+        func act(
+            _ kind: ArkhaiNextAction.Kind, _ headline: String, _ detail: String,
+            _ label: String, attention: Bool = true
+        ) -> ArkhaiNextAction {
+            ArkhaiNextAction(kind: kind, headline: headline, detail: detail, primaryLabel: label, isAttention: attention)
+        }
+        if liveMode, !postureAllowed {
+            return act(.openPrivacySettings, "Live mode paused by privacy settings",
+                       "Direct HTTPS requires Private Cloud with Offline Session off — or switch to Simulation.", "Open Privacy Settings")
+        }
+        if liveMode, network == "baseMainnet" {
+            return act(.switchToMainnet, "Base Mainnet is read-only",
+                       "Alkahest escrow is live on Ethereum Mainnet and Base Sepolia.", "Switch to Ethereum Mainnet")
+        }
+        if liveMode, !walletTermsAccepted {
+            return act(.reviewWalletTerms, "Accept Wallet Terms for live escrow",
+                       "Review self-custody terms before creating or signing with your Arkhai Wallet.", "Review Wallet Terms…")
+        }
+        if liveMode, !hasWallet {
+            return act(.createWallet, "Create your dedicated Arkhai Wallet",
+                       "Isolated from Venice/Base wallets and backed up in .cloakvault.", "Create Arkhai Wallet")
+        }
+        if liveMode, !walletChecked {
+            return act(.checkBalances, "Check Arkhai Wallet balances",
+                       "Verify USDC + ETH gas on \(netName) before locking.", "Refresh Balances", attention: false)
+        }
+        if liveMode, (!hasMinGas || usdcMicro == 0) {
+            let need = (!hasMinGas && usdcMicro == 0) ? "ETH gas and USDC" : (!hasMinGas ? "ETH for gas" : "USDC")
+            return act(.fundWallet, "Fund Arkhai Wallet with \(need)",
+                       "Copy your Arkhai address to fund on \(netName), or test risk-free in Simulation.", "Copy Address")
+        }
+        let hasPendingTx = dealStates.contains(.awaitingApproveTx)
+            || dealStates.contains(.awaitingEscrowConfirm)
+            || dealStates.contains(.awaitingReclaimConfirm)
+        if hasPendingTx {
+            return act(.checkPendingTx, "On-chain transaction confirming",
+                       "Check status in Deals to capture receipts and Escrow UIDs.", "Open Deals", attention: false)
+        }
+        if dealStates.contains(.readyToReclaim) {
+            return act(.reclaimDeal, "Escrow ready to reclaim (100%)",
+                       "Open Deals to recover escrowed funds cleanly.", "Open Deals")
+        }
+        if pendingLiveProposals > 0 {
+            return act(.reviewProposals, "\(plural(pendingLiveProposals, singular: "agent proposal")) waiting",
+                       "Review and approve or decline coding-agent compute proposals.", "Review Proposals")
+        }
+        if dealStates.contains(.readyToVerifyHardware) {
+            return act(.verifyHardware, "Verify delivered GPU hardware",
+                       "Open Deals and paste nvidia-smi output to verify hardware before settling.", "Open Deals", attention: false)
+        }
+        if dealStates.contains(where: \.isReadyToLock) {
+            return act(.lockDeal, "Staged deal ready to lock",
+                       "Confirm compute terms and authorize escrow with Touch ID in Deals.", "Open Deals", attention: false)
+        }
+        if dealStates.contains(.demandExpired) {
+            return act(.lockDeal, "Staged deal deadline passed",
+                       "Open Deals to re-stage fresh terms or dismiss the expired draft.", "Open Deals")
+        }
+        if dealStates.isEmpty {
+            let emptyDetail = hasQuotes
+                ? "Review your compared offers below and select Start Escrow."
+                : "Load example offers or connect a live SCM registry to compare GPU deals."
+            return act(.compareOffers, "Start your first Alkahest escrow", emptyDetail,
+                       hasQuotes ? "View Offers" : "Try Example Offers", attention: false)
+        }
+        return nil
     }
 }

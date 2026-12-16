@@ -22,6 +22,7 @@ macro_rules! ffi_params {
 
 mod dispatch;
 mod handles;
+mod pqc;
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -424,7 +425,7 @@ mod tests {
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 19);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 20);
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
         assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);
@@ -626,6 +627,58 @@ mod tests {
         assert_eq!(call_err("models.download_start", json!({ "modelsDir": dir.path(), "modelId": "smollm2-360m-instruct", "securityProfile": "privateCloud", "offlineSessionEnforced": false }))["code"], "policy_blocked");
         let dummy_env = json!({ "schema": "cloak-bench/1", "payload_canonical_json": "{}", "payload_sha256": "0", "signature": null });
         assert_eq!(call_err("benchmarks.prepare_submit", json!({ "envelope": dummy_env, "securityProfile": "privateCloud", "offlineSessionEnforced": false }))["code"], "blocked_by_local_only_profile");
+        // Inspect curated status rejects missing, partial, or tampered files (never falsely claims SHA-256 verified).
+        let missing = call_ok("models.inspect_curated_status", json!({
+            "modelsDir": dir.path(),
+            "modelId": "nvidia-nemotron-3.5-decision-8b-nvfp4",
+            "verifySha256": true
+        }));
+        assert_eq!((&missing["installed"], &missing["verified"], &missing["mismatch"]), (&json!(false), &json!(false), &json!(false)));
+        let fake_dir = dir.path().join("nvidia-nemotron-3.5-decision-8b-nvfp4");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        std::fs::write(fake_dir.join("model.safetensors"), b"").unwrap();
+        std::fs::write(fake_dir.join("config.json"), b"{}").unwrap();
+        let partial = call_ok("models.inspect_curated_status", json!({
+            "modelsDir": dir.path(),
+            "modelId": "nvidia-nemotron-3.5-decision-8b-nvfp4",
+            "verifySha256": true
+        }));
+        assert_eq!((&partial["installed"], &partial["verified"]), (&json!(false), &json!(false)));
+        // Switching into LocalOnly (even with offlineSessionEnforced=false) revokes active download tasks immediately,
+        // and models.inspect_curated_status must immediately report activeTask == null (no resurrection race).
+        call_ok("models.sync_policy", json!({ "securityProfile": "privateCloud", "offlineSessionEnforced": false }));
+        let started_cancel = call_ok("models.download_start", json!({
+            "modelsDir": dir.path(),
+            "modelId": "smollm2-360m-instruct",
+            "baseUrl": "http://127.0.0.1:1",
+            "securityProfile": "privateCloud",
+            "offlineSessionEnforced": false
+        }));
+        let tid_cancel = started_cancel["taskId"].as_str().unwrap().to_string();
+        assert_eq!(call_ok("models.download_cancel", json!({ "taskId": tid_cancel }))["cancelled"], json!(true));
+        let after_cancel = call_ok("models.inspect_curated_status", json!({
+            "modelsDir": dir.path(),
+            "modelId": "smollm2-360m-instruct",
+            "verifySha256": false
+        }));
+        assert!(after_cancel["activeTask"].is_null(), "cancelled task must not resurrect via inspect_curated_status");
+        let started = call_ok("models.download_start", json!({
+            "modelsDir": dir.path(),
+            "modelId": "smollm2-360m-instruct",
+            "baseUrl": "http://127.0.0.1:1",
+            "securityProfile": "privateCloud",
+            "offlineSessionEnforced": false
+        }));
+        let tid = started["taskId"].as_str().unwrap().to_string();
+        let synced_local = call_ok("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": false }));
+        assert!(synced_local["revokedTasks"].as_u64().unwrap() >= 1);
+        let after_policy = call_ok("models.inspect_curated_status", json!({
+            "modelsDir": dir.path(),
+            "modelId": "smollm2-360m-instruct",
+            "verifySha256": false
+        }));
+        assert!(after_policy["activeTask"].is_null(), "policy-revoked task must not resurrect via inspect_curated_status");
+        let _ = call("models.download_cancel", json!({ "taskId": tid }));
         // Restore online LocalOnly policy for any subsequent tests in the same process.
         let _ = call("models.sync_policy", json!({ "securityProfile": "localOnly", "offlineSessionEnforced": false }));
     }

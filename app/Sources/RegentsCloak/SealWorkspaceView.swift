@@ -68,7 +68,12 @@ struct SealWorkspaceView: View {
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Label("SEAL Private Pool", systemImage: "seal.fill").font(.headline)
-                        ShieldedWalletPill(words: "Sepolia Testnet Preview", color: .orange, flexible: true)
+                        TMFlowLayout(spacing: 6, lineSpacing: 4) {
+                            ShieldedWalletPill(words: "Sepolia Testnet Preview", color: .orange, flexible: true)
+                            if effBackup.needsExport {
+                                ShieldedWalletPill(words: "Backup Required", color: .red, flexible: true)
+                            }
+                        }
                     }
                 }
                 Text(
@@ -80,10 +85,15 @@ struct SealWorkspaceView: View {
                 .help(session.registry?.securityDisclosure ?? "")
 
                 if case .needsTor = effPosture {
-                    HStack {
-                        Label(effPosture.label, systemImage: "network.slash").font(.caption).foregroundStyle(.orange)
-                        Spacer()
-                        Button("Turn On Tor") { session.enableTorAndStart() }.controlSize(.small)
+                    AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
+                        Label(effPosture.label, systemImage: "network.slash")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        Button("Turn On Tor") { session.enableTorAndStart() }
+                            .controlSize(.small)
+                            .fixedSize()
                     }
                 } else if !effPosture.isAllowed {
                     Label(effPosture.label, systemImage: "hand.raised.fill")
@@ -115,19 +125,28 @@ struct SealWorkspaceView: View {
 
     private var balancesAndDepositSection: some View {
         Section("Private Balances & Aave Earn") {
-            HStack {
+            AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8, trailingWrap: .flow) {
                 if let snap = effBalances {
-                    Text("Synced Sepolia block \(snap.block)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    Text("Synced Sepolia block \(snap.block)")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("No private Sepolia balance synced yet.").font(.caption).foregroundStyle(.secondary)
+                    Text("No private Sepolia balance synced yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+            } trailing: {
                 Button("Import Payment…") { Task { await session.importPaymentFile() } }
                     .controlSize(.small)
                     .disabled(!canRunLive)
+                    .fixedSize()
                 Button("Sync Balances") { Task { await session.refreshBalances() } }
                     .controlSize(.small)
                     .disabled(!canRunLive)
+                    .fixedSize()
             }
             if let own = session.ownPaymentAddress {
                 HStack {
@@ -154,24 +173,19 @@ struct SealWorkspaceView: View {
                     }
                 }
             }
-            HStack(spacing: 8) {
-                Picker("Asset", selection: $session.depositPositionSpec) {
-                    ForEach(session.registry?.positions ?? []) { pos in
-                        Text("\(pos.symbol) (\(pos.isAaveEarn ? "Aave Earn" : "Private Cash"))").tag(pos.cliSpec)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    depositAssetPicker
+                    depositAmountField
+                    previewDepositButton
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    depositAssetPicker
+                    HStack(spacing: 8) {
+                        depositAmountField
+                        previewDepositButton
                     }
                 }
-                .frame(minWidth: 0)
-                TextField(
-                    "Amount in \(session.selectedDepositPosition?.symbol ?? "tokens") (e.g. 1.5)",
-                    text: $session.depositAmountInput
-                )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(minWidth: 110)
-                Button("Preview Deposit") {
-                    if canRunLive { Task { await session.runDeposit(execute: false) } } else { session.prepareDepositBridge() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(session.registry == nil || session.isBusy)
             }
             atomicUnitCaption(humanInput: session.depositAmountInput, position: session.selectedDepositPosition)
             if let quote = session.pendingDepositQuote?.review {
@@ -215,22 +229,19 @@ struct SealWorkspaceView: View {
             } else if let addrErr = session.sendAddressError {
                 Label(addrErr, systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 8) {
-                Picker("From", selection: $session.sendPositionSpec) {
-                    ForEach(session.registry?.positions ?? []) { pos in
-                        Text("\(pos.symbol) (\(pos.isAaveEarn ? "Aave" : "Cash"))").tag(pos.cliSpec)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    sendAssetPicker.frame(maxWidth: 150)
+                    sendAmountField
+                    sendPrivatelyButton
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    sendAssetPicker
+                    HStack(spacing: 8) {
+                        sendAmountField
+                        sendPrivatelyButton
                     }
                 }
-                .labelsHidden()
-                .frame(maxWidth: 150)
-                TextField(
-                    "Amount in \(session.selectedSendPosition?.symbol ?? "tokens") (e.g. 1.5)",
-                    text: $session.sendAmountInput
-                )
-                    .textFieldStyle(.roundedBorder)
-                Button("Send Privately") { Task { await session.planPrivateSend(execute: true) } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canRunLive)
             }
             atomicUnitCaption(humanInput: session.sendAmountInput, position: session.selectedSendPosition)
             Text(session.sendKind.disclosure).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -250,7 +261,7 @@ struct SealWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Save these 24 recovery words now (shown once)", systemImage: "key.fill").font(.caption.weight(.semibold)).foregroundStyle(.orange)
                     Text(words).font(.caption.monospaced()).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                    HStack {
+                    TMFlowLayout(spacing: 8, lineSpacing: 6) {
                         Button("Copy 24 Words") {
                             ConcealedClipboard.copy(words)
                             session.statusMessage = "Copied 24 recovery words locally (auto-clears in 60s)."
@@ -260,7 +271,7 @@ struct SealWorkspaceView: View {
                     }
                 }
             }
-            HStack(spacing: 8) {
+            TMFlowLayout(spacing: 8, lineSpacing: 6) {
                 Button("Export Backup") { Task { await session.exportEncryptedBackup() } }
                     .buttonStyle(.bordered)
                     .disabled(session.isBusy || !hasVerifiedBinary || session.signerAddress == nil)
@@ -341,7 +352,7 @@ struct SealWorkspaceView: View {
                     .foregroundStyle(session.rfqPreview.isAdapterPinned ? Color.secondary : .red)
                 }
                 Text(SealRfqQuoteSummary.makerVisibilityNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     Button("New RFQ Precommitment") { Task { await session.createRfqPrecommitment() } }
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive)
@@ -372,7 +383,7 @@ struct SealWorkspaceView: View {
                             .disabled(session.isBusy)
                     }
                 }
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     Button("New SEAL Account") { Task { await session.createSealAccount() } }
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive)
@@ -389,10 +400,9 @@ struct SealWorkspaceView: View {
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive || session.importWordsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                Picker("Payment recovery", selection: $session.sendKind) {
+                AdaptiveSegmentedPicker(title: "Payment recovery", selection: $session.sendKind, labelsHidden: false) {
                     ForEach(SealPaymentKind.allCases) { kind in Text(kind.rawValue).tag(kind) }
                 }
-                .pickerStyle(.segmented)
                 if let mem = effProver {
                     LabeledContent("Prover memory headroom") {
                         let readable = ByteCountFormatter.string(fromByteCount: Int64(mem.availableHeadroomBytes), countStyle: .memory)
@@ -415,6 +425,56 @@ struct SealWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private var depositAssetPicker: some View {
+        Picker("Asset", selection: $session.depositPositionSpec) {
+            ForEach(session.registry?.positions ?? []) { pos in
+                Text("\(pos.symbol) (\(pos.isAaveEarn ? "Aave Earn" : "Private Cash"))").tag(pos.cliSpec)
+            }
+        }
+        .frame(minWidth: 0)
+    }
+
+    private var depositAmountField: some View {
+        let placeholder = "Amount in \(session.selectedDepositPosition?.symbol ?? "tokens") (e.g. 1.5)"
+        return TextField(placeholder, text: $session.depositAmountInput, prompt: Text(placeholder))
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 110)
+    }
+
+    private var previewDepositButton: some View {
+        Button("Preview Deposit") {
+            if canRunLive { Task { await session.runDeposit(execute: false) } } else { session.prepareDepositBridge() }
+        }
+        .buttonStyle(.bordered)
+        .disabled(session.registry == nil || session.isBusy)
+        .fixedSize()
+    }
+
+    private var sendAssetPicker: some View {
+        Picker("From", selection: $session.sendPositionSpec) {
+            ForEach(session.registry?.positions ?? []) { pos in
+                Text("\(pos.symbol) (\(pos.isAaveEarn ? "Aave" : "Cash"))").tag(pos.cliSpec)
+            }
+        }
+        .labelsHidden()
+    }
+
+    private var sendAmountField: some View {
+        let placeholder = "Amount in \(session.selectedSendPosition?.symbol ?? "tokens") (e.g. 1.5)"
+        return TextField(placeholder, text: $session.sendAmountInput, prompt: Text(placeholder))
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 110)
+    }
+
+    private var sendPrivatelyButton: some View {
+        Button("Send Privately") { Task { await session.planPrivateSend(execute: true) } }
+            .buttonStyle(.borderedProminent)
+            .disabled(!canRunLive)
+            .fixedSize()
     }
 
     private func copyPublicAddress(_ value: String) {

@@ -218,23 +218,65 @@ extension Chat {
     }
 
     func loadCompatModels(for provider: PayProvider, force: Bool = false) async {
-        guard provider.isCompat, settings.effectiveSecurityProfile.allowsTokenInference else { return }
+        guard provider.isCompat,
+              settings.effectiveSecurityProfile.allowsTokenInference,
+              !settings.offlineSessionEnforced else { return }
         if !force, let cached = compatModels[provider], !cached.isEmpty { return }
         guard !compatLoading.contains(provider) else { return }
-        compatLoading.insert(provider); compatErrors[provider] = nil
+        let initialResidency = PearlResidency(rawValue: settings.pearlResidency) ?? .global
+        let initialCustomURL = settings.pearlCustomBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialKeyFP = provider == .pearl ? PearlStore.currentKeyFingerprint() : ""
+        if provider == .pearl, initialKeyFP.isEmpty { return }
+        compatLoading.insert(provider)
+        compatErrors[provider] = nil
         defer { compatLoading.remove(provider) }
         do {
-            let data = try await AppDelegate.compatDoorHTTP(route: provider.macRoute, suffix: "/models", method: "GET", body: nil)
+            let data = try await AppDelegate.compatDoorHTTP(
+                route: provider.macRoute, suffix: "/models", method: "GET", body: nil
+            )
+            guard settings.effectiveSecurityProfile.allowsTokenInference,
+                  !settings.offlineSessionEnforced else { return }
+            if provider == .pearl {
+                let liveResidency = PearlResidency(rawValue: settings.pearlResidency) ?? .global
+                let liveCustomURL = settings.pearlCustomBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let liveKeyFP = PearlStore.currentKeyFingerprint()
+                guard liveResidency == initialResidency,
+                      liveCustomURL == initialCustomURL,
+                      !liveKeyFP.isEmpty,
+                      liveKeyFP == initialKeyFP else { return }
+            }
             let parsed = Self.parseCompatModels(data)
             CloudModelFreshnessStore.shared.observe(
                 provider: provider.rawValue,
                 items: parsed.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
             )
             compatModels[provider] = parsed
-            if provider != .pearl, settings.compatChatModels[provider.rawValue] == nil, let first = parsed.first {
+            if provider == .pearl {
+                let endpointHost: String = switch initialResidency {
+                case .global: "inference.pearlresearch.ai"
+                case .enterpriseEu: "inference-eu.pearlresearch.ai"
+                case .enterpriseCustom: URL(string: initialCustomURL)?.host() ?? initialCustomURL
+                }
+                PearlStore.commitCatalogSnapshot(
+                    rawModelsData: data,
+                    residency: initialResidency,
+                    endpointOrigin: endpointHost,
+                    customBaseURL: initialCustomURL.isEmpty ? nil : initialCustomURL,
+                    expectedKeyFingerprint: initialKeyFP
+                )
+            } else if settings.compatChatModels[provider.rawValue] == nil, let first = parsed.first {
                 settings.setCompatModel(first.id, for: provider)
             }
         } catch {
+            guard settings.effectiveSecurityProfile.allowsTokenInference,
+                  !settings.offlineSessionEnforced else { return }
+            if provider == .pearl {
+                let liveResidency = PearlResidency(rawValue: settings.pearlResidency) ?? .global
+                let liveCustomURL = settings.pearlCustomBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard liveResidency == initialResidency,
+                      liveCustomURL == initialCustomURL,
+                      PearlStore.currentKeyFingerprint() == initialKeyFP else { return }
+            }
             compatErrors[provider] = error.localizedDescription
         }
     }

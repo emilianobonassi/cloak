@@ -132,14 +132,25 @@ struct RegentsWorkspaceView: View {
                 }
             }
         }
-        .onAppear { if session.catalog.isEmpty { catalog() } }
+        .onAppear {
+            let target = selection.regentsSlug == "today" ? RegentsSession.gallerySlug : selection.regentsSlug
+            if session.slug != target { session.slug = target }
+            if session.catalog.isEmpty { catalog() }
+        }
         .onDisappear(perform: leave)
         .onChange(of: selection.sphere) { if selection.sphere != .regents { leave() } }
+        .onChange(of: selection.regentsSlug) { _, next in
+            let target = next == "today" ? RegentsSession.gallerySlug : next
+            if session.slug != target { session.slug = target }
+        }
         .onChange(of: settings.activeProjectProfileID) { leave(); sheet = nil; prompt = ""; note = Note(); catalogFilter = ""; session = RegentsSession(); catalog() }
         .onChange(of: selection.activeSheet) { previous, _ in
             if case .agents = previous, selection.sphere == .regents, slug == "siwa", session.pages[slug] != nil { load("identities", "") }
         }
-        .onChange(of: slug) { leave() }
+        .onChange(of: slug) {
+            if selection.regentsSlug != slug { selection.regentsSlug = slug }
+            leave()
+        }
         .onChange(of: online) { cancel(); session.pages.removeAll(); session.detail.removeAll(); if sheet != .note { sheet = nil } }
         .onChange(of: torNeeded) { _, needed in if needed { cancel() } }
         .sheet(item: $sheet) { item in

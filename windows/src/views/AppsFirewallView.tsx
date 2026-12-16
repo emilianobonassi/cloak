@@ -42,8 +42,12 @@ const formatPrivacyMode = (raw: string) => { const k = raw.trim().toLowerCase();
 
 const matchedToolFor = (app: ConnectedAppDto, tools: DetectedCodingTool[]) =>
   tools.find((t) => t.linkedAppId === app.id) ?? tools.find((t) => !t.linkedAppId && t.name.toLowerCase() === app.name.toLowerCase()) ?? null;
-const healthLine = (c: DoorConnectionCheck, fwOn: boolean) =>
-  !c.ok ? c.summary : ["Working", `${c.latencyMs}ms`, (c.modelCount ?? 0) > 0 ? plural(c.modelCount!, "model", "models") : null, fwOn ? "Firewall on" : "Firewall off"].filter(Boolean).join(" · ");
+const healthLine = (c: DoorConnectionCheck, fwOn: boolean) => {
+  if (!c.ok) return c.summary;
+  const status = c.summary.startsWith("Reachable") ? "Reachable (key stored in app)" : "Working";
+  const models = (c.modelCount ?? 0) > 0 ? plural(c.modelCount!, "model", "models") : null;
+  return [status, `${c.latencyMs}ms`, models, fwOn ? "Firewall on" : "Firewall off"].filter(Boolean).join(" · ");
+};
 const useSummary = (app: ConnectedAppDto) => !app.requests ? "No requests yet" : `${plural(app.requests, "request", "requests")}${app.lastUsed ? ` · ${formatRelativeTime(app.lastUsed)}` : ""}`;
 
 export function AppsFirewallView({
@@ -154,6 +158,8 @@ export function AppsFirewallView({
   });
   const activeHermesProf = hermes?.profiles.find((p) => p.name === hermesProfile) ?? hermes?.profiles.find((p) => p.isActive) ?? hermes?.profiles[0] ?? null;
   const hermesProtected = Boolean(activeHermesProf?.providerWired);
+  const hermesActiveRouted = Boolean(activeHermesProf?.providerWired && activeHermesProf?.activeModelRouted);
+  const neuralOfflineLocked = Boolean(state.offlineSessionEnforced && !neural?.isInstalledOnDisk);
   const hermesCachedTok = activity.filter((e) => e.appName.toLowerCase().includes("hermes")).reduce((a, e) => a + (e.cachedPromptTokens ?? 0), 0);
   const hermesPromptTok = activity.filter((e) => e.appName.toLowerCase().includes("hermes")).reduce((a, e) => a + (e.promptTokens ?? 0), 0);
   const hermesCacheBadge = hermesCachedTok > 0 ? `Cache ${hermesPromptTok > 0 ? `${Math.min(100, Math.round((hermesCachedTok * 100) / Math.max(hermesPromptTok, hermesCachedTok)))}% · ` : ""}${hermesCachedTok >= 1000 ? `${(hermesCachedTok / 1000).toFixed(1)}k` : hermesCachedTok} tok` : null;
@@ -184,11 +190,12 @@ export function AppsFirewallView({
   const appSpend = (app: ConnectedAppDto, rs: ReturnType<typeof resolveAppRouteStatus>) => rs.blocked ? "Blocked by security profile" : app.localOnly || (rs.route === "local" && !app.allowedAlternatives.some((r) => r !== "local" && routeAllowedInProfile(r, state.securityProfile))) ? "Free ($0)" : rs.route === "near" && !app.spentTodayMicroUsd && !app.reservedTodayMicroUsd ? "NEAR API key · End-to-end encrypted" : spendLine("Today", app.spentTodayMicroUsd, app.dailyLimitMicroUsd ?? (rs.route && billsWallet(rs.route) && state.spendPolicy.enabled ? state.spendPolicy.dailyLimitMicroUsd : null), app.reservedTodayMicroUsd);
   const commitModel = () => { dirtyDraftsRef.current.delete("model"); const m = drafts.model.trim(); if (m !== state.doorModel) void cloakIpc.updateSettings({ doorModel: m }).then(() => { onAnnounce(`Default model: ${m || "Auto"}`); return onRefreshAll(); }); };
   const commitWords = () => { dirtyDraftsRef.current.delete("words"); if (drafts.words !== state.privateWords) { void onUpdateRule({ privateWords: drafts.words }); onAnnounce("Updated Private words"); } };
+  const paranoidLocked = Boolean(state.paranoidModeEnabled);
   const cloudRules = state.securityProfile === "localOnly" ? [] : [
-    { title: "Route cloud providers through Tor", description: "Hides your IP from the cloud provider, but causes slower requests.", checked: fw.tokenTor, disabled: state.securityProfile === "anonCloud", onChange: (tokenTor: boolean) => void onUpdateRule({ tokenTor }) },
+    { title: "Route cloud providers through Tor", description: paranoidLocked ? "Locked on while Paranoid Mode is on." : "Hides your IP from the cloud provider, but causes slower requests.", checked: fw.tokenTor, disabled: paranoidLocked || state.securityProfile === "anonCloud", onChange: (tokenTor: boolean) => void onUpdateRule({ tokenTor }) },
     { title: "Tor for NEAR AI", description: "Hides your IP from NEAR and Intel attestation servers.", checked: fw.nearTor, onChange: (nearTor: boolean) => void onUpdateRule({ nearTor }) },
     { title: "Require NEAR response signature", description: "Blocks NEAR replies that arrive unsigned. Replies with a bad signature are always blocked.", checked: fw.nearRequireSignature, onChange: (nearRequireSignature: boolean) => void onUpdateRule({ nearRequireSignature }) },
-    { title: "Cover traffic", description: state.securityProfile === "anonCloud" ? "Locked ON under zkAPI only. Fetches random public pages over Tor to blur prompt timing." : "Periodically fetches random public pages over Tor while Cloak runs.", checked: fw.cover, disabled: state.securityProfile === "anonCloud", onChange: (cover: boolean) => void onUpdateRule({ cover }) },
+    { title: "Cover traffic", description: paranoidLocked ? "Locked on while Paranoid Mode is on. Fetches random public pages over Tor to blur prompt timing." : state.securityProfile === "anonCloud" ? "Locked ON under zkAPI only. Fetches random public pages over Tor to blur prompt timing." : "Periodically fetches random public pages over Tor while Cloak runs.", checked: fw.cover, disabled: paranoidLocked || state.securityProfile === "anonCloud", onChange: (cover: boolean) => void onUpdateRule({ cover }) },
   ];
   const neuralPill: ["amber" | "green" | "red" | "neutral", string] = neuralAct.busy || neural?.status.state === "downloading" ? ["amber", "Downloading…"] : neural?.status.state === "loading" ? ["amber", "Loading…"] : neural?.status.state === "ready" ? [state.neuralPii ? "green" : "neutral", state.neuralPii ? "On · Ready" : "Installed · Off"] : neural?.status.state === "installed" ? ["neutral", "Installed · Off"] : neural?.status.state === "failed" ? ["red", "Failed"] : ["neutral", "Not downloaded"];
 
@@ -257,7 +264,26 @@ export function AppsFirewallView({
                       <div className="pl-[38px] space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] tabular-nums">
                           {effPaused ? (<><PauseCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" /><span className="text-sec">{state.doorPaused && !app.paused ? "All Connected Apps paused · requests blocked" : "Paused · requests blocked"}</span></>)
-                            : health ? (<>{health.ok ? <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" /> : <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />}<span className={health.ok ? "text-sec" : "text-warn"}>{healthLine(health, firewallOn)}</span></>)
+                            : health ? (
+                              <>
+                                {health.ok ? (
+                                  <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-ok" />
+                                ) : (
+                                  <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />
+                                )}
+                                <span className={health.ok ? "text-sec" : "text-warn"}>{healthLine(health, firewallOn)}</span>
+                                {!health.ok && health.statusCode === 401 && tool && (
+                                  <button
+                                    type="button"
+                                    disabled={disconnecting}
+                                    onClick={() => runTool(tool, true)}
+                                    className="cloak-btn-secondary py-0 px-2 text-[11px]"
+                                  >
+                                    {disconnecting ? "Reconnecting…" : "Reconnect"}
+                                  </button>
+                                )}
+                              </>
+                            )
                             : probing ? (<><RefreshCw aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin text-sec" /><span className="text-sec">Checking connection…</span></>)
                             : (<><CircleDashed aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted" /><span className="text-sec">Waiting for Cloak Incognito</span></>)}
                           {!effPaused && openPort !== null && <button type="button" disabled={probing} aria-label={`Re-test ${app.name}`} title="Re-check connection and Firewall without spending anything." onClick={() => void probeTarget(app.id, app.id, toolWired && tool ? tool.id : null)} className="inline-flex h-5 w-5 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink cursor-pointer disabled:opacity-45"><RefreshCw aria-hidden="true" className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} /></button>}
@@ -338,9 +364,59 @@ export function AppsFirewallView({
             </div>
           </SectionCard>
 
-          <SectionCard headingId="card-hermes-heading" title="Hermes Agent 1.0" className="p-5 space-y-3.5" actions={hermesProtected ? <StatusPill tone="green">{miscOp.isBusy("hermes") ? "Updating…" : "Protected"}</StatusPill> : <span className="text-[11.5px] text-muted">{miscOp.isBusy("hermes") ? "Updating…" : hermes?.detected ? "Detected" : "Not installed"}</span>}>
-            <ToggleRow title={hermesProtected ? "Privacy On" : "Turn on privacy for Hermes"} description={`${hermes?.hasDesktopApp && hermes?.hasCli ? "Desktop + CLI detected" : hermes?.hasDesktopApp ? "Hermes Desktop detected" : hermes?.hasCli ? "Hermes CLI detected" : "Works with Hermes Desktop 1.0 & CLI (~/.hermes/config.yaml)"} · Profile: ${activeHermesProf?.name ?? hermesProfile} · Reversible backup`} checked={hermesProtected} disabled={miscOp.isBusy("hermes")} onChange={(next) => applyHermesPrivacy(next)} />
-            {hermesProtected && <p className="text-[11.5px] text-muted">{["Protected", hermesCacheBadge ?? "Prompt cache preserved", activeHermesProf?.contextMcpWired ? "Local Context on" : null, activeHermesProf?.localAuxEnabled ? "Local background tasks ($0)" : null, state.localSyncHermesMemory ? "Memory sync on" : null, (hermesRemote?.activeLeases.length ?? 0) > 0 ? `Remote bridge (${hermesRemote!.activeLeases.length})` : null].filter(Boolean).join(" · ")}</p>}
+          <SectionCard
+            headingId="card-hermes-heading"
+            title="Hermes Agent 1.0"
+            className="p-5 space-y-3.5"
+            actions={
+              hermesActiveRouted && !state.doorPaused ? (
+                <StatusPill tone="green">{miscOp.isBusy("hermes") ? "Updating…" : "Protected"}</StatusPill>
+              ) : hermesProtected ? (
+                <StatusPill tone="amber">
+                  {miscOp.isBusy("hermes") ? "Updating…" : state.doorPaused ? "Paused" : "Model not routed"}
+                </StatusPill>
+              ) : (
+                <span className="text-[11.5px] text-muted">
+                  {miscOp.isBusy("hermes") ? "Updating…" : hermes?.detected ? "Detected" : "Not installed"}
+                </span>
+              )
+            }
+          >
+            <ToggleRow
+              title={
+                hermesActiveRouted
+                  ? "Privacy On"
+                  : hermesProtected
+                    ? "Provider wired (active model not routed)"
+                    : "Turn on privacy for Hermes"
+              }
+              description={`${
+                hermes?.hasDesktopApp && hermes?.hasCli
+                  ? "Desktop + CLI detected"
+                  : hermes?.hasDesktopApp
+                    ? "Hermes Desktop detected"
+                    : hermes?.hasCli
+                      ? "Hermes CLI detected"
+                      : "Works with Hermes Desktop 1.0 & CLI (~/.hermes/config.yaml)"
+              } · Profile: ${activeHermesProf?.name ?? hermesProfile} · Reversible backup`}
+              checked={hermesProtected}
+              disabled={miscOp.isBusy("hermes")}
+              onChange={(next) => applyHermesPrivacy(next)}
+            />
+            {hermesProtected && (
+              <p className="text-[11.5px] text-muted">
+                {[
+                  hermesActiveRouted ? (state.doorPaused ? "Apps paused" : "Protected") : "Active model outside Cloak",
+                  hermesCacheBadge ?? "Prompt cache preserved",
+                  activeHermesProf?.contextMcpWired ? "Local Context on" : null,
+                  activeHermesProf?.localAuxEnabled ? "Local background tasks ($0)" : null,
+                  state.localSyncHermesMemory ? "Memory sync on" : null,
+                  (hermesRemote?.activeLeases.length ?? 0) > 0 ? `Remote bridge (${hermesRemote!.activeLeases.length})` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
             {hermesMsg && <p className="text-[12px] text-sec">{hermesMsg}</p>}
             {miscOp.error && !miscOp.busy && <p role="alert" className="text-[12px] text-err">{miscOp.error}</p>}
             <Disclosure title="Options & Cloud Audit" open={disc.hermes} onToggle={() => toggleDisc("hermes")}>
@@ -498,11 +574,43 @@ export function AppsFirewallView({
                 <ToggleRow bordered title="Rewrite & rehydrate personal details" description="Outbound Rewrite replaces emails, wallet addresses, ENS names, user paths, IPs, and your Private words with placeholders ([PATH_1], [PERSON_1]); Inbound Rehydration restores them locally in replies (never in tool-call arguments)." checked={fw.maskEntities} onChange={(maskEntities) => void onUpdateRule({ maskEntities })} />
                 {fw.maskEntities && (
                   <div className="border-t border-hairline pt-3 space-y-2.5">
-                    <ToggleRow title="Local personal-details detector" description={<span title={`On-device neural NER transformer (NewmeanPII${neural?.modelVersion ? ` v${neural.modelVersion}` : ""}${neural?.buildInfo ? ` · ${neural.buildInfo}` : ""}, Apache-2.0).`}>Runs a small local model ({neural?.formattedSize ?? "12.1 MB"}) on this device to mask people, companies, phone numbers, street addresses, IDs, financial accounts, and dates of birth. Downloaded only when you choose.</span>} checked={Boolean(state.neuralPii)} disabled={neuralAct.busy} onChange={toggleNeural} />
+                    <ToggleRow
+                      title="Local personal-details detector"
+                      description={
+                        <span
+                          title={`On-device neural NER transformer (NewmeanPII${
+                            neural?.modelVersion ? ` v${neural.modelVersion}` : ""
+                          }${neural?.buildInfo ? ` · ${neural.buildInfo}` : ""}, Apache-2.0).`}
+                        >
+                          {neuralOfflineLocked
+                            ? "Unavailable while Offline Session is active — download the 12.1 MB model when online first."
+                            : `Runs a small local model (${neural?.formattedSize ?? "12.1 MB"}) on this device to mask `
+                              + "people, companies, phone numbers, street addresses, IDs, financial accounts, and dates of birth. "
+                              + "Downloaded only when you choose."}
+                        </span>
+                      }
+                      checked={Boolean(state.neuralPii)}
+                      disabled={neuralAct.busy || (neuralOfflineLocked && !state.neuralPii)}
+                      onChange={toggleNeural}
+                    />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2" title={neural?.buildInfo ? `NewmeanPII v${neural.modelVersion} · ${neural.buildInfo}` : undefined}>{neuralPill[0] !== "neutral" ? <StatusPill tone={neuralPill[0]}>{neuralPill[1]}</StatusPill> : <span className="text-[11.5px] text-muted">{neuralPill[1]}</span>}</div>
                       <div className="flex flex-wrap items-center gap-2">
-                        {(!neural || neural.status.state === "notDownloaded" || neural.status.state === "failed") && <button type="button" disabled={neuralAct.busy} onClick={() => runNeuralModel(cloakIpc.downloadNeuralPiiModel, "Smart masking model downloaded and loaded")} className="cloak-btn-secondary">{neural?.status.state === "failed" ? "Try Again" : `Download ${neural?.formattedSize ?? "12.1 MB"}`}</button>}
+                        {(!neural || neural.status.state === "notDownloaded" || neural.status.state === "failed") && (
+                          <button
+                            type="button"
+                            disabled={neuralAct.busy || state.offlineSessionEnforced}
+                            title={state.offlineSessionEnforced ? "End Offline Session to download the model." : undefined}
+                            onClick={() =>
+                              runNeuralModel(cloakIpc.downloadNeuralPiiModel, "Smart masking model downloaded and loaded")
+                            }
+                            className="cloak-btn-secondary"
+                          >
+                            {neural?.status.state === "failed"
+                              ? "Try Again"
+                              : `Download ${neural?.formattedSize ?? "12.1 MB"}`}
+                          </button>
+                        )}
                         {neural?.isInstalledOnDisk && <button type="button" disabled={neuralAct.busy} onClick={() => runNeuralModel(cloakIpc.removeNeuralPiiModel, "Removed Smart masking model")} className="cloak-btn-secondary">Remove</button>}
                       </div>
                     </div>
@@ -516,7 +624,7 @@ export function AppsFirewallView({
                     )}
                   </div>
                 )}
-                <CtrlRow bordered id="rewrite-mode-select" label="Rewrite wording" desc={state.securityProfile === "anonCloud" ? <span title="Reduces stylometric fingerprints before sending.">Locked ON under zkAPI only. Rephrases prompts locally to hide writing-style details.</span> : "Rephrases prompts locally while preserving code, paths, URLs, and meaning."}><select id="rewrite-mode-select" value={fw.rewriteMode} onChange={(e) => void onUpdateRule({ rewriteMode: e.target.value as FirewallRewriteMode })} className="cloak-input"><option value="review">Review before sending</option><option value="automatic">Automatic</option><option value="off" disabled={state.securityProfile === "anonCloud"}>Off</option></select></CtrlRow>
+                <CtrlRow bordered id="rewrite-mode-select" label="Rewrite wording" desc={paranoidLocked ? "Locked to Review before sending while Paranoid Mode is on. Rewords prompts locally and requires pre-send review." : state.securityProfile === "anonCloud" ? <span title="Reduces stylometric fingerprints before sending.">Locked ON under zkAPI only. Rephrases prompts locally to hide writing-style details.</span> : "Rephrases prompts locally while preserving code, paths, URLs, and meaning."}><select id="rewrite-mode-select" value={fw.rewriteMode} disabled={paranoidLocked} onChange={(e) => void onUpdateRule({ rewriteMode: e.target.value as FirewallRewriteMode })} className="cloak-input"><option value="review">Review before sending</option><option value="automatic" disabled={paranoidLocked}>Automatic</option><option value="off" disabled={paranoidLocked || state.securityProfile === "anonCloud"}>Off</option></select></CtrlRow>
                 {cloudRules.map((r) => <ToggleRow key={r.title} bordered {...r} />)}
                 <ToggleRow bordered title="Clipboard Secret Guard" description="Watches locally for newly copied API keys or private keys (skipping password managers) and offers 1-click Scrub or Clear." checked={fw.clipboardSecretGuard} onChange={(clipboardSecretGuard) => void onUpdateRule({ clipboardSecretGuard })} />
                 <CtrlRow bordered label="Restore names in replies" desc="Restores recognized placeholders in replies you see. Secret values and tool-call arguments are never restored."><span className="text-[11.5px] text-muted">{fw.maskEntities ? "On" : "Off"}</span></CtrlRow>

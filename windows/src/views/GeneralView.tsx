@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, Command, Info, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Command, Info, Lock, ShieldAlert, ShieldCheck, Slash, SlidersHorizontal, Trash2, X } from "lucide-react";
 import WindowsUpdates from "../components/WindowsUpdates";
 import { CoverLog, SessionLog, StartedCommands } from "../components/DiagnosticsLogs";
 import { Feedback } from "../components/Feedback";
@@ -102,7 +102,7 @@ const DaemonStatusRow = ({ label, state, text, start, stop, blocked, busy, hideT
 
 export function GeneralView({
   state, phase3Status, requestedTab, saveChatHistory, historyBusy, onStateUpdated, onPhase3StatusUpdated,
-  onUpdateSettings, onUpdateRule, onChangeSaveChatHistory, onSelectProfile, onSelectPreset, onOpenAppsFirewall,
+  onUpdateSettings, onUpdateRule, onChangeSaveChatHistory, onSelectProfile, onToggleParanoidMode, onOpenLocalModels, onSelectPreset, onOpenAppsFirewall,
   onOpenQuickBar, onPreviewTripwire, onOpenTour, onRestoreDefaults, onOpenFunds, onOpenPrivateFunds, onAnnounce, checkUpdates, onUpdatesChecked,
   trustProofsRequestSeq = 0, phonePairRequestSeq = 0,
 }: {
@@ -110,14 +110,24 @@ export function GeneralView({
   saveChatHistory: boolean; historyBusy: boolean; onStateUpdated: (next: AppStateSnapshot) => void; onPhase3StatusUpdated: (next: Phase3RuntimeStatusDto) => void;
   onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>; onUpdateRule: (patch: FirewallRulePatch) => Promise<void>;
   onChangeSaveChatHistory: (v: boolean) => void; onSelectProfile: (profile: SecurityProfile) => Promise<void>;
+  onToggleParanoidMode?: (enabled: boolean) => Promise<void>; onOpenLocalModels?: () => void;
   onSelectPreset: (preset: FirewallPreset) => Promise<void>; onOpenAppsFirewall: () => void; onOpenQuickBar: () => Promise<void>;
   onPreviewTripwire: () => Promise<void>; onOpenTour: () => void; onRestoreDefaults: () => Promise<void>; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void; onAnnounce: (msg: string) => void;
   checkUpdates: boolean; onUpdatesChecked: () => void; trustProofsRequestSeq?: number; phonePairRequestSeq?: number;
 }) {
   const [tab, setTab] = useState<SettingsTab>(requestedTab?.tab ?? "preferences"), [modal, setModal] = useState<null | "credits" | "restore" | "trust">(null);
   const [memory, setMemory] = useState<MemoryDto | null>(null), [kvCache, setKvCache] = useState<EncryptedKvCacheStatusDto | null>(null), [portDraft, setPortDraft] = useState(String(state.doorPort));
+  const [paranoidChecks, setParanoidChecks] = useState<{ localReady: boolean; coverState: string } | null>(null);
   const appVersion = useAppVersion("0.11.0");
   const daemonAct = useKeyedAsync(onAnnounce), kvAct = useAsyncAction(async (fn: () => Promise<void>) => fn(), onAnnounce);
+  const paranoidAct = useAsyncAction(async (enabled: boolean) => {
+    if (onToggleParanoidMode) {
+      await onToggleParanoidMode(enabled);
+    } else {
+      onStateUpdated(await cloakIpc.setParanoidMode(enabled));
+      onAnnounce(enabled ? "Paranoid Mode enabled" : "Paranoid Mode disabled");
+    }
+  }, onAnnounce);
   const portAct = useAsyncAction(async () => {
     const t = portDraft.trim(); if (t === String(state.doorPort)) return;
     const port = /^\d+$/.test(t) ? Number(t) : NaN; if (!(port >= 1024 && port <= 65535)) throw new Error("Use a number from 1024 to 65535.");
@@ -147,6 +157,19 @@ export function GeneralView({
   const readMem = useCallback(() => { void cloakIpc.readMemory().then(setMemory, () => {}); }, []);
   useEffect(() => { if (tab === "status") readMem(); else if (tab === "advanced") void cloakIpc.getKvCacheStatus().then(setKvCache, () => {}); }, [tab, readMem]);
   usePolling(tab === "status", 3000, readMem);
+  useEffect(() => {
+    if (!state.paranoidModeEnabled || tab !== "preferences") return;
+    let active = true;
+    void Promise.allSettled([cloakIpc.listGgufCatalog(), cloakIpc.getManagedLlamaStatus(), cloakIpc.getParanoidCoverStatus()]).then(([cat, managed, cover]) => {
+      if (!active) return;
+      const installedAny = cat.status === "fulfilled" && cat.value.models.some((m) => m.installed);
+      const managedRunning = managed.status === "fulfilled" && managed.value.running;
+      const localReady = Boolean(state.localServerUrl) || installedAny || managedRunning;
+      const coverState = cover.status === "fulfilled" && typeof cover.value?.state === "string" ? cover.value.state : "off";
+      setParanoidChecks({ localReady, coverState });
+    });
+    return () => { active = false; };
+  }, [state.paranoidModeEnabled, state.localServerUrl, phase3Status?.torState, tab]);
 
   const closeModal = useCallback(() => setModal(null), []), profileMeta = SECURITY_PROFILE_META[state.securityProfile];
   const activePreset: FirewallPreset | null = state.firewallLevel === "custom" ? null : state.firewallLevel, presetMeta = activePreset ? FIREWALL_PRESET_META[activePreset] : null, fw = state.firewallSnapshot;
@@ -173,13 +196,83 @@ export function GeneralView({
       {tab === "preferences" && (
         <div className="space-y-5">
           <SectionCard id="settings-connections" headingId="rule-1-heading" title="Allowed connections" className="scroll-mt-4 p-5 space-y-4">
-            <SegmentedControl<SecurityProfile> ariaLabel="Allowed connections" value={state.securityProfile} onChange={(next) => void onSelectProfile(next)} options={[{ value: "localOnly", label: "Local PC only" }, { value: "anonCloud", label: "Anonymous Cloud (Tor)" }, { value: "privateCloud", label: "Cloud allowed" }]} />
+            <SegmentedControl<SecurityProfile>
+              ariaLabel="Allowed connections"
+              value={state.securityProfile}
+              onChange={(next) => void onSelectProfile(next)}
+              options={[
+                { value: "localOnly", label: "Local PC only", disabled: Boolean(state.paranoidModeEnabled) },
+                { value: "anonCloud", label: "Anonymous Cloud (Tor)" },
+                { value: "privateCloud", label: "Cloud allowed", disabled: Boolean(state.paranoidModeEnabled) },
+              ]}
+            />
+            {state.paranoidModeEnabled && (
+              <p className="flex items-center gap-1.5 text-[12px] text-sec">
+                <Lock aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-warn" />
+                <span>{state.offlineSessionEnforced ? "Strict Offline Session keeps network access off while Paranoid Mode is armed." : "Locked to Anonymous Cloud (Tor) while Paranoid Mode is on."}</span>
+              </p>
+            )}
             <p className="text-[13px] leading-relaxed text-sec">{profileMeta.summary}</p>
             <SubtlePanel className="grid gap-3 p-3.5 sm:grid-cols-2">
               {([["Allowed", profileMeta.allowed, false], [state.securityProfile === "privateCloud" ? "Guardrails" : "Blocked", profileMeta.blocked, true]] as const).map(([hdr, items, muted]) => (
                 <div key={hdr} className="space-y-2"><p className="text-[11.5px] font-semibold text-sec">{hdr}</p><ul className="space-y-1.5">{items.map((i) => <li key={i} className={`flex items-start gap-2 text-[12.5px] ${muted ? "text-sec" : ""}`}>{!muted ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" /> : state.securityProfile === "privateCloud" ? <Info aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <Slash aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />}<span>{i}</span></li>)}</ul></div>
               ))}
             </SubtlePanel>
+            <div className="border-t border-hairline pt-3.5 space-y-3">
+              <ToggleRow
+                title="Paranoid Mode"
+                checked={Boolean(state.paranoidModeEnabled)}
+                disabled={paranoidAct.busy}
+                onChange={(next) => void paranoidAct.run(next)}
+                description={`One-click high-security posture. Locks Anonymous Cloud (Tor), Cover Traffic, and mandatory Prompt Rewriting on. Keeps your files on this ${deviceNoun(state.platform)} and sends only one reviewed abstract question when needed.`}
+              />
+              {state.paranoidModeEnabled && (
+                <SubtlePanel className="p-3.5 space-y-2.5 text-[12px]">
+                  <p className="font-semibold text-sec">Automatic prerequisite checks</p>
+                  <div className="divide-y divide-hairline">
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {paranoidChecks?.localReady ? <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-warn" />}
+                        Local AI model
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className={paranoidChecks?.localReady ? "text-ok" : "text-warn"}>{paranoidChecks === null ? "Checking…" : paranoidChecks.localReady ? "Ready" : "Setup needed"}</span>
+                        {paranoidChecks && !paranoidChecks.localReady && onOpenLocalModels && (
+                          <button type="button" onClick={onOpenLocalModels} className="cloak-btn-secondary text-[11.5px]">Local Models…</button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {phase3Status?.torState === "running" ? <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-warn" />}
+                        Tor
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className={phase3Status?.torState === "running" ? "text-ok" : "text-warn"}>{torText}</span>
+                        {phase3Status?.torState !== "running" && !state.offlineSessionEnforced && (
+                          <button type="button" disabled={daemonAct.isBusy("tor")} onClick={() => toggleDaemon("tor")} className="cloak-btn-secondary text-[11.5px]">{daemonAct.isBusy("tor") ? "Starting…" : "Start Tor"}</button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        {paranoidChecks?.coverState === "active" ? <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-ok" /> : <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-warn" />}
+                        Cover traffic
+                      </span>
+                      <span className={paranoidChecks?.coverState === "active" ? "text-ok" : "text-sec"}>{paranoidChecks?.coverState === "active" ? "Active" : phase3Status?.torState === "running" ? (paranoidChecks?.coverState ?? "Starting…") : "Waiting for Tor"}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-warn" />
+                        zkAPI / Anon route
+                      </span>
+                      <span className="text-warn">macOS only — no weaker substitute</span>
+                    </div>
+                  </div>
+                  <p className="text-[11.5px] text-muted">zkAPI Sealed VM is currently available only on macOS. Cloak will not substitute an account-linked API on {platformLabel(state.platform)}, and never downloads models automatically. Turning Paranoid Mode off restores your previous settings.</p>
+                </SubtlePanel>
+              )}
+            </div>
           </SectionCard>
 
           <SectionCard headingId="general-tor-heading" title="Tor" subtitle={state.securityProfile === "localOnly" ? "Turn on Anonymous Cloud (Tor) or Cloud allowed above to use Tor." : "Tor and the local rewriter start automatically when you send a Tor chat."} className="p-5">
@@ -240,7 +333,7 @@ export function GeneralView({
 
       {tab === "advanced" && (
         <div className="space-y-5">
-          <SectionCard headingId="adv-cover-heading" title="Cover Traffic" className="p-5 space-y-3"><ToggleRow title="Cover traffic" checked={fw.cover} disabled={state.securityProfile !== "privateCloud"} onChange={(cover) => void onUpdateRule({ cover })} description={state.securityProfile === "anonCloud" ? "Always on under Anonymous Cloud (Tor). Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "localOnly" ? "Off under Local PC only." : "Periodically fetches random public web pages over isolated Tor circuits to blur when your real prompts leave this PC."} /></SectionCard>
+          <SectionCard headingId="adv-cover-heading" title="Cover Traffic" className="p-5 space-y-3"><ToggleRow title="Cover traffic" checked={fw.cover} disabled={Boolean(state.paranoidModeEnabled) || state.securityProfile !== "privateCloud"} onChange={(cover) => void onUpdateRule({ cover })} description={state.paranoidModeEnabled ? "Locked on while Paranoid Mode is on. Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "anonCloud" ? "Always on under Anonymous Cloud (Tor). Periodically fetches random public web pages over Tor to blur prompt timing." : state.securityProfile === "localOnly" ? "Off under Local PC only." : "Periodically fetches random public web pages over isolated Tor circuits to blur when your real prompts leave this PC."} /></SectionCard>
           <CoverLog onAnnounce={onAnnounce} />
           <SectionCard headingId="adv-models-heading" title="Models & Caching" className="p-5 space-y-3.5">
             <SettingRow label="Free memory" desc="Unloads the local model after idle time to free RAM."><div className="w-[300px] max-w-full"><SegmentedControl<FreeMemory> ariaLabel="Free memory" value={state.freeMemory} onChange={(next) => void onUpdateSettings({ freeMemory: next })} options={FREE_MEMORY_OPTS} /></div></SettingRow>

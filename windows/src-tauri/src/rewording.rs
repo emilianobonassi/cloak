@@ -147,8 +147,7 @@ impl CloakRuntime {
 tauri_rt_cmd!(pub get_rewording_model() -> RewordingModelDto, |rt| rt.rewording_model_dto());
 #[tauri::command]
 pub async fn download_rewording_model(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<RewordingModelDto, AppError> {
-    let cfg = runtime.door_state.config();
-    cloak_core::check_provisioning_allowed(cfg.security_profile(), cfg.offline_session_enforced, "Rewriting model download").map_err(AppError::SecurityProfileBlocked)?;
+    crate::ensure_provisioning_allowed(&runtime, "Rewriting model download")?;
     if let Some(blocked) = runtime.rewording_model_dto()?.blocked { return Err(AppError::Model(blocked)); }
     let pin = rewording_model().map_err(logged("reword", AppError::Model))?;
     let models_dir = default_models_dir(&runtime.data_dir);

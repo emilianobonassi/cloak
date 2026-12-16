@@ -500,25 +500,12 @@ public struct DarkbloomHardware: Decodable, Equatable, Sendable {
             public var cores: Int
             public var name: String
             public var kind: String
-
-            public init(level: Int, name: String, kind: String, cores: Int) {
-                self.level = level
-                self.name = name
-                self.kind = kind
-                self.cores = cores
-            }
         }
 
         public struct CPUCluster: Decodable, Equatable, Sendable, Identifiable {
             public var id: Int
             public var kind: String
             public var cpus: [Int]
-
-            public init(id: Int, kind: String, cpus: [Int]) {
-                self.id = id
-                self.kind = kind
-                self.cpus = cpus
-            }
         }
 
         public struct CPU: Decodable, Equatable, Sendable {

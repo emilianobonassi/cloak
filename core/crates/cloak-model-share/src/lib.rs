@@ -4,13 +4,16 @@
 pub mod bencode;
 pub mod contracts;
 pub mod coordinator;
+pub mod fastfetch;
 #[cfg(target_os = "linux")]
 pub mod linux_confine;
+pub mod mcp;
 pub mod openface;
 pub mod orgs;
 pub mod pirateface;
 pub mod runtime;
 pub mod sandbox;
+pub mod serverless;
 pub mod snapshot;
 pub mod storage_interop;
 pub mod transport;

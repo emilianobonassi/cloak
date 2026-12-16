@@ -390,11 +390,17 @@ impl EncryptedCredentialStore {
             .iter()
             .map(|w| VaultEntry::new(w.kind, w.address.clone(), w.private_key_hex.clone()))
             .collect();
-        if let Some(dir) = self.path.parent()
-            && let Ok(Some(tm)) = crate::taskmarket::TaskmarketController::export_wallet_entry_in(dir)
-            && !entries.iter().any(|e| e.kind == WalletKind::Taskmarket && e.address.eq_ignore_ascii_case(&tm.address))
-        {
-            entries.push(tm);
+        if let Some(dir) = self.path.parent() {
+            if let Ok(Some(tm)) = crate::taskmarket::TaskmarketController::export_wallet_entry_in(dir)
+                && !entries.iter().any(|e| e.kind == WalletKind::Taskmarket && e.address.eq_ignore_ascii_case(&tm.address))
+            {
+                entries.push(tm);
+            }
+            if let Ok(Some(imd)) = crate::imd::wallet::ImdWalletCustody::export_wallet_entry_in(dir)
+                && !entries.iter().any(|e| e.kind == WalletKind::Imd && e.address.eq_ignore_ascii_case(&imd.address))
+            {
+                entries.push(imd);
+            }
         }
         if let Some(dir) = self.path.parent()
             && let Ok(Some(poidh)) = crate::poidh::export_poidh_wallet_entry(dir)
@@ -445,6 +451,9 @@ impl EncryptedCredentialStore {
             }
             if entry.kind == WalletKind::Poidh && let Some(dir) = self.path.parent() {
                 let _ = crate::poidh::import_poidh_wallet_entry(dir, entry);
+            }
+            if entry.kind == WalletKind::Imd && let Some(dir) = self.path.parent() {
+                let _ = crate::imd::wallet::ImdWalletCustody::import_wallet_entry_in(dir, entry);
             }
             if !existing.insert((entry.kind, entry.address.to_lowercase())) {
                 skipped_duplicates += 1;
@@ -512,6 +521,174 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     hasher.finalize(&mut out);
     out
+}
+
+/// Computes Keccak-256 over concatenated 32-byte ABI/EIP-712 words.
+pub(crate) fn keccak_words(words: &[[u8; 32]]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(words.len() * 32);
+    for word in words {
+        buf.extend_from_slice(word);
+    }
+    keccak256(&buf)
+}
+
+/// Signs a 32-byte prehashed digest with secp256k1 and returns Ethereum `(r || s || v)` (`v ∈ {27, 28}`).
+pub(crate) fn sign_secp256k1_digest_65(
+    signing_key: &SigningKey,
+    digest: &[u8; 32],
+) -> Result<[u8; 65], String> {
+    let (sig, rec) = signing_key
+        .sign_prehash_recoverable(digest)
+        .map_err(|e| e.to_string())?;
+    let mut out = [0u8; 65];
+    out[..64].copy_from_slice(&sig.to_bytes());
+    out[64] = rec.to_byte() + 27;
+    Ok(out)
+}
+
+/// Validates a 32-byte secp256k1 hex key and derives its normalized lowercase 64-hex + EIP-55 address.
+pub(crate) fn normalize_secp256k1_key_hex(
+    raw_hex: &str,
+) -> Result<(WalletSigningKey, String), String> {
+    let trimmed = raw_hex.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected 32-byte hex private key".into());
+    }
+    let clean = zeroize::Zeroizing::new(body.to_ascii_lowercase());
+    let decoded = zeroize::Zeroizing::new(hex::decode(clean.as_str()).map_err(|e| e.to_string())?);
+    let sk = SigningKey::from_slice(decoded.as_slice()).map_err(|e| e.to_string())?;
+    Ok((clean, derive_eip55_address(&sk)))
+}
+
+#[derive(Debug)]
+pub(crate) enum SealedWalletError {
+    AlreadyExists,
+    DifferentWalletExists,
+    Corrupted(String),
+    InvalidKey(String),
+    Storage(String),
+}
+
+/// Shared symlink-safe, `O_NOFOLLOW` sealed EVM wallet custody enforcing `NoOverwriteExistingSealedWallet`.
+pub(crate) struct SealedEvmWalletSpec<'a> {
+    pub seal_path: &'a Path,
+    pub store: &'a SecretStore,
+    pub aad: &'a [u8],
+    pub max_bytes: u64,
+}
+
+impl SealedEvmWalletSpec<'_> {
+    /// Reads and unseals `wallet.seal` if present, opportunistically migrating `LocalKeyFile` to OS keyring.
+    /// Returns `Ok(Some((clean_hex, eip55_address, migrated_to_os)))`.
+    pub(crate) fn unseal(
+        &self,
+        remove_legacy_key_on_migrate: bool,
+    ) -> Result<Option<(WalletSigningKey, String, bool)>, SealedWalletError> {
+        let Some(ct) = storage::read_bounded_regular_file_if_present(
+            self.seal_path,
+            self.max_bytes,
+            "sealed wallet",
+        )
+        .map_err(|e| SealedWalletError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let pt = zeroize::Zeroizing::new(
+            self.store
+                .unprotect(&ct, self.aad)
+                .map_err(|e| SealedWalletError::Corrupted(e.to_string()))?,
+        );
+        let text = zeroize::Zeroizing::new(
+            String::from_utf8(pt.to_vec())
+                .map_err(|e| SealedWalletError::Corrupted(e.to_string()))?,
+        );
+        let (clean, addr) = normalize_secp256k1_key_hex(&text)
+            .map_err(SealedWalletError::Corrupted)?;
+        let mut migrated = false;
+        if SecretStore::envelope_backing(&ct) == Some(SecretBacking::LocalKeyFile)
+            && self.store.backing().is_os_managed()
+            && let Ok(re_sealed) = self.store.protect(clean.as_bytes(), self.aad)
+            && storage::write_owner_only_atomically(self.seal_path, &re_sealed).is_ok()
+        {
+            migrated = true;
+            if remove_legacy_key_on_migrate {
+                let _ = fs::remove_file(self.store.legacy_local_key_path());
+            }
+        }
+        Ok(Some((clean, addr, migrated)))
+    }
+
+    pub(crate) fn seal_clean(&self, clean_hex: &str) -> Result<(), SealedWalletError> {
+        let sealed = self
+            .store
+            .protect(clean_hex.as_bytes(), self.aad)
+            .map_err(|e| SealedWalletError::Storage(e.to_string()))?;
+        storage::write_owner_only_atomically(self.seal_path, &sealed)
+            .map_err(|e| SealedWalletError::Storage(e.to_string()))
+    }
+
+    pub(crate) fn create_idempotent(&self) -> Result<String, SealedWalletError> {
+        if let Some((_, existing_addr, _)) = self.unseal(false)? {
+            return Ok(existing_addr);
+        }
+        let raw = zeroize::Zeroizing::new(SigningKey::random(&mut OsRng).to_bytes());
+        let clean = zeroize::Zeroizing::new(hex::encode(*raw));
+        let (_, addr) = normalize_secp256k1_key_hex(&clean)
+            .map_err(SealedWalletError::InvalidKey)?;
+        self.seal_clean(&clean)?;
+        Ok(addr)
+    }
+
+    pub(crate) fn import_key(
+        &self,
+        raw_hex: &str,
+        overwrite_existing: bool,
+        idempotent_same_addr: bool,
+    ) -> Result<String, SealedWalletError> {
+        let (clean, addr) =
+            normalize_secp256k1_key_hex(raw_hex).map_err(SealedWalletError::InvalidKey)?;
+        storage::reject_symlink_path(self.seal_path)
+            .map_err(|e| SealedWalletError::Storage(e.to_string()))?;
+        match fs::symlink_metadata(self.seal_path) {
+            Ok(_) if !overwrite_existing => {
+                if !idempotent_same_addr {
+                    return Err(SealedWalletError::AlreadyExists);
+                }
+                let (_, existing_addr, _) = self.unseal(false)?.ok_or_else(|| {
+                    SealedWalletError::Corrupted("existing sealed wallet is unreadable".into())
+                })?;
+                if existing_addr.eq_ignore_ascii_case(&addr) {
+                    return Ok(existing_addr);
+                }
+                return Err(SealedWalletError::DifferentWalletExists);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(SealedWalletError::Storage(e.to_string())),
+        }
+        self.seal_clean(&clean)?;
+        Ok(addr)
+    }
+
+    pub(crate) fn export_vault_entry(
+        &self,
+        kind: WalletKind,
+        chain_id: u64,
+    ) -> Result<Option<VaultEntry>, SealedWalletError> {
+        let Some((clean, address, _)) = self.unseal(false)? else {
+            return Ok(None);
+        };
+        Ok(Some(VaultEntry {
+            kind,
+            address,
+            private_key_hex: format!("0x{}", clean.as_str()),
+            chain_id,
+        }))
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 import PackageDescription
 import Foundation
 
-let workspaceAgent = ProcessInfo.processInfo.environment["CLOAK_WORKSPACE_AGENT"] == "1"
+let phoneQA = ProcessInfo.processInfo.environment["CLOAK_PHONE_QA"] == "1"
+    || ProcessInfo.processInfo.environment["CLOAK_WORKSPACE_AGENT"] == "1"
 let cloakFFIProfile = ProcessInfo.processInfo.environment["CLOAK_FFI_PROFILE"] ?? "debug"
 let cloakFFILibDir = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
@@ -19,9 +20,7 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.8.1"),
         .package(url: "https://github.com/newmean-ai/pii", revision: "6e0d1376dbced7f1173eadd1cda3cbdeb5468a46"),
         .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.5", traits: ["TTS"]),
-    ] + (workspaceAgent ? [
-        .package(url: "https://github.com/nanocodexyz/nanocode-swift.git", revision: "1e5768ca3a56415b0f4c0a9b8091c89deab56b1e")
-    ] : []),
+    ],
     targets: [
         .target(name: "CCloakFFI", publicHeadersPath: "include"),
         .target(
@@ -43,7 +42,7 @@ let package = Package(
             dependencies: ["CloakFFI", "CloakControl", .product(name: "CloakHost", package: "host")],
             linkerSettings: [.linkedLibrary("sqlite3")]),
         .target(name: "CloakDarkbloom", dependencies: ["CloakControl"]),
-        .target(name: "CloakAntseed", dependencies: ["CloakControl"]),
+        .target(name: "CloakAntseed", dependencies: ["CloakFFI", "CloakControl"]),
         .target(
             name: "CloakDoor",
             dependencies: [
@@ -57,7 +56,6 @@ let package = Package(
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
-            exclude: ["Dev/Logos"],
             resources: [.copy("Resources/Logos"), .copy("Resources/CloakShaders.metallib")]),
         .executableTarget(
             name: "CloakWidgets",
@@ -78,15 +76,9 @@ let package = Package(
                 .product(name: "NewmeanPII", package: "pii"),
             ],
             exclude: ["Fixtures"]),
-    ] + (workspaceAgent ? [
-        .executableTarget(
-            name: "cloak-workspace-agent",
-            dependencies: [.product(name: "Nanocode", package: "nanocode-swift")]),
+    ] + (phoneQA ? [
         .executableTarget(
             name: "PhoneScreenshotQualification",
             dependencies: ["CloakChat"]),
-        .executableTarget(
-            name: "WorkspaceAgentQualification",
-            dependencies: ["CloakDoor", "CloakSupervisor"]),
     ] : [])
 )

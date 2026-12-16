@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arkhaiNetworks, brief, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus, formatDealStage, grouped, guardedHardwareProbeCommand, initialDraft, networkMeta, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
+import { arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus, formatDealStage, getDealActionState, getNextArkhaiAction, grouped, guardedHardwareProbeCommand, initialDraft, isDeadlineExpired, mergeListingQuote, networkMeta, nextClientFlipMs, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 
@@ -128,4 +128,62 @@ test("Arkhai network metadata, probe sanitization, and bounded sample hardware p
   assert.equal(nextDealDeadlineMs([
     { stage: "escrowLocked", liveBroadcast: false, reclaimDeadlineUtc: "2026-12-15T11:00:00Z" },
   ], nowMs), nowMs);
+});
+
+test("Arkhai deal action states, next-action graph, proposal/demand deadline scheduling, and dedup quote merge", () => {
+  const nowMs = Date.parse("2026-12-15T12:00:00Z");
+  const past = "2026-12-15T11:00:00Z";
+  const future = "2026-12-15T14:00:00Z";
+
+  assert.equal(isDeadlineExpired(past, nowMs), true);
+  assert.equal(isDeadlineExpired(future, nowMs), false);
+  assert.equal(getDealActionState({ stage: "demand", liveBroadcast: false, reclaimDeadlineUtc: past }, nowMs).kind, "demandExpired");
+  assert.equal(getDealActionState({ stage: "demand", liveBroadcast: true, broadcastStatus: "approvePending", reclaimDeadlineUtc: future }, nowMs).kind, "awaitingApproveTx");
+  assert.equal(getDealActionState({ stage: "demand", liveBroadcast: true, broadcastStatus: "approveConfirmed", reclaimDeadlineUtc: future }, nowMs).kind, "resumeLock");
+  assert.equal(getDealActionState({ stage: "escrowLocked", liveBroadcast: true, broadcastStatus: "pendingReceipt", escrowUid: null, reclaimDeadlineUtc: future }, nowMs).kind, "awaitingEscrowConfirm");
+  assert.equal(getDealActionState({ stage: "fulfilled", liveBroadcast: true, broadcastStatus: "confirmed", escrowUid: "0x1", reclaimDeadlineUtc: future }, nowMs).kind, "fulfilledLive");
+  const disputedWait = getDealActionState({ stage: "disputed", liveBroadcast: true, broadcastStatus: "confirmed", escrowUid: "0x1", reclaimDeadlineUtc: future }, nowMs);
+  assert.equal(disputedWait.kind, "disputedWaiting");
+  assert.match(disputedWait.remaining ?? "", /2h/);
+  assert.equal(getDealActionState({ stage: "disputed", liveBroadcast: true, broadcastStatus: "confirmed", escrowUid: "0x1", reclaimDeadlineUtc: past }, nowMs).kind, "readyToReclaim");
+  assert.equal(getDealActionState({ stage: "reclaimable", liveBroadcast: true, broadcastStatus: "reclaimPending", escrowUid: "0x1", reclaimDeadlineUtc: past }, nowMs).kind, "awaitingReclaimConfirm");
+
+  // P0-2: nextDealDeadlineMs ONLY watches server-reconciled escrowLocked/arbiterCheck (never spins on expired demand/disputed/proposals).
+  assert.equal(nextDealDeadlineMs([
+    { stage: "demand", liveBroadcast: false, reclaimDeadlineUtc: past },
+    { stage: "disputed", liveBroadcast: true, reclaimDeadlineUtc: past },
+  ], nowMs), null);
+  assert.equal(nextClientFlipMs(
+    [{ stage: "demand", liveBroadcast: false, reclaimDeadlineUtc: past }, { stage: "disputed", liveBroadcast: true, reclaimDeadlineUtc: past }],
+    [{ status: "pendingOwnerApproval", reclaimDeadlineUtc: past }],
+    nowMs,
+  ), null);
+  assert.equal(nextClientFlipMs(
+    [{ stage: "disputed", liveBroadcast: true, reclaimDeadlineUtc: future }],
+    [{ status: "pendingOwnerApproval", reclaimDeadlineUtc: "2026-12-15T12:15:00Z" }],
+    nowMs,
+  ), Date.parse("2026-12-15T12:15:00Z"));
+
+  // canDismissDeal blocks deals with tx hashes or in-flight broadcast statuses
+  assert.equal(canDismissDeal({ stage: "demand", approveTxHash: null, escrowTxHash: null, reclaimTxHash: null, escrowUid: null, broadcastStatus: "simulated" }), true);
+  assert.equal(canDismissDeal({ stage: "demand", approveTxHash: "0x1", escrowTxHash: null, reclaimTxHash: null, escrowUid: null, broadcastStatus: "approveConfirmed" }), false);
+  assert.equal(canDismissDeal({ stage: "demand", approveTxHash: null, escrowTxHash: null, reclaimTxHash: null, escrowUid: null, broadcastStatus: "lockSubmitting" }), false);
+
+  // Next-action guidance across user onboarding & portfolio states
+  assert.equal(getNextArkhaiAction({ liveMode: true, network: "ethereumMainnet", postureAllowed: false, hasWallet: false, walletChecked: false, hasMinGas: false, hasUsdc: false, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.kind, "switchSim");
+  assert.equal(getNextArkhaiAction({ liveMode: true, network: "baseMainnet", postureAllowed: true, hasWallet: true, walletChecked: true, hasMinGas: true, hasUsdc: true, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.kind, "switchMainnet");
+  assert.equal(getNextArkhaiAction({ liveMode: true, network: "ethereumMainnet", postureAllowed: true, hasWallet: false, walletChecked: false, hasMinGas: false, hasUsdc: false, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.kind, "createWallet");
+  assert.equal(getNextArkhaiAction({ liveMode: true, network: "ethereumMainnet", postureAllowed: true, hasWallet: true, walletChecked: false, hasMinGas: false, hasUsdc: false, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.kind, "checkBalances");
+  assert.equal(getNextArkhaiAction({ liveMode: true, network: "ethereumMainnet", postureAllowed: true, hasWallet: true, walletChecked: true, hasMinGas: false, hasUsdc: false, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.kind, "copyAddress");
+  assert.equal(getNextArkhaiAction({ liveMode: false, network: "ethereumMainnet", postureAllowed: true, hasWallet: false, walletChecked: false, hasMinGas: false, hasUsdc: false, dealStates: [], pendingLiveProposals: 0, hasQuotes: false })?.cta, "Try Example Offers");
+  assert.equal(getNextArkhaiAction({ liveMode: false, network: "ethereumMainnet", postureAllowed: true, hasWallet: false, walletChecked: false, hasMinGas: false, hasUsdc: false, dealStates: [{ kind: "terminal" }], pendingLiveProposals: 0, hasQuotes: false }), null);
+
+  // mergeListingQuote deduplicates canonical NFC references and caps at 3
+  const merged = mergeListingQuote(
+    "Cafe\u0301 | H200 | 1 | 4 | USD | 3.15 | 0.00 | 2028-01-01T00:00Z\nrack-b | H200 | 1 | 4 | USD | 3.20 | 0.00 | 2028-01-01T00:00Z",
+    "Caf\u00E9 | H200 | 1 | 4 | USD | 2.90 | 0.00 | 2028-01-01T00:00Z",
+  );
+  assert.equal(merged.split("\n").length, 2);
+  assert.ok(merged.includes("2.90"));
+  assert.ok(!merged.includes("3.15"));
 });

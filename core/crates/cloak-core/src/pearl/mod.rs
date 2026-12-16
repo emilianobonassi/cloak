@@ -33,7 +33,7 @@ pub use catalog::{
 };
 pub use mcp::{
     PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS, PearlMcpDispatchContext, dispatch_pearl_mcp_tool,
-    pearl_mcp_tool_definitions,
+    evaluate_pearl_readiness, pearl_mcp_tool_definitions,
 };
 pub use schema_tools::{
     MAX_SCHEMA_DEPTH, MAX_SCHEMA_PATTERN_LEN, MAX_TOOL_ARGS_BYTES, MAX_VISION_DATA_URI_BYTES,
@@ -857,10 +857,6 @@ pub fn record_pearl_receipt_durable(
 ) -> Result<PearlPersistedState, PearlError> {
     mutate_pearl_state_raw(data_dir, |state| {
         state.sync_daily_spend_for_day(now);
-        receipt.redacted_summary = redact_diagnostic_text(&receipt.redacted_summary);
-        receipt.upstream_request_id = receipt
-            .upstream_request_id
-            .map(|s| redact_diagnostic_text(&s));
         let (billable, used_fallback) = match receipt.estimated_micro_usd {
             Some(v) if v > 0 => (v, false),
             _ if conservative_fallback_micro_usd > 0 => {
@@ -870,20 +866,35 @@ pub fn record_pearl_receipt_durable(
             _ => (0, false),
         };
         if billable > 0 && receipt.timestamp.date_naive() == now.date_naive() {
-            state.daily_spend.settled_micro_usd =
-                state.daily_spend.settled_micro_usd.saturating_add(billable);
-            state.daily_spend.settled_turns = state.daily_spend.settled_turns.saturating_add(1);
-            if used_fallback {
-                state.daily_spend.conservative_fallback_turns = state
-                    .daily_spend
-                    .conservative_fallback_turns
-                    .saturating_add(1);
-            }
+            record_settled_daily_spend(&mut state.daily_spend, billable, used_fallback);
         }
-        state.recent_receipts.insert(0, receipt);
-        state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
+        push_redacted_receipt(state, receipt);
         Ok(state.clone())
     })
+}
+
+fn record_settled_daily_spend(daily: &mut PearlDailySpendLedger, charged: u64, used_fallback: bool) {
+    daily.settled_micro_usd = daily.settled_micro_usd.saturating_add(charged);
+    daily.settled_turns = daily.settled_turns.saturating_add(1);
+    if used_fallback {
+        daily.conservative_fallback_turns = daily.conservative_fallback_turns.saturating_add(1);
+    }
+}
+
+fn push_redacted_receipt(state: &mut PearlPersistedState, mut receipt: PearlUsageReceipt) {
+    receipt.redacted_summary = redact_diagnostic_text(&receipt.redacted_summary);
+    receipt.upstream_request_id = receipt.upstream_request_id.map(|s| redact_diagnostic_text(&s));
+    state.recent_receipts.insert(0, receipt);
+    state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
+}
+
+fn with_synced_pearl_state<R>(data_dir: &Path, now: DateTime<Utc>, f: impl FnOnce(PearlPersistedState) -> R) -> R {
+    let _guard = pearl_state_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = load_pearl_state_raw(data_dir);
+    state.sync_daily_spend_for_day(now);
+    f(state)
 }
 
 /// Clears persisted `cached_catalog` (for example on API key removal or rotation) while
@@ -911,28 +922,24 @@ pub fn clear_pearl_receipts_preserving_spend(
 
 /// Returns authoritative durable daily spend plus outstanding in-flight reservations.
 pub fn pearl_active_spend_summary(data_dir: &Path, now: DateTime<Utc>) -> PearlSpendSummary {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state_raw(data_dir);
-    state.sync_daily_spend_for_day(now);
-    let today = pearl_utc_day(now);
-    let settled = state.settled_today_micro_usd(now);
-    let key = canonical_pearl_dir(data_dir);
-    let (active_turns, in_flight) = {
-        let map = pearl_inflight_map()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active_inflight_totals(&map, &key)
-    };
-    PearlSpendSummary {
-        utc_day: today,
-        settled_today_micro_usd: settled,
-        in_flight_reserved_micro_usd: in_flight,
-        effective_today_micro_usd: settled.saturating_add(in_flight),
-        active_turns,
-        daily_spend: state.daily_spend,
-    }
+    with_synced_pearl_state(data_dir, now, |state| {
+        let settled = state.settled_today_micro_usd(now);
+        let key = canonical_pearl_dir(data_dir);
+        let (active_turns, in_flight) = {
+            let map = pearl_inflight_map()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active_inflight_totals(&map, &key)
+        };
+        PearlSpendSummary {
+            utc_day: pearl_utc_day(now),
+            settled_today_micro_usd: settled,
+            in_flight_reserved_micro_usd: in_flight,
+            effective_today_micro_usd: settled.saturating_add(in_flight),
+            active_turns,
+            daily_spend: state.daily_spend,
+        }
+    })
 }
 
 /// Atomically enforces Pearl max concurrency and daily/per-request spend caps across both
@@ -942,43 +949,35 @@ pub fn pearl_reserve_turn(
     estimated_micro_usd: u64,
     now: DateTime<Utc>,
 ) -> Result<PearlTurnReservation, PearlError> {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state_raw(data_dir);
-    state.sync_daily_spend_for_day(now);
-    let today = pearl_utc_day(now);
-    let settled = state.settled_today_micro_usd(now);
-    let key = canonical_pearl_dir(data_dir);
-    let max_conc = state.profile.effective_concurrency();
-    let mut map = pearl_inflight_map()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (active_turns, active_reserved) = active_inflight_totals(&map, &key);
-    if active_turns >= usize::from(max_conc) {
-        return Err(PearlError::ConcurrencyLimit { max: max_conc });
-    }
-    let effective_spent = settled.saturating_add(active_reserved);
-    if let PearlSpendCapDecision::Blocked { reason } =
-        check_pearl_spend_cap(&state.profile, effective_spent, estimated_micro_usd)
-    {
-        return Err(PearlError::SpendCapExceeded(reason));
-    }
-    let reservation_id = PEARL_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
-    map.entry(key).or_default().insert(
-        reservation_id,
-        InFlightReservation {
+    with_synced_pearl_state(data_dir, now, |state| {
+        let settled = state.settled_today_micro_usd(now);
+        let key = canonical_pearl_dir(data_dir);
+        let max_conc = state.profile.effective_concurrency();
+        let mut map = pearl_inflight_map()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (active_turns, active_reserved) = active_inflight_totals(&map, &key);
+        if active_turns >= usize::from(max_conc) {
+            return Err(PearlError::ConcurrencyLimit { max: max_conc });
+        }
+        let effective_spent = settled.saturating_add(active_reserved);
+        if let PearlSpendCapDecision::Blocked { reason } =
+            check_pearl_spend_cap(&state.profile, effective_spent, estimated_micro_usd)
+        {
+            return Err(PearlError::SpendCapExceeded(reason));
+        }
+        let reservation_id = PEARL_RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        map.entry(key)
+            .or_default()
+            .insert(reservation_id, InFlightReservation { reserved_micro_usd: estimated_micro_usd });
+        Ok(PearlTurnReservation {
+            reservation_id,
+            utc_day: pearl_utc_day(now),
             reserved_micro_usd: estimated_micro_usd,
-        },
-    );
-    let new_in_flight = active_reserved.saturating_add(estimated_micro_usd);
-    Ok(PearlTurnReservation {
-        reservation_id,
-        utc_day: today,
-        reserved_micro_usd: estimated_micro_usd,
-        settled_today_micro_usd: settled,
-        in_flight_reserved_micro_usd: new_in_flight,
-        active_turns: active_turns + 1,
+            settled_today_micro_usd: settled,
+            in_flight_reserved_micro_usd: active_reserved.saturating_add(estimated_micro_usd),
+            active_turns: active_turns + 1,
+        })
     })
 }
 
@@ -993,91 +992,59 @@ pub fn pearl_settle_turn(
     sent_to_upstream: bool,
     now: DateTime<Utc>,
 ) -> Result<PearlTurnSettlement, PearlError> {
-    let _guard = pearl_state_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state_raw(data_dir);
-    state.sync_daily_spend_for_day(now);
-    let key = canonical_pearl_dir(data_dir);
-    let (removed, remaining_turns, remaining_in_flight) = {
-        let mut map = pearl_inflight_map()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let removed = map.get_mut(&key).and_then(|m| m.remove(&reservation_id));
-        if map.get(&key).is_some_and(HashMap::is_empty) {
-            map.remove(&key);
-        }
-        let (turns, reserved) = active_inflight_totals(&map, &key);
-        (removed, turns, reserved)
-    };
-    let Some(entry) = removed else {
-        return Ok(PearlTurnSettlement {
-            reservation_id,
-            already_settled: true,
-            charged_micro_usd: 0,
-            used_conservative_fallback: false,
-            settled_today_micro_usd: state.settled_today_micro_usd(now),
-            in_flight_reserved_micro_usd: remaining_in_flight,
-            active_turns: remaining_turns,
-            daily_spend: state.daily_spend,
-            receipt_count: state.recent_receipts.len(),
-        });
-    };
-
-    if !sent_to_upstream {
-        return Ok(PearlTurnSettlement {
-            reservation_id,
-            already_settled: false,
-            charged_micro_usd: 0,
-            used_conservative_fallback: false,
-            settled_today_micro_usd: state.settled_today_micro_usd(now),
-            in_flight_reserved_micro_usd: remaining_in_flight,
-            active_turns: remaining_turns,
-            daily_spend: state.daily_spend,
-            receipt_count: state.recent_receipts.len(),
-        });
-    }
-
-    let mut charged = entry.reserved_micro_usd;
-    let mut used_fallback = true;
-    if let Some(mut r) = receipt {
-        r.redacted_summary = redact_diagnostic_text(&r.redacted_summary);
-        r.upstream_request_id = r.upstream_request_id.map(|s| redact_diagnostic_text(&s));
-        match r.estimated_micro_usd {
-            Some(v) if v > 0 => {
-                charged = v;
-                used_fallback = false;
+    with_synced_pearl_state(data_dir, now, |mut state| {
+        let key = canonical_pearl_dir(data_dir);
+        let (removed, remaining_turns, remaining_in_flight) = {
+            let mut map = pearl_inflight_map()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let removed = map.get_mut(&key).and_then(|m| m.remove(&reservation_id));
+            if map.get(&key).is_some_and(HashMap::is_empty) {
+                map.remove(&key);
             }
-            _ => {
-                r.estimated_micro_usd = (charged > 0).then_some(charged);
+            let (turns, reserved) = active_inflight_totals(&map, &key);
+            (removed, turns, reserved)
+        };
+        let build_settlement = |st: PearlPersistedState, already_settled, charged, used_fallback| {
+            PearlTurnSettlement {
+                reservation_id,
+                already_settled,
+                charged_micro_usd: charged,
+                used_conservative_fallback: used_fallback,
+                settled_today_micro_usd: st.settled_today_micro_usd(now),
+                in_flight_reserved_micro_usd: remaining_in_flight,
+                active_turns: remaining_turns,
+                receipt_count: st.recent_receipts.len(),
+                daily_spend: st.daily_spend,
             }
+        };
+        let Some(entry) = removed else {
+            return Ok(build_settlement(state, true, 0, false));
+        };
+        if !sent_to_upstream {
+            return Ok(build_settlement(state, false, 0, false));
         }
-        state.recent_receipts.insert(0, r);
-        state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
-    }
 
-    if charged > 0 {
-        state.daily_spend.settled_micro_usd =
-            state.daily_spend.settled_micro_usd.saturating_add(charged);
-        state.daily_spend.settled_turns = state.daily_spend.settled_turns.saturating_add(1);
-        if used_fallback {
-            state.daily_spend.conservative_fallback_turns = state
-                .daily_spend
-                .conservative_fallback_turns
-                .saturating_add(1);
+        let mut charged = entry.reserved_micro_usd;
+        let mut used_fallback = true;
+        if let Some(mut r) = receipt {
+            match r.estimated_micro_usd {
+                Some(v) if v > 0 => {
+                    charged = v;
+                    used_fallback = false;
+                }
+                _ => {
+                    r.estimated_micro_usd = (charged > 0).then_some(charged);
+                }
+            }
+            push_redacted_receipt(&mut state, r);
         }
-    }
-    save_pearl_state(data_dir, &state)?;
-    Ok(PearlTurnSettlement {
-        reservation_id,
-        already_settled: false,
-        charged_micro_usd: charged,
-        used_conservative_fallback: used_fallback,
-        settled_today_micro_usd: state.settled_today_micro_usd(now),
-        in_flight_reserved_micro_usd: remaining_in_flight,
-        active_turns: remaining_turns,
-        daily_spend: state.daily_spend,
-        receipt_count: state.recent_receipts.len(),
+
+        if charged > 0 {
+            record_settled_daily_spend(&mut state.daily_spend, charged, used_fallback);
+        }
+        save_pearl_state(data_dir, &state)?;
+        Ok(build_settlement(state, false, charged, used_fallback))
     })
 }
 

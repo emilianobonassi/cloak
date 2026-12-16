@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiny_keccak::{Hasher, Keccak};
 
 use crate::regents_work::validate_tor_socks_proxy;
 use crate::security_profile::SecurityProfile;
@@ -252,11 +251,7 @@ pub fn cancel_live_request(request_id: &str) {
 }
 
 pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut k = Keccak::v256();
-    k.update(data);
-    let mut out = [0u8; 32];
-    k.finalize(&mut out);
-    out
+    crate::credentials::keccak256(data)
 }
 
 pub fn abi_selector(signature: &str) -> [u8; 4] {
@@ -265,24 +260,7 @@ pub fn abi_selector(signature: &str) -> [u8; 4] {
 }
 
 pub fn eip55_checksum(address: &[u8; 20]) -> String {
-    let lower = hex::encode(address);
-    let hash = keccak256(lower.as_bytes());
-    let mut out = String::with_capacity(42);
-    out.push_str("0x");
-    for (idx, ch) in lower.bytes().enumerate() {
-        let nibble = if idx % 2 == 0 {
-            hash[idx / 2] >> 4
-        } else {
-            hash[idx / 2] & 0x0f
-        };
-        let mapped = if ch.is_ascii_alphabetic() && nibble >= 8 {
-            ch.to_ascii_uppercase()
-        } else {
-            ch
-        };
-        out.push(mapped as char);
-    }
-    out
+    crate::credentials::to_eip55_checksum(address)
 }
 
 fn parse_fixed_hex<const N: usize>(

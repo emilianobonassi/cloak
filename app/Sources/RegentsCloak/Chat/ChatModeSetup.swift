@@ -1,8 +1,9 @@
 import CloakChat
+import CloakControl
 import SwiftUI
 
 struct ModeSetupRequirement: Equatable {
-    enum Destination: Equatable { case funds, nearSettings, localModels }
+    enum Destination: Equatable { case funds, nearSettings, localModels, cloudSettings(SettingsView.CloudProviderTab), pearlWorkspace }
     let badge: String; let tone: Tone; let headline, detail, buttonTitle: String; let destination: Destination
 
     private static func key(_ headline: String, _ detail: String, _ destination: Destination) -> Self {
@@ -23,7 +24,8 @@ struct ModeSetupRequirement: Equatable {
             }
             return nil
         case .token:
-            if !agent, !chat.settings.tokenTor, !chat.settings.neverReword, !chat.canRewordLocally {
+            let activePay = chat.activePayProvider(for: conversation)
+            if !agent, !chat.tokenUsesTor(for: conversation), !chat.settings.neverReword, !chat.canRewordLocally {
                 if !chat.rewordingDownload.fits {
                     return Self(badge: "Too large", tone: .blocked, headline: "Prompt rewriter", detail: "This Mac can't run the prompt rewriter. Turn rewriting off in Settings, or use \(Chat.Kind.llama.name) or \(Chat.Kind.near.name).", buttonTitle: "Local Models…", destination: .localModels)
                 }
@@ -60,6 +62,40 @@ struct ModeSetupRequirement: Equatable {
                     return nil
                 }
             }
+            if !agent && activePay == .pearl {
+                if chat.compatKeyPresent[.pearl] == false {
+                    return Self(
+                        badge: "Key needed", tone: .attention, headline: "Pearl API key",
+                        detail: "Create a prepaid account at platform.pearlresearch.ai (no crypto wallet) and save your Pearl key.",
+                        buttonTitle: "Set Up Pearl…", destination: .pearlWorkspace
+                    )
+                }
+                if chat.settings.pearlTor && chat.supervisor.torSocket == nil {
+                    return Self(
+                        badge: "Tor stopped", tone: .attention, headline: "Pearl Tor routing paused",
+                        detail: "Pearl is set to route through Tor, and Tor isn't running. Start Tor or use Direct HTTPS.",
+                        buttonTitle: "Open Pearl…", destination: .pearlWorkspace
+                    )
+                }
+                if chat.settings.compatModel(for: .pearl).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return Self(
+                        badge: "Model needed", tone: .attention, headline: "Choose a Pearl model",
+                        detail: "Refresh live models and select a Pearl model explicitly before chatting (zero fallback).",
+                        buttonTitle: "Choose Model…", destination: .pearlWorkspace
+                    )
+                }
+                return nil
+            }
+            if !agent && activePay != .boundless {
+                if activePay.isCompat, chat.compatKeyPresent[activePay] == false {
+                    return Self(
+                        badge: "Key needed", tone: .attention, headline: "\(activePay.shortTitle) API key",
+                        detail: "Save a \(activePay.shortTitle) API key in Cloud settings before chatting.",
+                        buttonTitle: "Set Up \(activePay.shortTitle)…", destination: .cloudSettings(activePay.cloudTab)
+                    )
+                }
+                return nil
+            }
             if chat.wallet.presence == .absent { return funds("Tempo wallet", "Create a Tempo wallet on this Mac and add USDC.e to pay each message through Boundless.", button: "Set Up Wallet…") }
             if chat.wallet.lacksFunds { return funds("Tempo balance", "Send USDC.e on Tempo to your Boundless wallet address in Funds to start chatting.") }
             return nil
@@ -76,8 +112,18 @@ struct ModeSetupRequirement: Equatable {
         }
     }
 
+    @MainActor
     func open(funds: () -> Void, nearSettings: () -> Void, localModels: () -> Void) {
-        switch destination { case .funds: funds(); case .nearSettings: nearSettings(); case .localModels: localModels() }
+        switch destination {
+        case .funds: funds()
+        case .nearSettings: nearSettings()
+        case .localModels: localModels()
+        case .cloudSettings(let tab):
+            AppDelegate.current?.showPrivateCloudSettings(tab, returnTo: CloakReturnLink(sphere: .chat, label: "Chat"))
+        case .pearlWorkspace:
+            AppDelegate.current?.mainSelection.localWorkTab = .pearl
+            AppDelegate.current?.mainSelection.navigate(to: .localWork)
+        }
     }
 }
 
