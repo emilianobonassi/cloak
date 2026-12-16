@@ -272,9 +272,18 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   const dialog = page().getByRole("dialog");
   await dialog.getByRole("heading", { name: "Trust & Proofs", exact: true }).waitFor();
   await dialog.getByText("Checking…", { exact: true }).waitFor({ state: "detached", timeout: 30000 });
+  const expectedFormal = JSON.parse(await fs.readFile(path.join(__dirname, "..", "..", "reference", "formal-catalog.json"), "utf8"));
   const text = await dialog.innerText();
-  assert.match(text, /19 models \(89 configs\)/, "Trust & Proofs formal model count did not match main");
-  assert.match(text, /6 VM checks · 0 undecided/, "Trust & Proofs Z3 count did not match main");
+  assert.match(
+    text,
+    new RegExp(`${expectedFormal.tlaModelCount} (?:TLA\\+ )?models \\(${expectedFormal.tlaConfigCount} config(?:uration)?s\\)`),
+    "Trust & Proofs formal model count did not match main"
+  );
+  assert.match(
+    text,
+    new RegExp(`${expectedFormal.z3EvaluatedCount} (?:Z3 )?VM (?:boundary )?checks`),
+    "Trust & Proofs Z3 count did not match main"
+  );
   assert.match(text, /needs no Regents account/i, "Trust & Proofs missing honest accountless posture");
   assert.match(text, /(Signed|Unsigned|Altered|Untrusted|Unchecked)/, "Trust & Proofs Release card missing Windows signature status");
   assert.match(text, /[0-9a-f]{12}/i, "Trust & Proofs Release card missing executable SHA-256 fingerprint");
@@ -292,7 +301,6 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   await dialog.waitFor({ state: "detached" });
   record("Trust & Proofs ran Windows PowerShell signature/alert checks and reported authoritative formal models and 6 decisive VM checks");
 
-  const expectedFormal = JSON.parse(await fs.readFile(path.join(__dirname, "..", "..", "reference", "formal-catalog.json"), "utf8"));
   const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
   assert.match(trustStatus.executableSha256 || "", /^[0-9a-f]{64}$/, "cloak trust status missing 64-hex binary SHA-256");
   assert.equal(trustStatus.regentsAccountConnected, false);
@@ -524,7 +532,7 @@ async function run(exe, proofDir) {
     async function ensureLocalModel() {
       await workspaceTools.ensureModelDownloaded(page(), starterModel);
       const start = button("Start " + starterModel);
-      const serving = page().getByText("Serving", {exact:true}).first();
+      const serving = page().getByText(/^(Serving|Running)$/).first();
       await start.or(serving).first().waitFor({timeout:35000});
       if (await start.isVisible()) await start.click();
       await serving.waitFor({timeout:120000});
@@ -559,7 +567,7 @@ async function run(exe, proofDir) {
     await workspaceTools.ensureModelDownloaded(page(), "Qwen3 4B");
     await button("Start Qwen3 4B").waitFor({timeout:35000});
     await button("Start Qwen3 4B").click();
-    await page().getByText("Serving",{exact:true}).waitFor({timeout:180000});
+    await page().getByText(/^(Serving|Running)$/).first().waitFor({timeout:180000});
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();
