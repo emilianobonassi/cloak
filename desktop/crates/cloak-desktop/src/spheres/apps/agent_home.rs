@@ -103,14 +103,15 @@ fn load_live_proposals(
         }
     }
 
-    if data_dir.join("antseed").join("journal.json").exists() {
-        let blocked = stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud;
-        for p in
-            collect_antseed_pending_proposals(data_dir, blocked, policy_epoch, chrono::Utc::now())
-        {
-            if seen_ids.insert(p.id.clone()) {
-                rows.push(proposal_row_from_core(p));
-            }
+    let antseed_blocked = stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud;
+    for p in collect_antseed_pending_proposals(
+        data_dir,
+        antseed_blocked,
+        policy_epoch,
+        chrono::Utc::now(),
+    ) {
+        if seen_ids.insert(p.id.clone()) {
+            rows.push(proposal_row_from_core(p));
         }
     }
 
@@ -466,7 +467,7 @@ impl WorkspaceWindow {
                                             "[{}] {} ({})",
                                             prop.domain_title,
                                             end_truncate(&prop.title, 46),
-                                            prop.id
+                                            middle_truncate(&prop.id, 14)
                                         ),
                                         Some(
                                             format!(

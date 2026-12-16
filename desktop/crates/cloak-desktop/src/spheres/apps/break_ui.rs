@@ -35,9 +35,10 @@ pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
 /// to match the canonical filter chip IDs in `ALL_MCP_DOMAINS`.
 pub fn canonical_domain_filter_id(raw: &str) -> String {
     match raw {
-        "science" => "science_bio_mol".into(),
-        "agent_home" => "agent_home_packs".into(),
+        "science" | "bio" | "molecule" => "science_bio_mol".into(),
+        "agent_home" | "siwa" => "agent_home_packs".into(),
         "regents" => "regents_work".into(),
+        "aztec" => "aztec_zkmoney".into(),
         other => other.to_owned(),
     }
 }

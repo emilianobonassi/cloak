@@ -37,8 +37,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const HANDOFF_KEY_DOMAIN: &[u8] = b"regents-cloak/phone-handoff/key/v1";
@@ -47,6 +47,7 @@ const HANDOFF_STORE_FILE: &str = "phone-handoff.sealed";
 const HANDOFF_TAILSCALE_FILE: &str = "phone-handoff-tailscale.txt";
 const MAX_HANDOFF_LINE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_INVITE_TTL_SECS: i64 = 300;
+const HANDOFF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RegentsAsyncToken {
@@ -104,47 +105,62 @@ struct CompanionStatusOutcome {
     wire: HandoffWireStatus,
 }
 
-struct HandoffProcess {
+struct ActiveChild {
     child: Child,
     _job: Option<ProcessJobObject>,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
 }
 
-impl Drop for HandoffProcess {
+impl Drop for ActiveChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-impl HandoffProcess {
-    fn exchange(&mut self, msg: &Value) -> Result<Value, String> {
-        serde_json::to_writer(&mut self.input, msg).map_err(|e| e.to_string())?;
+struct HandoffIo {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+enum ExchangeError {
+    App(String),
+    Transport(String),
+}
+
+impl HandoffIo {
+    fn exchange_raw(&mut self, msg: &Value) -> Result<Value, ExchangeError> {
+        serde_json::to_writer(&mut self.input, msg)
+            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
         self.input
             .write_all(b"\n")
             .and_then(|_| self.input.flush())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
         let mut buf = Vec::new();
         (&mut self.output)
             .take(MAX_HANDOFF_LINE_BYTES as u64 + 1)
             .read_until(b'\n', &mut buf)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
         if buf.is_empty() || buf.len() > MAX_HANDOFF_LINE_BYTES {
-            return Err("Phone Companion helper stopped responding.".into());
+            return Err(ExchangeError::Transport(
+                "Phone Companion helper stopped responding.".into(),
+            ));
         }
-        let parsed: Value = serde_json::from_slice(&buf)
-            .map_err(|_| "Phone Companion helper returned invalid JSON.".to_string())?;
+        let parsed: Value = serde_json::from_slice(&buf).map_err(|_| {
+            ExchangeError::Transport("Phone Companion helper returned invalid JSON.".to_string())
+        })?;
         if let Some(reason) = parsed.get("error").and_then(Value::as_str) {
-            return Err(reason.to_owned());
+            return Err(ExchangeError::App(reason.to_owned()));
         }
         Ok(parsed)
     }
 }
 
+/// Manages the `cloak-handoff` sidecar with strict lock separation: `active_child` is NEVER held
+/// across blocking stdio I/O, so policy teardown, timeout watchdogs, and `Drop` kill immediately.
 pub(crate) struct HandoffBridge {
     data_dir: PathBuf,
-    process: Mutex<Option<HandoffProcess>>,
+    active_child: Mutex<Option<ActiveChild>>,
+    io: Mutex<Option<HandoffIo>>,
     shutdown_epoch: AtomicU64,
 }
 
@@ -152,7 +168,8 @@ impl HandoffBridge {
     fn new(data_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             data_dir,
-            process: Mutex::new(None),
+            active_child: Mutex::new(None),
+            io: Mutex::new(None),
             shutdown_epoch: AtomicU64::new(1),
         })
     }
@@ -179,12 +196,33 @@ impl HandoffBridge {
         )
     }
 
-    fn has_persisted_pairing(&self) -> bool {
+    pub(crate) fn has_persisted_pairing(&self) -> bool {
         self.data_dir.join(HANDOFF_STORE_FILE).is_file()
     }
 
     fn is_running(&self) -> bool {
-        self.process.lock().ok().is_some_and(|g| g.is_some())
+        self.active_child.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    fn terminate_child_now(&self) {
+        let taken = self.active_child.lock().ok().and_then(|mut g| g.take());
+        drop(taken);
+    }
+
+    fn child_has_exited(&self) -> bool {
+        self.active_child
+            .lock()
+            .ok()
+            .is_none_or(|mut g| match g.as_mut() {
+                None => true,
+                Some(active) => match active.child.try_wait() {
+                    Ok(None) => false,
+                    _ => {
+                        *g = None;
+                        true
+                    }
+                },
+            })
     }
 
     fn saved_tailscale_origin(&self) -> Option<String> {
@@ -247,22 +285,66 @@ impl HandoffBridge {
         Ok(fp)
     }
 
-    fn exchange(&self, req: &Value, spawn_if_missing: bool) -> Result<Value, String> {
+    fn exchange_io_bounded(
+        self: &Arc<Self>,
+        io: &mut HandoffIo,
+        msg: &Value,
+        epoch: u64,
+    ) -> Result<Value, ExchangeError> {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let timed_out_w = Arc::clone(&timed_out);
+        let bridge_w = Arc::clone(self);
+        let watchdog = std::thread::Builder::new()
+            .name("cloak-gpui-handoff-wd".into())
+            .spawn(move || {
+                let (lock, cvar) = &*done_w;
+                if let Ok(guard) = lock.lock() {
+                    let res = cvar.wait_timeout_while(guard, HANDOFF_EXCHANGE_TIMEOUT, |f| !*f);
+                    if let Ok((g, _)) = res
+                        && !*g
+                    {
+                        timed_out_w.store(true, Ordering::SeqCst);
+                        if bridge_w.shutdown_epoch.load(Ordering::SeqCst) == epoch {
+                            bridge_w.terminate_child_now();
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let res = io.exchange_raw(msg);
+        if let Ok(mut finished) = done.0.lock() {
+            *finished = true;
+            done.1.notify_one();
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        if timed_out.load(Ordering::SeqCst) {
+            return Err(ExchangeError::Transport(
+                "Phone Companion helper timed out and was stopped.".into(),
+            ));
+        }
+        res
+    }
+
+    fn exchange(self: &Arc<Self>, req: &Value, spawn_if_missing: bool) -> Result<Value, String> {
         let epoch = self.shutdown_epoch.load(Ordering::SeqCst);
-        let mut slot = self
-            .process
+        let mut io_slot = self
+            .io
             .lock()
             .map_err(|_| "Phone Companion helper lock poisoned.".to_string())?;
         if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-            *slot = None;
+            *io_slot = None;
+            self.terminate_child_now();
             return Err("Phone Companion paused by privacy policy.".into());
         }
-        if let Some(proc) = slot.as_mut()
-            && proc.child.try_wait().map_err(|e| e.to_string())?.is_some()
-        {
-            *slot = None;
+        if io_slot.is_some() && self.child_has_exited() {
+            *io_slot = None;
         }
-        if slot.is_none() {
+        if io_slot.is_none() {
             if !spawn_if_missing {
                 return Err("Phone Companion helper is stopped.".into());
             }
@@ -316,67 +398,96 @@ impl HandoffBridge {
                         while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
                     });
             }
-            let mut helper = HandoffProcess {
-                child,
-                _job: job,
-                input,
-                output,
-            };
-            let mut key_b64 = encode_base64_standard(&key);
-            zeroize_bytes(&mut key);
-            let open_res = helper.exchange(&json!({ "command": "open", "key": key_b64 }));
-            zeroize_string(&mut key_b64);
-            open_res?;
             if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-                drop(helper);
+                zeroize_bytes(&mut key);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err("Phone Companion paused by privacy policy.".into());
             }
-            *slot = Some(helper);
+            if let Ok(mut active) = self.active_child.lock() {
+                *active = Some(ActiveChild { child, _job: job });
+            } else {
+                zeroize_bytes(&mut key);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Phone Companion process lock poisoned.".to_string());
+            }
+            let mut io = HandoffIo { input, output };
+            let mut key_b64 = encode_base64_standard(&key);
+            zeroize_bytes(&mut key);
+            let open_res = self.exchange_io_bounded(
+                &mut io,
+                &json!({ "command": "open", "key": key_b64 }),
+                epoch,
+            );
+            zeroize_string(&mut key_b64);
+            if let Err(err) = open_res {
+                drop(io);
+                self.terminate_child_now();
+                return Err(match err {
+                    ExchangeError::App(m) | ExchangeError::Transport(m) => m,
+                });
+            }
+            if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
+                drop(io);
+                self.terminate_child_now();
+                return Err("Phone Companion paused by privacy policy.".into());
+            }
+            *io_slot = Some(io);
         }
 
-        let res = slot
-            .as_mut()
-            .ok_or_else(|| "Phone Companion helper unavailable.".to_string())?
-            .exchange(req);
+        let Some(io) = io_slot.as_mut() else {
+            return Err("Phone Companion helper unavailable.".to_string());
+        };
+        let res = self.exchange_io_bounded(io, req, epoch);
         if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-            *slot = None;
+            *io_slot = None;
+            self.terminate_child_now();
             return Err("Phone Companion paused by privacy policy.".into());
         }
-        if res.is_err()
-            && let Some(proc) = slot.as_mut()
-            && proc.child.try_wait().ok().flatten().is_some()
-        {
-            *slot = None;
+        match res {
+            Ok(val) => Ok(val),
+            Err(ExchangeError::App(msg)) => {
+                if self.child_has_exited() {
+                    *io_slot = None;
+                }
+                Err(msg)
+            }
+            Err(ExchangeError::Transport(msg)) => {
+                *io_slot = None;
+                self.terminate_child_now();
+                Err(msg)
+            }
         }
-        res
     }
 
     fn shutdown_async(self: &Arc<Self>) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        let taken = self.process.try_lock().ok().and_then(|mut g| g.take());
+        let active = self.active_child.lock().ok().and_then(|mut g| g.take());
         let bridge = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("cloak-gpui-handoff-stop".into())
             .spawn(move || {
-                if let Some(proc) = taken {
-                    drop(proc);
-                } else if let Ok(mut slot) = bridge.process.lock()
-                    && let Some(proc) = slot.take()
-                {
-                    drop(proc);
+                drop(active);
+                if let Ok(mut io) = bridge.io.lock() {
+                    *io = None;
                 }
             });
     }
 
     fn shutdown_sync(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut slot) = self.process.lock() {
-            *slot = None;
+        self.terminate_child_now();
+        if let Ok(mut io) = self.io.try_lock() {
+            *io = None;
         }
     }
 
     fn clear_persisted_pairing_offline(&self) {
         self.shutdown_sync();
+        if let Ok(mut io) = self.io.lock() {
+            *io = None;
+        }
         for file in [HANDOFF_STORE_FILE, HANDOFF_TAILSCALE_FILE] {
             let _ = fs::remove_file(self.data_dir.join(file));
         }
@@ -768,7 +879,10 @@ impl RegentsWorkbenchView {
         self.companion_paired_device = out.wire.name;
         self.companion_devices = out.wire.devices;
         self.companion_pending_device = out.wire.pending;
-        self.companion_pending_request_id = out.wire.request_id;
+        self.companion_pending_request_id = self
+            .companion_pending_device
+            .as_ref()
+            .and(out.wire.request_id);
         self.guardian_vault_staged = out.wire.has_guardian_bundle;
         if let Some(ts) = out.wire.tailscale_origin.filter(|s| !s.trim().is_empty()) {
             self.companion_tailscale_origin = Some(ts);
@@ -1099,7 +1213,8 @@ impl RegentsWorkbenchView {
                                 this.companion_paired_device = wire.name;
                                 this.companion_devices = wire.devices;
                                 this.companion_pending_device = wire.pending;
-                                this.companion_pending_request_id = wire.request_id;
+                                this.companion_pending_request_id =
+                                    this.companion_pending_device.as_ref().and(wire.request_id);
                                 this.guardian_vault_staged = wire.has_guardian_bundle;
                                 if this.companion_pending_device.is_some() {
                                     this.companion_invite = None;
@@ -1156,6 +1271,11 @@ impl RegentsWorkbenchView {
                     return;
                 }
                 this.companion_busy = None;
+                if this.service.snapshot().is_ok_and(|s| s.locked) {
+                    this.teardown_companion();
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(_) => this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
                     Err(err) => {
@@ -1439,6 +1559,11 @@ impl RegentsWorkbenchView {
             self.on_session_changed(sess, cx);
             let online =
                 regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
+            if let Some(inv) = self.companion_invite.as_mut()
+                && chrono::Utc::now().timestamp() >= inv.expires_at_unix
+            {
+                inv.qr_matrix = None;
+            }
             if online
                 && !sess.locked
                 && self
@@ -1461,16 +1586,23 @@ impl RegentsWorkbenchView {
         let companion_active = self.companion_invite.is_some()
             || self.companion_pending_device.is_some()
             || self.companion_busy.is_some()
+            || self.companion_task.is_some()
+            || self.companion_poll_task.is_some()
             || self.companion_bridge.is_running();
+        let qr_visible = self.expanded_aztec_qr.is_some() || self.pkce_qr_matrix.is_some();
         let needs_close = (sess.locked
             && (self.guardian_modal_open
                 || self.agents_modal_open
                 || self.editing_draft
                 || self.pending_external_url.is_some()
                 || companion_active
+                || qr_visible
                 || pkce_pending))
             || (!online
-                && (self.pending_external_url.is_some() || companion_active || pkce_pending));
+                && (self.pending_external_url.is_some()
+                    || companion_active
+                    || qr_visible
+                    || pkce_pending));
         if !posture_changed && !needs_close {
             return false;
         }

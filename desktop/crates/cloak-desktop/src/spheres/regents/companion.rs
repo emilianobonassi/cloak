@@ -188,13 +188,15 @@ impl RegentsWorkbenchView {
         for order in &self.techtree_orders {
             let oid = order.id.clone();
             let sub = match (&order.verified_saved_path, &order.package_sha256) {
-                (Some(path), Some(sha)) => format!(
-                    "{} · {} · Verified {}… -> {}",
-                    order.payment_rail,
-                    order.verdict,
-                    &sha[..10.min(sha.len())],
-                    middle_truncate(path, 34)
-                ),
+                (Some(path), Some(sha)) => {
+                    let sha_short: String = sha.chars().take(10).collect();
+                    format!(
+                        "{} · {} · Verified {sha_short}… -> {}",
+                        order.payment_rail,
+                        order.verdict,
+                        middle_truncate(path, 34)
+                    )
+                }
                 _ => format!("{} · {}", order.payment_rail, order.verdict),
             };
             let right = if order.package_ready {
@@ -253,6 +255,7 @@ impl RegentsWorkbenchView {
             && sess.security_profile != SecurityProfile::LocalOnly
             && sess.tor_available;
 
+        let persisted_pairing = self.companion_bridge.has_persisted_pairing();
         let mut comp_rows: Vec<AnyElement> = Vec::new();
         let header_title = if !sidecar_present {
             "Phone Companion sidecar not installed".to_owned()
@@ -267,6 +270,8 @@ impl RegentsWorkbenchView {
             )
         } else if let Some(dev) = &self.companion_paired_device {
             format!("Paired: {dev}")
+        } else if persisted_pairing {
+            "Saved phone pairing on disk (click Refresh to connect)".to_owned()
         } else {
             "Ready to pair (no phone paired yet)".to_owned()
         };
@@ -502,7 +507,9 @@ impl RegentsWorkbenchView {
                 cx,
             ));
         }
-        if self.companion_devices.is_empty() && self.companion_paired_device.is_some() {
+        if self.companion_devices.is_empty()
+            && (self.companion_paired_device.is_some() || persisted_pairing)
+        {
             comp_rows.push(action_row(
                 "Paired Companion Session",
                 "Disconnect removes the paired phone token from the encrypted companion store.",

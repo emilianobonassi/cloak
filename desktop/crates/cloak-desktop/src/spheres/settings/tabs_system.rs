@@ -18,6 +18,8 @@ use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::locate_bundled_manifest;
 use cloak_core::state::constant_time_eq;
+#[cfg(unix)]
+use cloak_core::storage::{default_runtime_dir, unix_socket_owned_by_self};
 use cloak_core::storage::{
     make_owner_only_dir, reject_symlink_path, set_owner_only_file_permissions, spawn_managed_child,
 };
@@ -39,15 +41,16 @@ use cloak_platform::{ConfinementAdapter, PlatformCapabilities};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, banner, btn_pair, col, format_bytes, format_usd_micros, human_plural,
     metrics_rows, middle_truncate, pick, quiet_value, row_wrap, section_heading_xs, section_sub,
-    settings_group, wrap_bar,
+    settings_group, window_mount_hook, wrap_bar,
 };
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -58,6 +61,7 @@ use uuid::Uuid;
 
 const MAX_PACK_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PACK_SCAN_ENTRIES: usize = 4096;
+const MAX_TAR_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RuntimeManifestDoc {
@@ -97,6 +101,10 @@ enum RuntimePackStatus {
         bytes_on_disk: u64,
         sha_prefix: String,
     },
+    InstalledNeedsReinstall {
+        bytes_on_disk: u64,
+        reason: String,
+    },
     Checking,
     Downloading {
         bytes_done: u64,
@@ -125,6 +133,9 @@ impl RuntimePackStatus {
                 sha_prefix,
                 format_bytes(*bytes_on_disk)
             ),
+            Self::InstalledNeedsReinstall { bytes_on_disk, .. } => {
+                format!("Needs Reinstall ({})", format_bytes(*bytes_on_disk))
+            }
             Self::Checking => "Checking…".into(),
             Self::Downloading {
                 bytes_done,
@@ -146,7 +157,9 @@ impl RuntimePackStatus {
 
 struct ActivePackJob {
     pack_gen: u64,
+    is_network_download: bool,
     requires_tor: bool,
+    via_tor: bool,
     cancel: Arc<AtomicBool>,
     abort: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -210,28 +223,49 @@ impl RuntimePacksGlobal {
         tor_available: bool,
         locked: bool,
         cx: &mut App,
-    ) -> BTreeMap<&'static str, RuntimePackStatus> {
+    ) -> (BTreeMap<&'static str, RuntimePackStatus>, bool) {
         if !cx.has_global::<Self>() {
             cx.set_global(Self::default());
         }
-        cx.update_global::<Self, BTreeMap<&'static str, RuntimePackStatus>>(|g, _| {
+        cx.update_global::<Self, (BTreeMap<&'static str, RuntimePackStatus>, bool)>(|g, _| {
             let st = g.windows.entry(window_id.to_owned()).or_default();
             let dir_changed = st.scanned_dir.as_deref() != Some(data_dir);
+            let mut cancelled_any = false;
             if dir_changed {
+                if !st.active_jobs.is_empty() {
+                    cancelled_any = true;
+                }
                 st.policy_gen = st.policy_gen.saturating_add(1);
                 st.active_jobs.clear();
                 st.statuses = scan_all_runtime_packs_readonly(data_dir);
                 st.scanned_dir = Some(data_dir.to_path_buf());
             }
-            let hard_block = offline || profile == SecurityProfile::LocalOnly || locked;
+            let net_blocked = offline || profile == SecurityProfile::LocalOnly;
             let tor_dropped = st.last_tor_available && !tor_available;
-            let anon_needs_tor = profile == SecurityProfile::AnonCloud && !tor_available;
-            if hard_block && !st.active_jobs.is_empty() {
+            let to_cancel: Vec<&'static str> = st
+                .active_jobs
+                .iter()
+                .filter(|(_, job)| {
+                    if locked {
+                        return true;
+                    }
+                    if !job.is_network_download {
+                        return false;
+                    }
+                    net_blocked
+                        || (profile == SecurityProfile::AnonCloud
+                            && (!tor_available || !job.via_tor))
+                        || (job.requires_tor && !tor_available)
+                        || (tor_dropped && job.via_tor)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            if !to_cancel.is_empty() {
+                cancelled_any = true;
                 st.policy_gen = st.policy_gen.saturating_add(1);
-                let cancelled: Vec<&'static str> = st.active_jobs.keys().copied().collect();
-                st.active_jobs.clear();
                 let fresh = scan_all_runtime_packs_readonly(data_dir);
-                for id in cancelled {
+                for id in to_cancel {
+                    st.active_jobs.remove(id);
                     st.statuses.insert(
                         id,
                         fresh
@@ -240,32 +274,12 @@ impl RuntimePacksGlobal {
                             .unwrap_or(RuntimePackStatus::NotInstalled),
                     );
                 }
-            } else if (tor_dropped || anon_needs_tor) && !st.active_jobs.is_empty() {
-                let to_cancel: Vec<&'static str> = st
-                    .active_jobs
-                    .iter()
-                    .filter(|(_, job)| job.requires_tor || profile == SecurityProfile::AnonCloud)
-                    .map(|(&id, _)| id)
-                    .collect();
-                if !to_cancel.is_empty() {
-                    let fresh = scan_all_runtime_packs_readonly(data_dir);
-                    for id in to_cancel {
-                        st.active_jobs.remove(id);
-                        st.statuses.insert(
-                            id,
-                            fresh
-                                .get(id)
-                                .cloned()
-                                .unwrap_or(RuntimePackStatus::NotInstalled),
-                        );
-                    }
-                }
             }
             st.last_profile = profile;
             st.last_offline = offline;
             st.last_tor_available = tor_available;
             st.last_locked = locked;
-            st.statuses.clone()
+            (st.statuses.clone(), cancelled_any)
         })
     }
 
@@ -302,7 +316,7 @@ impl RuntimePacksGlobal {
         let session_sub = cx.observe(session_entity, |this, s, cx| {
             let sess = s.read(cx).clone();
             let data_dir = this.service.data_dir();
-            Self::sync_and_snapshot(
+            let (_, cancelled) = Self::sync_and_snapshot(
                 &this.window_id,
                 &data_dir,
                 sess.security_profile,
@@ -311,6 +325,9 @@ impl RuntimePacksGlobal {
                 sess.locked,
                 cx,
             );
+            if cancelled {
+                cx.notify();
+            }
         });
         cx.update_global::<Self, _>(|g, _| {
             let st = g.windows.entry(window_id.to_owned()).or_default();
@@ -384,8 +401,23 @@ enum PackWorkerEvent {
 fn is_directory_pack(id: &str) -> bool {
     matches!(
         id,
-        "orbio_incognito" | "anon_funds_ppv2" | "anon_funds_zcash" | "anon_funds_aztec"
+        "orbio_incognito"
+            | "anon_funds_ppv2"
+            | "anon_funds_zcash"
+            | "anon_funds_aztec"
+            | "anon_funds_zama"
+            | "mlx_serve"
     )
+}
+
+#[cfg(unix)]
+fn part_install_permissions(part: &str) -> u32 {
+    match part {
+        "worker" | "vmlx_worker" | "nano_worker" | "nano_engine" | "ppv2_node" | "orbio_node"
+        | "zcash_wallet" | "aztec_helper" | "aztec_prover" | "mlx_serve_bin" | "agent_worker"
+        | "tor" | "near" | "sender" | "zama_node" => 0o755,
+        _ => 0o644,
+    }
 }
 
 fn default_pack_parts(id: &str) -> &'static [(&'static str, &'static str)] {
@@ -429,12 +461,20 @@ fn is_safe_rel_path(rel: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Loads the signed bundled `manifest.json` read-only. In release builds, a writable
+/// `data_dir/manifest.json` is never trusted over the signed bundle; debug builds permit a
+/// local `data_dir/manifest.json` fallback only when no bundled manifest exists.
 fn load_runtime_manifest_readonly(data_dir: &Path) -> Option<(PathBuf, RuntimeManifestDoc)> {
-    let candidates = [
-        Some(data_dir.join("manifest.json")),
-        locate_bundled_manifest(std::env::current_exe().ok().as_deref()),
-    ];
-    for path in candidates.into_iter().flatten() {
+    let bundled = locate_bundled_manifest(std::env::current_exe().ok().as_deref());
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(p) = bundled {
+        candidates.push(p);
+    }
+    #[cfg(debug_assertions)]
+    candidates.push(data_dir.join("manifest.json"));
+    #[cfg(not(debug_assertions))]
+    let _ = data_dir;
+    for path in candidates {
         if let Ok(Some(doc)) =
             read_bounded_json::<RuntimeManifestDoc>(&path, DEFAULT_JOURNAL_MAX_BYTES)
         {
@@ -589,6 +629,13 @@ fn pack_err(msg: impl Into<String>) -> (RuntimePackStatus, String) {
     (RuntimePackStatus::Error(msg.clone()), msg)
 }
 
+#[cfg(unix)]
+fn is_valid_owned_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    unix_socket_owned_by_self(path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
 fn live_tor_socks_proxy(data_dir: &Path) -> Option<String> {
     if let Ok(raw) = std::env::var("CLOAK_TOR_SOCKS_PORT")
         && let Ok(port) = raw.trim().parse::<u16>()
@@ -598,22 +645,186 @@ fn live_tor_socks_proxy(data_dir: &Path) -> Option<String> {
     }
     if let Ok(raw) = std::env::var("CLOAK_TOR_SOCKS_UNIX") {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+        let sock = Path::new(trimmed);
+        #[cfg(unix)]
+        if !trimmed.is_empty() && is_valid_owned_unix_socket(sock) {
+            return Some(trimmed.to_owned());
+        }
+        #[cfg(not(unix))]
+        if !trimmed.is_empty() && sock.exists() {
             return Some(trimmed.to_owned());
         }
     }
     #[cfg(unix)]
     {
-        let sock = default_tor_unix_socket_path(data_dir);
-        if sock.exists()
-            && let Some(s) = sock.to_str()
-        {
-            return Some(s.to_owned());
+        for sock in [
+            default_tor_unix_socket_path(&data_dir.join("run")),
+            default_tor_unix_socket_path(data_dir),
+            default_tor_unix_socket_path(&default_runtime_dir()),
+        ] {
+            if is_valid_owned_unix_socket(&sock)
+                && let Some(s) = sock.to_str()
+            {
+                return Some(s.to_owned());
+            }
         }
     }
     #[cfg(not(unix))]
     let _ = data_dir;
     None
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl TempPathGuard {
+    fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: false,
+        }
+    }
+    fn dir(path: PathBuf) -> Self {
+        Self { path, is_dir: true }
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.is_dir {
+            let _ = fs::remove_dir_all(&self.path);
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn run_blocking_io<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = smol::channel::bounded::<T>(1);
+    std::thread::Builder::new()
+        .name("cloak-pack-io".into())
+        .spawn(move || {
+            let out = f();
+            let _ = tx.send_blocking(out);
+        })
+        .map_err(|e| format!("Could not start background pack worker: {e}"))?;
+    rx.recv()
+        .await
+        .map_err(|_| "Background pack worker stopped unexpectedly.".to_string())
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader
+            .by_ref()
+            .take(MAX_TAR_OUTPUT_BYTES)
+            .read_to_end(&mut buf);
+        let mut drain = [0u8; 512];
+        while matches!(reader.read(&mut drain), Ok(n) if n > 0) {}
+        buf
+    })
+}
+
+fn run_tar_checked(args: &[&OsStr], cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let mut cmd = Command::new("tar");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = spawn_managed_child(cmd).map_err(|e| format!("tar launch failed: {e}"))?;
+    let stdout_handle = child.stdout.take().map(spawn_bounded_reader);
+    let stderr_handle = child.stderr.take().map(spawn_bounded_reader);
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err("cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("tar wait failed: {e}"));
+            }
+        }
+    };
+    let out_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let err_msg = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+        return Err(if err_msg.is_empty() {
+            format!("tar exited with status {status}")
+        } else {
+            format!("tar failed: {err_msg}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&out_bytes).into_owned())
+}
+
+fn validate_tar_archive_before_extract(
+    part_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let listing = run_tar_checked(&[OsStr::new("-tvzf"), part_path.as_os_str()], cancel)?;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !matches!(trimmed.as_bytes().first(), Some(b'-' | b'd')) {
+            return Err(format!(
+                "Archive contains disallowed non-regular entry: {}",
+                middle_truncate(trimmed, 72)
+            ));
+        }
+    }
+    let paths = run_tar_checked(&[OsStr::new("-tzf"), part_path.as_os_str()], cancel)?;
+    for raw in paths.lines() {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let has_drive = entry
+            .split(['/', '\\'])
+            .next()
+            .is_some_and(|first| first.contains(':'));
+        let has_parent = entry.split(['/', '\\']).any(|seg| seg == "..");
+        if entry.starts_with('/') || entry.starts_with('\\') || has_drive || has_parent {
+            return Err(format!(
+                "Archive contains unsafe path entry: {}",
+                middle_truncate(entry, 72)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn reject_any_symlink_in_tree(root: &Path) -> std::io::Result<()> {
@@ -646,51 +857,232 @@ fn reject_any_symlink_in_tree(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn sibling_backup_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pack-item");
+    let backup_name = format!(".{name}.backup-{}", Uuid::new_v4().simple());
+    dest.parent()
+        .map(|p| p.join(&backup_name))
+        .unwrap_or_else(|| PathBuf::from(backup_name))
+}
+
 fn install_verified_staging_files(
     data_dir: &Path,
     staging_dir: &Path,
     pack_id: &str,
-    required_pins: &[&RuntimeManifestPin],
+    required_pins: &[RuntimeManifestPin],
 ) -> std::io::Result<()> {
     reject_any_symlink_in_tree(staging_dir)?;
     if is_directory_pack(pack_id) {
+        let src = staging_dir.join(pack_id);
+        if !src.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("extracted directory '{pack_id}' missing from archive"),
+            ));
+        }
         let root = data_dir.join("runtime-packs");
         make_owner_only_dir(&root)?;
         let dest = root.join(pack_id);
         reject_symlink_path(&dest).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
-        if dest.exists() {
-            fs::remove_dir_all(&dest)?;
-        }
-        fs::rename(staging_dir.join(pack_id), &dest)
-    } else {
-        for pin in required_pins {
-            let dest = data_dir.join("runtimes").join(&pin.path);
-            reject_symlink_path(&dest).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
-            })?;
-            if let Some(parent) = dest.parent() {
-                make_owner_only_dir(parent)?;
+        let backup = if dest.exists() {
+            let bk = sibling_backup_path(&dest);
+            fs::rename(&dest, &bk)?;
+            Some(bk)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&src, &dest) {
+            if let Some(ref bk) = backup {
+                let _ = fs::rename(bk, &dest);
             }
-            if dest.exists() {
-                fs::remove_file(&dest)?;
-            }
-            fs::rename(staging_dir.join(&pin.path), &dest)?;
+            return Err(err);
         }
-        Ok(())
+        if let Some(bk) = backup {
+            let _ = fs::remove_dir_all(bk);
+        }
+        return Ok(());
+    }
+
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(required_pins.len());
+    for pin in required_pins {
+        let src = staging_dir.join(&pin.path);
+        if !src.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("extracted file '{}' missing from archive", pin.path),
+            ));
+        }
+        let dest = data_dir.join("runtimes").join(&pin.path);
+        reject_symlink_path(&dest).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
+        pairs.push((src, dest));
+    }
+
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(pairs.len());
+    for (src, dest) in pairs {
+        if let Some(parent) = dest.parent()
+            && let Err(err) = make_owner_only_dir(parent)
+        {
+            rollback_file_swaps(&swapped);
+            return Err(err);
+        }
+        let backup = if dest.exists() {
+            let bk = sibling_backup_path(&dest);
+            if let Err(err) = fs::rename(&dest, &bk) {
+                rollback_file_swaps(&swapped);
+                return Err(err);
+            }
+            Some(bk)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&src, &dest) {
+            if let Some(ref bk) = backup {
+                let _ = fs::rename(bk, &dest);
+            }
+            rollback_file_swaps(&swapped);
+            return Err(err);
+        }
+        swapped.push((dest, backup));
+    }
+    for (_, backup) in swapped {
+        if let Some(bk) = backup {
+            let _ = fs::remove_file(bk);
+        }
+    }
+    Ok(())
+}
+
+fn rollback_file_swaps(swapped: &[(PathBuf, Option<PathBuf>)]) {
+    for (dest, backup) in swapped.iter().rev() {
+        let _ = fs::remove_file(dest);
+        if let Some(bk) = backup {
+            let _ = fs::rename(bk, dest);
+        }
     }
 }
 
-async fn run_pack_verify_or_install(
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(format!(
+            "Refused download URL for '{title}': invalid control or whitespace characters."
+        ));
+    }
+    let Some(after_scheme) = trimmed.strip_prefix("https://") else {
+        return Err(format!("Refused non-HTTPS download URL for '{title}'."));
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "Refused download URL for '{title}': missing host or embedded credentials."
+        ));
+    }
+    let (host_raw, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err(format!(
+                "Refused download URL for '{title}': malformed IPv6 host."
+            ));
+        };
+        let port = match tail {
+            "" => None,
+            t => match t.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => {
+                    return Err(format!(
+                        "Refused download URL for '{title}': malformed IPv6 authority."
+                    ));
+                }
+            },
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port_opt
+        && (port.is_empty() || port.parse::<u16>().ok().is_none_or(|n| n == 0))
+    {
+        return Err(format!("Refused download URL for '{title}': invalid port."));
+    }
+    let host_low = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_low.is_empty()
+        || host_low == "localhost"
+        || host_low.ends_with(".localhost")
+        || host_low.ends_with(".local")
+        || host_low.ends_with(".internal")
+    {
+        return Err(format!(
+            "Refused internal or loopback HTTPS host for '{title}'."
+        ));
+    }
+    if let Ok(ip) = host_low.parse::<std::net::IpAddr>()
+        && is_non_public_ip(ip)
+    {
+        return Err(format!(
+            "Refused non-public IP download host for '{title}'."
+        ));
+    }
+    Ok(())
+}
+
+struct PackInstallRequest {
     pack: RuntimePackSpec,
     data_dir: PathBuf,
     profile: SecurityProfile,
     offline: bool,
     tor_available: bool,
+    force_reinstall: bool,
+}
+
+async fn run_pack_verify_or_install(
+    req: PackInstallRequest,
     cancel: Arc<AtomicBool>,
     tx: smol::channel::Sender<PackWorkerEvent>,
 ) -> (RuntimePackStatus, String) {
+    let PackInstallRequest {
+        pack,
+        data_dir,
+        profile,
+        offline,
+        tor_available,
+        force_reinstall,
+    } = req;
     let manifest_pair = load_runtime_manifest_readonly(&data_dir);
     let bundle_dir = manifest_pair
         .as_ref()
@@ -699,92 +1091,121 @@ async fn run_pack_verify_or_install(
     let manifest = manifest_pair.as_ref().map(|(_, m)| m);
     let parts = resolve_pack_part_specs(pack.id, manifest);
 
-    // Phase 1: If files are already present on disk, verify SHA-256 locally (no network egress).
-    let mut local_files: Vec<(PathBuf, u64, Option<String>)> = Vec::new();
-    let mut all_present = !parts.is_empty();
-    for (_, rel, expected_sha) in &parts {
-        if let Some((path, sz)) =
-            locate_existing_part_file(&data_dir, bundle_dir.as_deref(), pack.id, rel)
-        {
-            local_files.push((path, sz, expected_sha.clone()));
-        } else {
-            all_present = false;
-            break;
+    // Phase 1: If files are already present on disk and user did not request reinstall,
+    // verify SHA-256 locally off the Tokio worker pool (zero network egress).
+    if !force_reinstall {
+        let mut local_files: Vec<(PathBuf, u64, Option<String>)> = Vec::new();
+        let mut all_present = !parts.is_empty();
+        for (_, rel, expected_sha) in &parts {
+            if let Some((path, sz)) =
+                locate_existing_part_file(&data_dir, bundle_dir.as_deref(), pack.id, rel)
+            {
+                local_files.push((path, sz, expected_sha.clone()));
+            } else {
+                all_present = false;
+                break;
+            }
         }
-    }
-    if all_present {
-        let dir_bytes = if is_directory_pack(pack.id) {
-            directory_regular_bytes(&data_dir.join("runtime-packs").join(pack.id))
-        } else {
-            0
-        };
-        let total_bytes = local_files
-            .iter()
-            .map(|(_, sz, _)| *sz)
-            .sum::<u64>()
-            .max(dir_bytes);
-        if local_files.iter().all(|(_, _, sha)| sha.is_some()) {
-            let mut first_prefix = String::new();
-            for (path, _, expected) in &local_files {
-                if cancel.load(Ordering::SeqCst) {
-                    return (
-                        RuntimePackStatus::InstalledUnverified {
-                            bytes_on_disk: total_bytes,
-                        },
-                        format!("Cancelled verification for '{}'.", pack.title),
-                    );
-                }
-                let expected = expected.as_deref().unwrap_or("");
-                if reject_symlink_path(path).is_err() {
-                    return pack_err(format!(
-                        "Refused symlink while verifying '{}' on disk.",
-                        pack.title
-                    ));
-                }
-                let actual = match sha256_file_hex(path) {
-                    Ok(h) => h.to_ascii_lowercase(),
-                    Err(e) => {
-                        return pack_err(format!(
-                            "Could not read '{}' for SHA-256 check: {e}",
-                            pack.title
-                        ));
+        if all_present {
+            let dir_bytes = if is_directory_pack(pack.id) {
+                directory_regular_bytes(&data_dir.join("runtime-packs").join(pack.id))
+            } else {
+                0
+            };
+            let total_bytes = local_files
+                .iter()
+                .map(|(_, sz, _)| *sz)
+                .sum::<u64>()
+                .max(dir_bytes);
+            if local_files.iter().all(|(_, _, sha)| sha.is_some()) {
+                let cancel_h = Arc::clone(&cancel);
+                let title = pack.title;
+                let res = run_blocking_io(move || {
+                    let mut first_prefix = String::new();
+                    for (path, _, expected) in &local_files {
+                        if cancel_h.load(Ordering::SeqCst) {
+                            return (
+                                RuntimePackStatus::InstalledUnverified {
+                                    bytes_on_disk: total_bytes,
+                                },
+                                format!("Cancelled verification for '{title}'."),
+                            );
+                        }
+                        let expected = expected.as_deref().unwrap_or("");
+                        if reject_symlink_path(path).is_err() {
+                            let reason =
+                                format!("Refused symlink while verifying '{title}' on disk.");
+                            return (
+                                RuntimePackStatus::InstalledNeedsReinstall {
+                                    bytes_on_disk: total_bytes,
+                                    reason: reason.clone(),
+                                },
+                                reason,
+                            );
+                        }
+                        let actual = match sha256_file_hex(path) {
+                            Ok(h) => h.to_ascii_lowercase(),
+                            Err(e) => {
+                                let reason = format!(
+                                    "Could not read '{title}' for SHA-256 check: {e}"
+                                );
+                                return (
+                                    RuntimePackStatus::InstalledNeedsReinstall {
+                                        bytes_on_disk: total_bytes,
+                                        reason: reason.clone(),
+                                    },
+                                    reason,
+                                );
+                            }
+                        };
+                        if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                            let reason = format!(
+                                "SHA-256 mismatch on installed files for '{title}'. Click Reinstall for a signed release."
+                            );
+                            return (
+                                RuntimePackStatus::InstalledNeedsReinstall {
+                                    bytes_on_disk: total_bytes,
+                                    reason: reason.clone(),
+                                },
+                                reason,
+                            );
+                        }
+                        if first_prefix.is_empty() {
+                            first_prefix = actual.chars().take(10).collect();
+                        }
                     }
+                    (
+                        RuntimePackStatus::InstalledVerified {
+                            bytes_on_disk: total_bytes,
+                            sha_prefix: first_prefix.clone(),
+                        },
+                        format!(
+                            "Verified '{title}' on disk ({} · sha256:{first_prefix}… matches pinned manifest).",
+                            format_bytes(total_bytes)
+                        ),
+                    )
+                })
+                .await;
+                return match res {
+                    Ok(out) => out,
+                    Err(e) => pack_err(e),
                 };
-                if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
-                    return pack_err(format!(
-                        "SHA-256 mismatch on installed files for '{}'. Reinstall from a signed release.",
-                        pack.title
-                    ));
-                }
-                if first_prefix.is_empty() {
-                    first_prefix = actual.chars().take(10).collect();
-                }
             }
             return (
-                RuntimePackStatus::InstalledVerified {
+                RuntimePackStatus::InstalledUnverified {
                     bytes_on_disk: total_bytes,
-                    sha_prefix: first_prefix.clone(),
                 },
                 format!(
-                    "Verified '{}' on disk ({} · sha256:{first_prefix}… matches pinned manifest).",
+                    "Found '{}' on disk ({}), but no pinned manifest SHA-256 digests are configured in this build.",
                     pack.title,
                     format_bytes(total_bytes)
                 ),
             );
         }
-        return (
-            RuntimePackStatus::InstalledUnverified {
-                bytes_on_disk: total_bytes,
-            },
-            format!(
-                "Found '{}' on disk ({}), but no pinned manifest SHA-256 digests are configured in this build.",
-                pack.title,
-                format_bytes(total_bytes)
-            ),
-        );
     }
 
-    // Phase 2: Pack is not installed — enforce offline / LocalOnly / Tor policy before ANY egress.
+    // Phase 2: Pack is missing or user requested Reinstall — enforce offline / LocalOnly / Tor
+    // policy before ANY network egress.
     if offline {
         return pack_err(format!(
             "Offline Session is active — blocked download for '{}' (zero network traffic).",
@@ -820,105 +1241,39 @@ async fn run_pack_verify_or_install(
     };
     let archive_url = mpack.archive_url.trim();
     let expected_archive_sha = mpack.archive_sha256.trim().to_ascii_lowercase();
-    if !archive_url.starts_with("https://") || !is_valid_sha256_hex(&expected_archive_sha) {
+    if let Err(err) = validate_pack_https_url(archive_url, pack.title) {
+        return pack_err(err);
+    }
+    if !is_valid_sha256_hex(&expected_archive_sha) {
         return pack_err(format!(
-            "Refused installing '{}': manifest archive URL must be HTTPS with a valid 64-hex SHA-256 digest.",
+            "Refused installing '{}': manifest archive SHA-256 digest must be 64 hex characters.",
             pack.title
         ));
     }
-    let required_pins: Vec<&RuntimeManifestPin> = mpack
+    if mpack.archive_size > MAX_PACK_ARCHIVE_BYTES {
+        return pack_err(format!(
+            "Refused installing '{}': manifest archive size exceeds {} safety cap.",
+            pack.title,
+            format_bytes(MAX_PACK_ARCHIVE_BYTES)
+        ));
+    }
+    let required_pins: Vec<RuntimeManifestPin> = mpack
         .parts
         .iter()
         .filter_map(|part| {
-            doc.pins.iter().find(|pin| {
-                pin.part == *part && is_safe_rel_path(&pin.path) && is_valid_sha256_hex(&pin.sha256)
-            })
+            doc.pins
+                .iter()
+                .find(|pin| {
+                    pin.part == *part
+                        && is_safe_rel_path(&pin.path)
+                        && is_valid_sha256_hex(&pin.sha256)
+                })
+                .cloned()
         })
         .collect();
     if mpack.parts.is_empty() || required_pins.len() != mpack.parts.len() {
         return pack_err(format!(
             "Refused installing '{}': manifest is missing valid SHA-256 pins for one or more pack files.",
-            pack.title
-        ));
-    }
-
-    let resolver = TorSocksResolver::new(tor_proxy);
-    let client = match resolver.build_http_client(
-        must_use_tor,
-        Duration::from_secs(300),
-        Some("regents-cloak-runtime-packs/1.0"),
-        "Tor proxy is required and unavailable.",
-        |e| e,
-        |e| e,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            return pack_err(format!(
-                "Could not initialize download transport for '{}': {err}",
-                pack.title
-            ));
-        }
-    };
-
-    let mut current_url = archive_url.to_owned();
-    let mut resp = None;
-    for _ in 0..6 {
-        if cancel.load(Ordering::SeqCst) {
-            return (
-                RuntimePackStatus::NotInstalled,
-                format!("Cancelled download for '{}'.", pack.title),
-            );
-        }
-        let r = match client.get(&current_url).send().await {
-            Ok(r) => r,
-            Err(e) => return pack_err(format!("Download failed for '{}': {e}", pack.title)),
-        };
-        let status = r.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(loc) = r
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://"))
-            else {
-                return pack_err(format!(
-                    "Blocked non-HTTPS or missing redirect while downloading '{}'.",
-                    pack.title
-                ));
-            };
-            current_url = loc.to_owned();
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            return pack_err(format!(
-                "Download server returned HTTP {status} for '{}'.",
-                pack.title
-            ));
-        }
-        resp = Some(r);
-        break;
-    }
-    let Some(mut response) = resp else {
-        return pack_err(format!(
-            "Too many redirects while downloading '{}'.",
-            pack.title
-        ));
-    };
-
-    let expected_total = if mpack.archive_size > 0 {
-        mpack.archive_size
-    } else {
-        response.content_length().unwrap_or(pack.size_bytes)
-    };
-    let size_limit = if mpack.archive_size > 0 {
-        mpack.archive_size
-    } else {
-        MAX_PACK_ARCHIVE_BYTES
-    };
-    if response.content_length().is_some_and(|n| n > size_limit) {
-        return pack_err(format!(
-            "Archive size for '{}' exceeds manifest limit.",
             pack.title
         ));
     }
@@ -932,171 +1287,206 @@ async fn run_pack_verify_or_install(
         pack.id,
         Uuid::new_v4().simple()
     ));
-    let mut part_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-    {
-        Ok(f) => f,
-        Err(e) => return pack_err(format!("Could not create staging archive file: {e}")),
-    };
-    let _ = set_owner_only_file_permissions(&part_path);
+    let _part_guard = TempPathGuard::file(part_path.clone());
 
-    let mut bytes_done = 0u64;
-    let _ = tx.try_send(PackWorkerEvent::Progress {
-        bytes_done: 0,
-        total_bytes: expected_total,
-        via_tor: must_use_tor,
-    });
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            drop(part_file);
-            let _ = fs::remove_file(&part_path);
-            return (
-                RuntimePackStatus::NotInstalled,
-                format!("Cancelled download for '{}'.", pack.title),
-            );
-        }
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                bytes_done = bytes_done.saturating_add(chunk.len() as u64);
-                if bytes_done > size_limit {
-                    drop(part_file);
-                    let _ = fs::remove_file(&part_path);
-                    return pack_err(format!(
-                        "Archive stream for '{}' exceeded pinned size cap.",
-                        pack.title
-                    ));
-                }
-                if let Err(e) = part_file.write_all(chunk.as_ref()) {
-                    drop(part_file);
-                    let _ = fs::remove_file(&part_path);
-                    return pack_err(format!(
-                        "Failed writing staging archive for '{}': {e}",
-                        pack.title
-                    ));
-                }
-                let _ = tx.try_send(PackWorkerEvent::Progress {
-                    bytes_done,
-                    total_bytes: expected_total,
-                    via_tor: must_use_tor,
-                });
-            }
-            Ok(None) => break,
-            Err(e) => {
-                drop(part_file);
-                let _ = fs::remove_file(&part_path);
+    let bytes_done = {
+        let resolver = TorSocksResolver::new(tor_proxy);
+        let client = match resolver.build_http_client(
+            must_use_tor,
+            Duration::from_secs(300),
+            Some("regents-cloak-runtime-packs/1.0"),
+            "Tor proxy is required and unavailable.",
+            |e| e,
+            |e| e,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
                 return pack_err(format!(
-                    "Network stream interrupted for '{}': {e}",
+                    "Could not initialize download transport for '{}': {err}",
                     pack.title
                 ));
             }
-        }
-    }
-    drop(part_file);
+        };
 
-    let actual_archive_sha = match sha256_file_hex(&part_path) {
-        Ok(h) => h.to_ascii_lowercase(),
-        Err(e) => {
-            let _ = fs::remove_file(&part_path);
+        let mut current_url = archive_url.to_owned();
+        let mut resp = None;
+        for _ in 0..6 {
+            if cancel.load(Ordering::SeqCst) {
+                return (
+                    RuntimePackStatus::NotInstalled,
+                    format!("Cancelled download for '{}'.", pack.title),
+                );
+            }
+            let r = match client.get(&current_url).send().await {
+                Ok(r) => r,
+                Err(e) => return pack_err(format!("Download failed for '{}': {e}", pack.title)),
+            };
+            let status = r.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return pack_err(format!(
+                        "Blocked missing redirect while downloading '{}'.",
+                        pack.title
+                    ));
+                };
+                if let Err(err) = validate_pack_https_url(loc, pack.title) {
+                    return pack_err(err);
+                }
+                current_url = loc.to_owned();
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return pack_err(format!(
+                    "Download server returned HTTP {status} for '{}'.",
+                    pack.title
+                ));
+            }
+            resp = Some(r);
+            break;
+        }
+        let Some(mut response) = resp else {
             return pack_err(format!(
-                "Could not hash downloaded archive for '{}': {e}",
+                "Too many redirects while downloading '{}'.",
+                pack.title
+            ));
+        };
+
+        let expected_total = if mpack.archive_size > 0 {
+            mpack.archive_size
+        } else {
+            response.content_length().unwrap_or(pack.size_bytes)
+        };
+        let size_limit = if mpack.archive_size > 0 {
+            mpack.archive_size.min(MAX_PACK_ARCHIVE_BYTES)
+        } else {
+            MAX_PACK_ARCHIVE_BYTES
+        };
+        if response.content_length().is_some_and(|n| n > size_limit) {
+            return pack_err(format!(
+                "Archive size for '{}' exceeds manifest limit.",
                 pack.title
             ));
         }
+
+        let mut part_file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+        {
+            Ok(f) => f,
+            Err(e) => return pack_err(format!("Could not create staging archive file: {e}")),
+        };
+        let _ = set_owner_only_file_permissions(&part_path);
+
+        let mut written = 0u64;
+        let _ = tx.try_send(PackWorkerEvent::Progress {
+            bytes_done: 0,
+            total_bytes: expected_total,
+            via_tor: must_use_tor,
+        });
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return (
+                    RuntimePackStatus::NotInstalled,
+                    format!("Cancelled download for '{}'.", pack.title),
+                );
+            }
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > size_limit {
+                        return pack_err(format!(
+                            "Archive stream for '{}' exceeded pinned size cap.",
+                            pack.title
+                        ));
+                    }
+                    if let Err(e) = part_file.write_all(chunk.as_ref()) {
+                        return pack_err(format!(
+                            "Failed writing staging archive for '{}': {e}",
+                            pack.title
+                        ));
+                    }
+                    let _ = tx.try_send(PackWorkerEvent::Progress {
+                        bytes_done: written,
+                        total_bytes: expected_total,
+                        via_tor: must_use_tor,
+                    });
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return pack_err(format!(
+                        "Network stream interrupted for '{}': {e}",
+                        pack.title
+                    ));
+                }
+            }
+        }
+        if let Err(e) = part_file.flush() {
+            return pack_err(format!(
+                "Failed flushing staging archive for '{}': {e}",
+                pack.title
+            ));
+        }
+        if mpack.archive_size > 0 && written != mpack.archive_size {
+            return pack_err(format!(
+                "Archive size mismatch for '{}' (expected {}, got {}).",
+                pack.title,
+                format_bytes(mpack.archive_size),
+                format_bytes(written)
+            ));
+        }
+        written
     };
-    if !constant_time_eq(
-        actual_archive_sha.as_bytes(),
-        expected_archive_sha.as_bytes(),
-    ) {
-        let _ = fs::remove_file(&part_path);
-        return pack_err(format!(
-            "Archive SHA-256 verification failed for '{}' — discarded unverified download.",
-            pack.title
-        ));
-    }
 
     let staging_dir =
         runtimes_dir.join(format!(".staging-{}-{}", pack.id, Uuid::new_v4().simple()));
-    if let Err(e) = make_owner_only_dir(&staging_dir) {
-        let _ = fs::remove_file(&part_path);
-        return pack_err(format!("Could not create staging directory: {e}"));
-    }
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .arg("-xzf")
-        .arg(&part_path)
-        .arg("-C")
-        .arg(&staging_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        tar_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let extract_ok = spawn_managed_child(tar_cmd)
-        .and_then(|mut child| child.wait())
-        .map(|st| st.success())
-        .unwrap_or(false);
-    let _ = fs::remove_file(&part_path);
-    if !extract_ok {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return pack_err(format!(
-            "Could not extract verified archive for '{}'.",
-            pack.title
-        ));
-    }
+    let _staging_guard = TempPathGuard::dir(staging_dir.clone());
+    let part_path_io = part_path.clone();
+    let staging_io = staging_dir.clone();
+    let data_dir_io = data_dir.clone();
+    let cancel_io = Arc::clone(&cancel);
+    let expected_archive_sha_io = expected_archive_sha.clone();
+    let io_res = run_blocking_io(move || {
+        extract_verify_and_install_blocking(
+            pack,
+            &data_dir_io,
+            &part_path_io,
+            &staging_io,
+            &expected_archive_sha_io,
+            &required_pins,
+            &cancel_io,
+        )
+    })
+    .await;
 
-    for pin in &required_pins {
-        let staged_file = staging_dir.join(&pin.path);
-        if reject_symlink_path(&staged_file).is_err() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return pack_err(format!(
-                "Refused symlink inside extracted archive for '{}'.",
-                pack.title
-            ));
+    let first_part_sha = match io_res {
+        Ok(Ok(prefix)) => prefix,
+        Ok(Err(err)) if err == "cancelled" => {
+            return (
+                inspect_single_pack_readonly(&data_dir, pack.id),
+                format!("Cancelled installation for '{}'.", pack.title),
+            );
         }
-        let actual = sha256_file_hex(&staged_file)
-            .map(|h| h.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !constant_time_eq(
-            actual.as_bytes(),
-            pin.sha256.trim().to_ascii_lowercase().as_bytes(),
-        ) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return pack_err(format!(
-                "Extracted file '{}' failed pinned SHA-256 verification.",
-                pin.part
-            ));
-        }
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return (
-            RuntimePackStatus::NotInstalled,
-            format!("Cancelled installation for '{}'.", pack.title),
-        );
-    }
-    let install_res =
-        install_verified_staging_files(&data_dir, &staging_dir, pack.id, &required_pins);
-    let _ = fs::remove_dir_all(&staging_dir);
-    if let Err(e) = install_res {
-        return pack_err(format!(
-            "Could not install verified files for '{}': {e}",
-            pack.title
-        ));
-    }
+        Ok(Err(err)) => return pack_err(err),
+        Err(err) => return pack_err(err),
+    };
 
     let bytes_on_disk = match inspect_single_pack_readonly(&data_dir, pack.id) {
         RuntimePackStatus::InstalledUnverified { bytes_on_disk }
         | RuntimePackStatus::InstalledVerified { bytes_on_disk, .. } => bytes_on_disk,
         _ => bytes_done,
     };
-    let sha_prefix: String = expected_archive_sha.chars().take(10).collect();
+    let sha_prefix = if first_part_sha.is_empty() {
+        expected_archive_sha.chars().take(10).collect()
+    } else {
+        first_part_sha
+    };
     (
         RuntimePackStatus::InstalledVerified {
             bytes_on_disk,
@@ -1108,6 +1498,114 @@ async fn run_pack_verify_or_install(
             format_bytes(bytes_on_disk)
         ),
     )
+}
+
+fn extract_verify_and_install_blocking(
+    pack: RuntimePackSpec,
+    data_dir: &Path,
+    part_path: &Path,
+    staging_dir: &Path,
+    expected_archive_sha: &str,
+    required_pins: &[RuntimeManifestPin],
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let actual_archive_sha = sha256_file_hex(part_path)
+        .map(|h| h.to_ascii_lowercase())
+        .map_err(|e| {
+            format!(
+                "Could not hash downloaded archive for '{}': {e}",
+                pack.title
+            )
+        })?;
+    if !constant_time_eq(
+        actual_archive_sha.as_bytes(),
+        expected_archive_sha.as_bytes(),
+    ) {
+        return Err(format!(
+            "Archive SHA-256 verification failed for '{}' — discarded unverified download.",
+            pack.title
+        ));
+    }
+
+    validate_tar_archive_before_extract(part_path, cancel)?;
+    make_owner_only_dir(staging_dir)
+        .map_err(|e| format!("Could not create staging directory: {e}"))?;
+
+    let mut extract_args = vec![
+        OsStr::new("-xzf"),
+        part_path.as_os_str(),
+        OsStr::new("-C"),
+        staging_dir.as_os_str(),
+    ];
+    #[cfg(unix)]
+    {
+        extract_args.push(OsStr::new("--no-same-owner"));
+        extract_args.push(OsStr::new("--no-same-permissions"));
+    }
+    run_tar_checked(&extract_args, cancel).map_err(|e| {
+        if e == "cancelled" {
+            e
+        } else {
+            format!(
+                "Could not extract verified archive for '{}': {e}",
+                pack.title
+            )
+        }
+    })?;
+    reject_any_symlink_in_tree(staging_dir)
+        .map_err(|e| format!("Refused unsafe extracted archive for '{}': {e}", pack.title))?;
+
+    let mut first_part_prefix = String::new();
+    for pin in required_pins {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let staged_file = staging_dir.join(&pin.path);
+        if reject_symlink_path(&staged_file).is_err()
+            || !fs::symlink_metadata(&staged_file).is_ok_and(|m| m.file_type().is_file())
+        {
+            return Err(format!(
+                "Refused non-regular or symlink entry inside extracted archive for '{}'.",
+                pack.title
+            ));
+        }
+        let actual = sha256_file_hex(&staged_file)
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !constant_time_eq(
+            actual.as_bytes(),
+            pin.sha256.trim().to_ascii_lowercase().as_bytes(),
+        ) {
+            return Err(format!(
+                "Extracted file '{}' failed pinned SHA-256 verification.",
+                pin.part
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = part_install_permissions(&pin.part);
+            fs::set_permissions(&staged_file, fs::Permissions::from_mode(mode)).map_err(|e| {
+                format!(
+                    "Could not apply permissions on extracted file '{}': {e}",
+                    pin.part
+                )
+            })?;
+        }
+        if first_part_prefix.is_empty() {
+            first_part_prefix = actual.chars().take(10).collect();
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    install_verified_staging_files(data_dir, staging_dir, pack.id, required_pins)
+        .map_err(|e| format!("Could not install verified files for '{}': {e}", pack.title))?;
+    Ok(first_part_prefix)
 }
 
 const SUPPORT_LINKS: &[(&str, &str, &str, &str, &str)] = &[
@@ -1303,6 +1801,7 @@ impl WorkspaceWindow {
     fn start_runtime_pack_check_or_install(
         &mut self,
         pack: RuntimePackSpec,
+        force_reinstall: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1326,10 +1825,11 @@ impl WorkspaceWindow {
             RuntimePackStatus::InstalledUnverified { .. }
                 | RuntimePackStatus::InstalledVerified { .. }
         );
+        let is_network_download = force_reinstall || !already_on_disk;
         let offline = snap.offline_session_enforced;
         let profile = snap.security_profile;
         let must_use_tor = pack.requires_tor || profile == SecurityProfile::AnonCloud;
-        if !already_on_disk {
+        if is_network_download {
             if offline {
                 self.update_settings_ui(cx, |s| {
                     s.d.pack_notice = Some(format!(
@@ -1370,16 +1870,15 @@ impl WorkspaceWindow {
         let tx_finish = tx.clone();
         let data_dir_worker = data_dir.clone();
         let join = self.service.runtime_bridge().spawn(async move {
-            let (status, notice) = run_pack_verify_or_install(
+            let req = PackInstallRequest {
                 pack,
-                data_dir_worker,
+                data_dir: data_dir_worker,
                 profile,
                 offline,
-                snap.tor_available,
-                cancel_worker,
-                tx,
-            )
-            .await;
+                tor_available: snap.tor_available,
+                force_reinstall,
+            };
+            let (status, notice) = run_pack_verify_or_install(req, cancel_worker, tx).await;
             let _ = tx_finish
                 .send(PackWorkerEvent::Finished { status, notice })
                 .await;
@@ -1394,7 +1893,9 @@ impl WorkspaceWindow {
                 pack.id,
                 ActivePackJob {
                     pack_gen: pgen,
+                    is_network_download,
                     requires_tor: must_use_tor,
+                    via_tor: is_network_download && must_use_tor,
                     cancel,
                     abort: Some(Box::new(move || join.abort())),
                 },
@@ -1404,6 +1905,7 @@ impl WorkspaceWindow {
         self.update_settings_ui(cx, |s| s.d.pack_notice = None);
 
         let db_path = self.service.db_path();
+        let job_via_tor = is_network_download && must_use_tor;
         cx.spawn(async move |weak, cx| {
             while let Ok(ev) = rx.recv().await {
                 let mut done = false;
@@ -1422,7 +1924,7 @@ impl WorkspaceWindow {
                         if live.locked {
                             return false;
                         }
-                        if already_on_disk {
+                        if !is_network_download {
                             return true;
                         }
                         if live.offline_session_enforced
@@ -1432,7 +1934,7 @@ impl WorkspaceWindow {
                         }
                         let live_needs_tor = pack.requires_tor
                             || live.security_profile == SecurityProfile::AnonCloud;
-                        !live_needs_tor || live.tor_available
+                        !live_needs_tor || (job_via_tor && live.tor_available)
                     });
                     if !live_ok {
                         let d = this.service.data_dir();
@@ -1495,7 +1997,7 @@ impl WorkspaceWindow {
     ) -> Div {
         let sess = self.session.read(cx).clone();
         let data_dir = self.service.data_dir();
-        let statuses = RuntimePacksGlobal::sync_and_snapshot(
+        let (statuses, _) = RuntimePacksGlobal::sync_and_snapshot(
             &self.window_id,
             &data_dir,
             sess.security_profile,
@@ -1504,7 +2006,14 @@ impl WorkspaceWindow {
             sess.locked,
             cx,
         );
-        let mut packs_col = col().gap_3();
+        let ws_weak = cx.weak_entity();
+        let mut packs_col = col().gap_3().child(window_mount_hook(move |window, cx| {
+            let _ = ws_weak.update(cx, |this, cx| {
+                let wid = this.window_id.clone();
+                let sess_ent = this.session.clone();
+                RuntimePacksGlobal::bind_window_lifecycle(&wid, &sess_ent, window, cx);
+            });
+        }));
         if break_mode == BreakUiMode::Empty {
             return packs_col.child(banner(
                 NoticeTone::Neutral,
@@ -1564,6 +2073,8 @@ impl WorkspaceWindow {
                         RuntimePackStatus::InstalledUnverified { .. }
                             | RuntimePackStatus::InstalledVerified { .. }
                     );
+                    let needs_reinstall =
+                        matches!(st, RuntimePackStatus::InstalledNeedsReinstall { .. });
                     let needs_tor_now =
                         pack.requires_tor || sess.security_profile == SecurityProfile::AnonCloud;
                     let can_act = !sess.locked
@@ -1572,6 +2083,9 @@ impl WorkspaceWindow {
                     let detail = match &st {
                         RuntimePackStatus::Error(err) => {
                             format!("{status_text} · {}", middle_truncate(err, 88))
+                        }
+                        RuntimePackStatus::InstalledNeedsReinstall { reason, .. } => {
+                            format!("{status_text} · {}", middle_truncate(reason, 88))
                         }
                         RuntimePackStatus::InstalledVerified { .. }
                         | RuntimePackStatus::InstalledUnverified { .. } => {
@@ -1609,6 +2123,8 @@ impl WorkspaceWindow {
                             "Local only"
                         } else if needs_tor_now && !tor_available {
                             "Requires Tor"
+                        } else if needs_reinstall {
+                            "Reinstall"
                         } else {
                             "Verify / Install"
                         };
@@ -1618,7 +2134,12 @@ impl WorkspaceWindow {
                             BtnStyle::Ghost,
                             !can_act,
                             move |this, window, cx| {
-                                this.start_runtime_pack_check_or_install(pack, window, cx);
+                                this.start_runtime_pack_check_or_install(
+                                    pack,
+                                    needs_reinstall,
+                                    window,
+                                    cx,
+                                );
                             },
                             cx,
                         )
