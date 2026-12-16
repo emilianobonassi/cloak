@@ -364,6 +364,7 @@ mod tests {
             display_name: "Test Verified GGUF".into(),
             role: ModelRole::FastSmall,
             role_title: "Fast & small".into(),
+            catalog_category: Default::default(),
             summary: "Loopback verification model".into(),
             repo: "regents/test-model".into(),
             revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
@@ -476,7 +477,12 @@ mod tests {
                 .id,
             "qwen35-4b"
         );
-        assert!(resolve_downloadable_model_spec("nvidia-nemotron-3.5-decision-8b-nvfp4").is_none());
+        assert_eq!(
+            resolve_downloadable_model_spec("nvidia-nemotron-3.5-decision-8b-nvfp4")
+                .expect("Nemotron pinned in 0.11.5 curated catalog")
+                .id,
+            "nvidia-nemotron-3.5-decision-8b-nvfp4"
+        );
         assert!(resolve_downloadable_model_spec("worst-nemotron-long").is_none());
         assert!(resolve_downloadable_model_spec("../escape").is_none());
     }

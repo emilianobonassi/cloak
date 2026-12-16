@@ -217,42 +217,7 @@ pub(crate) fn build_local_model_catalog(
             })
     };
 
-    // 1. Featured Fast Decisions model: NVIDIA Nemotron-3.5-Decision-8B-NVFP4.
-    let nemotron_installed = host_installed
-        .iter()
-        .find(|m| m.id.contains("nemotron"))
-        .is_some_and(|m| m.installed);
-    seen_keys.insert("nvidia-nemotron-3.5-decision-8b-nvfp4".to_owned());
-    entries.push(LocalModelEntry {
-        id: "nvidia-nemotron-3.5-decision-8b-nvfp4".into(),
-        display_name: "NVIDIA Nemotron-3.5-Decision-8B-NVFP4".into(),
-        category: ModelCategoryTab::FastDecisions,
-        engine: "llama.cpp / MLX (NVFP4)".into(),
-        repo: "nvidia/Nemotron-3.5-Decision-8B-NVFP4".into(),
-        revision: "main".into(),
-        download_url: hf_tree_url("nvidia/Nemotron-3.5-Decision-8B-NVFP4", "main"),
-        license: "NVIDIA Open Model".into(),
-        summary: concat!(
-            "Fast 8B decision & staged-triage specialist for tool routing, ",
-            "structured JSON decisions, and instant local classification on 12 GB+ machines."
-        )
-        .into(),
-        download_gb: 5.1,
-        working_memory_gb: 6.4,
-        min_ram_gib: 12,
-        context_tokens: 32_768,
-        installed: nemotron_installed,
-        has_partials: false,
-        partial_bytes: 0,
-        pinned_catalog_id: None,
-        opt_in_large: false,
-        supports_vision: false,
-        supports_tools: true,
-        recommended_for_host: false,
-        highlight_tag: Some("Staged Decision".into()),
-    });
-
-    // 2. Full tested local models catalog from `reference/tested-local-models.json`.
+    // 1. Full tested local models catalog from `reference/tested-local-models.json`.
     if let Ok(raw_list) = serde_json::from_str::<Vec<RawTestedModel>>(TESTED_LOCAL_MODELS_JSON) {
         for raw in raw_list {
             let curated_match = curated_by_manifest.get(&raw.id).copied().or_else(|| {

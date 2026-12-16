@@ -2278,6 +2278,7 @@ mod tests {
             display_name: "Loopback Verified Test Model".into(),
             role: ModelRole::FastSmall,
             role_title: "Fast & small".into(),
+            catalog_category: Default::default(),
             summary: "Test model".into(),
             repo: "regents/test-model".into(),
             revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
@@ -2426,8 +2427,8 @@ mod tests {
             view.update(cx, |v, cx| {
                 v.refresh_all_stores(cx);
                 v.handle_model_download_click(
-                    "nvidia-nemotron-3.5-decision-8b-nvfp4",
-                    "NVIDIA Nemotron-3.5-Decision-8B-NVFP4",
+                    "unpinned-manual-preview",
+                    "Unpinned Manual Preview Model",
                     cx,
                 );
             });
@@ -2793,8 +2794,8 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.handle_model_download_click(
-                    "nvidia-nemotron-3.5-decision-8b-nvfp4",
-                    "NVIDIA Nemotron-3.5-Decision-8B-NVFP4",
+                    "unpinned-manual-preview",
+                    "Unpinned Manual Preview Model",
                     cx,
                 );
             });
