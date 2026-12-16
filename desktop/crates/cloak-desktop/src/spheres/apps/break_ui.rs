@@ -1,9 +1,16 @@
-//! Dev-only `/break-ui` worst-case fixtures for Connected Apps, Agent Home (17+ MCP domains),
+//! Dev-only `/break-ui` preview fixtures for Connected Apps, Agent Home (19 MCP domains),
 //! Project Context Packs, side-effect-free Job Journal, and Virtualized Live Activity.
+//!
+//! Honesty contract: `BreakUiMode::Normal` NEVER fabricates proposals, packs, jobs, leases,
+//! grants, or activity events. Synthetic fixtures appear strictly in explicit preview modes
+//! (`BreakUiMode::One`, `WorstCase`, `Huge`).
 
+use super::state::{PermissionGrantUiRow, RemoteLeaseUiRow};
 use cloak_core::agent_home::JobState;
 use cloak_core::app_platform::PendingProposalStatus;
+use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
 use cloak_ui_kit::BreakUiMode;
+use std::collections::BTreeSet;
 
 /// All 19 canonical Agent Home MCP domains (17 core + Zama + Arcium Blackthorn).
 pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
@@ -72,13 +79,95 @@ pub struct LiveActivityRow {
     pub timestamp_label: String,
 }
 
+pub fn preview_remote_leases(
+    mode: BreakUiMode,
+    dismissed: &BTreeSet<String>,
+) -> Vec<RemoteLeaseUiRow> {
+    let items = match mode {
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => vec![RemoteLeaseUiRow {
+            id: "rmcp-preview-01".into(),
+            label: "Preview Cloud Hermes Runner".into(),
+            token_prefix: "cloak-rmcp-7f2a…".into(),
+            remaining_minutes: 42,
+            allowed_tool_count: 5,
+            call_count: 19,
+            secrets_redacted: 2,
+        }],
+        BreakUiMode::WorstCase | BreakUiMode::Huge => vec![
+            RemoteLeaseUiRow {
+                id: "rmcp-worst-01".into(),
+                label: "enterprise-eu-automated-release-orchestrator-unbreakable-runner-01".into(),
+                token_prefix: "cloak-rmcp-ffff9999…".into(),
+                remaining_minutes: 5,
+                allowed_tool_count: 14,
+                call_count: 9_842,
+                secrets_redacted: 47,
+            },
+            RemoteLeaseUiRow {
+                id: "rmcp-preview-01".into(),
+                label: "Preview Cloud Hermes Runner".into(),
+                token_prefix: "cloak-rmcp-7f2a…".into(),
+                remaining_minutes: 42,
+                allowed_tool_count: 5,
+                call_count: 19,
+                secrets_redacted: 2,
+            },
+        ],
+    };
+    items
+        .into_iter()
+        .filter(|l| !dismissed.contains(&l.id))
+        .collect()
+}
+
+pub fn preview_perm_grants(
+    mode: BreakUiMode,
+    dismissed: &BTreeSet<String>,
+) -> Vec<PermissionGrantUiRow> {
+    let items = match mode {
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => vec![PermissionGrantUiRow {
+            id: "grant-preview-01".into(),
+            app_name: "Claude Code".into(),
+            scope: ContextPermissionScope::ReadLibraryFiles,
+            duration: PermissionDuration::OneHour,
+            remaining_uses: Some(12),
+            budget_label: "$2.50 remaining".into(),
+        }],
+        BreakUiMode::WorstCase | BreakUiMode::Huge => vec![
+            PermissionGrantUiRow {
+                id: "grant-worst-01".into(),
+                app_name: "UnbreakableLongThirdPartyCodingAgentWorkspaceRunnerApp-v2026.12".into(),
+                scope: ContextPermissionScope::ReadLibraryFiles,
+                duration: PermissionDuration::Once,
+                remaining_uses: Some(1),
+                budget_label: "$999,999.99 remaining".into(),
+            },
+            PermissionGrantUiRow {
+                id: "grant-preview-02".into(),
+                app_name: "Hermes".into(),
+                scope: ContextPermissionScope::ReadProjects,
+                duration: PermissionDuration::UntilRevoked,
+                remaining_uses: None,
+                budget_label: "Local $0".into(),
+            },
+        ],
+    };
+    items
+        .into_iter()
+        .filter(|g| !dismissed.contains(&g.id))
+        .collect()
+}
+
+/// Synthetic cross-domain proposals strictly for explicit dev preview modes (`Normal`/`Empty` = empty).
 pub fn build_unified_proposals(
     mode: BreakUiMode,
     policy_epoch: u64,
     offline: bool,
 ) -> Vec<UnifiedProposalRow> {
     match mode {
-        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => vec![UnifiedProposalRow {
             id: "prop-one-1".into(),
             domain_id: "agent_home_packs".into(),
@@ -96,9 +185,9 @@ pub fn build_unified_proposals(
                 id: "prop-wc-1".into(),
                 domain_id: "taskmarket".into(),
                 domain_title: "Taskmarket".into(),
-                title: "Aleksandra Wiśniewska-Kowalczyk · Submit benchmark verification bundle for task #9948271".into(),
+                title: "Aleksandra Wiśniewska-Kowalczyk · Submit benchmark verification bundle #9948271".into(),
                 exact_effect: concat!(
-                    "Upload redacted deliverable archive ",
+                    "Upload redacted archive ",
                     "(sha256:9f4e2a8c7d10b4c6f891a2e554d0c7e138b6a192e5f0d8a3c4b712e904a6c11f) ",
                     "to Taskmarket"
                 )
@@ -134,68 +223,6 @@ pub fn build_unified_proposals(
                 wallet_proposal_id: None,
             },
         ],
-        BreakUiMode::Normal => vec![
-            UnifiedProposalRow {
-                id: "prop-tm-1".into(),
-                domain_id: "taskmarket".into(),
-                domain_title: "Taskmarket".into(),
-                title: "Stage clean-room submission for Rust parser task".into(),
-                exact_effect: "Run narrow checks & prepare redacted submission zip (0 secrets found).".into(),
-                proposed_by: "Claude Code".into(),
-                status: if offline { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
-                stale_reason: offline.then(|| "Strict Offline Session active.".into()),
-                cost_micro_usd: Some(750_000),
-                wallet_proposal_id: None,
-            },
-            UnifiedProposalRow {
-                id: "prop-pack-1".into(),
-                domain_id: "agent_home_packs".into(),
-                domain_title: "Agent Home Packs".into(),
-                title: "Commit handoff artifact to Juniper Pottery pack".into(),
-                exact_effect: "Write non-overwriting 0600 handoff file + Ed25519 signed receipt.".into(),
-                proposed_by: "Hermes".into(),
-                status: PendingProposalStatus::Pending,
-                stale_reason: None,
-                cost_micro_usd: None,
-                wallet_proposal_id: None,
-            },
-            UnifiedProposalRow {
-                id: "prop-nb-1".into(),
-                domain_id: "notebooks".into(),
-                domain_title: "Notebooks".into(),
-                title: "Cell edit in q4-forecast.py (local reversible)".into(),
-                exact_effect: "Update cell #4 rolling median calculation; source-only default kept.".into(),
-                proposed_by: "OpenCode".into(),
-                status: PendingProposalStatus::Pending,
-                stale_reason: None,
-                cost_micro_usd: None,
-                wallet_proposal_id: None,
-            },
-            UnifiedProposalRow {
-                id: "prop-pearl-1".into(),
-                domain_id: "pearl".into(),
-                domain_title: "Pearl".into(),
-                title: "Enterprise EU batch evaluation (8 prompts)".into(),
-                exact_effect: "Pin strictly to inference-eu.pearlresearch.ai; cap $0.40.".into(),
-                proposed_by: "Codex".into(),
-                status: if offline { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
-                stale_reason: offline.then(|| "Strict Offline Session active.".into()),
-                cost_micro_usd: Some(400_000),
-                wallet_proposal_id: None,
-            },
-            UnifiedProposalRow {
-                id: "prop-bt-1".into(),
-                domain_id: "blackthorn".into(),
-                domain_title: "Blackthorn".into(),
-                title: "Verify Arcium 3-party MPC policy refresh".into(),
-                exact_effect: "Cross-check policy SHA-256 against Sigstore Rekor log #4123639605.".into(),
-                proposed_by: "Cloak Agent".into(),
-                status: PendingProposalStatus::Pending,
-                stale_reason: None,
-                cost_micro_usd: None,
-                wallet_proposal_id: None,
-            },
-        ],
         BreakUiMode::Huge => (0..1_020usize)
             .map(|i| {
                 let (dom_id, dom_title) = ALL_MCP_DOMAINS[i % ALL_MCP_DOMAINS.len()];
@@ -223,9 +250,10 @@ pub fn build_unified_proposals(
     }
 }
 
+/// Preview Context Packs strictly for explicit dev preview modes (`Normal`/`Empty` = empty).
 pub fn build_context_packs(mode: BreakUiMode) -> Vec<ContextPackUiRow> {
     match mode {
-        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => vec![ContextPackUiRow {
             id: "pack-juniper".into(),
             title: "Juniper Pottery".into(),
@@ -235,10 +263,10 @@ pub fn build_context_packs(mode: BreakUiMode) -> Vec<ContextPackUiRow> {
             handoff_count: 1,
             scopes_summary: "ReadProjects · WritePackHandoffs".into(),
         }],
-        _ => vec![
+        BreakUiMode::WorstCase | BreakUiMode::Huge => vec![
             ContextPackUiRow {
                 id: "pack-juniper".into(),
-                title: "Juniper Pottery Workshop".into(),
+                title: "Juniper Pottery Workshop · Aleksandra Wiśniewska-Kowalczyk".into(),
                 version: 4,
                 sha256: "sha256:4a9c71e2b8f014c9d3a108f2e6b7c5412a8e910f4c3d7b21a5e8f01c2d4a9b10"
                     .into(),
@@ -258,9 +286,10 @@ pub fn build_context_packs(mode: BreakUiMode) -> Vec<ContextPackUiRow> {
     }
 }
 
+/// Preview Job Journal rows strictly for explicit dev preview modes (`Normal`/`Empty` = empty).
 pub fn build_job_journal_rows(mode: BreakUiMode) -> Vec<JobJournalUiRow> {
     match mode {
-        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => vec![JobJournalUiRow {
             job_id: "job-9a01c4".into(),
             op_id: "agent_home.handoff.commit".into(),
@@ -268,7 +297,7 @@ pub fn build_job_journal_rows(mode: BreakUiMode) -> Vec<JobJournalUiRow> {
             summary: "Handoff committed + Ed25519 receipt sealed (verified on disk).".into(),
             updated_label: "10m ago".into(),
         }],
-        _ => vec![
+        BreakUiMode::WorstCase | BreakUiMode::Huge => vec![
             JobJournalUiRow {
                 job_id: "job-9a01c4".into(),
                 op_id: "agent_home.handoff.commit".into(),
@@ -295,9 +324,10 @@ pub fn build_job_journal_rows(mode: BreakUiMode) -> Vec<JobJournalUiRow> {
     }
 }
 
+/// Synthetic Live Activity rows strictly for explicit dev preview modes (`Normal`/`Empty` = empty).
 pub fn build_extra_activity_rows(mode: BreakUiMode, base_seq: u64) -> Vec<LiveActivityRow> {
     match mode {
-        BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => vec![LiveActivityRow {
             seq: base_seq + 1,
             category: "Firewall",
@@ -311,8 +341,11 @@ pub fn build_extra_activity_rows(mode: BreakUiMode, base_seq: u64) -> Vec<LiveAc
             LiveActivityRow {
                 seq: base_seq + 1,
                 category: "Firewall",
-                source: "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com".into(),
-                title: "Blocked Stripe live key + AWS access key before leaving localhost:8742".into(),
+                source:
+                    "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind.example"
+                        .into(),
+                title: "Blocked Stripe live key + AWS access key before leaving localhost:8742"
+                    .into(),
                 detail: "0 bytes transmitted upstream · Automatic secret blocking active.".into(),
                 outcome: "Blocked",
                 timestamp_label: "2m ago".into(),
@@ -330,39 +363,11 @@ pub fn build_extra_activity_rows(mode: BreakUiMode, base_seq: u64) -> Vec<LiveAc
                 seq: base_seq + 3,
                 category: "Lifecycle",
                 source: "Cloak Host".into(),
-                title: "Hard-locked review session and cleared owned clipboard secret on sleep".into(),
+                title: "Hard-locked review session and cleared owned clipboard secret on sleep"
+                    .into(),
                 detail: "Fresh presence snapshot required before resuming custody actions.".into(),
                 outcome: "Locked",
                 timestamp_label: "1h ago".into(),
-            },
-        ],
-        BreakUiMode::Normal => vec![
-            LiveActivityRow {
-                seq: base_seq + 1,
-                category: "Firewall",
-                source: "Claude Code".into(),
-                title: "Masked 3 personal items ([EMAIL_1], [PATH_1], [ORG_1])".into(),
-                detail: "Rehydrated cleanly on response · 0 secrets leaked.".into(),
-                outcome: "Masked",
-                timestamp_label: "4m ago".into(),
-            },
-            LiveActivityRow {
-                seq: base_seq + 2,
-                category: "MCP",
-                source: "Hermes".into(),
-                title: "cloak_get_projects (read-only grant #grant-hermes-proj)".into(),
-                detail: "Returned 2 scoped projects over localhost Context MCP.".into(),
-                outcome: "Allowed",
-                timestamp_label: "11m ago".into(),
-            },
-            LiveActivityRow {
-                seq: base_seq + 3,
-                category: "Firewall",
-                source: "OpenCode".into(),
-                title: "Blocked AWS credential pattern before leaving device".into(),
-                detail: "Stopped at 127.0.0.1:8742 · 0 bytes sent upstream.".into(),
-                outcome: "Blocked",
-                timestamp_label: "29m ago".into(),
             },
         ],
         BreakUiMode::Huge => {

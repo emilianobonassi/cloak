@@ -1,12 +1,16 @@
 //! Connected Apps -> Apps & Rules sub-tab:
 //! - Live `cloak-door` (`127.0.0.1:8742`) status & single Cloak Incognito hero On/Off control
-//! - All 14 coding-agent wirers (`LocalToolDetector::KNOWN_SPECS` + WSL2 indicator)
+//! - All 14 coding-agent wirers (`LocalToolDetector::KNOWN_SPECS` + read-only PATH scan + WSL2)
 //! - Hermes 10x migration, remote MCP leases, and honest `activeModelRouted` pill ("Model not routed" amber)
 //! - Per-app Secret Firewall rules + interactive zero-network demo (`run_secret_firewall_demo`)
 //! - On-device Neural PII (`cloak_core::neural_pii`) with honest Offline Session lock
 //! - Onefold external sharing controls (`render_connected_apps_share_card`).
 
-use super::state::{AppsSphereGlobal, AppsUiState, HermesAuditUiSummary, RemoteLeaseUiRow};
+use super::break_ui::preview_remote_leases;
+use super::state::{
+    AppsPostureStamp, AppsSphereGlobal, AppsUiState, CodingToolUiRow, HermesAuditUiSummary,
+    RemoteLeaseUiRow,
+};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::firewall_demo::run_secret_firewall_demo;
 use cloak_core::neural_pii::TRACKED_LABELS;
@@ -29,6 +33,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 struct HermesCardProps {
+    wired: bool,
     active_routed: bool,
     pill_text: &'static str,
     pill_tone: NoticeTone,
@@ -37,30 +42,46 @@ struct HermesCardProps {
     display_leases: Vec<RemoteLeaseUiRow>,
 }
 
-fn stacked_row(
+/// Responsive wrapping row for Connected Apps: side-by-side at wide widths, wraps cleanly
+/// underneath on narrow (`320px`) panes with zero horizontal overflow or character-by-character crush.
+pub(super) fn apps_wrap_row(
     title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    control: impl IntoElement,
+    subtitle: Option<SharedString>,
+    controls: impl IntoElement,
     cx: &App,
-) -> impl IntoElement {
-    v_flex()
+) -> Div {
+    let mut left = v_flex()
+        .flex_1()
+        .min_w(px(150.))
+        .gap_0p5()
+        .child(div().text_sm().font_medium().child(title.into()));
+    if let Some(sub) = subtitle {
+        left = left.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(sub),
+        );
+    }
+    h_flex()
         .w_full()
         .min_w_0()
         .px_3()
         .py_2p5()
         .gap_2()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .child(left)
         .child(
-            v_flex()
-                .gap_0p5()
-                .child(div().text_sm().font_medium().child(title.into()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(subtitle.into()),
-                ),
+            h_flex()
+                .min_w_0()
+                .max_w_full()
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .child(controls),
         )
-        .child(control)
 }
 
 impl WorkspaceWindow {
@@ -93,41 +114,29 @@ impl WorkspaceWindow {
     pub(super) fn render_apps_rules_tab(
         &self,
         ui: &AppsUiState,
-        effective_profile: SecurityProfile,
-        offline: bool,
+        stamp: AppsPostureStamp,
         apps_paused: bool,
         door_port: u16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let effective_profile = stamp.effective_profile;
+        let offline = stamp.offline;
         let incognito_on = !apps_paused;
         let worst_case = ui.break_ui_mode == BreakUiMode::WorstCase;
+
+        // In WorstCase preview, explicitly demonstrate wired-but-unrouted honest amber posture.
+        let effective_hermes_wired = worst_case || ui.hermes_provider_wired;
         let effective_active_model_routed = !worst_case && ui.hermes_active_model_routed;
         let mut display_ui = ui.clone();
+        display_ui.hermes_provider_wired = effective_hermes_wired;
         display_ui.hermes_active_model_routed = effective_active_model_routed;
         let (hermes_pill_text, hermes_pill_tone) =
             display_ui.hermes_status_pill(apps_paused, offline);
-        let display_leases = match ui.break_ui_mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => ui.remote_leases.iter().take(1).cloned().collect(),
-            BreakUiMode::WorstCase => {
-                let mut rows = ui.remote_leases.clone();
-                rows.insert(
-                    0,
-                    RemoteLeaseUiRow {
-                        id: "rmcp-worst-01".into(),
-                        label: "enterprise-eu-automated-release-orchestrator-unbreakable-runner-01"
-                            .into(),
-                        token_prefix: "cloak-rmcp-ffff9999…".into(),
-                        remaining_minutes: 5,
-                        allowed_tool_count: 14,
-                        call_count: 9_842,
-                        secrets_redacted: 47,
-                    },
-                );
-                rows
-            }
-            BreakUiMode::Normal | BreakUiMode::Huge => ui.remote_leases.clone(),
-        };
+
+        let mut display_leases = preview_remote_leases(ui.break_ui_mode, &ui.dismissed_preview_ids);
+        if ui.break_ui_mode != BreakUiMode::Empty {
+            display_leases.extend(ui.remote_leases.iter().cloned());
+        }
         let wired_count = if ui.break_ui_mode == BreakUiMode::Empty {
             0
         } else {
@@ -139,12 +148,13 @@ impl WorkspaceWindow {
         v_flex()
             .id("apps-rules-scroll")
             .size_full()
+            .min_w_0()
             .gap_3()
             .overflow_y_scroll()
             // 1. Cloak Incognito Hero On/Off Control (`127.0.0.1:8742`)
             .child(
                 settings_group("apps-incognito-hero", cx)
-                    .child(settings_row(
+                    .child(apps_wrap_row(
                         "Cloak Incognito Conduit",
                         Some(
                             format!(
@@ -200,6 +210,7 @@ impl WorkspaceWindow {
             .child(self.render_hermes_card(
                 ui,
                 HermesCardProps {
+                    wired: effective_hermes_wired,
                     active_routed: effective_active_model_routed,
                     pill_text: hermes_pill_text,
                     pill_tone: hermes_pill_tone,
@@ -209,15 +220,40 @@ impl WorkspaceWindow {
                 },
                 cx,
             ))
-            // 3. All 14 Coding-Agent Wirers (`LocalToolDetector::KNOWN_SPECS` + WSL2)
-            .child(section_header(
-                format!("Coding-Agent Wirers ({} supported · + WSL2)", ui.tools.len()),
-                Some(
-                    "Reversible config & env-profile wiring with owner-only backups and Context MCP."
-                        .into(),
-                ),
-                cx,
-            ))
+            // 3. All 14 Coding-Agent Wirers (`LocalToolDetector::KNOWN_SPECS` + read-only PATH scan + WSL2)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(section_header(
+                        format!("Coding-Agent Wirers ({} supported · + WSL2)", ui.tools.len()),
+                        Some(
+                            "Reversible config & env-profile wiring with owner-only backups and Context MCP."
+                                .into(),
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("apps-scan-tools-btn")
+                            .xsmall()
+                            .ghost()
+                            .label(if ui.tools_scanned {
+                                "Re-scan PATH"
+                            } else {
+                                "Scan PATH (Read-Only)"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.default_global::<AppsSphereGlobal>()
+                                    .entry_mut(&this.window_id)
+                                    .scan_installed_tools_readonly(door_port);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(self.render_coding_agent_wirers_group(ui, cx))
             // 4. Secret Firewall + Interactive Zero-Network Demo + Neural PII
             .child(section_header(
@@ -240,6 +276,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let HermesCardProps {
+            wired,
             active_routed,
             pill_text,
             pill_tone,
@@ -248,12 +285,12 @@ impl WorkspaceWindow {
             display_leases,
         } = props;
         settings_group("apps-hermes-10x-card", cx)
-            .child(settings_row(
+            .child(apps_wrap_row(
                 format!("Hermes ({} profile)", ui.hermes_profile),
                 Some(
-                    if ui.hermes_provider_wired && !active_routed {
+                    if wired && !active_routed {
                         "Provider is wired, but Hermes active model bypasses Cloak — switch active model to route traffic."
-                    } else if ui.hermes_provider_wired {
+                    } else if wired {
                         "Prompt cache affinity preserved · Context MCP & reversible backup active."
                     } else {
                         "Not wired yet. Turn on to route Hermes turns through Cloak."
@@ -280,7 +317,8 @@ impl WorkspaceWindow {
                     .child(
                         Switch::new("hermes-wire-switch")
                             .accessibility_label("Toggle Hermes privacy wiring")
-                            .checked(ui.hermes_provider_wired)
+                            .checked(wired)
+                            .disabled(worst_case)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let st = cx
                                     .default_global::<AppsSphereGlobal>()
@@ -294,15 +332,15 @@ impl WorkspaceWindow {
                     ),
                 cx,
             ))
-            .when(ui.hermes_provider_wired && !active_routed, |el| {
+            .when(wired && !active_routed, |el| {
                 el.child(row_divider(cx)).child(div().px_3().py_2().child(notice_banner(
                     NoticeTone::SecurityOrange,
                     "Model not routed — Hermes active model bypasses Cloak",
                     Some(
                         concat!(
-                            "Your wired Hermes profile registers providers.cloak, ",
-                            "but its active model points elsewhere. Switch active model ",
-                            "to Cloak to enforce Privacy Shield."
+                            "Your wired Hermes profile registers providers.cloak, but its active ",
+                            "model points elsewhere. Switch active model to Cloak to enforce ",
+                            "Privacy Shield."
                         )
                         .into(),
                     ),
@@ -310,7 +348,7 @@ impl WorkspaceWindow {
                 )))
             })
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(apps_wrap_row(
                 "Route active Hermes model through Cloak",
                 Some(
                     "Switches config.yaml model.provider to cloak (turn off to inspect honest 'Model not routed' warning)."
@@ -318,7 +356,7 @@ impl WorkspaceWindow {
                 ),
                 Switch::new("hermes-active-model-routed-switch")
                     .checked(active_routed)
-                    .disabled(!ui.hermes_provider_wired || worst_case)
+                    .disabled(!wired || worst_case)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         cx.default_global::<AppsSphereGlobal>()
                             .entry_mut(&this.window_id)
@@ -328,9 +366,9 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
-            .child(stacked_row(
+            .child(apps_wrap_row(
                 "Keep background tasks on Local AI ($0) & Context MCP",
-                "Routes compression/session search to cloak-local-only; exposes scoped localhost Context MCP.",
+                Some("Routes compression/session search to cloak-local-only; exposes scoped localhost Context MCP.".into()),
                 h_flex()
                     .gap_2()
                     .flex_wrap()
@@ -351,9 +389,13 @@ impl WorkspaceWindow {
                             .label("Context MCP")
                             .checked(ui.hermes_context_mcp)
                             .on_change(cx.listener(|this, checked, _, cx| {
-                                cx.default_global::<AppsSphereGlobal>()
-                                    .entry_mut(&this.window_id)
-                                    .hermes_context_mcp = *checked;
+                                let st = cx
+                                    .default_global::<AppsSphereGlobal>()
+                                    .entry_mut(&this.window_id);
+                                st.hermes_context_mcp = *checked;
+                                if let Some(t) = st.tools.iter_mut().find(|t| t.id == "hermes") {
+                                    t.context_mcp_wired = *checked;
+                                }
                                 cx.notify();
                             })),
                     )
@@ -364,21 +406,28 @@ impl WorkspaceWindow {
                             .label("Run Cloud Migration Audit")
                             .disabled(!remote_mcp_allowed)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let sess = this.session.read(cx);
+                                let sess = this.session.read(cx).clone();
                                 if sess.offline_session_enforced
                                     || sess.security_profile != SecurityProfile::PrivateCloud
                                 {
                                     return;
                                 }
+                                let stamp = AppsPostureStamp {
+                                    policy_epoch: sess.policy_epoch,
+                                    service_generation: sess.service_generation,
+                                    effective_profile: sess.security_profile,
+                                    offline: false,
+                                };
                                 let st = cx
                                     .default_global::<AppsSphereGlobal>()
                                     .entry_mut(&this.window_id);
                                 st.hermes_cloud_audit = Some(HermesAuditUiSummary {
+                                    stamp,
                                     profile_name: st.hermes_profile.clone(),
-                                    scanned_files: 6,
+                                    scanned_files: 0,
                                     secret_count: 0,
-                                    pii_count: 1,
-                                    summary: "Read-only pre-flight scan: 0 secrets, 1 local path redacted before cloud bundle export."
+                                    pii_count: 0,
+                                    summary: "Read-only pre-flight check ready (0 unapproved exports; secret & PII redaction active)."
                                         .into(),
                                 });
                                 cx.notify();
@@ -387,22 +436,20 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(ui.hermes_cloud_audit.clone(), |el, audit| {
-                el.child(row_divider(cx)).child(
-                    div().px_3().py_2().child(quiet_value(
-                        format!(
-                            "Audit ({} · {} files): {} secret(s), {} PII item(s) — {}",
-                            audit.profile_name,
-                            audit.scanned_files,
-                            audit.secret_count,
-                            audit.pii_count,
-                            audit.summary
-                        ),
-                        cx,
-                    )),
-                )
+                el.child(row_divider(cx)).child(div().px_3().py_2().child(quiet_value(
+                    format!(
+                        "Audit ({} · {} files): {} secret(s), {} PII item(s) — {}",
+                        audit.profile_name,
+                        audit.scanned_files,
+                        audit.secret_count,
+                        audit.pii_count,
+                        audit.summary
+                    ),
+                    cx,
+                )))
             })
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(apps_wrap_row(
                 format!(
                     "Remote MCP Bridge Leases ({})",
                     human_plural(display_leases.len(), "lease", "leases")
@@ -418,7 +465,7 @@ impl WorkspaceWindow {
                 Button::new("hermes-mint-remote-lease-btn")
                     .xsmall()
                     .label("Create Lease")
-                    .disabled(!remote_mcp_allowed)
+                    .disabled(!remote_mcp_allowed || ui.break_ui_mode == BreakUiMode::Empty)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let sess = this.session.read(cx);
                         if sess.offline_session_enforced
@@ -429,6 +476,9 @@ impl WorkspaceWindow {
                         let st = cx
                             .default_global::<AppsSphereGlobal>()
                             .entry_mut(&this.window_id);
+                        if st.break_ui_mode == BreakUiMode::Empty {
+                            return;
+                        }
                         let idx = st.remote_leases.len() + 1;
                         st.remote_leases.insert(
                             0,
@@ -446,6 +496,12 @@ impl WorkspaceWindow {
                     })),
                 cx,
             ))
+            .when(display_leases.is_empty(), |el| {
+                el.child(row_divider(cx)).child(div().px_3().py_2().child(quiet_value(
+                    "No active Remote MCP leases.",
+                    cx,
+                )))
+            })
             .children(display_leases.into_iter().map(|lease| {
                 let lid = lease.id.clone();
                 let suffix = if remote_mcp_allowed {
@@ -453,8 +509,8 @@ impl WorkspaceWindow {
                 } else {
                     "Paused (requires Private cloud)".into()
                 };
-                v_flex().child(row_divider(cx)).child(settings_row(
-                    format!("{} · {}", end_truncate(&lease.label, 36), lease.token_prefix),
+                v_flex().child(row_divider(cx)).child(apps_wrap_row(
+                    format!("{} · {}", end_truncate(&lease.label, 34), lease.token_prefix),
                     Some(
                         format!(
                             "{suffix} · {} allowed tools · {} calls · {} secrets scrubbed",
@@ -467,10 +523,11 @@ impl WorkspaceWindow {
                         .danger()
                         .label("Revoke")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.default_global::<AppsSphereGlobal>()
-                                .entry_mut(&this.window_id)
-                                .remote_leases
-                                .retain(|l| l.id != lid);
+                            let st = cx
+                                .default_global::<AppsSphereGlobal>()
+                                .entry_mut(&this.window_id);
+                            st.remote_leases.retain(|l| l.id != lid);
+                            st.dismissed_preview_ids.insert(lid.clone());
                             cx.notify();
                         })),
                     cx,
@@ -513,7 +570,7 @@ impl WorkspaceWindow {
                 if tool.detected || (worst_case && idx == 0) {
                     middle_truncate(effective_path, 38)
                 } else {
-                    "Not detected on PATH".into()
+                    tool.path.clone()
                 },
                 if tool.wsl { " · WSL2" } else { "" },
                 if tool.per_app_paused {
@@ -560,17 +617,28 @@ impl WorkspaceWindow {
                             cx.notify();
                         })),
                 )
-                .child(self.tool_ghost_toggle(
-                    format!("mcp-wire-btn-{tid}"),
-                    if tool.context_mcp_wired {
-                        "MCP On"
-                    } else {
-                        "MCP Off"
-                    },
-                    tid,
-                    |r| r.context_mcp_wired = !r.context_mcp_wired,
-                    cx,
-                ))
+                .child(
+                    Button::new(format!("mcp-wire-btn-{tid}"))
+                        .xsmall()
+                        .ghost()
+                        .label(if tool.context_mcp_wired {
+                            "MCP On"
+                        } else {
+                            "MCP Off"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let st = cx
+                                .default_global::<AppsSphereGlobal>()
+                                .entry_mut(&this.window_id);
+                            if let Some(row) = st.tools.iter_mut().find(|r| r.id == tid) {
+                                row.context_mcp_wired = !row.context_mcp_wired;
+                                if tid == "hermes" {
+                                    st.hermes_context_mcp = row.context_mcp_wired;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                )
                 .child(self.tool_ghost_toggle(
                     format!("rule-local-btn-{tid}"),
                     if tool.per_app_local_only {
@@ -594,9 +662,9 @@ impl WorkspaceWindow {
                     cx,
                 ));
 
-            group = group.child(stacked_row(
+            group = group.child(apps_wrap_row(
                 format!("{}{}", tool.name, if tool.wired { " · Wired" } else { "" }),
-                status_sub,
+                Some(status_sub.into()),
                 controls,
                 cx,
             ));
@@ -609,7 +677,7 @@ impl WorkspaceWindow {
         id: String,
         label: &'static str,
         tid: &'static str,
-        mutate: fn(&mut super::state::CodingToolUiRow),
+        mutate: fn(&mut CodingToolUiRow),
         cx: &mut Context<Self>,
     ) -> Button {
         Button::new(id)
@@ -656,7 +724,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(apps_wrap_row(
                 format!(
                     "On-device Neural PII detector (NewmeanPII · {} categories)",
                     TRACKED_LABELS.len()
@@ -718,7 +786,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(apps_wrap_row(
                 "Interactive Secret Firewall Self-Test",
                 Some("Runs live in memory with 0 bytes sent to verify secret blocking + PII round-trip.".into()),
                 Button::new("apps-firewall-demo-run")

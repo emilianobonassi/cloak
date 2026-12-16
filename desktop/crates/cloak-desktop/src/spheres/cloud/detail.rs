@@ -1,14 +1,17 @@
 //! ONE parameterized `CloudProviderDetailView` driven by `CloudProviderSchema`,
 //! plus thin provider-specific panels for genuinely unique capabilities (ZERO 18× copy-paste!).
 
+use super::break_ui::preview_near_traces;
+use super::overview::wrap_row;
 use super::schema::{
-    BLACKTHORN_PINNED_MPC_PARTIES, BLACKTHORN_SAMPLE_POLICY, CloudProviderKey, CloudProviderSchema,
-    account_linkage_label, cancellation_label, compute_blackthorn_policy_sha256,
-    execution_location_label, plaintext_access_label, tag_accent_hex, tag_marker,
-    tor_support_label, verification_status_label,
+    BLACKTHORN_EXPECTED_POLICY_SHA256, BLACKTHORN_LIVE_POLICY, BLACKTHORN_PINNED_MPC_PARTIES,
+    CloudProviderKey, CloudProviderSchema, CloudTab, account_linkage_label, cancellation_label,
+    compute_blackthorn_policy_sha256, execution_location_label, is_cloud_tab_allowed,
+    plaintext_access_label, tag_accent_hex, tag_marker, tor_support_label,
+    verification_status_label,
 };
 use super::state::{
-    CloudPostureStamp, CloudSphereGlobal, CloudUiState, OpenGradientTab, OrbioModeTab,
+    CloudPostureStamp, CloudSphereGlobal, CloudUiState, OpenGradientTab, OrbioModeTab, StampedNote,
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
@@ -37,7 +40,7 @@ struct PkceRowSpec {
     btn_id: &'static str,
     title: &'static str,
     default_sub: &'static str,
-    set_status: fn(&mut CloudUiState, String),
+    set_status: fn(&mut CloudUiState, StampedNote),
 }
 
 fn choice_btn(
@@ -48,32 +51,6 @@ fn choice_btn(
 ) -> Button {
     let btn = Button::new(id).xsmall().label(label).on_click(on_click);
     if active { btn.primary() } else { btn.ghost() }
-}
-
-fn stacked_row(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    control: impl IntoElement,
-    cx: &App,
-) -> impl IntoElement {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .px_3()
-        .py_2p5()
-        .gap_2()
-        .child(
-            v_flex()
-                .gap_0p5()
-                .child(div().text_sm().font_medium().child(title.into()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(subtitle.into()),
-                ),
-        )
-        .child(control)
 }
 
 impl WorkspaceWindow {
@@ -122,16 +99,30 @@ impl WorkspaceWindow {
     fn pkce_callback_row(
         &self,
         spec: PkceRowSpec,
-        status: Option<String>,
+        status: Option<&StampedNote>,
+        stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        settings_row(
+        let sub = status
+            .and_then(|n| n.current(stamp))
+            .unwrap_or(spec.default_sub)
+            .to_owned();
+        wrap_row(
             spec.title,
-            Some(status.unwrap_or_else(|| spec.default_sub.into()).into()),
+            Some(sub.into()),
             Button::new(spec.btn_id)
                 .xsmall()
                 .label("Check PKCE Callback")
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    let live = {
+                        let st = cx
+                            .default_global::<CloudSphereGlobal>()
+                            .read_for(&this.window_id);
+                        this.live_cloud_stamp(&st, cx)
+                    };
+                    if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+                        return;
+                    }
                     let key = spec.provider_key;
                     let found = this.service.take_pending_oauth_callback(key).is_some();
                     let msg = if found {
@@ -139,10 +130,15 @@ impl WorkspaceWindow {
                     } else {
                         format!("No pending cloak://oauth/{key}/callback handoff in memory.")
                     };
+                    let st = cx
+                        .default_global::<CloudSphereGlobal>()
+                        .entry_mut(&this.window_id);
                     (spec.set_status)(
-                        cx.default_global::<CloudSphereGlobal>()
-                            .entry_mut(&this.window_id),
-                        msg,
+                        st,
+                        StampedNote {
+                            text: msg,
+                            stamp: live,
+                        },
                     );
                     cx.notify();
                 })),
@@ -160,7 +156,14 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let dark = cx.theme().is_dark();
-        let def = &schema.primary_def;
+        let route_idx = match schema.key {
+            CloudProviderKey::Orbio => usize::from(ui.orbio_mode == OrbioModeTab::Gateway),
+            CloudProviderKey::OpenGradient => {
+                usize::from(ui.og_mode == OpenGradientTab::VerifiedX402)
+            }
+            _ => 0,
+        };
+        let def = schema.route_def(route_idx);
         let pm = &def.privacy_matrix;
         let cap = &def.capabilities;
         let payment_label = match &pm.payment_visibility {
@@ -173,14 +176,11 @@ impl WorkspaceWindow {
                 .clone()
                 .unwrap_or_else(|| "Billed to provider account".to_owned()),
         };
-        let header_sub = if schema.route_labels.is_empty() {
-            schema.subtitle.clone()
+        let routes = schema.route_labels();
+        let header_sub = if routes.is_empty() {
+            schema.subtitle.to_owned()
         } else {
-            format!(
-                "{} · Routes: {}",
-                schema.subtitle,
-                schema.route_labels.join(" / ")
-            )
+            format!("{} · Active route: {}", schema.subtitle, def.display_name)
         };
         let matrix_rows: [(&str, Option<String>, String); 6] = [
             (
@@ -220,7 +220,7 @@ impl WorkspaceWindow {
             if ix > 0 {
                 pm_group = pm_group.child(row_divider(cx));
             }
-            pm_group = pm_group.child(settings_row(
+            pm_group = pm_group.child(wrap_row(
                 label,
                 sub.map(Into::into),
                 quiet_value(val, cx),
@@ -231,6 +231,7 @@ impl WorkspaceWindow {
         v_flex()
             .id(format!("provider-detail-{}", schema.key.id()))
             .size_full()
+            .min_w_0()
             .p_4()
             .gap_4()
             .overflow_y_scroll()
@@ -264,15 +265,10 @@ impl WorkspaceWindow {
                 } else {
                     NoticeTone::SecurityOrange
                 };
-                el.child(notice_banner(
-                    tone,
-                    "Platform & Runtime Scope",
-                    Some(note.into()),
-                    cx,
-                ))
+                el.child(notice_banner(tone, "Platform & Runtime Scope", Some(note.into()), cx))
             })
             .child(self.render_provider_modes_group(schema, taxonomy, dark, cx))
-            .child(self.render_provider_specific_panel(schema.key, ui, stamp, cx))
+            .child(self.render_provider_specific_panel(schema, ui, stamp, cx))
             .child(section_header(
                 "6-Axis Privacy Fact Matrix",
                 Some(
@@ -347,7 +343,7 @@ impl WorkspaceWindow {
                 (Some(b), None) => b.clone(),
                 (None, None) => status.to_owned(),
             };
-            group = group.child(settings_row(
+            group = group.child(wrap_row(
                 format!("{} · {status}", mode.label),
                 Some(sub.into()),
                 tags_row,
@@ -364,12 +360,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let mut group = settings_group(format!("models-{}", schema.key.id()), cx);
         if schema.models.is_empty() {
-            return group.p_3().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Live GET /v1/models discovery loads dynamically once connected."),
-            );
+            return group.p_3().child(quiet_value(
+                "Live GET /v1/models discovery loads dynamically once connected.",
+                cx,
+            ));
         }
         for (idx, m) in schema.models.iter().enumerate() {
             if idx > 0 {
@@ -384,7 +378,7 @@ impl WorkspaceWindow {
                 Some((i, o)) => format!("${i:.2} / ${o:.2} per 1M tok"),
                 None => "Pricing live on connect".into(),
             };
-            group = group.child(settings_row(
+            group = group.child(wrap_row(
                 m.display_name.clone(),
                 Some(
                     format!(
@@ -405,12 +399,12 @@ impl WorkspaceWindow {
     /// Thin provider-specific control panel (strictly unique provider controls only).
     fn render_provider_specific_panel(
         &self,
-        key: CloudProviderKey,
+        schema: &CloudProviderSchema,
         ui: &CloudUiState,
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match key {
+        match schema.key {
             CloudProviderKey::Zkapi => self
                 .render_zkapi_panel(stamp.tor_available, cx)
                 .into_any_element(),
@@ -421,14 +415,14 @@ impl WorkspaceWindow {
                     "Attested Gateway & Signed Per-Reply Receipts",
                     concat!(
                         "Cloak verifies Phala gateway hardware locally and checks a signed ",
-                        "receipt on every reply. Downstream hosts are vouched for by the ",
-                        "gateway; ZDR is contractual."
+                        "receipt per reply. Downstream hosts are vouched for by the gateway; ",
+                        "ZDR is contractual."
                     ),
                     "ACI Verified",
                     cx,
                 )
                 .into_any_element(),
-            CloudProviderKey::Orbio => self.render_orbio_panel(ui, cx).into_any_element(),
+            CloudProviderKey::Orbio => self.render_orbio_panel(ui, stamp, cx).into_any_element(),
             CloudProviderKey::OpenGradient => {
                 self.render_opengradient_panel(ui, cx).into_any_element()
             }
@@ -445,15 +439,17 @@ impl WorkspaceWindow {
                 )
                 .into_any_element(),
             CloudProviderKey::PrimeInference => self.render_prime_panel(ui, cx).into_any_element(),
-            CloudProviderKey::OpenRouter => self.render_openrouter_panel(ui, cx).into_any_element(),
+            CloudProviderKey::OpenRouter => {
+                self.render_openrouter_panel(ui, stamp, cx).into_any_element()
+            }
             CloudProviderKey::Engy => self.render_engy_panel(ui, cx).into_any_element(),
             CloudProviderKey::DeepInfra => self
                 .render_honesty_note_panel(
                     "deepinfra-panel",
                     "DeepInfra Direct API",
                     concat!(
-                        "Direct hosted models document ZDR with exceptions; third-party ",
-                        "models are excluded and not filtered automatically by Cloak."
+                        "Direct hosted models document ZDR with exceptions; third-party models ",
+                        "are excluded and not filtered automatically by Cloak."
                     ),
                     "Direct HTTPS",
                     cx,
@@ -463,15 +459,14 @@ impl WorkspaceWindow {
                 .render_honesty_note_panel(
                     "akashml-panel",
                     "AkashML Managed Credits",
-                    concat!(
-                        "Transient inputs carry up to a 30-day error-log retention exception ",
-                        "(not classified as strict ZDR). No AKT wallet required."
-                    ),
+                    "Transient inputs carry up to a 30-day error-log retention exception (not strict ZDR). No AKT wallet required.",
                     "Direct HTTPS",
                     cx,
                 )
                 .into_any_element(),
-            CloudProviderKey::Malibu => self.render_malibu_panel(ui, cx).into_any_element(),
+            CloudProviderKey::Malibu => {
+                self.render_malibu_panel(schema, ui, stamp, cx).into_any_element()
+            }
             CloudProviderKey::Chutes => self.render_chutes_panel(ui, cx).into_any_element(),
             CloudProviderKey::Blackthorn => {
                 self.render_blackthorn_panel(ui, stamp, cx).into_any_element()
@@ -487,7 +482,7 @@ impl WorkspaceWindow {
         badge: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        settings_group(id, cx).child(settings_row(
+        settings_group(id, cx).child(wrap_row(
             title,
             Some(note.into()),
             quiet_value(badge, cx),
@@ -497,7 +492,7 @@ impl WorkspaceWindow {
 
     fn render_zkapi_panel(&self, tor_available: bool, cx: &mut Context<Self>) -> impl IntoElement {
         settings_group("zkapi-panel", cx)
-            .child(settings_row(
+            .child(wrap_row(
                 "Tor circuit requirement",
                 Some(
                     "zkAPI unconditionally requires Tor; never falls back to direct HTTPS.".into(),
@@ -513,7 +508,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(wrap_row(
                 "Unlinkable ETH ticket pool",
                 Some(
                     "Each prompt spends a fresh one-time ZK ticket with zero account linkage."
@@ -532,10 +527,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let tor_blocked = ui.near_via_tor && !stamp.tor_available;
         let verified_current = !tor_blocked && ui.near_proof_verified_stamp == Some(stamp);
-        let trace = ui
-            .near_traces
+        let traces = preview_near_traces(ui.break_ui_mode);
+        let trace = traces
             .get(ui.near_selected_trace_idx)
-            .or_else(|| ui.near_traces.first());
+            .or_else(|| traces.first());
 
         v_flex()
             .gap_2()
@@ -548,11 +543,7 @@ impl WorkspaceWindow {
                 ))
             })
             .child(notice_banner(
-                if verified_current {
-                    NoticeTone::LiveGreen
-                } else {
-                    NoticeTone::InfoBlue
-                },
+                if verified_current { NoticeTone::LiveGreen } else { NoticeTone::InfoBlue },
                 if verified_current {
                     "Two-Stage E2EE v4 · Stage 2 Streaming Verified (TDX + Ed25519)"
                 } else {
@@ -569,7 +560,7 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("near-10x-controls", cx)
-                    .child(settings_row(
+                    .child(wrap_row(
                         "Hardware + Ed25519 Proof Inspector",
                         Some("Inspect Intel TDX / GPU quotes, gatewayTlsSha256, and wire-byte receipts.".into()),
                         h_flex()
@@ -579,11 +570,7 @@ impl WorkspaceWindow {
                                 Button::new("near-verify-proof-btn")
                                     .xsmall()
                                     .primary()
-                                    .label(if verified_current {
-                                        "Re-verify Proof"
-                                    } else {
-                                        "Verify Enclave Proof"
-                                    })
+                                    .label(if verified_current { "Re-verify Proof" } else { "Verify Enclave Proof" })
                                     .disabled(tor_blocked)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let live = {
@@ -592,15 +579,24 @@ impl WorkspaceWindow {
                                                 .read_for(&this.window_id);
                                             this.live_cloud_stamp(&st, cx)
                                         };
+                                        if live != stamp
+                                            || !is_cloud_tab_allowed(
+                                                CloudTab::Provider(CloudProviderKey::Near),
+                                                live.effective_profile,
+                                                live.offline,
+                                            )
+                                        {
+                                            return;
+                                        }
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
                                             .entry_mut(&this.window_id);
-                                        if live == stamp && (!st.near_via_tor || live.tor_available) {
+                                        if !st.near_via_tor || live.tor_available {
                                             st.near_proof_verified_stamp = Some(live);
                                             st.near_proof_inspector_open = true;
-                                            st.status_notice = Some(
-                                                "NEAR TDX + Ed25519 proof verified for live policy epoch."
-                                                    .into(),
+                                            st.set_notice(
+                                                "NEAR TDX + Ed25519 proof verified for live policy epoch.",
+                                                live,
                                             );
                                         }
                                         cx.notify();
@@ -610,11 +606,7 @@ impl WorkspaceWindow {
                                 Button::new("near-toggle-inspector-btn")
                                     .xsmall()
                                     .ghost()
-                                    .label(if ui.near_proof_inspector_open {
-                                        "Hide Inspector"
-                                    } else {
-                                        "Inspect Proof…"
-                                    })
+                                    .label(if ui.near_proof_inspector_open { "Hide Inspector" } else { "Inspect Proof…" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
@@ -654,58 +646,74 @@ impl WorkspaceWindow {
                                 .px_3()
                                 .py_2p5()
                                 .gap_1p5()
-                                .child(
-                                    h_flex().gap_1p5().flex_wrap().children(
-                                        ui.near_traces.iter().enumerate().map(|(ix, tr)| {
-                                            choice_btn(
-                                                format!("near-trace-{ix}"),
-                                                format!("{} · {}", tr.id, end_truncate(&tr.model, 28)),
-                                                ix == ui.near_selected_trace_idx,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.default_global::<CloudSphereGlobal>()
-                                                        .entry_mut(&this.window_id)
-                                                        .near_selected_trace_idx = ix;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        }),
-                                    ),
-                                )
-                                .when_some(trace, |box_el, tr| {
+                                .when(traces.is_empty(), |box_el| {
+                                    box_el.child(quiet_value(
+                                        concat!(
+                                            "No verified NEAR AI traces captured yet — live ",
+                                            "gatewayTlsSha256 and wire receipts appear after ",
+                                            "your first turn."
+                                        ),
+                                        cx,
+                                    ))
+                                })
+                                .when(!traces.is_empty(), |box_el| {
                                     box_el
-                                        .child(div().text_xs().font_medium().child(format!(
-                                            "{} · {} · {} ms",
-                                            tr.id, tr.stage_label, tr.latency_ms
-                                        )))
-                                        .child(quiet_value(
-                                            format!(
-                                                "Intel TDX/GPU: {} · Ed25519 Receipt: {}",
-                                                if tr.tdx_verified { "Verified" } else { "Unverified" },
-                                                if tr.ed25519_verified { "Verified" } else { "Pending" },
-                                            ),
-                                            cx,
+                                        .child(h_flex().gap_1p5().flex_wrap().children(
+                                            traces.iter().enumerate().map(|(ix, tr)| {
+                                                choice_btn(
+                                                    format!("near-trace-{ix}"),
+                                                    format!("{} · {}", tr.id, end_truncate(&tr.model, 28)),
+                                                    ix == ui.near_selected_trace_idx,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.default_global::<CloudSphereGlobal>()
+                                                            .entry_mut(&this.window_id)
+                                                            .near_selected_trace_idx = ix;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            }),
                                         ))
-                                        .child(quiet_value(
-                                            format!(
-                                                "gatewayTlsSha256: {}",
-                                                middle_truncate(&tr.gateway_tls_sha256, 48)
-                                            ),
-                                            cx,
-                                        ))
-                                        .child(quiet_value(
-                                            format!(
-                                                "wireReceiptSha256: {}",
-                                                middle_truncate(&tr.wire_receipt_sha256, 48)
-                                            ),
-                                            cx,
-                                        ))
+                                        .when_some(trace, |inner, tr| {
+                                            inner
+                                                .child(div().text_xs().font_medium().child(format!(
+                                                    "{} · {} · {} ms",
+                                                    tr.id, tr.stage_label, tr.latency_ms
+                                                )))
+                                                .child(quiet_value(
+                                                    format!(
+                                                        "Intel TDX/GPU: {} · Ed25519 Receipt: {}",
+                                                        if tr.tdx_verified { "Verified" } else { "Unverified" },
+                                                        if tr.ed25519_verified { "Verified" } else { "Pending" },
+                                                    ),
+                                                    cx,
+                                                ))
+                                                .child(quiet_value(
+                                                    format!(
+                                                        "gatewayTlsSha256: {}",
+                                                        middle_truncate(&tr.gateway_tls_sha256, 48)
+                                                    ),
+                                                    cx,
+                                                ))
+                                                .child(quiet_value(
+                                                    format!(
+                                                        "wireReceiptSha256: {}",
+                                                        middle_truncate(&tr.wire_receipt_sha256, 48)
+                                                    ),
+                                                    cx,
+                                                ))
+                                        })
                                 }),
                         )
                     }),
             )
     }
 
-    fn render_orbio_panel(&self, ui: &CloudUiState, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_orbio_panel(
+        &self,
+        ui: &CloudUiState,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let modes = [
             (
                 OrbioModeTab::Incognito,
@@ -719,7 +727,7 @@ impl WorkspaceWindow {
             ),
         ];
         settings_group("orbio-panel", cx)
-            .child(settings_row(
+            .child(wrap_row(
                 "Active Orbio route",
                 Some("Switch between Attested Incognito TEE (keyCustodyAppraised=false) and 737-Model Gateway.".into()),
                 h_flex().gap_1().flex_wrap().children(modes.into_iter().map(|(m, id, label)| {
@@ -738,6 +746,15 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
+            .child(self.cloud_switch_row(
+                "orbio-tor-switch",
+                "Route Orbio over Tor",
+                "Optional Tor routing; stops cleanly if enabled while Tor is stopped.",
+                ui.orbio_tor,
+                |st, v| st.orbio_tor = v,
+                cx,
+            ))
+            .child(row_divider(cx))
             .child(self.pkce_callback_row(
                 PkceRowSpec {
                     provider_key: "orbio",
@@ -746,7 +763,8 @@ impl WorkspaceWindow {
                     default_sub: "Callback params stay strictly in memory (never written to logs or SQLite).",
                     set_status: |st, m| st.orbio_pkce_status = Some(m),
                 },
-                ui.orbio_pkce_status.clone(),
+                ui.orbio_pkce_status.as_ref(),
+                stamp,
                 cx,
             ))
     }
@@ -769,7 +787,7 @@ impl WorkspaceWindow {
             ),
         ];
         settings_group("og-panel", cx)
-            .child(settings_row(
+            .child(wrap_row(
                 "OpenGradient route mode",
                 Some("OHTTP oblivious relay vs Base $OPG Permit2 x402 (commercial upstreams receive plaintext).".into()),
                 h_flex().gap_1().flex_wrap().children(modes.into_iter().map(|(m, id, label)| {
@@ -799,12 +817,17 @@ impl WorkspaceWindow {
     }
 
     fn render_venice_panel(&self, ui: &CloudUiState, cx: &mut Context<Self>) -> impl IntoElement {
-        let rate_limits: &[(&str, u64, u64, &str)] = &[
-            ("venice-uncensored", 60, 250_000, "Private ZDR"),
-            ("qwen3-235b", 40, 200_000, "Private ZDR"),
-            ("llama-3.3-70b", 60, 300_000, "TEE Declared"),
-            ("deepseek-r1-671b", 25, 120_000, "TEE Declared"),
-        ];
+        let preview_active = !matches!(ui.break_ui_mode, BreakUiMode::Normal | BreakUiMode::Empty);
+        let rate_limits: &[(&str, u64, u64, &str)] = if preview_active {
+            &[
+                ("venice-uncensored", 60, 250_000, "Private ZDR"),
+                ("qwen3-235b", 40, 200_000, "Private ZDR"),
+                ("llama-3.3-70b", 60, 300_000, "TEE Declared"),
+                ("deepseek-r1-671b", 25, 120_000, "TEE Declared"),
+            ]
+        } else {
+            &[]
+        };
         let filtered: Vec<_> = rate_limits
             .iter()
             .filter(|(_, _, _, tier)| {
@@ -822,26 +845,26 @@ impl WorkspaceWindow {
                     .flex_wrap()
                     .child(metric_tile(
                         "Venice DIEM Credits",
-                        "4.75 DIEM",
+                        if preview_active { "4.75 DIEM" } else { "Not synced" },
                         Some("Daily allowance · separate from wallet".into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "Venice USD Credits",
-                        "$12.50",
-                        Some("Account bucket · bundled $1.20".into()),
+                        if preview_active { "$12.50" } else { "Not synced" },
+                        Some("Account credit bucket · connect API key".into()),
                         cx,
                     ))
                     .child(metric_tile(
                         "Base USDC Wallet (x402)",
-                        "$42.50",
+                        if preview_active { "$42.50" } else { "Not synced" },
                         Some("Self-custodial on-chain rail".into()),
                         cx,
                     )),
             )
             .child(
                 settings_group("venice-10x-panel", cx)
-                    .child(settings_row(
+                    .child(wrap_row(
                         "Pay with",
                         Some("Choose whether new Venice chats spend DIEM/USD key credits or Base USDC x402.".into()),
                         h_flex()
@@ -881,11 +904,24 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(stacked_row(
+                    .child(self.cloud_switch_row(
+                        "venice-token-tor-switch",
+                        "Route token rails (Venice / Surplus / Boundless) over Tor",
+                        "Off by default. Stops token rail traffic if enabled while Tor is stopped.",
+                        ui.token_tor,
+                        |st, v| st.token_tor = v,
+                        cx,
+                    ))
+                    .child(row_divider(cx))
+                    .child(wrap_row(
                         "Model Rate Limits & Top-Up",
-                        format!(
-                            "{} shown · filter by tier without pagination",
-                            human_plural(filtered.len(), "model", "models")
+                        Some(
+                            if filtered.is_empty() && !preview_active {
+                                "Connect a Venice API key to load live per-model RPM/TPM rate limits.".into()
+                            } else {
+                                format!("{} shown · filter by tier", human_plural(filtered.len(), "model", "models"))
+                                    .into()
+                            },
                         ),
                         h_flex()
                             .gap_1()
@@ -907,11 +943,7 @@ impl WorkspaceWindow {
                                 Button::new("venice-topup-toggle")
                                     .xsmall()
                                     .ghost()
-                                    .label(if ui.venice_topup_open {
-                                        "Hide Top-Up"
-                                    } else {
-                                        "Top Up…"
-                                    })
+                                    .label(if ui.venice_topup_open { "Hide Top-Up" } else { "Top Up…" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
@@ -923,7 +955,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .children(filtered.into_iter().map(|(model, rpm, tpm, tier)| {
-                        v_flex().child(row_divider(cx)).child(settings_row(
+                        v_flex().child(row_divider(cx)).child(wrap_row(
                             *model,
                             Some((*tier).into()),
                             quiet_value(format!("{rpm} RPM · {} TPM", format_thousands(*tpm)), cx),
@@ -932,14 +964,10 @@ impl WorkspaceWindow {
                     }))
                     .when(ui.venice_topup_open, |el| {
                         el.child(row_divider(cx)).child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "Top up Base USDC on-chain for x402 or stake VVV -> DIEM at venice.ai/token (requires Terms Gate).",
-                                ),
+                            div().px_3().py_2().child(quiet_value(
+                                "Top up Base USDC on-chain for x402 or stake VVV -> DIEM at venice.ai/token (requires Terms Gate).",
+                                cx,
+                            )),
                         )
                     }),
             )
@@ -956,9 +984,9 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(wrap_row(
                 "Base USDC Permit2 approval cap",
-                Some("Bounded Permit2 upto proxy allowance; never grants unlimited ERC-20 approval.".into()),
+                Some("Bounded Permit2 allowance; never grants unlimited ERC-20 approval.".into()),
                 quiet_value(format_usd_micros(ui.surplus_permit2_cap_micro_usd), cx),
                 cx,
             ))
@@ -970,10 +998,15 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let draft_differs =
-            ui.pearl_custom_url_draft.trim() != ui.pearl_saved_custom_url.as_deref().unwrap_or("");
-        let draft_validation = (!ui.pearl_custom_url_draft.trim().is_empty())
-            .then(|| validate_custom_base_url(&ui.pearl_custom_url_draft));
+        // Read live InputState directly as single source of truth so programmatic or typed edits never desync!
+        let live_draft = ui
+            .pearl_url_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_else(|| ui.pearl_custom_url_draft.clone());
+        let draft_differs = live_draft.trim() != ui.pearl_saved_custom_url.as_deref().unwrap_or("");
+        let draft_validation =
+            (!live_draft.trim().is_empty()).then(|| validate_custom_base_url(&live_draft));
         let tor_blocked = ui.pearl_via_tor && !stamp.tor_available;
         let verified_ok = !tor_blocked
             && ui.pearl_residency_verified_stamp == Some(stamp)
@@ -1033,9 +1066,9 @@ impl WorkspaceWindow {
             )
             .child(
                 settings_group("pearl-10x-residency-group", cx)
-                    .child(stacked_row(
+                    .child(wrap_row(
                         "Residency pinning",
-                        "Enterprise EU pins strictly to inference-eu.pearlresearch.ai (never falls back to Global).",
+                        Some("Enterprise EU pins strictly to inference-eu.pearlresearch.ai (never falls back to Global).".into()),
                         h_flex().gap_1().flex_wrap().children(
                             [
                                 (PearlResidency::Global, "pearl-res-global", "Global"),
@@ -1055,6 +1088,7 @@ impl WorkspaceWindow {
                                         st.pearl_residency = res;
                                         st.pearl_residency_verified_host = None;
                                         st.pearl_residency_verified_stamp = None;
+                                        st.pearl_url_error = None;
                                         st.refresh_generation =
                                             st.refresh_generation.saturating_add(1);
                                         cx.notify();
@@ -1073,9 +1107,9 @@ impl WorkspaceWindow {
                         ))
                     })
                     .child(row_divider(cx))
-                    .child(stacked_row(
+                    .child(wrap_row(
                         "Store prompts honesty posture",
-                        ui.pearl_store_prompts.honesty_label(),
+                        Some(ui.pearl_store_prompts.honesty_label().into()),
                         h_flex().gap_1().flex_wrap().children(
                             [
                                 (StorePromptsPosture::UnknownUserDeclared, "pearl-sp-unk", "Unknown"),
@@ -1114,7 +1148,7 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(wrap_row(
                         "Residency check & $0 local egress preview",
                         Some("Verify active host pin or preview Privacy Shield masking with 0 bytes sent.".into()),
                         h_flex()
@@ -1127,15 +1161,20 @@ impl WorkspaceWindow {
                                     .label("Verify Residency")
                                     .disabled(tor_blocked)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let live = {
+                                        let (live, draft) = {
                                             let st = cx
                                                 .default_global::<CloudSphereGlobal>()
                                                 .read_for(&this.window_id);
-                                            this.live_cloud_stamp(&st, cx)
+                                            let d = st
+                                                .pearl_url_input
+                                                .as_ref()
+                                                .map(|i| i.read(cx).value().to_string())
+                                                .unwrap_or_else(|| st.pearl_custom_url_draft.clone());
+                                            (this.live_cloud_stamp(&st, cx), d)
                                         };
                                         cx.default_global::<CloudSphereGlobal>()
                                             .entry_mut(&this.window_id)
-                                            .verify_pearl_residency(stamp, live);
+                                            .verify_pearl_residency(stamp, live, &draft);
                                         cx.notify();
                                     })),
                             )
@@ -1159,15 +1198,13 @@ impl WorkspaceWindow {
                                 .id("pearl-local-egress-preview-box")
                                 .px_3()
                                 .py_2()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(prev),
+                                .child(quiet_value(prev, cx)),
                         )
                     }),
             )
             .child(
                 settings_group("pearl-receipts-group", cx)
-                    .child(settings_row(
+                    .child(wrap_row(
                         format!(
                             "Recent Pearl Receipts ({})",
                             human_plural(ui.pearl_receipts.len(), "turn", "turns")
@@ -1176,21 +1213,30 @@ impl WorkspaceWindow {
                         h_flex()
                             .gap_1()
                             .flex_wrap()
-                            .child(
-                                Button::new("pearl-record-sample-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Record Sample Turn")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.default_global::<CloudSphereGlobal>()
-                                            .entry_mut(&this.window_id)
-                                            .record_pearl_receipt(
-                                                125_000,
-                                                "meta-llama/Llama-3.3-70B-Instruct",
-                                            );
-                                        cx.notify();
-                                    })),
-                            )
+                            .when(cfg!(any(debug_assertions, test, feature = "fixture-pilot")), |h| {
+                                h.child(
+                                    Button::new("pearl-record-sample-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Record Test Turn ($0.125)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let live = {
+                                                let st = cx
+                                                    .default_global::<CloudSphereGlobal>()
+                                                    .read_for(&this.window_id);
+                                                this.live_cloud_stamp(&st, cx)
+                                            };
+                                            cx.default_global::<CloudSphereGlobal>()
+                                                .entry_mut(&this.window_id)
+                                                .record_pearl_test_turn(
+                                                    125_000,
+                                                    "meta-llama/Llama-3.3-70B-Instruct",
+                                                    live,
+                                                );
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("pearl-clear-receipts-btn")
                                     .xsmall()
@@ -1198,17 +1244,29 @@ impl WorkspaceWindow {
                                     .label("Clear History")
                                     .disabled(ui.pearl_receipts.is_empty())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        let live = {
+                                            let st = cx
+                                                .default_global::<CloudSphereGlobal>()
+                                                .read_for(&this.window_id);
+                                            this.live_cloud_stamp(&st, cx)
+                                        };
                                         cx.default_global::<CloudSphereGlobal>()
                                             .entry_mut(&this.window_id)
-                                            .clear_pearl_receipts_preserving_durable_spend();
+                                            .clear_pearl_receipts_preserving_durable_spend(live);
                                         cx.notify();
                                     })),
                             ),
                         cx,
                     ))
+                    .when(ui.pearl_receipts.is_empty(), |el| {
+                        el.child(row_divider(cx)).child(div().px_3().py_2().child(quiet_value(
+                            "No Pearl turns recorded yet.",
+                            cx,
+                        )))
+                    })
                     .children(ui.pearl_receipts.iter().take(6).map(|r| {
-                        v_flex().child(row_divider(cx)).child(settings_row(
-                            format!("{} · {}", r.id, middle_truncate(&r.model_id, 38)),
+                        v_flex().child(row_divider(cx)).child(wrap_row(
+                            format!("{} · {}", r.id, middle_truncate(&r.model_id, 36)),
                             Some(
                                 format!(
                                     "{} · {} · {}",
@@ -1296,21 +1354,19 @@ impl WorkspaceWindow {
                                         s
                                     });
                                     let win_id = this.window_id.clone();
-                                    cx.subscribe_in(
-                                        &inp,
-                                        window,
-                                        move |_, state, ev: &InputEvent, _, cx| {
-                                            if matches!(ev, InputEvent::Change) {
-                                                let val = state.read(cx).value().to_string();
-                                                let st = cx
-                                                    .default_global::<CloudSphereGlobal>()
-                                                    .entry_mut(&win_id);
-                                                st.pearl_custom_url_draft = val;
-                                                st.pearl_url_error = None;
-                                                cx.notify();
-                                            }
-                                        },
-                                    )
+                                    // Use cx.subscribe (NOT subscribe_in) so re-entrant window input
+                                    // events always fire cleanly without with_window drop!
+                                    cx.subscribe(&inp, move |_, state, ev: &InputEvent, cx| {
+                                        if matches!(ev, InputEvent::Change) {
+                                            let val = state.read(cx).value().to_string();
+                                            let st = cx
+                                                .default_global::<CloudSphereGlobal>()
+                                                .entry_mut(&win_id);
+                                            st.pearl_custom_url_draft = val;
+                                            st.pearl_url_error = None;
+                                            cx.notify();
+                                        }
+                                    })
                                     .detach();
                                     cx.default_global::<CloudSphereGlobal>()
                                         .entry_mut(&this.window_id)
@@ -1328,10 +1384,30 @@ impl WorkspaceWindow {
                             .primary()
                             .label("Save URL")
                             .disabled(!draft_differs)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.default_global::<CloudSphereGlobal>()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let (live, draft, inp_opt) = {
+                                    let st = cx
+                                        .default_global::<CloudSphereGlobal>()
+                                        .read_for(&this.window_id);
+                                    let d = st
+                                        .pearl_url_input
+                                        .as_ref()
+                                        .map(|i| i.read(cx).value().to_string())
+                                        .unwrap_or_else(|| st.pearl_custom_url_draft.clone());
+                                    (
+                                        this.live_cloud_stamp(&st, cx),
+                                        d,
+                                        st.pearl_url_input.clone(),
+                                    )
+                                };
+                                let normalized = cx
+                                    .default_global::<CloudSphereGlobal>()
                                     .entry_mut(&this.window_id)
-                                    .save_pearl_custom_url();
+                                    .save_pearl_custom_url(&draft, live);
+                                // Sync normalized URL back into the InputState widget cleanly!
+                                if let (Some(norm), Some(inp)) = (normalized, inp_opt) {
+                                    inp.update(cx, |i, cx| i.set_value(norm, window, cx));
+                                }
                                 cx.notify();
                             })),
                     )
@@ -1346,11 +1422,8 @@ impl WorkspaceWindow {
                                     let st = cx
                                         .default_global::<CloudSphereGlobal>()
                                         .entry_mut(&this.window_id);
-                                    st.discard_pearl_custom_url();
-                                    (
-                                        st.pearl_custom_url_draft.clone(),
-                                        st.pearl_url_input.clone(),
-                                    )
+                                    let saved = st.discard_pearl_custom_url();
+                                    (saved, st.pearl_url_input.clone())
                                 };
                                 if let Some(inp) = inp_opt {
                                     inp.update(cx, |i, cx| i.set_value(saved, window, cx));
@@ -1359,15 +1432,6 @@ impl WorkspaceWindow {
                             })),
                     ),
             )
-            .when_some(draft_validation, |el, res| {
-                el.child(quiet_value(
-                    match res {
-                        Ok(ok) => format!("Draft valid HTTPS endpoint: {ok}"),
-                        Err(e) => format!("Draft rejected before save: {e}"),
-                    },
-                    cx,
-                ))
-            })
             .when_some(ui.pearl_url_error.clone(), |el, err| {
                 el.child(notice_banner(
                     NoticeTone::ErrorRed,
@@ -1376,6 +1440,17 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
+            .when(ui.pearl_url_error.is_none(), |el| {
+                el.when_some(draft_validation, |inner, res| {
+                    inner.child(quiet_value(
+                        match res {
+                            Ok(ok) => format!("Draft valid HTTPS endpoint: {ok}"),
+                            Err(e) => format!("Draft rejected before save: {e}"),
+                        },
+                        cx,
+                    ))
+                })
+            })
     }
 
     fn render_prime_panel(&self, ui: &CloudUiState, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1383,15 +1458,24 @@ impl WorkspaceWindow {
             .child(self.cloud_switch_row(
                 "prime-gateway-switch",
                 "Show Prime Gateway third-party models",
-                "Prime Hosted runs directly on Prime; Prime Gateway routes to third-party hosts with provider-dependent retention.",
+                "Prime Hosted runs directly on Prime; Prime Gateway routes to third-party hosts.",
                 ui.prime_show_gateway,
                 |st, v| st.prime_show_gateway = v,
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(self.cloud_switch_row(
+                "prime-tor-switch",
+                "Route Prime Inference over Tor",
+                "Optional Tor routing; stops cleanly if enabled while Tor is stopped.",
+                ui.prime_tor,
+                |st, v| st.prime_tor = v,
+                cx,
+            ))
+            .child(row_divider(cx))
+            .child(wrap_row(
                 "Optional team header & local spend cap",
-                Some("Supports x-prime-team-id. Cloak spend cap applies locally and does not limit Prime outside Cloak.".into()),
+                Some("Supports x-prime-team-id. Cloak spend cap applies locally only.".into()),
                 quiet_value("Cloak-side cap only", cx),
                 cx,
             ))
@@ -1400,13 +1484,14 @@ impl WorkspaceWindow {
     fn render_openrouter_panel(
         &self,
         ui: &CloudUiState,
+        stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         settings_group("openrouter-panel", cx)
             .child(self.cloud_switch_row(
                 "openrouter-zdr-switch",
                 "Require ZDR endpoints (allow_fallbacks: false)",
-                "Disables plugins and fallbacks. Also verify Safety Retention is off in your OpenRouter account.",
+                "Disables plugins and fallbacks. Verify Safety Retention is off in your OpenRouter account.",
                 ui.openrouter_require_zdr,
                 |st, v| st.openrouter_require_zdr = v,
                 cx,
@@ -1420,7 +1505,8 @@ impl WorkspaceWindow {
                     default_sub: "In-memory cloak://oauth/openrouter/callback handoff.",
                     set_status: |st, m| st.openrouter_pkce_status = Some(m),
                 },
-                ui.openrouter_pkce_status.clone(),
+                ui.openrouter_pkce_status.as_ref(),
+                stamp,
                 cx,
             ))
     }
@@ -1430,13 +1516,13 @@ impl WorkspaceWindow {
             .child(self.cloud_switch_row(
                 "engy-zdr-switch",
                 "Require Certified ZDR (strict HTTP 503)",
-                "Sends provider.zdr=true and stops with HTTP 503 if unavailable. TOPLOC verifies model math, not hardware privacy.",
+                "Sends provider.zdr=true and stops with HTTP 503 if unavailable. TOPLOC checks model math, not hardware privacy.",
                 ui.engy_require_zdr,
                 |st, v| st.engy_require_zdr = v,
                 cx,
             ))
             .child(row_divider(cx))
-            .child(settings_row(
+            .child(wrap_row(
                 "Region header (x-engy-region)",
                 Some("Pin worker region explicitly.".into()),
                 h_flex().gap_1().flex_wrap().children(["auto", "eu", "us"].into_iter().map(|r| {
@@ -1456,23 +1542,48 @@ impl WorkspaceWindow {
             ))
     }
 
-    fn render_malibu_panel(&self, ui: &CloudUiState, cx: &mut Context<Self>) -> impl IntoElement {
-        let pool_models: &[(&str, &str, &str, u32, f32)] = &[
-            (
-                "glm-5.3-flash-uncensored",
-                "zai-org/GLM-5.3-Flash-Uncensored",
-                "12/14 hosts · 98.9% 24h",
-                148,
-                84.2,
-            ),
-            (
-                "qwen3.8-27b-mlx",
-                "mlx-community/Qwen3.8-27B-4bit",
-                "8/9 hosts · 99.4% 24h",
-                212,
-                61.5,
-            ),
-        ];
+    fn render_malibu_panel(
+        &self,
+        schema: &CloudProviderSchema,
+        ui: &CloudUiState,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let preview_active = !matches!(ui.break_ui_mode, BreakUiMode::Normal | BreakUiMode::Empty);
+        let pool_rows: Vec<(String, String)> = if preview_active {
+            vec![
+                (
+                    "glm-5.3-flash-uncensored".into(),
+                    "HF alias: zai-org/GLM-5.3-Flash-Uncensored · Preview 12/14 hosts · TTFT 148 ms · 84.2 tok/s"
+                        .into(),
+                ),
+                (
+                    "qwen3.8-27b-mlx".into(),
+                    "HF alias: mlx-community/Qwen3.8-27B-4bit · Preview 8/9 hosts · TTFT 212 ms · 61.5 tok/s"
+                        .into(),
+                ),
+            ]
+        } else {
+            schema
+                .models
+                .iter()
+                .map(|m| {
+                    (
+                        m.upstream_model_id.clone(),
+                        format!("{} · Live pool telemetry loads on connect", m.display_name),
+                    )
+                })
+                .collect()
+        };
+        let active_route_note = ui
+            .malibu_agent_route_note
+            .as_ref()
+            .and_then(|n| n.current(stamp))
+            .unwrap_or(
+                "Routes through Cloak Incognito (127.0.0.1:8742) with Privacy Shield active.",
+            )
+            .to_owned();
+
         v_flex()
             .gap_2()
             .child(notice_banner(
@@ -1490,12 +1601,12 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("malibu-10x-panel", cx)
-                    .children(pool_models.iter().enumerate().map(|(ix, &(id, hf, health, ttft, tps))| {
+                    .children(pool_rows.into_iter().enumerate().map(|(ix, (id, sub))| {
                         let selected = ui.malibu_selected_model == id;
-                        let model_owned = id.to_owned();
-                        v_flex().when(ix > 0, |el| el.child(row_divider(cx))).child(settings_row(
+                        let model_owned = id.clone();
+                        v_flex().when(ix > 0, |el| el.child(row_divider(cx))).child(wrap_row(
                             id,
-                            Some(format!("HF alias: {hf} · {health} · TTFT {ttft} ms · {tps:.1} tok/s").into()),
+                            Some(sub.into()),
                             Button::new(format!("malibu-use-{ix}"))
                                 .xsmall()
                                 .label(if selected { "Active" } else { "Use Model" })
@@ -1510,36 +1621,42 @@ impl WorkspaceWindow {
                         ))
                     }))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(wrap_row(
                         "Route Coding Agents via Malibu",
-                        Some(
-                            ui.malibu_agent_route_note
-                                .clone()
-                                .unwrap_or_else(|| {
-                                    "Routes through Cloak Incognito (127.0.0.1:8742) with Privacy Shield active."
-                                        .into()
-                                })
-                                .into(),
-                        ),
+                        Some(active_route_note.into()),
                         Button::new("malibu-route-agents-btn")
                             .xsmall()
                             .primary()
                             .label("Prepare Agent Route Plan")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                let live = {
+                                    let st = cx
+                                        .default_global::<CloudSphereGlobal>()
+                                        .read_for(&this.window_id);
+                                    this.live_cloud_stamp(&st, cx)
+                                };
+                                if live.offline
+                                    || live.effective_profile != SecurityProfile::PrivateCloud
+                                {
+                                    return;
+                                }
                                 let port = this.host_readonly.read(cx).host.door_port;
                                 let st = cx
                                     .default_global::<CloudSphereGlobal>()
                                     .entry_mut(&this.window_id);
-                                st.malibu_agent_route_note = Some(format!(
-                                    "Agent route ready: OPENAI_BASE_URL=http://127.0.0.1:{port}/v1 (model: {})",
-                                    st.malibu_selected_model
-                                ));
+                                st.malibu_agent_route_note = Some(StampedNote {
+                                    text: format!(
+                                        "Agent route ready: OPENAI_BASE_URL=http://127.0.0.1:{port}/v1 (model: {})",
+                                        st.malibu_selected_model
+                                    ),
+                                    stamp: live,
+                                });
                                 cx.notify();
                             })),
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(wrap_row(
                         "Optional Cloak attribution headers",
                         Some("Off by default. Sends HTTP-Referer and X-Title to api.malibu.tech.".into()),
                         Checkbox::new("malibu-attribution-check")
@@ -1589,17 +1706,24 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let policy_sha = compute_blackthorn_policy_sha256(BLACKTHORN_SAMPLE_POLICY.as_bytes());
-        let verified = ui.blackthorn_policy_verified_stamp == Some(stamp);
+        let policy_sha = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
+        let sha_matches = policy_sha == BLACKTHORN_EXPECTED_POLICY_SHA256;
+        let tor_blocked = ui.blackthorn_via_tor && !stamp.tor_available;
+        let verified =
+            !tor_blocked && sha_matches && ui.blackthorn_policy_verified_stamp == Some(stamp);
 
         v_flex()
             .gap_2()
+            .when(tor_blocked, |el| {
+                el.child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Blackthorn Tor routing enabled, but Tor is stopped",
+                    Some("Requests stop cleanly instead of falling back to direct HTTPS.".into()),
+                    cx,
+                ))
+            })
             .child(notice_banner(
-                if verified {
-                    NoticeTone::LiveGreen
-                } else {
-                    NoticeTone::InfoBlue
-                },
+                if verified { NoticeTone::LiveGreen } else { NoticeTone::InfoBlue },
                 if verified {
                     "GPU-Only CC + 3-Party Ed25519 MPC Verified · No CPU TEE in Trust Chain"
                 } else {
@@ -1616,7 +1740,7 @@ impl WorkspaceWindow {
             ))
             .child(
                 settings_group("blackthorn-mpc-group", cx)
-                    .child(settings_row(
+                    .child(wrap_row(
                         format!("Loopback bridge (127.0.0.1:{})", ui.blackthorn_loopback_port),
                         Some("Strict loopback-only HTTP bridge; never binds 0.0.0.0.".into()),
                         h_flex()
@@ -1626,11 +1750,8 @@ impl WorkspaceWindow {
                                 Button::new("blackthorn-verify-btn")
                                     .xsmall()
                                     .primary()
-                                    .label(if verified {
-                                        "Re-verify Policy"
-                                    } else {
-                                        "Verify Policy & Rekor"
-                                    })
+                                    .label(if verified { "Re-verify Policy" } else { "Verify Policy & Rekor" })
+                                    .disabled(tor_blocked || !sha_matches)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let live = {
                                             let st = cx
@@ -1638,15 +1759,29 @@ impl WorkspaceWindow {
                                                 .read_for(&this.window_id);
                                             this.live_cloud_stamp(&st, cx)
                                         };
+                                        if live != stamp
+                                            || !is_cloud_tab_allowed(
+                                                CloudTab::Provider(CloudProviderKey::Blackthorn),
+                                                live.effective_profile,
+                                                live.offline,
+                                            )
+                                        {
+                                            return;
+                                        }
+                                        let digest = compute_blackthorn_policy_sha256(
+                                            BLACKTHORN_LIVE_POLICY.as_bytes(),
+                                        );
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
                                             .entry_mut(&this.window_id);
-                                        if live == stamp {
+                                        if digest == BLACKTHORN_EXPECTED_POLICY_SHA256
+                                            && (!st.blackthorn_via_tor || live.tor_available)
+                                        {
                                             st.blackthorn_policy_verified_stamp = Some(live);
                                             st.blackthorn_verify_details_open = true;
-                                            st.status_notice = Some(
-                                                "Blackthorn 3-party Ed25519 MPC policy hash & Sigstore Rekor entry verified."
-                                                    .into(),
+                                            st.set_notice(
+                                                "Blackthorn 3-party Ed25519 MPC policy SHA-256 & Sigstore Rekor entry verified.",
+                                                live,
                                             );
                                         }
                                         cx.notify();
@@ -1656,11 +1791,7 @@ impl WorkspaceWindow {
                                 Button::new("blackthorn-toggle-details-btn")
                                     .xsmall()
                                     .ghost()
-                                    .label(if ui.blackthorn_verify_details_open {
-                                        "Hide Proof"
-                                    } else {
-                                        "Proof Details…"
-                                    })
+                                    .label(if ui.blackthorn_verify_details_open { "Hide Proof" } else { "Proof Details…" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
@@ -1673,18 +1804,31 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
-                        "Policy SHA-256 (bllm gateway policy v1)",
-                        Some(middle_truncate(&policy_sha, 52).into()),
-                        quiet_value("3/3 MPC parties pinned", cx),
+                    .child(self.cloud_switch_row(
+                        "blackthorn-tor-switch",
+                        "Route Blackthorn control plane over Tor",
+                        "Optional Tor routing; stops cleanly if enabled while Tor is stopped.",
+                        ui.blackthorn_via_tor,
+                        |st, v| {
+                            st.blackthorn_via_tor = v;
+                            st.blackthorn_policy_verified_stamp = None;
+                            st.refresh_generation = st.refresh_generation.saturating_add(1);
+                        },
                         cx,
                     ))
                     .child(row_divider(cx))
-                    .child(settings_row(
+                    .child(wrap_row(
+                        "Policy SHA-256 (bllm gateway policy v1)",
+                        Some(middle_truncate(&policy_sha, 52).into()),
+                        quiet_value("3/3 MPC · 9 prog · 3 launch", cx),
+                        cx,
+                    ))
+                    .child(row_divider(cx))
+                    .child(wrap_row(
                         "Sigstore Rekor Transparency Log",
                         Some(
                             format!(
-                                "Log index #{} · source rev 0ae6bfa · CPU TEE in trust chain: No",
+                                "Log index #{} · rev 0ae6bfa (2026-12-12) · CPU TEE: No",
                                 format_thousands(ui.blackthorn_rekor_index as u64)
                             )
                             .into(),

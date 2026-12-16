@@ -1,5 +1,5 @@
 //! Connected Apps -> Agent Home sub-tab:
-//! - Unified live Proposals Inbox across ALL 17+ MCP domains (19 total domains, virtualized `uniform_list`)
+//! - Unified live Proposals Inbox across ALL 19 MCP domains (virtualized `uniform_list`, zero pagination)
 //! - PolicyEpoch indicator & hard-blocked scopes (`ReadFinancialInfo`, `ExternalPublication`, `ModifySecurityPosture`)
 //! - Project Context Packs viewer
 //! - `ApprovalBindingV3` & `WalletReviewView` approval drawer
@@ -9,15 +9,15 @@ use super::break_ui::{
     ALL_MCP_DOMAINS, UnifiedProposalRow, build_context_packs, build_job_journal_rows,
     build_unified_proposals,
 };
-use super::state::{AppsSphereGlobal, AppsUiState};
+use super::rules::apps_wrap_row;
+use super::state::{AppsPostureStamp, AppsSphereGlobal, AppsUiState};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agent_home::{CapabilityScope, JobState};
 use cloak_core::app_platform::{PendingProposalStatus, compute_posture_hash};
 use cloak_core::approval_contract::{APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS};
-use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    NoticeTone, end_truncate, format_usd_micros, human_plural, middle_truncate, notice_banner,
-    quiet_value, row_divider, section_header, settings_group, settings_row,
+    BreakUiMode, NoticeTone, end_truncate, format_usd_micros, human_plural, middle_truncate,
+    notice_banner, quiet_value, row_divider, section_header, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -33,17 +33,18 @@ impl WorkspaceWindow {
     pub(super) fn render_agent_home_tab(
         &self,
         ui: &AppsUiState,
-        effective_profile: SecurityProfile,
-        offline: bool,
+        stamp: AppsPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let wallet_items = self.inbox.read(cx).items.clone();
-        let posture_hash = compute_posture_hash(effective_profile, offline, sess.policy_epoch);
+        let posture_hash =
+            compute_posture_hash(stamp.effective_profile, stamp.offline, sess.policy_epoch);
 
-        // Merge live SQLite wallet proposals with cross-domain Agent Home proposals.
+        // Normal shows ONLY live SQLite wallet proposals; One shows strictly 1 preview row;
+        // Empty shows 0; WorstCase / Huge merge live wallet proposals + synthetic stress fixtures.
         let mut all_proposals: Vec<UnifiedProposalRow> = Vec::new();
-        if ui.break_ui_mode != cloak_ui_kit::BreakUiMode::Empty {
+        if !matches!(ui.break_ui_mode, BreakUiMode::Empty | BreakUiMode::One) {
             for w in &wallet_items {
                 all_proposals.push(UnifiedProposalRow {
                     id: format!("wallet-{}", w.proposal_id),
@@ -70,7 +71,7 @@ impl WorkspaceWindow {
         all_proposals.extend(build_unified_proposals(
             ui.break_ui_mode,
             sess.policy_epoch,
-            offline,
+            stamp.offline,
         ));
 
         let filtered: Rc<Vec<UnifiedProposalRow>> = Rc::new(
@@ -93,12 +94,13 @@ impl WorkspaceWindow {
         v_flex()
             .id("agent-home-tab-scroll")
             .size_full()
+            .min_w_0()
             .gap_3()
             .overflow_y_scroll()
             // 1. PolicyEpoch & ApprovalBindingV3 Header
             .child(
                 settings_group("agent-home-policy-epoch-group", cx)
-                    .child(settings_row(
+                    .child(apps_wrap_row(
                         format!(
                             "PolicyEpoch {} · Gen {} · Accounting Rev {}",
                             sess.policy_epoch, sess.service_generation, sess.accounting_revision
@@ -139,30 +141,26 @@ impl WorkspaceWindow {
                                     "ApprovalBindingV3 (schema v{}) · Canonical RFC 8785 JCS Execution Revalidation",
                                     APPROVAL_BINDING_SCHEMA_VERSION
                                 )))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "Required V3 operation IDs ({}): {}",
-                                            V3_REQUIRED_OPERATION_IDS.len(),
-                                            end_truncate(&V3_REQUIRED_OPERATION_IDS.join(", "), 150)
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(concat!(
-                                            "Hard-blocked scopes: ReadFinancialInfo, ",
-                                            "ExternalPublication, ModifySecurityPosture. ",
-                                            "Any epoch drift invalidates pending approvals automatically."
-                                        )),
-                                ),
+                                .child(quiet_value(
+                                    format!(
+                                        "Required V3 operation IDs ({}): {}",
+                                        V3_REQUIRED_OPERATION_IDS.len(),
+                                        end_truncate(&V3_REQUIRED_OPERATION_IDS.join(", "), 150)
+                                    ),
+                                    cx,
+                                ))
+                                .child(quiet_value(
+                                    concat!(
+                                        "Hard-blocked scopes: ReadFinancialInfo, ExternalPublication, ",
+                                        "ModifySecurityPosture. Any epoch drift invalidates pending ",
+                                        "approvals automatically."
+                                    ),
+                                    cx,
+                                )),
                         )
                     }),
             )
-            // 2. Unified Live Proposals Inbox across ALL 17+ MCP Domains
+            // 2. Unified Live Proposals Inbox across ALL 19 MCP Domains
             .child(
                 h_flex()
                     .w_full()
@@ -205,7 +203,7 @@ impl WorkspaceWindow {
                     .children(ALL_MCP_DOMAINS.iter().map(|&(dom_id, dom_label)| {
                         let active = ui.selected_domain_filter.as_deref() == Some(dom_id);
                         let dom_owned = dom_id.to_owned();
-                        let mut b = Button::new(format!("dom-chip-{dom_id}"))
+                        let b = Button::new(format!("dom-chip-{dom_id}"))
                             .xsmall()
                             .label(dom_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -219,8 +217,7 @@ impl WorkspaceWindow {
                                 }
                                 cx.notify();
                             }));
-                        b = if active { b.primary() } else { b.ghost() };
-                        b
+                        if active { b.primary() } else { b.ghost() }
                     })),
             )
             .when(filtered_len == 0, |el| {
@@ -236,6 +233,7 @@ impl WorkspaceWindow {
                     div()
                         .id("agent-home-proposals-virtual-box")
                         .w_full()
+                        .min_w_0()
                         .h(px(230.))
                         .rounded(px(10.))
                         .border_1()
@@ -275,34 +273,40 @@ impl WorkspaceWindow {
                                                 .gap_2()
                                                 .items_center()
                                                 .justify_between()
+                                                .overflow_hidden()
                                                 .border_b_1()
                                                 .border_color(cx.theme().border)
                                                 .child(
                                                     v_flex()
                                                         .flex_1()
                                                         .min_w_0()
+                                                        .overflow_hidden()
                                                         .gap_0p5()
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .font_medium()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
                                                                 .child(format!(
                                                                     "[{}] {} ({})",
                                                                     prop.domain_title,
-                                                                    end_truncate(&prop.title, 50),
+                                                                    end_truncate(&prop.title, 46),
                                                                     prop.id
                                                                 )),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
                                                                 .text_color(
                                                                     cx.theme().muted_foreground,
                                                                 )
                                                                 .child(format!(
                                                                     "{} · {}",
-                                                                    end_truncate(&prop.proposed_by, 24),
-                                                                    end_truncate(sub, 58)
+                                                                    end_truncate(&prop.proposed_by, 22),
+                                                                    end_truncate(sub, 52)
                                                                 )),
                                                         ),
                                                 )
@@ -376,18 +380,15 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let mut group = settings_group("agent-home-context-packs", cx);
         if packs.is_empty() {
-            return group.p_3().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No Project Context Packs created yet."),
-            );
+            return group
+                .p_3()
+                .child(quiet_value("No Project Context Packs loaded yet.", cx));
         }
         for (idx, pack) in packs.iter().enumerate() {
             if idx > 0 {
                 group = group.child(row_divider(cx));
             }
-            group = group.child(settings_row(
+            group = group.child(apps_wrap_row(
                 format!("{} · {} · v{}", pack.title, pack.id, pack.version),
                 Some(
                     format!(
@@ -411,12 +412,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let mut group = settings_group("agent-home-job-journal", cx);
         if jobs.is_empty() {
-            return group.p_3().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Job journal is empty."),
-            );
+            return group.p_3().child(quiet_value(
+                "Job journal is empty (read-only inspection).",
+                cx,
+            ));
         }
         for (idx, job) in jobs.iter().enumerate() {
             if idx > 0 {
@@ -438,7 +437,7 @@ impl WorkspaceWindow {
                 JobState::Failed => "Failed",
                 JobState::Cancelled => "Cancelled",
             };
-            group = group.child(settings_row(
+            group = group.child(apps_wrap_row(
                 format!("{} · {}", job.job_id, job.op_id),
                 Some(job.summary.clone().into()),
                 quiet_value(format!("{state_label} · {}", job.updated_label), cx),

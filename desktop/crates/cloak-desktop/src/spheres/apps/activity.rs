@@ -1,14 +1,15 @@
 //! Connected Apps -> Live Activity (virtualized SQLite ledger, zero pagination footers)
 //! and Permissions (Personal Permission Center + Independently Authoritative MCP Authz Matrix).
 
-use super::break_ui::{LiveActivityRow, build_extra_activity_rows};
+use super::break_ui::{LiveActivityRow, build_extra_activity_rows, preview_perm_grants};
+use super::rules::apps_wrap_row;
 use super::state::{AppsSphereGlobal, AppsUiState, PermissionGrantUiRow};
 use crate::workspace::WorkspaceWindow;
-use cloak_core::app_platform::domain_mcp_registry;
+use cloak_core::app_platform::{DomainMcpDescriptor, domain_mcp_registry};
 use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, end_truncate, human_plural, notice_banner, quiet_value, row_divider,
-    section_header, settings_group, settings_row,
+    section_header, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -54,6 +55,13 @@ fn bundled_mcp_matrix() -> &'static McpMatrixDoc {
     })
 }
 
+fn matches_registry_domain(matrix_id: &str, reg: &DomainMcpDescriptor) -> bool {
+    reg.domain_id == matrix_id
+        || (matrix_id == "science_bio_mol" && reg.domain_id == "science")
+        || (matrix_id == "agent_home_packs" && reg.domain_id == "agent_home")
+        || (matrix_id == "regents_work" && reg.domain_id == "regents")
+}
+
 impl WorkspaceWindow {
     /// Virtualized SQLite-backed Live Activity ledger (`uniform_list`, zero pagination footers).
     pub(super) fn render_live_activity_tab(
@@ -61,33 +69,61 @@ impl WorkspaceWindow {
         ui: &AppsUiState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let cursor_seq = self.session.read(cx).cursor_seq;
+        // Cache SQLite recent_audit rows keyed by cursor_seq so scroll/hover frames never lock SQLite!
+        let live_audit_rows = if ui.cached_audit_seq == Some(cursor_seq) {
+            ui.cached_audit_rows.clone()
+        } else {
+            let fresh: Vec<LiveActivityRow> = self
+                .service
+                .snapshot()
+                .map(|snap| {
+                    snap.recent_audit
+                        .into_iter()
+                        .rev()
+                        .map(|ev| LiveActivityRow {
+                            seq: ev.sequence,
+                            category: if ev.event_kind.contains("proposal")
+                                || ev.event_kind.contains("owner")
+                                || ev.event_kind.contains("attempt")
+                            {
+                                "Proposals"
+                            } else {
+                                "Lifecycle"
+                            },
+                            source: format!("SQLite Ledger · {}", ev.proposal_id),
+                            title: ev.event_kind,
+                            detail: ev.opaque_message,
+                            outcome: "Logged",
+                            timestamp_label: format!("seq #{}", ev.sequence),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.cached_audit_seq = Some(cursor_seq);
+            st.cached_audit_rows = fresh.clone();
+            fresh
+        };
+
+        // Normal shows ONLY live SQLite WAL audit events; One shows strictly 1 preview row;
+        // Empty shows 0; WorstCase / Huge merge live audit + synthetic stress rows.
         let mut combined: Vec<LiveActivityRow> = Vec::new();
-        if ui.break_ui_mode != cloak_ui_kit::BreakUiMode::Empty
-            && let Ok(snap) = self.service.snapshot()
-        {
-            for ev in snap.recent_audit.into_iter().rev() {
-                combined.push(LiveActivityRow {
-                    seq: ev.sequence,
-                    category: if ev.event_kind.contains("proposal")
-                        || ev.event_kind.contains("owner")
-                        || ev.event_kind.contains("attempt")
-                    {
-                        "Proposals"
-                    } else {
-                        "Lifecycle"
-                    },
-                    source: format!("SQLite Ledger · {}", ev.proposal_id),
-                    title: ev.event_kind,
-                    detail: ev.opaque_message,
-                    outcome: "Logged",
-                    timestamp_label: format!("seq #{}", ev.sequence),
-                });
-            }
+        if !matches!(ui.break_ui_mode, BreakUiMode::Empty | BreakUiMode::One) {
+            combined.extend(live_audit_rows);
         }
         let max_seq = combined.iter().map(|r| r.seq).max().unwrap_or(0);
         combined.extend(build_extra_activity_rows(ui.break_ui_mode, max_seq));
 
-        let q = ui.activity_search_query.trim().to_ascii_lowercase();
+        // Read live InputState directly as single source of truth for text filtering.
+        let live_query = ui
+            .activity_search_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_else(|| ui.activity_search_query.clone());
+        let q = live_query.trim().to_ascii_lowercase();
         let filtered: Rc<Vec<LiveActivityRow>> = Rc::new(
             combined
                 .into_iter()
@@ -107,6 +143,7 @@ impl WorkspaceWindow {
         v_flex()
             .id("apps-live-activity-surface")
             .size_full()
+            .min_w_0()
             .gap_3()
             .child(
                 h_flex()
@@ -134,7 +171,7 @@ impl WorkspaceWindow {
                             .children(["All", "Firewall", "MCP", "Proposals", "Lifecycle"].into_iter().map(
                                 |cat| {
                                     let active = ui.activity_category_filter == cat;
-                                    let mut b = Button::new(format!("act-cat-{cat}"))
+                                    let b = Button::new(format!("act-cat-{cat}"))
                                         .xsmall()
                                         .label(cat)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -143,8 +180,7 @@ impl WorkspaceWindow {
                                                 .activity_category_filter = cat;
                                             cx.notify();
                                         }));
-                                    b = if active { b.primary() } else { b.ghost() };
-                                    b
+                                    if active { b.primary() } else { b.ghost() }
                                 },
                             ))
                             .child(
@@ -162,33 +198,28 @@ impl WorkspaceWindow {
                                             .entry_mut(&this.window_id)
                                             .activity_search_input
                                             .clone();
-                                        let inp = if let Some(i) = existing {
-                                            i
-                                        } else {
+                                        let inp = existing.unwrap_or_else(|| {
                                             let i = cx.new(|cx| {
                                                 InputState::new(window, cx)
                                                     .placeholder("Filter events by app, tool, or action...")
                                             });
                                             let win_id = this.window_id.clone();
-                                            cx.subscribe_in(
-                                                &i,
-                                                window,
-                                                move |_this, state, ev: &InputEvent, _, cx| {
-                                                    if matches!(ev, InputEvent::Change) {
-                                                        cx.default_global::<AppsSphereGlobal>()
-                                                            .entry_mut(&win_id)
-                                                            .activity_search_query =
-                                                            state.read(cx).value().to_string();
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )
+                                            // Use cx.subscribe (NOT subscribe_in) so live typing always updates!
+                                            cx.subscribe(&i, move |_, state, ev: &InputEvent, cx| {
+                                                if matches!(ev, InputEvent::Change) {
+                                                    cx.default_global::<AppsSphereGlobal>()
+                                                        .entry_mut(&win_id)
+                                                        .activity_search_query =
+                                                        state.read(cx).value().to_string();
+                                                    cx.notify();
+                                                }
+                                            })
                                             .detach();
                                             cx.default_global::<AppsSphereGlobal>()
                                                 .entry_mut(&this.window_id)
                                                 .activity_search_input = Some(i.clone());
                                             i
-                                        };
+                                        });
                                         let fh = inp.focus_handle(cx);
                                         window.focus(&fh, cx);
                                         cx.notify();
@@ -214,6 +245,7 @@ impl WorkspaceWindow {
                         .flex_1()
                         .min_h(px(260.))
                         .w_full()
+                        .min_w_0()
                         .rounded(px(10.))
                         .border_1()
                         .border_color(cx.theme().border)
@@ -234,36 +266,42 @@ impl WorkspaceWindow {
                                                 .min_w_0()
                                                 .h(px(48.))
                                                 .px_3()
-                                                .gap_3()
+                                                .gap_2()
                                                 .items_center()
                                                 .justify_between()
+                                                .overflow_hidden()
                                                 .border_b_1()
                                                 .border_color(cx.theme().border)
                                                 .child(
                                                     v_flex()
                                                         .flex_1()
                                                         .min_w_0()
+                                                        .overflow_hidden()
                                                         .gap_0p5()
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .font_medium()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
                                                                 .child(format!(
                                                                     "[{}] {}",
                                                                     row.category,
-                                                                    end_truncate(&row.title, 64)
+                                                                    end_truncate(&row.title, 60)
                                                                 )),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
                                                                 .text_color(
                                                                     cx.theme().muted_foreground,
                                                                 )
                                                                 .child(format!(
                                                                     "{} · {}",
-                                                                    end_truncate(&row.source, 34),
-                                                                    end_truncate(&row.detail, 56)
+                                                                    end_truncate(&row.source, 32),
+                                                                    end_truncate(&row.detail, 52)
                                                                 )),
                                                         ),
                                                 )
@@ -298,31 +336,15 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let matrix = bundled_mcp_matrix();
         let registry = domain_mcp_registry();
-        let display_grants: Vec<PermissionGrantUiRow> = match ui.break_ui_mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => ui.perm_grants.iter().take(1).cloned().collect(),
-            BreakUiMode::WorstCase => {
-                let mut rows = ui.perm_grants.clone();
-                rows.insert(
-                    0,
-                    PermissionGrantUiRow {
-                        id: "grant-worst-01".into(),
-                        app_name: "UnbreakableLongThirdPartyCodingAgentWorkspaceRunnerApp-v2026.12"
-                            .into(),
-                        scope: ContextPermissionScope::ReadLibraryFiles,
-                        duration: PermissionDuration::Once,
-                        remaining_uses: Some(1),
-                        budget_label: "$999,999.99 remaining".into(),
-                    },
-                );
-                rows
-            }
-            BreakUiMode::Normal | BreakUiMode::Huge => ui.perm_grants.clone(),
-        };
+        let mut display_grants = preview_perm_grants(ui.break_ui_mode, &ui.dismissed_preview_ids);
+        if ui.break_ui_mode != BreakUiMode::Empty {
+            display_grants.extend(ui.perm_grants.iter().cloned());
+        }
 
         v_flex()
             .id("apps-permissions-scroll")
             .size_full()
+            .min_w_0()
             .gap_4()
             .overflow_y_scroll()
             // 1. Personal Permission Center Active Grants
@@ -376,12 +398,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let mut group = settings_group("apps-permission-grants-group", cx);
         if grants.is_empty() {
-            return group.p_3().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No active Context Permission grants. Apps will prompt on next access."),
-            );
+            return group.p_3().child(quiet_value(
+                "No active Context Permission grants. Apps will prompt on next access.",
+                cx,
+            ));
         }
         for (idx, grant) in grants.iter().enumerate() {
             if idx > 0 {
@@ -397,7 +417,7 @@ impl WorkspaceWindow {
                 .remaining_uses
                 .map(|u| format!(" · {} left", human_plural(u as usize, "use", "uses")))
                 .unwrap_or_default();
-            group = group.child(settings_row(
+            group = group.child(apps_wrap_row(
                 format!(
                     "{} · {}",
                     end_truncate(&grant.app_name, 34),
@@ -409,10 +429,11 @@ impl WorkspaceWindow {
                     .danger()
                     .label("Revoke")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.default_global::<AppsSphereGlobal>()
-                            .entry_mut(&this.window_id)
-                            .perm_grants
-                            .retain(|g| g.id != gid);
+                        let st = cx
+                            .default_global::<AppsSphereGlobal>()
+                            .entry_mut(&this.window_id);
+                        st.perm_grants.retain(|g| g.id != gid);
+                        st.dismissed_preview_ids.insert(gid.clone());
                         cx.notify();
                     })),
                 cx,
@@ -425,7 +446,7 @@ impl WorkspaceWindow {
         &self,
         ui: &AppsUiState,
         matrix: &McpMatrixDoc,
-        registry: &[cloak_core::app_platform::DomainMcpDescriptor],
+        registry: &[DomainMcpDescriptor],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut group = settings_group("apps-mcp-authz-matrix-group", cx);
@@ -433,15 +454,27 @@ impl WorkspaceWindow {
             if idx > 0 {
                 group = group.child(row_divider(cx));
             }
-            let reg_match = registry.iter().find(|d| {
-                d.domain_id == entry.domain_id
-                    || (entry.domain_id == "science_bio_mol" && d.domain_id == "science")
-                    || (entry.domain_id == "agent_home_packs" && d.domain_id == "agent_home")
-                    || (entry.domain_id == "regents_work" && d.domain_id == "regents")
-            });
-            let (read_cnt, propose_cnt) = reg_match
-                .map(|d| (d.read_tools.len(), d.propose_tools.len()))
-                .unwrap_or((entry.explicit_remote_allowlist.len(), 0));
+            let reg_match = registry
+                .iter()
+                .find(|d| matches_registry_domain(&entry.domain_id, d));
+            // Keep read-only vs mutating counts strictly honest (e.g., core_context has
+            // 4 read-only tools + 1 mutating cloak_write_draft tool!).
+            let (read_cnt, propose_cnt) = if let Some(d) = reg_match {
+                (d.read_tools.len(), d.propose_tools.len())
+            } else {
+                let write_cnt = entry
+                    .explicit_remote_allowlist
+                    .iter()
+                    .filter(|t| t.contains("_write_") || t.contains("_propose_"))
+                    .count();
+                (
+                    entry
+                        .explicit_remote_allowlist
+                        .len()
+                        .saturating_sub(write_cnt),
+                    write_cnt,
+                )
+            };
             let expanded = ui.expanded_mcp_domain.as_deref() == Some(entry.domain_id.as_str());
             let dom_id = entry.domain_id.clone();
 
@@ -460,7 +493,7 @@ impl WorkspaceWindow {
             );
 
             group = group
-                .child(settings_row(
+                .child(apps_wrap_row(
                     format!("{} ({})", entry.domain_id, entry.prefixes.join(", ")),
                     Some(summary.into()),
                     h_flex()
@@ -496,18 +529,36 @@ impl WorkspaceWindow {
                     } else {
                         entry.explicit_remote_allowlist.join(", ")
                     };
-                    el.child(
-                        div()
-                            .px_3()
-                            .pb_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Reviewed by: {} · Explicit remote allowlist: {}",
-                                entry.reviewed_by, allowlist_str
-                            )),
-                    )
+                    el.child(div().px_3().pb_2().child(quiet_value(
+                        format!(
+                            "Reviewed by: {} · Explicit remote allowlist: {}",
+                            entry.reviewed_by, allowlist_str
+                        ),
+                        cx,
+                    )))
                 });
+        }
+
+        // Also surface any live registry domains not yet in the bundled matrix JSON (remoteAllowed=false).
+        for extra in registry.iter().filter(|d| {
+            !matrix
+                .domains
+                .iter()
+                .any(|m| matches_registry_domain(&m.domain_id, d))
+        }) {
+            group = group.child(row_divider(cx)).child(apps_wrap_row(
+                format!("{} (live registry)", extra.domain_id),
+                Some(
+                    format!(
+                        "Read-only: {} · Mutating/Propose: {} · Remote default: false (local localhost only)",
+                        extra.read_tools.len(),
+                        extra.propose_tools.len()
+                    )
+                    .into(),
+                ),
+                quiet_value("0 remote allowed", cx),
+                cx,
+            ));
         }
         group
     }
