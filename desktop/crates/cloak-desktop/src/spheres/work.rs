@@ -19,6 +19,10 @@ use cloak_ui_kit::SphereViewRegistry;
 use gpui_kit::*;
 use state::WorkWorkbenchView;
 
+pub(crate) fn pick<T>(cond: bool, t: T, f: T) -> T {
+    if cond { t } else { f }
+}
+
 pub(crate) fn remove_work_view(ws_id: EntityId, cx: &mut App) {
     SphereViewRegistry::<WorkWorkbenchView>::remove(ws_id, cx);
 }
