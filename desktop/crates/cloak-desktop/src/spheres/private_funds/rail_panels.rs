@@ -10,7 +10,9 @@ use cloak_core::starfish_live::{
 use cloak_core::zama::{
     SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS, ZAMA_MAINNET_AUDITED,
 };
-use cloak_desktop_service::domains::wallet_review::custody_bridge::RailConnectionState;
+use cloak_desktop_service::domains::wallet_review::custody_bridge::{
+    RailConnectionState, ZeroizingText,
+};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AZTEC_MAINNET_LOCKED, HEGOTA_DEVNET_CHAIN_ID, MONERIUM_EURE_GNOSIS_V2_HEX, MONERIUM_PROD_HOST,
     MONERIUM_SANDBOX_HOST, MoneriumDailyCapLedger, PQAI_MAINNET_LOCKED,
@@ -79,9 +81,10 @@ use super::models::{allowances_for_mode, mask_if_shielded};
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, PqaiDevnetChoice,
-    PrivateFundsUiState, SharedInputs, StagedConfirmEffect, ensure_window_inputs,
-    locate_and_verify_sidecar_binary, parse_nonzero_evm_addr, parse_positive_decimal_units,
-    parse_positive_micro_usd, wipe_opt_secret, with_window_state,
+    PrivateFundsUiState, SharedInputs, StagedConfirmEffect, copy_owned_secret_to_clipboard,
+    ensure_window_inputs, locate_and_verify_sidecar_binary, parse_nonzero_evm_addr,
+    parse_positive_decimal_units, parse_positive_micro_usd, scrub_owned_clipboard_if_matching,
+    wipe_opt_secret, with_window_state,
 };
 
 pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
@@ -257,10 +260,8 @@ impl WorkspaceWindow {
                             {
                                 return;
                             }
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                            let _ = this
-                                .service
-                                .set_owned_clipboard_secret(Some(copy_payload.clone()));
+                            let wid = this.window_id.clone();
+                            copy_owned_secret_to_clipboard(cx, &wid, &this.service, &copy_payload);
                         }),
                     ),
                     toggle,
@@ -594,6 +595,11 @@ impl WorkspaceWindow {
                     || now.service_generation != sgen
                     || now.policy_epoch != epoch
                 {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.ens_resolve_gen == Some(seq) {
+                            s.ens_resolve_gen = None;
+                        }
+                    });
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -669,7 +675,7 @@ impl WorkspaceWindow {
             }
         });
         if had_key {
-            let _ = self.service.set_owned_clipboard_secret(None);
+            scrub_owned_clipboard_if_matching(cx, &win_id, None, &self.service);
             cx.notify();
             return;
         }
@@ -714,10 +720,41 @@ impl WorkspaceWindow {
                     return;
                 }
             };
+            let still_live = weak
+                .update(cx, |this, cx| {
+                    let Ok(now) = this.service.snapshot() else {
+                        return false;
+                    };
+                    let ok = !now.locked
+                        && !now.offline_session_enforced
+                        && now.security_profile != SecurityProfile::LocalOnly
+                        && now.service_generation == sgen
+                        && now.policy_epoch == epoch
+                        && with_window_state(cx, &win_id, |s| {
+                            s.ui_generation == ui_gen && s.railgun_vk_busy_gen == Some(seq)
+                        });
+                    if !ok {
+                        with_window_state(cx, &win_id, |s| {
+                            if s.railgun_vk_busy_gen == Some(seq) {
+                                s.railgun_vk_busy_gen = None;
+                            }
+                        });
+                        cx.notify();
+                    }
+                    ok
+                })
+                .unwrap_or(false);
+            if !still_live {
+                return;
+            }
             let svc_bg = svc.clone();
             let vk_res = cx
                 .background_executor()
-                .spawn(async move { svc_bg.reveal_railgun_viewing_key(&presence) })
+                .spawn(async move {
+                    svc_bg
+                        .reveal_railgun_viewing_key(&presence)
+                        .map(ZeroizingText::new)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let Ok(now) = this.service.snapshot() else {
@@ -729,6 +766,11 @@ impl WorkspaceWindow {
                     || now.service_generation != sgen
                     || now.policy_epoch != epoch
                 {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.railgun_vk_busy_gen == Some(seq) {
+                            s.railgun_vk_busy_gen = None;
+                        }
+                    });
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -737,8 +779,8 @@ impl WorkspaceWindow {
                     }
                     s.railgun_vk_busy_gen = None;
                     match vk_res {
-                        Ok(vk) => {
-                            s.railgun_viewing_key_revealed = Some(vk);
+                        Ok(mut vk) => {
+                            s.railgun_viewing_key_revealed = Some(vk.take());
                             s.set_status("RAILGUN viewing key revealed in volatile RAM (wipes on hide/lock/switch).");
                         }
                         Err(err) => s.set_error(err.to_string()),
@@ -913,7 +955,16 @@ impl WorkspaceWindow {
                     format!("overview-open-{}", rail.key()),
                     "Open",
                     Btn::Ghost,
-                    cx.listener(move |this, _, w, cx| this.switch_private_rail(rail, w, cx)),
+                    cx.listener(move |this, _, w, cx| {
+                        let wid = this.window_id.clone();
+                        let prev = with_window_state(cx, &wid, |s| s.active_rail);
+                        if prev != rail {
+                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
+                            this.service
+                                .teardown_custody_sidecars("Switched Private Funds rail");
+                        }
+                        this.switch_private_rail(rail, w, cx);
+                    }),
                 );
                 pf_row(
                     sp.title,
@@ -959,7 +1010,11 @@ impl WorkspaceWindow {
                 "Switch to Zcash rail (triggers teardown)",
                 Btn::Ghost,
                 cx.listener(|this, _, w, cx| {
-                    this.switch_private_rail(PrivateFundsRailId::Zcash, w, cx)
+                    let wid = this.window_id.clone();
+                    scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
+                    this.service
+                        .teardown_custody_sidecars("Switched Private Funds rail");
+                    this.switch_private_rail(PrivateFundsRailId::Zcash, w, cx);
                 }),
             ))
             .into_any_element();
@@ -1001,7 +1056,17 @@ impl WorkspaceWindow {
         let (net, chain) = (p.network_allowed, st.ppv2_chain);
         let (cid, is_main) = ppv2_chain_meta(chain);
         let amt_res = parse_positive_decimal_units(&st.amount_draft, 6);
-        let addr_res = parse_nonzero_evm_addr(&st.recipient_draft);
+        let norm_draft = st
+            .recipient_draft
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let addr_res = match st.ppv2_ens_resolved.as_ref() {
+            Some((ens_name, resolved_addr)) if ens_name == &norm_draft => {
+                parse_nonzero_evm_addr(resolved_addr)
+            }
+            _ => parse_nonzero_evm_addr(&st.recipient_draft),
+        };
         let valid_target = addr_res.as_deref().unwrap_or("");
         let amt_disp = amt_res
             .as_ref()
@@ -1212,6 +1277,36 @@ impl WorkspaceWindow {
             vk_blocked || vk_busy,
             cx.listener(|this, _, _, cx| this.reveal_railgun_viewing_key_live(cx)),
         );
+        let vk_controls: AnyElement = if st.railgun_viewing_key_revealed.is_some() {
+            btn_pair(
+                btn(
+                    "railgun-copy-vk",
+                    "Copy (Auto-Scrub)",
+                    Btn::Ghost,
+                    vk_blocked || vk_busy,
+                    cx.listener(|this, _, _, cx| {
+                        let wid = this.window_id.clone();
+                        let maybe = with_window_state(cx, &wid, |s| {
+                            s.railgun_viewing_key_revealed
+                                .clone()
+                                .map(ZeroizingText::new)
+                        });
+                        if let Some(secret) = maybe {
+                            copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
+                            this.pf_update(cx, |s| {
+                                s.set_status(
+                                    "Copied RAILGUN viewing key (auto-scrubs in 30s or on hide/lock).",
+                                );
+                            });
+                        }
+                    }),
+                ),
+                vk_btn,
+            )
+            .into_any_element()
+        } else {
+            vk_btn.into_any_element()
+        };
         let ens_busy = st.ens_resolve_gen.is_some();
         let rg_inp = input_strip(self.inputs_or_edit(
             st,
@@ -1255,7 +1350,7 @@ impl WorkspaceWindow {
                     "Viewing Key Export (Owner Presence)",
                     vk_sub,
                     st.railgun_viewing_key_revealed.is_some(),
-                    vk_btn,
+                    vk_controls,
                     cx,
                 ),
             ],
@@ -1408,7 +1503,13 @@ impl WorkspaceWindow {
             "pqai-crosslink-seal",
             "Open SEAL (Sepolia) →",
             Btn::Ghost,
-            cx.listener(|this, _, w, cx| this.switch_private_rail(PrivateFundsRailId::Seal, w, cx)),
+            cx.listener(|this, _, w, cx| {
+                let wid = this.window_id.clone();
+                scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
+                this.service
+                    .teardown_custody_sidecars("Switched Private Funds rail");
+                this.switch_private_rail(PrivateFundsRailId::Seal, w, cx);
+            }),
         );
         col()
             .gap_3()

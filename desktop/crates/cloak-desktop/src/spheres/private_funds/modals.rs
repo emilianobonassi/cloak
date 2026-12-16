@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::domains::wallet_review::custody_bridge::LiveClearSignDispatchOutcome;
+use cloak_desktop_service::ServiceError;
+use cloak_desktop_service::domains::wallet_review::custody_bridge::{
+    LiveClearSignDispatchOutcome, ZeroizingText,
+};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
     PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
@@ -29,11 +32,12 @@ use crate::workspace::WorkspaceWindow;
 use super::RailClearSignSpec;
 use super::models::{allowances_for_mode, hardware_devices_for_mode, privacy_audit_rows};
 use super::rail_panels::ppv2_chain_meta;
-use super::shell::{input_strip, pf_row};
+use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, AllowanceItem, LocalDryRunRecord, MoneriumEnvChoice, PrivateFundsUiState,
-    StagedConfirmEffect, ensure_window_inputs, parse_nonzero_evm_addr, wipe_opt_secret,
-    wipe_secret_string, with_window_state,
+    StagedConfirmEffect, copy_owned_secret_to_clipboard, ensure_window_inputs,
+    parse_nonzero_evm_addr, scrub_owned_clipboard_if_matching, wipe_opt_secret, wipe_secret_string,
+    with_window_state,
 };
 
 struct ClearSignGuard {
@@ -74,6 +78,37 @@ fn eval_clear_sign_guard(
         stale,
         zama_revoked,
     }
+}
+
+fn is_definitive_pre_broadcast_error(err: &ServiceError) -> bool {
+    match err {
+        ServiceError::ExecutionBlocked(_)
+        | ServiceError::PresenceFailed(_)
+        | ServiceError::Locked(_)
+        | ServiceError::StaleRevisionOrGeneration { .. }
+        | ServiceError::ApprovalRevalidation(_) => true,
+        ServiceError::Worker(msg) => {
+            let low = msg.to_ascii_lowercase();
+            low.contains("not staged")
+                || low.contains("tor socks5 required")
+                || low.contains("tor circuit is unavailable")
+                || low.contains("invalid-request")
+                || low.contains("invalid-address")
+                || low.contains("invalid-amount")
+                || low.contains("insufficient-funds")
+                || low.contains("wrong-chain")
+                || low.contains("view-only")
+                || low.contains("rejected")
+        }
+        _ => false,
+    }
+}
+
+fn is_known_mainnet_chain(chain_id: u64) -> bool {
+    matches!(
+        chain_id,
+        1 | 10 | 56 | 100 | 137 | 250 | 324 | 8453 | 42161 | 43114 | 59144
+    )
 }
 
 fn is_live_custody_clear_sign_op(op: &str) -> bool {
@@ -134,9 +169,11 @@ impl WorkspaceWindow {
             Some(subtitle.into()),
             format!("{id}-close"),
             cx.listener(|this, _, _, cx| {
-                let had_seed = with_window_state(cx, &this.window_id, |s| {
-                    let revealed =
-                        s.seed_phrase_revealed.is_some() || s.zcash_seed_revealed.is_some();
+                let wid = this.window_id.clone();
+                let had_seed = with_window_state(cx, &wid, |s| {
+                    let revealed = s.seed_phrase_revealed.is_some()
+                        || s.zcash_seed_revealed.is_some()
+                        || s.owned_clipboard_digest.is_some();
                     wipe_opt_secret(&mut s.seed_phrase_revealed);
                     wipe_opt_secret(&mut s.zcash_seed_revealed);
                     wipe_secret_string(&mut s.seed_import_draft);
@@ -146,7 +183,7 @@ impl WorkspaceWindow {
                     revealed
                 });
                 if had_seed {
-                    let _ = this.service.set_owned_clipboard_secret(None);
+                    scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
                 }
                 cx.notify();
             }),
@@ -260,13 +297,20 @@ impl WorkspaceWindow {
                     && !g.posture_blocked
                     && !dispatching
                     && !st.clear_sign_dry_run_confirmed;
+                let plan_proposal_id = format!("pf-plan-r{}", plan.revision);
+                let plan_receipt = st
+                    .clear_sign_live_receipt
+                    .as_ref()
+                    .filter(|r| r.proposal_id == plan_proposal_id)
+                    .cloned();
                 let confirm_lbl = if dispatching {
                     "Authorizing & Broadcasting…"
                 } else if st.clear_sign_dry_run_confirmed {
-                    if st.clear_sign_live_receipt.is_some() {
-                        "Dispatched to Sidecar"
-                    } else {
-                        "Dry-Run Recorded"
+                    match plan_receipt.as_ref().map(|r| r.stage.as_str()) {
+                        Some("confirmed") => "Receipt Verified On Chain",
+                        Some("awaiting_hardware_signature") => "Awaiting Hardware Signature",
+                        Some(_) => "Dispatched to Sidecar",
+                        None => "Dry-Run Recorded",
                     }
                 } else if live_custody_path {
                     "Confirm with Owner Presence & Broadcast"
@@ -356,22 +400,41 @@ impl WorkspaceWindow {
                             }),
                         )
                     })))
-                    .when_some(st.clear_sign_live_receipt.clone(), |el, rec| {
-                        let tone = if rec.receipt_verified {
-                            NoticeTone::LiveGreen
-                        } else {
-                            NoticeTone::SecurityOrange
+                    .when_some(plan_receipt.clone(), |el, rec| {
+                        let (tone, head, detail) = match rec.stage.as_str() {
+                            "confirmed" if rec.receipt_verified => (
+                                NoticeTone::LiveGreen,
+                                "Sidecar Receipt Verified On Chain",
+                                rec.summary,
+                            ),
+                            "awaiting_hardware_signature" => (
+                                NoticeTone::InfoBlue,
+                                "Awaiting Hardware Device Signature (Not Broadcast)",
+                                format!(
+                                    "{} ({} USB HID packet(s) prepared.)",
+                                    rec.summary,
+                                    rec.hardware_packets_hex.len()
+                                ),
+                            ),
+                            "failed" => (
+                                NoticeTone::ErrorRed,
+                                "Execution Rejected Before Broadcast",
+                                rec.summary,
+                            ),
+                            "reverted_with_fees" => (
+                                NoticeTone::ErrorRed,
+                                "Transaction Reverted On Chain (Fee Charged)",
+                                rec.summary,
+                            ),
+                            _ => (
+                                NoticeTone::SecurityOrange,
+                                "Broadcast Submitted (Receipt Pending)",
+                                rec.summary,
+                            ),
                         };
-                        let head = if rec.receipt_verified {
-                            "Sidecar Receipt Verified On Chain"
-                        } else {
-                            "Broadcast Submitted (Receipt Pending)"
-                        };
-                        el.child(banner(tone, head, rec.summary, cx))
+                        el.child(banner(tone, head, detail, cx))
                     })
-                    .when(
-                        st.clear_sign_dry_run_confirmed && st.clear_sign_live_receipt.is_none(),
-                        |el| {
+                    .when(st.clear_sign_dry_run_confirmed && plan_receipt.is_none(), |el| {
                             el.child(banner(
                                 NoticeTone::InfoBlue,
                                 "Dry-run review recorded (not broadcast)",
@@ -545,6 +608,12 @@ impl WorkspaceWindow {
                     {
                         this.service
                             .teardown_custody_sidecars("Posture changed during Owner Presence");
+                        with_window_state(cx, &win_id, |s| {
+                            if s.clear_sign_dispatch_gen == Some(seq) {
+                                s.clear_sign_dispatch_gen = None;
+                            }
+                        });
+                        cx.notify();
                         return false;
                     }
                     let ok = with_window_state(cx, &win_id, |s| {
@@ -554,6 +623,9 @@ impl WorkspaceWindow {
                                 .as_ref()
                                 .is_some_and(|p| p.revision == plan.revision);
                         if !matches {
+                            if s.clear_sign_dispatch_gen == Some(seq) {
+                                s.clear_sign_dispatch_gen = None;
+                            }
                             return false;
                         }
                         if let Some(StagedConfirmEffect::AllowanceRevoke {
@@ -590,6 +662,11 @@ impl WorkspaceWindow {
                     return;
                 };
                 if now.service_generation != sgen || now.policy_epoch != epoch {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.clear_sign_dispatch_gen == Some(seq) {
+                            s.clear_sign_dispatch_gen = None;
+                        }
+                    });
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -599,53 +676,65 @@ impl WorkspaceWindow {
                     s.clear_sign_dispatch_gen = None;
                     match outcome {
                         Ok(rec) => {
-                            if let Some(StagedConfirmEffect::AllowanceRevoke {
-                                ref allowance_id,
-                                ..
-                            }) = staged_eff
-                                && let Some(item) =
-                                    s.allowances.iter_mut().find(|a| a.id == *allowance_id)
-                            {
-                                item.state = if rec.receipt_verified {
-                                    AllowanceBadgeState::RevokedVerified
-                                } else {
-                                    AllowanceBadgeState::RevokePending
-                                };
-                            }
-                            let tx_tag = rec
-                                .tx_hash
-                                .as_deref()
-                                .map(|h| middle_truncate(h, 18))
-                                .unwrap_or_else(|| "pending-hash".into());
-                            let status_tag = if rec.receipt_verified {
-                                "Receipt verified"
-                            } else {
-                                "Broadcast · Receipt pending"
-                            };
-                            s.dry_run_records.insert(
-                                0,
-                                LocalDryRunRecord {
-                                    id: rec.attempt_id.clone(),
-                                    rail: plan.rail,
-                                    headline: plan.headline.clone(),
-                                    detail: format!(
-                                        "{tx_tag} · Chain {} · {status_tag}",
-                                        plan.chain_id
-                                    ),
-                                    amount_display: plan.amount_display.clone(),
-                                },
-                            );
-                            s.dry_run_records.truncate(64);
-                            s.staged_effect = None;
-                            s.clear_sign_dry_run_confirmed = true;
-                            s.set_status(rec.summary.clone());
-                            s.clear_sign_live_receipt = Some(rec);
-                        }
-                        Err(err) => {
+                            let is_awaiting_hw = rec.stage == "awaiting_hardware_signature";
+                            let is_failed =
+                                matches!(rec.stage.as_str(), "failed" | "reverted_with_fees");
                             if let Some(StagedConfirmEffect::AllowanceRevoke {
                                 ref allowance_id,
                                 prior_state,
                             }) = staged_eff
+                                && let Some(item) =
+                                    s.allowances.iter_mut().find(|a| a.id == *allowance_id)
+                            {
+                                item.state = if rec.stage == "confirmed" && rec.receipt_verified {
+                                    AllowanceBadgeState::RevokedVerified
+                                } else if is_awaiting_hw || is_failed {
+                                    prior_state
+                                } else {
+                                    AllowanceBadgeState::RevokePending
+                                };
+                            }
+                            if !is_awaiting_hw && !is_failed {
+                                let tx_tag = rec
+                                    .tx_hash
+                                    .as_deref()
+                                    .map(|h| middle_truncate(h, 18))
+                                    .unwrap_or_else(|| "pending-hash".into());
+                                let status_tag = if rec.receipt_verified {
+                                    "Receipt verified"
+                                } else {
+                                    "Broadcast · Receipt pending"
+                                };
+                                s.dry_run_records.insert(
+                                    0,
+                                    LocalDryRunRecord {
+                                        id: rec.attempt_id.clone(),
+                                        rail: plan.rail,
+                                        headline: plan.headline.clone(),
+                                        detail: format!(
+                                            "{tx_tag} · Chain {} · {status_tag}",
+                                            plan.chain_id
+                                        ),
+                                        amount_display: plan.amount_display.clone(),
+                                    },
+                                );
+                                s.dry_run_records.truncate(64);
+                                s.staged_effect = None;
+                                s.clear_sign_dry_run_confirmed = true;
+                            }
+                            if is_failed {
+                                s.set_error(rec.summary.clone());
+                            } else {
+                                s.set_status(rec.summary.clone());
+                            }
+                            s.clear_sign_live_receipt = Some(rec);
+                        }
+                        Err(err) => {
+                            if is_definitive_pre_broadcast_error(&err)
+                                && let Some(StagedConfirmEffect::AllowanceRevoke {
+                                    ref allowance_id,
+                                    prior_state,
+                                }) = staged_eff
                                 && let Some(item) =
                                     s.allowances.iter_mut().find(|a| a.id == *allowance_id)
                             {
@@ -704,6 +793,11 @@ impl WorkspaceWindow {
                     || now.service_generation != sgen
                     || now.policy_epoch != epoch
                 {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.hw_scan_gen == Some(seq) {
+                            s.hw_scan_gen = None;
+                        }
+                    });
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -970,6 +1064,11 @@ impl WorkspaceWindow {
                     || now.service_generation != sgen
                     || now.policy_epoch != epoch
                 {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.allowance_scan_gen == Some(seq) {
+                            s.allowance_scan_gen = None;
+                        }
+                    });
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -979,18 +1078,44 @@ impl WorkspaceWindow {
                     s.allowance_scan_gen = None;
                     match res {
                         Ok(entries) => {
+                            let pending_pairs: std::collections::BTreeSet<(String, String)> = s
+                                .allowances
+                                .iter()
+                                .filter(|a| a.state == AllowanceBadgeState::RevokePending)
+                                .map(|a| {
+                                    (
+                                        a.token_address.to_ascii_lowercase(),
+                                        a.spender_address.to_ascii_lowercase(),
+                                    )
+                                })
+                                .collect();
                             let count = entries.len();
+                            s.allowance_chain_ids.clear();
                             s.allowances = entries
                                 .into_iter()
-                                .map(|e| AllowanceItem {
-                                    id: e.id,
-                                    token_symbol: e.token_symbol,
-                                    token_decimals: e.token_decimals,
-                                    token_address: e.token_address,
-                                    spender_label: e.spender_label,
-                                    spender_address: e.spender_address,
-                                    amount_display: e.amount_display,
-                                    state: e.state,
+                                .map(|e| {
+                                    s.allowance_chain_ids.insert(e.id.clone(), e.chain_id);
+                                    let pair = (
+                                        e.token_address.to_ascii_lowercase(),
+                                        e.spender_address.to_ascii_lowercase(),
+                                    );
+                                    let state = if e.state != AllowanceBadgeState::RevokedVerified
+                                        && pending_pairs.contains(&pair)
+                                    {
+                                        AllowanceBadgeState::RevokePending
+                                    } else {
+                                        e.state
+                                    };
+                                    AllowanceItem {
+                                        id: e.id,
+                                        token_symbol: e.token_symbol,
+                                        token_decimals: e.token_decimals,
+                                        token_address: e.token_address,
+                                        spender_label: e.spender_label,
+                                        spender_address: e.spender_address,
+                                        amount_display: e.amount_display,
+                                        state,
+                                    }
                                 })
                                 .collect();
                             s.allowance_scan_status = Some(format!(
@@ -1017,6 +1142,7 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let items = allowances_for_mode(&st.allowances, st.break_ui_mode);
         let total = items.len();
+        let is_preview = st.is_synthetic_preview_mode();
         let rows = Arc::new(items);
         let weak_self = cx.weak_entity();
         let scanning = st.allowance_scan_gen.is_some();
@@ -1055,6 +1181,7 @@ impl WorkspaceWindow {
                                         }
                                     };
                                     let can_rev = !offline_or_local
+                                        && (tor_available || is_preview)
                                         && !matches!(
                                             item.state,
                                             AllowanceBadgeState::RevokedVerified
@@ -1224,7 +1351,7 @@ impl WorkspaceWindow {
                     let Ok(now) = this.service.snapshot() else {
                         return false;
                     };
-                    !now.locked
+                    let ok = !now.locked
                         && !now.offline_session_enforced
                         && now.security_profile != SecurityProfile::LocalOnly
                         && (!require_tor || now.tor_available)
@@ -1232,7 +1359,16 @@ impl WorkspaceWindow {
                         && now.policy_epoch == epoch
                         && with_window_state(cx, &win_id, |s| {
                             s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq)
-                        })
+                        });
+                    if !ok {
+                        with_window_state(cx, &win_id, |s| {
+                            if s.seed_busy_gen == Some(seq) {
+                                s.seed_busy_gen = None;
+                            }
+                        });
+                        cx.notify();
+                    }
+                    ok
                 })
                 .unwrap_or(false);
             if !still_live {
@@ -1253,6 +1389,11 @@ impl WorkspaceWindow {
                     || now.service_generation != sgen
                     || now.policy_epoch != epoch
                 {
+                    with_window_state(cx, &win_id, |s| {
+                        if s.seed_busy_gen == Some(seq) {
+                            s.seed_busy_gen = None;
+                        }
+                    });
                     return;
                 }
                 let mut should_refresh = false;
@@ -1276,9 +1417,9 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn take_and_clear_seed_draft(&self, cx: &mut Context<Self>) -> String {
+    fn take_and_clear_seed_draft(&self, cx: &mut Context<Self>) -> ZeroizingText {
         let val = with_window_state(cx, &self.window_id, |s| {
-            let out = s.seed_import_draft.trim().to_owned();
+            let out = ZeroizingText::new(s.seed_import_draft.trim().to_owned());
             wipe_secret_string(&mut s.seed_import_draft);
             s.pending_input_sync = Some(s.active_rail);
             out
@@ -1287,9 +1428,9 @@ impl WorkspaceWindow {
         val
     }
 
-    fn take_and_clear_passphrase_draft(&self, cx: &mut Context<Self>) -> String {
+    fn take_and_clear_passphrase_draft(&self, cx: &mut Context<Self>) -> ZeroizingText {
         let val = with_window_state(cx, &self.window_id, |s| {
-            let out = s.vault_passphrase_draft.clone();
+            let out = ZeroizingText::new(s.vault_passphrase_draft.clone());
             wipe_secret_string(&mut s.vault_passphrase_draft);
             s.pending_input_sync = Some(s.active_rail);
             out
@@ -1310,15 +1451,23 @@ impl WorkspaceWindow {
         let inp_row: AnyElement = match st.inputs.as_ref() {
             Some(inp) => col()
                 .gap_2()
-                .child(input_strip(div().flex_1().min_w(px(240.)).child(
-                    Input::new(&inp.seed_import).id("pf-seed-import-input"),
-                )))
+                .child(input_strip(
+                    div().flex_1().min_w(px(240.)).child(
+                        Input::new(&inp.seed_import)
+                            .id("pf-seed-import-input")
+                            .mask_toggle(),
+                    ),
+                ))
                 .child(input_strip(
                     wrap_bar()
                         .flex_1()
-                        .child(div().flex_1().min_w(px(160.)).child(
-                            Input::new(&inp.vault_passphrase).id("pf-vault-passphrase-input"),
-                        ))
+                        .child(
+                            div().flex_1().min_w(px(160.)).child(
+                                Input::new(&inp.vault_passphrase)
+                                    .id("pf-vault-passphrase-input")
+                                    .mask_toggle(),
+                            ),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1341,7 +1490,6 @@ impl WorkspaceWindow {
         };
 
         let evm_seed_row: AnyElement = if let Some(ref phrase) = st.seed_phrase_revealed {
-            let copy_val = phrase.clone();
             selectable_row(
                 "pf-seed-evm-revealed",
                 "12-Word EVM Shielded Seed (Volatile RAM Only)",
@@ -1353,17 +1501,20 @@ impl WorkspaceWindow {
                         "Copy (Auto-Scrub)",
                         Btn::Ghost,
                         offline_or_local,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                            let _ = this
-                                .service
-                                .set_owned_clipboard_secret(Some(copy_val.clone()));
-                            this.pf_update(cx, |s| {
-                                s.seed_status_note = Some(
-                                    "Copied 12-word phrase to Cloak-owned clipboard (scrubs on lock/teardown)."
-                                        .into(),
-                                );
+                        cx.listener(|this, _, _, cx| {
+                            let wid = this.window_id.clone();
+                            let maybe = with_window_state(cx, &wid, |s| {
+                                s.seed_phrase_revealed.clone().map(ZeroizingText::new)
                             });
+                            if let Some(secret) = maybe {
+                                copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
+                                this.pf_update(cx, |s| {
+                                    s.seed_status_note = Some(
+                                        "Copied 12-word phrase to Cloak-owned clipboard (auto-scrubs in 30s or on close/lock)."
+                                            .into(),
+                                    );
+                                });
+                            }
                         }),
                     ),
                     btn(
@@ -1372,7 +1523,8 @@ impl WorkspaceWindow {
                         Btn::Danger,
                         false,
                         cx.listener(|this, _, _, cx| {
-                            let _ = this.service.set_owned_clipboard_secret(None);
+                            let wid = this.window_id.clone();
+                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
                             this.pf_update(cx, |s| {
                                 wipe_opt_secret(&mut s.seed_phrase_revealed);
                                 s.seed_status_note =
@@ -1399,8 +1551,9 @@ impl WorkspaceWindow {
                                 false,
                                 |svc, pres| svc.create_evm_shielded_seed(&pres),
                                 |_this, s, res| match res {
-                                    Ok(created) => {
-                                        s.seed_phrase_revealed = Some(created.phrase);
+                                    Ok(mut created) => {
+                                        let phrase = std::mem::take(&mut created.phrase);
+                                        s.seed_phrase_revealed = Some(phrase);
                                         s.seed_status_note = Some(format!(
                                             "Generated {}-word EVM seed in volatile RAM. Record it offline, then wipe.",
                                             created.word_count
@@ -1418,9 +1571,9 @@ impl WorkspaceWindow {
                         Btn::Ghost,
                         gated || !tor_available,
                         cx.listener(|this, _, _, cx| {
-                            let mut phrase = this.take_and_clear_seed_draft(cx);
+                            let phrase = this.take_and_clear_seed_draft(cx);
                             if phrase.split_whitespace().count() != 12 {
-                                wipe_secret_string(&mut phrase);
+                                drop(phrase);
                                 this.pf_update(cx, |s| {
                                     s.seed_status_note = Some(
                                         "Enter an exact 12-word EVM recovery phrase above first."
@@ -1429,17 +1582,13 @@ impl WorkspaceWindow {
                                 });
                                 return;
                             }
-                            let chain_id = ppv2_chain_meta(
-                                with_window_state(cx, &this.window_id, |s| s.ppv2_chain),
-                            )
-                            .0;
+                            let chain_id =
+                                with_window_state(cx, &this.window_id, |s| s.seed_evm_chain_id);
                             this.run_presence_gated_seed_op(
                                 "Confirm it is you to import and open a 12-word EVM wallet over Tor.",
                                 true,
                                 move |svc, pres| {
-                                    let res = svc.import_evm_shielded_seed(&phrase, chain_id, &pres);
-                                    wipe_secret_string(&mut phrase);
-                                    res
+                                    svc.import_evm_shielded_seed(&phrase, chain_id, &pres)
                                 },
                                 |_this, s, res| match res {
                                     Ok(opened) => {
@@ -1464,7 +1613,6 @@ impl WorkspaceWindow {
         };
 
         let zcash_seed_row: AnyElement = if let Some(ref phrase) = st.zcash_seed_revealed {
-            let copy_val = phrase.clone();
             selectable_row(
                 "pf-seed-zcash-revealed",
                 "24-Word Zcash Orchard Seed (Volatile RAM Only)",
@@ -1476,16 +1624,20 @@ impl WorkspaceWindow {
                         "Copy (Auto-Scrub)",
                         Btn::Ghost,
                         offline_or_local,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                            let _ = this
-                                .service
-                                .set_owned_clipboard_secret(Some(copy_val.clone()));
-                            this.pf_update(cx, |s| {
-                                s.seed_status_note = Some(
-                                    "Copied 24-word Zcash phrase to Cloak-owned clipboard.".into(),
-                                );
+                        cx.listener(|this, _, _, cx| {
+                            let wid = this.window_id.clone();
+                            let maybe = with_window_state(cx, &wid, |s| {
+                                s.zcash_seed_revealed.clone().map(ZeroizingText::new)
                             });
+                            if let Some(secret) = maybe {
+                                copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
+                                this.pf_update(cx, |s| {
+                                    s.seed_status_note = Some(
+                                        "Copied 24-word Zcash phrase to Cloak-owned clipboard (auto-scrubs in 30s or on close/lock)."
+                                            .into(),
+                                    );
+                                });
+                            }
                         }),
                     ),
                     btn(
@@ -1494,7 +1646,8 @@ impl WorkspaceWindow {
                         Btn::Danger,
                         false,
                         cx.listener(|this, _, _, cx| {
-                            let _ = this.service.set_owned_clipboard_secret(None);
+                            let wid = this.window_id.clone();
+                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
                             this.pf_update(cx, |s| {
                                 wipe_opt_secret(&mut s.zcash_seed_revealed);
                                 s.seed_status_note = Some(
@@ -1523,10 +1676,11 @@ impl WorkspaceWindow {
                                 false,
                                 |svc, pres| svc.create_zcash_seed(&pres),
                                 |_this, s, res| match res {
-                                    Ok(created) => {
-                                        s.zcash_seed_revealed = Some(created.mnemonic24);
-                                        s.zcash_unified_address = (!created.unified_address.is_empty())
-                                            .then_some(created.unified_address);
+                                    Ok(mut created) => {
+                                        let m24 = std::mem::take(&mut created.mnemonic24);
+                                        let ua = std::mem::take(&mut created.unified_address);
+                                        s.zcash_seed_revealed = Some(m24);
+                                        s.zcash_unified_address = (!ua.is_empty()).then_some(ua);
                                         s.zcash_synced_height = created.birthday_height;
                                         s.zcash_tip_height = created.birthday_height;
                                         s.seed_status_note = Some(format!(
@@ -1546,9 +1700,9 @@ impl WorkspaceWindow {
                         Btn::Ghost,
                         gated || !tor_available,
                         cx.listener(|this, _, _, cx| {
-                            let mut phrase = this.take_and_clear_seed_draft(cx);
+                            let phrase = this.take_and_clear_seed_draft(cx);
                             if phrase.split_whitespace().count() != 24 {
-                                wipe_secret_string(&mut phrase);
+                                drop(phrase);
                                 this.pf_update(cx, |s| {
                                     s.seed_status_note = Some(
                                         "Enter an exact 24-word Zcash recovery phrase above first."
@@ -1560,11 +1714,7 @@ impl WorkspaceWindow {
                             this.run_presence_gated_seed_op(
                                 "Confirm it is you to restore a 24-word Zcash Orchard wallet over Tor.",
                                 true,
-                                move |svc, pres| {
-                                    let res = svc.restore_zcash_seed(&phrase, None, &pres);
-                                    wipe_secret_string(&mut phrase);
-                                    res
-                                },
+                                move |svc, pres| svc.restore_zcash_seed(&phrase, None, &pres),
                                 |_this, s, res| match res {
                                     Ok(restored) => {
                                         s.zcash_unified_address = (!restored.unified_address.is_empty())
@@ -1603,9 +1753,9 @@ impl WorkspaceWindow {
                         Btn::Primary,
                         gated,
                         cx.listener(|this, _, _, cx| {
-                            let mut pass = this.take_and_clear_passphrase_draft(cx);
+                            let pass = this.take_and_clear_passphrase_draft(cx);
                             if pass.trim().chars().count() < 12 {
-                                wipe_secret_string(&mut pass);
+                                drop(pass);
                                 this.pf_update(cx, |s| {
                                     s.seed_status_note = Some(
                                         "Enter a backup passphrase of at least 12 characters first."
@@ -1617,11 +1767,7 @@ impl WorkspaceWindow {
                             this.run_presence_gated_seed_op(
                                 "Confirm it is you to export an encrypted 0600 .cloakvault backup.",
                                 false,
-                                move |svc, pres| {
-                                    let res = svc.export_cloakvault_backup(&pass, &pres);
-                                    wipe_secret_string(&mut pass);
-                                    res
-                                },
+                                move |svc, pres| svc.export_cloakvault_backup(&pass, &pres),
                                 |_this, s, res| match res {
                                     Ok(bkp) => {
                                         s.seed_status_note = Some(format!(
@@ -1642,12 +1788,12 @@ impl WorkspaceWindow {
                         Btn::Ghost,
                         gated,
                         cx.listener(|this, _, _, cx| {
-                            let mut pass = this.take_and_clear_passphrase_draft(cx);
+                            let pass = this.take_and_clear_passphrase_draft(cx);
                             let raw_path = with_window_state(cx, &this.window_id, |s| {
                                 s.vault_restore_path_draft.trim().to_owned()
                             });
                             if raw_path.is_empty() || pass.trim().is_empty() {
-                                wipe_secret_string(&mut pass);
+                                drop(pass);
                                 this.pf_update(cx, |s| {
                                     s.seed_status_note = Some(
                                         "Enter both the .cloakvault file path and passphrase above."
@@ -1661,9 +1807,7 @@ impl WorkspaceWindow {
                                 "Confirm it is you to decrypt and restore a .cloakvault backup.",
                                 false,
                                 move |svc, pres| {
-                                    let res = svc.restore_cloakvault_backup(&path, &pass, &pres);
-                                    wipe_secret_string(&mut pass);
-                                    res
+                                    svc.restore_cloakvault_backup(&path, &pass, &pres)
                                 },
                                 |_this, s, res| match res {
                                     Ok(restored) => {
@@ -1692,9 +1836,9 @@ impl WorkspaceWindow {
                     Btn::Ghost,
                     gated,
                     cx.listener(|this, _, _, cx| {
-                        let mut pass = this.take_and_clear_passphrase_draft(cx);
+                        let pass = this.take_and_clear_passphrase_draft(cx);
                         if pass.trim().chars().count() < 12 {
-                            wipe_secret_string(&mut pass);
+                            drop(pass);
                             this.pf_update(cx, |s| {
                                 s.seed_status_note = Some(
                                     "Enter a passphrase of at least 12 characters for .cloakzcash export."
@@ -1706,11 +1850,7 @@ impl WorkspaceWindow {
                         this.run_presence_gated_seed_op(
                             "Confirm it is you to export an encrypted 0600 Zcash recovery backup.",
                             false,
-                            move |svc, pres| {
-                                let res = svc.export_zcash_recovery_backup(&pass, &pres);
-                                wipe_secret_string(&mut pass);
-                                res
-                            },
+                            move |svc, pres| svc.export_zcash_recovery_backup(&pass, &pres),
                             |_this, s, res| match res {
                                 Ok(bkp) => {
                                     s.seed_status_note = Some(format!(
@@ -1740,6 +1880,18 @@ impl WorkspaceWindow {
             .when_some(st.seed_status_note.clone(), |el, note| {
                 el.child(banner(NoticeTone::InfoBlue, "Vault & Seed Status", note, cx))
             })
+            .child(choice_bar(
+                "pf-seed-evm-chain",
+                st.seed_evm_chain_id,
+                &[
+                    (11_155_111, "Sepolia (Testnet)"),
+                    (1, "Ethereum"),
+                    (8_453, "Base"),
+                ],
+                &self.window_id,
+                |s, cid| s.seed_evm_chain_id = cid,
+                cx,
+            ))
             .child(inp_row)
             .child(grouped_rows("private-seed-recovery-group", vault_rows, cx));
 
@@ -1830,6 +1982,15 @@ impl WorkspaceWindow {
             return;
         };
         let sp: String = sp_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let chain_id = with_window_state(cx, &win_id, |s| {
+            s.clear_sign_live_receipt = None;
+            s.allowance_chain_ids
+                .get(&item.id)
+                .copied()
+                .or(s.wallet_chain_id)
+                .unwrap_or(1)
+        });
+        let is_mainnet = is_known_mainnet_chain(chain_id);
         let mut spec = RailClearSignSpec::simple(
             PrivateFundsRailId::NativeSignerDefi,
             "evm.allowance.revoke",
@@ -1837,7 +1998,7 @@ impl WorkspaceWindow {
                 "Revoke {} allowance for {}",
                 item.token_symbol, item.spender_label
             ),
-            (1, true),
+            (chain_id, is_mainnet),
             token_addr,
             format!("0 {} (Revoke)", item.token_symbol),
             "Sets ERC-20 allowance strictly to 0 over Tor.",

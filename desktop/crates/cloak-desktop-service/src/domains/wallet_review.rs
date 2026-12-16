@@ -783,6 +783,14 @@ impl DesktopService {
             .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
         att.stage = "outcome_unknown".into();
         att.last_error = Some(reason.to_owned());
+        if let Some(tx_hash) = custody_bridge::extract_tx_hash_from_text(reason)
+            && !att
+                .expected_tx_refs
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&tx_hash))
+        {
+            att.expected_tx_refs.push(tx_hash);
+        }
         if att.tx_observations.is_empty() {
             att.tx_observations = att
                 .expected_tx_refs
@@ -1146,6 +1154,8 @@ impl DesktopService {
             "reorged_missing"
         } else if any_unknown {
             "outcome_unknown"
+        } else if prev_stage == "confirmed" {
+            "confirmed"
         } else {
             "submitted"
         };
@@ -1192,6 +1202,16 @@ impl DesktopService {
         }
 
         att.stage = new_stage.into();
+        for o in &obs {
+            if !o.tx_ref.is_empty()
+                && !att
+                    .expected_tx_refs
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&o.tx_ref))
+            {
+                att.expected_tx_refs.push(o.tx_ref.clone());
+            }
+        }
         att.tx_observations = obs;
         att.updated_at = Utc::now().to_rfc3339();
         let ev = g.ledger.upsert_attempt_and_positions(
@@ -1241,7 +1261,7 @@ impl DesktopService {
         for att in attempts {
             if matches!(
                 att.stage.as_str(),
-                "confirmed" | "reverted_with_fees" | "cancelled_before_dispatch"
+                "confirmed" | "reverted_with_fees" | "cancelled_before_dispatch" | "failed"
             ) {
                 continue;
             }
@@ -2691,6 +2711,14 @@ pub mod private_funds_policy {
         pub required_acks: Vec<(String, String)>,
         pub disclosure_note: String,
         pub honest_execution_boundary: String,
+        #[serde(default)]
+        pub value_wei_dec: String,
+        #[serde(default)]
+        pub calldata_hex: String,
+        #[serde(default)]
+        pub safe_tx: Option<SafeTxInputCore>,
+        #[serde(default)]
+        pub token_symbol: Option<String>,
     }
 
     const fn is_known_mainnet_chain(chain_id: u64) -> bool {
@@ -2912,6 +2940,10 @@ pub mod private_funds_policy {
                 "Live broadcast requires an attached verified custody sidecar and fresh owner presence."
             )
             .into(),
+            value_wei_dec: value_wei.to_dec_string(),
+            calldata_hex: req.calldata_hex.clone(),
+            safe_tx: req.safe_tx.clone(),
+            token_symbol: req.token_symbol.clone(),
         })
     }
 }

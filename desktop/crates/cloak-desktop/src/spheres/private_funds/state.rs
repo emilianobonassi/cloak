@@ -2,10 +2,11 @@
 //! eviction from first mount), monotonic generation tokens, edge-triggered unconditional teardown,
 //! and durable accounting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::Duration;
 
 use cloak_core::seal_exec::{verify_backup_file, verify_pinned_binary};
 use cloak_core::security_profile::SecurityProfile;
@@ -15,7 +16,8 @@ use cloak_core::sidecar_integrity::{
 };
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     AllRailsRuntimeStatus, EnsResolutionResult, LiveClearSignDispatchOutcome, LiveHardwareDevice,
-    RailRuntimeStatus, VaultBackupResult,
+    OWNED_CLIPBOARD_MARKER, RailRuntimeStatus, VaultBackupResult, random_clipboard_salt,
+    salted_clipboard_digest,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
@@ -161,6 +163,73 @@ pub fn wipe_opt_secret(opt: &mut Option<String>) {
     if let Some(mut s) = opt.take() {
         wipe_secret_string(&mut s);
     }
+}
+
+/// Copies a sensitive secret to the OS clipboard and stores ONLY an opaque non-secret marker in
+/// `DesktopService` (never persisting plaintext to SQLite). Scrubs the OS clipboard after 30s
+/// (or on explicit teardown/lock/close) only if the clipboard still matches the salted digest.
+pub fn copy_owned_secret_to_clipboard(
+    cx: &mut Context<WorkspaceWindow>,
+    window_id: &str,
+    service: &cloak_desktop_service::DesktopService,
+    secret: &str,
+) {
+    let salt = random_clipboard_salt();
+    let digest = salted_clipboard_digest(&salt, secret);
+    let clip_seq = with_window_state(cx, window_id, |s| {
+        s.owned_clipboard_seq = s.owned_clipboard_seq.saturating_add(1);
+        s.owned_clipboard_digest = Some((salt, digest));
+        s.pending_clipboard_scrub = false;
+        s.owned_clipboard_seq
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string(secret.to_owned()));
+    let _ = service.set_owned_clipboard_secret(Some(OWNED_CLIPBOARD_MARKER.to_owned()));
+    let wid = window_id.to_owned();
+    let svc = service.clone();
+    cx.spawn(async move |weak, cx| {
+        cx.background_executor()
+            .timer(Duration::from_secs(30))
+            .await;
+        let _ = weak.update(cx, |_, cx| {
+            scrub_owned_clipboard_if_matching(cx, &wid, Some(clip_seq), &svc);
+        });
+    })
+    .detach();
+}
+
+/// Clears the OS clipboard iff its current text matches the stored salted digest for this window,
+/// then zeros the digest and clears the opaque marker on `DesktopService`.
+pub fn scrub_owned_clipboard_if_matching(
+    cx: &mut App,
+    window_id: &str,
+    expected_seq: Option<u64>,
+    service: &cloak_desktop_service::DesktopService,
+) {
+    let target = with_window_state(cx, window_id, |s| {
+        if let Some(exp) = expected_seq
+            && s.owned_clipboard_seq != exp
+        {
+            return None;
+        }
+        s.pending_clipboard_scrub = false;
+        s.owned_clipboard_digest.take()
+    });
+    let Some((mut salt, mut digest)) = target else {
+        return;
+    };
+    if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let matches = salted_clipboard_digest(&salt, &cur) == digest;
+        wipe_secret_string(&mut cur);
+        if matches {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+    }
+    for b in salt.iter_mut().chain(digest.iter_mut()) {
+        // SAFETY: `b` points to an initialized byte inside a local stack array.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+    let _ = service.set_owned_clipboard_secret(None);
 }
 
 pub fn parse_positive_decimal_units(raw: &str, decimals: u8) -> Result<U256, String> {
@@ -354,6 +423,12 @@ pub struct PrivateFundsUiState {
     pub zcash_unified_address: Option<String>,
     pub wallet_public_address: Option<String>,
     pub wallet_private_address: Option<String>,
+    pub wallet_chain_id: Option<u64>,
+    pub seed_evm_chain_id: u64,
+    pub allowance_chain_ids: BTreeMap<String, u64>,
+    pub owned_clipboard_digest: Option<([u8; 16], [u8; 32])>,
+    pub owned_clipboard_seq: u64,
+    pub pending_clipboard_scrub: bool,
     pub ppv2_chain: &'static str,
     pub ppv2_pack_installed: bool,
     pub ppv2_ens_resolved: Option<(String, String)>,
@@ -479,6 +554,12 @@ impl Default for PrivateFundsUiState {
             zcash_unified_address: None,
             wallet_public_address: None,
             wallet_private_address: None,
+            wallet_chain_id: None,
+            seed_evm_chain_id: 11_155_111,
+            allowance_chain_ids: BTreeMap::new(),
+            owned_clipboard_digest: None,
+            owned_clipboard_seq: 0,
+            pending_clipboard_scrub: false,
             ppv2_chain: "Base",
             ppv2_pack_installed: false,
             ppv2_ens_resolved: None,
@@ -533,6 +614,19 @@ impl Default for PrivateFundsUiState {
             selected_item_id: None,
             pending_input_sync: None,
             pending_modal_focus: false,
+        }
+    }
+}
+
+impl Drop for PrivateFundsUiState {
+    fn drop(&mut self) {
+        self.clear_revealed_secrets();
+        if let Some((ref mut salt, ref mut digest)) = self.owned_clipboard_digest {
+            for b in salt.iter_mut().chain(digest.iter_mut()) {
+                // SAFETY: `b` points to an initialized byte inside `self`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
         }
     }
 }
@@ -687,6 +781,7 @@ impl PrivateFundsUiState {
         }
         self.wallet_public_address = status.wallet_opened_address.clone();
         self.wallet_private_address = status.wallet_private_address.clone();
+        self.wallet_chain_id = status.wallet_chain_id;
         self.zama_wrapper_valid = status.zama_wrapper_valid && !self.zama_wrapper_revoked;
         self.zama_interrupted_reconcile_count = status.zama_interrupted_count;
         self.gnosis_binaries_verified = status.gnosis_binaries_verified;
@@ -916,6 +1011,7 @@ impl PrivateFundsUiState {
 
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
         self.staged_effect = None;
+        self.clear_sign_live_receipt = None;
         if self.clear_sign_plan.is_some() {
             self.clear_sign_acks.clear();
             self.clear_sign_dry_run_confirmed = false;
@@ -981,6 +1077,9 @@ impl PrivateFundsUiState {
             self.set_status("Tor circuit dropped: pending quotes paused.");
         } else if restricted || sess.locked {
             self.clear_revealed_secrets();
+            if self.owned_clipboard_digest.is_some() {
+                self.pending_clipboard_scrub = true;
+            }
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
             self.monerium_prod_opted_in = false;
@@ -1005,10 +1104,19 @@ impl PrivateFundsUiState {
             }
         }
         if self.active_modal != ActivePrivateModal::SeedRecovery
-            && (self.seed_phrase_revealed.is_some() || self.zcash_seed_revealed.is_some())
+            && (self.seed_phrase_revealed.is_some()
+                || self.zcash_seed_revealed.is_some()
+                || !self.seed_import_draft.is_empty()
+                || !self.vault_passphrase_draft.is_empty())
         {
             wipe_opt_secret(&mut self.seed_phrase_revealed);
             wipe_opt_secret(&mut self.zcash_seed_revealed);
+            wipe_secret_string(&mut self.seed_import_draft);
+            wipe_secret_string(&mut self.vault_passphrase_draft);
+            self.pending_input_sync = Some(self.active_rail);
+            if self.owned_clipboard_digest.is_some() {
+                self.pending_clipboard_scrub = true;
+            }
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
             self.tacit_pool_mining_opt_in = false;
@@ -1038,6 +1146,9 @@ impl PrivateFundsUiState {
         self.railgun_vk_busy_gen = None;
         self.rails_status_gen = None;
         self.clear_revealed_secrets();
+        if self.owned_clipboard_digest.is_some() {
+            self.pending_clipboard_scrub = true;
+        }
         self.railgun_self_link_warning = None;
         self.ppv2_ens_resolved = None;
         self.ens_last_result = None;
@@ -1065,6 +1176,9 @@ impl PrivateFundsUiState {
             self.seed_status_note = None;
             self.wallet_public_address = None;
             self.wallet_private_address = None;
+            self.wallet_chain_id = None;
+            self.allowance_chain_ids.clear();
+            self.rails_status_loaded = false;
             self.zcash_unified_address = None;
             self.zcash_spendable_zatoshis = 0;
             self.zcash_synced_height = 0;
@@ -1138,18 +1252,24 @@ impl PrivateFundsUiState {
             window,
             cx,
         );
-        let seed_import = mk(
-            "12-word EVM or 24-word Zcash seed phrase…",
-            &self.seed_import_draft,
-            window,
-            cx,
-        );
-        let vault_passphrase = mk(
-            "Backup passphrase (>= 12 chars)…",
-            &self.vault_passphrase_draft,
-            window,
-            cx,
-        );
+        let seed_import = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("12-word EVM or 24-word Zcash seed phrase…")
+                .masked(true);
+            if !self.seed_import_draft.is_empty() {
+                st.set_value(self.seed_import_draft.clone(), window, cx);
+            }
+            st
+        });
+        let vault_passphrase = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Backup passphrase (>= 12 chars)…")
+                .masked(true);
+            if !self.vault_passphrase_draft.is_empty() {
+                st.set_value(self.vault_passphrase_draft.clone(), window, cx);
+            }
+            st
+        });
         let vault_path = mk(
             "Path to .cloakvault backup file…",
             &self.vault_restore_path_draft,
@@ -1201,6 +1321,7 @@ impl PrivateFundsUiState {
                     _ => s.recipient_draft = v,
                 }
                 s.railgun_self_link_warning = None;
+                s.ppv2_ens_resolved = None;
                 s.invalidate_clear_sign(
                     "Recipient edited — re-stage clear-sign preview before confirming.",
                 );
@@ -1219,13 +1340,15 @@ impl PrivateFundsUiState {
                     "Safe address edited — re-stage clear-sign preview before confirming.",
                 );
             }),
-            sub(&seed_import, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&seed_import, &wid, weak_win.clone(), cx, |s, mut v| {
                 wipe_secret_string(&mut s.seed_import_draft);
                 s.seed_import_draft = v.chars().take(512).collect();
+                wipe_secret_string(&mut v);
             }),
-            sub(&vault_passphrase, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&vault_passphrase, &wid, weak_win.clone(), cx, |s, mut v| {
                 wipe_secret_string(&mut s.vault_passphrase_draft);
                 s.vault_passphrase_draft = v.chars().take(256).collect();
+                wipe_secret_string(&mut v);
             }),
             sub(&vault_path, &wid, weak_win, cx, |s, v| {
                 s.vault_restore_path_draft = v.chars().take(512).collect();
@@ -1298,7 +1421,7 @@ pub fn ensure_window_inputs(
     let weak_win = cx.weak_entity();
     let mut snap = with_window_state(cx, window_id, |s| s.clone());
     let subs = snap.create_inputs(window, cx, window_id.to_owned(), weak_win);
-    let created = snap.inputs;
+    let created = snap.inputs.take();
     cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
         if let Some(st) = reg.0.windows.get_mut(window_id)
             && st.inputs.is_none()
