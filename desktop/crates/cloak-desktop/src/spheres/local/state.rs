@@ -11,7 +11,7 @@ use crate::spheres::local::catalog::{LocalPqcAuditReport, LoopbackServerEntry, M
 use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
-use cloak_core::models::InstalledModelStatus;
+use cloak_core::models::{CatalogModelSpec, InstalledModelStatus};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::preferences::OnefoldImportPreviewWithConflicts;
 use cloak_ui_kit::BreakUiMode;
@@ -20,6 +20,7 @@ use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 /// Sub-workbench tabs inside `Local -> Models`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -327,24 +328,32 @@ impl Default for LocalUiState {
 impl LocalUiState {
     /// Unconditional teardown whenever policy downgrades to `Local only` or `Offline Session`
     /// (State-Machine Invariant #5). Cancels active online downloads, remote lookups, and P2P seeding.
+    /// Returns `(spec, models_dir)` of any aborted model download so the caller can refresh real
+    /// partial-download disk state asynchronously without mutating files.
     pub fn enforce_policy_teardown(
         &mut self,
         policy_epoch: u64,
         profile: SecurityProfile,
         offline_enforced: bool,
-    ) {
+    ) -> Option<(CatalogModelSpec, PathBuf)> {
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
+        let has_online_activity = self.active_download.is_some()
+            || self.swarm_seeding_enabled
+            || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
-            || (self.last_policy_epoch != policy_epoch && !online_allowed);
+            || (self.last_policy_epoch != policy_epoch && !online_allowed)
+            || (!online_allowed && has_online_activity);
         if online_allowed {
             self.blocked_download_label = None;
         }
+        let mut aborted_model = None;
         if downgraded {
             let mut active_dl = self.active_download.take();
             let had_active_download = active_dl.is_some();
             if let Some(dl) = active_dl.as_mut() {
                 // Immediately cancel & abort in-flight Tokio HTTP tasks (Invariant #5).
                 dl.cancel_and_abort();
+                aborted_model = Some((dl.spec.clone(), dl.models_dir.clone()));
             }
             let had_swarm_activity =
                 self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
@@ -368,6 +377,7 @@ impl LocalUiState {
         }
         self.last_policy_epoch = policy_epoch;
         self.last_online_allowed = online_allowed;
+        aborted_model
     }
 
     pub fn ensure_notebook_diff(&mut self, cx: &mut App) -> Entity<DiffState> {
@@ -449,6 +459,14 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         (rebound, uninit)
     };
     if needs_rebind {
+        entity.update(cx, |st, _| {
+            if let Some(mut dl) = st.active_download.take() {
+                dl.cancel_and_abort();
+            }
+            st.download_gen = st.download_gen.saturating_add(1);
+            st.swarm_seeding_enabled = false;
+            st.swarm_pending_p2p_repo = None;
+        });
         let fresh = cx.new(|_| LocalUiState::default());
         cx.global_mut::<LocalWorkspaceGlobal>()
             .windows
@@ -489,10 +507,22 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
                 .windows
                 .get(&win_key)
                 .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id));
-            if should_remove {
-                cx.global_mut::<LocalWorkspaceGlobal>()
+            if should_remove
+                && let Some(ent) = cx
+                    .global_mut::<LocalWorkspaceGlobal>()
                     .windows
-                    .remove(&win_key);
+                    .remove(&win_key)
+            {
+                // Synchronously cancel & abort any in-flight model download without waiting for
+                // deferred GPUI entity drop scheduling.
+                ent.update(cx, |st, _| {
+                    if let Some(mut dl) = st.active_download.take() {
+                        dl.cancel_and_abort();
+                    }
+                    st.download_gen = st.download_gen.saturating_add(1);
+                    st.swarm_seeding_enabled = false;
+                    st.swarm_pending_p2p_repo = None;
+                });
             }
         }
     });

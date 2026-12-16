@@ -218,22 +218,10 @@ impl Drop for ActiveModelDownload {
     }
 }
 
-/// Validates provisioning policy and spawns a real `cloak_core::models` SHA-256 verified
-/// download on `bridge`.
-///
-/// Guarantees zero Tokio tasks and zero sockets are created if `check_provisioning_allowed`
-/// rejects the current `SecurityProfile` / `offline_session_enforced` state.
-pub(crate) fn spawn_model_download(
-    bridge: &RuntimeBridge,
-    generation: u64,
-    req: ModelDownloadRequest,
-) -> Result<
-    (
-        ActiveModelDownload,
-        smol::channel::Receiver<ModelDownloadEvent>,
-    ),
-    ModelDownloadStartError,
-> {
+/// Validates policy and manifest safety before cancelling any prior task or spawning a socket.
+pub(crate) fn validate_model_download_request(
+    req: &ModelDownloadRequest,
+) -> Result<(), ModelDownloadStartError> {
     check_provisioning_allowed(
         req.security_profile,
         req.offline_session_enforced,
@@ -253,6 +241,26 @@ pub(crate) fn spawn_model_download(
             req.spec.id
         )));
     }
+    Ok(())
+}
+
+/// Validates provisioning policy and spawns a real `cloak_core::models` SHA-256 verified
+/// download on `bridge`.
+///
+/// Guarantees zero Tokio tasks and zero sockets are created if `check_provisioning_allowed`
+/// rejects the current `SecurityProfile` / `offline_session_enforced` state.
+pub(crate) fn spawn_model_download(
+    bridge: &RuntimeBridge,
+    generation: u64,
+    req: ModelDownloadRequest,
+) -> Result<
+    (
+        ActiveModelDownload,
+        smol::channel::Receiver<ModelDownloadEvent>,
+    ),
+    ModelDownloadStartError,
+> {
+    validate_model_download_request(&req)?;
 
     let total_files = req.spec.files.len();
     let total_bytes: u64 = req.spec.files.iter().map(|f| f.size).sum();
@@ -705,5 +713,354 @@ mod tests {
         let scanned = scan_local_models_dir_readonly(&missing);
         assert!(scanned.is_empty());
         assert!(!missing.exists());
+    }
+
+    fn spawn_loopback_range_server(
+        files: std::collections::HashMap<String, Vec<u8>>,
+        chunk_delay: Option<Duration>,
+        slow_suffix: Option<&'static str>,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind range loopback");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let files_c = files.clone();
+                        let stop_conn = Arc::clone(&stop_bg);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut req_buf = [0u8; 2048];
+                            let n = stream.read(&mut req_buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&req_buf[..n]);
+                            let first = req.lines().next().unwrap_or("");
+                            let mut parts = first.split_whitespace();
+                            let method = parts.next().unwrap_or("GET");
+                            let target = parts.next().unwrap_or("/");
+                            let fname = target.rsplit('/').next().unwrap_or("");
+                            let Some(body) = files_c.get(fname) else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            if method == "HEAD" {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.flush();
+                                return;
+                            }
+                            let is_slow = slow_suffix.is_none_or(|suf| fname.ends_with(suf));
+                            let delay = if is_slow { chunk_delay } else { None };
+                            if let Some(rline) = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
+                                && let Some((_, spec)) = rline.split_once('=')
+                                && let Some((s, e)) = spec.trim().split_once('-')
+                                && let Ok(start) = s.parse::<usize>()
+                            {
+                                let end = if e.is_empty() {
+                                    body.len().saturating_sub(1)
+                                } else {
+                                    e.parse::<usize>()
+                                        .unwrap_or(body.len().saturating_sub(1))
+                                        .min(body.len().saturating_sub(1))
+                                };
+                                if start <= end && end < body.len() {
+                                    let slice = &body[start..=end];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len(),
+                                        slice.len()
+                                    );
+                                    if stream.write_all(hdr.as_bytes()).is_err() {
+                                        return;
+                                    }
+                                    if let Some(d) = delay {
+                                        for chunk in slice.chunks(512) {
+                                            if stop_conn.load(Ordering::Relaxed)
+                                                || stream.write_all(chunk).is_err()
+                                            {
+                                                return;
+                                            }
+                                            let _ = stream.flush();
+                                            std::thread::sleep(d);
+                                        }
+                                    } else {
+                                        let _ = stream.write_all(slice);
+                                        let _ = stream.flush();
+                                    }
+                                    return;
+                                }
+                            }
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err() {
+                                return;
+                            }
+                            if let Some(d) = delay {
+                                for chunk in body.chunks(512) {
+                                    if stop_conn.load(Ordering::Relaxed)
+                                        || stream.write_all(chunk).is_err()
+                                    {
+                                        return;
+                                    }
+                                    let _ = stream.flush();
+                                    std::thread::sleep(d);
+                                }
+                            } else {
+                                let _ = stream.write_all(body);
+                                let _ = stream.flush();
+                            }
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{addr}"), hits, stop)
+    }
+
+    #[test]
+    fn parallel_8way_range_cancel_preserves_checkpoint_and_resumes_to_verified_receipt() {
+        const PARALLEL_SHA: &str =
+            "e32d92510f7e1c6acbf14afec28643fb51ef2a877202d3f1d73105425891775d";
+
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let payload: Vec<u8> = (0..65_536u32)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        let sha = PARALLEL_SHA;
+        let mut files = std::collections::HashMap::new();
+        files.insert("weights.gguf".to_owned(), payload.clone());
+
+        let (slow_url, slow_hits, stop_slow) =
+            spawn_loopback_range_server(files.clone(), Some(Duration::from_millis(25)), None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let spec = make_test_spec("parallel-resume", payload.len() as u64, sha);
+
+        // Phase 1: Start 8-way parallel Range download (threshold 4096 < 65536) and cancel mid-way.
+        let req1 = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec: spec.clone(),
+            models_dir: models_dir.clone(),
+            base_url: slow_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: 4_096,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+        let (mut active1, rx1) = spawn_model_download(&bridge, 10, req1).expect("spawn 1");
+        let mut requested_cancel = false;
+        let mut outcome1 = None;
+        while let Ok(ev) = rx1.recv_blocking() {
+            match ev {
+                ModelDownloadEvent::Progress(p)
+                    if !requested_cancel && p.overall_bytes_downloaded > 0 =>
+                {
+                    active1.request_cancel();
+                    requested_cancel = true;
+                }
+                ModelDownloadEvent::Progress(_) => {}
+                ModelDownloadEvent::Finished(out) => {
+                    active1.mark_finished();
+                    outcome1 = Some(*out);
+                    break;
+                }
+            }
+        }
+        assert!(
+            requested_cancel,
+            "expected live parallel Range bytes before cancel"
+        );
+        assert!(
+            slow_hits.load(Ordering::SeqCst) >= 2,
+            "expected HEAD + parallel Range requests"
+        );
+        let Some(ModelDownloadOutcome::Cancelled { status: st1 }) = outcome1 else {
+            panic!("expected Cancelled outcome, got {outcome1:?}");
+        };
+        assert!(!st1.installed);
+        assert!(st1.has_partials);
+        assert!(st1.partial_bytes > 0 && st1.partial_bytes < payload.len() as u64);
+        assert!(
+            models_dir
+                .join("parallel-resume/weights.gguf.part.json")
+                .is_file(),
+            "parallel checkpoint .part.json must be preserved on cooperative cancel"
+        );
+        stop_slow.store(true, Ordering::Relaxed);
+
+        // Phase 2: Resume from saved .part.json checkpoint against fast Range server.
+        let (fast_url, _, stop_fast) = spawn_loopback_range_server(files, None, None);
+        let req2 = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir: models_dir.clone(),
+            base_url: fast_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: 4_096,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+        let (mut active2, rx2) = spawn_model_download(&bridge, 11, req2).expect("spawn 2");
+        let mut outcome2 = None;
+        while let Ok(ev) = rx2.recv_blocking() {
+            if let ModelDownloadEvent::Finished(out) = ev {
+                active2.mark_finished();
+                outcome2 = Some(*out);
+                break;
+            }
+        }
+        let Some(ModelDownloadOutcome::Completed {
+            receipt,
+            status: st2,
+        }) = outcome2
+        else {
+            panic!("expected Completed outcome on resume, got {outcome2:?}");
+        };
+        assert!(st2.installed);
+        assert!(!st2.has_partials);
+        assert_eq!(st2.installed_bytes, payload.len() as u64);
+        assert_eq!(receipt.total_bytes, payload.len() as u64);
+        assert_eq!(
+            std::fs::read(models_dir.join("parallel-resume/weights.gguf")).expect("resumed file"),
+            payload
+        );
+        assert!(
+            !models_dir
+                .join("parallel-resume/weights.gguf.part.json")
+                .exists()
+        );
+        stop_fast.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn multi_file_cancel_after_first_file_reports_installed_bytes_and_resumes_second_file() {
+        const F1_SHA: &str = "84192c39e5867635295ee1d7b92588ae67c4e0cdb716dd8244b8965c0cb6744a";
+        const F2_SHA: &str = "5590f967d3a47d3d9d9418e76ac919ab33c683284ed43fce7fb2e148f4e2ee7d";
+
+        let bridge = RuntimeBridge::new().expect("runtime bridge");
+        let f1_bytes = b"file-one-verified-weights-payload-".repeat(256);
+        let f2_bytes = b"file-two-mmproj-projector-payload-".repeat(256);
+        let mut files_map = std::collections::HashMap::new();
+        files_map.insert("weights.gguf".to_owned(), f1_bytes.clone());
+        files_map.insert("mmproj.gguf".to_owned(), f2_bytes.clone());
+
+        let (slow_f2_url, _, stop_slow) = spawn_loopback_range_server(
+            files_map.clone(),
+            Some(Duration::from_millis(20)),
+            Some("mmproj.gguf"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let mut spec = make_test_spec("multi-file-model", f1_bytes.len() as u64, F1_SHA);
+        spec.total_bytes = (f1_bytes.len() + f2_bytes.len()) as u64;
+        spec.has_mmproj = true;
+        spec.files.push(ModelFileSpec {
+            path: "mmproj.gguf".into(),
+            remote_path: "mmproj.gguf".into(),
+            source_repo: "regents/test-model".into(),
+            source_revision: "deadbeef0123456789abcdef0123456789abcdef".into(),
+            size: f2_bytes.len() as u64,
+            sha256: F2_SHA.into(),
+        });
+
+        let req1 = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec: spec.clone(),
+            models_dir: models_dir.clone(),
+            base_url: slow_f2_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+        let (mut active1, rx1) = spawn_model_download(&bridge, 20, req1).expect("spawn multi 1");
+        let mut cancelled = false;
+        let mut out1 = None;
+        while let Ok(ev) = rx1.recv_blocking() {
+            match ev {
+                ModelDownloadEvent::Progress(p)
+                    if !cancelled && p.overall_bytes_downloaded >= f1_bytes.len() as u64 =>
+                {
+                    active1.request_cancel();
+                    cancelled = true;
+                }
+                ModelDownloadEvent::Progress(_) => {}
+                ModelDownloadEvent::Finished(out) => {
+                    active1.mark_finished();
+                    out1 = Some(*out);
+                    break;
+                }
+            }
+        }
+        assert!(cancelled);
+        let Some(ModelDownloadOutcome::Cancelled { status: st1 }) = out1 else {
+            panic!("expected Cancelled outcome on multi-file, got {out1:?}");
+        };
+        assert!(!st1.installed);
+        assert_eq!(st1.installed_bytes, f1_bytes.len() as u64);
+        stop_slow.store(true, Ordering::Relaxed);
+
+        // Resume: file 1 is already verified in-place, only file 2 finishes.
+        let (fast_url, _, stop_fast) = spawn_loopback_range_server(files_map, None, None);
+        let req2 = ModelDownloadRequest {
+            catalog_key: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            spec,
+            models_dir: models_dir.clone(),
+            base_url: fast_url,
+            reuse_roots: Vec::new(),
+            parallel_threshold: u64::MAX,
+            security_profile: SecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+        };
+        let (mut active2, rx2) = spawn_model_download(&bridge, 21, req2).expect("spawn multi 2");
+        let mut out2 = None;
+        while let Ok(ev) = rx2.recv_blocking() {
+            if let ModelDownloadEvent::Finished(out) = ev {
+                active2.mark_finished();
+                out2 = Some(*out);
+                break;
+            }
+        }
+        let Some(ModelDownloadOutcome::Completed {
+            receipt,
+            status: st2,
+        }) = out2
+        else {
+            panic!("expected Completed outcome on multi-file resume, got {out2:?}");
+        };
+        assert!(st2.installed);
+        assert_eq!(receipt.files.len(), 2);
+        assert_eq!(
+            st2.installed_bytes,
+            (f1_bytes.len() + f2_bytes.len()) as u64
+        );
+        assert!(st2.weights_path.is_some());
+        assert!(st2.mmproj_path.is_some());
+        stop_fast.store(true, Ordering::Relaxed);
     }
 }

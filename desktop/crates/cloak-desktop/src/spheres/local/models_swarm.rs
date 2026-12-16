@@ -10,7 +10,7 @@ use crate::spheres::local::catalog::{
 use crate::spheres::local::model_download::{
     ActiveDownloadView, ActiveModelDownload, ModelDownloadEvent, ModelDownloadOutcome,
     ModelDownloadRequest, ModelDownloadStartError, resolve_downloadable_model_spec,
-    scan_local_models_dir_readonly, spawn_model_download,
+    scan_local_models_dir_readonly, spawn_model_download, validate_model_download_request,
 };
 use crate::spheres::local::registry::{
     adaptive_row, blocked_download_reason, direct_downloads_allowed, local_boundary_pill,
@@ -22,7 +22,7 @@ use cloak_core::encrypted_kv_cache::{
     DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode,
 };
 use cloak_core::local_models_studio::is_strict_loopback_endpoint;
-use cloak_core::models::{default_models_dir, inspect_model_on_disk};
+use cloak_core::models::{CatalogModelSpec, default_models_dir, inspect_model_on_disk};
 use cloak_core::storage::default_data_dir;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
@@ -49,16 +49,10 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_models_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
+        self.ensure_local_session_policy_observer(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
         if !ui_ent.read(cx).local_models_dir_scanned {
-            let models_dir = self.local_models_dir();
-            if models_dir.is_dir() {
-                self.refresh_local_models_disk_status(cx);
-            } else {
-                ui_ent.update(cx, |s, _| {
-                    s.local_models_dir_scanned = true;
-                });
-            }
+            self.refresh_local_models_disk_status(cx);
         }
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
@@ -225,9 +219,14 @@ impl WorkspaceWindow {
                     .when(
                         !is_downloading && !rec.installed && rec.has_partials && rec.partial_bytes > 0,
                         |card| {
+                            let hint = if rec.pinned_catalog_id.is_some() {
+                                "click Resume download to continue SHA-256 verification"
+                            } else {
+                                "import or verify local files in Model Studio"
+                            };
                             card.child(quiet_value(
                                 format!(
-                                    "Partial download on disk: {} saved (click Resume download to continue SHA-256 verification).",
+                                    "Partial download on disk: {} saved ({hint}).",
                                     format_bytes(rec.partial_bytes)
                                 ),
                                 cx,
@@ -236,14 +235,22 @@ impl WorkspaceWindow {
                     )
                     .child(render_wrapped_url_row(
                         "recommended-model-url",
-                        "Verified Hugging Face source",
+                        if rec.pinned_catalog_id.is_some() {
+                            "Verified Hugging Face source"
+                        } else {
+                            "Hugging Face model repo (manual import)"
+                        },
                         &rec.download_url,
                         cx,
                     ))
                     .when(show_mode_bar && !rec.installed, |card| {
-                        let target = blocked_label
-                            .clone()
-                            .unwrap_or_else(|| rec.display_name.clone());
+                        let target = blocked_label.clone().unwrap_or_else(|| {
+                            if rec.pinned_catalog_id.is_some() {
+                                rec.display_name.clone()
+                            } else {
+                                "Local model downloads".to_owned()
+                            }
+                        });
                         card.child(render_inline_mode_switch_bar(
                             "models-top-mode-switch-bar",
                             &target,
@@ -303,7 +310,7 @@ impl WorkspaceWindow {
                 let active_dl_c = Arc::new(active_dl);
                 let sel_c = selected_model.clone();
                 let hw_ram = hw.ram_gib;
-                let row_h = if narrow_320 { 320.0 } else { 236.0 };
+                let row_h = if narrow_320 { 384.0 } else { 280.0 };
                 render_virtual_rows(
                     "models-virtual-list",
                     row_count,
@@ -744,10 +751,10 @@ impl WorkspaceWindow {
                                     st.benchmark_gen = st.benchmark_gen.saturating_add(1);
                                     st.status_notice = Some(format!(
                                         concat!(
-                                            "Queued offline loopback suite '{}' against {} ",
-                                            "(gen {}). Signed Ed25519 JCS receipt will save locally."
+                                            "Staged offline loopback suite '{}' against {} ",
+                                            "(preview — live benchmark runner not wired yet; no requests sent)."
                                         ),
-                                        suite, endpoint, st.benchmark_gen
+                                        suite, endpoint
                                     ));
                                     cx.notify();
                                 });
@@ -834,7 +841,11 @@ impl WorkspaceWindow {
                                         }
                                         this.set_local_status_notice(
                                             format!(
-                                                "Prepared opt-in Ed25519 receipt {rid} for review before HTTPS upload."
+                                                concat!(
+                                                    "Preview — opt-in Ed25519 receipt submission for {} ",
+                                                    "is not wired yet (no network bytes sent)."
+                                                ),
+                                                rid
                                             ),
                                             cx,
                                         );
@@ -850,6 +861,7 @@ impl WorkspaceWindow {
     /// Pillar 2, Page 3: `Local -> Swarm` (OpenFace 10x Hub / PirateFace).
     pub(crate) fn render_local_swarm_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
+        self.ensure_local_session_policy_observer(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
@@ -1103,8 +1115,11 @@ impl WorkspaceWindow {
                                     .label("Dedupe Cache")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_local_status_notice(
-                                            "Scanned local weight cache: 0 duplicate unverified blobs found (CoW hardlinks intact)."
-                                                .into(),
+                                            concat!(
+                                                "Preview — live weight cache deduplication is not wired yet ",
+                                                "(no files scanned or modified)."
+                                            )
+                                            .into(),
                                             cx,
                                         );
                                     })),
@@ -1116,8 +1131,11 @@ impl WorkspaceWindow {
                                     .label("Export HF / Ollama")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_local_status_notice(
-                                            "Prepared zero-copy CoW export mapping for Hugging Face cache & Ollama manifests."
-                                                .into(),
+                                            concat!(
+                                                "Preview — zero-copy CoW export for Hugging Face cache & Ollama ",
+                                                "is not wired yet (no files modified)."
+                                            )
+                                            .into(),
                                             cx,
                                         );
                                     })),
@@ -1176,8 +1194,11 @@ impl WorkspaceWindow {
                                                 "seeding OFF".into()
                                             };
                                             s.status_notice = Some(format!(
-                                                "Queued Confined P2P download for {repo_c} (gen {}, {seed_state}).",
-                                                s.download_gen
+                                                concat!(
+                                                    "Staged Confined P2P download for {} ({}; ",
+                                                    "preview — live P2P downloader not wired yet, no network bytes downloaded)."
+                                                ),
+                                                repo_c, seed_state
                                             ));
                                             cx.notify();
                                         });
@@ -1300,8 +1321,11 @@ impl WorkspaceWindow {
                                                 s.download_gen =
                                                     s.download_gen.saturating_add(1);
                                                 s.status_notice = Some(format!(
-                                                    "Queued 8x parallel HTTPS download for {repo_for_dl} (gen {}).",
-                                                    s.download_gen
+                                                    concat!(
+                                                        "Staged 8x parallel HTTPS download for {} ",
+                                                        "(preview — live Swarm downloader not wired yet, no network bytes downloaded)."
+                                                    ),
+                                                    repo_for_dl
                                                 ));
                                             }
                                             cx.notify();
@@ -1332,7 +1356,7 @@ impl WorkspaceWindow {
     /// Attaches one per-window observer to `self.session` so any policy downgrade (`Local only`,
     /// `Anonymous cloud`, or `Offline Session`) immediately cancels & aborts in-flight model
     /// downloads even while the user is viewing another sphere (State-Machine Invariant #5).
-    fn ensure_local_session_policy_observer(&mut self, cx: &mut Context<Self>) {
+    fn ensure_local_session_policy_observer(&self, cx: &mut Context<Self>) {
         let ent = local_ui_entity(&self.window_id, cx);
         if ent.read(cx)._session_policy_sub.is_some() {
             return;
@@ -1340,14 +1364,18 @@ impl WorkspaceWindow {
         let sub = cx.observe(&self.session, |this, session, cx| {
             let live = session.read(cx).clone();
             let ui_ent = local_ui_entity(&this.window_id, cx);
-            ui_ent.update(cx, |s, cx| {
-                s.enforce_policy_teardown(
+            let aborted = ui_ent.update(cx, |s, cx| {
+                let aborted = s.enforce_policy_teardown(
                     live.policy_epoch,
                     live.security_profile,
                     live.offline_session_enforced,
                 );
                 cx.notify();
+                aborted
             });
+            if let Some((spec, models_dir)) = aborted {
+                this.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
+            }
             cx.notify();
         });
         ent.update(cx, |s, _| {
@@ -1357,34 +1385,96 @@ impl WorkspaceWindow {
         });
     }
 
+    /// Strictly read-only, generation-fenced background inspection of a single aborted or
+    /// superseded model so saved partial bytes remain visible on its card for resume.
+    pub(crate) fn inspect_aborted_model_on_disk_async(
+        &self,
+        spec: CatalogModelSpec,
+        models_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_scan_gen = ent.read(cx).model_disk_scan_gen;
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    if !models_dir.is_dir() {
+                        return None;
+                    }
+                    Some(inspect_model_on_disk(&models_dir, spec))
+                })
+                .await;
+            let Some(status) = status else {
+                return;
+            };
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.model_disk_scan_gen != captured_scan_gen {
+                    return;
+                }
+                if s.active_download
+                    .as_ref()
+                    .is_some_and(|dl| dl.spec.id == status.spec.id)
+                {
+                    return;
+                }
+                if status.installed || status.has_partials || status.installed_bytes > 0 {
+                    s.observed_model_statuses
+                        .insert(status.spec.id.clone(), status);
+                } else {
+                    s.observed_model_statuses.remove(&status.spec.id);
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     /// Generation-token guarded, strictly read-only background scan of `local_models_dir()`
-    /// so previously downloaded or partially downloaded models show live `InstalledModelStatus`.
+    /// so previously downloaded, partially downloaded, or externally deleted models reflect
+    /// live `InstalledModelStatus` on disk.
     pub(crate) fn refresh_local_models_disk_status(&self, cx: &mut Context<Self>) {
         let models_dir = self.local_models_dir();
         let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, _| {
+        let (captured_gen, tracked_specs) = ent.update(cx, |s, _| {
             s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
             s.local_models_dir_scanned = true;
-            s.model_disk_scan_gen
+            let specs: Vec<CatalogModelSpec> = s
+                .observed_model_statuses
+                .values()
+                .map(|st| st.spec.clone())
+                .collect();
+            (s.model_disk_scan_gen, specs)
         });
-        if !models_dir.is_dir() {
-            return;
-        }
         let weak_ent = ent.downgrade();
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |weak_self, cx| {
             let scanned = cx
                 .background_executor()
-                .spawn(async move { scan_local_models_dir_readonly(&models_dir) })
+                .spawn(async move {
+                    let mut found = scan_local_models_dir_readonly(&models_dir);
+                    if models_dir.is_dir() {
+                        for spec in tracked_specs {
+                            if !found.contains_key(&spec.id) {
+                                let st = inspect_model_on_disk(&models_dir, spec);
+                                if st.installed || st.has_partials || st.installed_bytes > 0 {
+                                    found.insert(st.spec.id.clone(), st);
+                                }
+                            }
+                        }
+                    }
+                    found
+                })
                 .await;
             let _ = weak_ent.update(cx, |s, cx| {
                 if s.model_disk_scan_gen != captured_gen {
                     return;
                 }
-                for (id, status) in scanned {
-                    s.observed_model_statuses.insert(id, status);
-                }
+                s.observed_model_statuses = scanned;
                 cx.notify();
             });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -1415,27 +1505,14 @@ impl WorkspaceWindow {
             return;
         }
 
-        // 2. Re-validate live privacy/offline policy before touching network or manifest.
-        let sess = self.session.read(cx).clone();
-        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
-            let reason =
-                blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
-            ent.update(cx, |s, cx| {
-                s.blocked_download_label = Some(display_name.to_owned());
-                s.status_notice = Some(reason);
-                cx.notify();
-            });
-            cx.notify();
-            return;
-        }
-
-        // 3. Refuse to fake a download for preview/reference entries without pinned SHA-256 files.
+        // 2. Refuse to fake a download (or prompt weakening privacy mode!) for preview/reference
+        //    entries that do not have a pinned direct-download manifest in cloak-core.
         let Some(spec) = pinned_spec else {
             ent.update(cx, |s, cx| {
                 s.blocked_download_label = None;
                 s.status_notice = Some(format!(
                     concat!(
-                        "{} does not have a pinned SHA-256 manifest in cloak-core yet ",
+                        "{} does not have an active direct-download manifest in cloak-core yet ",
                         "(preview only — no network bytes downloaded). Copy the Hugging Face URL ",
                         "or import local GGUF / MLX files in Model Studio."
                     ),
@@ -1446,6 +1523,46 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         };
+
+        // 3. Re-validate live privacy/offline policy before touching network sockets.
+        let sess = self.session.read(cx).clone();
+        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
+            let reason =
+                blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
+            let aborted = ent.update(cx, |s, cx| {
+                let aborted = s.enforce_policy_teardown(
+                    sess.policy_epoch,
+                    sess.security_profile,
+                    sess.offline_session_enforced,
+                );
+                s.blocked_download_label = Some(display_name.to_owned());
+                s.status_notice = Some(reason);
+                cx.notify();
+                aborted
+            });
+            if let Some((aborted_spec, aborted_dir)) = aborted {
+                self.inspect_aborted_model_on_disk_async(aborted_spec, aborted_dir, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // 4. Avoid redundant multi-GB re-hash if already observed installed on disk.
+        let already_installed = ent
+            .read(cx)
+            .observed_model_statuses
+            .get(&spec.id)
+            .is_some_and(|st| st.installed);
+        if already_installed {
+            ent.update(cx, |s, cx| {
+                s.status_notice = Some(format!(
+                    "{display_name} is already installed and verified on disk."
+                ));
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
 
         let req = ModelDownloadRequest::for_curated_spec(
             model_id,
@@ -1535,8 +1652,53 @@ impl WorkspaceWindow {
     ) {
         self.ensure_local_session_policy_observer(cx);
         let ent = local_ui_entity(&self.window_id, cx);
-        let next_gen = ent.read(cx).download_gen.saturating_add(1);
         let display_name = req.display_name.clone();
+
+        if let Err(err) = validate_model_download_request(&req) {
+            match err {
+                ModelDownloadStartError::PolicyBlocked(reason) => {
+                    let aborted = ent.update(cx, |s, cx| {
+                        let aborted = s.enforce_policy_teardown(
+                            s.last_policy_epoch,
+                            req.security_profile,
+                            req.offline_session_enforced,
+                        );
+                        s.blocked_download_label = Some(display_name);
+                        s.status_notice = Some(reason);
+                        cx.notify();
+                        aborted
+                    });
+                    if let Some((aborted_spec, aborted_dir)) = aborted {
+                        self.inspect_aborted_model_on_disk_async(aborted_spec, aborted_dir, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                ModelDownloadStartError::InvalidManifest(reason) => {
+                    ent.update(cx, |s, cx| {
+                        s.status_notice = Some(reason);
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // Cancel and abort any previous active download BEFORE spawning its replacement so two
+        // downloads never overlap and the superseded model's partial bytes stay visible on disk.
+        let new_spec_id = req.spec.id.clone();
+        let (next_gen, superseded_model) = ent.update(cx, |s, _| {
+            let prev = s.active_download.take().and_then(|mut old| {
+                old.cancel_and_abort();
+                (old.spec.id != new_spec_id).then_some((old.spec.clone(), old.models_dir.clone()))
+            });
+            s.download_gen = s.download_gen.saturating_add(1);
+            (s.download_gen, prev)
+        });
+        if let Some((prev_spec, prev_dir)) = superseded_model {
+            self.inspect_aborted_model_on_disk_async(prev_spec, prev_dir, cx);
+        }
 
         let (active, rx) = match spawn_model_download(self.service.runtime_bridge(), next_gen, req)
         {
@@ -1562,13 +1724,13 @@ impl WorkspaceWindow {
 
         let total_bytes = active.total_bytes;
         let total_files = active.total_files;
+        let spec_for_disconnect = active.spec.clone();
+        let models_dir_for_disconnect = active.models_dir.clone();
         ent.update(cx, |s, cx| {
-            // Replacing any prior active download immediately cancels & aborts it on drop.
             s.blocked_download_label = None;
-            s.download_gen = next_gen;
             s.active_download = Some(active);
             s.status_notice = Some(format!(
-                "Downloading {display_name} (0 B / {} across {}, SHA-256 verified)…",
+                "Connecting to download {display_name} ({} across {}, SHA-256 verified)…",
                 format_bytes(total_bytes),
                 human_plural(total_files, "file", "files")
             ));
@@ -1613,13 +1775,23 @@ impl WorkspaceWindow {
                     } else {
                         ""
                     };
-                    let progress_notice = format!(
-                        "Downloading {name_for_task}: {} / {} ({pct}%) · file {}/{}{reused_tag}",
-                        format_bytes(prog.overall_bytes_downloaded),
-                        format_bytes(total),
-                        prog.file_index.saturating_add(1),
-                        prog.total_files.max(1),
-                    );
+                    let progress_notice = if total > 0 && prog.overall_bytes_downloaded >= total {
+                        format!(
+                            "Verifying SHA-256 for {name_for_task} ({} / {} · file {}/{}){reused_tag}…",
+                            format_bytes(prog.overall_bytes_downloaded),
+                            format_bytes(total),
+                            prog.file_index.saturating_add(1),
+                            prog.total_files.max(1),
+                        )
+                    } else {
+                        format!(
+                            "Downloading {name_for_task}: {} / {} ({pct}%) · file {}/{}{reused_tag}",
+                            format_bytes(prog.overall_bytes_downloaded),
+                            format_bytes(total),
+                            prog.file_index.saturating_add(1),
+                            prog.total_files.max(1),
+                        )
+                    };
                     let keep = weak_ent
                         .update(cx, |s, cx| {
                             if s.download_gen != next_gen {
@@ -1693,6 +1865,63 @@ impl WorkspaceWindow {
                 }
 
                 if disconnected {
+                    // Never leave `active_download` stuck if the worker exited unexpectedly
+                    // without sending `Finished`.
+                    let unexpected_gen = weak_ent
+                        .update(cx, |s, cx| {
+                            if s.download_gen != next_gen || s.active_download.is_none() {
+                                return None;
+                            }
+                            if let Some(mut dl) = s.active_download.take() {
+                                dl.cancel_and_abort();
+                            }
+                            s.download_gen = s.download_gen.saturating_add(1);
+                            s.status_notice = Some(format!(
+                                "Download stopped unexpectedly for {name_for_task}. Inspecting saved files on disk…"
+                            ));
+                            cx.notify();
+                            Some(s.download_gen)
+                        })
+                        .ok()
+                        .flatten();
+                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    if let Some(err_gen) = unexpected_gen {
+                        let status = cx
+                            .background_executor()
+                            .spawn(async move {
+                                inspect_model_on_disk(
+                                    &models_dir_for_disconnect,
+                                    spec_for_disconnect,
+                                )
+                            })
+                            .await;
+                        let saved = status.installed_bytes.saturating_add(status.partial_bytes);
+                        let final_notice = if status.installed {
+                            format!(
+                                "Installed and verified {name_for_task} ({} on disk).",
+                                format_bytes(status.installed_bytes)
+                            )
+                        } else if saved > 0 {
+                            format!(
+                                "Download stopped unexpectedly for {name_for_task}. Saved {} on disk for resume.",
+                                format_bytes(saved)
+                            )
+                        } else {
+                            format!(
+                                "Download stopped unexpectedly for {name_for_task}. Try downloading again."
+                            )
+                        };
+                        let _ = weak_ent.update(cx, |s, cx| {
+                            if s.download_gen != err_gen {
+                                return;
+                            }
+                            s.observed_model_statuses
+                                .insert(status.spec.id.clone(), status);
+                            s.status_notice = Some(final_notice);
+                            cx.notify();
+                        });
+                        let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    }
                     break;
                 }
 
@@ -1723,7 +1952,7 @@ impl WorkspaceWindow {
             s.scan_gen
         });
         let weak_ent = ent.downgrade();
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |weak_self, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move { scan_loopback_servers_sync() })
@@ -1743,6 +1972,7 @@ impl WorkspaceWindow {
                 ));
                 cx.notify();
             });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -1752,10 +1982,17 @@ fn format_cancelled_download_notice(
     display_name: &str,
     status: &cloak_core::models::InstalledModelStatus,
 ) -> String {
-    if status.has_partials && status.partial_bytes > 0 {
+    if status.installed {
+        return format!(
+            "Download for {display_name} already completed and verified on disk ({}).",
+            format_bytes(status.installed_bytes)
+        );
+    }
+    let saved = status.installed_bytes.saturating_add(status.partial_bytes);
+    if saved > 0 {
         format!(
-            "Cancelled download for {display_name}. Saved {} partial data on disk for resume.",
-            format_bytes(status.partial_bytes)
+            "Cancelled download for {display_name}. Saved {} on disk for resume.",
+            format_bytes(saved)
         )
     } else {
         format!("Cancelled download for {display_name}. No partial bytes retained on disk.")
@@ -1768,6 +2005,8 @@ fn render_active_download_progress(dl: &ActiveDownloadView, cx: &App) -> Div {
         let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
         let action = if dl.cancelling {
             "Cancelling"
+        } else if total > 0 && prog.overall_bytes_downloaded >= total {
+            "Verifying SHA-256"
         } else {
             "Downloading"
         };
@@ -1947,9 +2186,14 @@ fn render_model_row_card(
         .when(
             !is_downloading && !m.installed && m.has_partials && m.partial_bytes > 0,
             |card| {
+                let hint = if m.pinned_catalog_id.is_some() {
+                    "click Resume to continue SHA-256 verification"
+                } else {
+                    "import or verify local files in Model Studio"
+                };
                 card.child(quiet_value(
                     format!(
-                        "Partial download on disk: {} saved (click Resume to continue SHA-256 verification).",
+                        "Partial download on disk: {} saved ({hint}).",
                         format_bytes(m.partial_bytes)
                     ),
                     cx,
@@ -2335,8 +2579,10 @@ mod tests {
         stop_slow.store(true, Ordering::Relaxed);
 
         // Case 2: Policy downgrade to LocalOnly while viewing Settings sphere MUST immediately
-        // tear down & abort an active hung download via live `session` observer!
-        let (hang_url, hang_hits, stop_hang) = spawn_loopback_server(payload.clone(), None, true);
+        // tear down & abort an active download via live `session` observer AND refresh saved
+        // partial bytes on disk into `observed_model_statuses`!
+        let (slow_down_url, _, stop_slow_down) =
+            spawn_loopback_server(payload.clone(), Some(Duration::from_millis(15)), false);
         let spec_hang =
             make_test_spec("gpui-hang-model", payload.len() as u64, TEST_PAYLOAD_SHA256);
 
@@ -2347,7 +2593,7 @@ mod tests {
                     display_name: spec_hang.display_name.clone(),
                     spec: spec_hang.clone(),
                     models_dir: v.local_models_dir(),
-                    base_url: hang_url.clone(),
+                    base_url: slow_down_url.clone(),
                     reuse_roots: Vec::new(),
                     parallel_threshold: u64::MAX,
                     security_profile: SecurityProfile::PrivateCloud,
@@ -2364,10 +2610,18 @@ mod tests {
             CloakSphere::Settings
         );
 
-        let connected = wait_until(&mut vcx, Duration::from_secs(2), |_| {
-            hang_hits.load(Ordering::SeqCst) >= 1
+        let streamed = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download
+                    .as_ref()
+                    .and_then(|d| d.last_progress.as_ref())
+                    .is_some_and(|p| p.overall_bytes_downloaded > 0)
+            })
         });
-        assert!(connected);
+        assert!(
+            streamed,
+            "expected partial bytes written before policy downgrade"
+        );
 
         let gen_before = read_local_ui(&mut vcx, |s| s.download_gen);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
@@ -2398,7 +2652,18 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Privacy mode tightened"))
         );
-        stop_hang.store(true, Ordering::Relaxed);
+        let partials_refreshed = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.observed_model_statuses
+                    .get("gpui-hang-model")
+                    .is_some_and(|st| st.has_partials && st.partial_bytes > 0)
+            })
+        });
+        assert!(
+            partials_refreshed,
+            "policy downgrade must asynchronously refresh aborted model's partial bytes on disk"
+        );
+        stop_slow_down.store(true, Ordering::Relaxed);
     }
 
     #[gpui_kit::test]
@@ -2512,6 +2777,354 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Cancelled download for"))
         );
+        stop_hang.store(true, Ordering::Relaxed);
+    }
+
+    #[gpui_kit::test]
+    fn unpinned_manual_import_in_local_only_never_prompts_privacy_downgrade(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        // Default profile is LocalOnly. Clicking an unpinned manual-import model MUST NOT tell
+        // the user to switch to PrivateCloud (since it can't be downloaded directly there either).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.handle_model_download_click(
+                    "nvidia-nemotron-3.5-decision-8b-nvfp4",
+                    "NVIDIA Nemotron-3.5-Decision-8B-NVFP4",
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        let (blocked_label, active_none, notice) = read_local_ui(&mut vcx, |s| {
+            (
+                s.blocked_download_label.clone(),
+                s.active_download.is_none(),
+                s.status_notice.clone(),
+            )
+        });
+        assert!(active_none);
+        assert!(
+            blocked_label.is_none(),
+            "unpinned manual-import click must not set blocked_download_label"
+        );
+        let msg = notice.expect("manual-import notice");
+        assert!(msg.contains("no network bytes downloaded"));
+        assert!(!msg.contains("Switch to Private cloud"));
+    }
+
+    #[gpui_kit::test]
+    fn model_a_to_b_switch_preserves_a_partials_fences_gen_and_clears_deleted_models(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (slow_url, _, stop_slow) =
+            spawn_loopback_server(payload.clone(), Some(Duration::from_millis(15)), false);
+        let (fast_url, _, stop_fast) = spawn_loopback_server(payload.clone(), None, false);
+        let spec_a = make_test_spec("gpui-switch-a", payload.len() as u64, TEST_PAYLOAD_SHA256);
+        let mut spec_b = make_test_spec("gpui-switch-b", payload.len() as u64, TEST_PAYLOAD_SHA256);
+        spec_b.display_name = "Loopback Model B".into();
+
+        // Start Model A and wait for live partial bytes on disk.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_model_download_request(
+                    ModelDownloadRequest {
+                        catalog_key: spec_a.id.clone(),
+                        display_name: spec_a.display_name.clone(),
+                        spec: spec_a.clone(),
+                        models_dir: v.local_models_dir(),
+                        base_url: slow_url.clone(),
+                        reuse_roots: Vec::new(),
+                        parallel_threshold: u64::MAX,
+                        security_profile: SecurityProfile::PrivateCloud,
+                        offline_session_enforced: false,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        assert!(wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download
+                    .as_ref()
+                    .and_then(|d| d.last_progress.as_ref())
+                    .is_some_and(|p| p.overall_bytes_downloaded > 0)
+            })
+        }));
+        let gen_a = read_local_ui(&mut vcx, |s| s.download_gen);
+
+        // Immediately switch mid-stream to Model B: Model A must abort cleanly, its partial bytes
+        // must be recorded in `observed_model_statuses`, and Model B must complete verified!
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_model_download_request(
+                    ModelDownloadRequest {
+                        catalog_key: spec_b.id.clone(),
+                        display_name: spec_b.display_name.clone(),
+                        spec: spec_b.clone(),
+                        models_dir: v.local_models_dir(),
+                        base_url: fast_url.clone(),
+                        reuse_roots: Vec::new(),
+                        parallel_threshold: u64::MAX,
+                        security_profile: SecurityProfile::PrivateCloud,
+                        offline_session_enforced: false,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+
+        let settled = wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.observed_model_statuses
+                        .get("gpui-switch-b")
+                        .is_some_and(|st| st.installed)
+                    && s.observed_model_statuses
+                        .get("gpui-switch-a")
+                        .is_some_and(|st| st.has_partials && st.partial_bytes > 0)
+            })
+        });
+        assert!(
+            settled,
+            "switching A -> B must finish B and keep A's real partial bytes visible"
+        );
+        let gen_b = read_local_ui(&mut vcx, |s| s.download_gen);
+        assert!(gen_b > gen_a);
+        stop_slow.store(true, Ordering::Relaxed);
+        stop_fast.store(true, Ordering::Relaxed);
+
+        // Externally deleting Model B and calling `refresh_local_models_disk_status` MUST remove
+        // the stale installed entry from `observed_model_statuses`.
+        let model_b_dir = vcx.read(|cx| view.read(cx).local_models_dir().join("gpui-switch-b"));
+        std::fs::remove_dir_all(&model_b_dir).expect("delete model B externally");
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.refresh_local_models_disk_status(cx));
+        });
+        let cleared = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                !s.observed_model_statuses.contains_key("gpui-switch-b")
+            })
+        });
+        assert!(
+            cleared,
+            "disk refresh must clear externally deleted models instead of keeping stale installed=true"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn window_close_synchronously_aborts_hung_download_and_clears_global_state(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::spheres::local::state::LocalWorkspaceGlobal;
+
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        // Navigate into Local sphere so `ensure_local_inputs` binds `on_window_closed`.
+        vcx.update(|window, cx| {
+            window.click("sphere-local", cx);
+            window.render_frame(cx);
+        });
+
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (hang_url, hang_hits, stop_hang) = spawn_loopback_server(payload.clone(), None, true);
+        let spec_hang = make_test_spec(
+            "gpui-window-close",
+            payload.len() as u64,
+            TEST_PAYLOAD_SHA256,
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_model_download_request(
+                    ModelDownloadRequest {
+                        catalog_key: spec_hang.id.clone(),
+                        display_name: spec_hang.display_name.clone(),
+                        spec: spec_hang.clone(),
+                        models_dir: v.local_models_dir(),
+                        base_url: hang_url.clone(),
+                        reuse_roots: Vec::new(),
+                        parallel_threshold: u64::MAX,
+                        security_profile: SecurityProfile::PrivateCloud,
+                        offline_session_enforced: false,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        assert!(wait_until(&mut vcx, Duration::from_secs(2), |_| {
+            hang_hits.load(Ordering::SeqCst) >= 1
+        }));
+
+        // Close the window while the hung HTTP download is in flight.
+        vcx.update(|window, _| {
+            window.remove_window();
+        });
+        vcx.run_until_parked();
+
+        // Global state for the closed window must be pruned cleanly (with active_download aborted).
+        let still_registered = cx.read(|cx| {
+            cx.has_global::<LocalWorkspaceGlobal>()
+                && cx
+                    .global::<LocalWorkspaceGlobal>()
+                    .windows
+                    .contains_key("models-test-win")
+        });
+        assert!(
+            !still_registered,
+            "on_window_closed must prune LocalUiState and abort its active download"
+        );
+        stop_hang.store(true, Ordering::Relaxed);
+    }
+
+    #[gpui_kit::test]
+    fn unexpected_worker_disconnect_clears_active_download_and_cancelled_notice_handles_installed_and_multifile(
+        cx: &mut TestAppContext,
+    ) {
+        use super::format_cancelled_download_notice;
+        use cloak_core::models::InstalledModelStatus;
+
+        // 1. Verify `format_cancelled_download_notice` never lies when installed or multi-file saved.
+        let spec = make_test_spec("notice-check", 2048, TEST_PAYLOAD_SHA256);
+        let installed_status = InstalledModelStatus {
+            spec: spec.clone(),
+            installed: true,
+            installed_bytes: 2048,
+            partial_bytes: 0,
+            has_partials: false,
+            weights_path: None,
+            mmproj_path: None,
+            unfiltered: None,
+        };
+        let msg_inst = format_cancelled_download_notice("Demo Model", &installed_status);
+        assert!(msg_inst.contains("already completed and verified on disk"));
+        assert!(!msg_inst.contains("No partial bytes retained"));
+
+        let multifile_between = InstalledModelStatus {
+            spec: spec.clone(),
+            installed: false,
+            installed_bytes: 1024,
+            partial_bytes: 0,
+            has_partials: false,
+            weights_path: None,
+            mmproj_path: None,
+            unfiltered: None,
+        };
+        let msg_multi = format_cancelled_download_notice("Demo Model", &multifile_between);
+        assert!(msg_multi.contains("Saved 1.0 KB on disk for resume"));
+
+        // 2. Verify level-triggered policy teardown even if `last_online_allowed == false` and
+        //    `last_policy_epoch == 0` (init lag regression check), AND unexpected channel disconnect
+        //    recovery when a worker task aborts without bumping `download_gen`.
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ));
+        let (mut vcx, view) = open_test_workspace(cx, svc);
+
+        let payload = TEST_CHUNK.repeat(TEST_REPEATS);
+        let (hang_url, hang_hits, stop_hang) = spawn_loopback_server(payload.clone(), None, true);
+        let spec_disc =
+            make_test_spec("gpui-disconnect", payload.len() as u64, TEST_PAYLOAD_SHA256);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_model_download_request(
+                    ModelDownloadRequest {
+                        catalog_key: spec_disc.id.clone(),
+                        display_name: spec_disc.display_name.clone(),
+                        spec: spec_disc.clone(),
+                        models_dir: v.local_models_dir(),
+                        base_url: hang_url.clone(),
+                        reuse_roots: Vec::new(),
+                        parallel_threshold: u64::MAX,
+                        security_profile: SecurityProfile::PrivateCloud,
+                        offline_session_enforced: false,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        assert!(wait_until(&mut vcx, Duration::from_secs(2), |_| {
+            hang_hits.load(Ordering::SeqCst) >= 1
+        }));
+
+        // Simulate unexpected Tokio worker abort WITHOUT bumping `download_gen` or clearing
+        // `active_download`: GPUI poller must observe channel close and clear `active_download`!
+        vcx.update(|_, cx| {
+            let ui = local_ui_entity("models-test-win", cx);
+            ui.update(cx, |s, _| {
+                if let Some(dl) = s.active_download.as_mut() {
+                    dl.cancel_and_abort();
+                }
+            });
+        });
+        let recovered = wait_until(&mut vcx, Duration::from_secs(3), |vcx| {
+            read_local_ui(vcx, |s| {
+                s.active_download.is_none()
+                    && s.status_notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("stopped unexpectedly"))
+            })
+        });
+        assert!(
+            recovered,
+            "unexpected channel close must clear active_download instead of sticking forever"
+        );
+
+        // Now verify level-triggered `enforce_policy_teardown` with default init values (epoch=0,
+        // last_online_allowed=false) still aborts any active download when policy is LocalOnly!
+        vcx.update(|_, cx| {
+            let ui = local_ui_entity("models-test-win", cx);
+            view.update(cx, |v, cx| {
+                v.start_model_download_request(
+                    ModelDownloadRequest {
+                        catalog_key: spec_disc.id.clone(),
+                        display_name: spec_disc.display_name.clone(),
+                        spec: spec_disc.clone(),
+                        models_dir: v.local_models_dir(),
+                        base_url: hang_url.clone(),
+                        reuse_roots: Vec::new(),
+                        parallel_threshold: u64::MAX,
+                        security_profile: SecurityProfile::PrivateCloud,
+                        offline_session_enforced: false,
+                    },
+                    cx,
+                );
+            });
+            let aborted = ui.update(cx, |s, _| {
+                s.last_online_allowed = false;
+                s.last_policy_epoch = 0;
+                s.enforce_policy_teardown(0, SecurityProfile::LocalOnly, false)
+            });
+            assert!(
+                aborted.is_some(),
+                "level-triggered teardown must abort active_download even when last_online_allowed=false and epoch unchanged"
+            );
+            assert!(ui.read(cx).active_download.is_none());
+        });
         stop_hang.store(true, Ordering::Relaxed);
     }
 }

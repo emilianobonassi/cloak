@@ -55,7 +55,7 @@ impl WorkspaceWindow {
                 target == LocalPage::SecretsBroker
                     && s.pqc_audit_report.is_none()
                     && !s.pqc_audit_running,
-                target == LocalPage::Models && !s.local_models_dir_scanned,
+                matches!(target, LocalPage::Models | LocalPage::Overview),
             )
         });
         if should_kick_pqc {
@@ -90,54 +90,64 @@ impl WorkspaceWindow {
             .count();
 
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (active_page, status_notice, break_mode, narrow_320, show_agent_spec, inbox_pending) =
-            ui_ent.update(cx, |st, _cx| {
-                // Unconditional teardown when policy tightens to Local only or Offline Session.
-                st.enforce_policy_teardown(
-                    sess.policy_epoch,
-                    sess.security_profile,
-                    sess.offline_session_enforced,
-                );
-                // Reconcile external deep-link / sub-tab navigation from `router.rs`
-                // ONLY for genuine Local deep links (never hijacked by Settings/Chat/OAuth links!).
-                let sub_changed = host_store.local_sub_tab != st.last_synced_sub_tab;
-                let link_changed = host_store.last_deep_link != st.last_synced_deep_link;
-                if sub_changed || link_changed {
-                    let from_local_link = host_store
-                        .last_deep_link
-                        .as_deref()
-                        .and_then(extract_local_deep_link_sub_route)
-                        .and_then(resolve_page_from_route_alias);
-                    if let Some(p) = from_local_link
-                        && (link_changed
-                            || sub_changed
-                                && router_sub_tab_for_page(p) == host_store.local_sub_tab)
-                    {
-                        st.active_page = p;
-                    } else if sub_changed {
-                        st.active_page = match host_store.local_sub_tab {
-                            LocalSubTab::AiProfile => LocalPage::AiProfile,
-                            LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
-                            LocalSubTab::ModelsAndPacks => LocalPage::Models,
-                        };
-                    }
-                    st.last_synced_sub_tab = host_store.local_sub_tab;
-                    st.last_synced_deep_link = host_store.last_deep_link.clone();
+        let (
+            active_page,
+            status_notice,
+            break_mode,
+            narrow_320,
+            show_agent_spec,
+            inbox_pending,
+            aborted_model,
+        ) = ui_ent.update(cx, |st, _cx| {
+            // Unconditional teardown when policy tightens to Local only or Offline Session.
+            let aborted = st.enforce_policy_teardown(
+                sess.policy_epoch,
+                sess.security_profile,
+                sess.offline_session_enforced,
+            );
+            // Reconcile external deep-link / sub-tab navigation from `router.rs`
+            // ONLY for genuine Local deep links (never hijacked by Settings/Chat/OAuth links!).
+            let sub_changed = host_store.local_sub_tab != st.last_synced_sub_tab;
+            let link_changed = host_store.last_deep_link != st.last_synced_deep_link;
+            if sub_changed || link_changed {
+                let from_local_link = host_store
+                    .last_deep_link
+                    .as_deref()
+                    .and_then(extract_local_deep_link_sub_route)
+                    .and_then(resolve_page_from_route_alias);
+                if let Some(p) = from_local_link
+                    && (link_changed
+                        || sub_changed && router_sub_tab_for_page(p) == host_store.local_sub_tab)
+                {
+                    st.active_page = p;
+                } else if sub_changed {
+                    st.active_page = match host_store.local_sub_tab {
+                        LocalSubTab::AiProfile => LocalPage::AiProfile,
+                        LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
+                        LocalSubTab::ModelsAndPacks => LocalPage::Models,
+                    };
                 }
-                let inbox_n = st
-                    .inbox_items
-                    .iter()
-                    .filter(|i| i.status == "Inbox")
-                    .count();
-                (
-                    st.active_page,
-                    st.status_notice.clone(),
-                    st.break_ui_mode,
-                    st.narrow_320_preview,
-                    st.show_agent_details,
-                    inbox_n,
-                )
-            });
+                st.last_synced_sub_tab = host_store.local_sub_tab;
+                st.last_synced_deep_link = host_store.last_deep_link.clone();
+            }
+            let inbox_n = st
+                .inbox_items
+                .iter()
+                .filter(|i| i.status == "Inbox")
+                .count();
+            (
+                st.active_page,
+                st.status_notice.clone(),
+                st.break_ui_mode,
+                st.narrow_320_preview,
+                st.show_agent_details,
+                inbox_n,
+                aborted,
+            )
+        });
+        if let Some((spec, models_dir)) = aborted_model {
+            self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
+        }
 
         let active_spec = page_spec(active_page);
         let active_pillar = pillar_spec(active_spec.pillar);

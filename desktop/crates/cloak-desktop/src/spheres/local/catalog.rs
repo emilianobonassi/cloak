@@ -272,14 +272,12 @@ pub(crate) fn build_local_model_catalog(
             );
             let installed =
                 match_inv.is_some_and(|m| m.installed) || observed.is_some_and(|s| s.installed);
+            let saved_bytes =
+                observed.map_or(0, |s| s.installed_bytes.saturating_add(s.partial_bytes));
             let has_partials = !installed
-                && (observed.is_some_and(|s| s.has_partials)
+                && (observed.is_some_and(|s| s.has_partials || s.installed_bytes > 0)
                     || match_inv.is_some_and(|m| m.has_partials));
-            let partial_bytes = if installed {
-                0
-            } else {
-                observed.map_or(0, |s| s.partial_bytes)
-            };
+            let partial_bytes = if installed { 0 } else { saved_bytes };
             let category = map_tested_role(&raw.id, &raw.role, raw.min_ram_gib);
             let opt_in_large = raw.min_ram_gib >= 64 || raw.download_gb >= 100.0;
             // Prefer exact pinned shard download URL from curated catalog when available.
@@ -335,14 +333,11 @@ pub(crate) fn build_local_model_catalog(
         let observed = find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id));
         let installed =
             match_inv.is_some_and(|m| m.installed) || observed.is_some_and(|s| s.installed);
+        let saved_bytes = observed.map_or(0, |s| s.installed_bytes.saturating_add(s.partial_bytes));
         let has_partials = !installed
-            && (observed.is_some_and(|s| s.has_partials)
+            && (observed.is_some_and(|s| s.has_partials || s.installed_bytes > 0)
                 || match_inv.is_some_and(|m| m.has_partials));
-        let partial_bytes = if installed {
-            0
-        } else {
-            observed.map_or(0, |s| s.partial_bytes)
-        };
+        let partial_bytes = if installed { 0 } else { saved_bytes };
         let download_url = spec
             .files
             .first()

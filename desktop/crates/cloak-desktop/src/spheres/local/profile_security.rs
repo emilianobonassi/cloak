@@ -960,11 +960,21 @@ impl WorkspaceWindow {
                                                     this.set_local_status_notice(
                                                         if req_tor {
                                                             format!(
-                                                                "Queued Tor-routed SHA-256 install for {pname}."
+                                                                concat!(
+                                                                    "Staged Tor-routed SHA-256 install for {} ",
+                                                                    "(preview — live pack downloader not wired ",
+                                                                    "yet, no network bytes downloaded)."
+                                                                ),
+                                                                pname
                                                             )
                                                         } else {
                                                             format!(
-                                                                "Queued SHA-256 verified install for {pname} (Tier L{active_level})."
+                                                                concat!(
+                                                                    "Staged SHA-256 install for {} (Tier L{}; ",
+                                                                    "preview — live pack downloader not wired ",
+                                                                    "yet, no network bytes downloaded)."
+                                                                ),
+                                                                pname, active_level
                                                             )
                                                         },
                                                         cx,
@@ -1142,6 +1152,9 @@ impl WorkspaceWindow {
         let prefs = self.prefs.read(cx).doc.clone();
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
+        if !ui_ent.read(cx).local_models_dir_scanned {
+            self.refresh_local_models_disk_status(cx);
+        }
         let ui = ui_ent.read(cx);
         let break_mode = ui.break_ui_mode;
         let hw = detect_host_hardware();
@@ -1256,7 +1269,7 @@ impl WorkspaceWindow {
             s.pqc_audit_gen
         });
         let weak_ent = ent.downgrade();
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |weak_self, cx| {
             let report = cx
                 .background_executor()
                 .spawn(async move { run_offline_local_pqc_audit() })
@@ -1271,6 +1284,7 @@ impl WorkspaceWindow {
                     Some("Offline Local PQC Audit complete (0 outbound network requests).".into());
                 cx.notify();
             });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }

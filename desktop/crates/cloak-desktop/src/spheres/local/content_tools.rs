@@ -738,8 +738,11 @@ impl WorkspaceWindow {
                                     return;
                                 }
                                 this.set_local_status_notice(
-                                    "Queued verified SHA-256 Supertonic offline voice pack install."
-                                        .into(),
+                                    concat!(
+                                        "Staged verified SHA-256 Supertonic offline voice pack ",
+                                        "(preview — live pack downloader not wired yet, no network bytes downloaded)."
+                                    )
+                                    .into(),
                                     cx,
                                 );
                             })),
