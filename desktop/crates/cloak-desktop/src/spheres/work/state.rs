@@ -23,7 +23,8 @@ use cloak_core::taskmarket::{
 };
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
-use cloak_ui_kit::{BreakUiMode, human_plural, mark_deep_link_consumed, parse_deep_link_sub_route};
+use cloak_platform::chrome::CloakDestination;
+use cloak_ui_kit::{BreakUiMode, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -140,6 +141,7 @@ impl TaskmarketFetchOutcome {
 pub struct WorkWorkbenchView {
     pub(crate) workspace: WeakEntity<WorkspaceWindow>,
     pub(crate) workspace_entity_id: EntityId,
+    pub(crate) window_id: String,
     pub(crate) service: DesktopService,
     pub(crate) session: Entity<AppSession>,
     pub(crate) host_readonly: Entity<HostReadOnlyStore>,
@@ -414,6 +416,7 @@ async fn execute_taskmarket_op(
 impl WorkWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
+        window_id: String,
         service: DesktopService,
         session: Entity<AppSession>,
         host_readonly: Entity<HostReadOnlyStore>,
@@ -443,6 +446,7 @@ impl WorkWorkbenchView {
         let mut view = Self {
             workspace: workspace.downgrade(),
             workspace_entity_id: ws_id,
+            window_id,
             service,
             session,
             host_readonly,
@@ -584,19 +588,14 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn sync_deep_link(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(dl) = self.host_readonly.read(cx).last_deep_link.clone() else {
-            return false;
-        };
-        let Some((sub, item_id)) =
-            parse_deep_link_sub_route(&dl, &["Deep link routed to Local Work ("])
+        let Some(CloakDestination::Work { sub, item_id }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::Work { .. })
+            })
         else {
             return false;
         };
-        self.apply_sub_route(Some(sub), item_id);
-        let consumed = mark_deep_link_consumed(&dl);
-        self.host_readonly.update(cx, |h, _| {
-            h.last_deep_link = Some(consumed);
-        });
+        self.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
         true
     }
 
@@ -1311,12 +1310,16 @@ impl WorkWorkbenchView {
                 cx,
             );
         }
-        let draft =
-            match IsolatedTaskmarketDraft::build(&row.id, &row.title, row.chain_id.unwrap_or(8453))
-            {
-                Ok(d) => d,
-                Err(err) => return self.fail(err, cx),
-            };
+        let draft = match IsolatedTaskmarketDraft::build(
+            &row.id,
+            &row.title,
+            row.chain_id.unwrap_or(8453),
+            row.public_brief.as_ref(),
+            &row.subtitle,
+        ) {
+            Ok(d) => d,
+            Err(err) => return self.fail(err, cx),
+        };
         debug_assert!(draft.invariants_hold());
         let _ = self.service.workspace_open_isolated_work_thread(
             "taskmarket",
@@ -1597,6 +1600,7 @@ impl WorkWorkbenchView {
                 ("Action".into(), action_name.into()),
                 ("Summary".into(), summary),
             ],
+            public_brief: None,
         };
         self.open_proposal_for_row(&row, cx);
     }

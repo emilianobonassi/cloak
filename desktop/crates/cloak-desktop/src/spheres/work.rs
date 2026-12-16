@@ -11,6 +11,7 @@ mod shell;
 mod state;
 
 use crate::workspace::WorkspaceWindow;
+use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::SphereViewRegistry;
 use gpui_kit::*;
 use state::WorkWorkbenchView;
@@ -24,8 +25,17 @@ impl WorkspaceWindow {
         let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
         let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());
         let initial_sess = self.session.read(cx).clone();
+        let win_id = self.window_id.clone();
         SphereViewRegistry::get_or_insert(ws_id, cx, |cx| {
-            WorkWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
+            WorkWorkbenchView::new(
+                ws_entity,
+                win_id,
+                svc,
+                sess_ent,
+                host_ent,
+                &initial_sess,
+                cx,
+            )
         })
     }
 
@@ -42,7 +52,24 @@ impl WorkspaceWindow {
         });
     }
 
+    pub(crate) fn sync_work_from_router(&self, cx: &mut Context<Self>) -> bool {
+        let Some(CloakDestination::Work { sub, item_id }) =
+            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
+                matches!(d, CloakDestination::Work { .. })
+            })
+        else {
+            return false;
+        };
+        let view = self.work_view(cx);
+        view.update(cx, |v, cx| {
+            v.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
+            cx.notify();
+        });
+        true
+    }
+
     pub(crate) fn render_work_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = self.sync_work_from_router(cx);
         let view = self.work_view(cx);
         div()
             .id("work-sphere-surface")

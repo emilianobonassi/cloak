@@ -124,6 +124,7 @@ struct ShellOverlayWindowState {
     chat_input_subscribed: bool,
     pending_chat_input: Option<PendingChatInputOwner>,
     quick_bar_poll_task: Option<Task<()>>,
+    pending_quick_bar_input_clear: bool,
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
     _subs: Vec<Subscription>,
@@ -161,6 +162,7 @@ impl ShellOverlayGlobal {
                         chat_input_subscribed: false,
                         pending_chat_input: None,
                         quick_bar_poll_task: None,
+                        pending_quick_bar_input_clear: false,
                         wheel_canvas_bounds: Rc::new(Cell::new(None)),
                         bound_window_id: None,
                         _subs: Vec::new(),
@@ -248,10 +250,24 @@ pub fn render_overlays(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<AnyElement> {
-    let (wheel_visible, qb_visible) = cx
+    let (wheel_visible, qb_visible, pending_clear_input) = cx
         .try_global::<ShellOverlayGlobal>()
         .and_then(|g| g.windows.get(&win.window_id))
-        .map(|st| (st.wheel.visible, st.quick_bar.model.visible))?;
+        .map(|st| {
+            (
+                st.wheel.visible,
+                st.quick_bar.model.visible,
+                st.pending_quick_bar_input_clear
+                    .then(|| st.quick_bar.input.clone())
+                    .flatten(),
+            )
+        })?;
+    if let Some(inp) = pending_clear_input {
+        ShellOverlayGlobal::mutate(&win.window_id, cx, |st| {
+            st.pending_quick_bar_input_clear = false;
+        });
+        inp.update(cx, |s, cx| s.set_value("", window, cx));
+    }
     if wheel_visible {
         Some(render_command_wheel_overlay(win, window, cx))
     } else if qb_visible {
@@ -341,6 +357,30 @@ impl WorkspaceWindow {
         });
     }
 
+    /// Unconditionally dismisses Command Wheel and purges Quick Bar model/run state when a
+    /// background lock event (`SystemSleep`, `SessionLock`, `SnapshotResync`) arrives without a
+    /// `&mut Window` handle; the native `InputState` buffer is cleared on the next frame or open.
+    pub(crate) fn purge_shell_overlays_on_lock_event(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<ShellOverlayGlobal>() {
+            return;
+        }
+        let _ = self.stop_quick_bar_run_if_active(cx);
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.wheel.visible = false;
+            st.wheel.hit = WheelHit::Center;
+            st.wheel.locked_sector = None;
+            st.wheel.keyboard_driven = false;
+            st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
+            st.quick_bar.last_status = None;
+            st.quick_bar.last_sent_thread_id = None;
+            st.quick_bar.active_run = None;
+            st.quick_bar.last_prompt = None;
+            st.quick_bar_poll_task = None;
+            st.pending_quick_bar_input_clear = st.quick_bar.input.is_some();
+            st.chrome_manager.hide_all_for_lock();
+        });
+    }
+
     /// Unconditionally dismisses Command Wheel and dismisses + purges Quick Bar (including its
     /// native `InputState` buffer and any in-flight Quick Bar run) on lock/quit.
     pub(crate) fn close_shell_overlays_for_lock(
@@ -363,6 +403,7 @@ impl WorkspaceWindow {
             st.quick_bar.active_run = None;
             st.quick_bar.last_prompt = None;
             st.quick_bar_poll_task = None;
+            st.pending_quick_bar_input_clear = false;
             st.chrome_manager.hide_all_for_lock();
             st.quick_bar.input.clone()
         });
@@ -373,7 +414,8 @@ impl WorkspaceWindow {
     }
 
     /// Handles global shell overlay chords (`⌥⇧Space` / `Alt+Shift+Space` Command Wheel,
-    /// `⌘⇧Space` / `Ctrl+Shift+Space` Quick Bar) plus all overlay keys when an overlay is open.
+    /// `⌘⇧Space` / `Ctrl+Shift+Space` and `⌥Space` / `Alt+Space` Quick Bar) plus all overlay keys
+    /// when an overlay is open.
     pub fn handle_shell_shortcut(
         &mut self,
         keystroke: &Keystroke,
@@ -387,7 +429,10 @@ impl WorkspaceWindow {
         if is_space && mods.alt && mods.shift && !mods.platform && !mods.control {
             return self.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
         }
-        if is_space && (mods.platform || mods.control) && mods.shift && !mods.alt {
+        if is_space
+            && (((mods.platform || mods.control) && mods.shift && !mods.alt)
+                || (mods.alt && !mods.shift && !mods.platform && !mods.control))
+        {
             return self.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
         }
 
@@ -490,6 +535,14 @@ impl WorkspaceWindow {
             self.dismiss_command_wheel(window, cx);
         }
         let input = self.ensure_quick_bar_input(window, cx);
+        let needs_clear = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            let pending = st.pending_quick_bar_input_clear;
+            st.pending_quick_bar_input_clear = false;
+            pending
+        });
+        if needs_clear {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let (profile_wire, offline) = self.live_posture_wire(cx);
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.quick_bar.last_status = None;

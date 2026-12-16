@@ -69,11 +69,33 @@ pub(crate) fn render_review_card(
         ),
         _ if has_conflict => (
             NoticeTone::SecurityOrange,
-            "File changed externally — nothing was saved",
+            if can_undo {
+                "File changed externally — earlier saved files still have Undo"
+            } else {
+                "File changed externally — nothing was saved"
+            },
             Some(
-                "Click Review again to re-read disk files without overwriting external edits."
+                "Click Review again to re-read remaining disk files without overwriting external edits."
                     .into(),
             ),
+        ),
+        _ if can_undo && has_pending => (
+            NoticeTone::InfoBlue,
+            "Partial save active — review remaining changes",
+            Some(format!(
+                "{} already saved (Undo available) · {} remaining selected · digest {}.",
+                human_plural(patch.undo_records.len(), "file", "files"),
+                human_plural(selected_count, "file", "files"),
+                middle_truncate(&patch.candidate_digest, 16)
+            )),
+        ),
+        _ if can_undo => (
+            NoticeTone::LiveGreen,
+            "Saved & verified on disk",
+            Some(format!(
+                "{} saved (Undo available) · no pending edits remain.",
+                human_plural(patch.undo_records.len(), "file", "files")
+            )),
         ),
         _ => (
             NoticeTone::Neutral,
