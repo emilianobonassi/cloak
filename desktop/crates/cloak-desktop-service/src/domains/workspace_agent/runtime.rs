@@ -68,6 +68,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use super::catalog::{LocalPickerModel, RouteCatalogDef, curated_catalog, route_by_id};
+use super::saved_chat;
 use super::{
     AgentRunState, GuestCheckState, ProjectGrant, StagedFileEdit, StagedFileStatus, StagedPatch,
     TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage, build_unified_diff,
@@ -2089,6 +2090,7 @@ fn remove_cancel_if_matching(ws: &mut WorkspaceAgentState, thread_id: &str, run_
     {
         ws.active_cancels.remove(thread_id);
     }
+    saved_chat::clear_active_run_if_matching(ws, thread_id, run_gen);
 }
 
 fn confirm_run_stopped(
@@ -2130,6 +2132,14 @@ fn confirm_run_stopped(
             }
         }
         t.updated_at = short_now();
+        saved_chat::on_run_terminal_locked(
+            &mut g,
+            &target.thread_id,
+            cancel.run_gen,
+            Some(target.asst_msg_id),
+            true,
+            true,
+        );
         broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
     }
 }
@@ -3356,6 +3366,20 @@ fn commit_ask_result(
                 final_asst,
                 Some(receipt),
             );
+            let gate_ok = g
+                .workspace_agent
+                .gate_store
+                .status_for(&target.thread_id, true)
+                .last_error
+                .is_none();
+            saved_chat::on_run_terminal_locked(
+                &mut g,
+                &target.thread_id,
+                target.run_gen,
+                Some(target.asst_msg_id),
+                gate_ok,
+                false,
+            );
         }
         Err(AskFailure::NotSent(reason)) => {
             t.remove_messages_from(user_msg.id);
@@ -3365,9 +3389,18 @@ fn commit_ask_result(
             };
             t.log_event("runtime_unavailable", reason);
             t.updated_at = short_now();
+            saved_chat::on_run_terminal_locked(
+                &mut g,
+                &target.thread_id,
+                target.run_gen,
+                None,
+                true,
+                false,
+            );
         }
         Err(AskFailure::MidStream { partial, reason }) => {
-            if partial.is_empty() {
+            let has_partial = !partial.is_empty();
+            if !has_partial {
                 t.remove_messages_from(target.asst_msg_id);
             } else {
                 let _ = t.finish_streaming_message(
@@ -3381,6 +3414,14 @@ fn commit_ask_result(
             };
             t.log_event("stream_error", reason);
             t.updated_at = short_now();
+            saved_chat::on_run_terminal_locked(
+                &mut g,
+                &target.thread_id,
+                target.run_gen,
+                Some(target.asst_msg_id),
+                true,
+                has_partial,
+            );
         }
     }
     broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
@@ -3855,6 +3896,14 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                     };
                     t.log_event("agent_error", reason);
                     t.updated_at = short_now();
+                    saved_chat::on_run_terminal_locked(
+                        &mut g,
+                        &task.thread_id,
+                        task.run_gen,
+                        None,
+                        true,
+                        false,
+                    );
                     broadcast_workspace_update(&mut g, Some(task.thread_id));
                 }
             }
@@ -4064,6 +4113,20 @@ fn commit_agent_success(
         asst_msg,
         Some(receipt),
     );
+    let gate_ok = g
+        .workspace_agent
+        .gate_store
+        .status_for(&task.thread_id, true)
+        .last_error
+        .is_none();
+    saved_chat::on_run_terminal_locked(
+        &mut g,
+        &task.thread_id,
+        task.run_gen,
+        Some(target.asst_msg_id),
+        gate_ok,
+        false,
+    );
     broadcast_workspace_update(&mut g, Some(task.thread_id.clone()));
 }
 
@@ -4129,5 +4192,11 @@ fn append_stream_delta(target: &StreamTarget, delta: &str) {
         return;
     }
     t.append_streaming_delta(target.asst_msg_id, delta);
+    saved_chat::on_stream_delta_locked(
+        &mut g,
+        &target.thread_id,
+        target.run_gen,
+        target.asst_msg_id,
+    );
     broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
 }
