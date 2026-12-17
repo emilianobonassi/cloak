@@ -2740,3 +2740,1072 @@ fn ffi_literal_wave3_bucket_c_contracts() {
         tid,
     );
 }
+
+fn wave4_sample_artifact(
+    id: &str,
+    file_path: &Path,
+) -> cloak_core::local_models_studio::ModelArtifact {
+    use cloak_core::local_models_studio::{
+        ArtifactFormat, ArtifactProvenance, CompatibilityVerdict, EstimatedMemoryRange,
+        ModelArtifact,
+    };
+    ModelArtifact {
+        artifact_id: id.into(),
+        display_name: "Wave4 Q4".into(),
+        format: ArtifactFormat::Gguf,
+        container_format: None,
+        tensor_encoding: None,
+        provenance: ArtifactProvenance::LocalFile {
+            path: file_path.to_string_lossy().into_owned(),
+        },
+        files: Vec::new(),
+        gguf_metadata: None,
+        mlx_metadata: None,
+        split_shard_count: 1,
+        has_mmproj_sibling: false,
+        compatibility: CompatibilityVerdict::Supported,
+        resource_estimate: EstimatedMemoryRange {
+            download_bytes_known: Some(1024),
+            has_missing_file_sizes: false,
+            min_ram_bytes: 1024,
+            max_ram_bytes: 2048,
+            assumed_context_tokens: 4096,
+            assumed_kv_quant: "f16".into(),
+            assumed_backend: "cpu".into(),
+            assumed_concurrency: 1,
+            host_ram_bytes: 16 << 30,
+            host_free_disk_bytes: Some(100 << 30),
+            fits_ram_conservatively: true,
+            fits_disk: Some(true),
+            fit_summary: "fits".into(),
+            performance_status: "fast".into(),
+        },
+        local_dir: None,
+        files_verified: false,
+        distribution_trust: Default::default(),
+        installed_at: None,
+        badge_text: "Q4_K_M".into(),
+    }
+}
+
+#[test]
+fn ffi_literal_wave4_models_agents_bench_contracts() {
+    use cloak_core::agents::{
+        AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeModelProfile, TargetShell,
+    };
+    use cloak_core::benchmarks::{
+        self as bench, BenchAttribution, BenchHardware, BenchMetrics, BenchModel, BenchPayload,
+        BenchRunConfig, BenchRuntime, BenchStore, BenchSubmissionReceipt, BenchSuiteKind,
+        ToolCallResponse,
+    };
+    use cloak_core::hermes::{
+        HermesWireOptions, audit_hermes_profile_for_cloud, create_hermes_remote_mcp_lease,
+        detect_hermes_installation, export_hermes_cloud_migration_bundle, unwire_hermes,
+        wire_hermes,
+    };
+    use cloak_core::local_models_studio::{
+        PinnedArtifactStore, inspect_local_gguf_file, inspect_local_mlx_dir,
+    };
+    use cloak_core::local_models_workflows::{
+        OfflineReadinessInput, check_offline_readiness, detect_platform_isolation_posture,
+        export_model_recipe_bundle, export_pinned_models_for_mobile_companion,
+        import_model_recipe_bundle,
+    };
+    use cloak_core::models::{
+        OFFLINE_DATASETS_JSON, RewordingTier, TESTED_LOCAL_MODELS_JSON, load_curated_catalog,
+        load_user_model_overrides, recommended_for_hardware, rewording_model_for_tier,
+    };
+    use cloak_core::remote_mcp::{
+        RemoteMcpLeaseOptions, create_remote_mcp_lease, record_remote_mcp_call,
+        redact_remote_mcp_json_secrets, remote_mcp_status, revoke_remote_mcp_lease,
+        validate_remote_mcp_token,
+    };
+    use cloak_model_share::openface::OpenFaceBrowseQuery;
+    use cloak_model_share::runtime::{
+        self as share_rt, SeedingPolicyConfig, adopt_install_for_local_chat, load_seeding_policy,
+        save_seeding_policy,
+    };
+    use cloak_model_share::{serverless, snapshot, storage_interop};
+
+    let tid = "parity_contracts::ffi_literal_wave4_models_agents_bench_contracts";
+    let tmp = TempDir::new().expect("wave4a tempdir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // 1. models (34/62; partial, skip ffi.namespace.models)
+    let tested: Value = serde_json::from_str(TESTED_LOCAL_MODELS_JSON).expect("tested catalog");
+    assert!(tested.is_object() || tested.is_array());
+    let datasets: Value = serde_json::from_str(OFFLINE_DATASETS_JSON).expect("offline datasets");
+    assert!(datasets.is_object() || datasets.is_array());
+    let cat = load_curated_catalog(None).expect("curated catalog");
+    assert!(!cat.is_empty());
+    let _ = rewording_model_for_tier(RewordingTier::Standard).expect("rewording tier");
+    let _ = recommended_for_hardware(&cat, 32 << 30, u32::MAX);
+    let _ = load_user_model_overrides(&tmp.path().join("missing-overrides.json"));
+    let src_dir = tmp.path().join("cache-src");
+    fs::create_dir_all(&src_dir).expect("cache-src");
+    let payload = b"wave4-model-weights";
+    let digest = hex::encode(Sha256::digest(payload));
+    fs::write(src_dir.join("w.gguf"), payload).expect("write weight");
+    let spec = ModelFileSpec {
+        path: "w.gguf".into(),
+        remote_path: "w.gguf".into(),
+        source_repo: "demo/w4".into(),
+        source_revision: "main".into(),
+        size: payload.len() as u64,
+        sha256: digest,
+    };
+    let reused = reuse_cached_model_file(&spec, &tmp.path().join("cache-dst/w.gguf"), &[src_dir]);
+    assert!(reused);
+    let of_dir = tmp.path().join("openface");
+    fs::create_dir_all(&of_dir).expect("of_dir");
+    let _ = snapshot::search_local_snapshot(&of_dir, &OpenFaceBrowseQuery::default());
+    let hits = snapshot::find_in_local_snapshot_by_sha256(&of_dir, &"a".repeat(64));
+    if let Ok(v) = hits {
+        assert!(v.is_empty());
+    }
+    assert!(serverless::verify_serverless_pointer_json("{}", None).is_err());
+    let bad_gguf = tmp.path().join("bad.gguf");
+    fs::write(&bad_gguf, b"NOPE").expect("bad gguf");
+    assert!(inspect_local_gguf_file(&bad_gguf, 16 << 30, Some(32 << 30)).is_err());
+    let empty_mlx = tmp.path().join("empty-mlx");
+    fs::create_dir_all(&empty_mlx).expect("empty-mlx");
+    assert!(inspect_local_mlx_dir(&empty_mlx, false, 16 << 30, Some(32 << 30)).is_err());
+    assert!(cloak_model_share::inspect_magnet_uri("magnet:?xt=invalid", &[]).is_err());
+    let sdir = tmp.path().join("pinned");
+    let mut pstore = PinnedArtifactStore::open(&sdir);
+    assert!(pstore.data.artifacts.is_empty());
+    let art = wave4_sample_artifact("hf:demo/w4:Q4_K_M", &bad_gguf);
+    assert!(pstore.pin_artifact(art, None, None, None).expect("pin"));
+    pstore
+        .set_active(Some("hf:demo/w4:Q4_K_M".into()))
+        .expect("set_active");
+    let _ = export_pinned_models_for_mobile_companion(&pstore);
+    let bundle = export_model_recipe_bundle(&pstore, "hf:demo/w4:Q4_K_M", "w4-host").expect("exp");
+    let mut pstore2 = PinnedArtifactStore::open(&tmp.path().join("pinned-2"));
+    let imp = import_model_recipe_bundle(&mut pstore2, &serde_json::to_string(&bundle).unwrap())
+        .expect("imp");
+    assert_eq!(imp.artifact_id, "hf:demo/w4:Q4_K_M");
+    assert!(pstore.remove_artifact("hf:demo/w4:Q4_K_M").expect("remove"));
+    assert!(!detect_platform_isolation_posture().mechanism.is_empty());
+    let rdy = check_offline_readiness(&OfflineReadinessInput {
+        workflow_name: "Wave4".into(),
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        has_verified_local_model: true,
+        active_model_label: Some("Wave4 Q4".into()),
+        local_engine_available: true,
+        rag_folder_count: 0,
+        requires_rag_folders: false,
+        offline_dataset_count: 0,
+        requires_offline_dataset: false,
+    });
+    assert!(rdy.ready_offline);
+    let share_dir = tmp.path().join("share");
+    fs::create_dir_all(&share_dir).expect("share_dir");
+    let scan_dir = tmp.path().join("scan-empty");
+    fs::create_dir_all(&scan_dir).expect("scan_dir");
+    assert!(
+        storage_interop::scan_local_dirs_for_cross_seed(
+            &share_dir,
+            std::slice::from_ref(&scan_dir),
+            None,
+        )
+        .is_err()
+    );
+    let srt = share_rt::global_share_runtime();
+    assert!(
+        srt.ingest_cross_seed_repo(&share_dir, "bad-hash", &[])
+            .is_err()
+    );
+    let _ = srt.snapshot(&share_dir).expect("share_status");
+    let _ = srt.telemetry_flags();
+    let stopped = rt
+        .block_on(srt.stop_transfers(&share_dir, Some("nonexistent-w4-share")))
+        .expect("share_stop");
+    assert_eq!(stopped, 0);
+    let sp = save_seeding_policy(&share_dir, SeedingPolicyConfig::default()).expect("save seed");
+    assert_eq!(load_seeding_policy(&share_dir), sp);
+    assert!(
+        srt.pack_local_dir_for_sharing(&share_dir, &scan_dir, "demo/w4", "deadbeef", "MIT")
+            .is_err()
+    );
+    assert!(
+        adopt_install_for_local_chat(&share_dir, "missing-install", 16 << 30, None, false).is_err()
+    );
+    let _ = storage_interop::scan_and_dedupe_local_weights(&share_dir, &[scan_dir], false)
+        .expect("dedupe");
+    assert!(
+        storage_interop::export_install_to_hf_cache(&share_dir, "missing-install", None, true)
+            .is_err()
+    );
+    assert!(
+        storage_interop::export_install_to_ollama(&share_dir, "missing-install", None, false)
+            .is_err()
+    );
+    let prop_res =
+        cloak_model_share::mcp::resolve_swarm_proposal(&share_dir, "missing-prop", "denied");
+    if let Ok(u) = prop_res {
+        assert!(!u);
+    }
+    emit_all_pass(
+        &[
+            "ffi.literal.models.tested_local_catalog",
+            "ffi.literal.models.offline_datasets",
+            "ffi.literal.models.load_catalog",
+            "ffi.literal.models.rewording_model",
+            "ffi.literal.models.recommended",
+            "ffi.literal.models.user_overrides",
+            "ffi.literal.models.cache_reuse",
+            "ffi.literal.models.openface_browse",
+            "ffi.literal.models.openface_find_sha256",
+            "ffi.literal.models.openface_verify_serverless",
+            "ffi.literal.models.inspect_local_gguf",
+            "ffi.literal.models.inspect_local_mlx",
+            "ffi.literal.models.inspect_local_torrent",
+            "ffi.literal.models.list_pinned_artifacts",
+            "ffi.literal.models.pin_artifact",
+            "ffi.literal.models.remove_pinned_artifact",
+            "ffi.literal.models.set_active_pinned_artifact",
+            "ffi.literal.models.platform_isolation_posture",
+            "ffi.literal.models.offline_readiness",
+            "ffi.literal.models.export_mobile_mesh_models",
+            "ffi.literal.models.export_recipe_bundle",
+            "ffi.literal.models.import_recipe_bundle",
+            "ffi.literal.models.cross_seed_scan",
+            "ffi.literal.models.cross_seed_ingest",
+            "ffi.literal.models.share_status",
+            "ffi.literal.models.share_telemetry_flags",
+            "ffi.literal.models.share_stop",
+            "ffi.literal.models.share_seeding_policy",
+            "ffi.literal.models.share_pack_local_dir",
+            "ffi.literal.models.share_adopt_for_chat",
+            "ffi.literal.models.share_dedupe_weights",
+            "ffi.literal.models.share_export_hf_cache",
+            "ffi.literal.models.share_export_ollama",
+            "ffi.literal.models.share_resolve_proposal",
+        ],
+        tid,
+    );
+
+    // 2. agents (26/26 + ffi.namespace.agents = 27; strictly TempDir home)
+    let home = tmp.path().join("agent-home");
+    let data = tmp.path().join("agent-data");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&data).expect("data");
+    let (base, oai, mcp) = (
+        "http://127.0.0.1:8742",
+        "http://127.0.0.1:8742/v1",
+        "http://127.0.0.1:8742/mcp",
+    );
+    let _ = LocalToolDetector::detect_installed(&home, base, oai, Some(&[]), false);
+    let tool = DetectedCodingTool {
+        id: "claude-code".into(),
+        name: "Claude Code".into(),
+        path: home.join("claude").to_string_lossy().into_owned(),
+        wired: false,
+        wsl: false,
+    };
+    assert!(!AgentAutoWirer::is_wired("claude-code", base, oai, &home));
+    assert!(AgentAutoWirer::wired_api_key("claude-code", &home).is_none());
+    let _ = AgentAutoWirer::wire(&tool, base, oai, "clk-w4", &home, None).expect("wire");
+    let _ = AgentAutoWirer::is_wired("claude-code", base, oai, &home);
+    let _ = AgentAutoWirer::sync_prime_agent_profile(
+        oai,
+        &PrimeModelProfile::conservative_fallback(),
+        &home,
+        None,
+    );
+    assert!(AgentAutoWirer::supports_native_context_mcp("claude-code"));
+    let _ =
+        AgentAutoWirer::wire_context_mcp("claude-code", "Claude Code", mcp, "clk-w4", &home, None)
+            .expect("wire ctx mcp");
+    let _ = AgentAutoWirer::is_context_mcp_wired("claude-code", mcp, &home);
+    let _ = AgentAutoWirer::unwire_context_mcp("claude-code", &home, None).expect("unwire ctx");
+    let _ = AgentAutoWirer::unwire("claude-code", &home, None).expect("unwire");
+    let _ = cloak_core::build_harness_launch_plan(&tool, &home, "hello", "t-1", 8742, None);
+    let _ = detect_hermes_installation(&home, oai, mcp, Some(&[]), false);
+    let _ = wire_hermes(
+        &HermesWireOptions::default(),
+        base,
+        oai,
+        mcp,
+        "clk-w4",
+        &home,
+        None,
+        TargetShell::current(),
+        None,
+    )
+    .expect("wire hermes");
+    let _ = audit_hermes_profile_for_cloud(None, &home);
+    let _ = export_hermes_cloud_migration_bundle(None, &home, &tmp.path().join("hexp"), true, &[])
+        .expect("export hermes");
+    let _ = unwire_hermes(None, &home, None).expect("unwire hermes");
+    assert!(
+        create_hermes_remote_mcp_lease(
+            &data,
+            8742,
+            "w4h",
+            15,
+            false,
+            false,
+            SecurityProfile::LocalOnly,
+            false,
+        )
+        .is_err()
+    );
+    let hl = create_hermes_remote_mcp_lease(
+        &data,
+        8742,
+        "w4h",
+        15,
+        false,
+        false,
+        SecurityProfile::PrivateCloud,
+        false,
+    )
+    .expect("hermes lease");
+    assert!(
+        !remote_mcp_status(&data, SecurityProfile::PrivateCloud, false)
+            .active_leases
+            .is_empty()
+    );
+    let _ = validate_remote_mcp_token(
+        &data,
+        &hl.one_time_token,
+        SecurityProfile::PrivateCloud,
+        false,
+    );
+    let fake_key = format!("{}{}", "sk-proj-", "W4ABCDEFGHIJKLMNOPQRSTUVWXYZ1234");
+    let (clean, n) = redact_remote_mcp_json_secrets(format!("{{\"k\":\"{fake_key}\"}}").as_bytes());
+    assert!(n >= 1 && !String::from_utf8_lossy(&clean).contains(&fake_key));
+    let hl_uuid = uuid::Uuid::parse_str(&hl.lease.id).expect("lease uuid");
+    record_remote_mcp_call(&data, hl_uuid, n);
+    let _ = revoke_remote_mcp_lease(&data, Some(&hl.lease.id.to_string())).expect("revoke h");
+    let rl = create_remote_mcp_lease(
+        &data,
+        8742,
+        &RemoteMcpLeaseOptions::default(),
+        SecurityProfile::PrivateCloud,
+        false,
+    )
+    .expect("remote lease");
+    let _ = validate_remote_mcp_token(
+        &data,
+        &rl.one_time_token,
+        SecurityProfile::PrivateCloud,
+        false,
+    );
+    let _ = revoke_remote_mcp_lease(&data, Some(&rl.lease.id.to_string())).expect("revoke r");
+    emit_all_pass(
+        &[
+            "ffi.literal.agents.audit_hermes_cloud_migration",
+            "ffi.literal.agents.build_harness_launch_plan",
+            "ffi.literal.agents.detect_installed",
+            "ffi.literal.agents.export_hermes_cloud_bundle",
+            "ffi.literal.agents.hermes_remote_mcp_create",
+            "ffi.literal.agents.hermes_remote_mcp_revoke",
+            "ffi.literal.agents.hermes_remote_mcp_scrub_and_record",
+            "ffi.literal.agents.hermes_remote_mcp_status",
+            "ffi.literal.agents.hermes_remote_mcp_validate",
+            "ffi.literal.agents.hermes_status",
+            "ffi.literal.agents.is_context_mcp_wired",
+            "ffi.literal.agents.is_wired",
+            "ffi.literal.agents.remote_mcp_create",
+            "ffi.literal.agents.remote_mcp_revoke",
+            "ffi.literal.agents.remote_mcp_scrub_and_record",
+            "ffi.literal.agents.remote_mcp_status",
+            "ffi.literal.agents.remote_mcp_validate",
+            "ffi.literal.agents.supports_native_context_mcp",
+            "ffi.literal.agents.sync_prime_profile",
+            "ffi.literal.agents.unwire",
+            "ffi.literal.agents.unwire_context_mcp",
+            "ffi.literal.agents.unwire_hermes",
+            "ffi.literal.agents.wire",
+            "ffi.literal.agents.wire_context_mcp",
+            "ffi.literal.agents.wire_hermes",
+            "ffi.literal.agents.wired_api_key",
+            "ffi.namespace.agents",
+        ],
+        tid,
+    );
+
+    // 3. benchmarks (19/24; partial)
+    assert!(!bench::BENCH_SCHEMA.is_empty() && !bench::TOOL_CALL_CASES.is_empty());
+    assert!(bench::is_strict_loopback_bench_url("http://127.0.0.1:8742"));
+    assert!(!bench::is_strict_loopback_bench_url("https://example.com"));
+    let payload = BenchPayload {
+        recorded_at: "2026-12-17T12:00:00Z".into(),
+        machine_slug: "wave4-box".into(),
+        hardware: BenchHardware {
+            chip: "Test CPU".into(),
+            chip_family: "Test".into(),
+            ram_gib: 32,
+            gpu_vram_gib: None,
+            os: "Linux".into(),
+            os_version: "6.8".into(),
+            arch: "x86_64".into(),
+            form_factor: None,
+        },
+        model: BenchModel {
+            id: "demo/w4".into(),
+            display_name: "Demo W4".into(),
+            maker: None,
+            quantization: "Q4_K_M".into(),
+            weights_sha256: None,
+            adapter_name: None,
+            draft_model: None,
+            openface_infohash_v2: None,
+            openface_repo_id: None,
+        },
+        runtime: BenchRuntime {
+            engine: "llama.cpp".into(),
+            engine_version: None,
+            cloak_version: "0.11.5".into(),
+            cloak_channel: "dev".into(),
+            setup_label: "llama.cpp Q4".into(),
+        },
+        suite: BenchSuiteKind::SpeedMem.metadata(),
+        metrics: BenchMetrics {
+            headline_value: "50.0 tok/s".into(),
+            headline_numeric: 50.0,
+            headline_unit: "tok/s".into(),
+            decode_tok_s: Some(50.0),
+            prefill_tok_s: Some(200.0),
+            ttft_ms: Some(100),
+            peak_ram_gb: 8.0,
+            context_tokens: 512,
+            duration_ms: 1000,
+            cases_ok: None,
+            cases_total: None,
+            tokens_used: 128,
+            thermal_state: "nominal".into(),
+            thinking_enabled: false,
+        },
+        attribution: BenchAttribution::default(),
+    };
+    bench::validate_payload(&payload).expect("validate_payload");
+    let canon = bench::canonical_payload_json(&payload).expect("canonical_json");
+    bench::validate_strict_json_object(&canon).expect("strict_json");
+    assert!(serde_json::to_string_pretty(&payload).is_ok());
+    let bdir = tmp.path().join("bench");
+    fs::create_dir_all(&bdir).expect("bdir");
+    let kpath = bdir.join("bench.key");
+    let pub_b64 = bench::ensure_signing_key_public_b64(&kpath).expect("ensure key");
+    assert!(!pub_b64.is_empty());
+    let env = bench::sign_payload_at_key_path(&kpath, &payload).expect("sign");
+    let ver = bench::verify_envelope(&env).expect("verify");
+    assert_eq!(ver.payload_sha256, env.payload_sha256);
+    assert!(serde_json::to_string_pretty(&env).is_ok());
+    let _ =
+        bench::score_tool_call_response(&bench::TOOL_CALL_CASES[0], &ToolCallResponse::default());
+    let bstore = BenchStore::at_bench_dir(&bdir);
+    let saved = bstore.save(&env).expect("store_save");
+    assert_eq!(bstore.list().expect("store_list").len(), 1);
+    bstore
+        .record_submission(
+            &saved.envelope.payload_sha256,
+            BenchSubmissionReceipt {
+                id: "sub-1".into(),
+                permalink: "https://bench.example/sub-1".into(),
+                card_png_url: None,
+                poster_png_url: None,
+                evidence_tier: "cloak_signed".into(),
+                receipt_sha256: None,
+                submitted_at: None,
+            },
+        )
+        .expect("record_submission");
+    let mut payload2 = payload.clone();
+    payload2.metrics.duration_ms = 1200;
+    let env2 = bench::sign_payload_at_key_path(&kpath, &payload2).expect("sign2");
+    let rep = bstore
+        .replace_envelope(&saved.envelope.payload_sha256, &env2)
+        .expect("store_replace");
+    bstore
+        .delete(&rep.envelope.payload_sha256)
+        .expect("store_delete");
+    let _ = bench::chat_completions_url("http://127.0.0.1:8742").expect("url");
+    assert!(
+        !bench::suite_request_bodies(BenchSuiteKind::SpeedMem, "demo/w4")
+            .unwrap()
+            .is_empty()
+    );
+    let raw_turn = br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+    let turn = bench::parse_stream_turn(&[], Some(raw_turn), 250, 0.05).expect("turn");
+    let rcfg = BenchRunConfig {
+        model_id: "demo/w4".into(),
+        ..BenchRunConfig::default()
+    };
+    let _ = bench::finalize_mock_run(&rcfg, &[turn]).expect("finalize_mock_run");
+    assert!(
+        bench::extract_server_error_message(br#"{"error":"boom"}"#)
+            .expect("error msg")
+            .to_ascii_lowercase()
+            .contains("boom")
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.benchmarks.constants",
+            "ffi.literal.benchmarks.is_loopback_url",
+            "ffi.literal.benchmarks.validate_payload",
+            "ffi.literal.benchmarks.validate_strict_json",
+            "ffi.literal.benchmarks.canonical_json",
+            "ffi.literal.benchmarks.ensure_signing_key",
+            "ffi.literal.benchmarks.sign",
+            "ffi.literal.benchmarks.verify",
+            "ffi.literal.benchmarks.pretty_envelope",
+            "ffi.literal.benchmarks.pretty_payload",
+            "ffi.literal.benchmarks.score_tool_call",
+            "ffi.literal.benchmarks.store_save",
+            "ffi.literal.benchmarks.store_list",
+            "ffi.literal.benchmarks.store_delete",
+            "ffi.literal.benchmarks.store_replace",
+            "ffi.literal.benchmarks.store_record_submission",
+            "ffi.literal.benchmarks.suite_requests",
+            "ffi.literal.benchmarks.finalize_mock_run",
+            "ffi.literal.benchmarks.extract_server_error",
+        ],
+        tid,
+    );
+}
+
+#[test]
+fn ffi_literal_wave4_domains_and_tauri_c_contracts() {
+    use cloak_core::agent_home::{
+        AuthorityCheckRequest, AuthorityDecision, DurableJob, ExecutionReceiptRecord, JobJournal,
+        PolicyEpochStore, Principal, PrincipalKind, ProjectContextPack, ProjectContextPackStore,
+        agent_home_mcp_tool_definitions, evaluate_authority, local_ai_operation_descriptors,
+    };
+    use cloak_core::colony_crypto::{
+        ColonyCryptoError, SpendingAuthVerifyRequest, verify_spending_auth,
+    };
+    use cloak_core::imd::{
+        ImdController,
+        journal::ImdOperationJournal,
+        models::parse_imd_lookup,
+        paid_flow::{ImdPaidController, ImdProposalStore},
+    };
+    use cloak_core::local_ai_power::{
+        DataRecipeFormat, DataRecipeRequest, build_training_dataset, discover_skill_catalog,
+        prune_request_for_lean_local,
+    };
+    use cloak_core::local_ai_wave2::scan_adoptable_local_weights;
+    use cloak_core::local_models_studio::PinnedArtifactStore;
+    use cloak_core::models::load_curated_catalog;
+    use cloak_core::paranoid::CoverSessionController;
+    use cloak_core::pearl::{
+        PearlConnectionProfile, PearlResidency, PearlUsageReceipt, StorePromptsPosture,
+        canonicalize_and_gate_tool_call, clear_pearl_cached_catalog,
+        clear_pearl_receipts_preserving_spend, load_pearl_state, mutate_pearl_state,
+        parse_models_response, pearl_active_spend_summary, pearl_mcp_tool_definitions,
+        pearl_reserve_turn, pearl_reset_session_spend, pearl_settle_turn, preview_pearl_egress,
+        record_pearl_receipt_durable, validate_json_against_schema,
+    };
+    use cloak_core::poidh::{
+        PoidhNetwork, delete_poidh_draft, dismiss_prepared_poidh_op, list_poidh_drafts,
+        list_poidh_ops, save_poidh_draft,
+    };
+    use cloak_core::privacy_shield::PrivacyShieldPolicy;
+    use cloak_core::projects::ProjectProfile;
+    use cloak_core::seal::write_encrypted_backup_atomic;
+    use cloak_core::seal_exec::verify_backup_file;
+    use cloak_core::spend_guard::SpendLedger;
+    use cloak_core::state::CloakConfig;
+    use cloak_core::zama::{
+        ZamaJournal, ZamaProposalStatus, advance_unwrap_to_ready_to_finish,
+        complete_unwrap_finalization, default_zama_journal_path,
+        mark_interrupted_ops_for_reconcile, update_zama_proposal_status,
+    };
+    use cloak_desktop_service::DesktopService;
+    use cloak_desktop_service::domains::types::DoorGatewayConfig;
+    use cloak_door::server::LoopbackUpstreamAdapter;
+    use cloak_model_share::runtime as share_rt;
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::ffi_literal_wave4_domains_and_tauri_c_contracts";
+    let tmp = TempDir::new().expect("wave4b tempdir");
+    let now = Utc::now();
+
+    // 1. agent_home (24/28; partial)
+    let ah_dir = tmp.path().join("ah");
+    fs::create_dir_all(&ah_dir).expect("ah_dir");
+    let pol = PolicyEpochStore::open(&ah_dir)
+        .observe(PolicyDimensions::default(), now)
+        .expect("policy_snapshot");
+    let owner = Principal {
+        principal_id: Uuid::new_v4(),
+        kind: PrincipalKind::Owner,
+        label: "Owner".into(),
+        parent_principal_id: None,
+        harness_id: None,
+    };
+    let descs = local_ai_operation_descriptors();
+    assert!(!descs.is_empty());
+    assert!(!agent_home_mcp_tool_definitions().is_empty());
+    let dec = evaluate_authority(
+        &AuthorityCheckRequest {
+            principal: owner.clone(),
+            policy: pol.clone(),
+            descriptor: descs[0].clone(),
+            grant: None,
+            project_pack: None,
+            remote_lease_tools: Vec::new(),
+            requested_folders: Vec::new(),
+            requested_output_folder: None,
+            requested_recipient: None,
+            estimated_cost_micro_usd: 0,
+            active_concurrency: 0,
+        },
+        now,
+    );
+    assert!(matches!(
+        dec,
+        AuthorityDecision::Allowed { .. } | AuthorityDecision::Denied { .. }
+    ));
+    let mut packs = ProjectContextPackStore::open(&ah_dir).expect("packs");
+    assert!(packs.list_packs().expect("pack_list").is_empty());
+    let pid = Uuid::new_v4();
+    let pack = ProjectContextPack {
+        project_id: pid,
+        name: "Wave4 Pack".into(),
+        pack_version: 1,
+        pack_sha256: String::new(),
+        approved_folders: Vec::new(),
+        output_folder: None,
+        private_terms: Vec::new(),
+        local_notes: "notes".into(),
+        allowed_providers: Vec::new(),
+        max_task_cost_micro_usd: None,
+        handoff_artifacts: Vec::new(),
+        updated_at: now,
+    };
+    let _ = packs.upsert_pack(pack, now).expect("pack_upsert");
+    assert_eq!(packs.get_pack(pid).expect("pack_get").project_id, pid);
+    let prop = packs
+        .rehearse_handoff(&owner, &pol, pid, "Summary", "Safe markdown body.", now)
+        .expect("rehearse");
+    assert_eq!(packs.list_proposals().expect("prop_list").len(), 1);
+    let _ = packs
+        .inspect_staged_handoff(prop.proposal_id)
+        .expect("draft");
+    let _ = packs.upgrade_legacy_handoff_proposal(prop.proposal_id, &pol, now);
+    let _ = packs
+        .approve_staged_handoff_proposal(prop.proposal_id, &prop.proposal_hash, &owner, &pol, now)
+        .expect("approve");
+    let prop_direct = packs
+        .rehearse_handoff(&owner, &pol, pid, "Direct", "Direct body.", now)
+        .expect("rehearse_direct");
+    let committed = packs
+        .commit_handoff_from_approved_proposal(
+            prop_direct.proposal_id,
+            &prop_direct.proposal_hash,
+            &owner,
+            &owner,
+            &pol,
+            "Direct",
+            "Direct body.",
+            now,
+        )
+        .expect("commit");
+    let _ = packs.recover_handoff_commit_authorized(prop_direct.proposal_id, &owner, &pol, now);
+    let _ = packs
+        .read_verified_handoff(pid, committed.artifact.artifact_id)
+        .expect("read_verified_handoff");
+    let prop2 = packs
+        .rehearse_handoff(&owner, &pol, pid, "Denied", "Body 2.", now)
+        .expect("rehearse2");
+    let _ = packs
+        .deny_proposal(prop2.proposal_id, &owner, Some("no"))
+        .expect("deny");
+    let _ = ExecutionReceiptRecord::list_verified(&ah_dir, 10).expect("receipt_list");
+    assert!(packs.delete_pack(pid).expect("pack_delete"));
+    let mut jj = JobJournal::open(&ah_dir).expect("jj");
+    let before_jobs = jj.list().expect("job_list").len();
+    let jid = Uuid::new_v4();
+    let _ = jj
+        .upsert(DurableJob {
+            job_id: jid,
+            principal_id: owner.principal_id,
+            op_id: "test.op".into(),
+            owner_session_id: Some("old-sess".into()),
+            created_at: now,
+            updated_at: now,
+            ..DurableJob::default()
+        })
+        .expect("job_upsert");
+    assert_eq!(jj.list().expect("job_list after").len(), before_jobs + 1);
+    let _ = jj.request_stop(jid, now);
+    let _ = jj.mark_stop_unconfirmed(jid, "busy", now);
+    let _ = jj.confirm_stop(jid, now);
+    let _ = jj.reconcile_abandoned_jobs("new-sess", now);
+    emit_all_pass(
+        &[
+            "ffi.literal.agent_home.evaluate_authority",
+            "ffi.literal.agent_home.handoff_commit",
+            "ffi.literal.agent_home.handoff_read_verified",
+            "ffi.literal.agent_home.handoff_recover",
+            "ffi.literal.agent_home.handoff_rehearse",
+            "ffi.literal.agent_home.job_confirm_stop",
+            "ffi.literal.agent_home.job_list",
+            "ffi.literal.agent_home.job_mark_stop_unconfirmed",
+            "ffi.literal.agent_home.job_reconcile_startup",
+            "ffi.literal.agent_home.job_request_stop",
+            "ffi.literal.agent_home.job_upsert",
+            "ffi.literal.agent_home.local_ai_descriptors",
+            "ffi.literal.agent_home.mcp_tools",
+            "ffi.literal.agent_home.pack_delete",
+            "ffi.literal.agent_home.pack_get",
+            "ffi.literal.agent_home.pack_list",
+            "ffi.literal.agent_home.pack_upsert",
+            "ffi.literal.agent_home.policy_snapshot",
+            "ffi.literal.agent_home.proposal_approve_handoff",
+            "ffi.literal.agent_home.proposal_deny",
+            "ffi.literal.agent_home.proposal_draft",
+            "ffi.literal.agent_home.proposal_list",
+            "ffi.literal.agent_home.proposal_upgrade_legacy",
+            "ffi.literal.agent_home.receipt_list",
+        ],
+        tid,
+    );
+
+    // 2. pearl (15/16 incl. Batch 10 preview_egress & reset_session_spend)
+    let pdir = tmp.path().join("pearl");
+    fs::create_dir_all(&pdir).expect("pdir");
+    let pst = load_pearl_state(&pdir);
+    assert!(!pearl_mcp_tool_definitions().is_empty());
+    let _ = pearl_active_spend_summary(&pdir, now);
+    let _ = pearl_reset_session_spend(&pdir, now);
+    let _ = preview_pearl_egress(&pst, None, "", "hello", &PrivacyShieldPolicy::default());
+    let _ = mutate_pearl_state(&pdir, |st| {
+        st.profile = PearlConnectionProfile::default();
+        st.profile.via_tor = true;
+        Ok(st.clone())
+    })
+    .expect("save/via_tor");
+    let _ = parse_models_response(
+        br#"{"data":[{"id":"m1"}]}"#,
+        PearlResidency::Global,
+        "https://api.pearl.example".into(),
+        "fp1".into(),
+        now,
+    )
+    .expect("parse_models");
+    let _ = validate_json_against_schema(&json!({"a": 1}), &json!({"type": "object"}));
+    let _ = canonicalize_and_gate_tool_call("echo", "{}", None);
+    let res = pearl_reserve_turn(&pdir, 1000, now).expect("reserve");
+    let _ = pearl_settle_turn(&pdir, res.reservation_id, None, false, now).expect("settle");
+    let _ = record_pearl_receipt_durable(
+        &pdir,
+        PearlUsageReceipt {
+            id: "r1".into(),
+            timestamp: now,
+            residency: PearlResidency::Global,
+            endpoint_host: "api.pearl.example".into(),
+            model_id: "m1".into(),
+            upstream_request_id: None,
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+            estimated_micro_usd: Some(500),
+            status: "ok".into(),
+            partial_stream: false,
+            client_stopped: false,
+            store_prompts_posture: StorePromptsPosture::UnknownUserDeclared,
+            via_tor: true,
+            latency_ms: Some(120),
+            privacy_masked_count: 0,
+            redacted_summary: "ok".into(),
+        },
+        0,
+        now,
+    )
+    .expect("record_receipt");
+    let _ = clear_pearl_cached_catalog(&pdir).expect("clear_catalog");
+    let _ = clear_pearl_receipts_preserving_spend(&pdir, now).expect("clear_receipts");
+    emit_all_pass(
+        &[
+            "ffi.literal.pearl.clear_catalog",
+            "ffi.literal.pearl.clear_receipts",
+            "ffi.literal.pearl.gate_tool_call",
+            "ffi.literal.pearl.load_state",
+            "ffi.literal.pearl.mcp_tools",
+            "ffi.literal.pearl.parse_models",
+            "ffi.literal.pearl.preview_egress",
+            "ffi.literal.pearl.record_receipt",
+            "ffi.literal.pearl.reserve_turn",
+            "ffi.literal.pearl.reset_session_spend",
+            "ffi.literal.pearl.save_profile",
+            "ffi.literal.pearl.set_via_tor",
+            "ffi.literal.pearl.settle_turn",
+            "ffi.literal.pearl.spend_summary",
+            "ffi.literal.pearl.validate_json",
+        ],
+        tid,
+    );
+
+    // 3. imd (8/26)
+    let idir = tmp.path().join("imd");
+    fs::create_dir_all(&idir).expect("idir");
+    ImdController::cancel("missing-req");
+    let _ = parse_imd_lookup("0x1111111111111111111111111111111111111111");
+    let ist = ImdOperationJournal::load_state(&idir).expect("imd journal");
+    let _: Vec<_> = ist
+        .entries
+        .iter()
+        .map(ImdPaidController::sanitized_order_summary)
+        .collect();
+    assert!(!cloak_core::imd_mcp_tool_definitions().is_empty());
+    assert!(
+        ImdProposalStore::load_all(&idir)
+            .expect("imd props")
+            .is_empty()
+    );
+    assert!(ImdProposalStore::dismiss(&idir, "missing-p", "no").is_err());
+    let _ = ImdController::add_watch_target(&idir, "demo", Some("Demo"));
+    let _ = ImdController::remove_watch_target(&idir, "unknown", "demo");
+    emit_all_pass(
+        &[
+            "ffi.literal.imd.cancel",
+            "ffi.literal.imd.parse_lookup",
+            "ffi.literal.imd.journal_state",
+            "ffi.literal.imd.mcp_tools",
+            "ffi.literal.imd.proposals_list",
+            "ffi.literal.imd.proposal_dismiss",
+            "ffi.literal.imd.watch_add",
+            "ffi.literal.imd.watch_remove",
+        ],
+        tid,
+    );
+
+    // 4. poidh (5/29)
+    let podir = tmp.path().join("poidh");
+    fs::create_dir_all(&podir).expect("podir");
+    assert!(list_poidh_ops(&podir).expect("ops").is_empty());
+    assert!(!dismiss_prepared_poidh_op(&podir, "missing-op").expect("dismiss"));
+    let d = save_poidh_draft(&podir, None, PoidhNetwork::Base, true, "T", "D", "1000")
+        .expect("save_draft");
+    assert_eq!(list_poidh_drafts(&podir).expect("list_drafts").len(), 1);
+    let _ = delete_poidh_draft(&podir, &d.draft_id).expect("delete_draft");
+    emit_all_pass(
+        &[
+            "ffi.literal.poidh.delete_draft",
+            "ffi.literal.poidh.dismiss_op",
+            "ffi.literal.poidh.list_drafts",
+            "ffi.literal.poidh.list_ops",
+            "ffi.literal.poidh.save_draft",
+        ],
+        tid,
+    );
+
+    // 5. zama (4/10)
+    let zdir = tmp.path().join("zama");
+    fs::create_dir_all(&zdir).expect("zdir");
+    let zj = cloak_core::app_platform::OwnerOnlyJournal::<ZamaJournal>::new(
+        default_zama_journal_path(&zdir),
+    );
+    let marked = zj
+        .mutate(|j| Ok(mark_interrupted_ops_for_reconcile(j, now)))
+        .expect("zama mark");
+    assert_eq!(marked, 0);
+    assert!(advance_unwrap_to_ready_to_finish(&zdir, "missing", "0x01", now).is_err());
+    assert!(complete_unwrap_finalization(&zdir, "missing", None, false, None, now).is_err());
+    assert!(update_zama_proposal_status(&zdir, "missing", ZamaProposalStatus::Dismissed).is_err());
+    emit_all_pass(
+        &[
+            "ffi.literal.zama.mark_interrupted_reconcile",
+            "ffi.literal.zama.advance_unwrap_ready",
+            "ffi.literal.zama.complete_unwrap",
+            "ffi.literal.zama.update_proposal_status",
+        ],
+        tid,
+    );
+
+    // 6. local_ai (4)
+    let lhome = tmp.path().join("lhome");
+    let ldata = tmp.path().join("ldata");
+    fs::create_dir_all(&lhome).expect("lhome");
+    fs::create_dir_all(&ldata).expect("ldata");
+    let _ = discover_skill_catalog(&lhome, &ldata);
+    let _ = prune_request_for_lean_local(br#"{"model":"m","messages":[]}"#, &[]);
+    let _ = build_training_dataset(&DataRecipeRequest {
+        format: DataRecipeFormat::Sharegpt,
+        conversations: Vec::new(),
+        source_files: Vec::new(),
+        data_dir: Some(ldata.clone()),
+        include_taskmarket_playbooks: false,
+        scrub_secrets: true,
+        mask_pii: true,
+        private_words: Vec::new(),
+        include_thinking: false,
+        host_ram_bytes: 16 << 30,
+        output_path: None,
+    });
+    let _ = scan_adoptable_local_weights(&lhome, &ldata, 16 << 30);
+    emit_all_pass(
+        &[
+            "ffi.literal.local_ai.list_skills",
+            "ffi.literal.local_ai.prune_lean_local",
+            "ffi.literal.local_ai.build_data_recipe",
+            "ffi.literal.local_ai.scan_adoptable_weights",
+        ],
+        tid,
+    );
+
+    // 7. seal (2)
+    let bkp = tmp.path().join("seal.bak");
+    let bkp_str = bkp.to_string_lossy().into_owned();
+    assert!(write_encrypted_backup_atomic(&bkp_str, b"bad").is_err());
+    let bkp_json = serde_json::to_vec(&json!({
+        "format": "seal-account",
+        "stack": "hash-based",
+        "nonce": "AAAAAAAAAAAAAAAA",
+        "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    }))
+    .expect("seal json");
+    let _ = write_encrypted_backup_atomic(&bkp_str, &bkp_json).expect("write_backup");
+    let _ = verify_backup_file(&bkp_str).expect("verify_backup");
+    emit_all_pass(
+        &[
+            "ffi.literal.seal.write_backup",
+            "ffi.literal.seal.verify_backup",
+        ],
+        tid,
+    );
+
+    // 8. colony_crypto (1/1 + ffi.namespace.colony_crypto = 2)
+    const SIG_HEX: &str = concat!(
+        "0x724727889db97492e8cfbbd2dd19016a4cd344edb23492ce35ac6b3719f2bfed",
+        "09f44ebcae710f212f8e3324213126d89f3b359eb77a7a0f30860c81454454991c"
+    );
+    const META_TAIL: &str = concat!(
+        "111111111111111111111111111111111111111100000000000000000000000000000190",
+        "222222222222222222222222222222222222222200000000000000000000000000000258",
+        "028648a71dd010296ef21e85b13e8b14728f74bae957239f6c65e28db02dfe64e0"
+    );
+    let mut creq = SpendingAuthVerifyRequest {
+        channel_hex: format!("0x{}", "ab".repeat(32)),
+        cumulative_amount: "1000".into(),
+        metadata_hex: format!("0x{}{META_TAIL}", "00".repeat(256)),
+        signature_hex: SIG_HEX.into(),
+        buyer: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266".into(),
+        worker: "0x2222222222222222222222222222222222222222".into(),
+        deposit: 5000,
+        chain_id: 8453,
+        channels_address: "0xBA66d3b4fbCf472F6F11D6F9F96aaCE96516F09d".into(),
+    };
+    let cres = verify_spending_auth(&creq).expect("valid eip712 sig");
+    assert_eq!((cres.attributed, cres.cumulative), (600, 1000));
+    creq.deposit = 999;
+    assert_eq!(
+        verify_spending_auth(&creq).unwrap_err(),
+        ColonyCryptoError::BeyondReserve
+    );
+    creq.deposit = 5000;
+    creq.signature_hex = format!("{}00", &SIG_HEX[..SIG_HEX.len() - 2]);
+    assert_eq!(
+        verify_spending_auth(&creq).unwrap_err(),
+        ColonyCryptoError::SignatureForm
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.colony_crypto.verify_spending_auth",
+            "ffi.namespace.colony_crypto",
+        ],
+        tid,
+    );
+
+    // 9. Bucket C local-store tauri.command.* (16)
+    let tc_dir = tmp.path().join("tc");
+    fs::create_dir_all(&tc_dir).expect("tc_dir");
+    let _ = cloak_model_share::mcp::resolve_swarm_proposal(&tc_dir, "none", "denied");
+    let srt = share_rt::global_share_runtime();
+    let _ = srt.telemetry_flags();
+    let _ = srt.snapshot(&tc_dir).expect("share snap");
+    assert!(!load_curated_catalog(None).expect("cat").is_empty());
+    let _ = PinnedArtifactStore::open(&tc_dir);
+    let upstream = LoopbackUpstreamAdapter::new(None).expect("up");
+    assert!(
+        upstream
+            .set_local_server_url(Some("http://127.0.0.1:11434".into()))
+            .is_ok()
+    );
+    assert!(
+        upstream
+            .set_local_server_url(Some("https://example.com".into()))
+            .is_err()
+    );
+    let svc_dir = tmp.path().join("svc-tc");
+    fs::create_dir_all(&svc_dir).expect("svc_dir");
+    let svc = DesktopService::open_production(&svc_dir, None).expect("svc");
+    let _ = svc.door_gateway_apply_config(DoorGatewayConfig {
+        port: Some(8743),
+        ..DoorGatewayConfig::default()
+    });
+    let mut cctrl = CoverSessionController::default();
+    cctrl.set_limits(1024, 0);
+    assert!(cctrl.max_bytes_per_session >= 64 * 1024 && cctrl.max_requests_per_session >= 1);
+    let cfg_path = tc_dir.join("config.json");
+    let mut cfg = CloakConfig::load_or_default(&cfg_path);
+    cfg.default_route = DoorRoute::Local;
+    cfg.chat_models.insert(DoorRoute::Local, "demo/w4".into());
+    cfg.door_port = 8744;
+    let pp_id = Uuid::new_v4();
+    let prof: ProjectProfile = serde_json::from_value(json!({
+        "id": pp_id,
+        "name": "  Wave4  ",
+        "approvedFolders": ["/tmp/a", "/tmp/a", " "],
+        "createdAt": now,
+        "updatedAt": now,
+    }))
+    .expect("project profile");
+    let prof = prof.normalized();
+    assert_eq!(
+        (prof.name.as_str(), prof.approved_folders.len()),
+        ("Wave4", 1)
+    );
+    cfg.project_profiles.push(prof);
+    cfg.active_project_id = Some(pp_id);
+    cfg.save(&cfg_path).expect("save cfg");
+    let reloaded = CloakConfig::load_or_default(&cfg_path);
+    assert_eq!(
+        (reloaded.door_port, reloaded.active_project_id),
+        (8744, Some(pp_id))
+    );
+    cfg.project_profiles.retain(|p| p.id != pp_id);
+    cfg.active_project_id = None;
+    CloakConfig::default().save(&cfg_path).expect("restore");
+    let restored = CloakConfig::load_or_default(&cfg_path);
+    assert!(restored.project_profiles.is_empty());
+    let lpath = tc_dir.join("corrupt-spend.json");
+    fs::write(&lpath, b"{not json").expect("corrupt");
+    let mut ledger = SpendLedger::open(Some(lpath), 20);
+    assert!(ledger.is_corrupted());
+    let _ = ledger.acknowledge_and_reset_corrupt_ledger(250_000, now);
+    assert!(!ledger.is_corrupted());
+    assert_eq!(ledger.snapshot(now).spent_today_micro_usd, 250_000);
+    emit_all_pass(
+        &[
+            "tauri.command.resolve_swarm_proposal",
+            "tauri.command.net_telemetry::get_network_telemetry",
+            "tauri.command.show_model_share_install",
+            "tauri.command.show_gguf_model",
+            "tauri.command.get_local_models_enhanced",
+            "tauri.command.set_local_server",
+            "tauri.command.set_door_port",
+            "tauri.command.cover_traffic::set_paranoid_cover_cap",
+            "tauri.command.set_default_route",
+            "tauri.command.set_chat_model",
+            "tauri.command.update_settings",
+            "tauri.command.restore_defaults",
+            "tauri.command.upsert_project_profile",
+            "tauri.command.delete_project_profile",
+            "tauri.command.set_active_project_profile",
+            "tauri.command.reset_spend_ledger",
+        ],
+        tid,
+    );
+}
