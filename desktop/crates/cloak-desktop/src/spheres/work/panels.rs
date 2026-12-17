@@ -1,6 +1,7 @@
 //! Domain-specific detail panels plugged into `WorkWorkbenchShell` for all 12 Local Work tabs,
 //! wired directly to `cloak_core` registries, posture checks, and side-effect-free disk reads.
 
+use super::darkbloom::is_apple_silicon_host;
 use super::pick;
 use super::schema::{
     ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, VisaDraft,
@@ -15,9 +16,9 @@ use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
     AlkahestStage, ArkhaiGpu, ArkhaiNetwork, ArkhaiProposalStatus, ArkhaiSnapshot,
-    DEFAULT_ARKHAI_REGISTRY_URL, arkhai_mcp_tool_definitions, check_bounty_compute_margin,
-    checked_escrow_total_cents, compiled_arkhai_contracts, evaluate_arkhai_network_posture,
-    format_usd_cents, verify_arkhai_contract,
+    DEFAULT_ARKHAI_REGISTRY_URL, DealTerms, arkhai_mcp_tool_definitions,
+    check_bounty_compute_margin, checked_escrow_total_cents, compiled_arkhai_contracts,
+    evaluate_arkhai_network_posture, format_usd_cents, verify_arkhai_contract,
 };
 use cloak_core::imd::models::ImdRoute;
 use cloak_core::notebooks::{
@@ -33,7 +34,8 @@ use cloak_core::visa::Command;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_strip, col,
     end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
-    notice_banner, quiet_value, row_sub, row_wrap, section_header, toggle_btn, wrap_bar,
+    notice_banner, quiet_value, row_sub, row_wrap, section_header, section_sub, v_btn, v_ghost,
+    v_primary, v_row_btn, v_toggle, wrap_bar,
 };
 use gpui_kit::component::{
     h_flex,
@@ -42,45 +44,38 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-const LOCAL_META: &[&str] = &[
-    concat!(
-        "malibu|Malibu · 3-OS Incognito Client & Apple Silicon MLX Host|",
-        "Client routes through Privacy Shield on 3 OSes; local MLX host is Apple Silicon only.|",
-        "Malibu Local Status Not Loaded|",
-        "Inspect read-only Malibu disclosures, egress posture, and local host state (zero writes).|",
-        "Malibu local inspection failed"
-    ),
-    concat!(
-        "poidh|POIDH v3 · Chain Pins, Local Cache, Proof Preflight & Tor Step-1|",
-        "Zero disk writes on read; Step-1 shield routes over Tor with zero clearnet fallback.|",
-        "POIDH Local State Not Loaded|",
-        "Inspect pinned v3 contracts (Ethereum, Base, Arbitrum), local ops, drafts, and IPFS pinning.|",
-        "POIDH local state error"
-    ),
-    concat!(
-        "arkhai|Arkhai SCM · Alkahest Escrow, Live Orderbook & Agent Proposals||",
-        "Load Live ArkhaiSnapshot||Arkhai SCM snapshot could not be loaded"
-    ),
-    "bio|||Bio & marimo Local Workspace Not Loaded||Bio & Molecule local state error",
-    concat!(
-        "pearl|Pearl · Durable UTC Spend Ledger, Residency & Detected Coding Agents|",
-        "Persisted in pearl_state.json; clearing displayed receipts never resets today's durable UTC spend.|",
-        "Pearl Local State Not Loaded|",
-        "Read durable UTC spend, residency, cached catalog, and installed coding tools (zero writes).|",
-        "Pearl state could not be read"
-    ),
-    concat!(
-        "imd|IMD Phase 2C+2D · Offline Cache, Quarantine & Permit2 Checkout|",
-        "Zero disk writes on read; offline snapshots stay inspectable in Local only and Offline Session.|",
-        "IMD Local Cache Not Loaded|",
-        "Inspect watchlist, offline cached pages, quarantine folder, proposals, and Permit2 journal.|",
-        "IMD local state error"
-    ),
-];
+fn snapshot_prompt<T>(
+    top: Div,
+    state: &LiveLoadState<T>,
+    (slug, error_title): (&str, &'static str),
+    (title, detail): (&'static str, impl Into<SharedString>),
+    (notice, first): (Option<Div>, Option<AnyElement>),
+    load: fn(&mut WorkWorkbenchView, &mut Cx),
+    cx: &mut Cx,
+) -> Div {
+    if let LiveLoadState::Error { reason } = state {
+        let error = banner(NoticeTone::ErrorRed, error_title, reason.clone(), cx);
+        return top.child(error).child(v_ghost(
+            format!("{slug}-retry-btn"),
+            "Retry Load",
+            load,
+            cx,
+        ));
+    }
+    let id = format!("{slug}-load-btn");
+    let action = (id, "Load Snapshot", Btn::Primary, false);
+    let row = v_row_btn(title, detail, action, load, cx);
+    top.children(notice).child(grouped_rows(
+        format!("{slug}-not-loaded"),
+        first.into_iter().chain([row]),
+        cx,
+    ))
+}
 
-fn meta6(ix: usize) -> [&'static str; 6] {
-    let mut p = LOCAL_META[ix].split('|');
-    std::array::from_fn(|_| p.next().unwrap_or(""))
+fn refresh_bar(id: &'static str, load: fn(&mut WorkWorkbenchView, &mut Cx), cx: &mut Cx) -> Div {
+    wrap_bar()
+        .gap_1p5()
+        .child(v_ghost(id, "Refresh Local", load, cx))
 }
 
 fn load_badge<T>(st: &LiveLoadState<T>, is_empty: fn(&T) -> bool) -> &'static str {
@@ -98,67 +93,17 @@ fn preflight_banner(note: Option<&(bool, String)>, cx: &App) -> Option<Div> {
     Some(notice_banner(t, m.clone(), None, cx))
 }
 
-fn stage_row(
-    id: String,
-    t: String,
-    s: String,
-    lk: bool,
-    p: ArkhaiDealStageParams,
-    cx: &mut Cx,
-) -> AnyElement {
-    let cb = cx.listener(move |this, _, _, cx| this.stage_arkhai_deal(p.clone(), cx));
-    action_row(t, s, (id, "Stage Deal", Btn::Ghost, lk), cb, cx)
+fn gpu_title(reference: &str, count: u32, gpu: ArkhaiGpu) -> String {
+    format!("{reference} · {count} × {}", gpu.as_str())
+}
+
+fn deal_title(terms: &DealTerms) -> String {
+    let title = gpu_title(&terms.reference, terms.gpu_count, terms.gpu);
+    format!("{title} ({} h)", terms.hours)
 }
 
 impl WorkWorkbenchView {
-    fn p_b(
-        &self,
-        id: &str,
-        l: &str,
-        st: Btn,
-        dis: bool,
-        f: fn(&mut Self, &mut Cx),
-        cx: &mut Cx,
-    ) -> AnyElement {
-        let cb = cx.listener(move |this, _, _, cx| f(this, cx));
-        btn(id.to_owned(), l, st, dis, cb).into_any_element()
-    }
-    fn p_g(&self, id: &str, l: &str, f: fn(&mut Self, &mut Cx), cx: &mut Cx) -> AnyElement {
-        self.p_b(id, l, Btn::Ghost, false, f, cx)
-    }
-    fn p_p(
-        &self,
-        id: &str,
-        l: &str,
-        dis: bool,
-        f: fn(&mut Self, &mut Cx),
-        cx: &mut Cx,
-    ) -> AnyElement {
-        self.p_b(id, l, Btn::Primary, dis, f, cx)
-    }
-    fn p_tgl(
-        &self,
-        id: &'static str,
-        l: &'static str,
-        on: bool,
-        f: fn(&mut Self, &mut Cx),
-        cx: &mut Cx,
-    ) -> AnyElement {
-        let cb = cx.listener(move |this, _, _, cx| f(this, cx));
-        toggle_btn(id, l, on, cb).into_any_element()
-    }
-    fn p_row(
-        &self,
-        t: &str,
-        s: impl Into<SharedString>,
-        (id, l, st, dis): (&str, &str, Btn, bool),
-        f: fn(&mut Self, &mut Cx),
-        cx: &mut Cx,
-    ) -> AnyElement {
-        let cb = cx.listener(move |this, _, _, cx| f(this, cx));
-        action_row(t, s, (id.to_owned(), l, st, dis), cb, cx)
-    }
-    fn p_strip<V: Copy + PartialEq + 'static>(
+    fn panel_choices<V: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
         items: &[(V, &'static str)],
@@ -170,63 +115,18 @@ impl WorkWorkbenchView {
         let cb = move |v, _: &mut Window, cx: &mut App| _ = w.update(cx, |this, cx| f(this, v, cx));
         choice_strip(id, items, cur, cb)
     }
-    fn ant_prop(
+
+    fn antseed_proposal_row(
         &self,
-        (t, sub, id, l, act, pt): (
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-        ),
+        [title, detail, id, label, act, proposal]: [&'static str; 6],
         dis: bool,
         cx: &mut Cx,
     ) -> AnyElement {
         let cb = cx.listener(move |this, _, _, cx| {
             let ps = format!("Request owner approval via cloak_antseed_propose_action ({act}).");
-            this.stage_antseed_owner_proposal(act, pt, ps, cx);
+            this.stage_antseed_owner_proposal(act, proposal, ps, cx);
         });
-        action_row(t, sub, (id, l, Btn::Primary, dis), cb, cx)
-    }
-    fn local_top(&self, ix: usize, hs_override: Option<String>, cx: &App) -> Div {
-        let m = meta6(ix);
-        let sub = hs_override.unwrap_or_else(|| m[2].into());
-        col().child(section_header(
-            m[1],
-            (!sub.is_empty()).then(|| sub.into()),
-            cx,
-        ))
-    }
-    fn local_miss<T>(
-        &self,
-        (ix, top): (usize, Div),
-        state: &LiveLoadState<T>,
-        nl_override: Option<String>,
-        pre: Option<(Option<Div>, Vec<AnyElement>)>,
-        on_load: fn(&mut Self, &mut Cx),
-        cx: &mut Cx,
-    ) -> Div {
-        let m = meta6(ix);
-        let pfx = m[0];
-        if let LiveLoadState::Error { reason } = state {
-            let b = self.p_g(&format!("{pfx}-retry-btn"), "Retry Load", on_load, cx);
-            return top
-                .child(banner(NoticeTone::ErrorRed, m[5], reason.clone(), cx))
-                .child(b);
-        }
-        let (mut el, mut rows) = (top, Vec::new());
-        if let Some((bn, extra)) = pre {
-            if let Some(b) = bn {
-                el = el.child(b);
-            }
-            rows.extend(extra);
-        }
-        let sub = nl_override.unwrap_or_else(|| m[4].into());
-        let id = format!("{pfx}-load-btn");
-        let b = (id.as_str(), "Load Snapshot", Btn::Primary, false);
-        rows.push(self.p_row(m[3], sub, b, on_load, cx));
-        el.child(grouped_rows(format!("{pfx}-not-loaded"), rows, cx))
+        action_row(title, detail, (id, label, Btn::Primary, dis), cb, cx)
     }
 
     pub(crate) fn render_domain_panel(&self, s: &AppSession, cx: &mut Cx) -> AnyElement {
@@ -253,7 +153,7 @@ impl WorkWorkbenchView {
             .iter()
             .map(|&t| self.pending_reconcile_count(t, cx))
             .sum();
-        let mac_si = caps.os == "macos" && caps.arch == "aarch64";
+        let mac_si = is_apple_silicon_host(caps);
         let shared = WORK_TAB_SPECS
             .iter()
             .filter(|x| x.support == PlatformSupportKind::CrossPlatform)
@@ -315,26 +215,24 @@ impl WorkWorkbenchView {
         let hdr_t = "Quick Launch & Platform Capability Legend";
         col()
             .child(metrics_rows(m, cx))
-            .child(section_header(hdr_t, Some(hdr_s.into()), cx))
+            .child(section_sub(hdr_t, hdr_s, cx))
             .child(quick)
     }
 
     fn render_antseed_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
         let (nav, hro) = (self.antseed_nav(), self.read_only_antseed_health(s));
         let h = &hro.health;
-        let inst: Vec<String> = self
-            .host_readonly
-            .read(cx)
-            .host
+        let host = &self.host_readonly.read(cx).host;
+        let inst: Vec<_> = host
             .local_models
             .iter()
             .filter(|m| m.installed)
-            .map(|m| m.display_name.clone())
+            .map(|m| m.display_name.as_str())
             .collect();
         let reuse = if inst.is_empty() {
             "0 local models installed — open Local → Models to download reusable weights.".into()
         } else {
-            let nm = inst.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+            let nm = inst[..inst.len().min(2)].join(", ");
             let pl = human_plural(inst.len(), "local model", "local models");
             format!("{pl} ready for reuse: {nm}")
         };
@@ -365,7 +263,7 @@ impl WorkWorkbenchView {
             "Buyer: {} · Seller: {} · Colony: {} · Yield: {}",
             h.buyer_state, h.seller_state, h.colony_phase, h.serving_yield_state
         );
-        let (wt, dis) = (cx.weak_entity(), !self.is_network_allowed(s) || s.locked);
+        let dis = !self.is_network_allowed(s) || s.locked;
         let open_local = |t: &'static str, cx: &mut Cx| {
             let cb = cx.listener(|this, _, w, cx| this.open_local_models_from_antseed(w, cx));
             let b = (
@@ -380,14 +278,14 @@ impl WorkWorkbenchView {
             AntseedSubTab::Colony => {
                 let c_lbl = pick(h.native_colony_ready, "Colony ready", "Idle");
                 let pd = "Starting paid Colony serving requires owner approval.";
-                let pr = (
+                let pr = [
                     "Colony Worker Lifecycle",
                     pd,
                     "antseed-propose-colony",
                     "Propose Colony Start…",
                     "colony_start_paid",
                     "Start Antseed Colony Serving",
-                );
+                ];
                 let r0 = kv_sub(
                     "Applied Service Mode",
                     "Changes only via owner approval.",
@@ -398,7 +296,7 @@ impl WorkWorkbenchView {
                 let r2 = open_local("Downloaded-Model Reuse (Local → Models)", cx);
                 grouped_rows(
                     "antseed-colony-group",
-                    [r0, r1, r2, self.ant_prop(pr, dis, cx)],
+                    [r0, r1, r2, self.antseed_proposal_row(pr, dis, cx)],
                     cx,
                 )
                 .into_any_element()
@@ -414,14 +312,14 @@ impl WorkWorkbenchView {
             ),
             AntseedSubTab::Serve => {
                 let pd = "Requires explicit owner approval via cloak_antseed_propose_action.";
-                let pr = (
+                let pr = [
                     "P2P Seller Registration",
                     pd,
                     "antseed-propose-seller",
                     "Propose Seller Start…",
                     "seller_start",
                     "Start Antseed P2P Seller",
-                );
+                ];
                 let r0 = kv_sub(
                     "Actual Seller & Yield State",
                     run_s.clone(),
@@ -431,7 +329,7 @@ impl WorkWorkbenchView {
                 let r1 = open_local("Manage Local Weights (Local → Models)", cx);
                 grouped_rows(
                     "antseed-serve-group",
-                    [r0, r1, self.ant_prop(pr, dis, cx)],
+                    [r0, r1, self.antseed_proposal_row(pr, dis, cx)],
                     cx,
                 )
                 .into_any_element()
@@ -440,27 +338,32 @@ impl WorkWorkbenchView {
                 let sub =
                     "Balances stay isolated from Plane-A reads; staking requires confirmation.";
                 let pd = "Stages ApprovalBindingV3 confirmation via cloak_antseed_propose_action.";
-                let pr = (
+                let pr = [
                     "Stake ANTS (Owner Approval)",
                     pd,
                     "antseed-propose-stake",
                     "Propose ANTS Stake…",
                     "stake",
                     "Stake ANTS on Base",
-                );
+                ];
                 let r0 = kv_sub(
                     "ANTS Staking & Rewards",
                     sub,
                     format!("{} pending", hro.pending_proposals),
                     cx,
                 );
-                grouped_rows("antseed-ants-group", [r0, self.ant_prop(pr, dis, cx)], cx)
-                    .into_any_element()
+                grouped_rows(
+                    "antseed-ants-group",
+                    [r0, self.antseed_proposal_row(pr, dis, cx)],
+                    cx,
+                )
+                .into_any_element()
             }
         };
         let rt = ANTSEED_MCP_READ_TOOLS.join(", ");
         let pt = ANTSEED_MCP_PROPOSE_TOOLS.join(", ");
         let hdr_s = format!("Read: {rt} · Approval: {pt} · Applied: {applied}");
+        let wt = cx.weak_entity();
         let on_tab = move |tab, w: &mut Window, cx: &mut App| {
             _ = wt.update(cx, |this, cx| this.set_antseed_sub_tab(tab, w, cx))
         };
@@ -474,7 +377,7 @@ impl WorkWorkbenchView {
         let il = pick(h.tool_installed, "Installed", "Not installed");
         let hr = [("Plane-A Operational Health (Read-Only)", run_s, il)];
         col()
-            .child(section_header(ht, Some(hdr_s.into()), cx))
+            .child(section_sub(ht, hdr_s, cx))
             .when_some(hro.error, |el, e| {
                 el.child(banner(NoticeTone::Neutral, "Antseed health readout", e, cx))
             })
@@ -563,8 +466,8 @@ impl WorkWorkbenchView {
             t.antseed_nav_mut().sort = v;
             cx.notify();
         };
-        let flt = self.p_strip("antseed-net-filter", fo, nav.free_only, set_f, cx);
-        let srt = self.p_strip(
+        let flt = self.panel_choices("antseed-net-filter", fo, nav.free_only, set_f, cx);
+        let srt = self.panel_choices(
             "antseed-net-sort",
             AntseedOfferSort::ITEMS,
             nav.sort,
@@ -618,14 +521,22 @@ impl WorkWorkbenchView {
             self.host_readonly.read(cx).host.door_port,
             self.service.platform_capabilities(),
         );
-        let mac_si = caps.os == "macos" && caps.arch == "aarch64";
-        let top = self.local_top(0, None, cx);
+        let mac_si = is_apple_silicon_host(caps);
+        let top = col().child(section_sub(
+            "Malibu · 3-OS Incognito Client & Apple Silicon MLX Host",
+            "Client routes through Privacy Shield on 3 OSes; local MLX host is Apple Silicon only.",
+            cx,
+        ));
         let Some(ro) = self.local.malibu.loaded() else {
-            return self.local_miss(
-                (0, top),
+            return snapshot_prompt(
+                top,
                 &self.local.malibu,
-                None,
-                None,
+                ("malibu", "Malibu local inspection failed"),
+                (
+                    "Malibu Local Status Not Loaded",
+                    "Inspect read-only Malibu disclosures, egress posture, and local host state (zero writes).",
+                ),
+                (None, None),
                 Self::load_malibu_state,
                 cx,
             );
@@ -666,7 +577,7 @@ impl WorkWorkbenchView {
         let ab = format!("{} {}", ro.app_attest_boundary, ro.credits_notice);
         let np = human_plural(ro.proposals.len(), "proposal", "proposals");
         let rb = ("malibu-refresh-local", "Refresh Local", Btn::Ghost, false);
-        let r0 = self.p_row(
+        let r0 = v_row_btn(
             "Cloak Incognito Client Route (3-OS)",
             route_s,
             rb,
@@ -732,7 +643,7 @@ impl WorkWorkbenchView {
         );
         let specs = format!("{} specs", TASKMARKET_NETWORKS.len());
         let r0 = kv_sub("Registered Mainnets (cloak-core)", net_sum, specs, cx);
-        let r1 = self.p_row(
+        let r1 = v_row_btn(
             "Highlighted Taskmarket Listings",
             hl_s,
             hl_b,
@@ -741,29 +652,28 @@ impl WorkWorkbenchView {
         );
         let mut rows = vec![r0, r1];
         for (ix, hl) in self.tm.highlighted_rows.iter().enumerate() {
-            let (h1, h2) = (hl.clone(), hl.clone());
             let val = hl.formatted_value().unwrap_or_else(|| "Open".into());
             let sub = format!("{val} · {}", end_truncate(&hl.subtitle, 56));
-            let on_i = cx.listener(move |t, _, w, cx| {
-                t.open_taskmarket_row(h1.clone(), TaskDetailIntent::Inspect, w, cx)
-            });
-            let mut acts = row_wrap().child(act_btn(
-                format!("tm-hl-select-{ix}"),
-                "Inspect",
-                Btn::Ghost,
-                on_i,
-            ));
-            if !hl.flagged_untrusted {
-                let on_c = cx.listener(move |t, _, w, cx| {
-                    t.open_taskmarket_row(h2.clone(), TaskDetailIntent::IsolatedChat, w, cx)
+            let open = |intent| {
+                let (id, label, style) = match intent {
+                    TaskDetailIntent::Inspect => {
+                        (format!("tm-hl-select-{ix}"), "Inspect", Btn::Ghost)
+                    }
+                    TaskDetailIntent::IsolatedChat => {
+                        (format!("tm-hl-chat-{ix}"), "Isolated Chat", Btn::Primary)
+                    }
+                };
+                let row = hl.clone();
+                let cb = cx.listener(move |view, _, w, cx| {
+                    view.open_taskmarket_row(row.clone(), intent, w, cx)
                 });
-                acts = acts.child(act_btn(
-                    format!("tm-hl-chat-{ix}"),
-                    "Isolated Chat",
-                    Btn::Primary,
-                    on_c,
-                ));
-            }
+                act_btn(id, label, style, cb)
+            };
+            let acts = row_wrap()
+                .child(open(TaskDetailIntent::Inspect))
+                .when(!hl.flagged_untrusted, |bar| {
+                    bar.child(open(TaskDetailIntent::IsolatedChat))
+                });
             rows.push(row_sub(end_truncate(&hl.title, 48), sub, acts, cx));
         }
         let d_dis = sel.as_ref().is_none_or(|r| r.flagged_untrusted);
@@ -792,7 +702,7 @@ impl WorkWorkbenchView {
             d_cb,
             cx,
         ));
-        rows.push(self.p_row(
+        rows.push(v_row_btn(
             "Holdout, De-Abstraction & Reconcile",
             rd,
             rec_b,
@@ -802,7 +712,7 @@ impl WorkWorkbenchView {
         let ht = "Taskmarket 10x · Highlighted Listings & Isolated Local Chat";
         let hs = "Paste taskmarket.dev/tasks/<id> or search above; isolated drafts exclude personal context.";
         col()
-            .child(section_header(ht, Some(hs.into()), cx))
+            .child(section_sub(ht, hs, cx))
             .when_some(self.tm.highlighted_partial_error.clone(), |el, w| {
                 el.child(notice_banner(NoticeTone::SecurityOrange, w, None, cx))
             })
@@ -825,25 +735,31 @@ impl WorkWorkbenchView {
 
     fn render_poidh_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
         let tor = self.live_tor_proxy_uri(s.tor_available);
-        let eg = evaluate_poidh_egress(
-            s.security_profile,
-            s.offline_session_enforced,
-            self.local.poidh_via_tor,
-            tor.as_deref(),
-        );
-        let s1 = evaluate_poidh_egress(
-            s.security_profile,
-            s.offline_session_enforced,
-            true,
-            tor.as_deref(),
-        );
-        let top = self.local_top(1, None, cx);
+        let egress = |via_tor| {
+            evaluate_poidh_egress(
+                s.security_profile,
+                s.offline_session_enforced,
+                via_tor,
+                tor.as_deref(),
+            )
+        };
+        let eg = egress(self.local.poidh_via_tor);
+        let s1 = egress(true);
+        let top = col().child(section_sub(
+            "POIDH v3 · Chain Pins, Local Cache, Proof Preflight & Tor Step-1",
+            "Zero disk writes on read; Step-1 shield routes over Tor with zero clearnet fallback.",
+            cx,
+        ));
         let Some(ro) = self.local.poidh.loaded() else {
-            return self.local_miss(
-                (1, top),
+            return snapshot_prompt(
+                top,
                 &self.local.poidh,
-                None,
-                None,
+                ("poidh", "POIDH local state error"),
+                (
+                    "POIDH Local State Not Loaded",
+                    "Inspect pinned v3 contracts (Ethereum, Base, Arbitrum), local ops, drafts, and IPFS pinning.",
+                ),
+                (None, None),
                 Self::load_poidh_state,
                 cx,
             );
@@ -873,23 +789,22 @@ impl WorkWorkbenchView {
             t.invalidate_in_flight();
             cx.notify();
         };
-        let bar = wrap_bar()
-            .gap_1p5()
-            .child(self.p_g(
-                "poidh-refresh-local",
-                "Refresh Local",
-                Self::load_poidh_state,
-                cx,
-            ))
-            .child(self.p_tgl(
+        let bar = refresh_bar("poidh-refresh-local", Self::load_poidh_state, cx)
+            .child(v_toggle(
                 "poidh-tor-toggle",
                 tor_l,
                 self.local.poidh_via_tor,
                 on_tor,
                 cx,
             ))
-            .child(self.p_p("poidh-fetch-feed", fl, f_dis, Self::fetch_poidh_feed, cx))
-            .child(self.p_g(
+            .child(v_primary(
+                "poidh-fetch-feed",
+                fl,
+                f_dis,
+                Self::fetch_poidh_feed,
+                cx,
+            ))
+            .child(v_ghost(
                 "poidh-preflight-check",
                 "Validate Link / Proof URL",
                 Self::check_poidh_input,
@@ -945,10 +860,7 @@ impl WorkWorkbenchView {
         ];
         top.child(metrics_rows(m, cx))
             .child(bar)
-            .when_some(
-                preflight_banner(self.local.poidh_note.as_ref(), cx),
-                |el, b| el.child(b),
-            )
+            .children(preflight_banner(self.local.poidh_note.as_ref(), cx))
             .child(kv_group("poidh-group", kvs, cx))
     }
 
@@ -961,7 +873,11 @@ impl WorkWorkbenchView {
         let hs = format!(
             "{DEFAULT_ARKHAI_REGISTRY_URL} · Read-only snapshots separated from owner-gated lock/reclaim."
         );
-        let top = self.local_top(2, Some(hs), cx);
+        let top = col().child(section_sub(
+            "Arkhai SCM · Alkahest Escrow, Live Orderbook & Agent Proposals",
+            hs,
+            cx,
+        ));
         let Some(snap) = self.arkhai.snapshot.loaded() else {
             let bn = banner(
                 NoticeTone::Neutral,
@@ -979,11 +895,12 @@ impl WorkWorkbenchView {
                 "{} pinned contracts compiled in cloak-core; journal not read yet.",
                 compiled_arkhai_contracts().len()
             );
-            return self.local_miss(
-                (2, top),
+            return snapshot_prompt(
+                top,
                 &self.arkhai.snapshot,
-                Some(nl),
-                Some((Some(bn), vec![kv])),
+                ("arkhai", "Arkhai SCM snapshot could not be loaded"),
+                ("Load Live ArkhaiSnapshot", nl),
+                (Some(bn), Some(kv)),
                 Self::load_arkhai_snapshot,
                 cx,
             );
@@ -1002,21 +919,21 @@ impl WorkWorkbenchView {
         let modes = &[(false, "Sim"), (true, "Live")];
         let bar = wrap_bar()
             .gap_1p5()
-            .child(self.p_strip(
+            .child(self.panel_choices(
                 "arkhai-subtab",
                 ArkhaiSubTab::ITEMS,
                 self.arkhai.sub_tab,
                 Self::set_arkhai_sub_tab,
                 cx,
             ))
-            .child(self.p_strip("arkhai-mode", modes, snap.config.live_mode, set_lm, cx))
-            .child(self.p_g(
+            .child(self.panel_choices("arkhai-mode", modes, snap.config.live_mode, set_lm, cx))
+            .child(v_ghost(
                 "arkhai-load-snapshot",
                 "Refresh",
                 Self::load_arkhai_snapshot,
                 cx,
             ))
-            .child(self.p_b(
+            .child(v_btn(
                 "arkhai-batch-reconcile",
                 "Reconcile",
                 Btn::Ghost,
@@ -1061,7 +978,7 @@ impl WorkWorkbenchView {
             "{} · Next: {}",
             snap.action_graph.headline, snap.action_graph.next_step
         );
-        let n_strip = self.p_strip("arkhai-net", &nets, snap.config.network, set_net, cx);
+        let n_strip = self.panel_choices("arkhai-net", &nets, snap.config.network, set_net, cx);
         top.child(bar)
             .child(body)
             .child(metrics_rows(m, cx))
@@ -1116,7 +1033,7 @@ impl WorkWorkbenchView {
                 cb,
             ));
         }
-        book_acts = book_acts.child(self.p_p(
+        book_acts = book_acts.child(v_primary(
             "arkhai-fetch-listings",
             fl,
             f_dis,
@@ -1124,10 +1041,15 @@ impl WorkWorkbenchView {
             cx,
         ));
         let mut rows = vec![row_sub("Live SCM Orderbook", book_s, book_acts, cx)];
+        let stage = |id: String, detail: String, params: ArkhaiDealStageParams, cx: &mut Cx| {
+            let title = gpu_title(&params.reference, params.gpu_count, params.gpu);
+            let action = (id, "Stage Deal", Btn::Ghost, s.locked);
+            let cb = cx.listener(move |view, _, _, cx| view.stage_arkhai_deal(params.clone(), cx));
+            action_row(title, detail, action, cb, cx)
+        };
         if let LiveLoadState::Loaded(book) = &self.arkhai.orderbook {
             for (ix, it) in book.listings.iter().take(6).enumerate() {
                 let hrs = self.arkhai.router_hours.max(1).min(it.max_hours.max(1));
-                let t = format!("{} · {} × {}", it.reference, it.gpu_count, it.gpu.as_str());
                 let (hv, fv) = (
                     format_usd_cents(it.hourly_vm_cents),
                     format_usd_cents(it.fees_cents),
@@ -1142,14 +1064,7 @@ impl WorkWorkbenchView {
                     hourly_vm_cents: it.hourly_vm_cents,
                     fees_cents: it.fees_cents,
                 };
-                rows.push(stage_row(
-                    format!("arkhai-stage-listing-{ix}"),
-                    t,
-                    sub,
-                    s.locked,
-                    p,
-                    cx,
-                ));
+                rows.push(stage(format!("arkhai-stage-listing-{ix}"), sub, p, cx));
             }
         }
         let vrams = &[(24u32, "24 GB"), (80, "80 GB"), (141, "141 GB")];
@@ -1166,22 +1081,22 @@ impl WorkWorkbenchView {
             t.run_arkhai_route_intent(cx);
         };
         let r_acts = row_wrap()
-            .child(self.p_strip("arkhai-vram", vrams, self.arkhai.router_vram_gb, set_v, cx))
-            .child(self.p_tgl(
+            .child(self.panel_choices("arkhai-vram", vrams, self.arkhai.router_vram_gb, set_v, cx))
+            .child(v_toggle(
                 "arkhai-router-private",
                 "Private Weights",
                 self.arkhai.router_private_weights,
                 tgl_pw,
                 cx,
             ))
-            .child(self.p_tgl(
+            .child(v_toggle(
                 "arkhai-router-dedicated",
                 "Dedicated VM",
                 self.arkhai.router_dedicated_vm,
                 tgl_vm,
                 cx,
             ))
-            .child(self.p_p(
+            .child(v_primary(
                 "arkhai-run-router",
                 "Route Intent",
                 false,
@@ -1255,16 +1170,8 @@ impl WorkWorkbenchView {
                     hourly_vm_cents: rate,
                     fees_cents: fees,
                 };
-                let ttl = format!("{} · {} × {}", q.reference, cnt, q.gpu.as_str());
                 let sub = end_truncate(&q.canonical_line, 72);
-                rows.push(stage_row(
-                    format!("arkhai-stage-quote-{ix}"),
-                    ttl,
-                    sub,
-                    s.locked,
-                    p,
-                    cx,
-                ));
+                rows.push(stage(format!("arkhai-stage-quote-{ix}"), sub, p, cx));
             }
         }
         for pin in &snap.contracts {
@@ -1292,14 +1199,14 @@ impl WorkWorkbenchView {
         s: &AppSession,
         cx: &mut Cx,
     ) -> AnyElement {
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut rows = Vec::new();
         if snap.deals.is_empty() {
             let d = "Stage a deal from Market, Sell, or an Agent proposal to inspect ERC-7730 lock/reclaim.";
             rows.push(kv_sub("No Arkhai Escrows Tracked", d, "0 deals", cx));
         }
         let now = chrono::Utc::now();
         for (ix, deal) in snap.deals.iter().enumerate() {
-            let in_fl = is_arkhai_deal_in_flight(deal);
+            let busy = s.locked || is_arkhai_deal_in_flight(deal);
             let unconf = deal.live_broadcast
                 && deal.broadcast_status.as_deref() != Some("confirmed")
                 && deal.escrow_uid.is_none();
@@ -1331,26 +1238,14 @@ impl WorkWorkbenchView {
                 );
             };
             if deal.stage == AlkahestStage::Demand {
-                push_b("lock", "Review & Lock", Btn::Primary, s.locked || in_fl, 0);
-                push_b(
-                    "dismiss",
-                    "Dismiss",
-                    Btn::Ghost,
-                    s.locked || in_fl || has_tx,
-                    1,
-                );
+                push_b("lock", "Review & Lock", Btn::Primary, busy, 0);
+                push_b("dismiss", "Dismiss", Btn::Ghost, busy || has_tx, 1);
             }
             if matches!(
                 deal.stage,
                 AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Disputed
             ) {
-                push_b(
-                    "hw",
-                    "Verify Hardware",
-                    Btn::Primary,
-                    s.locked || in_fl || unconf,
-                    2,
-                );
+                push_b("hw", "Verify Hardware", Btn::Primary, busy || unconf, 2);
             }
             if deal.stage == AlkahestStage::Fulfilled && !deal.live_broadcast {
                 push_b("settle", "Settle Sim", Btn::Primary, s.locked, 3);
@@ -1363,7 +1258,7 @@ impl WorkWorkbenchView {
                     "reclaim",
                     "Review & Reclaim",
                     Btn::Primary,
-                    s.locked || in_fl || rec_blk,
+                    busy || rec_blk,
                     4,
                 );
             }
@@ -1376,14 +1271,8 @@ impl WorkWorkbenchView {
                 "{st} · {amt} ({md}) · {} · deadline {dl}",
                 deal.network.label()
             );
-            let (rf, gc, gp, hr) = (
-                &deal.terms.reference,
-                deal.terms.gpu_count,
-                deal.terms.gpu.as_str(),
-                deal.terms.hours,
-            );
             rows.push(row_sub(
-                format!("{rf} · {gc} × {gp} ({hr} h)"),
+                deal_title(&deal.terms),
                 sub,
                 row_wrap().children(btns),
                 cx,
@@ -1395,7 +1284,7 @@ impl WorkWorkbenchView {
         if self.arkhai.confirming_clear_deals {
             let on_c = cx.listener(|t, _, _, cx| t.arm_clear_arkhai_deals(false, cx));
             let can = act_btn("arkhai-clear-deals-cancel", "Cancel", Btn::Ghost, on_c);
-            let ok = self.p_p(
+            let ok = v_primary(
                 "arkhai-clear-deals-confirm",
                 "Confirm Clear",
                 c_dis,
@@ -1432,21 +1321,20 @@ impl WorkWorkbenchView {
             .unwrap_or((0, "0x0".into()));
         let margin =
             check_bounty_compute_margin("task-margin", self.arkhai.sell_bounty_cents.max(100), tot);
-        let m_sub = match &margin {
-            Ok(m) => m.rationale.clone(),
-            Err(e) => e.to_string(),
-        };
-        let m_val = match &margin {
-            Ok(m) if m.within_safe_margin => format!("{}% OK", m.compute_share_pct),
-            Ok(m) => format!("{}% Over 60%", m.compute_share_pct),
-            Err(_) => "Invalid".into(),
+        let (m_sub, m_val) = match margin {
+            Ok(m) => {
+                let label = pick(m.within_safe_margin, "OK", "Over 60%");
+                (m.rationale, format!("{}% {label}", m.compute_share_pct))
+            }
+            Err(e) => (e.to_string(), "Invalid".into()),
         };
         let gpus = [
-            (ArkhaiGpu::A100, "A100"),
-            (ArkhaiGpu::H100, "H100"),
-            (ArkhaiGpu::H200, "H200"),
-            (ArkhaiGpu::B200, "B200"),
-        ];
+            ArkhaiGpu::A100,
+            ArkhaiGpu::H100,
+            ArkhaiGpu::H200,
+            ArkhaiGpu::B200,
+        ]
+        .map(|gpu| (gpu, gpu.as_str()));
         let set_g = |t: &mut Self, g, cx: &mut Cx| {
             t.arkhai.sell_gpu = g;
             cx.notify();
@@ -1460,8 +1348,8 @@ impl WorkWorkbenchView {
             cx.notify();
         };
         let o_acts = row_wrap()
-            .child(self.p_strip("arkhai-sell-gpu", &gpus, gpu, set_g, cx))
-            .child(self.p_strip(
+            .child(self.panel_choices("arkhai-sell-gpu", &gpus, gpu, set_g, cx))
+            .child(self.panel_choices(
                 "arkhai-sell-hrs",
                 &[(2u32, "2 h"), (4, "4 h"), (8, "8 h")],
                 hrs,
@@ -1470,7 +1358,7 @@ impl WorkWorkbenchView {
             ));
         let b_opts = &[(2_500u64, "$25"), (4_000, "$40"), (10_000, "$100")];
         let m_acts = row_wrap()
-            .child(self.p_strip(
+            .child(self.panel_choices(
                 "arkhai-bounty",
                 b_opts,
                 self.arkhai.sell_bounty_cents,
@@ -1535,7 +1423,6 @@ impl WorkWorkbenchView {
             rows.push(kv_sub("No Agent Deal Proposals", d, "0 proposals", cx));
         }
         for (ix, prop) in snap.proposals.iter().enumerate() {
-            let (pc, rid) = (prop.clone(), prop.proposal_id.clone());
             let mcp = pick(prop.is_remote, "Remote MCP", "Local MCP");
             let amt = format_usd_cents(prop.terms.total_cents);
             let (rat, dl) = (
@@ -1546,44 +1433,30 @@ impl WorkWorkbenchView {
                 "From {} ({mcp}) · {amt} · {rat} · deadline {dl}",
                 prop.caller_label
             );
-            let right = if prop.status == ArkhaiProposalStatus::PendingOwnerApproval {
-                let on_a = cx.listener(move |t, _, _, cx| t.open_arkhai_proposal_drawer(&pc, cx));
-                let on_r = cx.listener(move |t, _, _, cx| t.reject_arkhai_proposal(&rid, cx));
-                let b1 = btn(
-                    format!("arkhai-prop-review-{ix}"),
-                    "Review & Approve",
-                    Btn::Primary,
-                    s.locked,
-                    on_a,
-                );
-                let b2 = btn(
-                    format!("arkhai-prop-reject-{ix}"),
-                    "Reject",
-                    Btn::Ghost,
-                    s.locked,
-                    on_r,
-                );
-                btn_pair(b1, b2).into_any_element()
-            } else {
-                let st = match prop.status {
-                    ArkhaiProposalStatus::Approved => "Approved",
-                    ArkhaiProposalStatus::Rejected => "Rejected",
-                    ArkhaiProposalStatus::PendingOwnerApproval => "Pending",
-                };
-                quiet_value(st, cx).into_any_element()
+            let right = match prop.status {
+                ArkhaiProposalStatus::Approved => quiet_value("Approved", cx).into_any_element(),
+                ArkhaiProposalStatus::Rejected => quiet_value("Rejected", cx).into_any_element(),
+                ArkhaiProposalStatus::PendingOwnerApproval => {
+                    let (proposal, id) = (prop.clone(), prop.proposal_id.clone());
+                    let review = cx
+                        .listener(move |t, _, _, cx| t.open_arkhai_proposal_drawer(&proposal, cx));
+                    let reject = cx.listener(move |t, _, _, cx| t.reject_arkhai_proposal(&id, cx));
+                    let review_id = format!("arkhai-prop-review-{ix}");
+                    let reject_id = format!("arkhai-prop-reject-{ix}");
+                    btn_pair(
+                        btn(
+                            review_id,
+                            "Review & Approve",
+                            Btn::Primary,
+                            s.locked,
+                            review,
+                        ),
+                        btn(reject_id, "Reject", Btn::Ghost, s.locked, reject),
+                    )
+                    .into_any_element()
+                }
             };
-            let (rf, gc, gp, hr) = (
-                &prop.terms.reference,
-                prop.terms.gpu_count,
-                prop.terms.gpu.as_str(),
-                prop.terms.hours,
-            );
-            rows.push(row_sub(
-                format!("{rf} · {gc} × {gp} ({hr} h)"),
-                sub,
-                right,
-                cx,
-            ));
+            rows.push(row_sub(deal_title(&prop.terms), sub, right, cx));
         }
         grouped_rows("arkhai-agents-group", rows, cx).into_any_element()
     }
@@ -1614,11 +1487,12 @@ impl WorkWorkbenchView {
             let nl = format!(
                 "Inspect local notebooks, identities, ops, and {n} templates (zero writes)."
             );
-            return self.local_miss(
-                (3, top),
+            return snapshot_prompt(
+                top,
                 &self.local.bio,
-                Some(nl),
-                Some((None, vec![pre_kv])),
+                ("bio", "Bio & Molecule local state error"),
+                ("Bio & marimo Local Workspace Not Loaded", nl),
+                (None, Some(pre_kv)),
                 Self::load_bio_state,
                 cx,
             );
@@ -1643,7 +1517,7 @@ impl WorkWorkbenchView {
         let nb_s =
             format!("marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION}) · Hub: {hub}");
         let rb = ("bio-refresh-local", "Refresh Local", Btn::Ghost, false);
-        let r0 = self.p_row(
+        let r0 = v_row_btn(
             "Science Network Gate & Local Workspace",
             ws_s,
             rb,
@@ -1677,19 +1551,10 @@ impl WorkWorkbenchView {
             if let Some(kind) = NotebookTemplateKind::parse(&tpl.id) {
                 let on_p = cx.listener(move |t, _, _, cx| t.preview_bio_template(kind, cx));
                 let on_s = cx.listener(move |t, _, _, cx| t.stage_bio_template_notebook(kind, cx));
-                let b1 = act_btn(
-                    format!("bio-preview-tpl-{}", tpl.id),
-                    "Preview",
-                    Btn::Ghost,
-                    on_p,
-                );
-                let b2 = btn(
-                    format!("bio-stage-tpl-{}", tpl.id),
-                    "Stage Notebook",
-                    Btn::Primary,
-                    s.locked,
-                    on_s,
-                );
+                let preview = format!("bio-preview-tpl-{}", tpl.id);
+                let stage = format!("bio-stage-tpl-{}", tpl.id);
+                let b1 = act_btn(preview, "Preview", Btn::Ghost, on_p);
+                let b2 = btn(stage, "Stage Notebook", Btn::Primary, s.locked, on_s);
                 let sub = end_truncate(&tpl.subtitle, 80);
                 rows.push(row_sub(tpl.title.clone(), sub, btn_pair(b1, b2), cx));
             }
@@ -1698,13 +1563,21 @@ impl WorkWorkbenchView {
     }
 
     fn render_pearl_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let top = self.local_top(4, None, cx);
+        let top = col().child(section_sub(
+            "Pearl · Durable UTC Spend Ledger, Residency & Detected Coding Agents",
+            "Persisted in pearl_state.json; clearing displayed receipts never resets today's durable UTC spend.",
+            cx,
+        ));
         let Some(ro) = self.local.pearl.loaded() else {
-            return self.local_miss(
-                (4, top),
+            return snapshot_prompt(
+                top,
                 &self.local.pearl,
-                None,
-                None,
+                ("pearl", "Pearl state could not be read"),
+                (
+                    "Pearl Local State Not Loaded",
+                    "Read durable UTC spend, residency, cached catalog, and installed coding tools (zero writes).",
+                ),
+                (None, None),
                 Self::load_pearl_state,
                 cx,
             );
@@ -1725,41 +1598,29 @@ impl WorkWorkbenchView {
             .map_or(0, |c| c.models.len());
         let rcpts = ro.persisted.recent_receipts.len();
         let res_o = [
-            (PearlResidency::Global, PearlResidency::Global.label()),
-            (
-                PearlResidency::EnterpriseEu,
-                PearlResidency::EnterpriseEu.label(),
-            ),
-            (
-                PearlResidency::EnterpriseCustom,
-                PearlResidency::EnterpriseCustom.label(),
-            ),
-        ];
+            PearlResidency::Global,
+            PearlResidency::EnterpriseEu,
+            PearlResidency::EnterpriseCustom,
+        ]
+        .map(|res| (res, res.label()));
         let tor_l = pick(prof.via_tor, "Route: Tor", "Route: Direct HTTPS");
         let zp = "$0 Local Egress Preview";
-        let mut bar = wrap_bar()
-            .gap_1p5()
-            .child(self.p_g(
-                "pearl-refresh-local",
-                "Refresh Local",
-                Self::load_pearl_state,
-                cx,
-            ))
-            .child(self.p_strip(
+        let mut bar = refresh_bar("pearl-refresh-local", Self::load_pearl_state, cx)
+            .child(self.panel_choices(
                 "pearl-res",
                 &res_o,
                 prof.residency,
                 Self::set_pearl_residency,
                 cx,
             ))
-            .child(self.p_tgl(
+            .child(v_toggle(
                 "pearl-tor-toggle",
                 tor_l,
                 prof.via_tor,
                 Self::toggle_pearl_via_tor,
                 cx,
             ))
-            .child(self.p_p(
+            .child(v_primary(
                 "pearl-zero-egress-preview",
                 zp,
                 false,
@@ -1778,7 +1639,7 @@ impl WorkWorkbenchView {
             ));
         }
         let clr_l = "Clear UI Receipts (Keeps Spend)";
-        bar = bar.child(self.p_b(
+        bar = bar.child(v_btn(
             "pearl-clear-ui-receipts",
             clr_l,
             Btn::Ghost,
@@ -1786,20 +1647,13 @@ impl WorkWorkbenchView {
             Self::clear_pearl_ui_receipts,
             cx,
         ));
-        let agents: Vec<AnyElement> = PEARL_FLAGSHIP_AGENTS
-            .iter()
-            .map(
-                |&(id, lbl, det)| match ro.detected_tools.iter().find(|t| t.id == id) {
-                    Some(t) => kv_sub(
-                        lbl,
-                        format!("{det} · {}", t.path),
-                        pick(t.wired, "Wired", "Installed"),
-                        cx,
-                    ),
-                    None => kv_sub(lbl, det, "Not detected", cx),
-                },
-            )
-            .collect();
+        let agents = PEARL_FLAGSHIP_AGENTS.iter().map(|&(id, label, detail)| {
+            let Some(tool) = ro.detected_tools.iter().find(|t| t.id == id) else {
+                return kv_sub(label, detail, "Not detected", cx);
+            };
+            let status = pick(tool.wired, "Wired", "Installed");
+            kv_sub(label, format!("{detail} · {}", tool.path), status, cx)
+        });
         let tone = pick(
             ro.blocker_count == 0,
             NoticeTone::InfoBlue,
@@ -1819,15 +1673,13 @@ impl WorkWorkbenchView {
         let k_s = pick(ro.has_api_key, "API key stored", "No API key");
         let f_s = pick(ro.state_file_exists, "pearl_state.json", "Defaults only");
         let sp_v = format_usd_micros(ro.spend.effective_today_micro_usd);
+        let catalog = human_plural(models, "model", "models");
         let m = [
             ("UTC Daily Spend", sp_v, sp_s),
             (
                 "Displayed Receipts",
                 format!("{rcpts}"),
-                format!(
-                    "{k_s} · {f_s} · {}",
-                    human_plural(models, "model", "models")
-                ),
+                format!("{k_s} · {f_s} · {catalog}"),
             ),
             ("Residency", prof.residency.label().into(), ep),
         ];
@@ -1838,13 +1690,21 @@ impl WorkWorkbenchView {
     }
 
     fn render_imd_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let top = self.local_top(5, None, cx);
+        let top = col().child(section_sub(
+            "IMD Phase 2C+2D · Offline Cache, Quarantine & Permit2 Checkout",
+            "Zero disk writes on read; offline snapshots stay inspectable in Local only and Offline Session.",
+            cx,
+        ));
         let Some(ro) = self.local.imd.loaded() else {
-            return self.local_miss(
-                (5, top),
+            return snapshot_prompt(
+                top,
                 &self.local.imd,
-                None,
-                None,
+                ("imd", "IMD local state error"),
+                (
+                    "IMD Local Cache Not Loaded",
+                    "Inspect watchlist, offline cached pages, quarantine folder, proposals, and Permit2 journal.",
+                ),
+                (None, None),
                 Self::load_imd_state,
                 cx,
             );
@@ -1873,17 +1733,16 @@ impl WorkWorkbenchView {
             t.load_imd_state(cx);
         };
         let on_f = cx.listener(|t, _, _, cx| t.fetch_imd_public_route(ImdRoute::Workers, cx));
-        let bar = wrap_bar()
-            .gap_1p5()
-            .child(self.p_g(
-                "imd-refresh-local",
-                "Refresh Local",
-                Self::load_imd_state,
+        let bar = refresh_bar("imd-refresh-local", Self::load_imd_state, cx)
+            .child(v_toggle(
+                "imd-tor-toggle",
+                tor_l,
+                self.local.imd_via_tor,
+                on_tor,
                 cx,
             ))
-            .child(self.p_tgl("imd-tor-toggle", tor_l, self.local.imd_via_tor, on_tor, cx))
             .child(btn("imd-fetch-workers", fl, Btn::Primary, f_dis, on_f))
-            .child(self.p_g(
+            .child(v_ghost(
                 "imd-check-disclosure",
                 "Check Draft Disclosure",
                 Self::check_imd_draft_disclosure,
@@ -1937,10 +1796,7 @@ impl WorkWorkbenchView {
         ];
         top.child(metrics_rows(m, cx))
             .child(bar)
-            .when_some(
-                preflight_banner(self.local.imd_note.as_ref(), cx),
-                |el, b| el.child(b),
-            )
+            .children(preflight_banner(self.local.imd_note.as_ref(), cx))
             .child(kv_group("imd-group", kvs, cx))
     }
 

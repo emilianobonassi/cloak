@@ -16,10 +16,11 @@ use cloak_core::bridge::{
     RelayBasePermitPayload, RelayBridgeQuote, is_valid_relay_request_id,
 };
 use cloak_core::cloud_usage::{
-    ActivityRangeFilter, CloudUsageStatus, build_cloud_spend_analytics, format_cloud_activity_csv,
+    ActivityRangeFilter, CloudActivityEvent, CloudUsageStatus, build_cloud_spend_analytics,
+    format_cloud_activity_csv,
 };
 use cloak_core::credentials::{
-    EncryptedCredentialStore, VaultExportSummary, VaultImportSummary, WalletSigningKey as SecretBuf,
+    CredentialError, EncryptedCredentialStore, WalletSigningKey as SecretBuf,
 };
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::provider_registry::{
@@ -38,15 +39,20 @@ use cloak_ui_kit::{
     choice_strip, empty_group, end_truncate, format_usd_micros, grouped_rows, header_bar,
     human_plural, list_or_notice, metrics_rows, middle_truncate, padded_notice, pick, quiet_value,
     row_sub, row_wrap, scroll_pane, section_heading_xs, section_sub, selectable_mono,
-    settings_group, vlist_flex_frame, vlist_row,
+    settings_group, v_ghost, vlist_flex_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{ActiveTheme as _, chart::BarChart, h_flex, input::Input, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _,
+    chart::BarChart,
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::Duration;
 
 const RELAY_QUOTE_ENDPOINT: &str = "https://api.relay.link/quote/v2";
@@ -59,34 +65,28 @@ const MAX_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
 const PERMIT_MAX_FUTURE_VALID_AFTER_SECS: u64 = 300;
 const PERMIT_MAX_LIFETIME_SECS: u64 = 86_400;
 
+fn redacted_error(error: impl std::fmt::Display) -> String {
+    redact_diagnostic_text(&error.to_string())
+}
+
 macro_rules! read_bridge_body_bounded {
     ($resp:expr, $limit:expr) => {{
-        let mut _buf = Vec::new();
-        let mut _err: Option<String> = None;
-        if $resp.content_length().is_some_and(|n| n > ($limit as u64)) {
-            _err = Some("Bridge response exceeded 2 MiB safety limit.".to_owned());
-        } else {
-            loop {
-                match $resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if _buf.len().saturating_add(chunk.len()) > $limit {
-                            _err = Some("Bridge response exceeded 2 MiB safety limit.".to_owned());
-                            break;
-                        }
-                        _buf.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        _err = Some(redact_diagnostic_text(&e.to_string()));
-                        break;
-                    }
-                }
+        async {
+            let limit: usize = $limit;
+            let too_large = "Bridge response exceeded 2 MiB safety limit.";
+            if $resp.content_length().is_some_and(|n| n > limit as u64) {
+                return Err(too_large.to_owned());
             }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = $resp.chunk().await.map_err(redacted_error)? {
+                if bytes.len().saturating_add(chunk.len()) > limit {
+                    return Err(too_large.to_owned());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
         }
-        match _err {
-            Some(msg) => Err(msg),
-            None => Ok(_buf),
-        }
+        .await
     }};
 }
 
@@ -99,9 +99,7 @@ fn pinned_relay_currency(asset: BridgeAsset) -> &'static str {
 }
 
 fn is_zero_evm_address(addr: &str) -> bool {
-    addr.strip_prefix("0x")
-        .or_else(|| addr.strip_prefix("0X"))
-        .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b == b'0'))
+    addr.eq_ignore_ascii_case(ZERO_ADDRESS)
 }
 
 fn is_valid_bytes32_hex(value: &str) -> bool {
@@ -164,20 +162,14 @@ fn parse_relay_quote_v2(
         let sign = data
             .get("sign")
             .ok_or_else(|| "Relay Base permit quote missing EIP-712 sign payload.".to_owned())?;
-        let ptype = sign
-            .get("primaryType")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let ptype = ptr_str(sign, "/primaryType", "");
         if ptype != "ReceiveWithAuthorization" {
             return Err(format!("Unexpected Relay permit primaryType '{ptype}'."));
         }
         let domain = sign
             .get("domain")
             .ok_or_else(|| "Relay permit missing EIP-712 domain.".to_owned())?;
-        let verifying = domain
-            .get("verifyingContract")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let verifying = ptr_str(domain, "/verifyingContract", "");
         if domain.get("chainId").and_then(Value::as_u64) != Some(BridgeAsset::BaseUsdc.chain_id())
             || !verifying.eq_ignore_ascii_case(BASE_USDC_ADDRESS)
         {
@@ -186,8 +178,8 @@ fn parse_relay_quote_v2(
         let msg = sign
             .get("value")
             .ok_or_else(|| "Relay permit missing EIP-712 value.".to_owned())?;
-        let from = msg.get("from").and_then(Value::as_str).unwrap_or("");
-        let to = msg.get("to").and_then(Value::as_str).unwrap_or("");
+        let from = ptr_str(msg, "/from", "");
+        let to = ptr_str(msg, "/to", "");
         let value_str = msg
             .get("value")
             .and_then(Value::as_str)
@@ -195,7 +187,7 @@ fn parse_relay_quote_v2(
         let valid_after = json_u64(msg, "validAfter").unwrap_or(0);
         let valid_before = json_u64(msg, "validBefore")
             .ok_or_else(|| "Relay permit missing validBefore.".to_owned())?;
-        let nonce = msg.get("nonce").and_then(Value::as_str).unwrap_or("");
+        let nonce = ptr_str(msg, "/nonce", "");
         if !from.eq_ignore_ascii_case(expected_user) {
             return Err("Relay permit signer mismatch (from != origin wallet).".into());
         }
@@ -419,12 +411,7 @@ async fn fetch_live_bridge_quote(
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            format!(
-                "Relay.link unreachable: {}",
-                redact_diagnostic_text(&e.to_string())
-            )
-        })?;
+        .map_err(|e| format!("Relay.link unreachable: {}", redacted_error(e)))?;
     let status = resp.status().as_u16();
     let bytes = read_bridge_body_bounded!(resp, MAX_BRIDGE_HTTP_BYTES)?;
     let payload: Value = serde_json::from_slice(&bytes)
@@ -499,7 +486,7 @@ fn inspect_arc_bridge_journal_readonly(data_dir: &Path) -> (usize, Option<String
             0,
             Some(format!(
                 "arc-bridge-journal.json skipped: {}",
-                redact_diagnostic_text(&e.to_string())
+                redacted_error(e)
             )),
         ),
     }
@@ -548,13 +535,13 @@ fn validate_std_base64_len(raw: &str, exact: Option<usize>, min_len: usize) -> b
     }
 }
 
-fn inspect_cloakvault_file_structural(path: &Path) -> Result<(u32, u32), String> {
+fn inspect_cloakvault_file_structural(path: &Path) -> Result<(), String> {
     let bytes = read_bounded_regular_file_if_present(
         path,
         WalletRecoveryVault::MAX_VAULT_BYTES as u64,
         "cloakvault",
     )
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
+    .map_err(redacted_error)?
     .ok_or_else(|| "file disappeared during scan".to_owned())?;
     let env: VaultEnvelope =
         serde_json::from_slice(&bytes).map_err(|_| "invalid JSON envelope".to_owned())?;
@@ -576,7 +563,7 @@ fn inspect_cloakvault_file_structural(path: &Path) -> Result<(u32, u32), String>
     if !validate_std_base64_len(&env.ciphertext_base64, None, 28) {
         return Err("corrupt ciphertextBase64 (truncated nonce/tag)".into());
     }
-    Ok((env.version, env.rounds))
+    Ok(())
 }
 
 /// Strictly side-effect-free, symlink-safe disk inspection of `credentials.enc` and all
@@ -618,138 +605,97 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("archive.cloakvault")
-                .to_owned();
-            match std::fs::symlink_metadata(&path) {
+                .unwrap_or("archive.cloakvault");
+            let result = match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     symlink_refused += 1;
                     corrupt_details.push(format!("{name}: symlink refused"));
+                    continue;
                 }
-                Ok(meta) if !meta.file_type().is_file() => {
+                Ok(meta) if !meta.is_file() => Err("non-regular file".into()),
+                Ok(_) => inspect_cloakvault_file_structural(&path),
+                Err(e) => Err(redacted_error(e)),
+            };
+            match result {
+                Ok(()) => valid_envelopes += 1,
+                Err(reason) => {
                     corrupt_envelopes += 1;
-                    corrupt_details.push(format!("{name}: non-regular file"));
-                }
-                Ok(_) => match inspect_cloakvault_file_structural(&path) {
-                    Ok(_) => valid_envelopes += 1,
-                    Err(reason) => {
-                        corrupt_envelopes += 1;
-                        corrupt_details.push(format!("{name}: {reason}"));
-                    }
-                },
-                Err(err) => {
-                    corrupt_envelopes += 1;
-                    corrupt_details.push(format!(
-                        "{name}: {}",
-                        redact_diagnostic_text(&err.to_string())
-                    ));
+                    corrupt_details.push(format!("{name}: {reason}"));
                 }
             }
         }
     }
 
-    let cred_path = data_dir.join("credentials.enc");
-    let (keystore_status, keystore_corrupt, local_wallet_count, configured_key_count) =
-        match std::fs::symlink_metadata(&cred_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                "No credentials.enc on disk yet (create a wallet or save an API key first)".into(),
-                false,
-                0,
-                0,
-            ),
-            Err(e) => {
-                let msg = format!(
-                    "Keystore unreadable: {}",
-                    redact_diagnostic_text(&e.to_string())
-                );
-                corrupt_details.push(format!("credentials.enc: {msg}"));
-                (msg, true, 0, 0)
-            }
-            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-                symlink_refused += 1;
-                corrupt_details.push("credentials.enc: symlink or non-regular file refused".into());
-                (
-                    "Refused: credentials.enc is a symlink or non-regular file".into(),
-                    true,
-                    0,
-                    0,
-                )
-            }
-            Ok(_) => match EncryptedCredentialStore::read_sealed_if_present(&cred_path) {
-                Ok(None) => (
-                    "No credentials.enc on disk yet (create a wallet or save an API key first)"
-                        .into(),
-                    false,
-                    0,
-                    0,
-                ),
-                Err(e) => {
-                    let msg = format!(
-                        "Keystore rejected: {}",
-                        redact_diagnostic_text(&e.to_string())
-                    );
-                    corrupt_details.push(format!("credentials.enc: {msg}"));
-                    (msg, true, 0, 0)
-                }
-                Ok(Some(bytes)) => {
-                    let backing =
-                        SecretStore::envelope_backing(&bytes).map_or("Unknown", |b| b.label());
-                    match EncryptedCredentialStore::open_from_bytes(
-                        &cred_path,
-                        SecretStore::new(data_dir),
-                        &bytes,
-                    ) {
-                        Ok(store) => (
-                            format!("Readable ({backing})"),
-                            false,
-                            store.list_wallets().len(),
-                            store.configured_provider_ids().len(),
-                        ),
-                        Err(e) => {
-                            let msg = format!(
-                                "Keystore locked or corrupt: {}",
-                                redact_diagnostic_text(&e.to_string())
-                            );
-                            corrupt_details.push(format!("credentials.enc: {msg}"));
-                            (msg, true, 0, 0)
-                        }
-                    }
-                }
-            },
-        };
-
-    VaultDiskReport {
+    let mut report = VaultDiskReport {
         scanned_dir: data_dir.display().to_string(),
         valid_envelopes,
         corrupt_envelopes,
         symlink_refused,
-        keystore_status,
-        keystore_corrupt,
-        local_wallet_count,
-        configured_key_count,
+        keystore_status:
+            "No credentials.enc on disk yet (create a wallet or save an API key first)".into(),
+        keystore_corrupt: false,
+        local_wallet_count: 0,
+        configured_key_count: 0,
         corrupt_details,
+    };
+    if let Err(msg) = inspect_keystore(data_dir, &mut report) {
+        report
+            .corrupt_details
+            .push(format!("credentials.enc: {msg}"));
+        report.keystore_status = msg;
+        report.keystore_corrupt = true;
     }
+    report
 }
 
-fn export_cloakvault_to_path(
+fn inspect_keystore(data_dir: &Path, report: &mut VaultDiskReport) -> Result<(), String> {
+    let path = data_dir.join("credentials.enc");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Keystore unreadable: {}", redacted_error(e))),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            report.symlink_refused += 1;
+            report
+                .corrupt_details
+                .push("credentials.enc: symlink or non-regular file refused".into());
+            report.keystore_status =
+                "Refused: credentials.enc is a symlink or non-regular file".into();
+            report.keystore_corrupt = true;
+            return Ok(());
+        }
+        Ok(_) => {}
+    }
+    let Some(bytes) = EncryptedCredentialStore::read_sealed_if_present(&path)
+        .map_err(|e| format!("Keystore rejected: {}", redacted_error(e)))?
+    else {
+        return Ok(());
+    };
+    let backing = SecretStore::envelope_backing(&bytes).map_or("Unknown", |b| b.label());
+    let store =
+        EncryptedCredentialStore::open_from_bytes(&path, SecretStore::new(data_dir), &bytes)
+            .map_err(|e| format!("Keystore locked or corrupt: {}", redacted_error(e)))?;
+    report.keystore_status = format!("Readable ({backing})");
+    report.local_wallet_count = store.list_wallets().len();
+    report.configured_key_count = store.configured_provider_ids().len();
+    Ok(())
+}
+
+fn with_locked_credentials<T>(
     data_dir: &Path,
-    dest: &Path,
-    passphrase: &str,
-) -> Result<VaultExportSummary, String> {
-    reject_symlink_path(dest).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    action: impl FnOnce(&mut EncryptedCredentialStore) -> Result<T, CredentialError>,
+) -> Result<T, String> {
     let cred_path = data_dir.join("credentials.enc");
-    reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    reject_symlink_path(&cred_path).map_err(redacted_error)?;
     cloak_core::storage::with_file_lock(&cred_path, || {
-        let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))?;
-        store.export_cloakvault(passphrase, dest)
+        let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))?;
+        action(&mut store)
     })
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+    .map_err(redacted_error)
 }
 
-fn verify_cloakvault_file(source: &Path, passphrase: &str) -> Result<String, String> {
-    let bytes = EncryptedCredentialStore::read_cloakvault(source)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let payload = EncryptedCredentialStore::inspect_cloakvault_bytes(&bytes, passphrase)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+fn verify_cloakvault_bytes(bytes: &[u8], passphrase: &str) -> Result<String, String> {
+    let payload = EncryptedCredentialStore::inspect_cloakvault_bytes(bytes, passphrase)
+        .map_err(redacted_error)?;
     let wallets: Vec<String> = payload
         .entries
         .iter()
@@ -763,20 +709,8 @@ fn verify_cloakvault_file(source: &Path, passphrase: &str) -> Result<String, Str
     ))
 }
 
-fn import_cloakvault_from_path(
-    data_dir: &Path,
-    source: &Path,
-    passphrase: &str,
-) -> Result<VaultImportSummary, String> {
-    let bytes = EncryptedCredentialStore::read_cloakvault(source)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let cred_path = data_dir.join("credentials.enc");
-    reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    cloak_core::storage::with_file_lock(&cred_path, || {
-        let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))?;
-        store.import_cloakvault_bytes(&bytes, passphrase)
-    })
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+fn privacy_tag_label(meta: &PrivacyTagMeta) -> String {
+    format!("{} {}", tag_marker(meta.id), meta.label)
 }
 
 pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div {
@@ -788,7 +722,7 @@ pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div 
         .border_1()
         .border_color(rgb(tag_accent_hex(meta, dark)))
         .text_xs()
-        .child(format!("{} {}", tag_marker(meta.id), meta.label))
+        .child(privacy_tag_label(meta))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -798,7 +732,56 @@ enum VaultAction {
     Verify,
 }
 
+impl VaultAction {
+    fn needs_terms(self) -> bool {
+        self != Self::Verify
+    }
+}
+
+impl CloudUiState {
+    fn vault_inputs(&self) -> [Option<Entity<InputState>>; 2] {
+        [
+            self.vault_passphrase_input.clone(),
+            self.vault_confirm_input.clone(),
+        ]
+    }
+
+    fn begin_vault_operation(&mut self, note: String) -> u64 {
+        self.vault_op_gen = self.vault_op_gen.saturating_add(1);
+        self.vault_busy = true;
+        self.vault_status_note = Some(note);
+        self.vault_op_gen
+    }
+
+    fn bridge_stamp(&self, session: &ServiceSnapshot) -> CloudPostureStamp {
+        self.live_stamp(
+            session.policy_epoch,
+            session.service_generation,
+            session.security_profile,
+            session.offline_session_enforced,
+            session.tor_available,
+        )
+    }
+
+    fn cancel_bridge_quote(&mut self) {
+        self.bridge_quote_abort.abort_now();
+        self.bridge_quote_gen = self.bridge_quote_gen.saturating_add(1);
+        self.bridge_quote_busy = false;
+        self.bridge_status_note = None;
+    }
+
+    fn invalidate_bridge_quote(&mut self) {
+        self.cancel_bridge_quote();
+        self.bridge_live_quote = None;
+    }
+}
+
 impl WorkspaceWindow {
+    fn overview_ui_mut<'a>(&self, cx: &'a mut App) -> &'a mut CloudUiState {
+        cx.default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id)
+    }
+
     fn cloud_overview_session(&self, cx: &App) -> Option<ServiceSnapshot> {
         let session = self.session.read(cx);
         if session.locked || self.is_any_break_ui_active(cx) {
@@ -816,9 +799,7 @@ impl WorkspaceWindow {
         }
         let data_dir = self.service.data_dir();
         let gen_id = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
+            let st = self.overview_ui_mut(cx);
             st.bridge_journal_loaded = true;
             st.bridge_journal_gen = st.bridge_journal_gen.saturating_add(1);
             st.bridge_journal_gen
@@ -832,9 +813,7 @@ impl WorkspaceWindow {
                 if !this.service.snapshot().is_ok_and(|s| !s.locked) {
                     return;
                 }
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
+                let st = this.overview_ui_mut(cx);
                 if st.bridge_journal_gen != gen_id {
                     return;
                 }
@@ -855,26 +834,16 @@ impl WorkspaceWindow {
             return;
         }
         let (origin, dest, amount_preset, via_tor, live, op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
+            let st = self.overview_ui_mut(cx);
             if !st.terms_accepted
                 || st.bridge_origin == st.bridge_dest
                 || (st.token_tor && !sess.tor_available)
             {
                 return;
             }
-            let live = st.live_stamp(
-                sess.policy_epoch,
-                sess.service_generation,
-                sess.security_profile,
-                false,
-                sess.tor_available,
-            );
-            st.bridge_quote_abort.abort_now();
-            st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
+            let live = st.bridge_stamp(&sess);
+            st.invalidate_bridge_quote();
             st.bridge_quote_busy = true;
-            st.bridge_live_quote = None;
             st.bridge_status_note = Some(StampedNote {
                 text: format!(
                     "Fetching live Relay.link quote ({} {} -> {})…",
@@ -923,9 +892,7 @@ impl WorkspaceWindow {
             };
             let _ = weak.update(cx, |this, cx| {
                 let session = this.cloud_overview_session(cx);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
+                let st = this.overview_ui_mut(cx);
                 if st.bridge_quote_gen != op_gen {
                     return;
                 }
@@ -935,13 +902,7 @@ impl WorkspaceWindow {
                 let Some(s) = session else {
                     return cx.notify();
                 };
-                let now_live = st.live_stamp(
-                    s.policy_epoch,
-                    s.service_generation,
-                    s.security_profile,
-                    s.offline_session_enforced,
-                    s.tor_available,
-                );
+                let now_live = st.bridge_stamp(&s);
                 if now_live != live
                     || !st.terms_accepted
                     || st.token_tor != via_tor
@@ -952,36 +913,30 @@ impl WorkspaceWindow {
                 {
                     return cx.notify();
                 }
-                match res {
-                    Ok(view) => {
-                        let summary = if let Some(ref viol) = view.policy_violation {
-                            format!("Bridge quote blocked by policy: {viol}")
-                        } else {
+                let text = match &res {
+                    Ok(view) => match &view.policy_violation {
+                        Some(viol) => format!("Bridge quote blocked by policy: {viol}"),
+                        None => {
+                            let q = &view.quote;
                             format!(
                                 "Live quote: {} {} -> {} {} (~${} · total fee ${:.2} · ~{}s).",
-                                view.quote.amount_in_formatted,
-                                view.quote.amount_in_symbol,
-                                view.quote.amount_out_formatted,
-                                view.quote.amount_out_symbol,
-                                view.quote.amount_out_usd,
-                                view.quote.total_fee_usd(),
-                                view.quote.time_estimate_seconds,
+                                q.amount_in_formatted,
+                                q.amount_in_symbol,
+                                q.amount_out_formatted,
+                                q.amount_out_symbol,
+                                q.amount_out_usd,
+                                q.total_fee_usd(),
+                                q.time_estimate_seconds,
                             )
-                        };
-                        st.bridge_live_quote = Some(view);
-                        st.bridge_status_note = Some(StampedNote {
-                            text: summary,
-                            stamp: now_live,
-                        });
-                    }
-                    Err(err) => {
-                        st.bridge_live_quote = None;
-                        st.bridge_status_note = Some(StampedNote {
-                            text: format!("Bridge quote unavailable: {err}"),
-                            stamp: now_live,
-                        });
-                    }
-                }
+                        }
+                    },
+                    Err(err) => format!("Bridge quote unavailable: {err}"),
+                };
+                st.bridge_live_quote = res.ok();
+                st.bridge_status_note = Some(StampedNote {
+                    text,
+                    stamp: now_live,
+                });
                 cx.notify();
             });
         })
@@ -996,16 +951,9 @@ impl WorkspaceWindow {
         let generation = session.service_generation;
         self.trigger_bridge_journal_scan(cx);
         let data_dir = self.service.data_dir();
-        let op_gen = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.vault_op_gen = st.vault_op_gen.saturating_add(1);
-            st.vault_busy = true;
-            st.vault_status_note =
-                Some("Scanning disk for .cloakvault archives and keystore…".into());
-            st.vault_op_gen
-        };
+        let op_gen = self
+            .overview_ui_mut(cx)
+            .begin_vault_operation("Scanning disk for .cloakvault archives and keystore…".into());
         cx.notify();
         cx.spawn(async move |weak, cx| {
             let report = cx
@@ -1014,9 +962,7 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let unlocked = this.cloud_overview_session(cx).is_some_and(|s| s.service_generation == generation);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
+                let st = this.overview_ui_mut(cx);
                 if st.vault_op_gen != op_gen {
                     return;
                 }
@@ -1041,14 +987,31 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn focus_vault_passphrase(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
+        let existing = self.overview_ui_mut(cx).vault_passphrase_input.clone();
+        let input = existing.unwrap_or_else(|| {
+            let [passphrase, confirm] = [
+                "Recovery passphrase (12+ characters)…",
+                "Confirm recovery passphrase (for export)…",
+            ]
+            .map(|hint| {
+                cx.new(|cx| cloak_ui_kit::capped_input(window, cx, hint, 256).masked(true))
+            });
+            let st = self.overview_ui_mut(cx);
+            st.vault_passphrase_input = Some(passphrase.clone());
+            st.vault_confirm_input = Some(confirm);
+            passphrase
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
     fn clear_vault_passphrase_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let (p1, p2) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .read_for(&self.window_id);
-            (st.vault_passphrase_input, st.vault_confirm_input)
-        };
-        for input in [p1, p2].into_iter().flatten() {
+        let inputs = self.overview_ui_mut(cx).vault_inputs();
+        for input in inputs.into_iter().flatten() {
             input.update(cx, |s, cx| {
                 s.set_value(String::new(), window, cx);
                 s.set_masked(true, window, cx);
@@ -1068,25 +1031,18 @@ impl WorkspaceWindow {
             return;
         };
         let generation = session.service_generation;
-        let (terms, pass, matches) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .read_for(&self.window_id);
-            let pass = SecretBuf::new(
-                st.vault_passphrase_input
-                    .as_ref()
-                    .map(|i| i.read(cx).value().to_string())
-                    .unwrap_or_default(),
-            );
-            let matches = action != VaultAction::Export
-                || st
-                    .vault_confirm_input
-                    .as_ref()
-                    .is_some_and(|i| i.read(cx).value().as_str() == pass.as_str());
-            (st.terms_accepted, pass, matches)
-        };
+        let st = self.overview_ui_mut(cx);
+        let terms = st.terms_accepted;
+        let [input, confirm] = st.vault_inputs();
+        let pass = SecretBuf::new(
+            input
+                .map(|i| i.read(cx).value().to_string())
+                .unwrap_or_default(),
+        );
+        let matches = action != VaultAction::Export
+            || confirm.is_some_and(|i| i.read(cx).value().as_str() == pass.as_str());
         self.clear_vault_passphrase_inputs(window, cx);
-        let needs_terms = action != VaultAction::Verify;
+        let needs_terms = action.needs_terms();
         let problem = if needs_terms && !terms {
             Some("Accept the self-custody terms before exporting or importing wallets.".into())
         } else if action == VaultAction::Export
@@ -1145,18 +1101,13 @@ impl WorkspaceWindow {
         };
         let pass_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(pass)));
         let op_gen = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
+            let st = self.overview_ui_mut(cx);
             if let Some(prev) = st.pending_vault_passphrase.replace(pass_slot.clone())
                 && let Ok(mut g) = prev.lock()
             {
                 *g = None;
             }
-            st.vault_op_gen = st.vault_op_gen.saturating_add(1);
-            st.vault_busy = true;
-            st.vault_status_note = Some(format!("{prompt}…"));
-            st.vault_op_gen
+            st.begin_vault_operation(format!("{prompt}…"))
         };
         cx.notify();
 
@@ -1168,9 +1119,7 @@ impl WorkspaceWindow {
                 let unlocked = this
                     .cloud_overview_session(cx)
                     .is_some_and(|s| s.service_generation == generation);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
+                let st = this.overview_ui_mut(cx);
                 if st.vault_op_gen != op_gen {
                     return None;
                 }
@@ -1215,18 +1164,25 @@ impl WorkspaceWindow {
                         return Err("Operation cancelled because the session changed.".into());
                     }
                     let message = match action {
-                        VaultAction::Verify => {
-                            return Ok((verify_cloakvault_file(&path, pass.as_str())?, None));
-                        }
                         VaultAction::Export => {
-                            let sum = export_cloakvault_to_path(&data_dir, &path, pass.as_str())?;
+                            reject_symlink_path(&path).map_err(redacted_error)?;
+                            let sum = with_locked_credentials(&data_dir, |store| {
+                                store.export_cloakvault(pass.as_str(), &path)
+                            })?;
                             format!(
                                 "{} (sha256:{}… · 0600 atomic write).",
                                 sum.summary, sum.sha256_prefix
                             )
                         }
-                        VaultAction::Import => {
-                            let sum = import_cloakvault_from_path(&data_dir, &path, pass.as_str())?;
+                        VaultAction::Import | VaultAction::Verify => {
+                            let bytes = EncryptedCredentialStore::read_cloakvault(&path)
+                                .map_err(redacted_error)?;
+                            if action == VaultAction::Verify {
+                                return Ok((verify_cloakvault_bytes(&bytes, pass.as_str())?, None));
+                            }
+                            let sum = with_locked_credentials(&data_dir, |store| {
+                                store.import_cloakvault_bytes(&bytes, pass.as_str())
+                            })?;
                             if sum.imported_count > 0
                                 && let Some(tx) = reload_tx
                             {
@@ -1247,9 +1203,7 @@ impl WorkspaceWindow {
                 let unlocked = this
                     .cloud_overview_session(cx)
                     .is_some_and(|s| s.service_generation == generation);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
+                let st = this.overview_ui_mut(cx);
                 if st.vault_op_gen != op_gen {
                     return;
                 }
@@ -1312,12 +1266,10 @@ impl WorkspaceWindow {
                 stamp.offline,
             )
         };
-        let allowed_count = schemas.iter().filter(allowed).count();
-        let filtered: Vec<&CloudProviderSchema> = schemas
-            .iter()
-            .filter(|s| allowed(s) && provider_matches_tags(&s.modes, &selected_vec))
-            .collect();
-        let (wid_range, weak_range) = (self.window_id.clone(), cx.weak_entity());
+        let mut filtered: Vec<_> = schemas.iter().filter(allowed).collect();
+        let allowed_count = filtered.len();
+        filtered.retain(|s| provider_matches_tags(&s.modes, &selected_vec));
+        let weak_range = cx.weak_entity();
         let range_controls = btn_pair(
             choice_strip(
                 "range",
@@ -1329,10 +1281,9 @@ impl WorkspaceWindow {
                 ],
                 ui.analytics_range,
                 move |rng, _, cx| {
-                    cx.default_global::<CloudSphereGlobal>()
-                        .entry_mut(&wid_range)
-                        .analytics_range = rng;
-                    let _ = weak_range.update(cx, |_, cx| cx.notify());
+                    let _ = weak_range.update(cx, |this, cx| {
+                        this.update_cloud_ui(cx, |st| st.analytics_range = rng)
+                    });
                 },
             ),
             act_btn(
@@ -1350,13 +1301,11 @@ impl WorkspaceWindow {
         .into_any_element();
 
         let clear_tags = (!ui.selected_tags.is_empty()).then(|| {
-            act_btn(
+            v_ghost(
                 "cloud-clear-tag-filters",
                 "Clear filters",
-                Btn::Ghost,
-                cx.listener(|this, _, _, cx| {
-                    this.update_cloud_ui(cx, |st| st.selected_tags.clear())
-                }),
+                |this: &mut Self, cx| this.update_cloud_ui(cx, |st| st.selected_tags.clear()),
+                cx,
             )
             .into_any_element()
         });
@@ -1457,9 +1406,8 @@ impl WorkspaceWindow {
                         )
                     })
                     .when(ui.csv_export_preview_open, |el| {
-                        let sample = format_cloud_activity_csv(
-                            &analytics.recent_events.iter().take(4).cloned().collect::<Vec<_>>(),
-                        );
+                        let recent = &analytics.recent_events;
+                        let sample = format_cloud_activity_csv(&recent[..recent.len().min(4)]);
                         el.child(
                             quiet_value(
                                 format!(
@@ -1515,7 +1463,7 @@ impl WorkspaceWindow {
                                     }
                                 });
                             }))
-                            .child(format!("{} {}", tag_marker(tag), meta.label))
+                            .child(privacy_tag_label(meta))
                     })),
             )
             .child(self.render_provider_gallery(&filtered, taxonomy, dark, cx))
@@ -1581,8 +1529,7 @@ impl WorkspaceWindow {
         let live_quote = ui
             .bridge_live_quote
             .as_ref()
-            .filter(|q| same_transport && q.stamp == stamp)
-            .cloned();
+            .filter(|q| same_transport && q.stamp == stamp);
         let burn_sub = match &ui.bridge_journal_note {
             Some(err) => format!("{err} · Max fee cap $25"),
             None => format!(
@@ -1590,25 +1537,25 @@ impl WorkspaceWindow {
                 ui.bridge_pending_burns_count
             ),
         };
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if stamp.effective_profile == SecurityProfile::AnonCloud {
-            rows.push(padded_notice(
-                NoticeTone::SecurityOrange,
+        let mut rows = Vec::new();
+        let pause = if stamp.effective_profile == SecurityProfile::AnonCloud {
+            Some((
                 "Cross-rail bridging paused under Anonymous cloud",
-                Some(
-                    "Switch to Private cloud in Settings to fetch Relay.link / Circle Gateway quotes."
-                        .into(),
-                ),
-                cx,
-            ));
+                "Switch to Private cloud in Settings to fetch Relay.link / Circle Gateway quotes.",
+            ))
         } else if ui.token_tor && !stamp.tor_available {
+            Some((
+                "Token Tor routing is enabled, but Tor is stopped",
+                "Bridge quote requests stop cleanly instead of falling back to clearnet.",
+            ))
+        } else {
+            None
+        };
+        if let Some((title, detail)) = pause {
             rows.push(padded_notice(
                 NoticeTone::SecurityOrange,
-                "Token Tor routing is enabled, but Tor is stopped",
-                Some(
-                    "Bridge quote requests stop cleanly instead of falling back to clearnet."
-                        .into(),
-                ),
+                title,
+                Some(detail.into()),
                 cx,
             ));
         }
@@ -1629,11 +1576,7 @@ impl WorkspaceWindow {
                                 .find(|a| *a != asset)
                                 .unwrap_or(BridgeAsset::ArcUsdc);
                         }
-                        st.bridge_quote_abort.abort_now();
-                        st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
-                        st.bridge_quote_busy = false;
-                        st.bridge_live_quote = None;
-                        st.bridge_status_note = None;
+                        st.invalidate_bridge_quote();
                     },
                     cx,
                 ),
@@ -1652,11 +1595,7 @@ impl WorkspaceWindow {
                     ui.bridge_dest,
                     |st, asset| {
                         st.bridge_dest = asset;
-                        st.bridge_quote_abort.abort_now();
-                        st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
-                        st.bridge_quote_busy = false;
-                        st.bridge_live_quote = None;
-                        st.bridge_status_note = None;
+                        st.invalidate_bridge_quote();
                     },
                     cx,
                 ),
@@ -1674,11 +1613,7 @@ impl WorkspaceWindow {
                             cx.listener(move |this, _, _, cx| {
                                 this.update_cloud_ui(cx, |st| {
                                     st.bridge_amount_preset = amt;
-                                    st.bridge_quote_abort.abort_now();
-                                    st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
-                                    st.bridge_quote_busy = false;
-                                    st.bridge_live_quote = None;
-                                    st.bridge_status_note = None;
+                                    st.invalidate_bridge_quote();
                                 });
                             }),
                         )
@@ -1696,12 +1631,7 @@ impl WorkspaceWindow {
                             "Cancel",
                             Btn::Ghost,
                             cx.listener(|this, _, _, cx| {
-                                this.update_cloud_ui(cx, |st| {
-                                    st.bridge_quote_abort.abort_now();
-                                    st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
-                                    st.bridge_quote_busy = false;
-                                    st.bridge_status_note = None;
-                                });
+                                this.update_cloud_ui(cx, CloudUiState::cancel_bridge_quote)
                             }),
                         ))
                     }),
@@ -1799,7 +1729,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let unavailable = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
-        let mut rows: Vec<AnyElement> = vec![
+        let mut rows = vec![
             check_row(
                 format!("Self-Custodial Terms Gate (v{CURRENT_WALLET_TERMS_VERSION})"),
                 "Required before funding wallets, opening Tempo channels, or bridging.",
@@ -1814,11 +1744,7 @@ impl WorkspaceWindow {
                     this.update_cloud_ui(cx, |st| {
                         st.terms_accepted = v;
                         if !v {
-                            st.bridge_quote_abort.abort_now();
-                            st.bridge_quote_gen = st.bridge_quote_gen.saturating_add(1);
-                            st.bridge_quote_busy = false;
-                            st.bridge_live_quote = None;
-                            st.bridge_status_note = None;
+                            st.invalidate_bridge_quote();
                         }
                     });
                 }),
@@ -1832,11 +1758,7 @@ impl WorkspaceWindow {
                     pick(ui.vault_panel_open, "Hide Recovery", "Manage .cloakvault…"),
                     Btn::Ghost,
                     cx.listener(|this, _, window, cx| {
-                        let closing = cx
-                            .default_global::<CloudSphereGlobal>()
-                            .read_for(&this.window_id)
-                            .vault_panel_open;
-                        if closing {
+                        if this.overview_ui_mut(cx).vault_panel_open {
                             this.clear_vault_passphrase_inputs(window, cx);
                         }
                         this.update_cloud_ui(cx, |st| st.vault_panel_open = !st.vault_panel_open);
@@ -1847,6 +1769,25 @@ impl WorkspaceWindow {
         ];
         if ui.vault_panel_open {
             let has_pass_inputs = ui.vault_passphrase_input.is_some();
+            let disabled = unavailable || ui.vault_busy;
+            let picker = |id: &'static str, label: &'static str, action: VaultAction| {
+                let style = if action == VaultAction::Export {
+                    Btn::Primary
+                } else {
+                    Btn::Ghost
+                };
+                let blocked = disabled || (action.needs_terms() && !ui.terms_accepted);
+                btn(
+                    id,
+                    label,
+                    style,
+                    blocked,
+                    cx.listener(move |this, _, window, cx| {
+                        this.trigger_vault_picker(action, window, cx)
+                    }),
+                )
+            };
+            let input_ids = ["cloud-vault-passphrase-input", "cloud-vault-confirm-input"];
             rows.push(
                 v_flex()
                     .px_3()
@@ -1857,22 +1798,10 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .when(!unavailable, |el| {
-                        el.when_some(ui.vault_passphrase_input.clone(), |inner, inp| {
-                            inner.child(
-                                Input::new(&inp)
-                                    .id("cloud-vault-passphrase-input")
-                                    .mask_toggle()
-                                    .w_full(),
-                            )
-                        })
-                        .when_some(ui.vault_confirm_input.clone(), |inner, inp| {
-                            inner.child(
-                                Input::new(&inp)
-                                    .id("cloud-vault-confirm-input")
-                                    .mask_toggle()
-                                    .w_full(),
-                            )
-                        })
+                        let inputs = input_ids.into_iter().zip(ui.vault_inputs());
+                        el.children(inputs.filter_map(|(id, input)| {
+                            input.map(|state| Input::new(&state).id(id).mask_toggle().w_full())
+                        }))
                     })
                     .child(
                         row_wrap()
@@ -1881,82 +1810,21 @@ impl WorkspaceWindow {
                                 "cloud-vault-inspect-btn",
                                 pick(ui.vault_busy, "Scanning…", "Inspect Disk & Keystore"),
                                 Btn::Ghost,
-                                unavailable || ui.vault_busy,
+                                disabled,
                                 cx.listener(|this, _, _, cx| this.trigger_vault_disk_inspect(cx)),
                             ))
                             .child(btn(
                                 "cloud-vault-passphrase-btn",
                                 pick(has_pass_inputs, "Focus Passphrase", "Enter Passphrase…"),
                                 Btn::Ghost,
-                                unavailable || ui.vault_busy,
-                                cx.listener(|this, _, window, cx| {
-                                    if this.session.read(cx).locked {
-                                        return;
-                                    }
-                                    let existing = cx
-                                        .default_global::<CloudSphereGlobal>()
-                                        .read_for(&this.window_id)
-                                        .vault_passphrase_input;
-                                    let p1 = existing.unwrap_or_else(|| {
-                                        let a = cx.new(|cx| {
-                                            cloak_ui_kit::capped_input(
-                                                window,
-                                                cx,
-                                                "Recovery passphrase (12+ characters)…",
-                                                256,
-                                            )
-                                            .masked(true)
-                                        });
-                                        let b = cx.new(|cx| {
-                                            cloak_ui_kit::capped_input(
-                                                window,
-                                                cx,
-                                                "Confirm recovery passphrase (for export)…",
-                                                256,
-                                            )
-                                            .masked(true)
-                                        });
-                                        let st = cx
-                                            .default_global::<CloudSphereGlobal>()
-                                            .entry_mut(&this.window_id);
-                                        st.vault_passphrase_input = Some(a.clone());
-                                        st.vault_confirm_input = Some(b);
-                                        a
-                                    });
-                                    let fh = p1.focus_handle(cx);
-                                    window.focus(&fh, cx);
-                                    cx.notify();
-                                }),
+                                disabled,
+                                cx.listener(|this, _, window, cx| this.focus_vault_passphrase(window, cx)),
                             ))
-                            .child(btn(
-                                "cloud-vault-export-btn",
-                                "Export .cloakvault…",
-                                Btn::Primary,
-                                unavailable || !ui.terms_accepted || ui.vault_busy,
-                                cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_picker(VaultAction::Export, window, cx);
-                                }),
-                            ))
-                            .child(btn(
-                                "cloud-vault-verify-btn",
-                                "Verify .cloakvault…",
-                                Btn::Ghost,
-                                unavailable || ui.vault_busy,
-                                cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_picker(VaultAction::Verify, window, cx);
-                                }),
-                            ))
-                            .child(btn(
-                                "cloud-vault-import-btn",
-                                "Import .cloakvault…",
-                                Btn::Ghost,
-                                unavailable || !ui.terms_accepted || ui.vault_busy,
-                                cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_picker(VaultAction::Import, window, cx);
-                                }),
-                            )),
+                            .child(picker("cloud-vault-export-btn", "Export .cloakvault…", VaultAction::Export))
+                            .child(picker("cloud-vault-verify-btn", "Verify .cloakvault…", VaultAction::Verify))
+                            .child(picker("cloud-vault-import-btn", "Import .cloakvault…", VaultAction::Import)),
                     )
-                    .when_some(ui.vault_disk_report.clone(), |el, rep| {
+                    .when_some(ui.vault_disk_report.as_ref(), |el, rep| {
                         let tone = if rep.keystore_corrupt
                             || rep.corrupt_envelopes > 0
                             || rep.symlink_refused > 0
@@ -2051,7 +1919,7 @@ impl WorkspaceWindow {
         _ui: &CloudUiState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let evs = Rc::new(build_cloud_activity_events(self.break_ui_mode(cx)));
+        let evs = build_cloud_activity_events(self.break_ui_mode(cx));
         let count = evs.len();
         v_flex()
             .id("cloud-activity-surface")
@@ -2077,60 +1945,47 @@ impl WorkspaceWindow {
                 "Live cloud inference turns and settlement receipts appear here automatically.",
                 cx,
                 |cx| {
-                    vlist_flex_frame(
-                        "cloud-activity-virtual-frame",
-                        240.0,
-                        uniform_list(
-                            "cloud-activity-uniform-list",
-                            count,
-                            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|ix| {
-                                        let ev = &evs[ix];
-                                        let cost = ev
-                                            .compute_value_micro_usd
-                                            .map(format_usd_micros)
-                                            .unwrap_or_else(|| "Cost unknown".into());
-                                        let st_lbl = match ev.status {
-                                            CloudUsageStatus::Settled => "Settled",
-                                            CloudUsageStatus::Estimated => "Estimated",
-                                            CloudUsageStatus::Unresolved => "Pending",
-                                            CloudUsageStatus::Released => "Released",
-                                            CloudUsageStatus::Failed => "Stopped",
-                                        };
-                                        vlist_row(
-                                            ("cloud-act-row", ix),
-                                            48.0,
-                                            cx.theme().border,
-                                            format!(
-                                                "{} · {}",
-                                                ev.rail_label,
-                                                middle_truncate(&ev.model, 36)
-                                            ),
-                                            Some(
-                                                format!(
-                                                    "{} · {}",
-                                                    end_truncate(&ev.app_name, 34),
-                                                    ev.timestamp.format("%b %d · %H:%M UTC")
-                                                )
-                                                .into(),
-                                            ),
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(quiet_value(st_lbl, cx))
-                                                .child(section_heading_xs(cost)),
-                                            cx,
-                                        )
-                                        .into_any_element()
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .size_full(),
-                        cx,
-                    )
+                    let rows = cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| activity_row(ix, &evs[ix], cx))
+                            .collect::<Vec<_>>()
+                    });
+                    let list = uniform_list("cloud-activity-uniform-list", count, rows).size_full();
+                    vlist_flex_frame("cloud-activity-virtual-frame", 240.0, list, cx)
                 },
             ))
     }
+}
+
+fn activity_row(ix: usize, event: &CloudActivityEvent, cx: &App) -> AnyElement {
+    let cost = event
+        .compute_value_micro_usd
+        .map(format_usd_micros)
+        .unwrap_or_else(|| "Cost unknown".into());
+    let status = match event.status {
+        CloudUsageStatus::Settled => "Settled",
+        CloudUsageStatus::Estimated => "Estimated",
+        CloudUsageStatus::Unresolved => "Pending",
+        CloudUsageStatus::Released => "Released",
+        CloudUsageStatus::Failed => "Stopped",
+    };
+    let model = middle_truncate(&event.model, 36);
+    let title = format!("{} · {model}", event.rail_label);
+    let app = end_truncate(&event.app_name, 34);
+    let subtitle = format!("{app} · {}", event.timestamp.format("%b %d · %H:%M UTC"));
+    let right = h_flex()
+        .gap_2()
+        .items_center()
+        .child(quiet_value(status, cx))
+        .child(section_heading_xs(cost));
+    vlist_row(
+        ("cloud-act-row", ix),
+        48.0,
+        cx.theme().border,
+        title,
+        Some(subtitle.into()),
+        right,
+        cx,
+    )
+    .into_any_element()
 }
