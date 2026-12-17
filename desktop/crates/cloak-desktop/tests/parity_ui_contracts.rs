@@ -1,6 +1,6 @@
 //! Table-driven GPUI routing, tab, and posture contract suite for `reference/gpui/parity-matrix.v1.json`.
 //!
-//! Covers strictly deterministic single-window dispatch, route parsing, `render_frame` panic-freedom,
+//! Covers deterministic workspace and pop-out dispatch, route parsing, `render_frame` panic-freedom,
 //! interactive element presence, and `LocalOnly`/offline/lock/Tor posture gating (`0` prod LOC).
 //! Does NOT stamp visual pixels, live network replies, live inference/STT, or live custody signing
 //! (those stay in `J01–J18`). Note `gpui_kit::test::TestWindowExt::find` indexes interactive/leaf
@@ -20,7 +20,7 @@ use cloak_platform::chrome::{
     RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
 };
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, Window};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -1029,14 +1029,7 @@ fn record_local_door_request(svc: &DesktopService) {
     });
 }
 
-#[gpui_kit::test]
-fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
-    let dir = TempDir::new().unwrap();
-    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
-    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
-    let tid = "parity_ui_contracts::wallet_and_window_dispatch_contracts";
-
-    // Accept the first-run Private Funds disclosure gate before traversing rail sidebar routes.
+fn open_private_funds(vcx: &mut VisualTestContext, view: &Entity<WorkspaceWindow>) {
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.navigate_destination(
@@ -1053,6 +1046,227 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
             window.render_frame(cx);
         }
     });
+}
+
+#[cfg(feature = "fixture-pilot")]
+#[gpui_kit::test]
+fn wallet_tab_contracts(cx: &mut TestAppContext) {
+    use cloak_desktop_service::{ActivityOutcome, ClearSignActivityRecord};
+
+    fn simulate_quote(
+        vcx: &mut VisualTestContext,
+        tab: &'static str,
+        target: &str,
+        recipient: Option<&str>,
+    ) {
+        vcx.update(|window, cx| {
+            window.click(tab, cx);
+            assert_eq!(window.find("pf-quote-target-1").label(), Some(target));
+            window.click("pf-quote-target-1", cx);
+            assert_eq!(window.find("pf-quote-target-1").selected(), Some(true));
+            window.click("pf-quote-amount", cx);
+            window.input("12", cx);
+        });
+        if let Some(address) = recipient {
+            vcx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("pf-quote-preview").disabled(), Some(true));
+                window.click("pf-quote-address", cx);
+                window.input(address, cx);
+            });
+        }
+        vcx.update(|window, cx| {
+            window.click("pf-quote-preview", cx);
+            window.click("pf-quote-simulate", cx);
+            assert!(window.try_find("pf-quote-simulate").is_none());
+        });
+    }
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let tid = "parity_ui_contracts::wallet_tab_contracts";
+    switch_to_unlocked_private_cloud(&svc, &mut vcx, &view);
+    open_private_funds(&mut vcx, &view);
+    svc.record_clear_sign_outcome(&ClearSignActivityRecord {
+        attempt_id: "review-1".into(),
+        proposal_id: "proposal-1".into(),
+        rail_key: "Overview".into(),
+        headline: "Fixture review".into(),
+        detail: "Private memo".into(),
+        amount_display: "12 USDC".into(),
+        outcome: ActivityOutcome::Submitted,
+        tx_hash: None,
+        updated_at: "2026-12-17T12:00:00Z".into(),
+    })
+    .unwrap();
+    vcx.update(|window, cx| window.click("pf-overview-1", cx));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.click("pf-activity-filter-3", cx);
+        assert_eq!(window.find("pf-activity-export").disabled(), Some(true));
+        window.click("pf-activity-filter-1", cx);
+        assert_eq!(window.find("pf-activity-filter-1").selected(), Some(true));
+        window.click("pf-activity-export", cx);
+    });
+    // The export uses the same status label as the non-interactive Activity row.
+    let export = dir.path().join("reviews.csv");
+    vcx.simulate_new_path_selection(|_| Some(export.clone()));
+    vcx.run_until_parked();
+    let csv = fs::read_to_string(export).unwrap();
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.contains(",Reviews,Fixture,Broadcast · Receipt pending,12 USDC,"));
+    assert!(!csv.contains("Private memo") && !csv.contains("Dry-run only"));
+    emit_pass("tauri.wallet.activity", tid);
+
+    let sweep = "Simulate sweep to my pool";
+    simulate_quote(&mut vcx, "pf-overview-2", "Venice", None);
+    vcx.update(|window, cx| {
+        window.click("private-open-audit", cx);
+        assert!(window.find_by_label(sweep).visible());
+    });
+    emit_pass("tauri.wallet.fundAi", tid);
+
+    vcx.update(|window, cx| {
+        window.click("private-toggle-shield", cx);
+        assert!(window.try_find_by_label(sweep).is_none());
+        assert_eq!(window.find("pf-audit-refresh").disabled(), Some(true));
+        window.click("private-toggle-shield", cx);
+        assert!(window.find_by_label(sweep).visible());
+        window.click("private-audit-modal-close", cx);
+        assert!(window.try_find("pf-audit-refresh").is_none());
+    });
+    emit_pass("tauri.wallet.vaultsAudit", tid);
+
+    simulate_quote(
+        &mut vcx,
+        "pf-overview-3",
+        "Ethereum ETH",
+        Some("0x1111111111111111111111111111111111111111"),
+    );
+    emit_pass("tauri.wallet.swaps", tid);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_private_funds_sub_route(Some("pool"), None, window, cx)
+        });
+    });
+    unlock_if_locked(&svc, &mut vcx, &view);
+    // Unlock starts a rail status refresh. Presets stay disabled until it finishes.
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.click("ppv2-chain-2", cx);
+        assert_eq!(window.find("ppv2-chain-2").selected(), Some(true));
+        window.click("ppv2-amount-500", cx);
+        assert_eq!(window.find("ppv2-amount-input").value(), Some("500"));
+        assert_eq!(window.find("ppv2-stage-shield").disabled(), Some(true));
+    });
+    emit_pass("tauri.wallet.pool", tid);
+}
+
+#[gpui_kit::test]
+fn conversation_window_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut main, view) = open_test_workspace(cx, svc.clone());
+    let tid = "parity_ui_contracts::conversation_window_contracts";
+    let draft = "Keep this draft in the detached chat";
+    let parent = main.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        assert!(view.update(cx, |v, cx| v.open_local_chat_with_draft(draft, window, cx)));
+        window.window_handle()
+    });
+    let thread = svc.workspace_agent_snapshot().active_thread_id;
+    let button = format!("chat-thread-popout-{thread}");
+    let pop_out = |main: &mut VisualTestContext| {
+        assert_eq!(main.windows(), [parent]);
+        main.update(|window, cx| window.click(button.clone(), cx));
+        main.run_until_parked();
+        let windows = main.windows();
+        assert_eq!(windows.len(), 2);
+        let handle = windows.into_iter().find(|h| *h != parent).unwrap();
+        main.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(button.clone()).label(), Some("Focus Window"));
+        });
+        handle
+    };
+    let handle = pop_out(&mut main);
+    let mut popout = VisualTestContext::from_window(handle, cx);
+    popout.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popout-chat-dock-btn").visible());
+        assert_eq!(window.find_by_label("Message").value(), Some(draft));
+    });
+    emit_pass("mac.window.popOutConversation", tid);
+
+    main.update(|window, cx| {
+        window.activate_window();
+        assert_eq!(cx.active_window(), Some(parent));
+        window.click(button.clone(), cx);
+        assert_eq!(cx.active_window(), Some(handle));
+    });
+    main.run_until_parked();
+    assert_eq!(main.windows().len(), 2);
+    emit_pass("mac.window.focusPoppedOutConversation", tid);
+
+    let other_draft = "Other draft";
+    main.update(|window, cx| {
+        let opened = view.update(cx, |v, cx| {
+            v.open_local_chat_with_draft(other_draft, window, cx)
+        });
+        assert!(opened);
+        window.render_frame(cx);
+        assert_eq!(window.find_by_label("Message").value(), Some(other_draft));
+    });
+    let other = svc.workspace_agent_snapshot().active_thread_id;
+    assert_ne!(other, thread);
+    popout.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find_by_label("Message").value(), Some(draft));
+        window.click("popout-chat-dock-btn", cx);
+    });
+    main.run_until_parked();
+    assert_eq!(main.windows(), [parent]);
+    assert_eq!(svc.workspace_agent_snapshot().active_thread_id, thread);
+    assert_eq!(svc.workspace_thread_by_id(&thread).unwrap().draft, draft);
+    main.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cx.active_window(), Some(parent));
+        assert_eq!(window.find(button.clone()).label(), Some("Pop Out"));
+        assert_eq!(window.find_by_label("Message").value(), Some(draft));
+    });
+    emit_pass("mac.window.dockPoppedOutConversation", tid);
+
+    pop_out(&mut main);
+    main.update(|window, cx| {
+        window.click("chat-thread-delete", cx);
+        assert!(svc.workspace_thread_by_id(&thread).is_some());
+        window.click("chat-remove-confirm", cx);
+    });
+    main.run_until_parked();
+    assert_eq!(main.windows(), [parent]);
+    assert!(svc.workspace_thread_by_id(&thread).is_none());
+    assert_ne!(svc.workspace_agent_snapshot().active_thread_id, thread);
+    assert_eq!(
+        svc.workspace_thread_by_id(&other).unwrap().draft,
+        other_draft
+    );
+    main.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(button).is_none());
+        assert!(window.try_find("chat-remove-confirm").is_none());
+    });
+    emit_pass("mac.window.handleConversationDeleted", tid);
+}
+
+#[gpui_kit::test]
+fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let tid = "parity_ui_contracts::wallet_and_window_dispatch_contracts";
+    open_private_funds(&mut vcx, &view);
 
     let mac_wallet = matrix_ids_for_category("mac.wallet");
     let tauri_wallet = matrix_ids_for_category("tauri.wallet");
