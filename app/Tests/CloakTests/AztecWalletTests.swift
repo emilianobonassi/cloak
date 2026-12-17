@@ -1407,7 +1407,9 @@ struct AztecWalletTests {
         }
 
         // Approval reconciliation settles preview note and bumps revision
-        let settled = try #require(reloaded.reconcileApproval(approvalId: try #require(updated.approvalId), approved: true, now: now))
+        let approvalId = try #require(updated.approvalId)
+        let reconciled = try reloaded.reconcileApproval(approvalId: approvalId, approved: true, now: now)
+        let settled = try #require(reconciled)
         #expect(settled.status == .settledShielded && settled.revision == 3)
         #expect(settled.noteCommitment.map(AztecZkTlsPrivacyGuard.isValidSha256Digest) == true)
     }
