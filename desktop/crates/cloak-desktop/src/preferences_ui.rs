@@ -10,12 +10,13 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::ai_profile::AiProfileCategory;
 use cloak_desktop_service::domains::preferences::{
     LosslessSaveOutcome, MAX_RUST_PROFILE_ENTRY_CHARS, OnefoldAcceptOutcome,
-    OnefoldImportPreviewWithConflicts, ProvenanceRow,
+    OnefoldImportPreviewWithConflicts, PreferenceProvenanceReport, ProvenanceRow,
 };
+use cloak_desktop_service::{DesktopService, ServiceError};
 use cloak_preferences::model::MAX_SHORT_PREFERENCE_CHARS;
 use cloak_preferences::{
-    GuideSource, PreferenceGuide, PreferenceItem, PreferenceStatus, ResolveRequest, ShareTargetApp,
-    onefold_adapter::SHARE_DISCLOSURE_NOTE,
+    GuideSource, OnefoldImportPreview, PreferenceGuide, PreferenceItem, PreferenceStatus,
+    ResolveRequest, ShareTargetApp, onefold_adapter::SHARE_DISCLOSURE_NOTE,
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, btn_pair, card_box,
@@ -25,7 +26,10 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, h_flex,
+    ActiveTheme as _, Sizable as _,
+    button::Button,
+    checkbox::Checkbox,
+    h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -33,7 +37,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::rc::Rc;
 use uuid::Uuid;
 
 fn toggle_set<T: Ord>(set: &mut BTreeSet<T>, val: T, on: bool) {
@@ -66,18 +70,69 @@ fn apply_onefold_preview_selection(
     s.onefold_import_error = None;
 }
 
+const CHAT_ONLY_NOTICE: &str =
+    "Kept for this chat session only (not saved to disk or other chats).";
+
+#[derive(Clone, Copy)]
+enum ProposalAction {
+    Save,
+    ChatOnly,
+    Dismiss,
+}
+
 struct ProposalCardSpec {
-    card_id: &'static str,
+    prefix: &'static str,
     title: SharedString,
     tier_note: String,
-    input: Option<(Entity<InputState>, &'static str)>,
-    save_id: &'static str,
+    input: Option<Entity<InputState>>,
     save_label: &'static str,
-    chat_id: &'static str,
-    dismiss_id: &'static str,
+}
+
+impl PreferencesStore {
+    fn pending_proposals(&self) -> (Option<&PreferenceItem>, Option<&PreferenceGuide>) {
+        let doc = &self.doc;
+        let item = doc
+            .items
+            .iter()
+            .find(|i| i.status == PreferenceStatus::Pending);
+        let guide = doc
+            .guides
+            .iter()
+            .find(|g| g.status == PreferenceStatus::Pending);
+        (item, guide)
+    }
 }
 
 impl WorkspaceWindow {
+    fn proposal_blocked(&self, cx: &App) -> bool {
+        self.is_any_break_ui_active(cx) || self.session.read(cx).locked
+    }
+
+    fn agent_provenance(&self, store: &PreferencesStore) -> Option<PreferenceProvenanceReport> {
+        let request = ResolveRequest::for_local_agent(store.doc.active_agent_guide_id.clone());
+        self.service.provenance_breakdown(&request).ok()
+    }
+
+    // Each toggle commits just its own field, then refreshes from the service.
+    fn pref_checkbox(
+        id: impl Into<ElementId>,
+        label: &'static str,
+        checked: bool,
+        change: impl Fn(&DesktopService, bool) -> Result<(), ServiceError> + 'static,
+        cx: &Context<Self>,
+    ) -> Checkbox {
+        labeled_checkbox(
+            id,
+            label,
+            checked,
+            false,
+            cx.listener(move |this, on, _, cx| {
+                let result = change(&this.service, *on);
+                this.apply_pref_result(result, cx);
+            }),
+        )
+    }
+
     fn update_prefs(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut PreferencesStore)) {
         self.prefs.update(cx, |p, cx| {
             f(p);
@@ -104,7 +159,7 @@ impl WorkspaceWindow {
 
     fn finish_proposal_save(
         &mut self,
-        res: Result<impl Into<String>, impl std::fmt::Display>,
+        res: Result<impl Into<String>, ServiceError>,
         clear_capture: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -155,25 +210,16 @@ impl WorkspaceWindow {
     /// preserving in-progress edits across unrelated store refreshes.
     pub(crate) fn sync_candidate_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         ensure_local_inputs(&self.window_id, window, cx);
-        let doc = self.prefs.read(cx).doc.clone();
-        let next_pending = doc
-            .items
-            .iter()
-            .find(|i| i.status == PreferenceStatus::Pending)
-            .map(|i| (i.id, i.text.clone()));
-        let next_id = next_pending.as_ref().map(|(id, _)| *id);
+        let (candidate, guide) = self.prefs.read(cx).pending_proposals();
+        let next_id = candidate.map(|item| item.id);
+        let next_gid = guide.map(|g| g.id.clone());
+        let body = guide.map(|g| g.body.clone()).unwrap_or_default();
         if next_id != self.active_candidate_id {
             self.active_candidate_id = next_id;
-            let next_text = next_pending.map(|(_, t)| t).unwrap_or_default();
+            let text = candidate.map(|item| item.text.clone()).unwrap_or_default();
             self.candidate_input
-                .update(cx, |inp, cx| inp.set_value(next_text, window, cx));
+                .update(cx, |inp, cx| inp.set_value(text, window, cx));
         }
-        let next_guide = doc
-            .guides
-            .iter()
-            .find(|g| g.status == PreferenceStatus::Pending)
-            .map(|g| (g.id.clone(), g.body.clone()));
-        let next_gid = next_guide.as_ref().map(|(id, _)| id.clone());
         let guide_inp = local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
             if st.active_pending_guide_id != next_gid {
                 st.active_pending_guide_id = next_gid;
@@ -183,7 +229,6 @@ impl WorkspaceWindow {
             }
         });
         if let Some(inp) = guide_inp {
-            let body = next_guide.map(|(_, b)| b).unwrap_or_default();
             inp.update(cx, |s, cx| s.set_value(body, window, cx));
         }
     }
@@ -194,10 +239,10 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+        if self.proposal_blocked(cx) {
             return;
         }
-        let edited = self.candidate_input.read(cx).value().to_string();
+        let edited = self.candidate_input_value(cx);
         let res = self
             .service
             .save_pending_candidate_for_agent(id, &edited)
@@ -218,48 +263,14 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+        if self.proposal_blocked(cx) {
             return;
         }
-        let edited = self.candidate_input.read(cx).value().to_string();
+        let edited = self.candidate_input_value(cx);
         let res = self
             .service
             .save_just_this_chat_preference(&edited, Some(id))
-            .map(|_| "Kept for this chat session only (not saved to disk or other chats).");
-        self.finish_proposal_save(res, true, window, cx);
-    }
-
-    fn save_pending_guide_proposal(
-        &mut self,
-        guide_id: &str,
-        edited: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
-            return;
-        }
-        let res = self
-            .service
-            .approve_pending_guide_for_agent(guide_id, edited.as_deref())
-            .map(|_| "Saved full-length entry losslessly on this device (no external files written).");
-        self.finish_proposal_save(res, true, window, cx);
-    }
-
-    fn save_pending_guide_just_this_chat(
-        &mut self,
-        guide_id: &str,
-        edited: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
-            return;
-        }
-        let res = self
-            .service
-            .save_just_this_chat_from_guide(guide_id, edited)
-            .map(|_| "Kept for this chat session only (not saved to disk or other chats).");
+            .map(|_| CHAT_ONLY_NOTICE);
         self.finish_proposal_save(res, true, window, cx);
     }
 
@@ -269,7 +280,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+        if self.proposal_blocked(cx) {
             return;
         }
         let res = self
@@ -279,7 +290,7 @@ impl WorkspaceWindow {
         self.finish_proposal_save(res, false, window, cx);
     }
 
-    fn run_juniper_check_inner(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn run_juniper_check_action(&mut self, cx: &mut Context<Self>) {
         let active_tid = self.service.workspace_agent_snapshot().active_thread_id;
         match self.service.run_juniper_pottery_check(None) {
             Ok(run) => {
@@ -288,17 +299,9 @@ impl WorkspaceWindow {
                     p.juniper_run_thread_id = (!active_tid.is_empty()).then_some(active_tid);
                 });
                 self.refresh_preferences_store(cx);
-                true
             }
-            Err(err) => {
-                self.set_pref_notice(err.to_string(), cx);
-                false
-            }
+            Err(err) => self.set_pref_notice(err.to_string(), cx),
         }
-    }
-
-    pub fn run_juniper_check_action(&mut self, cx: &mut Context<Self>) {
-        let _ = self.run_juniper_check_inner(cx);
     }
 
     pub fn apply_juniper_patch_action(&mut self, cx: &mut Context<Self>) {
@@ -336,71 +339,35 @@ impl WorkspaceWindow {
         narrow_320: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let store = self.prefs.read(cx).clone();
-        let (
-            break_mode,
-            prefs_scroll,
-            capture_input,
-            pending_guide_edit_input,
-            capture_warning,
-            capture_tier,
-        ) = {
-            let break_mode = self.break_ui_mode(cx);
-            let ui = local_ui_entity(&self.window_id, cx).read(cx);
-            (
-                break_mode,
-                ui.prefs_scroll.clone(),
-                ui.capture_input.clone(),
-                ui.pending_guide_edit_input.clone(),
-                ui.deliberate_capture_warning.clone(),
-                ui.deliberate_capture_tier.clone(),
-            )
-        };
-        let pending_candidate = store
-            .doc
-            .items
-            .iter()
-            .find(|i| i.status == PreferenceStatus::Pending)
-            .cloned();
-        let pending_guide = store
-            .doc
-            .guides
-            .iter()
-            .find(|g| g.status == PreferenceStatus::Pending)
-            .cloned();
-        let visible_guides: Vec<_> = store
-            .doc
+        let store = self.preferences_state(cx);
+        let break_mode = self.break_ui_mode(cx);
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
+        let prefs_scroll = ui.prefs_scroll.clone();
+        let capture_input = ui.capture_input.clone();
+        let pending_guide_edit_input = ui.pending_guide_edit_input.clone();
+        let capture_warning = ui.deliberate_capture_warning.clone();
+        let capture_tier = ui.deliberate_capture_tier.clone();
+        let doc = &store.doc;
+        let (pending_candidate, pending_guide) = store.pending_proposals();
+        let visible_guides = doc
             .guides
             .iter()
             .filter(|g| g.status != PreferenceStatus::Dismissed)
-            .cloned()
             .collect();
-        let approved_items: Vec<_> = match break_mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => store
-                .doc
-                .items
-                .iter()
-                .filter(|i| i.status == PreferenceStatus::Approved)
-                .take(1)
-                .cloned()
-                .collect(),
-            _ => store
-                .doc
-                .items
-                .iter()
-                .filter(|i| i.status == PreferenceStatus::Approved)
-                .cloned()
-                .collect(),
+        let limit = match break_mode {
+            BreakUiMode::Empty => 0,
+            BreakUiMode::One => 1,
+            _ => usize::MAX,
         };
+        let approved_items = doc
+            .items
+            .iter()
+            .filter(|i| i.status == PreferenceStatus::Approved)
+            .take(limit)
+            .collect();
         let ephemeral_notes = self.service.ephemeral_chat_preferences();
         let candidate_chars = self.candidate_input.read(cx).value().chars().count();
-        let provenance = self
-            .service
-            .provenance_breakdown(&ResolveRequest::for_local_agent(
-                store.doc.active_agent_guide_id.clone(),
-            ))
-            .ok();
+        let provenance = self.agent_provenance(&store);
 
         let left_col = v_flex()
             .id("ai-profile-how-i-work-col")
@@ -441,7 +408,7 @@ impl WorkspaceWindow {
             .child(self.render_deliberate_capture_card(capture_input, capture_warning, cx))
             .when_some(pending_candidate, |el, cand| {
                 let cid = cand.id;
-                let tier_note = capture_tier.clone().unwrap_or_else(|| {
+                let tier_note = capture_tier.unwrap_or_else(|| {
                     if candidate_chars <= MAX_SHORT_PREFERENCE_CHARS {
                         format!(
                             "{candidate_chars}/{MAX_SHORT_PREFERENCE_CHARS} chars · Short preference"
@@ -454,23 +421,22 @@ impl WorkspaceWindow {
                 });
                 el.child(self.render_proposal_review_card(
                     ProposalCardSpec {
-                        card_id: "pref-candidate-card",
+                        prefix: "pref-candidate",
                         title: "Save this preference?".into(),
                         tier_note,
-                        input: Some((self.candidate_input.clone(), "pref-candidate-input")),
-                        save_id: "pref-candidate-save",
+                        input: Some(self.candidate_input.clone()),
                         save_label: "Save preference",
-                        chat_id: "pref-candidate-just-this-chat",
-                        dismiss_id: "pref-candidate-dismiss",
                     },
-                    move |this, w, cx| this.save_pending_candidate(cid, w, cx),
-                    move |this, w, cx| this.save_candidate_just_this_chat(cid, w, cx),
-                    move |this, w, cx| this.dismiss_pending_candidate(cid, w, cx),
+                    move |this, action, w, cx| match action {
+                        ProposalAction::Save => this.save_pending_candidate(cid, w, cx),
+                        ProposalAction::ChatOnly => this.save_candidate_just_this_chat(cid, w, cx),
+                        ProposalAction::Dismiss => this.dismiss_pending_candidate(cid, w, cx),
+                    },
                     cx,
                 ))
             })
             .when_some(pending_guide, |el, pg| {
-                let edit_inp = pending_guide_edit_input.clone();
+                let edit_inp = pending_guide_edit_input;
                 let chars = edit_inp
                     .as_ref()
                     .map(|i| i.read(cx).value().chars().count())
@@ -480,40 +446,33 @@ impl WorkspaceWindow {
                 } else {
                     format!("{chars} chars · Separate protected guide (zero truncation)")
                 };
-                let (id_s, id_c, id_d) = (pg.id.clone(), pg.id.clone(), pg.id.clone());
-                let (inp_s, inp_c, pg_body_chat) =
-                    (edit_inp.clone(), edit_inp.clone(), pg.body.clone());
+                let id = pg.id.clone();
+                let body = pg.body.clone();
                 el.child(self.render_proposal_review_card(
                     ProposalCardSpec {
-                        card_id: "pref-pending-guide-card",
+                        prefix: "pref-pending-guide",
                         title: format!("Review full-length proposal · {}", pg.title).into(),
                         tier_note,
-                        input: edit_inp.map(|i| (i, "pref-pending-guide-input")),
-                        save_id: "pref-pending-guide-save",
+                        input: edit_inp.clone(),
                         save_label: "Save full entry",
-                        chat_id: "pref-pending-guide-just-this-chat",
-                        dismiss_id: "pref-pending-guide-dismiss",
                     },
-                    move |this, w, cx| {
-                        let edited = inp_s.as_ref().map(|i| i.read(cx).value().to_string());
-                        this.save_pending_guide_proposal(&id_s, edited, w, cx);
-                    },
-                    move |this, w, cx| {
-                        let edited = inp_c
-                            .as_ref()
-                            .map(|i| i.read(cx).value().to_string())
-                            .unwrap_or_else(|| pg_body_chat.clone());
-                        this.save_pending_guide_just_this_chat(&id_c, &edited, w, cx);
-                    },
-                    move |this, w, cx| {
-                        if this.is_any_break_ui_active(cx) || this.session.read(cx).locked {
+                    move |this, action, w, cx| {
+                        if this.proposal_blocked(cx) {
                             return;
                         }
-                        let res = this
-                            .service
-                            .dismiss_guide(&id_d)
-                            .map(|()| "Full-length proposal dismissed.");
-                        this.finish_proposal_save(res, false, w, cx);
+                        let edited = || edit_inp.as_ref().map(|i| i.read(cx).value().to_string());
+                        let res = match action {
+                            ProposalAction::Save => this.service
+                                .approve_pending_guide_for_agent(&id, edited().as_deref())
+                                .map(|_| "Saved full-length entry losslessly on this device (no external files written)."),
+                            ProposalAction::ChatOnly => this.service
+                                .save_just_this_chat_from_guide(&id, edited().as_deref().unwrap_or(&body))
+                                .map(|_| CHAT_ONLY_NOTICE),
+                            ProposalAction::Dismiss => this.service
+                                .dismiss_guide(&id)
+                                .map(|()| "Full-length proposal dismissed."),
+                        };
+                        this.finish_proposal_save(res, !matches!(action, ProposalAction::Dismiss), w, cx);
                     },
                     cx,
                 ))
@@ -537,11 +496,9 @@ impl WorkspaceWindow {
                             format!("pref-ephemeral-rm-{nid}"),
                             "Remove",
                             Btn::Ghost,
-                            self.is_any_break_ui_active(cx) || self.session.read(cx).locked,
+                            self.proposal_blocked(cx),
                             cx.listener(move |this, _, _, cx| {
-                                if this.is_any_break_ui_active(cx)
-                                    || this.session.read(cx).locked
-                                {
+                                if this.proposal_blocked(cx) {
                                     return;
                                 }
                                 this.service.remove_ephemeral_chat_preference(nid);
@@ -597,24 +554,7 @@ impl WorkspaceWindow {
                         ),
                         cx,
                     ))
-                    .child(render_provenance_bucket(
-                        "Included in this request",
-                        PrivacyBadgeTone::LocalOnly,
-                        &rep.included,
-                        cx,
-                    ))
-                    .child(render_provenance_bucket(
-                        "Available (not included)",
-                        PrivacyBadgeTone::Neutral,
-                        &rep.available,
-                        cx,
-                    ))
-                    .child(render_provenance_bucket(
-                        "Excluded",
-                        PrivacyBadgeTone::Caution,
-                        &rep.excluded,
-                        cx,
-                    ))
+                    .children(provenance_buckets(&rep, cx))
                 }),
             )
             .child(self.render_advanced_onefold_card(&store, cx));
@@ -701,12 +641,7 @@ impl WorkspaceWindow {
                                 "Proposed {} ({} chars). Review below before saving.",
                                 prop.storage_tier, prop.char_count
                             );
-                            this.finish_proposal_save(
-                                Ok::<_, std::convert::Infallible>(msg),
-                                false,
-                                window,
-                                cx,
-                            );
+                            this.finish_proposal_save(Ok(msg), false, window, cx);
                         }
                         Err(err) => this.set_pref_notice(err.to_string(), cx),
                     }
@@ -726,13 +661,29 @@ impl WorkspaceWindow {
     fn render_proposal_review_card(
         &self,
         spec: ProposalCardSpec,
-        on_save: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        on_chat: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        on_dismiss: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_action: impl Fn(&mut Self, ProposalAction, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let blocked = self.is_any_break_ui_active(cx) || self.session.read(cx).locked;
-        card_box(spec.card_id, cx)
+        let blocked = self.proposal_blocked(cx);
+        let on_action = Rc::new(on_action);
+        let id = |suffix: &str| format!("{}-{suffix}", spec.prefix);
+        let button = |action| {
+            let (suffix, label, style) = match action {
+                ProposalAction::Save => ("save", spec.save_label, Btn::Primary),
+                ProposalAction::ChatOnly => ("just-this-chat", "Just this chat", Btn::Ghost),
+                ProposalAction::Dismiss => ("dismiss", "Dismiss", Btn::Ghost),
+            };
+            let run = Rc::clone(&on_action);
+            btn(
+                id(suffix),
+                label,
+                style,
+                blocked,
+                cx.listener(move |this, _, w, cx| run(this, action, w, cx)),
+            )
+            .small()
+        };
+        card_box(id("card"), cx)
             .child(
                 wrap_bar()
                     .justify_between()
@@ -740,42 +691,15 @@ impl WorkspaceWindow {
                     .child(section_heading_xs(spec.title))
                     .child(quiet_value(spec.tier_note, cx)),
             )
-            .when_some(spec.input, |el, (inp, id)| {
-                el.child(Input::new(&inp).id(id).w_full())
+            .when_some(spec.input, |el, inp| {
+                el.child(Input::new(&inp).id(id("input")).w_full())
             })
             .child(
                 row_wrap()
                     .gap_2()
-                    .child(
-                        btn(
-                            spec.save_id,
-                            spec.save_label,
-                            Btn::Primary,
-                            blocked,
-                            cx.listener(move |this, _, w, cx| on_save(this, w, cx)),
-                        )
-                        .small(),
-                    )
-                    .child(
-                        btn(
-                            spec.chat_id,
-                            "Just this chat",
-                            Btn::Ghost,
-                            blocked,
-                            cx.listener(move |this, _, w, cx| on_chat(this, w, cx)),
-                        )
-                        .small(),
-                    )
-                    .child(
-                        btn(
-                            spec.dismiss_id,
-                            "Dismiss",
-                            Btn::Ghost,
-                            blocked,
-                            cx.listener(move |this, _, w, cx| on_dismiss(this, w, cx)),
-                        )
-                        .small(),
-                    ),
+                    .child(button(ProposalAction::Save))
+                    .child(button(ProposalAction::ChatOnly))
+                    .child(button(ProposalAction::Dismiss)),
             )
     }
 
@@ -798,16 +722,12 @@ impl WorkspaceWindow {
         )
         .child(
             wrap_bar().children(AiProfileCategory::ALL.into_iter().map(|cat| {
-                let on = store.doc.enabled_categories.contains(&cat);
-                labeled_checkbox(
+                Self::pref_checkbox(
                     format!("pref-cat-{}", cat.as_str()),
                     cat.title(),
-                    on,
-                    false,
-                    cx.listener(move |this, checked, _, cx| {
-                        let res = this.service.set_preference_category_enabled(cat, *checked);
-                        this.apply_pref_result(res, cx);
-                    }),
+                    store.doc.enabled_categories.contains(&cat),
+                    move |service, on| service.set_preference_category_enabled(cat, on),
+                    cx,
                 )
             })),
         )
@@ -815,51 +735,24 @@ impl WorkspaceWindow {
 
     fn render_approved_prefs_card(
         &self,
-        approved_items: Vec<PreferenceItem>,
+        approved_items: Vec<&PreferenceItem>,
         break_mode: BreakUiMode,
         narrow_320: bool,
         prefs_scroll: &gpui_kit::component::VirtualListScrollHandle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let break_rows: Option<Vec<(String, String)>> = match break_mode {
-            BreakUiMode::WorstCase => Some(vec![(
-                format!(
-                    concat!(
-                        "Always lead with exact unified diffs and never truncate {} — verify ",
-                        "https://docs.regents.sh/onefold/v0.2.3/provenance#strict-no-auto-write ",
-                        "before summarizing."
-                    ),
-                    WORST_LONG_NAME
-                ),
-                "Manual · How I Work · 500/500 chars · WorstCase stress entry".into(),
-            )]),
-            BreakUiMode::Huge => Some(
-                (1..=1_024)
-                    .map(|ix| {
-                        (
-                            format!(
-                                concat!(
-                                    "Preference #{:04}: Lead with concrete code changes, ",
-                                    "keep summaries concise, and cite local file paths."
-                                ),
-                                ix
-                            ),
-                            format!("Onefold v0.2.3 · How I Work · 108 chars · row #{ix:04}"),
-                        )
-                    })
-                    .collect(),
-            ),
+        let preview_count = match break_mode {
+            BreakUiMode::WorstCase => Some(1),
+            BreakUiMode::Huge => Some(1_024),
             _ => None,
         };
-        let count = break_rows.as_ref().map_or(approved_items.len(), Vec::len);
+        let count = preview_count.unwrap_or(approved_items.len());
         muted_card_box("pref-approved-list-card", cx)
             .child(section_heading_xs(format!(
                 "Saved preferences ({})",
                 human_plural(count, "item", "items")
             )))
-            .when_some(break_rows.clone(), |el, vrows| {
-                let rows = Arc::new(vrows);
-                let n = rows.len();
+            .when_some(preview_count, |el, n| {
                 let row_h = if narrow_320 { 112.0 } else { 78.0 };
                 let list_h = if n > 1 { 260.0 } else { row_h + 12.0 };
                 el.child(render_virtual_rows(
@@ -870,7 +763,24 @@ impl WorkspaceWindow {
                     prefs_scroll,
                     cx,
                     move |_, ix, _, cx| {
-                        let (text, meta) = &rows[ix];
+                        let (text, meta) = if break_mode == BreakUiMode::WorstCase {
+                            (
+                                format!(
+                                    "Always lead with exact unified diffs and never truncate {WORST_LONG_NAME} — verify \
+                                     https://docs.regents.sh/onefold/v0.2.3/provenance#strict-no-auto-write before summarizing."
+                                ),
+                                "Manual · How I Work · 500/500 chars · WorstCase stress entry".into(),
+                            )
+                        } else {
+                            let row = ix + 1;
+                            (
+                                format!(
+                                    "Preference #{row:04}: Lead with concrete code changes, \
+                                     keep summaries concise, and cite local file paths."
+                                ),
+                                format!("Onefold v0.2.3 · How I Work · 108 chars · row #{row:04}"),
+                            )
+                        };
                         v_flex()
                             .w_full()
                             .min_w_0()
@@ -884,19 +794,19 @@ impl WorkspaceWindow {
                                     .min_w_0()
                                     .text_xs()
                                     .font_medium()
-                                    .child(end_truncate(text, if narrow_320 { 68 } else { 160 })),
+                                    .child(end_truncate(&text, if narrow_320 { 68 } else { 160 })),
                             )
-                            .child(quiet_value(meta.clone(), cx))
+                            .child(quiet_value(meta, cx))
                     },
                 ))
             })
-            .when(break_rows.is_none() && approved_items.is_empty(), |el| {
+            .when(preview_count.is_none() && approved_items.is_empty(), |el| {
                 el.child(quiet_value(
                     "No saved preferences yet. Propose one above or review a candidate.",
                     cx,
                 ))
             })
-            .when(break_rows.is_none(), |el| {
+            .when(preview_count.is_none(), |el| {
                 el.children(approved_items.into_iter().enumerate().map(|(idx, item)| {
                     let item_id = item.id;
                     let shared = item
@@ -918,30 +828,25 @@ impl WorkspaceWindow {
                                 .gap_3()
                                 .flex_wrap()
                                 .items_center()
-                                .child(labeled_checkbox(
+                                .child(Self::pref_checkbox(
                                     format!("pref-enable-{idx}"),
                                     "Enabled",
                                     item.enabled,
-                                    false,
-                                    cx.listener(move |this, checked, _, cx| {
-                                        let res =
-                                            this.service.set_preference_enabled(item_id, *checked);
-                                        this.apply_pref_result(res, cx);
-                                    }),
+                                    move |service, on| service.set_preference_enabled(item_id, on),
+                                    cx,
                                 ))
-                                .child(labeled_checkbox(
+                                .child(Self::pref_checkbox(
                                     format!("pref-share-claude-{idx}"),
                                     "Allow copy to Claude Code",
                                     shared,
-                                    false,
-                                    cx.listener(move |this, checked, _, cx| {
-                                        let res = this.service.set_preference_share_target(
+                                    move |service, on| {
+                                        service.set_preference_share_target(
                                             item_id,
                                             ShareTargetApp::ClaudeCode,
-                                            *checked,
-                                        );
-                                        this.apply_pref_result(res, cx);
-                                    }),
+                                            on,
+                                        )
+                                    },
+                                    cx,
                                 ))
                                 .child(act_btn(
                                     format!("pref-delete-{idx}"),
@@ -959,7 +864,7 @@ impl WorkspaceWindow {
 
     fn render_guides_card(
         &self,
-        visible_guides: Vec<PreferenceGuide>,
+        visible_guides: Vec<&PreferenceGuide>,
         active_guide_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -978,75 +883,65 @@ impl WorkspaceWindow {
                 let is_selected = active_guide_id == Some(guide.id.as_str());
                 let is_pending = guide.status == PreferenceStatus::Pending;
                 let is_manual = matches!(guide.source, GuideSource::LocalManual);
-                let (gid, gid_t, gid_a, gid_d, gid_rm) = (
-                    guide.id.clone(),
-                    guide.id.clone(),
-                    guide.id.clone(),
-                    guide.id.clone(),
-                    guide.id.clone(),
-                );
-                let actions = row_wrap()
-                    .flex_shrink_0()
-                    .when(is_pending, |el| {
-                        el.child(act_btn(
-                            format!("pref-guide-approve-{}", guide.id),
-                            "Approve",
-                            Btn::Primary,
+                let button_id = |name: &str| format!("pref-guide-{name}-{}", guide.id);
+                let actions = row_wrap().flex_shrink_0();
+                let actions = if is_pending {
+                    let review = |approve: bool| {
+                        let id = guide.id.clone();
+                        let (name, label, style) = if approve {
+                            ("approve", "Approve", Btn::Primary)
+                        } else {
+                            ("dismiss", "Dismiss", Btn::Ghost)
+                        };
+                        act_btn(
+                            button_id(name),
+                            label,
+                            style,
                             cx.listener(move |this, _, w, cx| {
-                                let res = this
-                                    .service
-                                    .approve_guide(&gid_a)
-                                    .map(|()| "Guide approved.");
+                                let res = if approve {
+                                    this.service.approve_guide(&id).map(|()| "Guide approved.")
+                                } else {
+                                    this.service.dismiss_guide(&id).map(|()| "Guide dismissed.")
+                                };
                                 this.finish_proposal_save(res, false, w, cx);
                             }),
-                        ))
-                        .child(act_btn(
-                            format!("pref-guide-dismiss-{}", guide.id),
-                            "Dismiss",
-                            Btn::Ghost,
-                            cx.listener(move |this, _, w, cx| {
-                                let res = this
-                                    .service
-                                    .dismiss_guide(&gid_d)
-                                    .map(|()| "Guide dismissed.");
-                                this.finish_proposal_save(res, false, w, cx);
-                            }),
-                        ))
-                    })
-                    .when(!is_pending, |el| {
-                        el.child(labeled_checkbox(
-                            format!("pref-guide-enabled-{}", guide.id),
+                        )
+                    };
+                    actions.child(review(true)).child(review(false))
+                } else {
+                    let (enable_id, select_id) = (guide.id.clone(), guide.id.clone());
+                    actions
+                        .child(Self::pref_checkbox(
+                            button_id("enabled"),
                             "Enabled",
                             guide.enabled,
-                            false,
-                            cx.listener(move |this, checked, _, cx| {
-                                let res = this.service.set_guide_enabled(&gid_t, *checked);
-                                this.apply_pref_result(res, cx);
-                            }),
+                            move |service, on| service.set_guide_enabled(&enable_id, on),
+                            cx,
                         ))
                         .child(btn(
-                            format!("pref-guide-toggle-{}", guide.id),
+                            button_id("toggle"),
                             pick(is_selected, "Selected for Agent", "Select for Agent"),
                             Btn::Ghost,
                             !guide.enabled,
                             cx.listener(move |this, _, _, cx| {
-                                let next = (!is_selected).then(|| gid.clone());
+                                let next = (!is_selected).then(|| select_id.clone());
                                 let res = this.service.set_active_agent_guide(next);
                                 this.apply_pref_result(res, cx);
                             }),
                         ))
                         .when(is_manual && guide.id != "writing", |el| {
+                            let id = guide.id.clone();
                             el.child(act_btn(
-                                format!("pref-guide-delete-{}", guide.id),
+                                button_id("delete"),
                                 "Delete",
                                 Btn::Ghost,
                                 cx.listener(move |this, _, _, cx| {
-                                    let res = this.service.delete_guide(&gid_rm);
+                                    let res = this.service.delete_guide(&id);
                                     this.apply_pref_result(res, cx);
                                 }),
                             ))
                         })
-                    });
+                };
 
                 sub_surface(cx)
                     .child(
@@ -1070,7 +965,7 @@ impl WorkspaceWindow {
                             .text_color(cx.theme().foreground)
                             .child(end_truncate(guide.body.trim(), 220)),
                     )
-                    .when_some(guide.inline_hint.clone(), |el, hint| {
+                    .when_some(guide.inline_hint.as_ref(), |el, hint| {
                         el.child(quiet_value(format!("Inline index hint: {hint}"), cx))
                     })
             }))
@@ -1081,17 +976,9 @@ impl WorkspaceWindow {
         store: &PreferencesStore,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (path_inp, onefold_preview, accept_busy, sel_core, sel_guides, onefold_error) = {
-            let ui = local_ui_entity(&self.window_id, cx).read(cx);
-            (
-                ui.onefold_path_input.clone(),
-                ui.onefold_preview.clone(),
-                ui.onefold_accept_busy,
-                ui.onefold_selected_core.clone(),
-                ui.onefold_selected_guides.clone(),
-                ui.onefold_import_error.clone(),
-            )
-        };
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
+        let path_inp = ui.onefold_path_input.clone();
+        let accept_busy = ui.onefold_accept_busy;
         let locked_now = self.session.read(cx).locked;
         muted_card_box("pref-advanced-onefold-card", cx)
             .child(act_btn(
@@ -1130,7 +1017,7 @@ impl WorkspaceWindow {
                         this.inspect_onefold_folder_action(&path_str, cx);
                     }),
                 ))
-                .when_some(onefold_error, |el, err| {
+                .when_some(ui.onefold_import_error.clone(), |el, err| {
                     el.child(banner(
                         NoticeTone::ErrorRed,
                         "Read-Only Inspection Error",
@@ -1138,9 +1025,10 @@ impl WorkspaceWindow {
                         cx,
                     ))
                 })
-                .when_some(onefold_preview, |el, prev| {
+                .when_some(ui.onefold_preview.as_ref(), |el, prev| {
                     let conflict_total = prev.conflicts.len();
-                    let nothing_selected = sel_core.is_empty() && sel_guides.is_empty();
+                    let nothing_selected = ui.onefold_selected_core.is_empty()
+                        && ui.onefold_selected_guides.is_empty();
                     let preview_accept = prev.preview.clone();
                     el.child(banner(
                         NoticeTone::InfoBlue,
@@ -1184,7 +1072,7 @@ impl WorkspaceWindow {
                                 frag.layer_label,
                                 end_truncate(&frag.text, 44)
                             ),
-                            sel_core.contains(&idx),
+                            ui.onefold_selected_core.contains(&idx),
                             false,
                             cx.listener(move |this, on, _, cx| {
                                 this.update_local_ui(cx, |s| {
@@ -1194,16 +1082,15 @@ impl WorkspaceWindow {
                         )
                     }))
                     .children(prev.preview.guide_candidates.iter().map(|g| {
-                        let (gid, gid_cb) = (g.id.clone(), g.id.clone());
+                        let gid = g.id.clone();
                         labeled_checkbox(
                             format!("onefold-guide-sel-{gid}"),
                             format!("Guide: {} ({})", g.id, g.layer_label),
-                            sel_guides.contains(&gid),
+                            ui.onefold_selected_guides.contains(&gid),
                             false,
                             cx.listener(move |this, on, _, cx| {
-                                let id = gid_cb.clone();
                                 this.update_local_ui(cx, |s| {
-                                    toggle_set(&mut s.onefold_selected_guides, id, *on);
+                                    toggle_set(&mut s.onefold_selected_guides, gid.clone(), *on);
                                 });
                             }),
                         )
@@ -1214,118 +1101,102 @@ impl WorkspaceWindow {
                         Btn::Primary,
                         nothing_selected || accept_busy || locked_now,
                         cx.listener(move |this, _, window, cx| {
-                            if this.session.read(cx).locked
-                                || this.service.snapshot().is_ok_and(|s| s.locked)
-                            {
-                                return;
-                            }
-                            let captured_svc_gen = this
-                                .service
-                                .snapshot()
-                                .map_or(0, |s| s.service_generation);
-                            let ent = local_ui_entity(&this.window_id, cx);
-                            let (cores, guides, captured_gen) = ent.update(cx, |s, cx| {
-                                if s.onefold_accept_busy {
-                                    return (BTreeSet::new(), BTreeSet::new(), 0);
-                                }
-                                let c = s.onefold_selected_core.clone();
-                                let g = s.onefold_selected_guides.clone();
-                                if c.is_empty() && g.is_empty() {
-                                    return (c, g, 0);
-                                }
-                                s.onefold_accept_busy = true;
-                                s.import_gen = s.import_gen.saturating_add(1);
-                                s.onefold_import_error = None;
-                                cx.notify();
-                                (c, g, s.import_gen)
-                            });
-                            if captured_gen == 0 || (cores.is_empty() && guides.is_empty()) {
-                                return;
-                            }
-                            let svc = this.service.clone();
-                            let prev = preview_accept.clone();
-                            let weak_ent = ent.downgrade();
-                            let win_handle = window.window_handle();
-                            cx.spawn(async move |weak_self, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        svc.accept_onefold_import_if_unchanged(
-                                            &prev, &cores, &guides, false,
-                                        )
-                                    })
-                                    .await;
-                                let is_current = weak_ent
-                                    .update(cx, |s, cx| {
-                                        if s.import_gen != captured_gen {
-                                            return false;
-                                        }
-                                        s.onefold_accept_busy = false;
-                                        cx.notify();
-                                        true
-                                    })
-                                    .unwrap_or(false);
-                                if !is_current {
-                                    return;
-                                }
-                                let _ = cx.update_window(win_handle, |_, window, cx| {
-                                    let _ = weak_self.update(cx, |this, cx| {
-                                        let snap_ok = this.service.snapshot().is_ok_and(|s| {
-                                            !s.locked && s.service_generation == captured_svc_gen
-                                        });
-                                        if this.session.read(cx).locked || !snap_ok {
-                                            return;
-                                        }
-                                        match res {
-                                            Ok(OnefoldAcceptOutcome::Imported {
-                                                items,
-                                                guides,
-                                            }) => {
-                                                this.update_local_ui(cx, |s| {
-                                                    s.onefold_preview = None;
-                                                });
-                                                let msg = format!(
-                                                    "Imported {} and {} as Pending review. Zero external files written.",
-                                                    human_plural(
-                                                        items,
-                                                        "preference item",
-                                                        "preference items"
-                                                    ),
-                                                    human_plural(guides, "guide", "guides"),
-                                                );
-                                                this.finish_proposal_save(
-                                                    Ok::<_, String>(msg),
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                            Ok(OnefoldAcceptOutcome::Stale { refreshed }) => {
-                                                this.update_local_ui(cx, |s| {
-                                                    apply_onefold_preview_selection(s, *refreshed);
-                                                });
-                                                this.set_pref_notice(
-                                                    concat!(
-                                                        "The Onefold folder changed during review. ",
-                                                        "Review the updated preview before importing."
-                                                    ),
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            }
-                                            Err(err) => {
-                                                this.set_pref_notice(err.to_string(), cx);
-                                                cx.notify();
-                                            }
-                                        }
-                                    });
-                                });
-                            })
-                            .detach();
+                            this.accept_onefold_selection(&preview_accept, window, cx);
                         }),
                     ))
                 })
             })
+    }
+
+    fn accept_onefold_selection(
+        &mut self,
+        preview: &OnefoldImportPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked || self.service.snapshot().is_ok_and(|s| s.locked) {
+            return;
+        }
+        let captured_svc_gen = self.service.snapshot().map_or(0, |s| s.service_generation);
+        let ent = local_ui_entity(&self.window_id, cx);
+        let Some((cores, guides, captured_gen)) = ent.update(cx, |s, cx| {
+            if s.onefold_accept_busy
+                || (s.onefold_selected_core.is_empty() && s.onefold_selected_guides.is_empty())
+            {
+                return None;
+            }
+            s.onefold_accept_busy = true;
+            s.import_gen = s.import_gen.saturating_add(1);
+            s.onefold_import_error = None;
+            cx.notify();
+            Some((
+                s.onefold_selected_core.clone(),
+                s.onefold_selected_guides.clone(),
+                s.import_gen,
+            ))
+        }) else {
+            return;
+        };
+        let svc = self.service.clone();
+        let prev = preview.clone();
+        let weak_ent = ent.downgrade();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    svc.accept_onefold_import_if_unchanged(&prev, &cores, &guides, false)
+                })
+                .await;
+            let is_current = weak_ent
+                .update(cx, |s, cx| {
+                    if s.import_gen != captured_gen {
+                        return false;
+                    }
+                    s.onefold_accept_busy = false;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !is_current {
+                return;
+            }
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak_self.update(cx, |this, cx| {
+                    let snap_ok = this.service.snapshot().is_ok_and(|s| {
+                        !s.locked && s.service_generation == captured_svc_gen
+                    });
+                    if this.session.read(cx).locked || !snap_ok {
+                        return;
+                    }
+                    match res {
+                        Ok(OnefoldAcceptOutcome::Imported { items, guides }) => {
+                            this.update_local_ui(cx, |s| s.onefold_preview = None);
+                            let items = human_plural(items, "preference item", "preference items");
+                            let guides = human_plural(guides, "guide", "guides");
+                            let msg = format!(
+                                "Imported {items} and {guides} as Pending review. Zero external files written."
+                            );
+                            this.finish_proposal_save(Ok(msg), false, window, cx);
+                        }
+                        Ok(OnefoldAcceptOutcome::Stale { refreshed }) => {
+                            this.update_local_ui(cx, |s| {
+                                apply_onefold_preview_selection(s, *refreshed);
+                            });
+                            this.set_pref_notice(
+                                concat!(
+                                    "The Onefold folder changed during review. ",
+                                    "Review the updated preview before importing."
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(err) => this.set_pref_notice(err.to_string(), cx),
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     fn inspect_onefold_folder_action(&mut self, raw_path: &str, cx: &mut Context<Self>) {
@@ -1377,7 +1248,7 @@ impl WorkspaceWindow {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let store = self.prefs.read(cx).clone();
+        let store = self.prefs.read(cx);
         let summary_text = match &store.agent_preview {
             Some(prev) if prev.personalization_active => {
                 format!(
@@ -1387,12 +1258,7 @@ impl WorkspaceWindow {
             }
             _ => "Preferences off".into(),
         };
-        let provenance = self
-            .service
-            .provenance_breakdown(&ResolveRequest::for_local_agent(
-                store.doc.active_agent_guide_id.clone(),
-            ))
-            .ok();
+        let provenance = self.agent_provenance(store);
         let active_tid = self.service.workspace_agent_snapshot().active_thread_id;
         let active_juniper_run = store.last_juniper_run.clone().filter(|_| {
             store
@@ -1420,27 +1286,19 @@ impl WorkspaceWindow {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
-                    .child(labeled_checkbox(
+                    .child(Self::pref_checkbox(
                         "chat-personalization-toggle",
                         "Chat personalization",
                         store.doc.chat_personalization_enabled,
-                        false,
-                        cx.listener(|this, checked, _, cx| {
-                            // Field-scoped update (Invariant #3)
-                            let res = this.service.set_chat_personalization_enabled(*checked);
-                            this.apply_pref_result(res, cx);
-                        }),
+                        DesktopService::set_chat_personalization_enabled,
+                        cx,
                     ))
-                    .child(labeled_checkbox(
+                    .child(Self::pref_checkbox(
                         "agent-personalization-toggle",
                         "Local Agent",
                         store.doc.agent_personalization_enabled,
-                        false,
-                        cx.listener(|this, checked, _, cx| {
-                            // Field-scoped update (Invariant #3)
-                            let res = this.service.set_agent_personalization_enabled(*checked);
-                            this.apply_pref_result(res, cx);
-                        }),
+                        DesktopService::set_agent_personalization_enabled,
+                        cx,
                     ))
                     .child(quiet_value(summary_text, cx).id("agent-prefs-summary"))
                     .child(act_btn(
@@ -1463,8 +1321,8 @@ impl WorkspaceWindow {
             .when(store.show_preferences_used_details, |el| {
                 let active_entries = active_juniper_run
                     .as_ref()
-                    .map(|r| r.preferences_used.selected_items.clone())
-                    .or_else(|| store.agent_preview.as_ref().map(|p| p.eligible.clone()))
+                    .map(|r| r.preferences_used.selected_items.as_slice())
+                    .or_else(|| store.agent_preview.as_ref().map(|p| p.eligible.as_slice()))
                     .unwrap_or_default();
                 el.child(
                     muted_card_box("chat-prefs-details-card", cx)
@@ -1494,7 +1352,7 @@ impl WorkspaceWindow {
                                 cx,
                             ))
                         })
-                        .children(active_entries.into_iter().map(|e| {
+                        .children(active_entries.iter().map(|e| {
                             div()
                                 .text_xs()
                                 .child(format!("[Included] \"{}\" — {}", e.text, e.source_label))
@@ -1612,12 +1470,31 @@ impl WorkspaceWindow {
             })
     }
 
+    fn share_button<T: 'static>(
+        id: &'static str,
+        label: &'static str,
+        kind: Btn,
+        request: impl Fn(&DesktopService) -> Result<T, ServiceError> + 'static,
+        apply: impl Fn(&mut PreferencesStore, T) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        act_btn(
+            id,
+            label,
+            kind,
+            cx.listener(move |this, _, _, cx| match request(&this.service) {
+                Ok(value) => this.update_prefs(cx, |store| apply(store, value)),
+                Err(err) => this.set_pref_notice(err.to_string(), cx),
+            }),
+        )
+    }
+
     /// Surface 3 (inside `CloakSphere::Apps`): Connected Apps optional external sharing card.
     pub(crate) fn render_connected_apps_share_card(
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let store = self.prefs.read(cx).clone();
+        let store = self.prefs.read(cx);
         muted_card_box("apps-share-preferences-card", cx)
             .child(section_heading_sm("Connected Apps · Share preferences"))
             .child(quiet_value(
@@ -1632,59 +1509,45 @@ impl WorkspaceWindow {
             .child(
                 row_wrap()
                     .gap_2()
-                    .child(act_btn(
+                    .child(Self::share_button(
                         "apps-share-preview-claude",
                         "Preview Share (Claude Code)",
                         Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            match this
-                                .service
-                                .plan_external_share(&[ShareTargetApp::ClaudeCode])
-                            {
-                                Ok(prev) => this.update_prefs(cx, |p| {
-                                    p.pending_share_preview = Some(prev);
-                                    p.status_notice = None;
-                                }),
-                                Err(err) => this.set_pref_notice(err.to_string(), cx),
-                            }
-                        }),
+                        |service| service.plan_external_share(&[ShareTargetApp::ClaudeCode]),
+                        |p, preview| {
+                            p.pending_share_preview = Some(preview);
+                            p.status_notice = None;
+                        },
+                        cx,
                     ))
-                    .child(act_btn(
+                    .child(Self::share_button(
                         "apps-share-check",
                         "Check Status",
                         Btn::Ghost,
-                        cx.listener(|this, _, _, cx| match this.service.check_external_share() {
-                            Ok(rep) => this.update_prefs(cx, |p| p.last_share_check = Some(rep)),
-                            Err(err) => this.set_pref_notice(err.to_string(), cx),
-                        }),
+                        DesktopService::check_external_share,
+                        |p, report| p.last_share_check = Some(report),
+                        cx,
                     ))
-                    .child(act_btn(
+                    .child(Self::share_button(
                         "apps-share-remove-preview",
                         "Preview Removal",
                         Btn::Ghost,
-                        cx.listener(|this, _, _, cx| match this.service.plan_external_remove() {
-                            Ok(rem) => this.update_prefs(cx, |p| p.last_remove_preview = Some(rem)),
-                            Err(err) => this.set_pref_notice(err.to_string(), cx),
-                        }),
+                        DesktopService::plan_external_remove,
+                        |p, plan| p.last_remove_preview = Some(plan),
+                        cx,
                     )),
             )
-            .when_some(store.pending_share_preview.clone(), |el, prev| {
+            .when_some(store.pending_share_preview.as_ref(), |el, prev| {
                 let (pid, dig) = (prev.plan_id.clone(), prev.plan_digest_sha256.clone());
+                let shared =
+                    human_plural(prev.included_item_ids.len(), "shared item", "shared items");
+                let private =
+                    human_plural(prev.excluded_private_count, "private item", "private items");
                 el.child(
                     sub_surface(cx)
                         .id("apps-share-plan-preview")
                         .child(section_heading_xs(format!(
-                            "Plan ready: {}, {} excluded",
-                            human_plural(
-                                prev.included_item_ids.len(),
-                                "shared item",
-                                "shared items"
-                            ),
-                            human_plural(
-                                prev.excluded_private_count,
-                                "private item",
-                                "private items"
-                            ),
+                            "Plan ready: {shared}, {private} excluded"
                         )))
                         .children(prev.targets.iter().map(|t| {
                             div().text_xs().child(format!(
@@ -1695,73 +1558,57 @@ impl WorkspaceWindow {
                                 t.projected_bytes
                             ))
                         }))
-                        .child(act_btn(
+                        .child(Self::share_button(
                             "apps-share-apply",
                             "Approve & Copy",
                             Btn::Primary,
-                            cx.listener(move |this, _, _, cx| {
-                                match this.service.apply_external_share(&pid, &dig, true) {
-                                    Ok(applied) => this.update_prefs(cx, |p| {
-                                        p.pending_share_preview = None;
-                                        p.last_share_result = Some(applied);
-                                        p.status_notice =
-                                            Some("Copied approved preferences.".into());
-                                    }),
-                                    Err(err) => this.set_pref_notice(err.to_string(), cx),
-                                }
-                            }),
+                            move |service| service.apply_external_share(&pid, &dig, true),
+                            |p, applied| {
+                                p.pending_share_preview = None;
+                                p.last_share_result = Some(applied);
+                                p.status_notice = Some("Copied approved preferences.".into());
+                            },
+                            cx,
                         )),
                 )
             })
-            .when_some(store.last_share_result.clone(), |el, res| {
+            .when_some(store.last_share_result.as_ref(), |el, res| {
                 el.child(div().text_xs().child(format!(
                     "Copied to {} · Doctor check: {}",
                     human_plural(res.applied_targets.len(), "target", "targets"),
                     pick(res.doctor_ok, "OK", "Needs review")
                 )))
             })
-            .when_some(store.last_share_check.clone(), |el, chk| {
+            .when_some(store.last_share_check.as_ref(), |el, chk| {
                 el.child(div().text_xs().child(format!(
                     "Share status check: {} ({})",
                     pick(chk.ok, "Healthy", "Drift detected"),
                     human_plural(chk.target_statuses.len(), "target", "targets")
                 )))
             })
-            .when_some(store.last_remove_preview.clone(), |el, rem| {
-                el.child(
-                    sub_surface(cx)
-                        .child(div().text_xs().child(format!(
-                            "Removal preview: {}. {}",
-                            human_plural(
-                                rem.items_to_remove.len(),
-                                "managed block",
-                                "managed blocks"
-                            ),
-                            rem.disclosure
-                        )))
-                        .child(act_btn(
-                            "apps-share-remove-apply",
-                            "Confirm Remove",
-                            Btn::Danger,
-                            cx.listener(|this, _, _, cx| {
-                                match this.service.apply_external_remove(true) {
-                                    Ok(done) => this.update_prefs(cx, |p| {
-                                        p.last_remove_preview = None;
-                                        p.status_notice = Some(format!(
-                                            "Removed {}; preserved {}.",
-                                            human_plural(done.removed_count, "block", "blocks"),
-                                            human_plural(
-                                                done.preserved_user_lines_total,
-                                                "user line",
-                                                "user lines"
-                                            ),
-                                        ));
-                                    }),
-                                    Err(err) => this.set_pref_notice(err.to_string(), cx),
-                                }
-                            }),
-                        )),
-                )
+            .when_some(store.last_remove_preview.as_ref(), |el, rem| {
+                let blocks =
+                    human_plural(rem.items_to_remove.len(), "managed block", "managed blocks");
+                let preview = format!("Removal preview: {blocks}. {}", rem.disclosure);
+                el.child(sub_surface(cx).child(div().text_xs().child(preview)).child(
+                    Self::share_button(
+                        "apps-share-remove-apply",
+                        "Confirm Remove",
+                        Btn::Danger,
+                        |service| service.apply_external_remove(true),
+                        |p, done| {
+                            p.last_remove_preview = None;
+                            let removed = human_plural(done.removed_count, "block", "blocks");
+                            let kept = human_plural(
+                                done.preserved_user_lines_total,
+                                "user line",
+                                "user lines",
+                            );
+                            p.status_notice = Some(format!("Removed {removed}; preserved {kept}."));
+                        },
+                        cx,
+                    ),
+                ))
             })
             .when_some(store.status_notice.clone(), |el, msg| {
                 el.child(quiet_value(msg, cx))
@@ -1769,8 +1616,18 @@ impl WorkspaceWindow {
     }
 }
 
+fn provenance_buckets(report: &PreferenceProvenanceReport, cx: &App) -> [Stateful<Div>; 3] {
+    use PrivacyBadgeTone::{Caution, LocalOnly, Neutral};
+    [
+        ("Included in this request", LocalOnly, &report.included),
+        ("Available (not included)", Neutral, &report.available),
+        ("Excluded", Caution, &report.excluded),
+    ]
+    .map(|(title, tone, rows)| render_provenance_bucket(title, tone, rows, cx))
+}
+
 fn render_provenance_bucket(
-    title: &str,
+    title: &'static str,
     tone: PrivacyBadgeTone,
     rows: &[ProvenanceRow],
     cx: &App,
@@ -1781,13 +1638,12 @@ fn render_provenance_bucket(
             .py_1p5()
             .justify_between()
             .items_center()
-            .child(section_heading_xs(title.to_owned()))
+            .child(section_heading_xs(title))
             .child(privacy_pill(rows.len().to_string(), tone, cx)),
     );
+    let note = |msg: String| div().px_2p5().py_1p5().child(quiet_value(msg, cx));
     if rows.is_empty() {
-        return grp
-            .child(row_divider(cx))
-            .child(div().px_2p5().py_1p5().child(quiet_value("None", cx)));
+        return grp.child(row_divider(cx)).child(note("None".into()));
     }
     for row in rows.iter().take(6) {
         let bytes = if row.bytes > 0 {
@@ -1803,15 +1659,10 @@ fn render_provenance_bucket(
         ));
     }
     if rows.len() > 6 {
+        let extra = human_plural(rows.len() - 6, "item", "items");
         grp = grp
             .child(row_divider(cx))
-            .child(div().px_2p5().py_1p5().child(quiet_value(
-                format!(
-                    "+{} more in this bucket",
-                    human_plural(rows.len() - 6, "item", "items")
-                ),
-                cx,
-            )));
+            .child(note(format!("+{extra} more in this bucket")));
     }
     grp
 }

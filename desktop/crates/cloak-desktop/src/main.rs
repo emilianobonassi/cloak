@@ -74,29 +74,25 @@ struct MainWindowRegistry {
 
 impl Global for MainWindowRegistry {}
 
+type MainWindow = (AnyWindowHandle, Entity<WorkspaceWindow>);
+
 fn open_main_window(
-    cfg: &MainWindowConfig,
+    cfg: MainWindowConfig,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     cx: &mut App,
-) -> Task<Result<(AnyWindowHandle, Entity<WorkspaceWindow>)>> {
+) -> Task<Result<MainWindow>> {
     let (initial_display_id, initial_bounds) = if cfg.persist_window_frame {
         load_clamped_window_bounds(&cfg.frame_data_dir, MAIN_WINDOW_FRAME, cx)
     } else {
         default_window_bounds(MAIN_WINDOW_FRAME, cx)
     };
-    let svc_for_win = cfg.service.clone();
-    let lock_for_win = Arc::clone(&cfg.instance_lock);
-    let fixture_pilot = cfg.fixture_pilot;
-    let persist_window_frame = cfg.persist_window_frame;
-    let frame_dir_for_win = cfg.frame_data_dir.clone();
-    let title = cfg.window_title.clone();
     gpui_kit::open_window(
         WindowOptions {
             display_id: initial_display_id,
             window_bounds: Some(initial_bounds),
             window_min_size: Some(MAIN_WINDOW_FRAME.min_size()),
             titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
+                title: Some(cfg.window_title.into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -105,22 +101,22 @@ fn open_main_window(
         move |window, cx| {
             let entity = cx.new(|cx| {
                 WorkspaceWindow::new_with_first_frame_probe(
-                    svc_for_win,
-                    if fixture_pilot {
+                    cfg.service,
+                    if cfg.fixture_pilot {
                         "main-pilot-window"
                     } else {
                         "main-cloak-window"
                     },
                     first_frame_probe,
-                    Some(lock_for_win),
+                    Some(cfg.instance_lock),
                     window,
                     cx,
                 )
             });
-            if persist_window_frame {
+            if cfg.persist_window_frame {
                 entity.update(cx, |ws, cx| {
                     let subs = attach_window_frame_debounced_quit(
-                        frame_dir_for_win,
+                        cfg.frame_data_dir,
                         MAIN_WINDOW_FRAME,
                         window,
                         cx,
@@ -133,35 +129,58 @@ fn open_main_window(
     )
 }
 
+fn activate_window(window: &mut Window, cx: &mut App) {
+    cx.activate(true);
+    window.activate_window();
+}
+
 fn finish_open_main_window(
-    win_handle: AnyWindowHandle,
-    view_entity: &Entity<WorkspaceWindow>,
+    opened: Result<MainWindow>,
     initial_url: Option<String>,
-    activate: bool,
+    reopen: bool,
     cx: &mut App,
-) -> bool {
-    let quitting = cx
-        .try_global::<MainWindowRegistry>()
-        .is_none_or(|g| g.quitting);
-    if quitting {
-        let _ = cx.update_window(win_handle, |_, window, _| window.remove_window());
-        return false;
-    }
-    let pending = cx.update_global::<MainWindowRegistry, Vec<String>>(|g, _| {
-        g.opening = false;
-        g.quit_flush_reopen_requested = false;
-        g.active = Some((win_handle, view_entity.downgrade()));
-        std::mem::take(&mut g.pending_urls)
-    });
-    let pending_action = take_pending_tray_action(cx);
-    let urls: Vec<String> = initial_url.into_iter().chain(pending).collect();
-    if activate || !urls.is_empty() || pending_action.is_some() {
-        let _ = cx.update_window(win_handle, |_, window, cx| {
-            if activate {
-                cx.activate(true);
-                window.activate_window();
+) -> Option<MainWindow> {
+    let (win_handle, view_entity) = match opened {
+        Ok(pair) => pair,
+        Err(err) => {
+            let verb = if reopen { "reopen" } else { "open" };
+            eprintln!("cloak-desktop: failed to {verb} native window: {err:#}");
+            if cx.has_global::<MainWindowRegistry>() {
+                let registry = cx.global_mut::<MainWindowRegistry>();
+                registry.opening = false;
+                registry.pending_urls.clear();
             }
-            for url in &urls {
+            if reopen {
+                set_pending_tray_action(None, cx);
+            } else {
+                set_closed_window_tray_handler(None, cx);
+                cx.quit();
+            }
+            return None;
+        }
+    };
+    if cx
+        .try_global::<MainWindowRegistry>()
+        .is_none_or(|g| g.quitting)
+    {
+        let _ = cx.update_window(win_handle, |_, window, _| window.remove_window());
+        if !reopen {
+            set_closed_window_tray_handler(None, cx);
+        }
+        return None;
+    }
+    let registry = cx.global_mut::<MainWindowRegistry>();
+    registry.opening = false;
+    registry.quit_flush_reopen_requested = false;
+    registry.active = Some((win_handle, view_entity.downgrade()));
+    let pending = std::mem::take(&mut registry.pending_urls);
+    let pending_action = take_pending_tray_action(cx);
+    if reopen || initial_url.is_some() || !pending.is_empty() || pending_action.is_some() {
+        let _ = cx.update_window(win_handle, |_, window, cx| {
+            if reopen {
+                activate_window(window, cx);
+            }
+            for url in initial_url.iter().chain(&pending) {
                 view_entity.update(cx, |view, cx| {
                     let _ = view.apply_deep_link(url, window, cx);
                 });
@@ -173,82 +192,75 @@ fn finish_open_main_window(
             }
         });
     }
-    true
+    Some((win_handle, view_entity))
 }
 
-fn spawn_reopened_main_window(cfg: MainWindowConfig, cx: &mut App) {
-    let open_task = open_main_window(&cfg, None, cx);
-    cx.spawn(async move |cx| match open_task.await {
-        Ok((win_handle, view_entity)) => {
-            cx.update(|cx| {
-                let _ = finish_open_main_window(win_handle, &view_entity, None, true, cx);
-            });
-        }
-        Err(err) => {
-            eprintln!("cloak-desktop: failed to reopen native window: {err:#}");
-            cx.update(|cx| {
-                if cx.has_global::<MainWindowRegistry>() {
-                    cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                        g.opening = false;
-                        g.pending_urls.clear();
-                    });
-                }
-                set_pending_tray_action(None, cx);
-            });
-        }
+fn reopen_main_window(url: Option<String>, cx: &mut App) {
+    let Some(registry) = cx.try_global::<MainWindowRegistry>() else {
+        return;
+    };
+    if url.is_some() && registry.quitting {
+        return;
+    }
+    if let Some((handle, view)) = registry.active.clone()
+        && cx
+            .update_window(handle, |_, window, cx| {
+                activate_window(window, cx);
+                let Some(url) = &url else { return true };
+                view.update(cx, |view, cx| {
+                    let _ = view.apply_deep_link(url, window, cx);
+                })
+                .is_ok()
+            })
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let registry = cx.global_mut::<MainWindowRegistry>();
+    if url.is_some() {
+        registry.active = None;
+    }
+    if registry.quitting || !registry.config.allow_reopen {
+        return;
+    }
+    if let Some(url) = url
+        && registry.pending_urls.len() < 32
+    {
+        registry.pending_urls.push(url);
+    }
+    if registry.opening {
+        return;
+    }
+    registry.active = None;
+    registry.opening = true;
+    let cfg = registry.config.clone();
+    cx.activate(true);
+    let open_task = open_main_window(cfg, None, cx);
+    cx.spawn(async move |cx| {
+        let opened = open_task.await;
+        let _ = cx.update(|cx| finish_open_main_window(opened, None, true, cx));
     })
     .detach();
 }
 
-fn reopen_main_window(cx: &mut App) {
-    let active = cx
-        .try_global::<MainWindowRegistry>()
-        .and_then(|g| g.active.as_ref().map(|(h, _)| *h));
-    if let Some(handle) = active
-        && cx
-            .update_window(handle, |_, window, cx| {
-                cx.activate(true);
-                window.activate_window();
-            })
-            .is_ok()
-    {
-        return;
-    }
-    let Some(cfg) = cx.try_global::<MainWindowRegistry>().and_then(|g| {
-        (!g.quitting && g.config.allow_reopen && !g.opening).then(|| g.config.clone())
-    }) else {
-        return;
-    };
-    cx.update_global::<MainWindowRegistry, _>(|g, _| {
-        g.active = None;
-        g.opening = true;
-    });
-    cx.activate(true);
-    spawn_reopened_main_window(cfg, cx);
+fn has_live_main_window(cx: &mut App) -> bool {
+    cx.try_global::<MainWindowRegistry>()
+        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
+        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok())
 }
 
 fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
-    let Some((quitting, active, service, allow_reopen)) =
-        cx.try_global::<MainWindowRegistry>().map(|g| {
-            (
-                g.quitting,
-                g.active.as_ref().map(|(h, _)| *h),
-                g.config.service.clone(),
-                g.config.allow_reopen,
-            )
-        })
-    else {
+    let Some(registry) = cx.try_global::<MainWindowRegistry>() else {
         return;
     };
-    if quitting {
+    if registry.quitting {
         return;
     }
-    let has_live = active.is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok())
-        || has_live_workspace_window(cx);
-    if has_live {
-        cx.update_global::<MainWindowRegistry, _>(|g, _| {
-            g.quit_flush_reopen_requested = false;
-        });
+    let allow_reopen = registry.config.allow_reopen;
+    let service = registry.config.service.clone();
+    if has_live_main_window(cx) || has_live_workspace_window(cx) {
+        cx.global_mut::<MainWindowRegistry>()
+            .quit_flush_reopen_requested = false;
         return;
     }
     if action == TrayAction::Quit {
@@ -257,34 +269,27 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
             cx.quit();
             return;
         }
-        let already_flushed = cx
-            .try_global::<MainWindowRegistry>()
-            .is_some_and(|g| g.quit_flush_reopen_requested);
-        if already_flushed {
-            cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                g.quit_flush_reopen_requested = false;
-            });
-            set_pending_tray_action(Some(TrayAction::Quit), cx);
-            reopen_main_window(cx);
+        // A second quit callback after the save attempt needs a window for recovery.
+        if !cx
+            .global::<MainWindowRegistry>()
+            .quit_flush_reopen_requested
+        {
+            if cx.windows().is_empty() {
+                cx.global_mut::<MainWindowRegistry>()
+                    .quit_flush_reopen_requested = true;
+            }
+            request_quit(service, cx);
             return;
         }
-        if cx.windows().is_empty() {
-            cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                g.quit_flush_reopen_requested = true;
-            });
-        }
-        request_quit(service, cx);
-        return;
     }
     if action == TrayAction::LockNow {
-        cx.update_global::<MainWindowRegistry, _>(|g, _| {
-            g.quit_flush_reopen_requested = false;
-        });
+        cx.global_mut::<MainWindowRegistry>()
+            .quit_flush_reopen_requested = false;
         set_pending_tray_action(None, cx);
         cancel_active_update(None, cx);
         let svc_for_flush = service.clone();
         cx.spawn(async move |cx| {
-            let state = cx
+            let (door, snap) = cx
                 .background_executor()
                 .spawn(async move {
                     let _ = service.handle_lifecycle_event(LifecycleEvent::SessionLock);
@@ -294,7 +299,6 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
                     (door, snap)
                 })
                 .await;
-            let (door, snap) = state;
             let locked = snap.as_ref().is_none_or(|s| s.locked);
             let offline = snap.as_ref().is_some_and(|s| s.offline_session_enforced);
             let profile = snap.map_or(
@@ -317,58 +321,11 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
         .detach();
         return;
     }
-    if !allow_reopen {
-        return;
-    }
-    cx.update_global::<MainWindowRegistry, _>(|g, _| {
-        g.quit_flush_reopen_requested = false;
-    });
-    set_pending_tray_action(Some(action), cx);
-    reopen_main_window(cx);
-}
-
-fn deliver_or_reopen_url(url: String, cx: &mut App) {
-    let Some((quitting, active)) = cx
-        .try_global::<MainWindowRegistry>()
-        .map(|g| (g.quitting, g.active.clone()))
-    else {
-        return;
-    };
-    if quitting {
-        return;
-    }
-    if let Some((handle, weak_view)) = active
-        && cx
-            .update_window(handle, |_, window, cx| {
-                cx.activate(true);
-                window.activate_window();
-                weak_view
-                    .update(cx, |view, cx| {
-                        let _ = view.apply_deep_link(&url, window, cx);
-                    })
-                    .is_ok()
-            })
-            .unwrap_or(false)
-    {
-        return;
-    }
-    let to_open = cx.update_global::<MainWindowRegistry, Option<MainWindowConfig>>(|g, _| {
-        g.active = None;
-        if g.quitting || !g.config.allow_reopen {
-            return None;
-        }
-        if g.pending_urls.len() < 32 {
-            g.pending_urls.push(url);
-        }
-        if g.opening {
-            return None;
-        }
-        g.opening = true;
-        Some(g.config.clone())
-    });
-    if let Some(cfg) = to_open {
-        cx.activate(true);
-        spawn_reopened_main_window(cfg, cx);
+    if allow_reopen {
+        cx.global_mut::<MainWindowRegistry>()
+            .quit_flush_reopen_requested = false;
+        set_pending_tray_action(Some(action), cx);
+        reopen_main_window(None, cx);
     }
 }
 
@@ -441,15 +398,14 @@ mod macos_automation {
                 && service.snapshot().is_ok_and(|s| !s.locked)
                 && cx
                     .update_window(front, |_, window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
+                        activate_window(window, cx);
                     })
                     .is_ok()
             {
                 return true;
             }
             if main.is_none() {
-                reopen_main_window(cx);
+                reopen_main_window(None, cx);
             }
             false
         });
@@ -575,8 +531,7 @@ mod macos_automation {
                 .then_some(Reply::Done)
                 .ok_or("Cloak could not switch security profiles.");
         }
-        cx.activate(true);
-        window.activate_window();
+        activate_window(window, cx);
         let destination = match action {
             Action::ShowChat => {
                 view.select_sphere(CloakSphere::Chat, window, cx);
@@ -735,6 +690,7 @@ struct BundleProbeReport {
     helpers: Vec<BundledHelperStatus>,
 }
 
+#[derive(Default)]
 struct BundleContext {
     bundle_id: Option<String>,
     display_name: Option<String>,
@@ -793,118 +749,73 @@ fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
-    let manifest_channel = manifest_channel_value(exe);
-    let empty = BundleContext {
-        bundle_id: None,
-        display_name: None,
-        short_version: None,
-        build_version: None,
-        bundle_dir_name: None,
-        manifest_channel: manifest_channel.clone(),
-        exe_dir_is_dev: false,
-        helpers_dir: None,
-        app_icon_path: None,
+    let mut bundle = BundleContext {
+        manifest_channel: manifest_channel_value(exe),
+        ..Default::default()
     };
     let Some(exe_dir) = exe.and_then(Path::parent) else {
-        return empty;
+        return bundle;
     };
-    let exe_dir_is_dev = exe_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("cloak dev"));
+    let dir_name = exe_dir.file_name().and_then(|n| n.to_str());
+    bundle.exe_dir_is_dev = dir_name.is_some_and(|n| n.to_ascii_lowercase().contains("cloak dev"));
     if cfg!(target_os = "macos")
-        && exe_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && dir_name == Some("MacOS")
         && let Some(contents) = exe_dir.parent()
     {
-        let bundle_dir_name = contents
+        bundle.bundle_dir_name = contents
             .parent()
-            .and_then(|p| p.file_name())
+            .and_then(Path::file_name)
             .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned);
+            .map(str::to_owned);
         let plist_path = contents.join("Info.plist");
         if plist_path.is_file() {
             let xml = std::fs::read_to_string(&plist_path).unwrap_or_default();
-            let bundle_id = plist_string_value(&xml, "CFBundleIdentifier");
-            let display_name = plist_string_value(&xml, "CFBundleDisplayName")
-                .or_else(|| plist_string_value(&xml, "CFBundleName"));
-            let short_version = plist_string_value(&xml, "CFBundleShortVersionString");
-            let build_version = plist_string_value(&xml, "CFBundleVersion");
+            let value = |key| plist_string_value(&xml, key);
+            bundle.bundle_id = value("CFBundleIdentifier");
+            bundle.display_name = value("CFBundleDisplayName").or_else(|| value("CFBundleName"));
+            bundle.short_version = value("CFBundleShortVersionString");
+            bundle.build_version = value("CFBundleVersion");
             let helpers = contents.join("Helpers");
             let icon = contents.join("Resources").join("AppIcon.icns");
-            return BundleContext {
-                bundle_id,
-                display_name,
-                short_version,
-                build_version,
-                bundle_dir_name,
-                manifest_channel,
-                exe_dir_is_dev,
-                helpers_dir: helpers.is_dir().then_some(helpers),
-                app_icon_path: icon.is_file().then_some(icon),
-            };
+            bundle.helpers_dir = helpers.is_dir().then_some(helpers);
+            bundle.app_icon_path = icon.is_file().then_some(icon);
         }
-        return BundleContext {
-            bundle_dir_name,
-            exe_dir_is_dev,
-            ..empty
-        };
+    } else {
+        bundle.helpers_dir = ["binaries", "helpers", "../lib/regents-cloak"]
+            .into_iter()
+            .map(|rel| exe_dir.join(rel))
+            .find(|dir| dir.is_dir());
     }
-    let helpers_dir = ["binaries", "helpers", "../lib/regents-cloak"]
-        .into_iter()
-        .map(|rel| exe_dir.join(rel))
-        .find(|dir| dir.is_dir());
-    BundleContext {
-        exe_dir_is_dev,
-        helpers_dir,
-        ..empty
-    }
+    bundle
 }
 
 impl BundleContext {
     fn bundled_helper(&self, unix_name: &str) -> Option<PathBuf> {
         let dir = self.helpers_dir.as_ref()?;
-        let bin_name = if cfg!(windows) {
-            format!("{unix_name}.exe")
-        } else {
-            unix_name.to_owned()
-        };
-        let path = dir.join(bin_name);
+        let path = dir.join(format!("{unix_name}{}", std::env::consts::EXE_SUFFIX));
         path.is_file().then_some(path)
     }
 
     fn dev_letter_from_bundle_name(&self) -> Option<char> {
         let raw = self.bundle_dir_name.as_deref()?;
         let stripped = raw.strip_suffix(".app").unwrap_or(raw);
-        let rest = stripped.strip_prefix("Cloak Dev ")?.trim();
-        let bytes = rest.as_bytes();
-        (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
-            .then(|| (bytes[0] as char).to_ascii_uppercase())
+        parse_single_dev_letter(stripped.strip_prefix("Cloak Dev ")?)
     }
 
     fn is_dev_channel(&self, env_channel: Option<&str>) -> bool {
-        if let Some(id) = self.bundle_id.as_deref()
-            && (id == "sh.regents.cloak.dev" || id.starts_with("sh.regents.cloak.dev."))
-        {
-            return true;
-        }
-        if self
-            .bundle_dir_name
-            .as_deref()
-            .is_some_and(|n| n.starts_with("Cloak Dev"))
-        {
-            return true;
-        }
-        if self
-            .manifest_channel
-            .as_deref()
-            .is_some_and(|ch| ch.eq_ignore_ascii_case("dev"))
-        {
-            return true;
-        }
-        if self.exe_dir_is_dev {
-            return true;
-        }
-        env_channel.is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"))
+        self.exe_dir_is_dev
+            || self.bundle_id.as_deref().is_some_and(|id| {
+                id == "sh.regents.cloak.dev" || id.starts_with("sh.regents.cloak.dev.")
+            })
+            || self
+                .bundle_dir_name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Cloak Dev"))
+            || self
+                .manifest_channel
+                .as_deref()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case("dev"))
+            || env_channel.is_some_and(|ch| ch.trim().eq_ignore_ascii_case("dev"))
     }
 
     fn dev_letter(&self, env_dev_label: Option<&str>) -> Option<char> {
@@ -935,7 +846,7 @@ impl BundleContext {
         let lower = dev_letter.map(|ch| ch.to_ascii_lowercase());
         let (default_id, default_name, url_scheme, update_channel) = match (is_dev, dev_letter) {
             (true, Some(ch)) => {
-                let l = lower.unwrap_or_else(|| ch.to_ascii_lowercase());
+                let l = ch.to_ascii_lowercase();
                 (
                     format!("sh.regents.cloak.dev.{l}"),
                     format!("Cloak Dev {ch}"),
@@ -980,17 +891,12 @@ impl BundleContext {
                 (_, _, Some(l)) => format!("regents-cloak-dev-{l}"),
                 (_, _, None) => "regents-cloak-dev".to_owned(),
             };
-            match prod_data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                Some(parent) => {
-                    let candidate = parent.join(&dev_folder);
-                    if candidate == prod_data_dir {
-                        prod_data_dir.join(dev_folder)
-                    } else {
-                        candidate
-                    }
-                }
-                None => prod_data_dir.join(dev_folder),
-            }
+            prod_data_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&dev_folder))
+                .filter(|candidate| candidate != prod_data_dir)
+                .unwrap_or_else(|| prod_data_dir.join(dev_folder))
         };
         ResolvedLaunchIdentity {
             app: AppBundleIdentity {
@@ -1110,43 +1016,28 @@ impl BundleContext {
             ]
         };
         let probe_one = |name: &'static str, install_dirs: &[&str]| -> BundledHelperStatus {
-            let win_name = format!("{name}.exe");
-            let names: [&str; 1] = [if cfg!(windows) { &win_name } else { name }];
+            let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
             let resolved = resolve_sidecar_path(
                 exe,
                 None,
                 None,
                 None,
-                &names,
+                &[&binary],
                 install_dirs,
                 &[],
                 false,
                 !cfg!(debug_assertions),
             );
-            match resolved {
-                Some(path) => match verify_sidecar_before_spawn(&path) {
-                    Ok(()) => BundledHelperStatus {
-                        name,
-                        discoverable: true,
-                        path: Some(path.display().to_string()),
-                        manifest_verified: true,
-                        verify_error: None,
-                    },
-                    Err(err) => BundledHelperStatus {
-                        name,
-                        discoverable: true,
-                        path: Some(path.display().to_string()),
-                        manifest_verified: false,
-                        verify_error: Some(err.to_string()),
-                    },
-                },
-                None => BundledHelperStatus {
-                    name,
-                    discoverable: false,
-                    path: None,
-                    manifest_verified: false,
-                    verify_error: None,
-                },
+            let verify_error = resolved
+                .as_ref()
+                .and_then(|path| verify_sidecar_before_spawn(path).err())
+                .map(|err| err.to_string());
+            BundledHelperStatus {
+                name,
+                discoverable: resolved.is_some(),
+                manifest_verified: resolved.is_some() && verify_error.is_none(),
+                path: resolved.map(|path| path.display().to_string()),
+                verify_error,
             }
         };
         let manifest_path = locate_bundled_manifest(exe).map(|p| p.display().to_string());
@@ -1185,7 +1076,14 @@ fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
-fn write_json_output(target: &Path, json: &str, label: &str) -> bool {
+fn write_json_output(target: &Path, report: &impl Serialize, label: &str) -> bool {
+    let json = match serde_json::to_string_pretty(report) {
+        Ok(json) => json,
+        Err(err) => {
+            eprintln!("cloak-desktop: failed serializing {label} JSON: {err}");
+            return false;
+        }
+    };
     if target == Path::new("-") {
         println!("{json}");
         true
@@ -1197,8 +1095,16 @@ fn write_json_output(target: &Path, json: &str, label: &str) -> bool {
     }
 }
 
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn finish_probe(
+    handle: AnyWindowHandle,
+    path: &Path,
+    report: &impl Serialize,
+    label: &str,
+    cx: &mut AsyncApp,
+) {
+    let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+    write_json_output(path, report, label);
+    cx.update(|cx| cx.quit());
 }
 
 /// Awaits one real painted frame callback on `win_handle`. Returns `true` if a frame fired.
@@ -1269,41 +1175,32 @@ fn main() {
     bundle.propagate_bundled_helper_env(&launch);
 
     let args: Vec<String> = std::env::args().collect();
-    if let Some(probe_target) = flag_value(&args, "--bundle-probe-json") {
+    let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let path = |flag: &str| value(flag).map(PathBuf::from);
+    if let Some(target) = path("--bundle-probe-json") {
         let report = bundle.build_probe_report(current_exe.as_deref(), &launch);
-        match serde_json::to_string_pretty(&report) {
-            Ok(json) => {
-                if !write_json_output(Path::new(&probe_target), &json, "bundle probe") {
-                    std::process::exit(1);
-                }
-                std::process::exit(0);
-            }
-            Err(err) => {
-                eprintln!("cloak-desktop: failed serializing bundle probe JSON: {err}");
-                std::process::exit(1);
-            }
-        }
+        let written = write_json_output(&target, &report, "bundle probe");
+        std::process::exit(if written { 0 } else { 1 });
     }
 
     let fixture_pilot = args.iter().any(|a| a == "--fixture-pilot");
-    let explicit_db_dir = flag_value(&args, "--db-dir")
-        .or_else(|| flag_value(&args, "--data-dir"))
-        .map(PathBuf::from);
-    let readonly_host_dir = flag_value(&args, "--readonly-host-dir").map(PathBuf::from);
-    let open_url = flag_value(&args, "--open-url")
-        .or_else(|| args.iter().skip(1).find(|a| is_cloak_url(a)).cloned());
-    let smoke_json_path = flag_value(&args, "--smoke-window-json").map(PathBuf::from);
-    let perf_bench_path = flag_value(&args, "--perf-bench-json").map(PathBuf::from);
-    let wait_activation_path = flag_value(&args, "--wait-for-activation-json").map(PathBuf::from);
+    let explicit_db_dir = path("--db-dir").or_else(|| path("--data-dir"));
+    let readonly_host_dir = path("--readonly-host-dir");
+    let open_url =
+        value("--open-url").or_else(|| args.iter().skip(1).find(|a| is_cloak_url(a)).cloned());
+    let smoke_path = path("--smoke-window-json");
+    let bench_path = path("--perf-bench-json");
+    let activation_path = path("--wait-for-activation-json");
     let bench_withhold_focus = args.iter().any(|a| a == "--bench-withhold-focus");
+    let allow_reopen = smoke_path.is_none() && bench_path.is_none() && activation_path.is_none();
 
     let ephemeral_kind = if explicit_db_dir.is_some() {
         None
     } else if fixture_pilot {
         Some("pilot")
-    } else if perf_bench_path.is_some() {
+    } else if bench_path.is_some() {
         Some("bench")
-    } else if smoke_json_path.is_some() {
+    } else if smoke_path.is_some() {
         Some("smoke")
     } else if readonly_host_dir.is_some() {
         Some("inspect")
@@ -1398,7 +1295,6 @@ fn main() {
     }
 
     let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
-    let first_frame_slot = Arc::clone(&first_frame_ms);
     let window_title = bundle.window_title(fixture_pilot);
     let (open_url_tx, open_url_rx) = smol::channel::unbounded::<String>();
     let app = gpui_kit::application()
@@ -1409,19 +1305,10 @@ fn main() {
             let _ = open_url_tx.try_send(url);
         }
     });
-    app.on_reopen(|cx| {
-        reopen_main_window(cx);
-    });
-
-    let persist_window_frame = !fixture_pilot
-        && smoke_json_path.is_none()
-        && perf_bench_path.is_none()
-        && wait_activation_path.is_none();
-    let frame_data_dir = db_dir.clone();
-    let app_identity = launch.app;
+    app.on_reopen(|cx| reopen_main_window(None, cx));
 
     app.run(move |cx| {
-        cx.set_global(app_identity);
+        cx.set_global(launch.app);
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
         cx.on_app_quit({
             let cleanup_dir = ephemeral_db_dir.clone();
@@ -1451,39 +1338,31 @@ fn main() {
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
         gpui_kit::init(cx);
         install_window_actions(service.clone(), cx);
-        let smoke_path = smoke_json_path.clone();
-        let bench_path = perf_bench_path.clone();
-        let activation_path = wait_activation_path.clone();
-        let allow_reopen =
-            smoke_path.is_none() && bench_path.is_none() && activation_path.is_none();
-        let initial_url = open_url.clone();
-        let frame_slot = Arc::clone(&first_frame_slot);
         let win_cfg = MainWindowConfig {
             service: service.clone(),
             instance_lock: Arc::clone(&instance_lock),
             window_title,
             fixture_pilot,
-            persist_window_frame,
-            frame_data_dir,
+            persist_window_frame: !fixture_pilot && allow_reopen,
+            frame_data_dir: db_dir,
             allow_reopen,
         };
         let close_sub = cx.on_window_closed(|cx, closed_id| {
-            let mut should_quit = false;
-            if cx.has_global::<MainWindowRegistry>() {
-                cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                    if g.active
-                        .as_ref()
-                        .is_some_and(|(h, _)| h.window_id() == closed_id)
-                    {
-                        g.active = None;
-                    }
-                    should_quit = cfg!(not(target_os = "macos"))
-                        && g.config.allow_reopen
-                        && !g.quitting
-                        && !g.opening;
-                });
+            if !cx.has_global::<MainWindowRegistry>() {
+                return;
             }
-            if should_quit
+            let registry = cx.global_mut::<MainWindowRegistry>();
+            if registry
+                .active
+                .as_ref()
+                .is_some_and(|(h, _)| h.window_id() == closed_id)
+            {
+                registry.active = None;
+            }
+            if cfg!(not(target_os = "macos"))
+                && registry.config.allow_reopen
+                && !registry.quitting
+                && !registry.opening
                 && !cloak_desktop::spheres::chat::has_pending_dock_for_window(closed_id, cx)
                 && cx.windows().is_empty()
             {
@@ -1501,77 +1380,43 @@ fn main() {
         });
 
         set_closed_window_tray_handler(Some(Arc::new(handle_tray_action_if_closed)), cx);
-        let open_task = open_main_window(&win_cfg, Some((process_start, frame_slot)), cx);
-
+        let probe = (process_start, Arc::clone(&first_frame_ms));
+        let open_task = open_main_window(win_cfg, Some(probe), cx);
         cx.spawn(async move |cx| {
-            let (win_handle, view_entity) = match open_task.await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    eprintln!("cloak-desktop: failed to open native window: {err:#}");
-                    cx.update(|cx| {
-                        if cx.has_global::<MainWindowRegistry>() {
-                            cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                                g.opening = false;
-                                g.pending_urls.clear();
-                            });
-                        }
-                        set_closed_window_tray_handler(None, cx);
-                        cx.quit();
-                    });
-                    return;
-                }
-            };
-            let installed = cx.update(|cx| {
-                finish_open_main_window(win_handle, &view_entity, initial_url, false, cx)
-            });
-            if !installed {
-                cx.update(|cx| set_closed_window_tray_handler(None, cx));
+            let opened = open_task.await;
+            let Some((win_handle, view_entity)) =
+                cx.update(|cx| finish_open_main_window(opened, open_url, false, cx))
+            else {
                 return;
-            }
+            };
             #[cfg(target_os = "macos")]
             cx.update(|cx| macos_automation::register(service.clone(), cx));
             cx.spawn(async move |cx| {
                 while let Ok(url) = open_url_rx.recv().await {
-                    cx.update(|cx| deliver_or_reopen_url(url, cx));
+                    cx.update(|cx| reopen_main_window(Some(url), cx));
                 }
             })
             .detach();
             #[cfg(target_os = "macos")]
             if allow_reopen {
-                let maybe_reg = cx.update(|cx| {
-                    cx.try_global::<MainWindowRegistry>().map(|g| {
-                        let sub = g.config.service.subscribe(64);
-                        let rx = sub.lock().expect("subscriber lock").wakeup_receiver();
-                        (
-                            g.config.service.clone(),
-                            Arc::clone(&g.config.instance_lock),
-                            sub,
-                            rx,
-                        )
-                    })
-                });
-                if let Some((wake_svc, wake_lock, wake_sub, wake_rx)) = maybe_reg {
-                    cx.spawn(async move |cx| {
-                        while wake_rx.recv().await.is_ok() {
-                            let _ = wake_svc.drain_subscriber(&wake_sub);
-                            if wake_lock.has_pending_activation_signals() {
-                                cx.update(|cx| {
-                                    let has_live = cx
-                                        .try_global::<MainWindowRegistry>()
-                                        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
-                                        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
-                                    if !has_live {
-                                        reopen_main_window(cx);
-                                    }
-                                });
-                            }
+                let sub = service.subscribe(64);
+                let rx = sub.lock().expect("subscriber lock").wakeup_receiver();
+                cx.spawn(async move |cx| {
+                    while rx.recv().await.is_ok() {
+                        let _ = service.drain_subscriber(&sub);
+                        if instance_lock.has_pending_activation_signals() {
+                            cx.update(|cx| {
+                                if !has_live_main_window(cx) {
+                                    reopen_main_window(None, cx);
+                                }
+                            });
                         }
-                    })
-                    .detach();
-                }
+                    }
+                })
+                .detach();
             }
 
-            if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
+            if !allow_reopen {
                 for _ in 0..80 {
                     smol::Timer::after(Duration::from_millis(25)).await;
                     if first_frame_ms.lock().ok().and_then(|g| *g).is_some() {
@@ -1607,9 +1452,6 @@ fn main() {
                         host_st.last_deep_link,
                     )
                 });
-                let _ = cx.update_window(win_handle, |_, window, _| {
-                    window.remove_window();
-                });
                 let report = SecondLaunchActivationReport {
                     single_instance_owner_pid: owner_pid,
                     second_launch_handled: handled,
@@ -1618,10 +1460,7 @@ fn main() {
                     last_deep_link,
                     clean_close: true,
                 };
-                if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = write_json_output(&out_path, &json, "activation");
-                }
-                cx.update(|cx| cx.quit());
+                finish_probe(win_handle, &out_path, &report, "activation", cx);
                 return;
             }
 
@@ -1656,12 +1495,8 @@ fn main() {
                 let char_observed = after != before
                     && after.len() == before.len() + 1
                     && after.matches('k').count() == before_k + 1;
-                let input_accepted_ms = if char_observed { raw_input_ms } else { None };
-                let post_draw_present_ms = if char_observed {
-                    raw_post_draw_ms
-                } else {
-                    None
-                };
+                let input_accepted_ms = raw_input_ms.filter(|_| char_observed);
+                let post_draw_present_ms = raw_post_draw_ms.filter(|_| char_observed);
                 if after != before {
                     let _ = cx.update_window(win_handle, |_, window, cx| {
                         let inp = view_entity.read(cx).chat_input_entity();
@@ -1720,58 +1555,32 @@ fn main() {
                 let review_mut_ms = round2(t_mut.elapsed().as_secs_f64() * 1000.0);
 
                 // 20 open/switch/close stability cycles yielding a real frame per transition.
+                type Step = fn(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>);
+                let transitions: [Step; 5] = [
+                    |v, w, cx| v.select_sphere(CloakSphere::Local, w, cx),
+                    |v, w, cx| v.select_sphere(CloakSphere::Apps, w, cx),
+                    |v, w, cx| v.open_proposal_review("p3", w, cx),
+                    WorkspaceWindow::close_review,
+                    |v, w, cx| v.select_sphere(CloakSphere::Chat, w, cx),
+                ];
                 let cycles = 20u32;
                 let mut cycles_frames_rendered = 0u32;
                 for _ in 0..cycles {
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity
-                            .update(cx, |v, cx| v.select_sphere(CloakSphere::Local, window, cx));
-                    });
-                    if await_one_frame(win_handle, cx).await {
-                        cycles_frames_rendered += 1;
-                    }
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity
-                            .update(cx, |v, cx| v.select_sphere(CloakSphere::Apps, window, cx));
-                    });
-                    if await_one_frame(win_handle, cx).await {
-                        cycles_frames_rendered += 1;
-                    }
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity.update(cx, |v, cx| v.open_proposal_review("p3", window, cx));
-                    });
-                    if await_one_frame(win_handle, cx).await {
-                        cycles_frames_rendered += 1;
-                    }
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity.update(cx, |v, cx| v.close_review(window, cx));
-                    });
-                    if await_one_frame(win_handle, cx).await {
-                        cycles_frames_rendered += 1;
-                    }
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity
-                            .update(cx, |v, cx| v.select_sphere(CloakSphere::Chat, window, cx));
-                    });
-                    if await_one_frame(win_handle, cx).await {
-                        cycles_frames_rendered += 1;
+                    for step in transitions {
+                        let _ = cx.update_window(win_handle, |_, window, cx| {
+                            view_entity.update(cx, |v, cx| step(v, window, cx));
+                        });
+                        if await_one_frame(win_handle, cx).await {
+                            cycles_frames_rendered += 1;
+                        }
                     }
                 }
                 smol::Timer::after(Duration::from_millis(50)).await;
                 let mem_after = sample_process_memory_mib();
-                let rss_delta = match (mem_initial.rss_mib, mem_after.rss_mib) {
-                    (Some(a), Some(b)) => Some(round2(b - a)),
-                    _ => None,
+                let delta = |before: Option<f64>, after: Option<f64>| {
+                    before.zip(after).map(|(a, b)| round2(b - a))
                 };
-                let phys_delta =
-                    match (mem_initial.phys_footprint_mib, mem_after.phys_footprint_mib) {
-                        (Some(a), Some(b)) => Some(round2(b - a)),
-                        _ => None,
-                    };
                 let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
-                let _ = cx.update_window(win_handle, |_, window, _| {
-                    window.remove_window();
-                });
                 let report = NativePerfBenchReport {
                     platform: std::env::consts::OS,
                     arch: std::env::consts::ARCH,
@@ -1793,16 +1602,16 @@ fn main() {
                     cycles_frames_rendered,
                     phys_footprint_initial_mib: mem_initial.phys_footprint_mib,
                     phys_footprint_after_cycles_mib: mem_after.phys_footprint_mib,
-                    phys_footprint_delta_mib: phys_delta,
+                    phys_footprint_delta_mib: delta(
+                        mem_initial.phys_footprint_mib,
+                        mem_after.phys_footprint_mib,
+                    ),
                     rss_initial_mib: mem_initial.rss_mib,
                     rss_after_cycles_mib: mem_after.rss_mib,
-                    rss_delta_mib: rss_delta,
+                    rss_delta_mib: delta(mem_initial.rss_mib, mem_after.rss_mib),
                     clean_close: true,
                 };
-                if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = write_json_output(&out_path, &json, "perf bench");
-                }
-                cx.update(|cx| cx.quit());
+                finish_probe(win_handle, &out_path, &report, "perf bench", cx);
                 return;
             }
 
@@ -1814,9 +1623,6 @@ fn main() {
                 let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
                 let mem = sample_process_memory_mib();
                 let rss_mib = mem.rss_mib.or_else(current_process_rss_mib);
-                let _ = cx.update_window(win_handle, |_, window, _| {
-                    window.remove_window();
-                });
                 let report = NativeWindowSmokeReport {
                     platform: std::env::consts::OS,
                     arch: std::env::consts::ARCH,
@@ -1831,10 +1637,7 @@ fn main() {
                     chat_chunks_emitted: chat_chunks,
                     clean_close: true,
                 };
-                if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = write_json_output(&out_path, &json, "smoke window");
-                }
-                cx.update(|cx| cx.quit());
+                finish_probe(win_handle, &out_path, &report, "smoke window", cx);
             }
         })
         .detach();
