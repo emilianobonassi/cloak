@@ -5,6 +5,7 @@
 //! detection (never hardcoding port 9050), Work -> Chat -> Work handoff, and zero `Normal`-mode
 //! fabricated rows.
 
+use super::bio_viewer::BioViewerState;
 use super::darkbloom::{
     DarkbloomState, DarkbloomUiSettings, LeaseKind, PendingSlot, darkbloom_model_to_work_row,
     is_apple_silicon_host, posture_eq, probe_darkbloom_running_blocking, vb, vs, vu,
@@ -365,6 +366,7 @@ pub(crate) struct TaskmarketUiState {
 pub(crate) struct LocalPanelsState {
     pub bio: LiveLoadState<BioLocalReadout>,
     pub bio_preview: Option<BioTemplatePreview>,
+    pub bio_viewer: BioViewerState,
     pub pearl: LiveLoadState<PearlLocalReadout>,
     pub poidh: LiveLoadState<PoidhLocalReadout>,
     pub poidh_feed: LiveLoadState<PoidhFeedResult>,
@@ -381,6 +383,7 @@ impl Default for LocalPanelsState {
         Self {
             bio: LiveLoadState::NotLoaded,
             bio_preview: None,
+            bio_viewer: BioViewerState::default(),
             pearl: LiveLoadState::NotLoaded,
             poidh: LiveLoadState::NotLoaded,
             poidh_feed: LiveLoadState::NotLoaded,
@@ -524,6 +527,7 @@ impl Drop for WorkWorkbenchView {
     fn drop(&mut self) {
         self.live_dots.slot.cancel();
         self.darkbloom.cancel_in_flight();
+        self.local.bio_viewer.clear_and_cancel();
         if let Some(abort) = self.in_flight_abort.take() {
             abort();
         }
@@ -1250,6 +1254,7 @@ impl WorkWorkbenchView {
             self.live_dots.slot.cancel();
             self.invalidate_in_flight();
             self.darkbloom.clear_pending_confirmations();
+            self.local.bio_viewer.cancel_in_flight();
         } else {
             self.sync_deep_link(cx);
             self.on_session_changed(s, cx);
@@ -1274,12 +1279,18 @@ impl WorkWorkbenchView {
             || s.service_generation != lp.service_generation
             || p_chg
             || s.locked != lp.locked;
-        if !drift && !(s.locked && self.proposal_drawer.is_some()) {
+        if !drift
+            && !(s.locked
+                && (self.proposal_drawer.is_some() || self.local.bio_viewer.has_active_data()))
+        {
             return false;
         }
         if down || drift {
             self.invalidate_in_flight();
             self.darkbloom.on_posture_change(s, down, drift);
+            if s.service_generation != lp.service_generation {
+                self.local.bio_viewer.cancel_in_flight();
+            }
             if s.locked {
                 self.live_dots.clear();
             } else {
@@ -1301,6 +1312,7 @@ impl WorkWorkbenchView {
                 if s.locked {
                     self.proposal_drawer = None;
                     self.local.bio_preview = None;
+                    self.local.bio_viewer.on_lock();
                 }
             } else if p_chg {
                 self.arkhai.route = None;
@@ -1412,6 +1424,12 @@ impl WorkWorkbenchView {
         }
         self.invalidate_in_flight();
         self.darkbloom.clear_pending_confirmations();
+        let locked = self.session.read(cx).locked;
+        if locked {
+            self.local.bio_viewer.on_lock();
+        } else {
+            self.local.bio_viewer.on_break_ui_change(mode);
+        }
         self.break_ui_mode = mode;
         if mode == BreakUiMode::Normal
             && let Some(dir) = self.data_dir()
