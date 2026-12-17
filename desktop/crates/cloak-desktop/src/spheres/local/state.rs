@@ -774,6 +774,9 @@ impl LocalUiState {
         self.pqc_audit_running = false;
         self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
         self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
+        self.website_load_gen = self.website_load_gen.saturating_add(1);
+        self.website_save_gen = self.website_save_gen.saturating_add(1);
+        self.website_delete_gen = self.website_delete_gen.saturating_add(1);
         self.website_open_gen = self.website_open_gen.saturating_add(1);
         self.website_search_gen = self.website_search_gen.saturating_add(1);
         self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
@@ -788,9 +791,20 @@ impl LocalUiState {
         self.recipe_running = false;
         self.recipe_preview = None;
         self.invalidate_recipes_scoped_state();
+        self.website_library_loading = false;
+        self.website_library_loaded = false;
+        self.website_records.clear();
         self.website_opened = None;
         self.website_searching = false;
+        self.website_search_query.clear();
         self.website_search_hits.clear();
+        self.website_store_notice = None;
+        if matches!(
+            self.website_import_phase,
+            WebsiteImportPhase::Preview { saving: true, .. }
+        ) {
+            self.website_import_phase = WebsiteImportPhase::Idle;
+        }
         self.notebook_launch_notice = None;
         self.engines.cancel_all(true);
     }
