@@ -92,23 +92,12 @@ pub struct AppsPostureStamp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DoorGatewayPolicy {
-    #[serde(default = "default_policy_version")]
     pub version: u32,
-    #[serde(default = "default_true")]
     pub block_secrets: bool,
-    #[serde(default = "default_true")]
     pub mask_entities: bool,
     pub neural_pii_enabled: bool,
     pub cover_traffic: bool,
     pub rewrite_enabled: bool,
-}
-
-fn default_policy_version() -> u32 {
-    1
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for DoorGatewayPolicy {
@@ -201,10 +190,11 @@ impl OneTimeLeaseBanner {
     }
 
     pub fn matches_clipboard(&self, text: &str) -> bool {
-        self.secret.lock().is_ok_and(|g| {
-            (!g.token.is_empty() && g.token == text)
-                || (!g.json_snippet.is_empty() && g.json_snippet == text)
-        })
+        !text.is_empty()
+            && self
+                .secret
+                .lock()
+                .is_ok_and(|g| g.token == text || g.json_snippet == text)
     }
 
     pub fn wipe(&self) {
@@ -526,6 +516,11 @@ impl Default for AppsUiState {
     }
 }
 
+fn advance_generation(counter: &mut u64) -> u64 {
+    *counter = counter.saturating_add(1);
+    *counter
+}
+
 impl AppsUiState {
     pub fn set_notice(&mut self, tone: NoticeTone, msg: impl Into<String>) {
         self.status_notice_tone = tone;
@@ -537,53 +532,43 @@ impl AppsUiState {
     }
 
     pub fn next_scan_gen(&mut self) -> u64 {
-        self.scan_gen = self.scan_gen.saturating_add(1);
-        self.scan_gen
+        advance_generation(&mut self.scan_gen)
     }
 
     pub fn next_audit_gen(&mut self) -> u64 {
-        self.audit_gen = self.audit_gen.saturating_add(1);
-        self.audit_gen
+        advance_generation(&mut self.audit_gen)
     }
 
     pub fn next_wire_gen(&mut self) -> u64 {
-        self.wire_gen = self.wire_gen.saturating_add(1);
-        self.wire_gen
+        advance_generation(&mut self.wire_gen)
     }
 
     pub fn next_lease_gen(&mut self) -> u64 {
-        self.lease_gen = self.lease_gen.saturating_add(1);
-        self.lease_gen
+        advance_generation(&mut self.lease_gen)
     }
 
     pub fn next_firewall_gen(&mut self) -> u64 {
-        self.firewall_gen = self.firewall_gen.saturating_add(1);
-        self.firewall_gen
+        advance_generation(&mut self.firewall_gen)
     }
 
     pub fn next_neural_pii_gen(&mut self) -> u64 {
-        self.neural_pii_gen = self.neural_pii_gen.saturating_add(1);
-        self.neural_pii_gen
+        advance_generation(&mut self.neural_pii_gen)
     }
 
     pub fn next_perm_gen(&mut self) -> u64 {
-        self.perm_gen = self.perm_gen.saturating_add(1);
-        self.perm_gen
+        advance_generation(&mut self.perm_gen)
     }
 
     pub fn next_agent_home_gen(&mut self) -> u64 {
-        self.agent_home_gen = self.agent_home_gen.saturating_add(1);
-        self.agent_home_gen
+        advance_generation(&mut self.agent_home_gen)
     }
 
     pub fn next_agent_home_inspect_gen(&mut self) -> u64 {
-        self.agent_home_inspect_gen = self.agent_home_inspect_gen.saturating_add(1);
-        self.agent_home_inspect_gen
+        advance_generation(&mut self.agent_home_inspect_gen)
     }
 
     pub fn next_agent_home_action_gen(&mut self) -> u64 {
-        self.agent_home_action_gen = self.agent_home_action_gen.saturating_add(1);
-        self.agent_home_action_gen
+        advance_generation(&mut self.agent_home_action_gen)
     }
 
     pub fn cancel_neural_pii_download(&mut self) -> bool {
@@ -601,13 +586,26 @@ impl AppsUiState {
         self.one_time_lease_copied && self.one_time_lease.is_some()
     }
 
+    fn lease_matches_clipboard(&self, text: Option<&str>) -> bool {
+        self.one_time_lease_copied
+            && self
+                .one_time_lease
+                .as_ref()
+                .zip(text)
+                .is_some_and(|(banner, text)| banner.matches_clipboard(text))
+    }
+
+    fn clear_agent_home_action(&mut self) {
+        self.agent_home_presence_gen = None;
+        self.agent_home_busy = None;
+        self.next_agent_home_action_gen();
+    }
+
     pub fn clear_stale_agent_home_presence(&mut self, active_gen: u64, has_pending_task: bool) {
         if let Some(waiting) = self.agent_home_presence_gen
             && (!has_pending_task || waiting != active_gen)
         {
-            self.agent_home_presence_gen = None;
-            self.agent_home_busy = None;
-            self.next_agent_home_action_gen();
+            self.clear_agent_home_action();
         }
     }
 
@@ -628,8 +626,6 @@ impl AppsUiState {
         self.activity_search_query.clear();
         self.scan_in_flight = false;
         self.wire_in_flight = None;
-        self.agent_home_busy = None;
-        self.agent_home_presence_gen = None;
         self.lease_busy = false;
         self.firewall_busy = false;
         self.perm_busy = false;
@@ -640,7 +636,7 @@ impl AppsUiState {
         self.next_firewall_gen();
         self.next_perm_gen();
         self.next_agent_home_inspect_gen();
-        self.next_agent_home_action_gen();
+        self.clear_agent_home_action();
         self.next_agent_home_gen();
         let _ = self.cancel_neural_pii_download();
         self.neural_pii_busy = false;
@@ -681,61 +677,41 @@ impl AppsUiState {
             self.selected_item_id = None;
         }
         if tab_changed {
-            self.status_notice = None;
+            self.clear_notice();
         }
     }
 
+    fn audit_stale(&self, stamp: AppsPostureStamp) -> bool {
+        self.hermes_cloud_audit
+            .as_ref()
+            .is_some_and(|a| stamp.clearnet_blocked() || a.stamp != stamp)
+    }
+
     pub fn needs_reconcile(&self, stamp: AppsPostureStamp) -> bool {
-        if self.last_stamp != Some(stamp) {
-            return true;
-        }
-        if stamp.locked && (self.one_time_lease.is_some() || self.draft_preview.is_some()) {
-            return true;
-        }
-        let audit_stale = self.hermes_cloud_audit.as_ref().is_some_and(|a| {
-            stamp.offline
-                || stamp.effective_profile != SecurityProfile::PrivateCloud
-                || a.stamp != stamp
-        });
-        let download_disallowed = self.neural_pii_abort.is_some()
-            && (stamp.locked
-                || stamp.offline
-                || stamp.effective_profile != SecurityProfile::PrivateCloud);
-        audit_stale
-            || download_disallowed
+        self.last_stamp != Some(stamp)
+            || (stamp.locked && (self.one_time_lease.is_some() || self.draft_preview.is_some()))
+            || self.audit_stale(stamp)
+            || (self.neural_pii_abort.is_some() && (stamp.locked || stamp.clearnet_blocked()))
             || (!self.neural_pii_installed && self.neural_pii_enabled)
     }
 
     pub fn reconcile_posture_persistent(&mut self, stamp: AppsPostureStamp) -> bool {
-        let prev = self.last_stamp;
-        let gen_changed = prev.is_some_and(|p| p.service_generation != stamp.service_generation);
-        let mut wiped_copied_secret = false;
-        if stamp.locked || gen_changed {
-            if self.one_time_lease_copied && self.one_time_lease.is_some() {
-                wiped_copied_secret = true;
-            }
-            let _ = self.wipe_sensitive_state();
-            if !self.cancel_neural_pii_download() && self.neural_pii_busy {
-                self.neural_pii_busy = false;
-                self.next_neural_pii_gen();
-            }
-        }
-        let clearnet_blocked =
-            stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud;
-        if clearnet_blocked
+        let wipe = stamp.locked
             || self
-                .hermes_cloud_audit
-                .as_ref()
-                .is_some_and(|a| a.stamp != stamp)
-        {
-            self.hermes_cloud_audit = None;
+                .last_stamp
+                .is_some_and(|p| p.service_generation != stamp.service_generation);
+        let wiped_copied_secret = wipe && self.should_probe_lease_clipboard();
+        if wipe {
+            let _ = self.wipe_sensitive_state();
+        } else {
+            if self.audit_stale(stamp) {
+                self.hermes_cloud_audit = None;
+            }
+            if stamp.clearnet_blocked() {
+                self.cancel_neural_pii_download();
+            }
         }
-        if clearnet_blocked {
-            self.cancel_neural_pii_download();
-        }
-        if !self.neural_pii_installed && self.neural_pii_enabled {
-            self.neural_pii_enabled = false;
-        }
+        self.neural_pii_enabled &= self.neural_pii_installed;
         self.last_stamp = Some(stamp);
         wiped_copied_secret
     }
@@ -748,11 +724,11 @@ impl AppsUiState {
         if scan.hermes_provider_wired {
             self.hermes_local_aux = scan.hermes_local_aux;
         }
-        let was_mcp_on_disk = self.hermes_context_mcp_on_disk;
-        self.hermes_context_mcp_on_disk = scan.hermes_context_mcp;
-        if scan.hermes_provider_wired || scan.hermes_context_mcp || was_mcp_on_disk {
+        if scan.hermes_provider_wired || scan.hermes_context_mcp || self.hermes_context_mcp_on_disk
+        {
             self.hermes_context_mcp = scan.hermes_context_mcp;
         }
+        self.hermes_context_mcp_on_disk = scan.hermes_context_mcp;
         self.apps_store_error = scan.apps_error;
         self.tools_scanned = true;
         self.scan_in_flight = false;
@@ -783,10 +759,9 @@ impl AppsUiState {
         if let Some(p) = policy {
             self.block_secrets = p.block_secrets;
             self.mask_entities = p.mask_entities;
-            self.neural_pii_enabled = p.neural_pii_enabled && self.neural_pii_installed;
-        } else if !self.neural_pii_installed {
-            self.neural_pii_enabled = false;
+            self.neural_pii_enabled = p.neural_pii_enabled;
         }
+        self.neural_pii_enabled &= self.neural_pii_installed;
     }
 
     pub fn hermes_status_pill(
@@ -818,6 +793,12 @@ impl AppsUiState {
     }
 }
 
+impl AppsPostureStamp {
+    fn clearnet_blocked(self) -> bool {
+        self.offline || self.effective_profile != SecurityProfile::PrivateCloud
+    }
+}
+
 pub fn stamp_from_session(sess: &AppSession) -> AppsPostureStamp {
     let offline = sess.offline_session_enforced;
     let effective_profile = if offline {
@@ -836,15 +817,20 @@ pub fn stamp_from_session(sess: &AppSession) -> AppsPostureStamp {
 
 /// Reads the OS clipboard only when a copied one-time lease banner is active for `window_id`.
 pub fn probe_lease_clipboard_if_needed(window_id: &str, cx: &App) -> Option<String> {
-    let should = cx
-        .try_global::<AppsSphereGlobal>()
-        .and_then(|g| g.0.windows.get(window_id))
-        .is_some_and(AppsUiState::should_probe_lease_clipboard);
-    if should {
-        cx.read_from_clipboard().and_then(|item| item.text())
-    } else {
-        None
+    let st = cx
+        .try_global::<AppsSphereGlobal>()?
+        .0
+        .windows
+        .get(window_id)?;
+    if !st.should_probe_lease_clipboard() {
+        return None;
     }
+    cx.read_from_clipboard()?.text()
+}
+
+fn clear_owned_clipboard(service: &DesktopService, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    let _ = service.set_owned_clipboard_secret(None);
 }
 
 /// Scrubs the OS clipboard and owned-secret marker only if the clipboard still holds our secret.
@@ -854,15 +840,12 @@ pub fn clear_clipboard_if_matches(
     this: &WorkspaceWindow,
     cx: &mut Context<WorkspaceWindow>,
 ) {
-    if !was_copied {
-        return;
-    }
-    if let Some(b) = banner
+    if was_copied
+        && let Some(b) = banner
         && let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text())
         && b.matches_clipboard(&clip)
     {
-        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-        let _ = this.service.set_owned_clipboard_secret(None);
+        clear_owned_clipboard(&this.service, cx);
     }
 }
 
@@ -881,81 +864,52 @@ impl AppsSphereGlobal {
         cx: &mut Context<WorkspaceWindow>,
     ) {
         let live_id = window.window_handle().window_id();
-        ensure_global_window_eviction::<AppsUiState, Self>(window_id, window, cx);
-        let already_bound = cx
-            .default_global::<Self>()
-            .0
-            .entry_mut(window_id)
-            .lifecycle_bound_window
-            == Some(live_id);
-        if already_bound {
+        Self::ensure_window_eviction(window_id, window, cx);
+        let st = cx.default_global::<Self>().0.entry_mut(window_id);
+        if st.lifecycle_bound_window.replace(live_id) == Some(live_id) {
             return;
         }
-        cx.default_global::<Self>()
-            .0
-            .entry_mut(window_id)
-            .lifecycle_bound_window = Some(live_id);
         let wid_close = window_id.to_owned();
         let svc_close = service.clone();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id != live_id {
                 return;
             }
-            let clip_now = probe_lease_clipboard_if_needed(&wid_close, cx);
-            let mut matched = false;
-            if let Some(g) = cx.try_global::<Self>()
-                && let Some(st) = g.0.windows.get(&wid_close)
-                && let Some(ref b) = st.one_time_lease
-            {
-                matched = st.one_time_lease_copied
-                    && clip_now.as_deref().is_some_and(|c| b.matches_clipboard(c));
-                b.wipe();
-            }
-            if matched {
-                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                let _ = svc_close.set_owned_clipboard_secret(None);
+            let Some(st) = cx
+                .try_global::<Self>()
+                .and_then(|g| g.0.windows.get(&wid_close))
+            else {
+                return;
+            };
+            if let Some(banner) = &st.one_time_lease {
+                let matched = st.lease_matches_clipboard(
+                    probe_lease_clipboard_if_needed(&wid_close, cx).as_deref(),
+                );
+                banner.wipe();
+                if matched {
+                    clear_owned_clipboard(&svc_close, cx);
+                }
             }
         });
         let wid = window_id.to_owned();
         let sub = cx.observe(session_entity, move |this, sess_ent, cx| {
-            let sess = sess_ent.read(cx).clone();
-            let stamp = stamp_from_session(&sess);
+            let stamp = stamp_from_session(sess_ent.read(cx));
             let clip_now = probe_lease_clipboard_if_needed(&wid, cx);
-            let (clip_matched_before, unlocked_now, epoch_changed, should_notify) = {
-                let st = cx.default_global::<Self>().0.entry_mut(&wid);
-                let prev = st.last_stamp;
-                let was_copied = st.one_time_lease_copied;
-                let had_banner = st.one_time_lease.is_some();
-                let clip_matched = was_copied
-                    && clip_now.as_deref().is_some_and(|c| {
-                        st.one_time_lease
-                            .as_ref()
-                            .is_some_and(|b| b.matches_clipboard(c))
-                    });
-                let needs = st.needs_reconcile(stamp);
-                if needs {
-                    st.reconcile_posture_persistent(stamp);
-                }
-                let wiped_now = had_banner && st.one_time_lease.is_none();
-                let unlocked_now = prev.is_some_and(|p| p.locked) && !stamp.locked;
-                let epoch_changed = prev.is_some_and(|p| p.policy_epoch != stamp.policy_epoch);
-                (
-                    wiped_now && clip_matched,
-                    unlocked_now,
-                    epoch_changed,
-                    needs,
-                )
-            };
-            if clip_matched_before {
-                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                let _ = this.service.set_owned_clipboard_secret(None);
+            let st = cx.default_global::<Self>().0.entry_mut(&wid);
+            let prev = st.last_stamp;
+            if !st.needs_reconcile(stamp) {
+                return;
             }
-            if !stamp.locked && (unlocked_now || epoch_changed) {
+            let matched = st.lease_matches_clipboard(clip_now.as_deref());
+            if st.reconcile_posture_persistent(stamp) && matched {
+                clear_owned_clipboard(&this.service, cx);
+            }
+            if !stamp.locked
+                && prev.is_some_and(|p| p.locked || p.policy_epoch != stamp.policy_epoch)
+            {
                 this.refresh_apps_disk_state(false, cx);
             }
-            if should_notify {
-                cx.notify();
-            }
+            cx.notify();
         });
         let store = &mut cx.default_global::<Self>().0;
         store.add_subscription(window_id, close_sub);
@@ -1000,22 +954,23 @@ pub fn update_firewall_policy_fields(
                 ));
             }
         };
-        map.entry("version").or_insert_with(|| Value::from(1));
-        if let Some(v) = block_secrets {
-            map.insert("block_secrets".into(), Value::Bool(v));
-        } else {
-            map.entry("block_secrets").or_insert(Value::Bool(true));
-        }
-        if let Some(v) = mask_entities {
-            map.insert("mask_entities".into(), Value::Bool(v));
-        } else {
-            map.entry("mask_entities").or_insert(Value::Bool(true));
-        }
-        if let Some(v) = neural_pii_enabled {
-            map.insert("neural_pii_enabled".into(), Value::Bool(v));
-        } else {
-            map.entry("neural_pii_enabled")
-                .or_insert(Value::Bool(false));
+        let defaults = DoorGatewayPolicy::default();
+        map.entry("version")
+            .or_insert_with(|| defaults.version.into());
+        for (key, change, default) in [
+            ("block_secrets", block_secrets, defaults.block_secrets),
+            ("mask_entities", mask_entities, defaults.mask_entities),
+            (
+                "neural_pii_enabled",
+                neural_pii_enabled,
+                defaults.neural_pii_enabled,
+            ),
+        ] {
+            if let Some(value) = change {
+                map.insert(key.into(), Value::Bool(value));
+            } else {
+                map.entry(key).or_insert(Value::Bool(default));
+            }
         }
         let val = Value::Object(map);
         let parsed: DoorGatewayPolicy = serde_json::from_value(val.clone())
@@ -1094,11 +1049,12 @@ pub fn load_remote_leases_readonly(
     let mut rows = Vec::with_capacity(status.active_leases.len());
     let mut meta = BTreeMap::new();
     for lease in status.active_leases {
+        let allowed_tool_count = lease.allowed_tools.len();
         meta.insert(
             lease.id.clone(),
             RemoteLeaseMeta {
                 expires_at: lease.expires_at,
-                allowed_tools: lease.allowed_tools.clone(),
+                allowed_tools: lease.allowed_tools,
             },
         );
         rows.push(RemoteLeaseUiRow {
@@ -1106,51 +1062,49 @@ pub fn load_remote_leases_readonly(
             label: lease.label,
             token_prefix: lease.token_prefix,
             remaining_minutes: lease.remaining_minutes,
-            allowed_tool_count: lease.allowed_tools.len(),
+            allowed_tool_count,
             call_count: lease.call_count,
             secrets_redacted: lease.secrets_redacted_count,
         });
     }
-    let store_err = status.blocked_reason;
-    (rows, meta, store_err)
+    (rows, meta, status.blocked_reason)
+}
+
+fn read_rows<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> (Vec<T>, Option<String>) {
+    match read_bounded_json(path, DEFAULT_JOURNAL_MAX_BYTES) {
+        Ok(rows) => (rows.unwrap_or_default(), None),
+        Err(err) => (
+            Vec::new(),
+            Some(format!(
+                "Could not read {label} safely (no files were modified): {err}"
+            )),
+        ),
+    }
 }
 
 pub fn load_permission_grants_readonly(
     data_dir: &Path,
 ) -> (Vec<PermissionGrantUiRow>, Option<String>) {
     let path = data_dir.join("permissions").join("grants.json");
-    match read_bounded_json::<Vec<PermissionGrant>>(&path, DEFAULT_JOURNAL_MAX_BYTES) {
-        Ok(Some(grants)) => {
-            let now = Utc::now();
-            let rows = grants
-                .into_iter()
-                .filter(|g| g.is_retained(now))
-                .map(|g| {
-                    let budget_label = match g.remaining_inference_budget_micro_usd() {
-                        Some(0) => "Budget exhausted ($0.00 left)".into(),
-                        Some(rem) => format!("{} remaining", format_usd_micros(rem)),
-                        None => "No spend cap".into(),
-                    };
-                    PermissionGrantUiRow {
-                        id: g.id.to_string(),
-                        app_name: g.app_name,
-                        scope: g.scope,
-                        duration: g.duration,
-                        remaining_uses: g.remaining_uses,
-                        budget_label,
-                    }
-                })
-                .collect();
-            (rows, None)
-        }
-        Ok(None) => (Vec::new(), None),
-        Err(err) => (
-            Vec::new(),
-            Some(format!(
-                "Could not read permission grants safely (no files were modified): {err}"
-            )),
-        ),
-    }
+    let (grants, error) = read_rows::<PermissionGrant>(&path, "permission grants");
+    let now = Utc::now();
+    let rows = grants
+        .into_iter()
+        .filter(|g| g.is_retained(now))
+        .map(|g| PermissionGrantUiRow {
+            budget_label: match g.remaining_inference_budget_micro_usd() {
+                Some(0) => "Budget exhausted ($0.00 left)".into(),
+                Some(rem) => format!("{} remaining", format_usd_micros(rem)),
+                None => "No spend cap".into(),
+            },
+            id: g.id.to_string(),
+            app_name: g.app_name,
+            scope: g.scope,
+            duration: g.duration,
+            remaining_uses: g.remaining_uses,
+        })
+        .collect();
+    (rows, error)
 }
 
 pub fn goose_config_path_for(home: &Path, shell: TargetShell) -> PathBuf {
@@ -1189,15 +1143,12 @@ pub fn tool_target_paths(
     let mcp = match tool_id {
         "claude-code" => home.join(".claude.json"),
         "antigravity" => home.join(".gemini/config/mcp_config.json"),
-        "opencode" => home.join(".config/opencode/opencode.json"),
-        "codex" => home.join(".codex/config.toml"),
-        "hermes" => hermes_home_for_profile(home, Some(hermes_profile)).join("config.yaml"),
+        "opencode" | "codex" | "hermes" | "goose" => primary.clone(),
         "grok-build" => home.join(".cursor/mcp.json"),
         "cline" => home.join(".cline/mcp_settings.json"),
         "pi" => home.join(".pi/agent/mcp.json"),
         "prime-agent" => home.join(".prime/agent/mcp.json"),
         "zed" => home.join(".config/zed/settings.json"),
-        "goose" => goose_config_path_for(home, shell),
         "continue" => home.join(".continue/config.yaml"),
         _ => home.join(format!(".cloak/agents/{tool_id}-mcp.json")),
     };
@@ -1278,49 +1229,45 @@ fn display_tilde_path(path: &Path, home: &Path) -> String {
     }
 }
 
-fn path_is_symlink_or_traverses(path: &Path) -> bool {
-    storage::reject_symlink_path(path).is_err()
+struct ConfigTarget {
+    display: String,
+    symlink: bool,
+    action: &'static str,
 }
 
-struct PreflightInput<'a> {
-    tool_id: &'a str,
-    primary_disp: &'a str,
-    primary_exists: bool,
-    primary_symlink: bool,
-    mcp_disp: &'a str,
-    mcp_exists: bool,
-    mcp_symlink: bool,
+impl ConfigTarget {
+    fn inspect(path: &Path, home: &Path) -> Self {
+        Self {
+            display: display_tilde_path(path, home),
+            symlink: storage::reject_symlink_path(path).is_err(),
+            action: if fs::symlink_metadata(path).is_ok() {
+                "update"
+            } else {
+                "create"
+            },
+        }
+    }
+}
+
+fn describe_preflight(
+    tool_id: &str,
+    primary: &ConfigTarget,
+    mcp: &ConfigTarget,
     wired: bool,
     mcp_wired: bool,
     backup_exists: bool,
-    door_port: u16,
-}
-
-fn describe_preflight(p: PreflightInput<'_>) -> String {
-    let PreflightInput {
-        tool_id,
-        primary_disp,
-        primary_exists,
-        primary_symlink,
-        mcp_disp,
-        mcp_exists,
-        mcp_symlink,
-        wired,
-        mcp_wired,
-        backup_exists,
-        door_port,
-    } = p;
-    if primary_symlink {
-        return format!(
-            "Target {primary_disp} is a symlink (or traverses one) — writes will be refused."
-        );
+    base_url: &str,
+) -> String {
+    for (label, target) in [("Target", primary), ("MCP target", mcp)] {
+        if target.symlink {
+            return format!(
+                "{label} {} is a symlink (or traverses one) — writes will be refused.",
+                target.display
+            );
+        }
     }
-    if mcp_symlink {
-        return format!(
-            "MCP target {mcp_disp} is a symlink (or traverses one) — writes will be refused."
-        );
-    }
-    let state = if primary_exists { "update" } else { "create" };
+    let primary_disp = &primary.display;
+    let mcp_disp = &mcp.display;
     let backup = if backup_exists {
         "backup present"
     } else {
@@ -1329,38 +1276,29 @@ fn describe_preflight(p: PreflightInput<'_>) -> String {
     let wire_line = if wired {
         format!("Unwire restores {primary_disp} ({backup}) and removes the Cloak entry.")
     } else {
+        let state = primary.action;
         let detail = match tool_id {
             "claude-code" => format!(
-                "set env.ANTHROPIC_BASE_URL=http://127.0.0.1:{door_port}, \
+                "set env.ANTHROPIC_BASE_URL={base_url}, \
                  ANTHROPIC_API_KEY (generated), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
             ),
-            "opencode" => {
-                format!("add provider.cloak -> http://127.0.0.1:{door_port}/v1")
-            }
-            "pi" | "prime-agent" => {
-                format!("add providers.cloak -> http://127.0.0.1:{door_port}/v1")
-            }
-            "fx" => format!("add providers.cloak -> http://127.0.0.1:{door_port}/v1 + env profile"),
-            "goose" => {
-                format!("add managed block OPENAI_HOST=http://127.0.0.1:{door_port}")
-            }
-            "codex" => format!(
-                "add [model_providers.cloak] -> http://127.0.0.1:{door_port}/v1 + env profile"
-            ),
-            "hermes" => format!(
-                "add managed providers.cloak -> http://127.0.0.1:{door_port}/v1 + provider plugin"
-            ),
-            _ => format!("write owner-only env profile targeting http://127.0.0.1:{door_port}/v1"),
+            "opencode" => format!("add provider.cloak -> {base_url}/v1"),
+            "pi" | "prime-agent" => format!("add providers.cloak -> {base_url}/v1"),
+            "fx" => format!("add providers.cloak -> {base_url}/v1 + env profile"),
+            "goose" => format!("add managed block OPENAI_HOST={base_url}"),
+            "codex" => format!("add [model_providers.cloak] -> {base_url}/v1 + env profile"),
+            "hermes" => format!("add managed providers.cloak -> {base_url}/v1 + provider plugin"),
+            _ => format!("write owner-only env profile targeting {base_url}/v1"),
         };
         format!("Wire will {state} {primary_disp}: {detail} ({backup}).")
     };
-    let mcp_state = if mcp_exists { "update" } else { "create" };
+    let mcp_state = mcp.action;
     let mcp_line = if mcp_wired {
         format!("MCP Off removes cloak-context from {mcp_disp}.")
     } else {
         format!(
             "MCP On will {mcp_state} {mcp_disp} with cloak-context -> \
-             http://127.0.0.1:{door_port}/v1/context/mcp."
+             {base_url}/v1/context/mcp."
         )
     };
     format!("{wire_line} {mcp_line}")
@@ -1379,60 +1317,36 @@ pub fn scan_installed_tools_blocking(
     let mcp_url = format!("{base_url}/v1/context/mcp");
     let shell = TargetShell::current();
 
-    let (apps, apps_error) = match read_bounded_json::<Vec<ConnectedAppRecord>>(
+    let (apps, apps_error) = read_rows::<ConnectedAppRecord>(
         &data_dir.join("connected-apps.json"),
-        DEFAULT_JOURNAL_MAX_BYTES,
-    ) {
-        Ok(Some(list)) => (list, None),
-        Ok(None) => (Vec::new(), None),
-        Err(err) => (
-            Vec::new(),
-            Some(format!(
-                "Could not read connected-apps.json safely (no files were modified): {err}"
-            )),
-        ),
-    };
+        "connected-apps.json",
+    );
 
     let mut found = LocalToolDetector::detect_installed(home, &base_url, &openai_url, None, true);
     found.extend(LocalToolDetector::detect_wsl_tools());
 
     let hermes_info = detect_hermes_installation(home, &openai_url, &mcp_url, None, true);
-    let mut hermes_profiles: Vec<String> = hermes_info
-        .profiles
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
-    if hermes_profiles.is_empty() {
-        hermes_profiles.push("default".into());
-    }
+    let profiles = &hermes_info.profiles;
     let chosen_profile = requested_hermes_profile
-        .filter(|p| hermes_profiles.iter().any(|n| n == p))
-        .unwrap_or(&hermes_info.active_profile)
-        .to_owned();
-    let chosen_hermes = hermes_info
-        .profiles
-        .iter()
-        .find(|p| p.name == chosen_profile)
-        .cloned();
+        .filter(|name| {
+            (profiles.is_empty() && *name == "default") || profiles.iter().any(|p| p.name == *name)
+        })
+        .unwrap_or(&hermes_info.active_profile);
+    let chosen_hermes = profiles.iter().find(|p| p.name == chosen_profile);
 
-    let mut detected_count = 0usize;
     let mut rows = Vec::with_capacity(LocalToolDetector::KNOWN_SPECS.len());
     for spec in LocalToolDetector::KNOWN_SPECS {
         let hit = found.iter().find(|d| d.id == spec.id);
         let (detected, path, wsl) = match hit {
-            Some(d) => {
-                detected_count += 1;
-                (true, d.path.clone(), d.wsl)
-            }
+            Some(d) => (true, d.path.clone(), d.wsl),
             None if spec.id == "hermes" && hermes_info.detected => {
-                detected_count += 1;
                 let hpath = hermes_info
                     .desktop_app_path
                     .clone()
                     .or_else(|| hermes_info.cli_path.clone())
                     .unwrap_or_else(|| {
                         display_tilde_path(
-                            &hermes_home_for_profile(home, Some(&chosen_profile)),
+                            &hermes_home_for_profile(home, Some(chosen_profile)),
                             home,
                         )
                     });
@@ -1440,42 +1354,30 @@ pub fn scan_installed_tools_blocking(
             }
             None => (false, "Not detected on PATH".into(), false),
         };
-        let (primary_path, mcp_path) = tool_target_paths(spec.id, home, shell, &chosen_profile);
-        let primary_symlink_blocked = path_is_symlink_or_traverses(&primary_path);
-        let mcp_symlink_blocked = path_is_symlink_or_traverses(&mcp_path);
-        let wired = if wsl || primary_symlink_blocked {
-            false
-        } else if spec.id == "hermes" {
-            chosen_hermes
-                .as_ref()
-                .map(|p| p.provider_wired)
-                .unwrap_or_else(|| AgentAutoWirer::is_wired(spec.id, &base_url, &openai_url, home))
-        } else {
-            AgentAutoWirer::is_wired(spec.id, &base_url, &openai_url, home)
-        };
-        let context_mcp_wired = if wsl || mcp_symlink_blocked {
-            false
-        } else if spec.id == "hermes" {
-            chosen_hermes
-                .as_ref()
-                .map(|p| p.context_mcp_wired)
-                .unwrap_or_else(|| AgentAutoWirer::is_context_mcp_wired(spec.id, &mcp_url, home))
-        } else {
-            AgentAutoWirer::is_context_mcp_wired(spec.id, &mcp_url, home)
-        };
-        let primary_exists = fs::symlink_metadata(&primary_path).is_ok();
-        let mcp_exists = fs::symlink_metadata(&mcp_path).is_ok();
-        let bdir = effective_backup_dir(data_dir, home, spec.id, &chosen_profile, false);
-        let backup_exists = bdir
-            .join(backup_file_name(spec.id, &chosen_profile, false))
+        let (primary_path, mcp_path) = tool_target_paths(spec.id, home, shell, chosen_profile);
+        let primary = ConfigTarget::inspect(&primary_path, home);
+        let mcp = ConfigTarget::inspect(&mcp_path, home);
+        let hermes = chosen_hermes.filter(|_| spec.id == "hermes");
+        let can_read_primary = !wsl && !primary.symlink;
+        let wired = can_read_primary
+            && hermes.map_or_else(
+                || AgentAutoWirer::is_wired(spec.id, &base_url, &openai_url, home),
+                |p| p.provider_wired,
+            );
+        let context_mcp_wired = !wsl
+            && !mcp.symlink
+            && hermes.map_or_else(
+                || AgentAutoWirer::is_context_mcp_wired(spec.id, &mcp_url, home),
+                |p| p.context_mcp_wired,
+            );
+        let backup_exists = effective_backup_dir(data_dir, home, spec.id, chosen_profile, false)
+            .join(backup_file_name(spec.id, chosen_profile, false))
             .is_file();
-        let primary_disp = display_tilde_path(&primary_path, home);
-        let mcp_disp = display_tilde_path(&mcp_path, home);
 
-        let mut wired_key = if wsl || primary_symlink_blocked {
+        let mut wired_key = if !can_read_primary {
             None
         } else if spec.id == "hermes" {
-            wired_hermes_api_key_for_profile(Some(&chosen_profile), home)
+            wired_hermes_api_key_for_profile(Some(chosen_profile), home)
                 .or_else(|| AgentAutoWirer::wired_api_key(spec.id, home))
         } else {
             AgentAutoWirer::wired_api_key(spec.id, home)
@@ -1484,33 +1386,19 @@ pub fn scan_installed_tools_blocking(
             .as_deref()
             .and_then(|k| apps.iter().find(|r| r.matches_key(k)))
             .or_else(|| apps.iter().find(|r| r.name == spec.name));
-        let (per_app_local_only, per_app_paused, request_count, connected_app_registered) =
-            match matched_app {
-                Some(rec) => (
-                    rec.policy.local_only,
-                    rec.policy.is_paused,
-                    rec.requests,
-                    true,
-                ),
-                None => (false, false, 0, false),
-            };
         if let Some(ref mut k) = wired_key {
             zeroize_string(k);
         }
 
-        let preflight_summary = describe_preflight(PreflightInput {
-            tool_id: spec.id,
-            primary_disp: &primary_disp,
-            primary_exists,
-            primary_symlink: primary_symlink_blocked,
-            mcp_disp: &mcp_disp,
-            mcp_exists,
-            mcp_symlink: mcp_symlink_blocked,
+        let preflight_summary = describe_preflight(
+            spec.id,
+            &primary,
+            &mcp,
             wired,
-            mcp_wired: context_mcp_wired,
+            context_mcp_wired,
             backup_exists,
-            door_port,
-        });
+            &base_url,
+        );
         rows.push(CodingToolUiRow {
             id: spec.id,
             name: spec.name,
@@ -1519,41 +1407,27 @@ pub fn scan_installed_tools_blocking(
             wired,
             context_mcp_wired,
             wsl,
-            per_app_local_only,
-            per_app_paused,
-            request_count,
-            connected_app_registered,
-            primary_config_path: primary_disp,
-            primary_symlink_blocked,
+            per_app_local_only: matched_app.is_some_and(|app| app.policy.local_only),
+            per_app_paused: matched_app.is_some_and(|app| app.policy.is_paused),
+            request_count: matched_app.map_or(0, |app| app.requests),
+            connected_app_registered: matched_app.is_some(),
+            primary_config_path: primary.display,
+            primary_symlink_blocked: primary.symlink,
             preflight_summary,
         });
     }
 
-    let hermes_provider_wired = chosen_hermes
-        .as_ref()
-        .map(|p| p.provider_wired)
-        .unwrap_or_else(|| rows.iter().any(|r| r.id == "hermes" && r.wired));
-    let hermes_active_model_routed = chosen_hermes
-        .as_ref()
-        .map(|p| p.active_model_routed)
-        .unwrap_or(false);
-    let hermes_local_aux = chosen_hermes
-        .as_ref()
-        .map(|p| p.local_aux_enabled)
-        .unwrap_or(false);
-    let hermes_context_mcp = chosen_hermes
-        .as_ref()
-        .map(|p| p.context_mcp_wired)
-        .unwrap_or(false);
-
     ToolScanSnapshot {
+        detected_count: rows.iter().filter(|r| r.detected).count(),
+        hermes_profile: chosen_profile.to_owned(),
+        hermes_provider_wired: chosen_hermes.map_or_else(
+            || rows.iter().any(|r| r.id == "hermes" && r.wired),
+            |p| p.provider_wired,
+        ),
+        hermes_active_model_routed: chosen_hermes.is_some_and(|p| p.active_model_routed),
+        hermes_local_aux: chosen_hermes.is_some_and(|p| p.local_aux_enabled),
+        hermes_context_mcp: chosen_hermes.is_some_and(|p| p.context_mcp_wired),
         tools: rows,
-        detected_count,
-        hermes_profile: chosen_profile,
-        hermes_provider_wired,
-        hermes_active_model_routed,
-        hermes_local_aux,
-        hermes_context_mcp,
         apps_error,
     }
 }

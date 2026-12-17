@@ -272,19 +272,23 @@ pub fn copy_owned_secret_to_clipboard(
     .detach();
 }
 
-fn scrub_clipboard_digest(cx: &mut App, (mut salt, mut digest): ([u8; 16], [u8; 32])) {
+fn wipe_clipboard_digest((salt, digest): &mut ([u8; 16], [u8; 32])) {
+    for b in salt.iter_mut().chain(digest.iter_mut()) {
+        // SAFETY: each byte belongs to an exclusively borrowed array.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn scrub_clipboard_digest(cx: &mut App, mut target: ([u8; 16], [u8; 32])) {
     if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
-        let matches = salted_clipboard_digest(&salt, &cur) == digest;
+        let matches = salted_clipboard_digest(&target.0, &cur) == target.1;
         wipe_secret_string(&mut cur);
         if matches {
             cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
         }
     }
-    for b in salt.iter_mut().chain(digest.iter_mut()) {
-        // SAFETY: `b` points to an initialized byte inside a local stack array.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    wipe_clipboard_digest(&mut target);
 }
 
 /// Clears the OS clipboard iff its current text matches the stored salted digest for this window,
@@ -359,16 +363,23 @@ fn is_valid_executable_file(path: &Path) -> bool {
 
 fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Option<PathBuf> {
     subdirs.iter().find_map(|sub| {
-        let dir = if sub.is_empty() {
-            data_dir.to_path_buf()
-        } else {
-            data_dir.join(sub)
-        };
+        let dir = data_dir.join(sub);
         names
             .iter()
             .map(|n| dir.join(n))
             .find(|p| is_regular_non_symlink(p))
     })
+}
+
+fn find_sidecar(
+    env: &str,
+    names: &[&str],
+    dirs: &[&str],
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    locate_installed_sidecar(env, names, dirs, dirs, &[], false)
+        .filter(|p| is_regular_non_symlink(p))
+        .or_else(|| find_regular_in_dirs(data_dir?, dirs, names))
 }
 
 pub fn locate_and_verify_sidecar_binary(
@@ -381,13 +392,8 @@ pub fn locate_and_verify_sidecar_binary(
     let manifest = std::env::current_exe()
         .ok()
         .and_then(|exe| locate_bundled_manifest(Some(&exe)));
-    let found = locate_installed_sidecar(env_var, names, subdirs, subdirs, &[], false)
-        .filter(|p| is_regular_non_symlink(p))
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|_| find_regular_in_dirs(data_dir, subdirs, names))
-        });
+    let installed_dir = manifest.as_ref().map(|_| data_dir);
+    let found = find_sidecar(env_var, names, subdirs, installed_dir);
     let Some(path) = found else {
         return Err(format!(
             "{label} not installed (checked signed install dirs and {env_var})."
@@ -716,12 +722,8 @@ impl Default for PrivateFundsUiState {
 impl Drop for PrivateFundsUiState {
     fn drop(&mut self) {
         self.clear_revealed_secrets();
-        if let Some((ref mut salt, ref mut digest)) = self.owned_clipboard_digest {
-            for b in salt.iter_mut().chain(digest.iter_mut()) {
-                // SAFETY: `b` points to an initialized byte inside `self`.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            compiler_fence(Ordering::SeqCst);
+        if let Some(target) = &mut self.owned_clipboard_digest {
+            wipe_clipboard_digest(target);
         }
     }
 }
@@ -748,43 +750,34 @@ impl PrivateFundsUiState {
         use ActivePrivateModal as Modal;
         let lower = sub.map(|s| s.trim().to_ascii_lowercase());
         let slug = lower.as_deref();
-        let modal = match slug {
-            Some("allowances") => Some(Modal::AllowanceManager),
-            Some("hardware") => Some(Modal::HardwareSigner),
-            Some("audit" | "vaultsaudit" | "vaults-audit") => Some(Modal::PrivacyAudit),
-            Some("clear-sign" | "clearsign") => Some(Modal::ClearSign),
-            Some("seed" | "vault" | "recovery" | "backup") => Some(Modal::SeedRecovery),
-            _ => None,
-        };
-        let target_rail = if let Some(modal) = modal {
-            self.active_modal = modal;
-            None
-        } else {
-            slug.and_then(|key| {
-                let route = match key {
-                    "summary" | "" | "activity" | "fundai" | "fund-ai" | "swaps" => {
-                        PrivateFundsSubRoute::Overview
-                    }
-                    "pool" | "privacy_pools_v2" => PrivateFundsSubRoute::PrivacyPools,
-                    "pqai_ethereum" => PrivateFundsSubRoute::PqaiEthereum,
-                    "sepa" => PrivateFundsSubRoute::Monerium,
-                    "gnosis_vpn" | "vpn" => PrivateFundsSubRoute::GnosisVpn,
-                    "native_signer_defi" => PrivateFundsSubRoute::HardwareCustody,
-                    _ => PrivateFundsSubRoute::from_alias(key)?,
-                };
-                PrivateFundsRailId::ALL
-                    .iter()
-                    .copied()
-                    .find(|r| r.key() == route.canonical_slug())
-            })
-        };
-        let mut switched_to = None;
-        if let Some(target) = target_rail
-            && self.active_rail != target
-        {
-            switched_to = Some(target);
+        let target_rail = slug.and_then(|key| {
+            use PrivateFundsSubRoute as Route;
+            let mut open = |modal| {
+                self.active_modal = modal;
+                None
+            };
+            let route = match key {
+                "allowances" => return open(Modal::AllowanceManager),
+                "hardware" => return open(Modal::HardwareSigner),
+                "audit" | "vaultsaudit" | "vaults-audit" => return open(Modal::PrivacyAudit),
+                "clear-sign" | "clearsign" => return open(Modal::ClearSign),
+                "seed" | "vault" | "recovery" | "backup" => return open(Modal::SeedRecovery),
+                "summary" | "" | "activity" | "fundai" | "fund-ai" | "swaps" => Route::Overview,
+                "pool" | "privacy_pools_v2" => Route::PrivacyPools,
+                "pqai_ethereum" => Route::PqaiEthereum,
+                "sepa" => Route::Monerium,
+                "gnosis_vpn" | "vpn" => Route::GnosisVpn,
+                "native_signer_defi" => Route::HardwareCustody,
+                _ => Route::from_alias(key)?,
+            };
+            PrivateFundsRailId::ALL
+                .iter()
+                .copied()
+                .find(|r| r.key() == route.canonical_slug())
+        });
+        let switched_to = target_rail.filter(|target| *target != self.active_rail);
+        if let Some(target) = switched_to {
             self.force_volatile_teardown(None, true);
-            self.filter_query.clear();
             self.active_modal = ActivePrivateModal::None;
             self.status_banner = None;
             self.error_banner = None;
@@ -909,6 +902,10 @@ impl PrivateFundsUiState {
 
     pub fn clear_revealed_secrets(&mut self) {
         wipe_opt_secret(&mut self.railgun_viewing_key_revealed);
+        self.clear_recovery_secrets();
+    }
+
+    fn clear_recovery_secrets(&mut self) {
         wipe_opt_secret(&mut self.seed_phrase_revealed);
         wipe_opt_secret(&mut self.zcash_seed_revealed);
         wipe_secret_string(&mut self.seed_import_draft);
@@ -984,97 +981,64 @@ impl PrivateFundsUiState {
             &["seal", "seal-cli"]
         };
         let seal_dir = data_dir.join("seal-sepolia-dev");
-        let explicit_bkp = std::env::var("CLOAK_SEAL_BACKUP_PATH")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-        let backup_path = match explicit_bkp {
-            Some(raw) => {
-                let p = PathBuf::from(&raw);
-                if !is_regular_non_symlink(&p) {
-                    self.seal_backup_gate = SealBackupGate::NotExported;
-                    self.set_error(format!(
+        self.seal_backup_gate = SealBackupGate::NotExported;
+        let explicit_bkp = std::env::var("CLOAK_SEAL_BACKUP_PATH").unwrap_or_default();
+        let backup_path = match explicit_bkp.trim() {
+            "" => find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES),
+            raw => {
+                let path = PathBuf::from(raw);
+                if !is_regular_non_symlink(&path) {
+                    return self.set_error(format!(
                         "Refused CLOAK_SEAL_BACKUP_PATH ({}): must be a non-empty regular non-symlink file.",
-                        p.display()
+                        path.display()
                     ));
-                    return;
                 }
-                Some(p)
-            }
-            None => find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES),
-        };
-        let receipt = match backup_path {
-            Some(ref bkp) => {
-                let bkp_str = bkp.to_string_lossy();
-                match verify_backup_file(&bkp_str) {
-                    Ok(rec) => {
-                        let owner_only =
-                            u32::from_str_radix(&rec.mode_octal, 8).is_ok_and(|m| (m & 0o077) == 0);
-                        if !owner_only {
-                            self.seal_backup_gate = SealBackupGate::NotExported;
-                            self.set_error(format!(
-                                "Refused SEAL backup {} (mode {}): owner-only 0600 permissions required.",
-                                bkp.display(),
-                                rec.mode_octal
-                            ));
-                            return;
-                        }
-                        self.seal_backup_gate = SealBackupGate::ExportedUnverified {
-                            backup_path: bkp_str.into_owned(),
-                        };
-                        Some(rec)
-                    }
-                    Err(e) => {
-                        self.seal_backup_gate = SealBackupGate::NotExported;
-                        self.set_error(format!("Invalid SEAL backup {}: {e}", bkp.display()));
-                        return;
-                    }
-                }
-            }
-            None => {
-                self.seal_backup_gate = SealBackupGate::NotExported;
-                None
+                Some(path)
             }
         };
-        let bin_path = locate_installed_sidecar(
-            "CLOAK_SEAL_BIN",
-            bin_names,
-            SEAL_DIRS,
-            SEAL_DIRS,
-            &[],
-            false,
-        )
-        .filter(|p| is_regular_non_symlink(p))
-        .or_else(|| find_regular_in_dirs(data_dir, SEAL_DIRS, bin_names));
+        let receipt = if let Some(path) = backup_path {
+            let bkp = path.to_string_lossy();
+            let rec = match verify_backup_file(&bkp) {
+                Ok(rec) => rec,
+                Err(e) => return self.set_error(format!("Invalid SEAL backup {bkp}: {e}")),
+            };
+            if !u32::from_str_radix(&rec.mode_octal, 8).is_ok_and(|m| (m & 0o077) == 0) {
+                return self.set_error(format!(
+                    "Refused SEAL backup {bkp} (mode {}): owner-only 0600 permissions required.",
+                    rec.mode_octal
+                ));
+            }
+            self.seal_backup_gate = SealBackupGate::ExportedUnverified {
+                backup_path: bkp.into_owned(),
+            };
+            Some(rec)
+        } else {
+            None
+        };
+        let bin_path = find_sidecar("CLOAK_SEAL_BIN", bin_names, SEAL_DIRS, Some(data_dir));
         let Some(bin) = bin_path else {
-            self.set_error(format!(
+            return self.set_error(format!(
                 "SEAL binary not installed (checked {} and CLOAK_SEAL_BIN). \
                  Install a SHA-256 pinned seal-cli binary and export a 0600 backup.",
                 seal_dir.display()
             ));
-            return;
         };
-        let env_sha = std::env::var("CLOAK_SEAL_BIN_SHA256").ok();
-        let expected_sha = env_sha
-            .as_deref()
-            .map(str::trim)
-            .map(|s| s.strip_prefix("sha256:").unwrap_or(s))
-            .unwrap_or("");
+        let env_sha = std::env::var("CLOAK_SEAL_BIN_SHA256").unwrap_or_default();
+        let pin = env_sha.trim();
+        let expected_sha = pin.strip_prefix("sha256:").unwrap_or(pin);
         if expected_sha.is_empty() {
-            self.set_error(format!(
+            return self.set_error(format!(
                 "SEAL binary found at {}, but no 64-hex SHA-256 pin is configured \
                  (set CLOAK_SEAL_BIN_SHA256).",
                 bin.display()
             ));
-            return;
         }
         let Some(bkp_rec) = receipt else {
-            self.set_error(format!(
+            return self.set_error(format!(
                 "No encrypted 0600 SEAL backup found under {} \
                  (checked seal-sepolia-backup.json and seal-sepolia.cloakseal).",
                 seal_dir.display()
             ));
-            return;
         };
         let bin_str = bin.to_string_lossy();
         match verify_pinned_binary(&bin_str, expected_sha)
@@ -1094,24 +1058,18 @@ impl PrivateFundsUiState {
     pub fn check_gnosis_binaries_on_disk(&mut self, data_dir: &Path) {
         const SUBS: &[&str] = &["gnosis-vpn", "binaries", ""];
         let ext = if cfg!(windows) { ".exe" } else { "" };
-        let missing: Vec<String> = [
-            ("CLOAK_GNOSIS_VPN_CTL_BIN", format!("gnosis_vpn-ctl{ext}")),
-            ("CLOAK_GNOSIS_VPN_ROOT_BIN", format!("gnosis_vpn-root{ext}")),
-            (
-                "CLOAK_GNOSIS_VPN_WORKER_BIN",
-                format!("gnosis_vpn-worker{ext}"),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(env, name)| {
-            locate_and_verify_sidecar_binary(env, &[name.as_str()], data_dir, SUBS).err()
-        })
-        .collect();
-        if missing.is_empty() {
-            self.gnosis_binaries_verified = true;
+        let missing: Vec<_> = ["ctl", "root", "worker"]
+            .into_iter()
+            .filter_map(|role| {
+                let env = format!("CLOAK_GNOSIS_VPN_{}_BIN", role.to_ascii_uppercase());
+                let name = format!("gnosis_vpn-{role}{ext}");
+                locate_and_verify_sidecar_binary(&env, &[&name], data_dir, SUBS).err()
+            })
+            .collect();
+        self.gnosis_binaries_verified = missing.is_empty();
+        if self.gnosis_binaries_verified {
             self.set_status("Verified SHA-256 pins for gnosis_vpn-{ctl,root,worker} on disk.");
         } else {
-            self.gnosis_binaries_verified = false;
             self.gnosis_connected = false;
             self.set_error(format!(
                 "Gnosis VPN binaries not verified ({}/3 missing or unpinned): {}",
@@ -1139,16 +1097,18 @@ impl PrivateFundsUiState {
         self.dry_run_records.truncate(64);
     }
 
+    fn overview_plan(&self) -> Option<&PrivateClearSignPlan> {
+        self.clear_sign_plan
+            .as_ref()
+            .filter(|p| p.rail == PrivateFundsRailId::Overview)
+    }
+
     pub fn discard_quote(&mut self) {
         self.wallet_views.quote = None;
         if matches!(self.wallet_views.pending, Some((WalletRead::Quote, _))) {
             self.wallet_views.pending = None;
         }
-        if self
-            .clear_sign_plan
-            .as_ref()
-            .is_some_and(|p| p.rail == PrivateFundsRailId::Overview)
-        {
+        if self.overview_plan().is_some() {
             self.clear_sign_plan = None;
             self.clear_sign_acks.clear();
             if self.active_modal == ActivePrivateModal::ClearSign {
@@ -1187,10 +1147,10 @@ impl PrivateFundsUiState {
             self.activity.load = ActivityLoad::Idle;
             self.wallet_views = WalletViews::default();
             self.discard_quote();
-        } else if self.clear_sign_plan.as_ref().is_some_and(|plan| {
-            plan.rail == PrivateFundsRailId::Overview
-                && quote_expiry(plan, self.wallet_views.quote.as_ref()).is_none()
-        }) {
+        } else if self
+            .overview_plan()
+            .is_some_and(|plan| quote_expiry(plan, self.wallet_views.quote.as_ref()).is_none())
+        {
             self.discard_quote();
             self.set_status("Preview expired. Review the request again.");
         }
@@ -1200,48 +1160,32 @@ impl PrivateFundsUiState {
         let was_restricted =
             self.last_offline || self.last_profile == Some(SecurityProfile::LocalOnly);
         let became_restricted = restricted && (initial || !was_restricted);
-        let gen_changed = !initial && self.last_service_generation != sess.service_generation;
-        let epoch_changed = !initial && self.last_policy_epoch != sess.policy_epoch;
+        let binding_changed = !initial
+            && (self.last_service_generation != sess.service_generation
+                || self.last_policy_epoch != sess.policy_epoch);
         let became_locked = sess.locked && !self.last_locked;
         let profile_changed = !initial && self.last_profile != Some(sess.security_profile);
         let tor_dropped = !initial && self.last_tor_available && !sess.tor_available;
 
-        if became_restricted || became_locked || gen_changed || epoch_changed || profile_changed {
+        if became_restricted || became_locked || binding_changed || profile_changed {
             let notice = if sess.offline_session_enforced {
                 Some("Offline Session enforced: rails, HOPR tunnel, and previews cleared.")
             } else if sess.security_profile == SecurityProfile::LocalOnly {
                 Some("Local only active: rails, HOPR tunnel, and previews cleared.")
             } else if became_locked {
                 Some("Private Funds locked: viewing keys, previews, and approvals cleared.")
-            } else if epoch_changed || gen_changed {
+            } else if binding_changed {
                 Some("Security posture or generation changed: prior approvals invalidated.")
             } else {
                 None
             };
-            self.force_volatile_teardown(notice, restricted || became_locked);
-            if !(restricted || became_locked)
-                && let Some(ref p) = self.clear_sign_plan
-                && (p.service_generation != sess.service_generation
-                    || p.policy_epoch != sess.policy_epoch)
-            {
-                self.clear_sign_mutated_banner =
-                    Some("Posture or generation changed — acknowledgments cleared.".into());
+            let disconnect = restricted || became_locked;
+            self.force_volatile_teardown(notice, disconnect);
+            if !disconnect {
+                self.flag_stale_plan(sess.service_generation, sess.policy_epoch);
             }
         } else if tor_dropped {
-            self.bump_generation();
-            self.tor_probe_gen = None;
-            self.ens_resolve_gen = None;
-            self.ens_last_result = None;
-            self.allowance_scan_gen = None;
-            self.clear_sign_dispatch_gen = None;
-            self.rails_status_gen = None;
-            self.seal_quote_ready = None;
-            self.seal_quote_amount_snapshot.clear();
-            self.seal_quote_amount_exact.clear();
-            self.ppv2_ens_resolved = None;
-            self.clear_sign_acks.clear();
-            self.clear_sign_dry_run_confirmed = false;
-            self.staged_effect = None;
+            self.revoke_network_previews();
             if self.clear_sign_plan.as_ref().is_some_and(|p| {
                 p.rail.spec().transport_policy == PrivateTransportPolicy::MandatoryTor
             }) {
@@ -1250,32 +1194,10 @@ impl PrivateFundsUiState {
             }
             self.set_status("Tor circuit dropped: pending quotes paused.");
         } else if restricted || sess.locked {
-            self.clear_revealed_secrets();
-            if self.owned_clipboard_digest.is_some() {
-                self.pending_clipboard_scrub = true;
-            }
-            self.gnosis_connected = false;
-            self.monerium_oauth_connected = false;
-            self.monerium_prod_opted_in = false;
-            self.clear_sign_acks.clear();
-            self.clear_sign_plan = None;
-            self.clear_sign_mutated_banner = None;
-            self.clear_sign_dispatch_gen = None;
-            self.clear_sign_live_receipt = None;
-            self.staged_effect = None;
-            self.tor_probe_gen = None;
-            self.hw_scan_gen = None;
-            self.allowance_scan_gen = None;
-            self.ens_resolve_gen = None;
-            self.seed_busy_gen = None;
-            self.railgun_vk_busy_gen = None;
             self.rails_status_gen = None;
-            if matches!(
-                self.active_modal,
-                ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
-            ) {
-                self.active_modal = ActivePrivateModal::None;
-            }
+            self.cancel_pending_reviews();
+            self.clear_sensitive_operations();
+            self.disconnect_rails();
         }
         if self.active_modal != ActivePrivateModal::SeedRecovery
             && (self.seed_phrase_revealed.is_some()
@@ -1283,14 +1205,9 @@ impl PrivateFundsUiState {
                 || !self.seed_import_draft.is_empty()
                 || !self.vault_passphrase_draft.is_empty())
         {
-            wipe_opt_secret(&mut self.seed_phrase_revealed);
-            wipe_opt_secret(&mut self.zcash_seed_revealed);
-            wipe_secret_string(&mut self.seed_import_draft);
-            wipe_secret_string(&mut self.vault_passphrase_draft);
+            self.clear_recovery_secrets();
             self.pending_input_sync = Some(self.active_rail);
-            if self.owned_clipboard_digest.is_some() {
-                self.pending_clipboard_scrub = true;
-            }
+            self.pending_clipboard_scrub |= self.owned_clipboard_digest.is_some();
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
             self.tacit_pool_mining_opt_in = false;
@@ -1312,47 +1229,80 @@ impl PrivateFundsUiState {
     pub fn clear_overview_data(&mut self) {
         self.discard_quote();
         self.wallet_views = WalletViews::default();
+        self.clear_activity();
+    }
+
+    fn clear_activity(&mut self) {
         self.activity = ActivityView::default();
         #[cfg(any(test, feature = "fixture-pilot"))]
         self.fixture_vaults.clear();
     }
 
-    pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
-        self.clear_overview_data();
-        self.bump_generation();
+    fn cancel_pending_reviews(&mut self) {
         self.tor_probe_gen = None;
-        self.hw_scan_gen = None;
         self.allowance_scan_gen = None;
         self.clear_sign_dispatch_gen = None;
         self.ens_resolve_gen = None;
-        self.seed_busy_gen = None;
-        self.railgun_vk_busy_gen = None;
-        self.clear_revealed_secrets();
-        if self.owned_clipboard_digest.is_some() {
-            self.pending_clipboard_scrub = true;
-        }
-        self.railgun_self_link_warning = None;
+        self.clear_sign_acks.clear();
+        self.staged_effect = None;
+    }
+
+    fn revoke_network_previews(&mut self) {
+        self.bump_generation();
+        self.cancel_pending_reviews();
         self.ppv2_ens_resolved = None;
         self.ens_last_result = None;
-        self.clear_sign_acks.clear();
         self.clear_sign_dry_run_confirmed = false;
-        self.clear_sign_live_receipt = None;
-        self.staged_effect = None;
         self.seal_quote_ready = None;
         self.seal_quote_amount_snapshot.clear();
         self.seal_quote_amount_exact.clear();
+    }
+
+    fn clear_sensitive_operations(&mut self) {
+        self.hw_scan_gen = None;
+        self.seed_busy_gen = None;
+        self.railgun_vk_busy_gen = None;
+        self.clear_revealed_secrets();
+        self.pending_clipboard_scrub |= self.owned_clipboard_digest.is_some();
+        self.clear_sign_live_receipt = None;
+    }
+
+    fn disconnect_rails(&mut self) {
+        self.gnosis_connected = false;
+        self.monerium_oauth_connected = false;
+        self.monerium_prod_opted_in = false;
+        self.clear_sign_plan = None;
+        self.clear_sign_mutated_banner = None;
+        if matches!(
+            self.active_modal,
+            ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
+        ) {
+            self.active_modal = ActivePrivateModal::None;
+        }
+    }
+
+    fn flag_stale_plan(&mut self, generation: u64, epoch: u64) {
+        if let Some(p) = &self.clear_sign_plan
+            && (p.service_generation != generation || p.policy_epoch != epoch)
+        {
+            self.clear_sign_mutated_banner =
+                Some("Posture or generation changed — acknowledgments cleared.".into());
+        }
+    }
+
+    pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
+        self.revoke_network_previews();
+        self.clear_activity();
+        self.clear_sensitive_operations();
+        self.railgun_self_link_warning = None;
         self.reset_aztec_handoff();
         if hard_disconnect {
+            self.disconnect_rails();
             self.overview_tab = OverviewTab::Balances;
             self.filter_query.clear();
-            self.gnosis_connected = false;
-            self.monerium_oauth_connected = false;
-            self.monerium_prod_opted_in = false;
             self.tacit_vanity_gen = 0;
             self.tacit_vanity_iterations = 0;
             self.tacit_vanity_best = None;
-            self.clear_sign_plan = None;
-            self.clear_sign_mutated_banner = None;
             self.hw_selected_device_id = None;
             self.hw_scanned_once = false;
             self.hw_derivation_path = None;
@@ -1389,22 +1339,26 @@ impl PrivateFundsUiState {
             self.aztec_revtag.clear();
             self.vault_restore_path_draft.clear();
             self.pending_input_sync = Some(self.active_rail);
-            if matches!(
-                self.active_modal,
-                ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
-            ) {
-                self.active_modal = ActivePrivateModal::None;
-            }
-        } else if let Some(ref p) = self.clear_sign_plan
-            && (p.service_generation != self.last_service_generation
-                || p.policy_epoch != self.last_policy_epoch)
-        {
-            self.clear_sign_mutated_banner =
-                Some("Posture or generation changed — acknowledgments cleared.".into());
+        } else {
+            self.flag_stale_plan(self.last_service_generation, self.last_policy_epoch);
         }
         if let Some(msg) = notice {
             self.set_status(msg);
         }
+    }
+
+    fn rail_drafts(&self, rail: PrivateFundsRailId) -> (&str, &str) {
+        match rail {
+            PrivateFundsRailId::Monerium => (&self.monerium_eur_draft, &self.monerium_iban_draft),
+            PrivateFundsRailId::Aztec => (&self.amount_draft, &self.aztec_revtag),
+            _ => (&self.amount_draft, &self.recipient_draft),
+        }
+    }
+
+    fn invalidate_edited_field(&mut self, field: &str) {
+        self.invalidate_clear_sign(&format!(
+            "{field} edited — re-stage clear-sign preview before confirming."
+        ));
     }
 
     fn create_inputs(
@@ -1414,85 +1368,56 @@ impl PrivateFundsUiState {
         wid: String,
         weak_win: WeakEntity<WorkspaceWindow>,
     ) -> Vec<Subscription> {
-        let mk = |ph: &'static str, init: &str, max_len: usize, w: &mut Window, cx: &mut App| {
-            let val = init.to_owned();
+        let mut input = |ph: &'static str, value: &str, limit, masked| {
             cx.new(|cx| {
-                let mut st = cloak_ui_kit::capped_input(w, cx, ph, max_len);
-                if !val.is_empty() {
-                    st.set_value(val, w, cx);
+                let mut st = cloak_ui_kit::capped_input(window, cx, ph, limit).masked(masked);
+                if !value.is_empty() {
+                    st.set_value(value.to_owned(), window, cx);
                 }
                 st
             })
         };
-        let init_amt = if self.active_rail == PrivateFundsRailId::Monerium {
-            self.monerium_eur_draft.as_str()
-        } else {
-            self.amount_draft.as_str()
-        };
-        let init_rec = match self.active_rail {
-            PrivateFundsRailId::Monerium => self.monerium_iban_draft.as_str(),
-            PrivateFundsRailId::Aztec => self.aztec_revtag.as_str(),
-            _ => self.recipient_draft.as_str(),
-        };
-        let filter = mk(
-            "Filter rows, hashes, or exits…",
-            &self.filter_query,
-            256,
-            window,
-            cx,
-        );
-        let amount = mk("Exact amount (e.g. 25.00)", init_amt, 64, window, cx);
-        let recipient = mk("IBAN, @revtag, 0x, or .eth…", init_rec, 256, window, cx);
-        let memo = mk(
-            "Memo (banking PII blocked)…",
-            &self.memo_draft,
-            512,
-            window,
-            cx,
-        );
-        let safe_addr = mk(
-            "Safe v1.4.1 address (0x…)",
-            &self.safe_address_draft,
-            128,
-            window,
-            cx,
-        );
-        let seed_import = cx.new(|cx| {
-            let mut st = cloak_ui_kit::capped_input(
-                window,
-                cx,
+        let (amount, recipient) = self.rail_drafts(self.active_rail);
+        let inputs = SharedInputs {
+            filter: input(
+                "Filter rows, hashes, or exits…",
+                &self.filter_query,
+                256,
+                false,
+            ),
+            amount: input("Exact amount (e.g. 25.00)", amount, 64, false),
+            recipient: input("IBAN, @revtag, 0x, or .eth…", recipient, 256, false),
+            memo: input("Memo (banking PII blocked)…", &self.memo_draft, 512, false),
+            safe_addr: input(
+                "Safe v1.4.1 address (0x…)",
+                &self.safe_address_draft,
+                128,
+                false,
+            ),
+            seed_import: input(
                 "12-word EVM or 24-word Zcash seed phrase…",
+                &self.seed_import_draft,
                 512,
-            )
-            .masked(true);
-            if !self.seed_import_draft.is_empty() {
-                st.set_value(self.seed_import_draft.clone(), window, cx);
-            }
-            st
-        });
-        let vault_passphrase = cx.new(|cx| {
-            let mut st =
-                cloak_ui_kit::capped_input(window, cx, "Backup passphrase (>= 12 chars)…", 256)
-                    .masked(true);
-            if !self.vault_passphrase_draft.is_empty() {
-                st.set_value(self.vault_passphrase_draft.clone(), window, cx);
-            }
-            st
-        });
-        let vault_path = mk(
-            "Path to .cloakvault backup file…",
-            &self.vault_restore_path_draft,
-            4_096,
-            window,
-            cx,
-        );
+                true,
+            ),
+            vault_passphrase: input(
+                "Backup passphrase (>= 12 chars)…",
+                &self.vault_passphrase_draft,
+                256,
+                true,
+            ),
+            vault_path: input(
+                "Path to .cloakvault backup file…",
+                &self.vault_restore_path_draft,
+                4_096,
+                false,
+            ),
+            surface_focus: cx.focus_handle(),
+        };
 
-        let sub = |ent: &Entity<InputState>,
-                   wid: &str,
-                   weak: WeakEntity<WorkspaceWindow>,
-                   cx: &mut App,
-                   f: fn(&mut PrivateFundsUiState, String)| {
-            let w = wid.to_owned();
+        let mut sub = |ent: &Entity<InputState>, f: fn(&mut Self, String)| {
+            let w = wid.clone();
+            let weak = weak_win.clone();
             cx.subscribe(ent, move |st, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let v = st.read(cx).value().to_string();
@@ -1502,12 +1427,12 @@ impl PrivateFundsUiState {
             })
         };
         let subs = vec![
-            sub(&filter, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&inputs.filter, |s, v| {
                 s.activity.page = 0;
                 s.rail_list_scroll = UniformListScrollHandle::new();
                 s.filter_query = v.chars().take(120).collect();
             }),
-            sub(&amount, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&inputs.amount, |s, v| {
                 match s.active_rail {
                     PrivateFundsRailId::PrivacyPoolsV2 if s.amount_draft == v => return,
                     PrivateFundsRailId::Monerium => s.monerium_eur_draft = v,
@@ -1520,11 +1445,9 @@ impl PrivateFundsUiState {
                 if s.seal_quote_ready.is_some() && s.seal_quote_amount_snapshot != s.amount_draft {
                     s.seal_quote_ready = None;
                 }
-                s.invalidate_clear_sign(
-                    "Amount edited — re-stage clear-sign preview before confirming.",
-                );
+                s.invalidate_edited_field("Amount");
             }),
-            sub(&recipient, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&inputs.recipient, |s, v| {
                 match s.active_rail {
                     PrivateFundsRailId::Monerium => s.monerium_iban_draft = v,
                     PrivateFundsRailId::Aztec => {
@@ -1536,53 +1459,36 @@ impl PrivateFundsUiState {
                 s.railgun_self_link_warning = None;
                 s.ppv2_ens_resolved = None;
                 s.ens_resolve_gen = None;
-                s.invalidate_clear_sign(
-                    "Recipient edited — re-stage clear-sign preview before confirming.",
-                );
+                s.invalidate_edited_field("Recipient");
             }),
-            sub(&memo, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&inputs.memo, |s, v| {
                 s.memo_draft = v.chars().take(128).collect();
-                s.invalidate_clear_sign(
-                    "Memo edited — re-stage clear-sign preview before confirming.",
-                );
+                s.invalidate_edited_field("Memo");
                 if s.active_rail == PrivateFundsRailId::Aztec
                     || contains_banking_pii_or_secret(&s.memo_draft)
                 {
                     s.reset_aztec_handoff();
                 }
             }),
-            sub(&safe_addr, &wid, weak_win.clone(), cx, |s, v| {
+            sub(&inputs.safe_addr, |s, v| {
                 s.safe_address_draft = v;
-                s.invalidate_clear_sign(
-                    "Safe address edited — re-stage clear-sign preview before confirming.",
-                );
+                s.invalidate_edited_field("Safe address");
             }),
-            sub(&seed_import, &wid, weak_win.clone(), cx, |s, mut v| {
+            sub(&inputs.seed_import, |s, mut v| {
                 wipe_secret_string(&mut s.seed_import_draft);
                 s.seed_import_draft = v.chars().take(512).collect();
                 wipe_secret_string(&mut v);
             }),
-            sub(&vault_passphrase, &wid, weak_win.clone(), cx, |s, mut v| {
+            sub(&inputs.vault_passphrase, |s, mut v| {
                 wipe_secret_string(&mut s.vault_passphrase_draft);
                 s.vault_passphrase_draft = v.chars().take(256).collect();
                 wipe_secret_string(&mut v);
             }),
-            sub(&vault_path, &wid, weak_win, cx, |s, v| {
+            sub(&inputs.vault_path, |s, v| {
                 s.vault_restore_path_draft = v.chars().take(512).collect();
             }),
         ];
-        let surface_focus = cx.focus_handle();
-        self.inputs = Some(SharedInputs {
-            filter,
-            amount,
-            recipient,
-            memo,
-            safe_addr,
-            seed_import,
-            vault_passphrase,
-            vault_path,
-            surface_focus,
-        });
+        self.inputs = Some(inputs);
         subs
     }
 }
@@ -1594,13 +1500,7 @@ pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App
         window_id,
         window,
         cx,
-        |st, cx| {
-            st.force_volatile_teardown(None, true);
-            st.pending_clipboard_scrub = false;
-            if let Some(target) = st.owned_clipboard_digest.take() {
-                scrub_clipboard_digest(cx, target);
-            }
-        },
+        teardown_window,
     );
 }
 
@@ -1609,25 +1509,26 @@ pub fn with_window_state<R>(
     window_id: &str,
     f: impl FnOnce(&mut PrivateFundsUiState) -> R,
 ) -> R {
-    if !cx.has_global::<PrivateFundsUiRegistry>() {
-        cx.set_global(PrivateFundsUiRegistry::default());
-    }
-    cx.update_global::<PrivateFundsUiRegistry, R>(|reg, _| f(reg.0.entry_mut(window_id)))
+    f(cx.default_global::<PrivateFundsUiRegistry>()
+        .0
+        .entry_mut(window_id))
 }
 
 pub(crate) fn teardown_window_if_present(cx: &mut App, window_id: &str) {
-    let target = if cx.has_global::<PrivateFundsUiRegistry>() {
-        cx.update_global::<PrivateFundsUiRegistry, Option<([u8; 16], [u8; 32])>>(|reg, _| {
-            let st = reg.0.windows.get_mut(window_id)?;
-            st.force_volatile_teardown(None, true);
-            st.pending_clipboard_scrub = false;
-            st.owned_clipboard_digest.take()
-        })
-    } else {
-        None
-    };
-    if let Some(t) = target {
-        scrub_clipboard_digest(cx, t);
+    if cx.has_global::<PrivateFundsUiRegistry>() {
+        cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, cx| {
+            if let Some(st) = reg.0.windows.get_mut(window_id) {
+                teardown_window(st, cx);
+            }
+        });
+    }
+}
+
+fn teardown_window(st: &mut PrivateFundsUiState, cx: &mut App) {
+    st.force_volatile_teardown(None, true);
+    st.pending_clipboard_scrub = false;
+    if let Some(target) = st.owned_clipboard_digest.take() {
+        scrub_clipboard_digest(cx, target);
     }
 }
 
@@ -1645,18 +1546,11 @@ pub fn ensure_window_inputs(
     window_id: &str,
 ) {
     ensure_window_eviction(window_id, window, cx);
-    if !with_window_state(cx, window_id, |s| s.inputs.is_none()) {
-        return;
-    }
     let weak_win = cx.weak_entity();
-    let mut snap = with_window_state(cx, window_id, |s| s.clone());
-    let subs = snap.create_inputs(window, cx, window_id.to_owned(), weak_win);
-    let created = snap.inputs.take();
-    cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
-        if let Some(st) = reg.0.windows.get_mut(window_id)
-            && st.inputs.is_none()
-        {
-            st.inputs = created;
+    cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, cx| {
+        let state = reg.0.entry_mut(window_id);
+        if state.inputs.is_none() {
+            let subs = state.create_inputs(window, cx, window_id.to_owned(), weak_win);
             reg.0.extend_subscriptions(window_id, subs);
         }
     });
@@ -1668,42 +1562,26 @@ pub fn sync_inputs_for_rail(
     window_id: &str,
     rail: PrivateFundsRailId,
 ) {
-    let payload = with_window_state(cx, window_id, |s| {
-        let inp = s.inputs.clone()?;
-        let amt = if rail == PrivateFundsRailId::Monerium {
-            s.monerium_eur_draft.clone()
-        } else {
-            s.amount_draft.clone()
-        };
-        let rec = match rail {
-            PrivateFundsRailId::Monerium => s.monerium_iban_draft.clone(),
-            PrivateFundsRailId::Aztec => s.aztec_revtag.clone(),
-            _ => s.recipient_draft.clone(),
-        };
-        Some((
-            inp,
-            amt,
-            rec,
-            s.memo_draft.clone(),
-            s.safe_address_draft.clone(),
-            s.seed_import_draft.clone(),
-            s.vault_passphrase_draft.clone(),
-            s.vault_restore_path_draft.clone(),
-        ))
+    let fields = with_window_state(cx, window_id, |s| {
+        let inputs = s.inputs.as_ref()?;
+        let (amount, recipient) = s.rail_drafts(rail);
+        let fields = [
+            (&inputs.filter, ""),
+            (&inputs.amount, amount),
+            (&inputs.recipient, recipient),
+            (&inputs.memo, &s.memo_draft),
+            (&inputs.safe_addr, &s.safe_address_draft),
+            (&inputs.seed_import, &s.seed_import_draft),
+            (&inputs.vault_passphrase, &s.vault_passphrase_draft),
+            (&inputs.vault_path, &s.vault_restore_path_draft),
+        ];
+        Some(fields.map(|(input, value)| (input.clone(), value.to_owned())))
     });
-    if let Some((inp, amt, rec, memo, safe_addr, seed_imp, vault_pass, vault_path)) = payload {
-        let sync = |ent: &Entity<InputState>, val: String, w: &mut Window, cx: &mut App| {
-            if ent.read(cx).value().as_str() != val {
-                ent.update(cx, |i, cx| i.set_value(val, w, cx));
+    if let Some(fields) = fields {
+        for (input, value) in fields {
+            if input.read(cx).value().as_str() != value {
+                input.update(cx, |i, cx| i.set_value(value, window, cx));
             }
-        };
-        sync(&inp.filter, String::new(), window, cx);
-        sync(&inp.amount, amt, window, cx);
-        sync(&inp.recipient, rec, window, cx);
-        sync(&inp.memo, memo, window, cx);
-        sync(&inp.safe_addr, safe_addr, window, cx);
-        sync(&inp.seed_import, seed_imp, window, cx);
-        sync(&inp.vault_passphrase, vault_pass, window, cx);
-        sync(&inp.vault_path, vault_path, window, cx);
+        }
     }
 }
