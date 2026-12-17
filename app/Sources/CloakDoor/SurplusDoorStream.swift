@@ -140,8 +140,8 @@ public struct SurplusDoorSSEFilter: Sendable {
                 if let r = choices[i]["finish_reason"] as? String, !r.isEmpty { finishReason = r }
                 guard var delta = choices[i]["delta"] as? [String: Any] else { continue }
                 if let tc = delta["tool_calls"] as? [[String: Any]], !tc.isEmpty { sawOutput = true }
-                if restoreField("content", in: &delta, using: &contentUnscrubber) { mutated = true }
-                if restoreField("reasoning_content", in: &delta, using: &reasoningUnscrubber) { mutated = true }
+                if restoreField("content", reasoning: false, in: &delta) { mutated = true }
+                if restoreField("reasoning_content", reasoning: true, in: &delta) { mutated = true }
                 choices[i]["delta"] = delta
             }
             if mutated { root["choices"] = choices }
@@ -154,16 +154,12 @@ public struct SurplusDoorSSEFilter: Sendable {
         }
     }
 
-    private mutating func restoreField(
-        _ key: String,
-        in delta: inout [String: Any],
-        using unscrubber: inout StreamingUnscrubber?
-    ) -> Bool {
+    private mutating func restoreField(_ key: String, reasoning: Bool, in delta: inout [String: Any]) -> Bool {
         guard let raw = delta[key] as? String, !raw.isEmpty else { return false }
         sawOutput = true
-        guard var u = unscrubber else { return false }
+        guard var u = reasoning ? reasoningUnscrubber : contentUnscrubber else { return false }
         let (restored, count) = u.pushCounting(raw)
-        unscrubber = u
+        if reasoning { reasoningUnscrubber = u } else { contentUnscrubber = u }
         restoredCount += count
         guard restored != raw else { return false }
         delta[key] = restored

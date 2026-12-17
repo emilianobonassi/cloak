@@ -281,14 +281,16 @@ struct VeniceDiemAccountingTests {
         let reqBody = #"{"model":"llama-3.3-70b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
         let pre = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", auth: "Bearer \(pass)", body: reqBody)
         #expect(pre.status == 503)
-        let preReceipt = try #require(await ledger.snapshot().recentReceipts.first)
-        #expect(preReceipt.status == .failed && (await ledger.snapshot().spentTodayMicroUSD) == 0)
+        let preSnap = await ledger.snapshot()
+        let preReceipt = try #require(preSnap.recentReceipts.first)
+        #expect(preReceipt.status == .failed && preSnap.spentTodayMicroUSD == 0)
 
         modeBox.withLock { $0 = 1 }
         let mid = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", auth: "Bearer \(pass)", body: reqBody)
         #expect(mid.status == 200 && mid.body.contains("partial") && mid.body.contains("venice_unreachable"))
-        let midReceipt = try #require(await ledger.snapshot().recentReceipts.first)
-        #expect(midReceipt.status == .ambiguous && (await ledger.snapshot().spentTodayMicroUSD) > 0)
+        let midSnap = await ledger.snapshot()
+        let midReceipt = try #require(midSnap.recentReceipts.first)
+        #expect(midReceipt.status == .ambiguous && midSnap.spentTodayMicroUSD > 0)
     }
 
     @Test("Venice 10x UI & Chat source contracts: zero PagedListFooter, external-browser confirmation, isVisible, SpendLedger")

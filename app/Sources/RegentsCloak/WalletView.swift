@@ -194,8 +194,8 @@ struct WalletView: View {
                 primaryAction: settings.effectiveSecurityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil)
             if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && effVenice.hasKey == true {
                 VeniceAccountCreditSection(
-                    venice: effVenice, running: tokenReady, compact: true, isVisible: tab == .overview
-                ) { tab = .venice }
+                    venice: effVenice, running: tokenReady, compact: true, onManage: { tab = .venice }, isVisible: tab == .overview
+                )
             }
             let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: effReceipts, timeframe: .thirtyDays)
             if activity30d.totalRequests > 0 {
