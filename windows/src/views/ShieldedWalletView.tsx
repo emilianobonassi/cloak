@@ -39,6 +39,7 @@ const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHar
 const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
 const AztecWalletView = lazy(() => import("./AztecWalletView").then((m) => ({ default: m.AztecWalletView })));
+const MoneriumView = lazy(() => import("./MoneriumView").then((m) => ({ default: m.MoneriumView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -54,6 +55,7 @@ const ENTRY_STATUS: Record<string, string> = { poi_standby: "Pending check", con
 const BASE_RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = [
   { value: "evm", label: "EVM Shielded" },
   { value: "zcash", label: "Zcash (ZEC)" },
+  { value: "monerium", label: "Monerium (SEPA)" },
 ];
 const RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = import.meta.env.DEV
   ? [...BASE_RAIL_OPTIONS, { value: "aztec", label: "Aztec (Preview)" }]
@@ -108,7 +110,7 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash" | "aztec";
+type FundsRail = "evm" | "zcash" | "aztec" | "monerium";
 
 export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
   rail: FundsRail | null;
@@ -158,6 +160,17 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
                 <span className="text-[12px] text-sec">Revolut zkTLS mobile handoff and Oxide quotes</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => onSelectRail("monerium")}
+              className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+            >
+              <IntegrationLogo id="monerium" className="h-5 w-5 shrink-0" />
+              <span className="text-[14px] font-semibold">Monerium (SEPA ↔ EURe)</span>
+              <span className="text-[12px] text-sec">
+                Self-custody Euro IBAN bridge for Gnosis, Base, Ethereum &amp; Polygon
+              </span>
+            </button>
           </div>
         </div>
       )}
@@ -172,6 +185,17 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
           <AztecWalletView
             isVisible={rail === "aztec"}
             onOpenEvm={() => onSelectRail("evm")}
+            onAnnounce={onAnnounce}
+          />
+        </Suspense>
+      )}
+      {rail === "monerium" && (
+        <Suspense fallback={<p role="status">Loading Monerium SEPA Bridge…</p>}>
+          <MoneriumView
+            isVisible={rail === "monerium"}
+            platform={platform}
+            onOpenGeneral={onOpenGeneral}
+            onSwitchRail={onSelectRail}
             onAnnounce={onAnnounce}
           />
         </Suspense>

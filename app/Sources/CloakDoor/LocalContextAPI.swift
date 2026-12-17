@@ -428,6 +428,19 @@ enum LocalContextAPI {
                         ))
                     }
                 }
+            case let monTool where monTool.hasPrefix("cloak_monerium_")
+                && remoteLease == nil && allowedTools == nil:
+                outcome = await domainToolData(
+                    op: "monerium.mcp_call",
+                    name: monTool,
+                    args: args,
+                    isRemote: false,
+                    purpose: purpose,
+                    endpoint: endpoint,
+                    app: app,
+                    pc: pc,
+                    snapshot: snapshot
+                )
             case let zamaTool where (
                 zamaTool == "cloak_zama_status"
                     || zamaTool == "cloak_zama_list_activity"
@@ -855,7 +868,7 @@ enum LocalContextAPI {
              "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache",
              "cloak_visa_draft_save", "cloak_visa_propose_submission",
              "cloak_siwa_propose_grant": [.writeDrafts]
-        case "cloak_zama_propose_payment": [.writeDrafts]
+        case "cloak_zama_propose_payment", "cloak_monerium_draft_sepa_order": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]
         }
@@ -961,6 +974,12 @@ enum LocalContextAPI {
                     let titlePart = (args["title"] as? String) ?? ""
                     probe = "\(titlePart) \(textPart) \(rationalePart)"
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if name == "cloak_monerium_draft_sepa_order" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
+                    let r = (args["rationale"] as? String) ?? ""
+                    let m = (args["memo"] as? String) ?? ""
+                    let n = (args["recipientName"] as? String) ?? ""
+                    probe = "\(n) \(m) \(r)".trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {
                     probe = nil
                 }
@@ -975,6 +994,7 @@ enum LocalContextAPI {
         )
         if case .success = result,
            name.contains("_propose_")
+            || name == "cloak_monerium_draft_sepa_order"
             || name == "cloak_notebook_publish_proposal"
             || name == "cloak_pack_rehearse_handoff"
             || name == "cloak_imd_draft_request" {

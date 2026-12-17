@@ -32,6 +32,7 @@ pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
     "agent_patch_apply",
     "cloak_visa_propose_submission",
     "visa.submit_free",
+    "monerium.redeem_sepa",
 ];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.
@@ -69,6 +70,7 @@ impl ApprovalStage {
             || lower.contains("stake")
             || lower.contains("withdraw")
             || lower.contains("payout")
+            || lower.contains("redeem")
             || lower.contains("deposit")
             || lower.contains("authorize_self")
             || lower.contains("lock")

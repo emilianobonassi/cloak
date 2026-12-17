@@ -13,6 +13,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case tacit = "Tacit"
     case seal = "SEAL (Sepolia)"
     case zama = "Zama"
+    case monerium = "Monerium"
 
     static let defaultRail: Self = .overview
     var id: Self { self }
@@ -31,6 +32,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .tacit: "tacit"
         case .seal: "seal"
         case .zama: "zama"
+        case .monerium: "monerium"
         }
     }
 
@@ -45,6 +47,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .tacit: "private.tacit"
         case .seal: "private.seal"
         case .zama: "private.zama"
+        case .monerium: "private.monerium"
         }
     }
 }
@@ -135,6 +138,24 @@ enum PrivateFundsLifecycle {
             },
             stopForQuit: {
                 SealSession.ifInitialized?.teardownVolatileState()
+            }
+        ))
+        coordinator.registerAdapter(.init(
+            id: "monerium",
+            deactivate: { reason in
+                guard let store = MoneriumStore.ifInitialized else { return }
+                store.setVisible(false)
+                if reason.locksWalletsHard
+                    || AppSettings.standard.effectiveSecurityProfile == .localOnly
+                    || AppSettings.standard.offlineSessionEnforced {
+                    store.forceTeardown(reason: reason.lockMessage)
+                }
+            },
+            profileChanged: { _ in
+                MoneriumStore.ifInitialized?.securityProfileChanged()
+            },
+            stopForQuit: {
+                MoneriumStore.ifInitialized?.stopForQuit()
             }
         ))
         return coordinator

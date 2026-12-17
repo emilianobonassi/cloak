@@ -99,6 +99,11 @@ struct ShieldedWalletView: View {
             SealWorkspaceView()
         case .zama:
             ZamaWorkspaceView()
+        case .monerium:
+            MoneriumWorkspaceView(
+                isVisible: rail == .monerium,
+                onSwitchRail: { rail = $0 }
+            )
         }
     }
 
@@ -166,6 +171,7 @@ private struct PrivateRailIcon: View {
         case .tacit: .tacit
         case .seal: .seal
         case .zama: nil
+        case .monerium: .monerium
         }
     }
     private var fallbackSymbol: String {
@@ -203,6 +209,7 @@ struct PrivateFundsSidebar: View {
                 sidebarButton(.seal)
                 sidebarButton(.aztec)
                 sidebarButton(.zama)
+                sidebarButton(.monerium)
             }
             .padding(10)
         }
@@ -328,6 +335,14 @@ struct PrivateFundsOverviewView: View {
                 badgeColor: .purple,
                 subtitle: "Native zk.money handles & paylinks, Oxide enclave verification, and sandboxed Aztec v6 private notes over Tor.",
                 websiteURL: URL(string: "https://wallet.zk.money")
+            ),
+            PrivateRailCatalogItem(
+                rail: .monerium,
+                badge: "Sandbox Default · SEPA ↔ EURe",
+                badgeColor: .blue,
+                subtitle: "Self-custody SEPA Instant IBAN bridged to EURe on Gnosis, Base, "
+                    + "Ethereum, and Polygon with local ERC-7730 clear-signing.",
+                websiteURL: URL(string: "https://monerium.com")
             ),
         ]
         return items

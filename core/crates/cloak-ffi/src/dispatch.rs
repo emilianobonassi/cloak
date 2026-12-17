@@ -1,5 +1,6 @@
 //! Stateless domain dispatchers for `cloak_ffi_invoke`.
 
+mod monerium;
 mod visa;
 
 use std::collections::{BTreeMap, HashMap};
@@ -583,6 +584,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "visa" => visa::dispatch(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
+        "monerium" => monerium::dispatch(op, params, ffi_runtime, effective_science_policy),
         "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),

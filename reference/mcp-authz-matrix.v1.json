@@ -199,6 +199,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": false,
       "reviewedBy": "blackthorn-cloud-provider"
+    },
+    {
+      "domainId": "monerium",
+      "prefixes": ["cloak_monerium_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "monerium-private-rail"
     }
   ]
 }

@@ -66,6 +66,7 @@ mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod 
 mod blackthorn;
 mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
+mod monerium;
 mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
@@ -1777,6 +1778,7 @@ async fn teardown_offline_or_local(
     runtime.stop_cloud_chat_turns(false);
     crate::pearl::cancel_active_playground(&runtime.data_dir);
     shutdown_near_helper();
+    monerium::abort_pending_oauth();
     if let Some(c) = app.try_state::<Arc<Control>>() {
         c.force_local_only().await;
         return runtime.snapshot();
@@ -1852,6 +1854,7 @@ async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime:
         runtime.trust_state.clear_checks();
         runtime.stop_cloud_chat_turns(true);
         shutdown_near_helper();
+        monerium::abort_pending_oauth();
     }
     runtime.save_config_and_sync(&updated)?;
     sync_model_share_policy(&runtime.data_dir, &updated).await;
@@ -1995,6 +1998,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
                 runtime.stop_cloud_chat_turns(false);
                 crate::pearl::cancel_active_playground(&runtime.data_dir);
                 shutdown_near_helper();
+                monerium::abort_pending_oauth();
                 teardown_restricted_cloud_integrations(&app, &runtime);
                 runtime.invalidate_sender_client().await;
                 stop_all_wallet_sessions(&app).await;
@@ -5901,6 +5905,7 @@ pub fn run() {
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             science::science_action, science::notebooks_action,
             visa::visa_action, visa::visa_stop, visa::open_visa_url, blackthorn::blackthorn_action,
+            monerium::monerium_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });
