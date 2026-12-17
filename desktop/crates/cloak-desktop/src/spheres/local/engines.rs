@@ -1511,113 +1511,49 @@ mod mlx_arm64 {
         }
 
         let home = user_home_dir();
-        let mut candidates: Vec<(ManagedMlxKind, PathBuf, &'static str, bool)> = Vec::new();
-        if !manifest_blocks_unpinned_pack {
-            candidates.push((
-                ManagedMlxKind::MlxServe,
-                data_dir.join("runtime-packs/mlx_serve/mlx-serve"),
-                "Cloak runtime pack (unpinned)",
-                false,
-            ));
-            candidates.push((
-                ManagedMlxKind::MlxServe,
-                data_dir.join("runtimes/mlx-serve"),
-                "Cloak runtimes dir",
-                false,
-            ));
+        let runtimes = [
+            (ManagedMlxKind::MlxServe, "mlx_serve", "mlx-serve"),
+            (ManagedMlxKind::Omlx, "omlx", "omlx"),
+        ];
+        let mut candidates = Vec::new();
+        for (kind, pack, bin) in runtimes {
+            if kind != ManagedMlxKind::MlxServe || !manifest_blocks_unpinned_pack {
+                let pack_path = data_dir.join("runtime-packs").join(pack).join(bin);
+                candidates.push((kind, pack_path, "Cloak runtime pack (unpinned)", false));
+                let runtime = data_dir.join("runtimes").join(bin);
+                candidates.push((kind, runtime, "Cloak runtimes dir", false));
+            }
+            let brew = Path::new("/opt/homebrew/bin").join(bin);
+            let system = Path::new("/usr/local/bin").join(bin);
+            candidates.push((kind, brew, "Homebrew", true));
+            candidates.push((kind, system, "System (/usr/local/bin)", false));
         }
-        candidates.extend([
-            (
-                ManagedMlxKind::MlxServe,
-                PathBuf::from("/opt/homebrew/bin/mlx-serve"),
-                "Homebrew",
-                true,
-            ),
-            (
-                ManagedMlxKind::MlxServe,
-                PathBuf::from("/usr/local/bin/mlx-serve"),
-                "System (/usr/local/bin)",
-                false,
-            ),
-            (
-                ManagedMlxKind::Omlx,
-                data_dir.join("runtime-packs/omlx/omlx"),
-                "Cloak runtime pack (unpinned)",
-                false,
-            ),
-            (
-                ManagedMlxKind::Omlx,
-                data_dir.join("runtimes/omlx"),
-                "Cloak runtimes dir",
-                false,
-            ),
-            (
-                ManagedMlxKind::Omlx,
-                PathBuf::from("/opt/homebrew/bin/omlx"),
-                "Homebrew",
-                true,
-            ),
-            (
-                ManagedMlxKind::Omlx,
-                PathBuf::from("/usr/local/bin/omlx"),
-                "System (/usr/local/bin)",
-                false,
-            ),
-        ]);
-        if let Some(h) = home.as_ref() {
-            candidates.push((
-                ManagedMlxKind::MlxServe,
-                h.join(".local/bin/mlx-serve"),
-                "~/.local/bin",
-                false,
-            ));
-            candidates.push((
-                ManagedMlxKind::MlxServe,
-                h.join(".cargo/bin/mlx-serve"),
-                "~/.cargo/bin",
-                false,
-            ));
-            candidates.push((
-                ManagedMlxKind::Omlx,
-                h.join(".local/bin/omlx"),
-                "~/.local/bin",
-                false,
-            ));
+        if let Some(home) = home {
+            for (kind, _, bin) in runtimes {
+                let local = home.join(".local/bin").join(bin);
+                candidates.push((kind, local, "~/.local/bin", false));
+                if kind == ManagedMlxKind::MlxServe {
+                    let cargo = home.join(".cargo/bin").join(bin);
+                    candidates.push((kind, cargo, "~/.cargo/bin", false));
+                }
+            }
         }
         for (kind, path, src, allow_homebrew_cellar) in candidates {
             if seen_kinds.contains(&kind) {
                 continue;
             }
-            if allow_homebrew_cellar {
-                match resolve_homebrew_executable(&path) {
-                    Ok(Some((resolved, via_cellar))) => {
-                        seen_kinds.insert(kind);
-                        report.binaries.push(DetectedMlxBinary {
-                            kind,
-                            path: resolved,
-                            source_label: if via_cellar {
-                                "Homebrew (Cellar)".into()
-                            } else {
-                                src.into()
-                            },
-                            pin_verified: false,
-                            pin_error: None,
-                            expected_bin_sha256: None,
-                            expected_metallib: None,
-                        });
-                    }
-                    Err(true) => report.skipped_symlinks.push(path.display().to_string()),
-                    Ok(None) | Err(false) => {}
-                }
-                continue;
-            }
-            match is_non_symlink_executable(&path) {
-                Ok(true) => {
+            let resolved = if allow_homebrew_cellar {
+                resolve_homebrew_executable(&path)
+            } else {
+                is_non_symlink_executable(&path).map(|ok| ok.then(|| (path.clone(), false)))
+            };
+            match resolved {
+                Ok(Some((path, via_cellar))) => {
                     seen_kinds.insert(kind);
                     report.binaries.push(DetectedMlxBinary {
                         kind,
                         path,
-                        source_label: src.into(),
+                        source_label: pick(via_cellar, "Homebrew (Cellar)", src).into(),
                         pin_verified: false,
                         pin_error: None,
                         expected_bin_sha256: None,
@@ -1625,7 +1561,7 @@ mod mlx_arm64 {
                     });
                 }
                 Err(true) => report.skipped_symlinks.push(path.display().to_string()),
-                Ok(false) | Err(false) => {}
+                Ok(None) | Err(false) => {}
             }
         }
         report
@@ -2552,71 +2488,6 @@ fn parse_lora_form_values(
     }
 }
 
-struct LoraFormInputs<'a> {
-    base_raw: &'a str,
-    dataset_raw: &'a str,
-    out_raw: &'a str,
-    rank_s: &'a str,
-    alpha_s: &'a str,
-    epochs_s: &'a str,
-    lr_s: &'a str,
-    dataset_rows: Option<usize>,
-}
-
-fn validate_lora_form(
-    input: &LoraFormInputs<'_>,
-) -> (LoraFormValues, Result<ValidatedLoraForm, Vec<String>>) {
-    let mut errors = Vec::new();
-    let values = parse_lora_form_values(
-        input.rank_s,
-        input.alpha_s,
-        input.epochs_s,
-        input.lr_s,
-        input.dataset_rows,
-        &mut errors,
-    );
-    let base = match validate_path_token("Base model", input.base_raw) {
-        Ok(s) => s,
-        Err(e) => {
-            errors.push(e);
-            String::new()
-        }
-    };
-    let dataset = match validate_path_token("Dataset path", input.dataset_raw) {
-        Ok(s) => expand_tilde(&s),
-        Err(e) => {
-            errors.push(e);
-            PathBuf::new()
-        }
-    };
-    let out_dir = match validate_path_token("Output directory", input.out_raw) {
-        Ok(s) => s,
-        Err(e) => {
-            errors.push(e);
-            String::new()
-        }
-    };
-    if !errors.is_empty() {
-        return (values, Err(errors));
-    }
-    let is_local = looks_like_local_path(&base);
-    let resolved_base = if is_local {
-        expand_tilde(&base).to_string_lossy().into_owned()
-    } else {
-        base
-    };
-    (
-        values,
-        Ok(ValidatedLoraForm {
-            base_model: resolved_base,
-            is_local_model: is_local,
-            dataset_path: dataset,
-            output_dir_rel_or_abs: out_dir,
-            values,
-        }),
-    )
-}
-
 fn load_lora_jobs_readonly(data_dir: &Path) -> Result<Vec<LoraTrainingJob>, String> {
     let path = data_dir.join("lora-jobs.json");
     reject_symlink_path(&path).map_err(|_| "Refused symlink lora-jobs.json.".to_string())?;
@@ -2695,6 +2566,23 @@ fn prepare_lora_dataset_dir_for_mlx(
     stage_jsonl_split_for_mlx(&train_file, adapter_out_dir)
 }
 
+impl ValidatedLoraForm {
+    fn job_spec(&self, dataset_dir: String, adapter_out_dir: String) -> LoraTrainingJobSpec {
+        LoraTrainingJobSpec {
+            model_repo_or_path: self.base_model.clone(),
+            dataset_dir,
+            adapter_out_dir,
+            iters: self.values.computed_iters,
+            lora_rank: self.values.rank,
+            batch_size: 1,
+            learning_rate: self.values.learning_rate,
+            max_seq_length: 2048,
+            resume_adapter_file: None,
+            early_stop_patience: 3,
+        }
+    }
+}
+
 fn save_lora_job_config(
     data_dir: &Path,
     form: &ValidatedLoraForm,
@@ -2733,18 +2621,7 @@ fn save_lora_job_config(
             .to_string_lossy()
             .into_owned()
     };
-    let spec = LoraTrainingJobSpec {
-        model_repo_or_path: form.base_model.clone(),
-        dataset_dir: dataset_dir_str,
-        adapter_out_dir: form.output_dir_rel_or_abs.clone(),
-        iters: form.values.computed_iters,
-        lora_rank: form.values.rank,
-        batch_size: 1,
-        learning_rate: form.values.learning_rate,
-        max_seq_length: 2048,
-        resume_adapter_file: None,
-        early_stop_patience: 3,
-    };
+    let spec = form.job_spec(dataset_dir_str, form.output_dir_rel_or_abs.clone());
     with_io_lock(&jobs_path, || {
         reject_symlink_path(&jobs_path)
             .map_err(|_| "Refused symlink lora-jobs.json.".to_string())?;
@@ -2914,18 +2791,7 @@ fn format_reproducible_lora_cli(
             } else {
                 form.dataset_path.to_string_lossy().into_owned()
             };
-            let spec = LoraTrainingJobSpec {
-                model_repo_or_path: form.base_model.clone(),
-                dataset_dir: data_arg,
-                adapter_out_dir: out_str,
-                iters: form.values.computed_iters,
-                lora_rank: form.values.rank,
-                batch_size: 1,
-                learning_rate: form.values.learning_rate,
-                max_seq_length: 2048,
-                resume_adapter_file: None,
-                early_stop_patience: 3,
-            };
+            let spec = form.job_spec(data_arg, out_str);
             let args: Vec<String> = build_mlx_lora_argv(&spec)
                 .into_iter()
                 .map(|a| shell_quote(&a))
@@ -3042,60 +2908,55 @@ pub(crate) struct LocalEnginesInputs {
     pub lora_lr: Option<Entity<InputState>>,
 }
 
+#[derive(Clone, Copy)]
+enum EnginePath {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Mlx,
+    Dataset(bool),
+}
+
 impl LocalEnginesInputs {
     pub(crate) fn init(window: &mut Window, cx: &mut App) -> Self {
-        let mk =
-            |ph: &'static str, init: &'static str, max_len: usize, w: &mut Window, cx: &mut App| {
-                let val = init.to_owned();
-                cx.new(|cx| {
-                    let mut st = cloak_ui_kit::capped_input(w, cx, ph, max_len);
-                    if !val.is_empty() {
-                        st.set_value(val, w, cx);
-                    }
-                    st
-                })
-            };
+        let mut input = |ph: &'static str, init: &'static str, max_len: usize| {
+            Some(cx.new(|cx| {
+                let mut st = cloak_ui_kit::capped_input(window, cx, ph, max_len);
+                if !init.is_empty() {
+                    st.set_value(init.to_owned(), window, cx);
+                }
+                st
+            }))
+        };
         Self {
-            custom_endpoint: Some(mk(
+            custom_endpoint: input(
                 "Custom loopback URL (e.g. http://127.0.0.1:8800 for oMLX)",
                 "",
                 512,
-                window,
-                cx,
-            )),
+            ),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            mlx_model_path: Some(mk(
+            mlx_model_path: input(
                 "Absolute path to local MLX snapshot folder (or choose below)...",
                 "",
                 4_096,
-                window,
-                cx,
-            )),
-            lora_base_model: Some(mk(
+            ),
+            lora_base_model: input(
                 "Local model folder or Hugging Face repo ID (e.g. mlx-community/Qwen3-4B-4bit)",
                 "",
                 4_096,
-                window,
-                cx,
-            )),
-            lora_dataset_path: Some(mk(
+            ),
+            lora_dataset_path: input(
                 "Path to scrubbed .jsonl file or folder containing train.jsonl...",
                 "",
                 4_096,
-                window,
-                cx,
-            )),
-            lora_output_dir: Some(mk(
+            ),
+            lora_output_dir: input(
                 "Adapter output folder inside Cloak data dir (e.g. adapters/my-lora)",
                 "adapters/lora-run-1",
                 4_096,
-                window,
-                cx,
-            )),
-            lora_rank: Some(mk("4–128", "16", 32, window, cx)),
-            lora_alpha: Some(mk("1–512", "32", 32, window, cx)),
-            lora_epochs: Some(mk("1–20", "3", 32, window, cx)),
-            lora_lr: Some(mk("1e-6–1e-2", "2e-4", 32, window, cx)),
+            ),
+            lora_rank: input("4–128", "16", 32),
+            lora_alpha: input("1–512", "32", 32),
+            lora_epochs: input("1–20", "3", 32),
+            lora_lr: input("1e-6–1e-2", "2e-4", 32),
         }
     }
 }
@@ -3243,6 +3104,62 @@ impl LocalEnginesState {
             .filter(|p| p.selected_path == target)
     }
 
+    fn selected_lora_dataset(&self, cx: &App) -> Option<&LoraDatasetPreview> {
+        self.matching_dataset_preview(&read_input_trimmed(&self.inputs.lora_dataset_path, cx))
+    }
+
+    fn read_validated_lora_form(
+        &self,
+        cx: &App,
+    ) -> (LoraFormValues, Result<ValidatedLoraForm, Vec<String>>) {
+        let input = &self.inputs;
+        let dataset_raw = read_input_trimmed(&input.lora_dataset_path, cx);
+        let mut errors = Vec::new();
+        let values = parse_lora_form_values(
+            &read_input_trimmed(&input.lora_rank, cx),
+            &read_input_trimmed(&input.lora_alpha, cx),
+            &read_input_trimmed(&input.lora_epochs, cx),
+            &read_input_trimmed(&input.lora_lr, cx),
+            self.matching_dataset_preview(&dataset_raw)
+                .map(|p| p.row_count),
+            &mut errors,
+        );
+        let mut token = |label: &str, raw: &str| {
+            validate_path_token(label, raw).unwrap_or_else(|error| {
+                errors.push(error);
+                String::new()
+            })
+        };
+        let base = token(
+            "Base model",
+            &read_input_trimmed(&input.lora_base_model, cx),
+        );
+        let dataset = token("Dataset path", &dataset_raw);
+        let out_dir = token(
+            "Output directory",
+            &read_input_trimmed(&input.lora_output_dir, cx),
+        );
+        if !errors.is_empty() {
+            return (values, Err(errors));
+        }
+        let is_local = looks_like_local_path(&base);
+        let resolved_base = if is_local {
+            expand_tilde(&base).to_string_lossy().into_owned()
+        } else {
+            base
+        };
+        (
+            values,
+            Ok(ValidatedLoraForm {
+                base_model: resolved_base,
+                is_local_model: is_local,
+                dataset_path: expand_tilde(&dataset),
+                output_dir_rel_or_abs: out_dir,
+                values,
+            }),
+        )
+    }
+
     pub(crate) fn cancel_online_lora(&mut self) {
         if self.has_active_online_lora() {
             self.stop_lora_run("Stopped LoRA run because privacy mode disallowed remote pulls.");
@@ -3256,6 +3173,19 @@ impl LocalEnginesState {
         if self.lora_run.running {
             self.lora_run.running = false;
             self.lora_run.status_line = Some(reason.to_string());
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn record_mlx_health(&mut self, probe: HealthProbeInfo) {
+        if let ManagedMlxPhase::Running {
+            health,
+            last_checked,
+            ..
+        } = &mut self.mlx_phase
+        {
+            *health = probe.status.unwrap_or_else(|| "unresponsive".into());
+            *last_checked = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
         }
     }
 
@@ -3419,11 +3349,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn maybe_auto_refresh_local_engines(&self, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx);
-        if sess.locked {
-            return;
-        }
-        if self.is_any_break_ui_active(cx) {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
@@ -3472,10 +3398,7 @@ impl WorkspaceWindow {
         mutate: impl FnOnce(&mut LocalEnginesConfig) -> Result<String, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
-            return;
-        }
-        if self.is_any_break_ui_active(cx) {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -3498,6 +3421,47 @@ impl WorkspaceWindow {
             },
             cx,
         );
+    }
+
+    fn engine_session_current(&self, generation: u64, cx: &App) -> bool {
+        let live = self.session.read(cx);
+        !live.locked && live.service_generation == generation && !self.is_any_break_ui_active(cx)
+    }
+
+    fn spawn_engine_probe<T: Send + 'static>(
+        &self,
+        service_gen: u64,
+        cancel: Arc<AtomicBool>,
+        (generation, expected): (fn(&LocalEnginesState) -> u64, u64),
+        work: impl FnOnce(&Path, &AtomicBool) -> T + Send + 'static,
+        apply: impl FnOnce(&mut LocalEnginesState, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_ent = local_ui_entity(&self.window_id, cx).downgrade();
+        let data_dir = self.service.data_dir();
+        let cancel_bg = Arc::clone(&cancel);
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { work(&data_dir, &cancel_bg) })
+                .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                if !this.engine_session_current(service_gen, cx) {
+                    return;
+                }
+                let _ = weak_ent.update(cx, |s, cx| {
+                    if generation(&s.engines) == expected {
+                        apply(&mut s.engines, result);
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn trigger_loopback_server_scan(&self, manual: bool, cx: &mut Context<Self>) {
@@ -3542,54 +3506,32 @@ impl WorkspaceWindow {
                 s.engines.config_loaded,
             )
         });
-        let data_dir = self.service.data_dir();
-        let expected_svc_gen = sess.service_generation;
-        let weak_ent = ent.downgrade();
-        let cancel_bg = Arc::clone(&cancel);
-        cx.spawn(async move |weak_self, cx| {
-            let (results, probed_n) = cx
-                .background_executor()
-                .spawn(async move {
-                    let eps = if cfg_loaded {
-                        custom_endpoints
-                    } else {
-                        load_engines_config_readonly(&data_dir)
-                            .map(|c| c.custom_endpoints)
-                            .unwrap_or(custom_endpoints)
-                    };
-                    discover_local_servers_blocking(&eps, true, &cancel_bg)
-                })
-                .await;
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-            let _ = weak_self.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked
-                    || live.service_generation != expected_svc_gen
-                    || this.is_any_break_ui_active(cx)
-                {
-                    return;
-                }
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.scan_gen != captured_gen {
-                        return;
-                    }
-                    s.engines.scanning_servers = false;
-                    s.engines.active_scan = None;
-                    let n_found = results.len();
-                    s.engines.discovered_servers = results;
-                    s.engines.last_scan_label = Some(format!(
-                        "Checked {} loopback endpoints at {ts} ({n_found} responding).",
-                        probed_n
-                    ));
-                    cx.notify();
-                });
-                cx.notify();
-            });
-        })
-        .detach();
+        self.spawn_engine_probe(
+            sess.service_generation,
+            cancel,
+            (|e| e.scan_gen, captured_gen),
+            move |data_dir, cancel| {
+                let eps = if cfg_loaded {
+                    custom_endpoints
+                } else {
+                    load_engines_config_readonly(data_dir)
+                        .map(|c| c.custom_endpoints)
+                        .unwrap_or(custom_endpoints)
+                };
+                discover_local_servers_blocking(&eps, true, cancel)
+            },
+            |engines, (results, probed_n)| {
+                engines.scanning_servers = false;
+                engines.active_scan = None;
+                let n_found = results.len();
+                engines.discovered_servers = results;
+                let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
+                engines.last_scan_label = Some(format!(
+                    "Checked {probed_n} loopback endpoints at {ts} ({n_found} responding)."
+                ));
+            },
+            cx,
+        );
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3623,74 +3565,6 @@ impl WorkspaceWindow {
             },
             cx,
         );
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn pick_mlx_model_folder(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx);
-        if sess.locked {
-            return;
-        }
-        let expected_svc_gen = sess.service_generation;
-        let ent = local_ui_entity(&self.window_id, cx);
-        let break_mode = self.break_ui_mode(cx);
-        let (captured_gen, inp) = {
-            let ui = ent.read(cx);
-            (
-                ui.engines.mlx_runtime_gen,
-                ui.engines.inputs.mlx_model_path.clone(),
-            )
-        };
-        if break_mode != BreakUiMode::Normal {
-            return;
-        }
-        let weak_ent = ent.downgrade();
-        let win_h = window.window_handle();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose Local MLX Model Folder".into()),
-        });
-        cx.spawn(async move |weak, cx| {
-            let Some(path) = rx
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .and_then(|mut v| v.pop())
-            else {
-                return;
-            };
-            let still_valid = weak
-                .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked
-                        && live.service_generation == expected_svc_gen
-                        && !this.is_any_break_ui_active(cx)
-                })
-                .unwrap_or(false)
-                && weak_ent
-                    .read_with(cx, |s, _| {
-                        s.engines.mlx_runtime_gen == captured_gen
-                            && !matches!(
-                                s.engines.mlx_phase,
-                                ManagedMlxPhase::Starting { .. } | ManagedMlxPhase::Running { .. }
-                            )
-                    })
-                    .unwrap_or(false);
-            if !still_valid {
-                return;
-            }
-            let display = path.to_string_lossy().into_owned();
-            let _ = win_h.update(cx, |_, w, cx| {
-                if let Some(slot) = inp.as_ref() {
-                    slot.update(cx, |st, cx| st.set_value(display, w, cx));
-                }
-            });
-            let _ = weak.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3767,6 +3641,17 @@ impl WorkspaceWindow {
         let weak_ent = ent.downgrade();
         let cancel_spawn = Arc::clone(&cancel);
         cx.spawn(async move |weak_self, cx| {
+            let fail_mlx = |msg: String, cx: &mut AsyncApp| {
+                let _ = weak_ent.update(cx, |s, cx| {
+                    if s.engines.mlx_runtime_gen == captured_gen {
+                        s.engines.mlx_handle = None;
+                        s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
+                        s.engines.mlx_error = Some(msg);
+                        cx.notify();
+                    }
+                });
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            };
             let spawn_res = cx
                 .background_executor()
                 .spawn(async move {
@@ -3778,28 +3663,14 @@ impl WorkspaceWindow {
                 .await;
             let (child, port, tmp_dir) = match spawn_res {
                 Ok(triple) => triple,
-                Err(err) => {
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen == captured_gen {
-                            s.engines.mlx_handle = None;
-                            s.engines.mlx_phase = ManagedMlxPhase::Failed(err.clone());
-                            s.engines.mlx_error = Some(err);
-                            cx.notify();
-                        }
-                    });
-                    let _ = weak_self.update(cx, |_, cx| cx.notify());
-                    return;
-                }
+                Err(err) => return fail_mlx(err, cx),
             };
             let pid = child.id();
             let job = ProcessJobObject::attach_pid(pid).ok();
             *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             let installed = weak_self
                 .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked
-                        && live.service_generation == expected_svc_gen
-                        && !this.is_any_break_ui_active(cx)
+                    this.engine_session_current(expected_svc_gen, cx)
                 })
                 .unwrap_or(false)
                 && !cancel.load(Ordering::Acquire)
@@ -3856,17 +3727,6 @@ impl WorkspaceWindow {
                     None
                 };
                 (exited, health)
-            };
-            let fail_mlx = |msg: String, cx: &mut AsyncApp| {
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.mlx_runtime_gen == captured_gen {
-                        s.engines.mlx_handle = None;
-                        s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
-                        s.engines.mlx_error = Some(msg);
-                        cx.notify();
-                    }
-                });
-                let _ = weak_self.update(cx, |_, cx| cx.notify());
             };
             let mut ready = false;
             while Instant::now() < deadline {
@@ -3944,16 +3804,7 @@ impl WorkspaceWindow {
             }
             if !ready {
                 let msg = format!("Timed out waiting for {} /health 200 ready.", kind.label());
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.mlx_runtime_gen == captured_gen {
-                        s.engines.mlx_handle = None;
-                        s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
-                        s.engines.mlx_error = Some(msg);
-                        cx.notify();
-                    }
-                });
-                let _ = weak_self.update(cx, |_, cx| cx.notify());
-                return;
+                return fail_mlx(msg, cx);
             }
 
             // Visibility-aware health heartbeat while running.
@@ -3987,18 +3838,9 @@ impl WorkspaceWindow {
                     return;
                 }
                 if let Some(h) = health {
-                    let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-                    let st_lbl = h.status.unwrap_or_else(|| "unresponsive".into());
                     let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen == captured_gen
-                            && let ManagedMlxPhase::Running {
-                                health,
-                                last_checked,
-                                ..
-                            } = &mut s.engines.mlx_phase
-                        {
-                            *health = st_lbl;
-                            *last_checked = ts;
+                        if s.engines.mlx_runtime_gen == captured_gen {
+                            s.engines.record_mlx_health(h);
                             cx.notify();
                         }
                     });
@@ -4032,55 +3874,23 @@ impl WorkspaceWindow {
                 _ => return,
             }
         };
-        let weak_ent = ent.downgrade();
-        let cancel_bg = Arc::clone(&cancel);
-        cx.spawn(async move |weak_self, cx| {
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let h = cx
-                .background_executor()
-                .spawn(async move {
-                    probe_server_health(addr, &cancel_bg, Instant::now() + PROBE_IO_TIMEOUT)
-                })
-                .await;
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-            let _ = weak_self.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked
-                    || live.service_generation != expected_svc_gen
-                    || this.is_any_break_ui_active(cx)
-                {
-                    return;
-                }
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.mlx_runtime_gen == captured_gen
-                        && let ManagedMlxPhase::Running {
-                            health,
-                            last_checked,
-                            ..
-                        } = &mut s.engines.mlx_phase
-                    {
-                        *health = h.status.unwrap_or_else(|| "unresponsive".into());
-                        *last_checked = ts;
-                        cx.notify();
-                    }
-                });
-                cx.notify();
-            });
-        })
-        .detach();
+        self.spawn_engine_probe(
+            expected_svc_gen,
+            cancel,
+            (|e| e.mlx_runtime_gen, captured_gen),
+            move |_, cancel| {
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                probe_server_health(addr, cancel, Instant::now() + PROBE_IO_TIMEOUT)
+            },
+            LocalEnginesState::record_mlx_health,
+            cx,
+        );
     }
 
     // ---- LoRA Studio triggers ----
 
     pub(crate) fn maybe_probe_lora_studio(&self, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx);
-        if sess.locked {
-            return;
-        }
-        if self.is_any_break_ui_active(cx) {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
@@ -4136,66 +3946,49 @@ impl WorkspaceWindow {
             cx.notify();
             s.engines.lora_probe_gen
         });
-        let data_dir = self.service.data_dir();
-        let expected_svc_gen = sess.service_generation;
-        let weak_ent = ent.downgrade();
-        let cancel_bg = Arc::clone(&cancel);
-        cx.spawn(async move |weak_self, cx| {
-            let rep = cx
-                .background_executor()
-                .spawn(async move { probe_lora_toolchain_blocking(&data_dir, &cancel_bg) })
-                .await;
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let _ = weak_self.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked
-                    || live.service_generation != expected_svc_gen
-                    || this.is_any_break_ui_active(cx)
-                {
-                    return;
-                }
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.lora_probe_gen != captured_gen {
-                        return;
-                    }
-                    s.engines.lora_probing = false;
-                    s.engines.lora_probe_handle = None;
-                    s.engines.lora_toolchain = rep;
-                    cx.notify();
-                });
-                cx.notify();
-            });
-        })
-        .detach();
+        self.spawn_engine_probe(
+            sess.service_generation,
+            cancel,
+            (|e| e.lora_probe_gen, captured_gen),
+            probe_lora_toolchain_blocking,
+            |engines, report| {
+                engines.lora_probing = false;
+                engines.lora_probe_handle = None;
+                engines.lora_toolchain = report;
+            },
+            cx,
+        );
     }
 
-    fn pick_lora_dataset(&self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_engine_path(&self, target: EnginePath, window: &mut Window, cx: &mut Context<Self>) {
         let sess = self.session.read(cx);
-        if sess.locked {
+        if sess.locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let expected_svc_gen = sess.service_generation;
         let ent = local_ui_entity(&self.window_id, cx);
-        let break_mode = self.break_ui_mode(cx);
-        let (captured_gen, inp) = {
-            let ui = ent.read(cx);
-            (
-                ui.engines.lora_run_gen,
-                ui.engines.inputs.lora_dataset_path.clone(),
-            )
+        let e = &ent.read(cx).engines;
+        let (title, directories, captured_gen, input) = match target {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            EnginePath::Mlx => (
+                "Choose Local MLX Model Folder",
+                true,
+                e.mlx_runtime_gen,
+                e.inputs.mlx_model_path.clone(),
+            ),
+            EnginePath::Dataset(directories) => (
+                pick(
+                    directories,
+                    "Choose Dataset Folder (train.jsonl)",
+                    "Choose Scrubbed JSONL Dataset File",
+                ),
+                directories,
+                e.lora_run_gen,
+                e.inputs.lora_dataset_path.clone(),
+            ),
         };
-        if break_mode != BreakUiMode::Normal {
-            return;
-        }
         let weak_ent = ent.downgrade();
         let win_h = window.window_handle();
-        let title = pick(
-            directories,
-            "Choose Dataset Folder (train.jsonl)",
-            "Choose Scrubbed JSONL Dataset File",
-        );
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
             directories,
@@ -4203,26 +3996,34 @@ impl WorkspaceWindow {
             prompt: Some(title.into()),
         });
         cx.spawn(async move |weak, cx| {
-            let Some(path) = rx
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .and_then(|mut v| v.pop())
-            else {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
                 return;
             };
             let still_valid = weak
                 .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked
-                        && live.service_generation == expected_svc_gen
-                        && !this.is_any_break_ui_active(cx)
+                    this.engine_session_current(expected_svc_gen, cx)
                 })
                 .unwrap_or(false)
                 && weak_ent
                     .read_with(cx, |s, _| {
-                        s.engines.lora_run_gen == captured_gen && !s.engines.lora_run.running
+                        let e = &s.engines;
+                        match target {
+                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                            EnginePath::Mlx => {
+                                e.mlx_runtime_gen == captured_gen
+                                    && !matches!(
+                                        e.mlx_phase,
+                                        ManagedMlxPhase::Starting { .. }
+                                            | ManagedMlxPhase::Running { .. }
+                                    )
+                            }
+                            EnginePath::Dataset(_) => {
+                                e.lora_run_gen == captured_gen && !e.lora_run.running
+                            }
+                        }
                     })
                     .unwrap_or(false);
             if !still_valid {
@@ -4230,22 +4031,21 @@ impl WorkspaceWindow {
             }
             let display = path.to_string_lossy().into_owned();
             let _ = win_h.update(cx, |_, w, cx| {
-                if let Some(slot) = inp.as_ref() {
+                if let Some(slot) = input.as_ref() {
                     slot.update(cx, |st, cx| st.set_value(display, w, cx));
                 }
             });
-            let _ = weak.update(cx, |this, cx| {
-                this.inspect_lora_dataset_path(path, cx);
+            let _ = weak.update(cx, |this, cx| match target {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                EnginePath::Mlx => cx.notify(),
+                EnginePath::Dataset(_) => this.inspect_lora_dataset_path(path, cx),
             });
         })
         .detach();
     }
 
     fn inspect_lora_dataset_path(&self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
-            return;
-        }
-        if self.is_any_break_ui_active(cx) {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -4270,66 +4070,32 @@ impl WorkspaceWindow {
         );
     }
 
-    fn read_validated_lora_form(
-        &self,
-        cx: &mut App,
-    ) -> (LoraFormValues, Result<ValidatedLoraForm, Vec<String>>) {
-        let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let base_raw = read_input_trimmed(&ui.engines.inputs.lora_base_model, cx);
-        let dataset_raw = read_input_trimmed(&ui.engines.inputs.lora_dataset_path, cx);
-        let out_raw = read_input_trimmed(&ui.engines.inputs.lora_output_dir, cx);
-        let rank_s = read_input_trimmed(&ui.engines.inputs.lora_rank, cx);
-        let alpha_s = read_input_trimmed(&ui.engines.inputs.lora_alpha, cx);
-        let epochs_s = read_input_trimmed(&ui.engines.inputs.lora_epochs, cx);
-        let lr_s = read_input_trimmed(&ui.engines.inputs.lora_lr, cx);
-        let rows = ui
-            .engines
-            .matching_dataset_preview(&dataset_raw)
-            .map(|p| p.row_count);
-        validate_lora_form(&LoraFormInputs {
-            base_raw: &base_raw,
-            dataset_raw: &dataset_raw,
-            out_raw: &out_raw,
-            rank_s: &rank_s,
-            alpha_s: &alpha_s,
-            epochs_s: &epochs_s,
-            lr_s: &lr_s,
-            dataset_rows: rows,
-        })
+    fn lora_action_form(&self, cx: &mut Context<Self>) -> Option<ValidatedLoraForm> {
+        let engines = &local_ui_entity(&self.window_id, cx).read(cx).engines;
+        match engines.read_validated_lora_form(cx).1 {
+            Ok(form) => Some(form),
+            Err(errors) => {
+                self.update_local_ui(cx, |s| s.engines.lora_action_error = Some(errors.join(" ")));
+                None
+            }
+        }
     }
 
     fn save_lora_config_only(&self, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
-        if self.is_any_break_ui_active(cx) {
+        let Some(form) = self.lora_action_form(cx) else {
             return;
-        }
-        let (_, validated) = self.read_validated_lora_form(cx);
-        let form = match validated {
-            Ok(f) => f,
-            Err(errs) => {
-                self.update_local_ui(cx, |s| {
-                    s.engines.lora_action_error = Some(errs.join(" "));
-                });
-                return;
-            }
         };
-        let (schema, runner) = {
-            let ui = local_ui_entity(&self.window_id, cx).read(cx);
-            let ds_raw = read_input_trimmed(&ui.engines.inputs.lora_dataset_path, cx);
-            (
-                ui.engines
-                    .matching_dataset_preview(&ds_raw)
-                    .map_or("Uninspected JSONL", |p| p.schema_label)
-                    .to_string(),
-                ui.engines
-                    .lora_toolchain
-                    .active_runner
-                    .map_or("config-only", LoraRunnerKind::label)
-                    .to_string(),
-            )
-        };
+        let engines = &local_ui_entity(&self.window_id, cx).read(cx).engines;
+        let schema = engines
+            .selected_lora_dataset(cx)
+            .map_or("Uninspected JSONL", |p| p.schema_label);
+        let runner = engines
+            .lora_toolchain
+            .active_runner
+            .map_or("config-only", LoraRunnerKind::label);
         self.bump_and_spawn_local_bg(
             true,
             |s| &mut s.engines.lora_jobs_gen,
@@ -4339,7 +4105,7 @@ impl WorkspaceWindow {
             },
             move |data_dir| {
                 let (_, recipe_path, _) =
-                    save_lora_job_config(&data_dir, &form, &schema, &runner, false)?;
+                    save_lora_job_config(&data_dir, &form, schema, runner, false)?;
                 let jobs = load_lora_jobs_readonly(&data_dir)?;
                 Ok::<(PathBuf, Vec<LoraTrainingJob>), String>((recipe_path, jobs))
             },
@@ -4365,21 +4131,12 @@ impl WorkspaceWindow {
             return;
         }
         let ent = local_ui_entity(&self.window_id, cx);
-        let break_mode = self.break_ui_mode(cx);
-        let (toolchain, schema, already_running) = {
-            let s = ent.read(cx);
-            let ds_raw = read_input_trimmed(&s.engines.inputs.lora_dataset_path, cx);
-            (
-                s.engines.lora_toolchain.clone(),
-                s.engines
-                    .matching_dataset_preview(&ds_raw)
-                    .map(|p| p.schema_label),
-                s.engines.lora_run.running,
-            )
-        };
-        if break_mode != BreakUiMode::Normal || already_running {
+        let engines = &ent.read(cx).engines;
+        if self.is_any_break_ui_active(cx) || engines.lora_run.running {
             return;
         }
+        let toolchain = engines.lora_toolchain.clone();
+        let schema = engines.selected_lora_dataset(cx).map(|p| p.schema_label);
         let Some(runner) = toolchain.active_runner else {
             ent.update(cx, |s, cx| {
                 s.engines.lora_action_error =
@@ -4388,16 +4145,8 @@ impl WorkspaceWindow {
             });
             return;
         };
-        let (_, validated) = self.read_validated_lora_form(cx);
-        let form = match validated {
-            Ok(f) => f,
-            Err(errs) => {
-                ent.update(cx, |s, cx| {
-                    s.engines.lora_action_error = Some(errs.join(" "));
-                    cx.notify();
-                });
-                return;
-            }
+        let Some(form) = self.lora_action_form(cx) else {
+            return;
         };
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
@@ -4433,13 +4182,11 @@ impl WorkspaceWindow {
             s.engines.lora_run_uses_remote_ref = uses_remote;
             s.engines.lora_run = LoraRunView {
                 running: true,
-                job_id: None,
                 runner_label: Some(runner.label()),
                 output_dir: Some(form.output_dir_rel_or_abs.clone()),
                 total_iters,
-                latest_metric: None,
-                log_tail: VecDeque::new(),
                 status_line: Some(format!("Starting {}…", runner.label())),
+                ..LoraRunView::default()
             };
             s.engines.lora_run_handle = Some(ActiveLoraRunHandle {
                 cancel: Arc::clone(&cancel),
@@ -4576,10 +4323,7 @@ impl WorkspaceWindow {
             *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             let accepted = weak_self
                 .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked
-                        && live.service_generation == expected_svc_gen
-                        && !this.is_any_break_ui_active(cx)
+                    this.engine_session_current(expected_svc_gen, cx)
                 })
                 .unwrap_or(false)
                 && !cancel.load(Ordering::Acquire)
@@ -5259,9 +5003,40 @@ impl WorkspaceWindow {
             .into_any_element()
     }
 
+    fn model_quick_picks(
+        prefix: &'static str,
+        width: usize,
+        picks: Vec<(String, String, u64)>,
+        input: &Option<Entity<InputState>>,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        (!picks.is_empty()).then(|| {
+            let buttons = picks.into_iter().enumerate().map(|(ix, (name, path, _))| {
+                let slot = input.clone();
+                btn(
+                    format!("{prefix}-{ix}"),
+                    middle_truncate(&name, width),
+                    Btn::Ghost,
+                    disabled,
+                    cx.listener(move |_, _, window, cx| {
+                        if let Some(s) = slot.as_ref() {
+                            s.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
+                        }
+                    }),
+                )
+            });
+            wrap_bar().gap_1().children(buttons)
+        })
+    }
+
     fn collect_mlx_model_picks(
         ui: &crate::spheres::local::state::LocalUiState,
+        mode: BreakUiMode,
     ) -> Vec<(String, String, u64)> {
+        if mode != BreakUiMode::Normal {
+            return Vec::new();
+        }
         let mut seen = BTreeSet::new();
         ui.studio_imported_models
             .iter()
@@ -5313,14 +5088,7 @@ impl WorkspaceWindow {
             None
         };
         let model_inp = ui.engines.inputs.mlx_model_path.clone();
-        let mlx_picks: Vec<(String, String)> = if break_mode == BreakUiMode::Normal {
-            Self::collect_mlx_model_picks(ui)
-                .into_iter()
-                .map(|(n, p, _)| (n, p))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mlx_picks = Self::collect_mlx_model_picks(ui, break_mode);
         let active_bin = det.binaries.iter().find(|b| b.kind == selected_kind);
         let is_running = matches!(
             phase,
@@ -5412,38 +5180,30 @@ impl WorkspaceWindow {
                 },
                 row_wrap()
                     .child(status_pill(status_badge, status_tone, cx))
-                    .child(btn(
-                        "mlx-kind-serve",
-                        "mlx-serve",
-                        if selected_kind == ManagedMlxKind::MlxServe {
-                            Btn::Primary
-                        } else {
-                            Btn::Ghost
-                        },
-                        is_running || locked || break_mode != BreakUiMode::Normal,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_local_ui(cx, |s| {
-                                s.engines.mlx_selected_kind = ManagedMlxKind::MlxServe;
-                                s.engines.mlx_error = None;
-                            });
+                    .children(
+                        [
+                            ("mlx-kind-serve", ManagedMlxKind::MlxServe),
+                            ("mlx-kind-omlx", ManagedMlxKind::Omlx),
+                        ]
+                        .map(|(id, kind)| {
+                            btn(
+                                id,
+                                kind.label(),
+                                if selected_kind == kind {
+                                    Btn::Primary
+                                } else {
+                                    Btn::Ghost
+                                },
+                                is_running || locked || break_mode != BreakUiMode::Normal,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.update_local_ui(cx, |s| {
+                                        s.engines.mlx_selected_kind = kind;
+                                        s.engines.mlx_error = None;
+                                    });
+                                }),
+                            )
                         }),
-                    ))
-                    .child(btn(
-                        "mlx-kind-omlx",
-                        "oMLX",
-                        if selected_kind == ManagedMlxKind::Omlx {
-                            Btn::Primary
-                        } else {
-                            Btn::Ghost
-                        },
-                        is_running || locked || break_mode != BreakUiMode::Normal,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_local_ui(cx, |s| {
-                                s.engines.mlx_selected_kind = ManagedMlxKind::Omlx;
-                                s.engines.mlx_error = None;
-                            });
-                        }),
-                    )),
+                    ),
                 cx,
             ),
         ];
@@ -5477,7 +5237,9 @@ impl WorkspaceWindow {
                 "Choose Folder…",
                 Btn::Ghost,
                 locked || is_running || break_mode != BreakUiMode::Normal,
-                cx.listener(|this, _, window, cx| this.pick_mlx_model_folder(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.pick_engine_path(EnginePath::Mlx, window, cx)
+                }),
             ))
             .child(btn(
                 "mlx-runtime-start-btn",
@@ -5507,28 +5269,15 @@ impl WorkspaceWindow {
         rows.push(
             input_bar("mlx-model-path-input", model_inp.as_ref(), controls).into_any_element(),
         );
-        if !mlx_picks.is_empty() {
-            let inp_c = model_inp.clone();
-            rows.push(
-                wrap_bar()
-                    .gap_1()
-                    .children(mlx_picks.into_iter().enumerate().map(|(ix, (name, path))| {
-                        let slot = inp_c.clone();
-                        btn(
-                            format!("mlx-quick-pick-{ix}"),
-                            middle_truncate(&name, 30),
-                            Btn::Ghost,
-                            is_running || locked || break_mode != BreakUiMode::Normal,
-                            cx.listener(move |_, _, window, cx| {
-                                if let Some(s) = slot.as_ref() {
-                                    let p = path.clone();
-                                    s.update(cx, |st, cx| st.set_value(p, window, cx));
-                                }
-                            }),
-                        )
-                    }))
-                    .into_any_element(),
-            );
+        if let Some(picks) = Self::model_quick_picks(
+            "mlx-quick-pick",
+            30,
+            mlx_picks,
+            &model_inp,
+            is_running || locked || break_mode != BreakUiMode::Normal,
+            cx,
+        ) {
+            rows.push(picks.into_any_element());
         }
         grouped_rows("studio-mlx-managed-group", rows, cx).into_any_element()
     }
@@ -5576,10 +5325,9 @@ impl WorkspaceWindow {
             }
         };
         let ds_inp = ui.engines.inputs.lora_dataset_path.clone();
-        let ds_raw = read_input_trimmed(&ds_inp, cx);
         let ds_loading = break_mode == BreakUiMode::Normal && ui.engines.lora_dataset_loading;
         let ds_preview = if break_mode == BreakUiMode::Normal {
-            ui.engines.matching_dataset_preview(&ds_raw).cloned()
+            ui.engines.selected_lora_dataset(cx)
         } else {
             None
         };
@@ -5598,22 +5346,24 @@ impl WorkspaceWindow {
             };
         let base_inp = ui.engines.inputs.lora_base_model.clone();
         let out_inp = ui.engines.inputs.lora_output_dir.clone();
-        let rank_inp = ui.engines.inputs.lora_rank.clone();
-        let alpha_inp = ui.engines.inputs.lora_alpha.clone();
-        let epochs_inp = ui.engines.inputs.lora_epochs.clone();
-        let lr_inp = ui.engines.inputs.lora_lr.clone();
-
-        let local_model_picks: Vec<(String, String, u64)> = if break_mode == BreakUiMode::Normal {
-            Self::collect_mlx_model_picks(ui)
-        } else {
-            Vec::new()
-        };
-
-        let (form_vals, form_res) = self.read_validated_lora_form(cx);
-        let form_errors = match &form_res {
-            Ok(_) => Vec::new(),
-            Err(e) => e.clone(),
-        };
+        let inputs = &ui.engines.inputs;
+        let fields = [
+            ("lora-rank-in", "Rank (4–128)", inputs.lora_rank.clone()),
+            ("lora-alpha-in", "Alpha (1–512)", inputs.lora_alpha.clone()),
+            (
+                "lora-epochs-in",
+                "Epochs (1–20)",
+                inputs.lora_epochs.clone(),
+            ),
+            ("lora-lr-in", "LR (1e-6–1e-2)", inputs.lora_lr.clone()),
+        ];
+        let local_model_picks = Self::collect_mlx_model_picks(ui, break_mode);
+        let (form_vals, form_res) = ui.engines.read_validated_lora_form(cx);
+        let form_errors = form_res
+            .as_ref()
+            .err()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let selected_base = read_input_trimmed(&base_inp, cx);
         let selected_bytes = local_model_picks
             .iter()
@@ -5649,9 +5399,7 @@ impl WorkspaceWindow {
             .as_ref()
             .is_ok_and(|f| !f.is_local_model && !online_ok);
         let schema_incompat_msg = toolchain.active_runner.and_then(|r| {
-            ds_preview
-                .as_ref()
-                .and_then(|p| schema_incompatibility_reason(r, p.schema_label))
+            ds_preview.and_then(|p| schema_incompatibility_reason(r, p.schema_label))
         });
         let schema_incompatible = schema_incompat_msg.is_some();
         let can_save =
@@ -5717,7 +5465,7 @@ impl WorkspaceWindow {
         ];
 
         // Base model input + quick-picks
-        let base_inp_c = base_inp.clone();
+        let inputs_disabled = run.running || sess.locked || break_mode != BreakUiMode::Normal;
         rows.push(
             col()
                 .child(quiet_value("Base Model (local folder or HF repo ID)", cx))
@@ -5726,33 +5474,14 @@ impl WorkspaceWindow {
                     base_inp.as_ref(),
                     quiet_value("", cx),
                 ))
-                .when(!local_model_picks.is_empty(), |el| {
-                    el.child(
-                        wrap_bar()
-                            .gap_1()
-                            .children(local_model_picks.iter().enumerate().map(
-                                |(ix, (name, path, _))| {
-                                    let slot = base_inp_c.clone();
-                                    let p = path.clone();
-                                    btn(
-                                        format!("lora-base-pick-{ix}"),
-                                        middle_truncate(name, 28),
-                                        Btn::Ghost,
-                                        run.running
-                                            || sess.locked
-                                            || break_mode != BreakUiMode::Normal,
-                                        cx.listener(move |_, _, window, cx| {
-                                            if let Some(s) = slot.as_ref() {
-                                                s.update(cx, |st, cx| {
-                                                    st.set_value(p.clone(), window, cx)
-                                                });
-                                            }
-                                        }),
-                                    )
-                                },
-                            )),
-                    )
-                })
+                .children(Self::model_quick_picks(
+                    "lora-base-pick",
+                    28,
+                    local_model_picks,
+                    &base_inp,
+                    inputs_disabled,
+                    cx,
+                ))
                 .into_any_element(),
         );
 
@@ -5768,32 +5497,32 @@ impl WorkspaceWindow {
                     "lora-dataset-path-input",
                     ds_inp.as_ref(),
                     row_wrap()
-                        .child(btn(
-                            "lora-pick-jsonl-btn",
-                            "Choose JSONL…",
-                            Btn::Ghost,
-                            run.running || sess.locked || break_mode != BreakUiMode::Normal,
-                            cx.listener(|this, _, window, cx| {
-                                this.pick_lora_dataset(false, window, cx)
+                        .children(
+                            [
+                                ("lora-pick-jsonl-btn", "Choose JSONL…", false),
+                                ("lora-pick-dir-btn", "Choose Folder…", true),
+                            ]
+                            .map(|(id, label, directories)| {
+                                btn(
+                                    id,
+                                    label,
+                                    Btn::Ghost,
+                                    inputs_disabled,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.pick_engine_path(
+                                            EnginePath::Dataset(directories),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
                             }),
-                        ))
-                        .child(btn(
-                            "lora-pick-dir-btn",
-                            "Choose Folder…",
-                            Btn::Ghost,
-                            run.running || sess.locked || break_mode != BreakUiMode::Normal,
-                            cx.listener(|this, _, window, cx| {
-                                this.pick_lora_dataset(true, window, cx)
-                            }),
-                        ))
+                        )
                         .child(btn(
                             "lora-inspect-ds-btn",
                             pick(ds_loading, "Inspecting…", "Preview"),
                             Btn::Ghost,
-                            ds_loading
-                                || run.running
-                                || sess.locked
-                                || break_mode != BreakUiMode::Normal,
+                            ds_loading || inputs_disabled,
                             cx.listener(move |this, _, _, cx| {
                                 let raw = read_input_trimmed(&ds_inp_c, cx);
                                 if !raw.is_empty() {
@@ -5815,7 +5544,7 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        if let Some(ref prev) = ds_preview {
+        if let Some(prev) = ds_preview {
             let cap_note = if prev.row_count_capped { "+" } else { "" };
             let bad_note = if prev.invalid_lines > 0 {
                 format!(" · {} invalid lines skipped", prev.invalid_lines)
@@ -5859,42 +5588,42 @@ impl WorkspaceWindow {
         }
 
         // Hyperparameters (rank / alpha / epochs / LR) + output dir
-        let mk_num_field =
-            |id: &'static str, lbl: &'static str, slot: &Option<Entity<InputState>>, cx: &App| {
-                col()
-                    .w(px(110.))
-                    .min_w(px(90.))
-                    .child(quiet_value(lbl, cx))
-                    .when_some(slot.as_ref(), |el, inp| {
-                        el.child(Input::new(inp).id(id).w_full())
-                    })
-            };
-        let (r_c, a_c, e_c, l_c) = (
-            rank_inp.clone(),
-            alpha_inp.clone(),
-            epochs_inp.clone(),
-            lr_inp.clone(),
-        );
+        let numeric_fields = fields.iter().map(|(id, label, slot)| {
+            col()
+                .w(px(110.))
+                .min_w(px(90.))
+                .child(quiet_value(*label, cx))
+                .when_some(slot.as_ref(), |el, inp| {
+                    el.child(Input::new(inp).id(*id).w_full())
+                })
+        });
+        let presets = [
+            ("r=8 / α=16", ["8", "16", "2", "1e-4"]),
+            ("r=16 / α=32", ["16", "32", "3", "2e-4"]),
+            ("r=32 / α=64", ["32", "64", "3", "1e-4"]),
+        ];
+        let preset_buttons = presets
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (label, values))| {
+                let slots = fields.clone().map(|(_, _, slot)| slot);
+                btn(
+                    format!("lora-preset-{ix}"),
+                    label,
+                    Btn::Ghost,
+                    inputs_disabled,
+                    cx.listener(move |_, _, window, cx| {
+                        for (slot, value) in slots.iter().zip(values) {
+                            if let Some(inp) = slot {
+                                inp.update(cx, |st, cx| st.set_value(value.to_owned(), window, cx));
+                            }
+                        }
+                    }),
+                )
+            });
         rows.push(
             col()
-                .child(
-                    wrap_bar()
-                        .gap_2()
-                        .child(mk_num_field("lora-rank-in", "Rank (4–128)", &rank_inp, cx))
-                        .child(mk_num_field(
-                            "lora-alpha-in",
-                            "Alpha (1–512)",
-                            &alpha_inp,
-                            cx,
-                        ))
-                        .child(mk_num_field(
-                            "lora-epochs-in",
-                            "Epochs (1–20)",
-                            &epochs_inp,
-                            cx,
-                        ))
-                        .child(mk_num_field("lora-lr-in", "LR (1e-6–1e-2)", &lr_inp, cx)),
-                )
+                .child(wrap_bar().gap_2().children(numeric_fields))
                 .child(
                     wrap_bar()
                         .gap_1()
@@ -5902,37 +5631,7 @@ impl WorkspaceWindow {
                             format!("Derived mlx_lm iters: {}", form_vals.computed_iters),
                             cx,
                         ))
-                        .children(
-                            [
-                                ("r=8 / α=16", "8", "16", "2", "1e-4"),
-                                ("r=16 / α=32", "16", "32", "3", "2e-4"),
-                                ("r=32 / α=64", "32", "64", "3", "1e-4"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (lbl, rv, av, ev, lv))| {
-                                let (rs, as_, es, ls) =
-                                    (r_c.clone(), a_c.clone(), e_c.clone(), l_c.clone());
-                                btn(
-                                    format!("lora-preset-{ix}"),
-                                    lbl,
-                                    Btn::Ghost,
-                                    run.running || sess.locked || break_mode != BreakUiMode::Normal,
-                                    cx.listener(move |_, _, window, cx| {
-                                        for (slot, val) in
-                                            [(&rs, rv), (&as_, av), (&es, ev), (&ls, lv)]
-                                        {
-                                            if let Some(inp) = slot.as_ref() {
-                                                let v = val.to_owned();
-                                                inp.update(cx, |st, cx| {
-                                                    st.set_value(v, window, cx)
-                                                });
-                                            }
-                                        }
-                                    }),
-                                )
-                            }),
-                        ),
+                        .children(preset_buttons),
                 )
                 .child(quiet_value(
                     "Adapter Output Dir (inside Cloak data dir)",
@@ -6025,7 +5724,7 @@ impl WorkspaceWindow {
                     cx.listener({
                         let data_dir = self.service.data_dir();
                         let active_runner = toolchain.active_runner;
-                        let active_schema = ds_preview.as_ref().map(|p| p.schema_label);
+                        let active_schema = ds_preview.map(|p| p.schema_label);
                         let cli_cmd = form_res
                             .as_ref()
                             .map(|f| {

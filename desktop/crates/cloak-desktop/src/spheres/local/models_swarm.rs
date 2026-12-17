@@ -5,7 +5,7 @@ use crate::spheres::local::catalog::{
     LocalModelEntry, ModelCategoryTab, append_adopted_local_models, build_local_model_catalog,
     detect_host_hardware, inspect_kv_cache_readonly,
 };
-use crate::spheres::local::content_tools::{read_input_trimmed, ws_cb};
+use crate::spheres::local::content_tools::read_input_trimmed;
 use crate::spheres::local::model_download::{
     ActiveDownloadView, ActiveModelDownload, ModelDownloadEvent, ModelDownloadOutcome,
     ModelDownloadRequest, ModelDownloadStartError, delete_curated_model_on_disk,
@@ -23,8 +23,8 @@ use crate::spheres::local::state::{
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::local_models_studio::{
-    CompatibilityVerdict, HfInspectConfig, HfMlxInspection, HfRepoInspection, HfSearchResponse,
-    ModelArtifact, inspect_hf_gguf_repo, inspect_hf_mlx_repo, is_apple_silicon_host,
+    CompatibilityVerdict, HfInspectConfig, HfRepoInspection, HfSearchResponse, ModelArtifact,
+    StudioError, inspect_hf_gguf_repo, inspect_hf_mlx_repo, is_apple_silicon_host,
     normalize_hf_repo_id, search_hf_gguf_repos, search_hf_mlx_repos,
 };
 use cloak_core::models::{
@@ -41,8 +41,8 @@ use cloak_desktop_service::domains::model_share::{
     sandbox_posture_short_label,
 };
 use cloak_desktop_service::{
-    KvCacheMode, KvCacheRuntimeSnapshot, LocalInferencePolicy, LocalSpeculativeStrategy,
-    PersistedImportedModel,
+    DesktopService, KvCacheMode, KvCacheRuntimeSnapshot, LocalInferencePolicy,
+    LocalSpeculativeStrategy, PersistedImportedModel,
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row, banner, btn,
@@ -56,7 +56,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -88,7 +87,7 @@ impl PendingSwarmTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct SwarmTeardownEffect {
     sync_backend: bool,
     downgraded_active: bool,
@@ -369,15 +368,12 @@ impl WorkspaceWindow {
             })
             .when_some(recommended, |el, rec| {
                 el.child(render_recommended_model_card(
-                    RecommendedModelCtx {
-                        rec: &rec,
-                        host_ram_gib: hw.ram_gib,
-                        active_dl: active_dl.as_ref(),
-                        online_ok,
-                        blocked_label: blocked_label.as_deref(),
-                        profile: sess.security_profile,
-                        offline_enforced: sess.offline_session_enforced,
-                    },
+                    &rec,
+                    hw.ram_gib,
+                    active_dl.as_ref(),
+                    online_ok,
+                    blocked_label.as_deref(),
+                    &sess,
                     cx,
                 ))
             })
@@ -410,45 +406,33 @@ impl WorkspaceWindow {
                     cx,
                 )
                 .into_any_element()
-            } else if cat_models.len() > 12 || break_mode == BreakUiMode::Huge {
-                let rows = Arc::new(cat_models);
-                let row_count = rows.len();
-                let active_dl_c = Arc::new(active_dl);
-                let obs_c = Arc::new(observed_models);
-                let sel_c = selected_model;
-                let hw_ram = hw.ram_gib;
-                render_virtual_rows(
-                    "models-virtual-list",
-                    row_count,
-                    if narrow_320 { 384.0 } else { 280.0 },
-                    380.0,
-                    &models_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        render_model_card_for(
-                            &rows[ix],
-                            &obs_c,
-                            hw_ram,
-                            active_dl_c.as_ref().as_ref(),
-                            sel_c.as_deref(),
-                            cx,
-                        )
-                    },
-                )
-                .into_any_element()
             } else {
-                col()
-                    .children(cat_models.iter().map(|m| {
-                        render_model_card_for(
-                            m,
-                            &observed_models,
-                            hw.ram_gib,
-                            active_dl.as_ref(),
-                            selected_model.as_deref(),
-                            cx,
-                        )
-                    }))
+                let render_card = move |model: &LocalModelEntry, cx: &mut Context<Self>| {
+                    render_model_row_card(
+                        model,
+                        hw.ram_gib,
+                        active_dl.as_ref(),
+                        selected_model.as_deref(),
+                        &observed_models,
+                        cx,
+                    )
+                };
+                if cat_models.len() > 12 || break_mode == BreakUiMode::Huge {
+                    render_virtual_rows(
+                        "models-virtual-list",
+                        cat_models.len(),
+                        if narrow_320 { 384.0 } else { 280.0 },
+                        380.0,
+                        &models_scroll,
+                        cx,
+                        move |_, ix, _, cx| render_card(&cat_models[ix], cx),
+                    )
                     .into_any_element()
+                } else {
+                    col()
+                        .children(cat_models.iter().map(|model| render_card(model, cx)))
+                        .into_any_element()
+                }
             })
             .child(section_sub(
                 "Model Studio, KV Cache & Local Engines",
@@ -482,34 +466,36 @@ impl WorkspaceWindow {
     ) -> AnyElement {
         let sess = self.session.read(cx).clone();
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (kv_sealed, kv_entries, kv_bytes, kv_snap, kv_busy) = (
-            ui.kv_cache_sealed,
-            ui.kv_cache_entries,
-            ui.kv_cache_bytes,
-            ui.kv_cache_snapshot.clone(),
-            ui.kv_cache_busy,
-        );
-        let (staged_decision, thinking_budget, rep_guard, spec_mode, lora_unfiltered) = (
-            ui.staged_decision_enabled,
-            ui.thinking_budget_tokens,
-            ui.repetition_guard_enabled,
-            ui.speculative_mode,
-            ui.lora_unfiltered_enabled,
-        );
+        let lora_unfiltered = ui.lora_unfiltered_enabled;
+        let spec_mode = ui.speculative_mode;
+        let thinking_budget = ui.thinking_budget_tokens;
+        let rep_guard = ui.repetition_guard_enabled;
+        let staged_decision = ui.staged_decision_enabled;
         let nemotron_installed = ui
             .observed_model_statuses
             .values()
             .any(|st| st.installed && st.spec.id.to_ascii_lowercase().contains("nemotron"));
 
-        if active_studio == StudioToolTab::StudioInspector {
-            return self.render_studio_inspector_panel(online_ok, &sess, cx);
-        }
-        if active_studio == StudioToolTab::LocalServers {
-            return self.render_local_engines_panel(cx);
-        }
-
-        let (gid, rows): (&'static str, Vec<AnyElement>) = match active_studio {
-            StudioToolTab::StudioInspector => unreachable!(),
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      kind,
+                      next,
+                      set: fn(&mut LocalInferencePolicy, bool),
+                      notice: &'static str| {
+            act_btn(
+                id,
+                label,
+                kind,
+                cx.listener(move |this, _, _, cx| {
+                    this.update_inference_policy_async(move |p| set(p, next), notice, cx);
+                }),
+            )
+        };
+        let (gid, rows) = match active_studio {
+            StudioToolTab::StudioInspector => {
+                return self.render_studio_inspector_panel(online_ok, &sess, cx);
+            }
+            StudioToolTab::LocalServers => return self.render_local_engines_panel(cx),
             StudioToolTab::LoraSpeculative => (
                 "studio-lora-spec-group",
                 vec![
@@ -521,7 +507,7 @@ impl WorkspaceWindow {
                              weight splice).",
                             pick(lora_unfiltered, "Enabled for next load", "Disabled")
                         ),
-                        act_btn(
+                        toggle(
                             "studio-lora-unfiltered-toggle",
                             pick(lora_unfiltered, "Disable LoRA Pref", "Enable LoRA Pref"),
                             if lora_unfiltered {
@@ -529,18 +515,13 @@ impl WorkspaceWindow {
                             } else {
                                 Btn::Ghost
                             },
-                            cx.listener(move |this, _, _, cx| {
-                                let next = !lora_unfiltered;
-                                this.update_inference_policy_async(
-                                    move |p| p.lora_unfiltered_enabled = next,
-                                    pick(
-                                        next,
-                                        "Saved Unfiltered LoRA preference (backend-dependent; applies on next model load).",
-                                        "Disabled Unfiltered LoRA preference in local inference policy.",
-                                    ),
-                                    cx,
-                                );
-                            }),
+                            !lora_unfiltered,
+                            |p, next| p.lora_unfiltered_enabled = next,
+                            pick(
+                                lora_unfiltered,
+                                "Disabled Unfiltered LoRA preference in local inference policy.",
+                                "Saved Unfiltered LoRA preference (backend-dependent; applies on next model load).",
+                            ),
                         ),
                         cx,
                     ),
@@ -550,50 +531,37 @@ impl WorkspaceWindow {
                             "Stored preference: {spec_mode} · Saved to local-inference-policy.json. \
                              Only activates when a tokenizer-matched draft head is loaded at next server start."
                         ),
-                        wrap_bar().gap_1().children(
-                            [
-                                ("DFlash 2 / MTP", LocalSpeculativeStrategy::DflashMtp),
-                                ("External Draft", LocalSpeculativeStrategy::ExternalDraft),
-                                ("Off", LocalSpeculativeStrategy::Off),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, (lbl, strat))| {
-                                choice_btn(
-                                    format!("spec-mode-{ix}"),
-                                    lbl,
-                                    spec_mode == lbl,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.update_inference_policy_async(
-                                            move |p| p.speculative_mode = strat,
-                                            format!(
-                                                "Saved speculative decoding preference '{lbl}' \
-                                                 (backend-dependent; applies at next server start with a compatible draft head)."
-                                            ),
-                                            cx,
-                                        );
-                                    }),
+                        policy_choices(
+                            "spec-mode",
+                            &[
+                                (LocalSpeculativeStrategy::DflashMtp, "DFlash 2 / MTP"),
+                                (LocalSpeculativeStrategy::ExternalDraft, "External Draft"),
+                                (LocalSpeculativeStrategy::Off, "Off"),
+                            ],
+                            |_, label| label == spec_mode,
+                            |p, strategy| p.speculative_mode = strategy,
+                            |label| {
+                                format!(
+                                    "Saved speculative decoding preference '{label}' \
+                                     (backend-dependent; applies at next server start with a \
+                                     compatible draft head)."
                                 )
-                            }),
+                            },
+                            cx,
                         ),
                         cx,
                     ),
                 ],
             ),
             StudioToolTab::KvCache => {
-                let req_sealed = kv_snap
-                    .as_ref()
-                    .map_or(kv_sealed, |s| s.requested_sealed_persist);
-                let active_mode = kv_snap
-                    .as_ref()
-                    .map_or(KvCacheMode::Ephemeral, |s| s.active_mode);
-                let live_entries = kv_snap.as_ref().map_or(kv_entries, |s| s.entry_count);
-                let live_bytes = kv_snap.as_ref().map_or(kv_bytes, |s| s.used_bytes);
-                let key_gen = kv_snap
-                    .as_ref()
-                    .map_or(1, |s| s.session_key_generation);
-                let shredding = kv_busy || kv_snap.as_ref().is_some_and(|s| s.shred_in_flight);
-                let last_err = kv_snap.as_ref().and_then(|s| s.last_error.clone());
+                let snap = ui.kv_cache_snapshot.as_ref();
+                let req_sealed = snap.map_or(ui.kv_cache_sealed, |s| s.requested_sealed_persist);
+                let active_mode = snap.map_or(KvCacheMode::Ephemeral, |s| s.active_mode);
+                let live_entries = snap.map_or(ui.kv_cache_entries, |s| s.entry_count);
+                let live_bytes = snap.map_or(ui.kv_cache_bytes, |s| s.used_bytes);
+                let key_gen = snap.map_or(1, |s| s.session_key_generation);
+                let shredding = ui.kv_cache_busy || snap.is_some_and(|s| s.shred_in_flight);
+                let last_err = snap.and_then(|s| s.last_error.clone());
                 let pending_sealed_activation = req_sealed && active_mode == KvCacheMode::Ephemeral;
                 let mode_detail = if pending_sealed_activation {
                     "Requested: Sealed · Active: Ephemeral (sealed key not yet activated in this \
@@ -606,30 +574,31 @@ impl WorkspaceWindow {
                         pick(req_sealed, "Sealed", "Ephemeral")
                     )
                 };
-                let kv_controls = row_wrap()
-                    .when(pending_sealed_activation, |bar| {
-                        bar.child(btn(
-                            "kv-cache-activate-sealed",
-                            pick(shredding, "Working…", "Activate Sealed Key"),
-                            Btn::Primary,
-                            shredding || sess.locked,
-                            cx.listener(|this, _, _, cx| {
-                                this.trigger_kv_cache_mode_toggle(true, cx);
-                            }),
-                        ))
-                    })
-                    .child(btn(
-                        "kv-cache-toggle-persist",
-                        pick(
-                            shredding,
-                            "Working…",
-                            pick(req_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
-                        ),
-                        Btn::Ghost,
+                let mode_button = |id: &'static str, label: &'static str, kind, persist| {
+                    btn(
+                        id,
+                        pick(shredding, "Working…", label),
+                        kind,
                         shredding || sess.locked,
                         cx.listener(move |this, _, _, cx| {
-                            this.trigger_kv_cache_mode_toggle(!req_sealed, cx);
+                            this.trigger_kv_cache_mode_toggle(persist, cx)
                         }),
+                    )
+                };
+                let kv_controls = row_wrap()
+                    .when(pending_sealed_activation, |bar| {
+                        bar.child(mode_button(
+                            "kv-cache-activate-sealed",
+                            "Activate Sealed Key",
+                            Btn::Primary,
+                            true,
+                        ))
+                    })
+                    .child(mode_button(
+                        "kv-cache-toggle-persist",
+                        pick(req_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
+                        Btn::Ghost,
+                        !req_sealed,
                     ))
                     .child(btn(
                         "kv-cache-shred-all",
@@ -657,14 +626,12 @@ impl WorkspaceWindow {
                     cx,
                 )];
                 if let Some(err) = last_err {
-                    kv_rows.push(
-                        kv_sub(
-                            "Last KV Cache Runtime Error",
-                            err,
-                            "Action needed",
-                            cx,
-                        ),
-                    );
+                    kv_rows.push(kv_sub(
+                        "Last KV Cache Runtime Error",
+                        err,
+                        "Action needed",
+                        cx,
+                    ));
                 }
                 ("studio-kv-cache-group", kv_rows)
             }
@@ -688,26 +655,22 @@ impl WorkspaceWindow {
                                 )
                             }
                         ),
-                        wrap_bar().gap_1().children(
-                            [(0u32, "Off"), (1024, "1024"), (2048, "2048"), (4096, "4096")]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(ix, (cap, lbl))| {
-                                    choice_btn(
-                                        format!("think-cap-{ix}"),
-                                        lbl,
-                                        thinking_budget == cap,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.update_inference_policy_async(
-                                                move |p| p.thinking_budget_tokens = cap,
-                                                format!(
-                                                    "Saved thinking budget cap ({lbl}) on DesktopService local inference policy."
-                                                ),
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                }),
+                        policy_choices(
+                            "think-cap",
+                            &[
+                                (0u32, "Off"),
+                                (1024, "1024"),
+                                (2048, "2048"),
+                                (4096, "4096"),
+                            ],
+                            |cap, _| thinking_budget == cap,
+                            |p, cap| p.thinking_budget_tokens = cap,
+                            |label| {
+                                format!(
+                                    "Saved thinking budget cap ({label}) on DesktopService local inference policy."
+                                )
+                            },
+                            cx,
                         ),
                         cx,
                     ),
@@ -719,22 +682,17 @@ impl WorkspaceWindow {
                              guard_local_completion_json for local chat runtime callers.",
                             pick(rep_guard, "Enabled", "Disabled")
                         ),
-                        act_btn(
+                        toggle(
                             "power-repetition-guard",
                             pick(rep_guard, "Disable Guard", "Enable Guard"),
                             Btn::Ghost,
-                            cx.listener(move |this, _, _, cx| {
-                                let next = !rep_guard;
-                                this.update_inference_policy_async(
-                                    move |p| p.repetition_guard_enabled = next,
-                                    pick(
-                                        next,
-                                        "Saved Repetition-Loop Circuit Breaker (enabled) on DesktopService local inference policy.",
-                                        "Saved Repetition-Loop Circuit Breaker (disabled) on DesktopService local inference policy.",
-                                    ),
-                                    cx,
-                                );
-                            }),
+                            !rep_guard,
+                            |p, next| p.repetition_guard_enabled = next,
+                            pick(
+                                rep_guard,
+                                "Saved Repetition-Loop Circuit Breaker (disabled) on DesktopService local inference policy.",
+                                "Saved Repetition-Loop Circuit Breaker (enabled) on DesktopService local inference policy.",
+                            ),
                         ),
                         cx,
                     ),
@@ -751,30 +709,23 @@ impl WorkspaceWindow {
                         "Not installed on disk (preference only — no staged decision model is \
                          running until Nemotron-3.5-Decision-8B is installed)."
                     },
-                    act_btn(
+                    toggle(
                         "staged-decision-toggle",
                         pick(staged_decision, "Disable Preference", "Enable Preference"),
                         Btn::Ghost,
-                        cx.listener(move |this, _, _, cx| {
-                            let next = !staged_decision;
-                            let note = if next && !nemotron_installed {
-                                "Saved Staged Decision preference (inactive until Nemotron-3.5-Decision-8B is installed)."
-                            } else if next {
-                                "Saved Staged Decision preference (applies when staged runner is active)."
-                            } else {
-                                "Disabled Staged Decision preference in local inference policy."
-                            };
-                            this.update_inference_policy_async(
-                                move |p| p.staged_decision_enabled = next,
-                                note,
-                                cx,
-                            );
-                        }),
+                        !staged_decision,
+                        |p, next| p.staged_decision_enabled = next,
+                        if staged_decision {
+                            "Disabled Staged Decision preference in local inference policy."
+                        } else if nemotron_installed {
+                            "Saved Staged Decision preference (applies when staged runner is active)."
+                        } else {
+                            "Saved Staged Decision preference (inactive until Nemotron-3.5-Decision-8B is installed)."
+                        },
                     ),
                     cx,
                 )],
             ),
-            StudioToolTab::LocalServers => unreachable!(),
         };
         let group = grouped_rows(gid, rows, cx);
         if active_studio == StudioToolTab::LoraSpeculative {
@@ -840,54 +791,52 @@ impl WorkspaceWindow {
             self.search_swarm_offline_catalog_async(query.clone(), cx);
         }
 
-        let sw = swarm_ent.read(cx);
-        let (runtime_snap, posture, offline_rows, offline_total, pirateface_home) = (
-            sw.runtime_snapshot.clone(),
-            sw.sandbox_posture.clone(),
-            sw.offline_rows.clone(),
-            sw.offline_total,
-            sw.pirateface_home.clone(),
-        );
-        let (pending_p2p, syncing_snapshot, fetching_pirateface, running_dedupe) = (
-            sw.pending_p2p_target.clone(),
-            sw.syncing_snapshot,
-            sw.fetching_pirateface,
-            sw.running_dedupe,
-        );
-        let (running_cross_seed, running_export, running_adopt_id) = (
-            sw.running_cross_seed,
-            sw.running_export,
-            sw.running_adopt_id.clone(),
-        );
-        let reports = SwarmReportsSnapshot {
-            dedupe: sw.last_dedupe_report.clone(),
-            cross_seed: sw.last_cross_seed_report.clone(),
-            hf_export: sw.last_hf_export.clone(),
-            ollama_export: sw.last_ollama_export.clone(),
-            adopted: sw.last_adopted.clone(),
-        };
-
-        let posture_p2p_allowed = posture
+        let posture_p2p_allowed = swarm_ent
+            .read(cx)
+            .sandbox_posture
             .as_ref()
             .is_some_and(WorkerSandboxPosture::p2p_allowed);
+        let transport_choice = self.local_choice_row(
+            "Transfer Transport",
+            pick(
+                posture_p2p_allowed,
+                "8x HTTPS is default; Confined P2P requires explicit IP-disclosure consent inside OS confinement.",
+                "8x HTTPS is active; Confined P2P stays disabled until OS worker confinement is available.",
+            ),
+            (
+                "swarm-transport",
+                &[
+                    (SwarmTransportMode::ParallelHttps8x, "8x Parallel HTTPS"),
+                    (SwarmTransportMode::ConfinedP2p, "Confined P2P"),
+                ],
+                transport,
+            ),
+            |s, m| s.swarm_transport = m,
+            cx,
+        );
+        let mode_switch = (!online_ok).then(|| {
+            render_inline_mode_switch_bar(
+                "swarm-mode-switch-bar",
+                "OpenFace / PirateFace weight transfers",
+                sess.security_profile,
+                sess.offline_session_enforced,
+                cx,
+            )
+        });
+        let sw = swarm_ent.read(cx);
+        let runtime_snap = sw.runtime_snapshot.as_ref();
+        let posture = sw.sandbox_posture.as_ref();
         let posture_label = posture
-            .as_ref()
             .map(sandbox_posture_short_label)
             .unwrap_or("Probing sandbox…");
-        let worker_bin_ready = runtime_snap
-            .as_ref()
-            .is_some_and(|s| s.worker_binary_available);
-        let posture_sub = match &posture {
+        let worker_bin_ready = runtime_snap.is_some_and(|s| s.worker_binary_available);
+        let posture_sub = match posture {
             Some(p) if !p.sandbox_enforced => end_truncate(&p.detail, 54),
             Some(_) if worker_bin_ready => "cloak-share-worker ready".into(),
             Some(_) => "HTTPS ready · worker binary absent".into(),
             None => "Checking OS confinement".into(),
         };
-
-        let live_transfers: Vec<LiveTransferStatus> = runtime_snap
-            .as_ref()
-            .map(|s| s.live_transfers.clone())
-            .unwrap_or_default();
+        let live_transfers = runtime_snap.map_or(&[][..], |s| s.live_transfers.as_slice());
         let active_transfer_count = live_transfers
             .iter()
             .filter(|t| is_active_transfer_phase(&t.phase))
@@ -896,16 +845,8 @@ impl WorkspaceWindow {
             .iter()
             .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
             .count();
-        let committed_installs: Vec<CommittedInstallRecord> = runtime_snap
-            .as_ref()
-            .map(|s| s.coordinator.installs.values().cloned().collect())
-            .unwrap_or_default();
-        let seed_blocks: BTreeMap<String, &'static str> = runtime_snap
-            .as_ref()
-            .map(|s| s.seed_blocks.clone())
-            .unwrap_or_default();
+        let install_count = runtime_snap.map_or(0, |s| s.coordinator.installs.len());
         let snapshot_sub = runtime_snap
-            .as_ref()
             .and_then(|s| s.snapshot_info.as_ref())
             .map(|info| {
                 format!(
@@ -916,14 +857,16 @@ impl WorkspaceWindow {
             })
             .unwrap_or_else(|| "No cached snapshot on disk".into());
 
-        let filtered_real: Vec<OpenFaceBrowseRow> = offline_rows
-            .into_iter()
+        let filtered_real: Vec<OpenFaceBrowseRow> = sw
+            .offline_rows
+            .iter()
             .filter(|r| {
                 query.is_empty()
                     || r.item.repo_id.to_ascii_lowercase().contains(&query)
                     || r.item.revision.to_ascii_lowercase().contains(&query)
                     || r.item.summary.to_ascii_lowercase().contains(&query)
             })
+            .cloned()
             .collect();
         let filtered_stress = if break_mode == BreakUiMode::Normal {
             Vec::new()
@@ -938,7 +881,7 @@ impl WorkspaceWindow {
                 .collect()
         };
         let catalog_count = if break_mode == BreakUiMode::Normal {
-            offline_total.max(filtered_real.len() as u64)
+            sw.offline_total.max(filtered_real.len() as u64)
         } else {
             filtered_stress.len() as u64
         };
@@ -967,15 +910,7 @@ impl WorkspaceWindow {
                 Some(local_boundary_pill(pill_text, pill_tone, cx).into_any_element()),
                 cx,
             ))
-            .when(!online_ok, |el| {
-                el.child(render_inline_mode_switch_bar(
-                    "swarm-mode-switch-bar",
-                    "OpenFace / PirateFace weight transfers",
-                    sess.security_profile,
-                    sess.offline_session_enforced,
-                    cx,
-                ))
-            })
+            .children(mode_switch)
             .child(metrics_rows(
                 [
                     ("Worker Sandbox", posture_label.to_owned(), posture_sub),
@@ -986,7 +921,7 @@ impl WorkspaceWindow {
                     ),
                     (
                         "Committed Bundles",
-                        format_thousands(committed_installs.len() as u64),
+                        format_thousands(install_count as u64),
                         format!(
                             "{} active",
                             human_plural(active_transfer_count, "transfer", "transfers")
@@ -1007,21 +942,15 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(self.render_swarm_controls_group(
-                SwarmControlsState {
-                    online_ok,
-                    posture_p2p_allowed,
-                    transport,
-                    seeding_on,
-                    cow_cross_seed,
-                    syncing_snapshot,
-                    fetching_pirateface,
-                    running_dedupe,
-                    running_cross_seed,
-                },
+            .child(Self::render_swarm_controls_group(
+                transport_choice,
+                ui_ent.read(cx),
+                sw,
+                online_ok,
+                posture_p2p_allowed,
                 cx,
             ))
-            .when_some(pending_p2p, |el, target| {
+            .when_some(sw.pending_p2p_target.as_ref(), |el, target| {
                 el.child(render_swarm_p2p_confirm_card(
                     target,
                     online_ok,
@@ -1030,42 +959,37 @@ impl WorkspaceWindow {
                 ))
             })
             .child(render_swarm_reports_and_transfers(
-                reports,
-                &live_transfers,
+                sw,
+                live_transfers,
                 active_transfer_count,
                 cow_cross_seed,
-                running_dedupe,
-                running_cross_seed,
                 cx,
             ))
-            .when(
-                break_mode == BreakUiMode::Normal && !committed_installs.is_empty(),
-                |el| {
-                    let rows: Vec<_> = committed_installs
-                        .iter()
-                        .map(|inst| {
-                            render_committed_install_row(
-                                inst,
-                                CommittedInstallRowFlags {
-                                    seed_block: seed_blocks.get(&inst.install_id).copied(),
-                                    online_ok,
-                                    posture_p2p_allowed,
-                                    seeding_on,
-                                    adopting: running_adopt_id.as_deref()
-                                        == Some(inst.install_id.as_str()),
-                                    running_export,
-                                },
-                                cx,
-                            )
-                            .into_any_element()
-                        })
-                        .collect();
+            .when_some(
+                runtime_snap.filter(|_| break_mode == BreakUiMode::Normal && install_count > 0),
+                |el, snap| {
+                    let rows = snap.coordinator.installs.values().map(|inst| {
+                        render_committed_install_row(
+                            inst,
+                            CommittedInstallRowFlags {
+                                seed_block: snap.seed_blocks.get(&inst.install_id).copied(),
+                                online_ok,
+                                posture_p2p_allowed,
+                                seeding_on,
+                                adopting: sw.running_adopt_id.as_deref()
+                                    == Some(inst.install_id.as_str()),
+                                running_export: sw.running_export,
+                            },
+                            cx,
+                        )
+                        .into_any_element()
+                    });
                     el.child(action_group(
                         "swarm-committed-installs-group",
                         "Committed Verified Swarm Bundles",
                         Some(
                             "SHA-256 verified installs ready to adopt into Local Chat, \
-                         export to HF/Ollama, or seed when permitted."
+                             export to HF/Ollama, or seed when permitted."
                                 .into(),
                         ),
                         rows,
@@ -1074,9 +998,9 @@ impl WorkspaceWindow {
                 },
             )
             .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then_some(pirateface_home)
-                    .flatten(),
+                sw.pirateface_home
+                    .as_ref()
+                    .filter(|_| break_mode == BreakUiMode::Normal),
                 |el, pf| {
                     el.child(render_swarm_pirateface_section(
                         pf,
@@ -1106,31 +1030,17 @@ impl WorkspaceWindow {
     }
 
     fn render_swarm_controls_group(
-        &self,
-        st: SwarmControlsState,
-        cx: &mut Context<Self>,
+        transport_choice: AnyElement,
+        ui: &LocalUiState,
+        sw: &SwarmUiState,
+        online_ok: bool,
+        posture_p2p_allowed: bool,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         grouped_rows(
             "swarm-transport-group",
             [
-                self.local_choice_row(
-                    "Transfer Transport",
-                    pick(
-                        st.posture_p2p_allowed,
-                        "8x HTTPS is default; Confined P2P requires explicit IP-disclosure consent inside OS confinement.",
-                        "8x HTTPS is active; Confined P2P stays disabled until OS worker confinement is available.",
-                    ),
-                    (
-                        "swarm-transport",
-                        &[
-                            (SwarmTransportMode::ParallelHttps8x, "8x Parallel HTTPS"),
-                            (SwarmTransportMode::ConfinedP2p, "Confined P2P"),
-                        ],
-                        st.transport,
-                    ),
-                    |s, m| s.swarm_transport = m,
-                    cx,
-                ),
+                transport_choice,
                 row_sub(
                     "Confined P2P Seeding & Upload Limit",
                     "Seeding is off by default, requires permissive redistribution \
@@ -1140,8 +1050,8 @@ impl WorkspaceWindow {
                         .child(labeled_checkbox(
                             "swarm-seeding-toggle",
                             "Allow seeding",
-                            st.seeding_on,
-                            !st.online_ok || !st.posture_p2p_allowed,
+                            ui.swarm_seeding_enabled,
+                            !online_ok || !posture_p2p_allowed,
                             cx.listener(|this, checked, _, cx| {
                                 let live = this.session.read(cx).clone();
                                 let allowed = direct_downloads_allowed(
@@ -1195,22 +1105,22 @@ impl WorkspaceWindow {
                     row_wrap()
                         .child(btn(
                             "swarm-sync-snapshot-btn",
-                            pick(st.syncing_snapshot, "Syncing…", "Sync OpenFace Snapshot"),
+                            pick(sw.syncing_snapshot, "Syncing…", "Sync OpenFace Snapshot"),
                             Btn::Primary,
-                            !st.online_ok || st.syncing_snapshot,
+                            !online_ok || sw.syncing_snapshot,
                             cx.listener(|this, _, _, cx| this.trigger_openface_snapshot_sync(cx)),
                         ))
                         .child(btn(
                             "swarm-pirateface-load-btn",
-                            pick(st.fetching_pirateface, "Loading…", "PirateFace Spotlight"),
+                            pick(sw.fetching_pirateface, "Loading…", "PirateFace Spotlight"),
                             Btn::Ghost,
-                            !st.online_ok || st.fetching_pirateface,
+                            !online_ok || sw.fetching_pirateface,
                             cx.listener(|this, _, _, cx| this.trigger_pirateface_home_fetch(cx)),
                         ))
                         .child(labeled_checkbox(
                             "swarm-cow-toggle",
                             "OS CoW",
-                            st.cow_cross_seed,
+                            ui.swarm_cow_cross_seed,
                             false,
                             cx.listener(|this, checked, _, cx| {
                                 let v = *checked;
@@ -1219,16 +1129,16 @@ impl WorkspaceWindow {
                         ))
                         .child(btn(
                             "swarm-cache-dedupe",
-                            pick(st.running_dedupe, "Scanning…", "Dedupe Cache"),
+                            pick(sw.running_dedupe, "Scanning…", "Dedupe Cache"),
                             Btn::Ghost,
-                            st.running_dedupe,
+                            sw.running_dedupe,
                             cx.listener(|this, _, _, cx| this.trigger_swarm_dedupe(false, cx)),
                         ))
                         .child(btn(
                             "swarm-cross-seed-scan",
-                            pick(st.running_cross_seed, "Scanning…", "Cross-Seed Scan"),
+                            pick(sw.running_cross_seed, "Scanning…", "Cross-Seed Scan"),
                             Btn::Ghost,
-                            st.running_cross_seed,
+                            sw.running_cross_seed,
                             cx.listener(|this, _, _, cx| this.trigger_swarm_cross_seed_scan(cx)),
                         ))
                         .child(act_btn(
@@ -1312,17 +1222,14 @@ impl WorkspaceWindow {
                 });
                 this.refresh_secrets_broker_snapshot_async(cx);
             }
+            let blocked = live.locked
+                || !direct_downloads_allowed(live.security_profile, live.offline_session_enforced);
             let existing_swarm = cx
-                .has_global::<SwarmUiGlobal>()
-                .then(|| {
-                    cx.global::<SwarmUiGlobal>()
-                        .windows
-                        .get(&this.window_id)
-                        .cloned()
-                })
-                .flatten();
-            let swarm_effect = if let Some(swarm_ent) = existing_swarm.as_ref() {
-                swarm_ent.update(cx, |sw, cx| {
+                .try_global::<SwarmUiGlobal>()
+                .and_then(|g| g.windows.get(&this.window_id))
+                .cloned();
+            if let Some(swarm_ent) = existing_swarm {
+                let effect = swarm_ent.update(cx, |sw, cx| {
                     if live.locked {
                         sw.cancel_window_tasks();
                     }
@@ -1334,22 +1241,11 @@ impl WorkspaceWindow {
                     );
                     cx.notify();
                     effect
-                })
-            } else {
-                SwarmTeardownEffect::default()
-            };
-            if existing_swarm.is_some()
-                && (swarm_effect.sync_backend
-                    || live.locked
-                    || !direct_downloads_allowed(
-                        live.security_profile,
-                        live.offline_session_enforced,
-                    ))
-            {
-                this.sync_swarm_policy_and_refresh_async(swarm_effect.downgraded_active, cx);
-            } else if live.locked
-                || !direct_downloads_allowed(live.security_profile, live.offline_session_enforced)
-            {
+                });
+                if effect.sync_backend || blocked {
+                    this.sync_swarm_policy_and_refresh_async(effect.downgraded_active, cx);
+                }
+            } else if blocked {
                 this.service.model_share_enforce_policy_teardown_async(
                     live.security_profile,
                     live.offline_session_enforced,
@@ -1909,7 +1805,7 @@ impl WorkspaceWindow {
                         if let Some(mut dl) = s.active_download.take() {
                             dl.mark_finished();
                         }
-                        match outcome {
+                        let (status, notice) = match outcome {
                             ModelDownloadOutcome::Completed { receipt, status } => {
                                 should_refresh_picker = true;
                                 let notice = if status.installed {
@@ -1925,16 +1821,12 @@ impl WorkspaceWindow {
                                         format_bytes(status.installed_bytes)
                                     )
                                 };
-                                s.observed_model_statuses
-                                    .insert(status.spec.id.clone(), status);
-                                s.status_notice = Some(notice);
+                                (status, notice)
                             }
                             ModelDownloadOutcome::Cancelled { status } => {
                                 let notice =
                                     format_cancelled_download_notice(&name_for_task, &status);
-                                s.observed_model_statuses
-                                    .insert(status.spec.id.clone(), status);
-                                s.status_notice = Some(notice);
+                                (status, notice)
                             }
                             ModelDownloadOutcome::Failed {
                                 kind,
@@ -1945,13 +1837,11 @@ impl WorkspaceWindow {
                                 eprintln!(
                                     "cloak-desktop: model download failed ({kind:?}): {detail}"
                                 );
-                                s.observed_model_statuses
-                                    .insert(status.spec.id.clone(), status);
-                                s.status_notice = Some(format!(
-                                    "Download failed for {name_for_task}: {message}"
-                                ));
+                                (status, format!("Download failed for {name_for_task}: {message}"))
                             }
-                        }
+                        };
+                        s.observed_model_statuses.insert(status.spec.id.clone(), status);
+                        s.status_notice = Some(notice);
                         cx.notify();
                     });
                     let _ = weak_self.update(cx, |this, cx| {
@@ -2101,11 +1991,11 @@ impl WorkspaceWindow {
             cx.notify();
             g
         });
-        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), fut);
+        let job = self.service.runtime_bridge().spawn(fut);
         let weak_sw = swarm_ent.downgrade();
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+            let Ok(res) = job.await else {
                 let _ = weak_sw.update(cx, |s, cx| {
                     if s.is_gen(slot, captured_gen) {
                         on_cancel(s);
@@ -2137,7 +2027,7 @@ impl WorkspaceWindow {
         bind_swarm_window_lifecycle(&self.window_id, live_bound_win, &swarm_ent, cx);
         let captured_gen = swarm_ent.update(cx, |s, _| s.bump(SwarmGen::PolicySync));
         let svc = self.service.clone();
-        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+        let job = self.service.runtime_bridge().spawn(async move {
             let outcome = svc.model_share_sync_live_policy().await;
             let snap = svc.model_share_snapshot().ok();
             (outcome, snap)
@@ -2145,9 +2035,9 @@ impl WorkspaceWindow {
         let weak_sw = swarm_ent.downgrade();
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let (outcome, fresh_snap) = recv_tokio_oneshot(rx, cx.background_executor())
+            let (outcome, fresh_snap) = job
                 .await
-                .unwrap_or_else(|| (Err("policy sync interrupted".into()), None));
+                .unwrap_or_else(|_| (Err("policy sync interrupted".into()), None));
             let current = weak_sw
                 .update(cx, |s, cx| {
                     if !s.is_gen(SwarmGen::PolicySync, captured_gen) {
@@ -2555,11 +2445,11 @@ impl WorkspaceWindow {
             cx.notify();
             g
         });
-        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), fut);
+        let job = self.service.runtime_bridge().spawn(fut);
         let weak_sw = swarm_ent.downgrade();
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+            let Ok(res) = job.await else {
                 return;
             };
             let stale = weak_sw
@@ -3133,69 +3023,12 @@ async fn finish_aborted_download_inspect(
     }
 }
 
-fn bridge_tokio_oneshot<T, F>(
-    bridge: &cloak_desktop_service::RuntimeBridge,
-    fut: F,
-) -> smol::channel::Receiver<T>
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = T> + Send + 'static,
-{
-    let (tx, rx) = smol::channel::bounded(1);
-    drop(bridge.spawn(async move {
-        let _ = tx.send(fut.await).await;
-    }));
-    rx
-}
-
-fn bridge_tokio_oneshot_abortable<T, F>(
-    bridge: &cloak_desktop_service::RuntimeBridge,
-    fut: F,
-) -> (smol::channel::Receiver<T>, StudioTaskAbort)
-where
-    T: Send + 'static,
-    F: std::future::Future<Output = T> + Send + 'static,
-{
-    let (tx, rx) = smol::channel::bounded(1);
-    let handle = bridge.spawn(async move {
-        let _ = tx.send(fut.await).await;
-    });
-    (rx, StudioTaskAbort::new(move || handle.abort()))
-}
-
-async fn recv_tokio_oneshot<T>(
-    rx: smol::channel::Receiver<T>,
-    _bg: &BackgroundExecutor,
-) -> Option<T> {
-    rx.recv().await.ok()
-}
-
 fn percent_u64(done: u64, total: u64) -> u64 {
     if total > 0 {
         (((done as u128) * 100) / (total as u128)).min(100) as u64
     } else {
         0
     }
-}
-
-struct SwarmControlsState {
-    online_ok: bool,
-    posture_p2p_allowed: bool,
-    transport: SwarmTransportMode,
-    seeding_on: bool,
-    cow_cross_seed: bool,
-    syncing_snapshot: bool,
-    fetching_pirateface: bool,
-    running_dedupe: bool,
-    running_cross_seed: bool,
-}
-
-struct SwarmReportsSnapshot {
-    dedupe: Option<WeightDedupeReport>,
-    cross_seed: Option<CrossSeedScanResult>,
-    hf_export: Option<HfCacheExportResult>,
-    ollama_export: Option<OllamaExportResult>,
-    adopted: Option<AdoptedSwarmModel>,
 }
 
 fn render_models_return_bar(
@@ -3237,29 +3070,15 @@ fn render_models_return_bar(
         )
 }
 
-struct RecommendedModelCtx<'a> {
-    rec: &'a LocalModelEntry,
-    host_ram_gib: u32,
-    active_dl: Option<&'a ActiveDownloadView>,
-    online_ok: bool,
-    blocked_label: Option<&'a str>,
-    profile: SecurityProfile,
-    offline_enforced: bool,
-}
-
 fn render_recommended_model_card(
-    ctx: RecommendedModelCtx<'_>,
+    rec: &LocalModelEntry,
+    host_ram_gib: u32,
+    active_dl: Option<&ActiveDownloadView>,
+    online_ok: bool,
+    blocked_label: Option<&str>,
+    session: &crate::state::AppSession,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
-    let RecommendedModelCtx {
-        rec,
-        host_ram_gib,
-        active_dl,
-        online_ok,
-        blocked_label,
-        profile,
-        offline_enforced,
-    } = ctx;
     let rec_active =
         active_dl.filter(|a| a.matches_model(&rec.id, rec.pinned_catalog_id.as_deref()));
     let fits = host_ram_gib >= rec.min_ram_gib;
@@ -3319,41 +3138,18 @@ fn render_recommended_model_card(
         card.child(render_inline_mode_switch_bar(
             "models-top-mode-switch-bar",
             &target,
-            profile,
-            offline_enforced,
+            session.security_profile,
+            session.offline_session_enforced,
             cx,
         ))
     })
 }
 
-fn render_model_card_for(
-    m: &LocalModelEntry,
-    observed: &BTreeMap<String, cloak_core::models::InstalledModelStatus>,
-    host_ram_gib: u32,
-    active_dl: Option<&ActiveDownloadView>,
-    selected_model: Option<&str>,
-    cx: &mut Context<WorkspaceWindow>,
-) -> Stateful<Div> {
-    let writable_installed = m
-        .pinned_catalog_id
-        .as_deref()
-        .and_then(|pid| observed.get(pid))
-        .is_some_and(|st| st.installed);
-    render_model_row_card(
-        m,
-        host_ram_gib,
-        active_dl,
-        selected_model,
-        writable_installed,
-        cx,
-    )
-}
-
 fn render_swarm_p2p_confirm_card(
-    target: PendingSwarmTarget,
+    target: &PendingSwarmTarget,
     online_ok: bool,
     posture_p2p_allowed: bool,
-    cx: &mut Context<WorkspaceWindow>,
+    cx: &Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let target_go = target.clone();
     section_card(
@@ -3402,16 +3198,14 @@ fn render_swarm_p2p_confirm_card(
 }
 
 fn render_swarm_reports_and_transfers(
-    rep: SwarmReportsSnapshot,
+    sw: &SwarmUiState,
     live_transfers: &[LiveTransferStatus],
     active_transfer_count: usize,
     cow_cross_seed: bool,
-    running_dedupe: bool,
-    running_cross_seed: bool,
-    cx: &mut Context<WorkspaceWindow>,
+    cx: &Context<WorkspaceWindow>,
 ) -> Div {
     col()
-        .when_some(rep.adopted, |el, adopted| {
+        .when_some(sw.last_adopted.as_ref(), |el, adopted| {
             let adopted_open = adopted.clone();
             el.child(
                 section_card(
@@ -3483,8 +3277,8 @@ fn render_swarm_reports_and_transfers(
             );
             el.child(grouped_rows("swarm-live-transfers-group", rows, cx))
         })
-        .when_some(rep.dedupe, |el, d| {
-            let has_dups = d.dry_run && d.duplicate_files > 0 && !running_dedupe;
+        .when_some(sw.last_dedupe_report.as_ref(), |el, d| {
+            let has_dups = d.dry_run && d.duplicate_files > 0 && !sw.running_dedupe;
             el.child(
                 section_card(
                     "swarm-dedupe-report-card",
@@ -3528,14 +3322,12 @@ fn render_swarm_reports_and_transfers(
                 }),
             )
         })
-        .when_some(rep.cross_seed, |el, cs| {
-            let ingestable: Vec<_> = cs
+        .when_some(sw.last_cross_seed_report.as_ref(), |el, cs| {
+            let ingestable = cs
                 .matches
                 .iter()
                 .filter(|m| m.full_match && m.seeding_eligible && !m.already_installed)
-                .take(4)
-                .cloned()
-                .collect();
+                .take(4);
             el.child(
                 section_card(
                     "swarm-cross-seed-report-card",
@@ -3555,7 +3347,7 @@ fn render_swarm_reports_and_transfers(
                     ),
                     cx,
                 )
-                .children(ingestable.into_iter().map(|m| {
+                .children(ingestable.map(|m| {
                     let (v2, repo, files) = (
                         m.infohash_v2.clone(),
                         m.repo_id.clone(),
@@ -3578,7 +3370,7 @@ fn render_swarm_reports_and_transfers(
                             ),
                             "CoW Ingest",
                             Btn::Primary,
-                            !cow_cross_seed || running_cross_seed,
+                            !cow_cross_seed || sw.running_cross_seed,
                             cx.listener(move |this, _, _, cx| {
                                 this.trigger_swarm_cross_seed_ingest(
                                     repo.clone(),
@@ -3593,7 +3385,7 @@ fn render_swarm_reports_and_transfers(
                 })),
             )
         })
-        .when_some(rep.hf_export, |el, hf| {
+        .when_some(sw.last_hf_export.as_ref(), |el, hf| {
             el.child(section_card(
                 "swarm-hf-export-card",
                 format!("Exported to Hugging Face Cache · {}", hf.repo_id),
@@ -3611,7 +3403,7 @@ fn render_swarm_reports_and_transfers(
                 cx,
             ))
         })
-        .when_some(rep.ollama_export, |el, ol| {
+        .when_some(sw.last_ollama_export.as_ref(), |el, ol| {
             let cmd = ol.command_hint.clone();
             el.child(
                 section_card(
@@ -3640,11 +3432,11 @@ fn render_swarm_reports_and_transfers(
 }
 
 fn render_swarm_pirateface_section(
-    pf: PirateFaceHomeResponse,
+    pf: &PirateFaceHomeResponse,
     transport: SwarmTransportMode,
     online_ok: bool,
     posture_p2p_allowed: bool,
-    cx: &mut Context<WorkspaceWindow>,
+    cx: &Context<WorkspaceWindow>,
 ) -> Div {
     let dl_label = pick(
         transport == SwarmTransportMode::ConfinedP2p,
@@ -3704,7 +3496,7 @@ fn render_swarm_pirateface_section(
         action_group(
             "swarm-pirateface-group",
             "PirateFace Spotlight",
-            Some(pf.note.into()),
+            Some(pf.note.clone().into()),
             rows,
             cx,
         )
@@ -3884,7 +3676,7 @@ fn render_swarm_catalog_section(
     }
 }
 
-fn render_live_transfer_row(tr: &LiveTransferStatus, cx: &mut Context<WorkspaceWindow>) -> Div {
+fn render_live_transfer_row(tr: &LiveTransferStatus, cx: &Context<WorkspaceWindow>) -> Div {
     let active = is_active_transfer_phase(&tr.phase);
     let total = tr.total_bytes.max(tr.downloaded_bytes);
     let pct = percent_u64(tr.downloaded_bytes, total);
@@ -3961,7 +3753,7 @@ struct CommittedInstallRowFlags {
 fn render_committed_install_row(
     inst: &CommittedInstallRecord,
     flags: CommittedInstallRowFlags,
-    cx: &mut Context<WorkspaceWindow>,
+    cx: &Context<WorkspaceWindow>,
 ) -> Div {
     let title = inst
         .repo_id
@@ -4176,13 +3968,17 @@ fn render_model_row_card(
     host_ram_gib: u32,
     active_download: Option<&ActiveDownloadView>,
     selected_model_id: Option<&str>,
-    writable_installed: bool,
+    observed: &BTreeMap<String, cloak_core::models::InstalledModelStatus>,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let (model_id_select, display_name_select) = (m.id.clone(), m.display_name.clone());
     let chat_id_select = m.pinned_catalog_id.clone().unwrap_or_else(|| m.id.clone());
     let (model_id_delete, display_name_delete) = (m.id.clone(), m.display_name.clone());
-    let can_delete_curated = writable_installed && m.pinned_catalog_id.is_some();
+    let can_delete_curated = m
+        .pinned_catalog_id
+        .as_deref()
+        .and_then(|pid| observed.get(pid))
+        .is_some_and(|st| st.installed);
     let is_selected = selected_model_id == Some(m.id.as_str());
     let fits = host_ram_gib >= m.min_ram_gib;
     let row_active =
@@ -4328,6 +4124,28 @@ fn render_model_row_card(
         })
 }
 
+fn policy_choices<T: Copy + Send + 'static>(
+    prefix: &'static str,
+    options: &[(T, &'static str)],
+    selected: impl Fn(T, &str) -> bool,
+    set: fn(&mut LocalInferencePolicy, T),
+    notice: fn(&str) -> String,
+    cx: &Context<WorkspaceWindow>,
+) -> Div {
+    wrap_bar()
+        .gap_1()
+        .children(options.iter().enumerate().map(|(ix, &(value, label))| {
+            choice_btn(
+                format!("{prefix}-{ix}"),
+                label,
+                selected(value, label),
+                cx.listener(move |this, _, _, cx| {
+                    this.update_inference_policy_async(move |p| set(p, value), notice(label), cx);
+                }),
+            )
+        }))
+}
+
 fn apply_inference_policy_to_ui(s: &mut LocalUiState, policy: &LocalInferencePolicy) {
     s.thinking_budget_tokens = policy.thinking_budget_tokens;
     s.repetition_guard_enabled = policy.repetition_guard_enabled;
@@ -4435,46 +4253,121 @@ fn expand_user_local_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+enum StudioPinEdit {
+    Import(ModelArtifact),
+    Pin(ModelArtifact),
+    RemoveImported(String),
+    RemovePinned(String),
+}
+
+enum HfLookup {
+    Inspect,
+    Search,
+}
+
+impl HfLookup {
+    fn slots<'a>(
+        &self,
+        s: &'a mut LocalUiState,
+    ) -> (&'a mut u64, &'a mut bool, &'a mut Option<StudioTaskAbort>) {
+        match self {
+            Self::Inspect => (
+                &mut s.studio_inspect_gen,
+                &mut s.studio_inspecting,
+                &mut s.studio_inspect_abort,
+            ),
+            Self::Search => (
+                &mut s.studio_search_gen,
+                &mut s.studio_searching,
+                &mut s.studio_search_abort,
+            ),
+        }
+    }
+}
+
 impl WorkspaceWindow {
+    fn spawn_model_job<T: Send + 'static>(
+        &self,
+        generation: fn(&mut LocalUiState) -> &mut u64,
+        prepare: impl FnOnce(&mut LocalUiState),
+        work: impl FnOnce(&DesktopService) -> T + Send + 'static,
+        apply: impl FnOnce(&mut LocalUiState, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let ent = local_ui_entity(&self.window_id, cx);
+        let expected = ent.update(cx, |s, cx| {
+            let slot = generation(s);
+            *slot = slot.saturating_add(1);
+            let expected = *slot;
+            prepare(s);
+            cx.notify();
+            expected
+        });
+        let weak_ent = ent.downgrade();
+        let svc = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { work(&svc) })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if *generation(s) == expected {
+                    apply(s, result);
+                    cx.notify();
+                }
+            });
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     fn update_inference_policy_async(
         &self,
         mutate: impl FnOnce(&mut LocalInferencePolicy) + Send + 'static,
         success_notice: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
-        let svc = self.service.clone();
         let notice = success_notice.into();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, _| {
-            s.inference_policy_gen = s.inference_policy_gen.saturating_add(1);
-            s.inference_policy_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.update_local_inference_policy(mutate) })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.inference_policy_gen != captured_gen {
-                    return;
+        self.spawn_model_job(
+            |s| &mut s.inference_policy_gen,
+            |_| {},
+            move |svc| svc.update_local_inference_policy(mutate),
+            move |s, res| match res {
+                Ok(saved) => {
+                    apply_inference_policy_to_ui(s, &saved);
+                    s.inference_policy_loaded = true;
+                    s.status_notice = Some(notice);
                 }
-                match res {
-                    Ok(saved) => {
-                        apply_inference_policy_to_ui(s, &saved);
-                        s.inference_policy_loaded = true;
-                        s.status_notice = Some(notice);
-                    }
-                    Err(err) => {
-                        s.status_notice =
-                            Some(format!("Could not save local inference policy: {err}"));
-                    }
+                Err(err) => {
+                    s.status_notice = Some(format!("Could not save local inference policy: {err}"));
                 }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            cx,
+        );
+    }
+
+    fn run_kv_cache_job<T: Send + 'static>(
+        &self,
+        pending: &'static str,
+        work: impl FnOnce(&DesktopService) -> T + Send + 'static,
+        result: impl FnOnce(T, KvCacheRuntimeSnapshot) -> (KvCacheRuntimeSnapshot, String) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_model_job(
+            |s| &mut s.kv_cache_gen,
+            |s| {
+                s.kv_cache_busy = true;
+                s.status_notice = Some(pending.into());
+            },
+            move |svc| (work(svc), svc.kv_cache_snapshot()),
+            move |s, (outcome, snap)| {
+                s.kv_cache_busy = false;
+                let (snapshot, notice) = result(outcome, snap);
+                apply_kv_snapshot_to_ui(s, snapshot);
+                s.status_notice = Some(notice);
+            },
+            cx,
+        );
     }
 
     fn trigger_kv_cache_mode_toggle(&mut self, persist: bool, cx: &mut Context<Self>) {
@@ -4484,119 +4377,65 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.kv_cache_gen = s.kv_cache_gen.saturating_add(1);
-            s.kv_cache_busy = true;
-            s.status_notice = Some(
-                pick(
-                    persist,
-                    "Activating sealed encrypted KV cache key…",
-                    "Switching KV cache to ephemeral session key and shredding sealed key…",
-                )
-                .into(),
-            );
-            cx.notify();
-            s.kv_cache_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = svc.kv_cache_set_sealed_persist(persist);
-                    let snap = svc.kv_cache_snapshot();
-                    (res, snap)
-                })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.kv_cache_gen != captured_gen {
-                    return;
-                }
-                s.kv_cache_busy = false;
-                let (res, snap) = outcome;
-                let active = snap.active_mode;
+        self.run_kv_cache_job(
+            pick(
+                persist,
+                "Activating sealed encrypted KV cache key…",
+                "Switching KV cache to ephemeral session key and shredding sealed key…",
+            ),
+            move |svc| svc.kv_cache_set_sealed_persist(persist),
+            |res, snap| {
+                let active = snap.active_mode.label();
                 let key_gen = snap.session_key_generation;
-                apply_kv_snapshot_to_ui(s, snap);
-                s.status_notice = Some(match res {
+                let notice = match res {
                     Ok(_) => format!(
-                        "Encrypted KV cache active mode confirmed: {} (key gen {key_gen}).",
-                        active.label()
+                        "Encrypted KV cache active mode confirmed: {active} (key gen {key_gen})."
                     ),
                     Err(err) => format!(
-                        "KV cache mode update did not complete (active mode remains {}): {err}",
-                        active.label()
+                        "KV cache mode update did not complete (active mode remains {active}): {err}"
                     ),
-                });
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+                };
+                (snap, notice)
+            },
+            cx,
+        );
     }
 
     fn trigger_kv_cache_shred_async(&self, cx: &mut Context<Self>) {
         if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
         }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.kv_cache_gen = s.kv_cache_gen.saturating_add(1);
-            s.kv_cache_busy = true;
-            s.status_notice = Some("Shredding encrypted KV cache blobs off UI thread…".into());
-            cx.notify();
-            s.kv_cache_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = svc.kv_cache_shred_all();
-                    let snap = svc.kv_cache_snapshot();
-                    (res, snap)
-                })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.kv_cache_gen != captured_gen {
-                    return;
+        self.run_kv_cache_job(
+            "Shredding encrypted KV cache blobs off UI thread…",
+            DesktopService::kv_cache_shred_all,
+            |res, snap| match res {
+                Ok(shred) => {
+                    let key_gen = shred.snapshot.session_key_generation;
+                    let report = shred.report;
+                    let notice = if report.failed == 0 {
+                        format!(
+                            "Shredded encrypted KV cache ({}) and rotated session key \
+                             (gen {key_gen}; 0 entries remaining).",
+                            human_plural(report.removed, "disk blob", "disk blobs")
+                        )
+                    } else {
+                        format!(
+                            "KV cache shred incomplete: removed {}, failed {} ({} / {} \
+                             still on disk). Live key rotated to ephemeral (gen {key_gen}). \
+                             Error: {}",
+                            report.removed,
+                            report.failed,
+                            human_plural(report.remaining_entries, "entry", "entries"),
+                            format_bytes(report.remaining_bytes),
+                            report.first_error.as_deref().unwrap_or("I/O error"),
+                        )
+                    };
+                    (shred.snapshot, notice)
                 }
-                s.kv_cache_busy = false;
-                match outcome.0 {
-                    Ok(shred) => {
-                        let key_gen = shred.snapshot.session_key_generation;
-                        apply_kv_snapshot_to_ui(s, shred.snapshot);
-                        s.status_notice = Some(if shred.report.failed == 0 {
-                            format!(
-                                "Shredded encrypted KV cache ({}) and rotated session key \
-                                 (gen {key_gen}; 0 entries remaining).",
-                                human_plural(shred.report.removed, "disk blob", "disk blobs")
-                            )
-                        } else {
-                            format!(
-                                "KV cache shred incomplete: removed {}, failed {} ({} / {} \
-                                 still on disk). Live key rotated to ephemeral (gen {key_gen}). \
-                                 Error: {}",
-                                shred.report.removed,
-                                shred.report.failed,
-                                human_plural(shred.report.remaining_entries, "entry", "entries"),
-                                format_bytes(shred.report.remaining_bytes),
-                                shred.report.first_error.as_deref().unwrap_or("I/O error"),
-                            )
-                        });
-                    }
-                    Err(err) => {
-                        apply_kv_snapshot_to_ui(s, outcome.1);
-                        s.status_notice = Some(format!("KV cache shred failed: {err}"));
-                    }
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+                Err(err) => (snap, format!("KV cache shred failed: {err}")),
+            },
+            cx,
+        );
     }
 
     fn prompt_and_inspect_local_model(
@@ -4682,29 +4521,18 @@ impl WorkspaceWindow {
                 );
             });
         }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(ab) = s.studio_inspect_abort.take() {
-                ab.abort_now();
-            }
-            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
-            s.studio_inspecting = true;
-            s.studio_error = None;
-            s.studio_local_artifact = None;
-            cx.notify();
-            s.studio_inspect_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.studio_inspect_local_model(&path, is_mlx) })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_inspect_gen != captured_gen {
-                    return;
+        self.spawn_model_job(
+            |s| &mut s.studio_inspect_gen,
+            |s| {
+                if let Some(ab) = s.studio_inspect_abort.take() {
+                    ab.abort_now();
                 }
+                s.studio_inspecting = true;
+                s.studio_error = None;
+                s.studio_local_artifact = None;
+            },
+            move |svc| svc.studio_inspect_local_model(&path, is_mlx),
+            |s, res| {
                 s.studio_inspecting = false;
                 match res {
                     Ok(art) => {
@@ -4717,203 +4545,98 @@ impl WorkspaceWindow {
                         ));
                         s.studio_local_artifact = Some(art);
                     }
-                    Err(err) => {
-                        s.studio_error = Some(err);
-                    }
+                    Err(err) => s.studio_error = Some(err),
                 }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
-    fn trigger_studio_import_local_artifact(&mut self, art: ModelArtifact, cx: &mut Context<Self>) {
+    fn edit_studio_pins(&mut self, edit: StudioPinEdit, cx: &mut Context<Self>) {
+        let importing = matches!(edit, StudioPinEdit::Import(_));
         if self.session.read(cx).locked {
-            return self.set_local_status_notice(
-                "Unlock Cloak before importing a local model.".into(),
-                cx,
-            );
+            if importing {
+                self.set_local_status_notice(
+                    "Unlock Cloak before importing a local model.".into(),
+                    cx,
+                );
+            }
+            return;
         }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
-            s.studio_importing = true;
-            s.studio_error = None;
-            cx.notify();
-            s.studio_import_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let imported = svc.studio_import_local_artifact(&art)?;
-                    let all_imported = svc.studio_list_imported_models();
-                    let pinned = svc.studio_list_pinned_artifacts();
-                    Ok::<_, String>((imported, all_imported, pinned))
-                })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_import_gen != captured_gen {
-                    return;
+        self.spawn_model_job(
+            |s| &mut s.studio_import_gen,
+            |s| {
+                s.studio_importing = true;
+                if importing {
+                    s.studio_error = None;
                 }
-                s.studio_importing = false;
-                match res {
-                    Ok((entry, all_imported, pinned)) => {
-                        s.studio_imported_models = all_imported;
-                        s.studio_pinned_store = pinned;
-                        s.studio_error = None;
-                        s.status_notice = Some(format!(
+            },
+            move |svc| {
+                let notice = match edit {
+                    StudioPinEdit::Import(art) => {
+                        let entry = svc.studio_import_local_artifact(&art)?;
+                        format!(
                             "Imported & pinned '{}' ({}) to imported-local-models.json. Active \
                              Chat conversation was left untouched.",
                             entry.display_name, entry.model_id
-                        ));
+                        )
                     }
-                    Err(err) => {
-                        s.studio_error = Some(err);
+                    StudioPinEdit::Pin(art) => {
+                        let notice = format!(
+                            "Pinned Hugging Face metadata for '{}' (not yet installed on disk).",
+                            art.display_name
+                        );
+                        return Ok((notice, None, svc.studio_pin_remote_artifact(art)?));
                     }
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    }
-
-    fn trigger_studio_remove_imported(&self, model_id: String, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
-            return;
-        }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
-            s.studio_importing = true;
-            cx.notify();
-            s.studio_import_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let removed = svc.studio_remove_imported_model(&model_id)?;
-                    let all_imported = svc.studio_list_imported_models();
-                    let pinned = svc.studio_list_pinned_artifacts();
-                    Ok::<_, String>((removed, all_imported, pinned, model_id))
-                })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_import_gen != captured_gen {
-                    return;
-                }
-                s.studio_importing = false;
-                match res {
-                    Ok((removed, all_imported, pinned, mid)) => {
-                        s.studio_imported_models = all_imported;
-                        s.studio_pinned_store = pinned;
-                        s.status_notice = Some(if removed {
+                    StudioPinEdit::RemoveImported(id) => {
+                        if svc.studio_remove_imported_model(&id)? {
                             format!(
-                                "Removed imported pin '{mid}' from Cloak (original model files \
+                                "Removed imported pin '{id}' from Cloak (original model files \
                                  stay untouched on disk)."
                             )
                         } else {
-                            format!("Imported pin '{mid}' was already removed.")
-                        });
+                            format!("Imported pin '{id}' was already removed.")
+                        }
                     }
-                    Err(err) => s.studio_error = Some(err),
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    }
-
-    fn trigger_studio_pin_remote_artifact(&self, art: ModelArtifact, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
-            return;
-        }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let name = art.display_name.clone();
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
-            s.studio_importing = true;
-            cx.notify();
-            s.studio_import_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { svc.studio_pin_remote_artifact(art) })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_import_gen != captured_gen {
-                    return;
-                }
+                    StudioPinEdit::RemovePinned(id) => {
+                        svc.studio_remove_pinned_artifact(&id)?;
+                        "Removed pinned model metadata.".into()
+                    }
+                };
+                let imported = svc.studio_list_imported_models();
+                Ok::<_, String>((notice, Some(imported), svc.studio_list_pinned_artifacts()))
+            },
+            move |s, res| {
                 s.studio_importing = false;
                 match res {
-                    Ok(pinned) => {
+                    Ok((notice, imported, pinned)) => {
+                        if let Some(models) = imported {
+                            s.studio_imported_models = models;
+                        }
                         s.studio_pinned_store = pinned;
-                        s.status_notice = Some(format!(
-                            "Pinned Hugging Face metadata for '{name}' (not yet installed on disk)."
-                        ));
+                        if importing {
+                            s.studio_error = None;
+                        }
+                        s.status_notice = Some(notice);
                     }
                     Err(err) => s.studio_error = Some(err),
                 }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
-    fn trigger_studio_remove_pinned_artifact(&self, artifact_id: String, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
-            return;
+    fn studio_hf_allowed(&self, cx: &mut Context<Self>) -> bool {
+        let sess = self.session.read(cx);
+        if sess.locked {
+            return false;
         }
-        let svc = self.service.clone();
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
-            s.studio_importing = true;
-            cx.notify();
-            s.studio_import_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let _ = svc.studio_remove_pinned_artifact(&artifact_id)?;
-                    Ok::<_, String>((
-                        svc.studio_list_imported_models(),
-                        svc.studio_list_pinned_artifacts(),
-                    ))
-                })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_import_gen != captured_gen {
-                    return;
-                }
-                s.studio_importing = false;
-                match res {
-                    Ok((imported, pinned)) => {
-                        s.studio_imported_models = imported;
-                        s.studio_pinned_store = pinned;
-                        s.status_notice = Some("Removed pinned model metadata.".into());
-                    }
-                    Err(err) => s.studio_error = Some(err),
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
+            let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
+            self.update_local_ui(cx, |s| s.studio_error = Some(msg));
+            return false;
+        }
+        true
     }
 
     fn build_hf_inspect_config(&self, cx: &App) -> HfInspectConfig {
@@ -4931,6 +4654,57 @@ impl WorkspaceWindow {
         }
     }
 
+    fn run_hf_lookup<T: Send + 'static>(
+        &self,
+        lookup: HfLookup,
+        work: impl Future<Output = Result<T, StudioError>> + Send + 'static,
+        apply: impl FnOnce(&mut LocalUiState, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.service.runtime_bridge().spawn(work);
+        let abort = job.abort_handle();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let expected = ent.update(cx, |s, cx| {
+            s.studio_error = None;
+            let (generation, busy, slot) = lookup.slots(s);
+            if let Some(prev) = slot.replace(StudioTaskAbort::new(move || abort.abort())) {
+                prev.abort_now();
+            }
+            *generation = generation.saturating_add(1);
+            *busy = true;
+            cx.notify();
+            *generation
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak, cx| {
+            let outcome = job.await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                let (generation, busy, slot) = lookup.slots(s);
+                if *generation != expected {
+                    return;
+                }
+                if let Some(ab) = slot.take() {
+                    ab.disarm();
+                }
+                *busy = false;
+                s.studio_error = match outcome {
+                    Ok(Ok(value)) => {
+                        apply(s, value);
+                        None
+                    }
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(_) => Some(match lookup {
+                        HfLookup::Inspect => "Hugging Face inspection was interrupted.".into(),
+                        HfLookup::Search => "Hugging Face search was interrupted.".into(),
+                    }),
+                };
+                cx.notify();
+            });
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     fn trigger_studio_hf_inspect(
         &self,
         repo_raw: String,
@@ -4938,13 +4712,8 @@ impl WorkspaceWindow {
         is_mlx: bool,
         cx: &mut Context<Self>,
     ) {
-        let sess = self.session.read(cx).clone();
-        if sess.locked {
+        if !self.studio_hf_allowed(cx) {
             return;
-        }
-        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
-            let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
-            return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
         }
         let repo_id = match normalize_hf_repo_id(&repo_raw) {
             Ok(id) => id,
@@ -4953,78 +4722,41 @@ impl WorkspaceWindow {
             }
         };
         let cfg = self.build_hf_inspect_config(cx);
-        let preferred_for_bg = preferred_file.clone();
-        let (rx, abort) =
-            bridge_tokio_oneshot_abortable(self.service.runtime_bridge(), async move {
-                if is_mlx {
-                    inspect_hf_mlx_repo(&repo_id, &cfg)
-                        .await
-                        .map(|m| (None, Some(m)))
-                        .map_err(|e| e.to_string())
-                } else {
-                    inspect_hf_gguf_repo(&repo_id, preferred_for_bg.as_deref(), &cfg)
-                        .await
-                        .map(|g| (Some(g), None))
-                        .map_err(|e| e.to_string())
-                }
-            });
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(prev) = s.studio_inspect_abort.take() {
-                prev.abort_now();
-            }
-            s.studio_inspect_abort = Some(abort);
-            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
-            s.studio_inspecting = true;
-            s.studio_error = None;
+        local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
             s.studio_hf_selected_candidate = preferred_file.clone();
             if is_mlx {
                 s.studio_hf_gguf = None;
             } else {
                 s.studio_hf_mlx = None;
             }
-            cx.notify();
-            s.studio_inspect_gen
         });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let outcome = recv_tokio_oneshot(rx, cx.background_executor())
-                .await
-                .unwrap_or_else(|| Err("Hugging Face inspection was interrupted.".into()));
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_inspect_gen != captured_gen {
-                    return;
+        self.run_hf_lookup(
+            HfLookup::Inspect,
+            async move {
+                if is_mlx {
+                    inspect_hf_mlx_repo(&repo_id, &cfg)
+                        .await
+                        .map(|m| (None, Some(m)))
+                } else {
+                    inspect_hf_gguf_repo(&repo_id, preferred_file.as_deref(), &cfg)
+                        .await
+                        .map(|g| (Some(g), None))
                 }
-                if let Some(ab) = s.studio_inspect_abort.take() {
-                    ab.disarm();
+            },
+            |s, (gguf, mlx)| {
+                if let Some(ref g) = gguf {
+                    s.studio_hf_selected_candidate = g.selected_candidate_id.clone();
                 }
-                s.studio_inspecting = false;
-                match outcome {
-                    Ok((gguf, mlx)) => {
-                        if let Some(ref g) = gguf {
-                            s.studio_hf_selected_candidate = g.selected_candidate_id.clone();
-                        }
-                        s.studio_hf_gguf = gguf;
-                        s.studio_hf_mlx = mlx;
-                        s.studio_error = None;
-                    }
-                    Err(err) => s.studio_error = Some(err),
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+                s.studio_hf_gguf = gguf;
+                s.studio_hf_mlx = mlx;
+            },
+            cx,
+        );
     }
 
     fn trigger_studio_hf_search(&self, query: String, is_mlx: bool, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx).clone();
-        if sess.locked {
+        if !self.studio_hf_allowed(cx) {
             return;
-        }
-        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
-            let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
-            return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
         }
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
@@ -5033,55 +4765,18 @@ impl WorkspaceWindow {
             });
         }
         let cfg = self.build_hf_inspect_config(cx);
-        let (rx, abort) =
-            bridge_tokio_oneshot_abortable(self.service.runtime_bridge(), async move {
+        self.run_hf_lookup(
+            HfLookup::Search,
+            async move {
                 if is_mlx {
-                    search_hf_mlx_repos(&trimmed, 8, &cfg)
-                        .await
-                        .map_err(|e| e.to_string())
+                    search_hf_mlx_repos(&trimmed, 8, &cfg).await
                 } else {
-                    search_hf_gguf_repos(&trimmed, 8, &cfg)
-                        .await
-                        .map_err(|e| e.to_string())
+                    search_hf_gguf_repos(&trimmed, 8, &cfg).await
                 }
-            });
-        let ent = local_ui_entity(&self.window_id, cx);
-        let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(prev) = s.studio_search_abort.take() {
-                prev.abort_now();
-            }
-            s.studio_search_abort = Some(abort);
-            s.studio_search_gen = s.studio_search_gen.saturating_add(1);
-            s.studio_searching = true;
-            s.studio_error = None;
-            cx.notify();
-            s.studio_search_gen
-        });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let outcome = recv_tokio_oneshot(rx, cx.background_executor())
-                .await
-                .unwrap_or_else(|| Err("Hugging Face search was interrupted.".into()));
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.studio_search_gen != captured_gen {
-                    return;
-                }
-                if let Some(ab) = s.studio_search_abort.take() {
-                    ab.disarm();
-                }
-                s.studio_searching = false;
-                match outcome {
-                    Ok(resp) => {
-                        s.studio_hf_search = Some(resp);
-                        s.studio_error = None;
-                    }
-                    Err(err) => s.studio_error = Some(err),
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            |s, resp| s.studio_hf_search = Some(resp),
+            cx,
+        );
     }
 
     fn set_studio_format_mlx(&self, is_mlx: bool, cx: &mut Context<Self>) {
@@ -5090,16 +4785,14 @@ impl WorkspaceWindow {
                 return;
             }
             s.studio_format_mlx = is_mlx;
-            if let Some(ab) = s.studio_inspect_abort.take() {
-                ab.abort_now();
+            for lookup in [HfLookup::Inspect, HfLookup::Search] {
+                let (generation, busy, slot) = lookup.slots(s);
+                if let Some(ab) = slot.take() {
+                    ab.abort_now();
+                }
+                *generation = generation.saturating_add(1);
+                *busy = false;
             }
-            if let Some(ab) = s.studio_search_abort.take() {
-                ab.abort_now();
-            }
-            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
-            s.studio_search_gen = s.studio_search_gen.saturating_add(1);
-            s.studio_inspecting = false;
-            s.studio_searching = false;
             s.studio_local_artifact = None;
             s.studio_hf_gguf = None;
             s.studio_hf_mlx = None;
@@ -5288,7 +4981,20 @@ impl WorkspaceWindow {
                 ))
             })
             .when_some(hf_mlx, |el, insp| {
-                el.child(self.render_hf_mlx_inspection_card(insp, importing || locked, cx))
+                el.child(
+                    Self::hf_inspection_card(
+                        true,
+                        (insp.repo_id, insp.commit_sha, insp.privacy_notice),
+                        insp.compatibility,
+                        insp.gated_notice,
+                        insp.artifact.as_ref(),
+                        importing || locked,
+                        cx,
+                    )
+                    .when_some(insp.artifact, |card, art| {
+                        card.child(render_artifact_summary_lines(&art, cx))
+                    }),
+                )
             })
             .when(!imported_models.is_empty(), |el| {
                 el.child(self.render_persisted_imported_models_card(
@@ -5343,7 +5049,7 @@ impl WorkspaceWindow {
                         Btn::Primary,
                         importing || !can_import,
                         move |t, cx| {
-                            t.trigger_studio_import_local_artifact(art_for_import.clone(), cx)
+                            t.edit_studio_pins(StudioPinEdit::Import(art_for_import.clone()), cx)
                         },
                         cx,
                     ),
@@ -5418,12 +5124,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let current_id = selected_cand
-            .map(str::to_owned)
-            .or_else(|| insp.selected_candidate_id.clone())
-            .or_else(|| insp.candidates.first().map(|c| c.id.clone()));
-        let repo_for_var = insp.repo_id.clone();
-        let reason = verdict_reason_text(&insp.compatibility).map(str::to_owned);
-        let commit_short: String = insp.commit_sha.chars().take(12).collect();
+            .or(insp.selected_candidate_id.as_deref())
+            .or_else(|| insp.candidates.first().map(|c| c.id.as_str()));
         let range_note = insp.inspect_stats.map(|st| {
             format!(
                 "Bounded HTTP Range: {} · {} fetched",
@@ -5431,142 +5133,107 @@ impl WorkspaceWindow {
                 format_bytes(st.bytes_fetched)
             )
         });
-        let pin_btn = insp.selected_artifact.clone().map(|art| {
-            let can_pin = insp.compatibility.is_installable();
-            v_btn(
-                "studio-hf-pin-meta-btn",
-                pick(importing, "Pinning…", "Pin HF Metadata"),
-                Btn::Primary,
-                importing || !can_pin,
-                move |t, cx| t.trigger_studio_pin_remote_artifact(art.clone(), cx),
-                cx,
-            )
-        });
-        section_card(
-            "studio-hf-gguf-card",
-            format!("HF GGUF Inspection · {}", insp.repo_id),
-            Some(format!("Commit {} · {}", commit_short, insp.privacy_notice).into()),
+        let card = Self::hf_inspection_card(
+            false,
+            (insp.repo_id.clone(), insp.commit_sha, insp.privacy_notice),
+            insp.compatibility,
+            insp.gated_notice,
+            insp.selected_artifact.as_ref(),
+            importing,
             cx,
-        )
-        .child(
-            wrap_bar()
-                .justify_between()
-                .child(local_boundary_pill(
-                    insp.compatibility.label(),
-                    verdict_badge_tone(&insp.compatibility),
-                    cx,
-                ))
-                .child(
-                    row_wrap()
-                        .when_some(pin_btn, |bar, b| bar.child(b))
-                        .child(v_ghost(
-                            "studio-hf-gguf-dismiss",
-                            "Dismiss",
-                            |t, cx| t.update_local_ui(cx, |s| s.studio_hf_gguf = None),
+        );
+        card.when_some(range_note, |el, n| el.child(quiet_value(n, cx)))
+            .when(insp.candidates.len() > 1, |el| {
+                let buttons = insp
+                    .candidates
+                    .iter()
+                    .take(10)
+                    .enumerate()
+                    .map(|(ix, cand)| {
+                        let selected = current_id == Some(cand.id.as_str());
+                        let repo = insp.repo_id.clone();
+                        let cid = cand.id.clone();
+                        let size = cand
+                            .total_bytes_known
+                            .map(|b| format!(" · {}", format_bytes(b)))
+                            .unwrap_or_default();
+                        v_btn(
+                            format!("studio-hf-cand-{ix}"),
+                            format!("{}{size}", cand.quant_label),
+                            if selected { Btn::Primary } else { Btn::Ghost },
+                            inspecting,
+                            move |t, cx| {
+                                t.trigger_studio_hf_inspect(
+                                    repo.clone(),
+                                    Some(cid.clone()),
+                                    false,
+                                    cx,
+                                )
+                            },
                             cx,
-                        )),
-                ),
-        )
-        .when_some(insp.gated_notice, |el, n| {
-            el.child(banner(
-                NoticeTone::SecurityOrange,
-                "Gated Repository",
-                n,
-                cx,
-            ))
-        })
-        .when_some(reason, |el, r| el.child(quiet_value(r, cx)))
-        .when_some(range_note, |el, n| el.child(quiet_value(n, cx)))
-        .when(insp.candidates.len() > 1, |el| {
-            el.child(quiet_value("Choose GGUF variant to inspect:", cx))
-                .child(
-                    wrap_bar()
-                        .gap_1()
-                        .children(
-                            insp.candidates
-                                .iter()
-                                .take(10)
-                                .enumerate()
-                                .map(|(ix, cand)| {
-                                    let is_sel = current_id.as_deref() == Some(cand.id.as_str());
-                                    let repo_c = repo_for_var.clone();
-                                    let cid = cand.id.clone();
-                                    let sz = cand
-                                        .total_bytes_known
-                                        .map(|b| format!(" · {}", format_bytes(b)))
-                                        .unwrap_or_default();
-                                    let lbl = format!("{}{sz}", cand.quant_label);
-                                    btn(
-                                        format!("studio-hf-cand-{ix}"),
-                                        lbl,
-                                        if is_sel { Btn::Primary } else { Btn::Ghost },
-                                        inspecting,
-                                        ws_cb(
-                                            move |t, cx| {
-                                                t.trigger_studio_hf_inspect(
-                                                    repo_c.clone(),
-                                                    Some(cid.clone()),
-                                                    false,
-                                                    cx,
-                                                )
-                                            },
-                                            cx,
-                                        ),
-                                    )
-                                }),
-                        ),
-                )
-        })
-        .when_some(insp.selected_artifact, |el, art| {
-            el.child(render_artifact_summary_lines(&art, cx))
-        })
+                        )
+                    });
+                let choices = wrap_bar().gap_1().children(buttons);
+                el.child(quiet_value("Choose GGUF variant to inspect:", cx))
+                    .child(choices)
+            })
+            .when_some(insp.selected_artifact, |el, art| {
+                el.child(render_artifact_summary_lines(&art, cx))
+            })
     }
 
-    fn render_hf_mlx_inspection_card(
-        &self,
-        insp: HfMlxInspection,
+    fn hf_inspection_card(
+        mlx: bool,
+        (repo, commit, privacy): (String, String, String),
+        verdict: CompatibilityVerdict,
+        gated: Option<String>,
+        artifact: Option<&ModelArtifact>,
         importing: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let reason = verdict_reason_text(&insp.compatibility).map(str::to_owned);
-        let commit_short: String = insp.commit_sha.chars().take(12).collect();
-        let pin_btn = insp.artifact.clone().map(|art| {
-            let can_pin = insp.compatibility.is_installable();
+        let format = pick(mlx, "MLX", "GGUF");
+        let prefix = pick(mlx, "studio-hf-mlx", "studio-hf-gguf");
+        let pin = artifact.cloned().map(|art| {
             v_btn(
-                "studio-hf-mlx-pin-btn",
+                pick(mlx, "studio-hf-mlx-pin-btn", "studio-hf-pin-meta-btn"),
                 pick(importing, "Pinning…", "Pin HF Metadata"),
                 Btn::Primary,
-                importing || !can_pin,
-                move |t, cx| t.trigger_studio_pin_remote_artifact(art.clone(), cx),
+                importing || !verdict.is_installable(),
+                move |t, cx| t.edit_studio_pins(StudioPinEdit::Pin(art.clone()), cx),
                 cx,
             )
         });
+        let dismiss = v_ghost(
+            format!("{prefix}-dismiss"),
+            "Dismiss",
+            move |t, cx| {
+                t.update_local_ui(cx, |s| {
+                    if mlx {
+                        s.studio_hf_mlx = None;
+                    } else {
+                        s.studio_hf_gguf = None;
+                    }
+                })
+            },
+            cx,
+        );
         section_card(
-            "studio-hf-mlx-card",
-            format!("HF MLX Inspection · {}", insp.repo_id),
-            Some(format!("Commit {} · {}", commit_short, insp.privacy_notice).into()),
+            format!("{prefix}-card"),
+            format!("HF {format} Inspection · {repo}"),
+            Some(format!("Commit {commit:.12} · {privacy}").into()),
             cx,
         )
         .child(
             wrap_bar()
                 .justify_between()
                 .child(local_boundary_pill(
-                    insp.compatibility.label(),
-                    verdict_badge_tone(&insp.compatibility),
+                    verdict.label(),
+                    verdict_badge_tone(&verdict),
                     cx,
                 ))
-                .child(
-                    row_wrap()
-                        .when_some(pin_btn, |bar, b| bar.child(b))
-                        .child(v_ghost(
-                            "studio-hf-mlx-dismiss",
-                            "Dismiss",
-                            |t, cx| t.update_local_ui(cx, |s| s.studio_hf_mlx = None),
-                            cx,
-                        )),
-                ),
+                .child(row_wrap().children(pin).child(dismiss)),
         )
-        .when_some(insp.gated_notice, |el, n| {
+        .when_some(gated, |el, n| {
             el.child(banner(
                 NoticeTone::SecurityOrange,
                 "Gated Repository",
@@ -5574,9 +5241,8 @@ impl WorkspaceWindow {
                 cx,
             ))
         })
-        .when_some(reason, |el, r| el.child(quiet_value(r, cx)))
-        .when_some(insp.artifact, |el, art| {
-            el.child(render_artifact_summary_lines(&art, cx))
+        .when_some(verdict_reason_text(&verdict), |el, r| {
+            el.child(quiet_value(r.to_owned(), cx))
         })
     }
 
@@ -5615,7 +5281,9 @@ impl WorkspaceWindow {
                         "Remove Pin",
                         Btn::Danger,
                         importing,
-                        move |t, cx| t.trigger_studio_remove_imported(mid.clone(), cx),
+                        move |t, cx| {
+                            t.edit_studio_pins(StudioPinEdit::RemoveImported(mid.clone()), cx)
+                        },
                         cx,
                     ),
                     cx,
@@ -5650,7 +5318,7 @@ impl WorkspaceWindow {
                     "Remove",
                     Btn::Ghost,
                     importing,
-                    move |t, cx| t.trigger_studio_remove_pinned_artifact(aid.clone(), cx),
+                    move |t, cx| t.edit_studio_pins(StudioPinEdit::RemovePinned(aid.clone()), cx),
                     cx,
                 ),
                 cx,

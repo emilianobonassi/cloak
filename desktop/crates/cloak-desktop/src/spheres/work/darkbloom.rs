@@ -5,7 +5,7 @@
 use super::pick;
 use super::schema::{WorkItemRow, WorkTabId};
 use super::state::{Cx, WorkWorkbenchView};
-use crate::state::{AppSession, CloakSphere};
+use crate::state::{AbortSlot, AppSession, CloakSphere};
 use cloak_core::app_platform::{DomainMcpCallContext, read_bounded_json};
 use cloak_core::darkbloom_mcp::dispatch_darkbloom_mcp_tool;
 use cloak_core::darkbloom_mcp::{
@@ -383,18 +383,17 @@ impl Default for DarkbloomUiSettings {
         }
     }
 }
+fn ordered_days(days: &[String]) -> Vec<String> {
+    DAYS.iter()
+        .filter(|&&id| days.iter().any(|d| d.eq_ignore_ascii_case(id)))
+        .map(|&id| id.to_owned())
+        .collect()
+}
+
 impl DarkbloomUiSettings {
     pub fn sanitized(mut self, max_cap_gb: u16) -> Self {
         let cap = max_cap_gb.clamp(4, 512);
-        let ds: Vec<String> = DAYS
-            .iter()
-            .filter(|&&id| {
-                self.schedule_days
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(id))
-            })
-            .map(|&id| id.into())
-            .collect();
+        let ds = ordered_days(&self.schedule_days);
         self.schedule_days = if ds.is_empty() {
             Self::default().schedule_days
         } else {
@@ -501,41 +500,21 @@ impl DarkbloomUiSettings {
     ) -> Result<Self, String> {
         let p = dir.join(SETTINGS_FILE);
         reject_symlink_path(&p).map_err(|e| format!("Unsafe settings path: {e}"))?;
-        let raw_disk = read_bounded_json::<Value>(&p, 64 * 1024)
-            .ok()
-            .flatten()
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let object = |value| match value {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        let raw_disk = object(read_bounded_json::<Value>(&p, 64 * 1024).ok().flatten());
         let mut disk_settings = serde_json::from_value::<Self>(Value::Object(raw_disk.clone()))
             .unwrap_or_default()
             .sanitized(512);
         if let Some(ds) = daemon_base {
             ds.apply_to(&mut disk_settings, 512);
         }
-        let base_map = serde_json::to_value(base)
-            .ok()
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let draft_map = serde_json::to_value(draft)
-            .ok()
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let mut merged_map: Map<String, Value> = serde_json::to_value(&disk_settings)
-            .ok()
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let settings_map = |settings: &Self| object(serde_json::to_value(settings).ok());
+        let base_map = settings_map(base);
+        let draft_map = settings_map(draft);
+        let mut merged_map = settings_map(&disk_settings);
         for (k, v) in draft_map {
             if base_map.get(&k) != Some(&v) {
                 merged_map.insert(k, v);
@@ -545,11 +524,7 @@ impl DarkbloomUiSettings {
             .unwrap_or_else(|_| draft.clone())
             .sanitized(max_cap_gb);
         let mut out_map = raw_disk;
-        if let Ok(Value::Object(san_map)) = serde_json::to_value(&merged) {
-            for (k, v) in san_map {
-                out_map.insert(k, v);
-            }
-        }
+        out_map.extend(settings_map(&merged));
         let b = serde_json::to_vec_pretty(&Value::Object(out_map))
             .map_err(|e| format!("Serialize error: {e}"))?;
         write_owner_only_atomically(&p, &b).map_err(|e| format!("Save failed: {e}"))?;
@@ -581,35 +556,20 @@ pub(crate) struct DarkbloomDaemonSettings {
 }
 impl DarkbloomDaemonSettings {
     fn apply_to(&self, dst: &mut DarkbloomUiSettings, max_cap_gb: u16) {
-        if let Some(m) = self.idle_minutes {
-            if m == 0 {
-                dst.idle_unload_enabled = false;
-                dst.idle_unload_minutes = 0;
-            } else {
-                dst.idle_unload_enabled = true;
-                dst.idle_unload_minutes = m.clamp(15, 240);
-            }
+        if let Some(minutes) = self.idle_minutes {
+            dst.idle_unload_enabled = minutes != 0;
+            dst.idle_unload_minutes = minutes;
         }
-        if let Some(v) = self.auto_update {
-            dst.auto_update = v;
-        }
-        if let Some(v) = self.startup_preload {
-            dst.startup_preload = v;
-        }
-        if let Some(v) = self.schedule_enabled {
-            dst.schedule_enabled = v;
-        }
+        dst.auto_update = self.auto_update.unwrap_or(dst.auto_update);
+        dst.startup_preload = self.startup_preload.unwrap_or(dst.startup_preload);
+        dst.schedule_enabled = self.schedule_enabled.unwrap_or(dst.schedule_enabled);
         if let Some(days) = &self.schedule_days
             && !days.is_empty()
         {
             dst.schedule_days = days.clone();
         }
-        if let Some(h) = self.schedule_start_hour {
-            dst.schedule_start_hour = h % 24;
-        }
-        if let Some(h) = self.schedule_end_hour {
-            dst.schedule_end_hour = h % 24;
-        }
+        dst.schedule_start_hour = self.schedule_start_hour.unwrap_or(dst.schedule_start_hour);
+        dst.schedule_end_hour = self.schedule_end_hour.unwrap_or(dst.schedule_end_hour);
         *dst = dst.clone().sanitized(max_cap_gb);
     }
 }
@@ -743,26 +703,19 @@ pub(crate) struct DarkbloomTelemetry {
 pub(crate) struct PendingSlot {
     pub gen_id: u64,
     pub busy: bool,
-    pub cancel: Option<Arc<AtomicBool>>,
-    pub abort: Option<Box<dyn FnOnce() + Send>>,
-    pub task: Option<Task<()>>,
+    abort: AbortSlot,
+    task: Option<Task<()>>,
 }
 impl PendingSlot {
     pub fn cancel(&mut self) -> u64 {
-        if let Some(f) = self.cancel.take() {
-            f.store(true, Ordering::Release);
-        }
-        if let Some(a) = self.abort.take() {
-            a();
-        }
+        self.abort.abort_now();
         self.finish();
         self.gen_id = self.gen_id.saturating_add(1);
         self.gen_id
     }
     pub fn finish(&mut self) {
         self.busy = false;
-        self.cancel = None;
-        self.abort = None;
+        self.abort.disarm();
         self.task = None;
     }
 }
@@ -956,7 +909,6 @@ impl DarkbloomState {
             err,
             timestamp: ts,
         } = res;
-        self.probe.finish();
         self.auto_refresh_done = true;
         self.has_completed_probe = true;
         self.last_updated_label = Some(ts);
@@ -976,76 +928,51 @@ impl DarkbloomState {
             .pin_budget_gb
             .or_else(|| tel.status.as_ref().and_then(st_pin));
         self.telemetry = tel;
-        let cap = self.detected_ram_cap_gb().unwrap_or(512);
-        match daemon_settings {
-            Some(ds) => {
-                if let Some((pending_rev, since)) = self.pending_settings_sync_from_rev.clone() {
-                    if ds.revision == pending_rev {
-                        if since.elapsed() < Duration::from_secs(15) {
-                            self.daemon_settings = Some(ds);
-                            return;
-                        }
-                        self.pending_settings_sync_from_rev = None;
-                    } else {
-                        self.pending_settings_sync_from_rev = None;
-                        let mut landed = self.applied_settings.clone();
-                        ds.apply_to(&mut landed, cap);
-                        if landed.native_daemon_fields_eq(&self.applied_settings) {
-                            self.synced_settings_revision = Some(ds.revision.clone());
-                            self.daemon_settings = Some(ds);
-                            self.settings_apply_conflict = None;
-                            return;
-                        }
-                    }
-                }
-                if !self.has_unsaved_changes() {
-                    ds.apply_to(&mut self.applied_settings, cap);
-                    ds.apply_to(&mut self.settings, cap);
-                    self.synced_settings_revision = Some(ds.revision.clone());
-                    self.daemon_settings = Some(ds);
-                    self.settings_apply_conflict = None;
-                } else {
-                    match self.synced_settings_revision.as_deref() {
-                        Some(prev) if prev != ds.revision => {
-                            let msg = format!(
-                                "Darkbloom settings changed outside Cloak (synced {}, live {}). \
-                                 Reload daemon settings before saving.",
-                                end_truncate(prev, 20),
-                                end_truncate(&ds.revision, 20),
-                            );
-                            self.daemon_settings = Some(ds);
-                            self.settings_apply_conflict = Some(msg);
-                        }
-                        Some(_) => {
-                            self.daemon_settings = Some(ds);
-                            self.settings_apply_conflict = None;
-                        }
-                        None => {
-                            let mut from_daemon = self.applied_settings.clone();
-                            ds.apply_to(&mut from_daemon, cap);
-                            if from_daemon.native_daemon_fields_eq(&self.applied_settings) {
-                                self.synced_settings_revision = Some(ds.revision.clone());
-                                self.daemon_settings = Some(ds);
-                                self.settings_apply_conflict = None;
-                            } else {
-                                let msg = format!(
-                                    "Live Darkbloom daemon settings (rev {}) differ from your \
-                                     local draft baseline. Reload daemon settings before saving.",
-                                    end_truncate(&ds.revision, 20),
-                                );
-                                self.daemon_settings = Some(ds);
-                                self.settings_apply_conflict = Some(msg);
-                            }
-                        }
-                    }
-                }
+        self.daemon_settings = daemon_settings;
+        let Some(ds) = &self.daemon_settings else {
+            self.synced_settings_revision = None;
+            self.pending_settings_sync_from_rev = None;
+            self.settings_apply_conflict = None;
+            return;
+        };
+        if let Some((revision, since)) = &self.pending_settings_sync_from_rev
+            && ds.revision == *revision
+            && since.elapsed() < Duration::from_secs(15)
+        {
+            return;
+        }
+        let advanced = self
+            .pending_settings_sync_from_rev
+            .take()
+            .is_some_and(|(revision, _)| ds.revision != revision);
+        let mut from_daemon = self.applied_settings.clone();
+        ds.apply_to(&mut from_daemon, self.detected_ram_cap_gb().unwrap_or(512));
+        let matches_base = from_daemon.native_daemon_fields_eq(&self.applied_settings);
+        self.settings_apply_conflict = if advanced && matches_base {
+            // Our save landed. Keep any edits made while waiting for the new revision.
+            None
+        } else if !self.has_unsaved_changes() {
+            self.settings = from_daemon.clone();
+            self.applied_settings = from_daemon;
+            None
+        } else {
+            match self.synced_settings_revision.as_deref() {
+                Some(prev) if prev != ds.revision => Some(format!(
+                    "Darkbloom settings changed outside Cloak (synced {}, live {}). \
+                     Reload daemon settings before saving.",
+                    end_truncate(prev, 20),
+                    end_truncate(&ds.revision, 20),
+                )),
+                None if !matches_base => Some(format!(
+                    "Live Darkbloom daemon settings (rev {}) differ from your \
+                     local draft baseline. Reload daemon settings before saving.",
+                    end_truncate(&ds.revision, 20),
+                )),
+                _ => None,
             }
-            None => {
-                self.daemon_settings = None;
-                self.synced_settings_revision = None;
-                self.pending_settings_sync_from_rev = None;
-                self.settings_apply_conflict = None;
-            }
+        };
+        if self.settings_apply_conflict.is_none() {
+            self.synced_settings_revision = Some(ds.revision.clone());
         }
     }
     pub fn empty_copy(
@@ -1137,6 +1064,17 @@ fn st_pair(v: &Value) -> Option<String> {
     let s = js(p, "state").unwrap_or_else(|| "paired".into());
     let role = pick(jb(p, "leads"), "Lead Mac", "Worker Mac");
     Some(format!("{m} · {s} ({role})"))
+}
+fn active_model_names(models: &[Value], empty: &str) -> String {
+    let names: Vec<_> = models
+        .iter()
+        .filter_map(|m| vs(m, &["displayName", "id"]))
+        .collect();
+    if names.is_empty() {
+        empty.to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 fn st_strs(v: &Value, k: &str) -> Vec<String> {
     arr(v, k)
@@ -1377,15 +1315,7 @@ pub(crate) fn evaluate_darkbloom_lease(
             && jb(d, "linked")
             && ps.as_deref() != Some("untrusted")
             && e_src;
-        let ns: Vec<String> = am
-            .iter()
-            .filter_map(|m| vs(m, &["displayName", "id"]))
-            .collect();
-        let mt = if ns.is_empty() {
-            "on-demand weights".into()
-        } else {
-            ns.join(", ")
-        };
+        let mt = active_model_names(am, "on-demand weights");
         let ram = match (jf(obj(d, "memory"), "activeGb"), pin) {
             (Some(a), Some(p)) => format!(" · {a:.1} / {p:.1} GB RAM"),
             (Some(a), None) => format!(" · {a:.1} GB RAM active"),
@@ -1414,30 +1344,24 @@ fn parse_models(v: &Value, ap: &Value, net_ok: bool) -> (Vec<DarkbloomModelEntry
         st_strs(ap, "selected"),
         st_strs(ap, "pinned"),
     );
-    let hc = js(v, "chip");
-    let cmap: Vec<(String, u64)> = if net_ok && let Some(host) = hc.as_deref() {
-        arr(obj(v, "networkEarnings"), "models")
-            .iter()
-            .filter_map(|m| {
-                let id = js(m, "id")?;
-                let hit = arr(m, "byChip")
-                    .iter()
-                    .find(|c| js(c, "chip").is_some_and(|n| n.eq_ignore_ascii_case(host)))?;
-                Some((id, ju(hit, "medianMicroUsdPerMachineDay")?))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut medians = std::collections::BTreeMap::new();
+    if net_ok && let Some(host) = js(v, "chip") {
+        for model in arr(obj(v, "networkEarnings"), "models") {
+            let chip = arr(model, "byChip")
+                .iter()
+                .find(|c| js(c, "chip").is_some_and(|name| name.eq_ignore_ascii_case(&host)));
+            if let Some(id) = js(model, "id")
+                && let Some(median) = chip.and_then(|c| ju(c, "medianMicroUsdPerMachineDay"))
+            {
+                medians.entry(id.to_ascii_lowercase()).or_insert(median);
+            }
+        }
+    }
     let ms = arr(v, "models")
         .iter()
         .filter_map(|r| {
             let id = js(r, "id")?;
-            let med = cmap
-                .iter()
-                .find(|(mid, _)| mid.eq_ignore_ascii_case(&id))
-                .map(|(_, u)| *u);
-            let b_def = |k| jget(r, k).and_then(Value::as_bool).unwrap_or(true);
+            let med = medians.get(&id.to_ascii_lowercase()).copied();
             Some(DarkbloomModelEntry {
                 display_name: vs(r, &["displayName", "name"]).unwrap_or_else(|| id.clone()),
                 size_gb: jf(r, "sizeGb"),
@@ -1447,10 +1371,10 @@ fn parse_models(v: &Value, ap: &Value, net_ok: bool) -> (Vec<DarkbloomModelEntry
                 downloaded: jb(r, "downloaded"),
                 serving: jb(r, "serving"),
                 loaded: jb(r, "loaded"),
-                eligible: b_def("eligible"),
-                network: b_def("network"),
-                in_autopilot_pool: ap_on && sel.iter().any(|s| s == &id),
-                pinned: ap_on && pins.iter().any(|s| s == &id),
+                eligible: vb(r, &["eligible"]).unwrap_or(true),
+                network: vb(r, &["network"]).unwrap_or(true),
+                in_autopilot_pool: ap_on && sel.contains(&id),
+                pinned: ap_on && pins.contains(&id),
                 chip_median_micro_usd_day: med,
                 id,
             })
@@ -1502,43 +1426,25 @@ fn parse_hour_hhmm(raw: &str) -> Option<u8> {
 fn parse_daemon_settings(state: &Value) -> Option<DarkbloomDaemonSettings> {
     let s = state.get("settings").filter(|v| v.is_object())?;
     let revision = js(s, "revision").or_else(|| ju(s, "revision").map(|n| n.to_string()))?;
-    let name = js(s, "name");
-    let idle_minutes = ju(s, "idleMinutes").and_then(|m| u16::try_from(m.min(240)).ok());
-    let auto_update = vb(s, &["autoUpdate"]);
-    let startup_preload = vb(s, &["startupPreload"]);
-    let raw_sched = s.get("schedule");
-    let sched = raw_sched.filter(|v| v.is_object());
-    let schedule_enabled = if raw_sched.is_some_and(Value::is_null) {
-        Some(false)
-    } else {
-        sched.and_then(|sc| vb(sc, &["enabled"]))
-    };
-    let first_win = sched.and_then(|sc| arr(sc, "windows").first());
-    let schedule_days = first_win.and_then(|w| {
-        let raw_days = st_strs(w, "days");
-        let valid: Vec<String> = DAYS
-            .iter()
-            .filter(|&&id| raw_days.iter().any(|d| d.eq_ignore_ascii_case(id)))
-            .map(|&id| id.to_owned())
-            .collect();
-        (!valid.is_empty()).then_some(valid)
-    });
-    let schedule_start_hour = first_win
-        .and_then(|w| js(w, "start"))
-        .and_then(|s| parse_hour_hhmm(&s));
-    let schedule_end_hour = first_win
-        .and_then(|w| js(w, "end"))
-        .and_then(|s| parse_hour_hhmm(&s));
+    let raw_schedule = s.get("schedule");
+    let schedule = raw_schedule.filter(|v| v.is_object());
+    let window = schedule.and_then(|sc| arr(sc, "windows").first());
+    let hour = |key: &str| parse_hour_hhmm(&js(window?, key)?);
+    let days = window.map(|w| ordered_days(&st_strs(w, "days")));
     Some(DarkbloomDaemonSettings {
         revision,
-        name,
-        idle_minutes,
-        auto_update,
-        startup_preload,
-        schedule_enabled,
-        schedule_days,
-        schedule_start_hour,
-        schedule_end_hour,
+        name: js(s, "name"),
+        idle_minutes: ju(s, "idleMinutes").and_then(|m| u16::try_from(m.min(240)).ok()),
+        auto_update: vb(s, &["autoUpdate"]),
+        startup_preload: vb(s, &["startupPreload"]),
+        schedule_enabled: if raw_schedule.is_some_and(Value::is_null) {
+            Some(false)
+        } else {
+            schedule.and_then(|sc| vb(sc, &["enabled"]))
+        },
+        schedule_days: days.filter(|days| !days.is_empty()),
+        schedule_start_hour: hour("start"),
+        schedule_end_hour: hour("end"),
     })
 }
 
@@ -1719,46 +1625,42 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
     if req.cancel.load(Ordering::Acquire) {
         return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
     }
-    let live_state =
-        match loopback_control_json(&conn, "GET", "/control/v1/state", None, Some(req.cancel)) {
-            Ok(v) => v,
-            Err((_, _, m)) => return SettingsApplyOutcome::Failed(redact_diagnostic_text(&m)),
-        };
-    let live_ds = parse_daemon_settings(&live_state);
-    let Some(live_ds) = live_ds else {
+    let read_state =
+        || loopback_control_json(&conn, "GET", "/control/v1/state", None, Some(req.cancel));
+    let live_state = match read_state() {
+        Ok(v) => v,
+        Err((_, _, m)) => return SettingsApplyOutcome::Failed(redact_diagnostic_text(&m)),
+    };
+    let save_unsupported = || {
         if req.cancel.load(Ordering::Acquire) {
             return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
         }
-        return match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
+        match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
             Ok(merged) => SettingsApplyOutcome::SavedLocallyUnsupported { merged },
             Err(e) => SettingsApplyOutcome::Failed(e),
-        };
+        }
     };
-    match req.expected_rev {
-        Some(exp) if exp != live_ds.revision => {
-            let detail = format!(
+    let Some(live_ds) = parse_daemon_settings(&live_state) else {
+        return save_unsupported();
+    };
+    if req.expected_rev != Some(live_ds.revision.as_str()) {
+        let detail = match req.expected_rev {
+            Some(exp) => format!(
                 "Darkbloom settings changed outside Cloak (expected revision {}, \
                  live daemon is {}). Click Refresh or Reload Daemon Settings before saving.",
                 end_truncate(exp, 20),
                 end_truncate(&live_ds.revision, 20),
-            );
-            return SettingsApplyOutcome::Conflict {
-                detail,
-                live_daemon_settings: Some(live_ds),
-            };
-        }
-        None => {
-            let detail = format!(
+            ),
+            None => format!(
                 "Live Darkbloom daemon is at revision {}, but Cloak had not synced daemon \
                  settings yet. Click Refresh before saving to avoid overwriting daemon settings.",
                 end_truncate(&live_ds.revision, 20),
-            );
-            return SettingsApplyOutcome::Conflict {
-                detail,
-                live_daemon_settings: Some(live_ds),
-            };
-        }
-        Some(_) => {}
+            ),
+        };
+        return SettingsApplyOutcome::Conflict {
+            detail,
+            live_daemon_settings: Some(live_ds),
+        };
     }
     if req.cancel.load(Ordering::Acquire) {
         return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
@@ -1771,16 +1673,7 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
         .filter(|s| !s.is_empty())
         .unwrap_or("this-mac");
     let final_name: String = resolved_name.chars().take(80).collect();
-    let days_ordered: Vec<&str> = DAYS
-        .iter()
-        .copied()
-        .filter(|id| {
-            draft
-                .schedule_days
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(id))
-        })
-        .collect();
+    let days_ordered = ordered_days(&draft.schedule_days);
     let windows = if draft.schedule_enabled && !days_ordered.is_empty() {
         vec![json!({
             "days": days_ordered,
@@ -1809,15 +1702,6 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
             "windows": windows,
         },
     });
-    let save_unsupported = || {
-        if req.cancel.load(Ordering::Acquire) {
-            return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
-        }
-        match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
-            Ok(merged) => SettingsApplyOutcome::SavedLocallyUnsupported { merged },
-            Err(e) => SettingsApplyOutcome::Failed(e),
-        }
-    };
     let classify_rejection =
         |status: u16, msg: String, live_fallback: Option<DarkbloomDaemonSettings>| {
             if is_unsupported_settings_error(status, &msg) {
@@ -1827,9 +1711,7 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                 let latest = if req.cancel.load(Ordering::Acquire) {
                     None
                 } else {
-                    loopback_control_json(&conn, "GET", "/control/v1/state", None, Some(req.cancel))
-                        .ok()
-                        .and_then(|v| parse_daemon_settings(&v))
+                    read_state().ok().and_then(|v| parse_daemon_settings(&v))
                 }
                 .or(live_fallback);
                 return SettingsApplyOutcome::Conflict {
@@ -1841,6 +1723,18 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
             }
             SettingsApplyOutcome::Failed(msg)
         };
+    let action_state = |action: &Value| {
+        let state = js(action, "state").unwrap_or_default().to_ascii_lowercase();
+        if matches!(state.as_str(), "failed" | "rejected" | "error") {
+            let msg = js(action, "message")
+                .or_else(|| js(action, "error"))
+                .map(|m| end_truncate(&scrub_conn_text(&m, &conn.token), 240))
+                .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
+            Err(msg)
+        } else {
+            Ok(state)
+        }
+    };
     let mut live_baseline = base.clone();
     live_ds.apply_to(&mut live_baseline, max_cap_gb);
     let native_changed = !live_baseline.native_daemon_fields_eq(draft);
@@ -1853,15 +1747,11 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
         Some(req.cancel),
     ) {
         Ok(ack) => {
-            let ack_state = js(&ack, "state").unwrap_or_default().to_ascii_lowercase();
+            let ack_state = match action_state(&ack) {
+                Ok(state) => state,
+                Err(msg) => return classify_rejection(0, msg, Some(live_ds)),
+            };
             let op_id = js(&ack, "id").unwrap_or(action_id);
-            if matches!(ack_state.as_str(), "failed" | "rejected" | "error") {
-                let msg = js(&ack, "message")
-                    .or_else(|| js(&ack, "error"))
-                    .map(|m| end_truncate(&scrub_conn_text(&m, &conn.token), 240))
-                    .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
-                return classify_rejection(0, msg, Some(live_ds));
-            }
             let is_async_ack = matches!(ack_state.as_str(), "running" | "queued" | "pending");
             let delays: &[u64] = if is_async_ack {
                 &[0, 100, 150, 150, 200]
@@ -1869,7 +1759,7 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                 &[0]
             };
             let mut new_ds: Option<DarkbloomDaemonSettings> = None;
-            let mut last_op_state: Option<String> = None;
+            let mut op_done = false;
             for &delay_ms in delays {
                 if delay_ms > 0 {
                     std::thread::sleep(Duration::from_millis(delay_ms));
@@ -1877,29 +1767,21 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                 if req.cancel.load(Ordering::Acquire) {
                     return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
                 }
-                let Ok(st) = loopback_control_json(
-                    &conn,
-                    "GET",
-                    "/control/v1/state",
-                    None,
-                    Some(req.cancel),
-                ) else {
+                let Ok(st) = read_state() else {
                     break;
                 };
                 if let Some(op) = arr(&st, "operations")
                     .iter()
                     .find(|o| js(o, "id").as_deref() == Some(op_id.as_str()))
                 {
-                    let os = js(op, "state").unwrap_or_default().to_ascii_lowercase();
-                    if matches!(os.as_str(), "failed" | "rejected" | "error") {
-                        let msg = js(op, "message")
-                            .or_else(|| js(op, "error"))
-                            .map(|m| end_truncate(&scrub_conn_text(&m, &conn.token), 240))
-                            .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
-                        let latest = parse_daemon_settings(&st).or(Some(live_ds));
-                        return classify_rejection(0, msg, latest);
-                    }
-                    last_op_state = Some(os);
+                    let state = match action_state(op) {
+                        Ok(state) => state,
+                        Err(msg) => {
+                            let latest = parse_daemon_settings(&st).or(Some(live_ds));
+                            return classify_rejection(0, msg, latest);
+                        }
+                    };
+                    op_done = matches!(state.as_str(), "succeeded" | "completed" | "done");
                 }
                 if let Some(ds) = parse_daemon_settings(&st) {
                     let rev_changed = ds.revision != submitted_rev;
@@ -1908,10 +1790,7 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                         break;
                     }
                 }
-                if last_op_state
-                    .as_deref()
-                    .is_some_and(|s| matches!(s, "succeeded" | "completed" | "done"))
-                {
+                if op_done {
                     break;
                 }
             }
@@ -1935,9 +1814,6 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                 }
             };
             let rev_advanced = new_ds.as_ref().is_some_and(|d| d.revision != submitted_rev);
-            let op_done = last_op_state
-                .as_deref()
-                .is_some_and(|s| matches!(s, "succeeded" | "completed" | "done"));
             let pending_daemon_sync = is_async_ack && !rev_advanced && !op_done && native_changed;
             SettingsApplyOutcome::AppliedToDaemon {
                 merged,
@@ -2449,14 +2325,18 @@ impl WorkWorkbenchView {
             snap.security_profile,
             snap.offline_session_enforced,
         );
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self
-            .service
-            .runtime_bridge()
-            .handle()
-            .spawn_blocking(move || _ = tx.send_blocking(work()));
-        let task = cx.spawn(async move |weak, cx| {
-            let out = rx.recv().await.ok();
+        let join = self.service.runtime_bridge().handle().spawn_blocking(work);
+        let abort = join.abort_handle();
+        let slot = self.darkbloom.slot(ctrl);
+        slot.busy = true;
+        slot.abort.arm(move || {
+            if let Some(flag) = cancel {
+                flag.store(true, Ordering::Release);
+            }
+            abort.abort();
+        });
+        slot.task = Some(cx.spawn(async move |weak, cx| {
+            let out = join.await.ok();
             let _ = weak.update(cx, |this, cx| {
                 let slot = this.darkbloom.slot(ctrl);
                 if slot.gen_id != g {
@@ -2480,12 +2360,7 @@ impl WorkWorkbenchView {
                 }
                 done(this, out, cx);
             });
-        });
-        let slot = self.darkbloom.slot(ctrl);
-        slot.busy = true;
-        slot.cancel = cancel;
-        slot.abort = Some(Box::new(move || join.abort()));
-        slot.task = Some(task);
+        }));
         cx.notify();
     }
 
@@ -3103,46 +2978,38 @@ impl WorkWorkbenchView {
         act_banner("darkbloom-privacy-pause", T::SecurityOrange, t, b, cta, cx)
     }
     fn render_confirm(&self, s: &AppSession, net_ok: bool, cx: &mut Cx) -> Option<Stateful<Div>> {
-        let can = db_g(C::Cancel, cx);
-        let (id, tone, t, d, acts) = match self.darkbloom.pending_confirm.as_ref()? {
-            DarkbloomConfirm::EarnMode => {
-                let d = "Local apps always win. Earns within your Hardware RAM & Auto-Pause caps.";
-                let ok = db_p(C::Confirm(0), s.locked || !net_ok, cx);
-                (
-                    "darkbloom-serving-confirm",
-                    T::SecurityOrange,
-                    "Confirm Switch to Earn Mode".into(),
-                    d.into(),
-                    row_wrap().child(ok).child(can),
-                )
-            }
-            DarkbloomConfirm::SwitchModel { id, name } => {
-                let t = format!("Confirm Live Model Switch · {}", end_truncate(name, 48));
-                let d = format!("Hot-swaps Darkbloom over 127.0.0.1 to {id} (dryRun: false).");
-                let ok = db_p(C::Confirm(1), s.locked || self.darkbloom.control.busy, cx);
-                (
-                    "darkbloom-switch-confirm",
-                    T::SecurityOrange,
-                    t,
-                    d,
-                    row_wrap().child(ok).child(can),
-                )
-            }
+        let mut actions = row_wrap();
+        let (id, tone, title, detail, ok) = match self.darkbloom.pending_confirm.as_ref()? {
+            DarkbloomConfirm::EarnMode => (
+                "darkbloom-serving-confirm",
+                T::SecurityOrange,
+                "Confirm Switch to Earn Mode".into(),
+                "Local apps always win. Earns within your Hardware RAM & Auto-Pause caps.".into(),
+                db_p(C::Confirm(0), s.locked || !net_ok, cx),
+            ),
+            DarkbloomConfirm::SwitchModel { id, name } => (
+                "darkbloom-switch-confirm",
+                T::SecurityOrange,
+                format!("Confirm Live Model Switch · {}", end_truncate(name, 48)),
+                format!("Hot-swaps Darkbloom over 127.0.0.1 to {id} (dryRun: false)."),
+                db_p(C::Confirm(1), s.locked || self.darkbloom.control.busy, cx),
+            ),
             DarkbloomConfirm::ExternalUrl(u) => {
-                let cp = db_g(C::Copy(0, (*u).into()), cx);
-                let ok = db_p(C::Confirm(2), !links_ok(s), cx);
-                let a = row_wrap().child(cp).child(ok).child(can);
+                actions = actions.child(db_g(C::Copy(0, (*u).into()), cx));
                 (
                     "darkbloom-external-confirm",
                     T::InfoBlue,
                     "Confirm External Link".into(),
                     end_truncate(u, 80),
-                    a,
+                    db_p(C::Confirm(2), !links_ok(s), cx),
                 )
             }
         };
-        let a = Some(acts.into_any_element());
-        Some(act_banner(id, tone, t, d, a, cx))
+        let actions = actions
+            .child(ok)
+            .child(db_g(C::Cancel, cx))
+            .into_any_element();
+        Some(act_banner(id, tone, title, detail, Some(actions), cx))
     }
 
     fn render_non_host(
@@ -3410,11 +3277,7 @@ impl WorkWorkbenchView {
         let (ap_sub, ap_val) = match st.filter(|v| st_run(v)) {
             Some(v) => {
                 let d = obj(v, "daemon");
-                let am: Vec<String> = arr(d, "activeModels")
-                    .iter()
-                    .filter_map(|m| vs(m, &["displayName", "id"]))
-                    .collect();
-                let ms = pick(am.is_empty(), "No active model".into(), am.join(", "));
+                let ms = active_model_names(arr(d, "activeModels"), "No active model");
                 let (asub, aval) = if let Some(pair) = st_pair(v) {
                     (format!("Cluster ({pair})"), "Cluster")
                 } else {
@@ -3469,111 +3332,93 @@ impl WorkWorkbenchView {
             ),
             row_sub("Quick Navigation", nav_d, nav, cx),
         ];
-        let busy_r =
-            s.locked || self.darkbloom.probe.busy || self.break_ui_mode(cx) != BreakUiMode::Normal;
-        let (gt_tone, gt, gd, cta): (T, String, String, Option<AnyElement>) = if s.locked {
-            (
+        let mut detail = lease.detail.clone();
+        let (tone, title, command): (T, String, Option<C>) = match lease.kind {
+            _ if s.locked => {
+                detail = "Telemetry cleared while locked.".into();
+                (
+                    T::SecurityOrange,
+                    "Unlock Cloak to inspect Darkbloom".into(),
+                    None,
+                )
+            }
+            LeaseKind::Stale => (
+                T::ErrorRed,
+                "Action guide · Re-check local Darkbloom service".into(),
+                Some(C::Refresh(4, true)),
+            ),
+            LeaseKind::Paused => (
                 T::SecurityOrange,
-                "Unlock Cloak to inspect Darkbloom".into(),
-                "Telemetry cleared while locked.".into(),
-                None,
-            )
-        } else {
-            match lease.kind {
-                LeaseKind::Stale => (
-                    T::ErrorRed,
-                    "Action guide · Re-check local Darkbloom service".into(),
-                    lease.detail.clone(),
-                    Some(db_p(C::Refresh(4, true), busy_r, cx)),
-                ),
-                LeaseKind::Paused => (
-                    T::SecurityOrange,
-                    "Paused for foreground Chat / Local AI".into(),
-                    lease.detail.clone(),
-                    Some(db_p(C::LocalModels(2), false, cx)),
-                ),
-                LeaseKind::Running(e) => {
-                    let fb = "No deposit required. Payout balance grows automatically as verified jobs settle.";
-                    let n = st
-                        .and_then(|v| js(obj(v, "actionGraph"), "fundingNote"))
-                        .unwrap_or_else(|| fb.into());
-                    let t = pick(
-                        e,
-                        "Darkbloom is earning on this Mac",
-                        "Darkbloom is serving locally",
-                    );
-                    (
-                        T::LiveGreen,
-                        t.into(),
-                        n,
-                        Some(db_p(C::Tab(4, 2), false, cx)),
-                    )
-                }
-                LeaseKind::Idle => {
-                    let ag = st.map(|v| obj(v, "actionGraph"));
-                    if let Some(b) = ag.and_then(|a| arr(a, "blockers").first()) {
-                        let code = js(b, "code").unwrap_or_default();
-                        let bt = js(b, "title").unwrap_or_else(|| "Next step".into());
-                        let bd = js(b, "detail").unwrap_or_else(|| lease.detail.clone());
-                        let act = match code.as_str() {
-                            "policy_blocked" => db_p(C::Settings(4), false, cx),
-                            "no_fitting_model" => db_p(C::Tab(4, 3), false, cx),
-                            _ => db_p(C::Tab(4, 1), false, cx),
-                        };
-                        (
-                            T::InfoBlue,
-                            format!("Next step · {}", end_truncate(&bt, 48)),
-                            bd,
-                            Some(act),
-                        )
-                    } else {
-                        (
-                            T::InfoBlue,
-                            "Darkbloom connected and ready".into(),
-                            lease.detail.clone(),
-                            Some(db_p(C::Tab(4, 1), false, cx)),
-                        )
-                    }
-                }
-                LeaseKind::Unavailable(0) => (
-                    T::InfoBlue,
-                    pick(
-                        self.darkbloom.probe.busy,
-                        "Checking local Darkbloom control service…",
-                        "Next step · Check local Darkbloom service",
-                    )
-                    .into(),
-                    lease.detail.clone(),
-                    Some(db_p(C::Refresh(4, true), busy_r, cx)),
-                ),
-                LeaseKind::Unavailable(1) => (
-                    T::SecurityOrange,
-                    "Next step · Repair ~/.darkbloom/desktop/connection.json".into(),
-                    lease.detail.clone(),
-                    Some(db_p(C::Refresh(4, false), busy_r, cx)),
-                ),
-                LeaseKind::Unavailable(k) => {
-                    let inst = k == 2;
-                    let t = pick(
-                        inst,
-                        "Next step · Start local Darkbloom control service",
-                        "Next step · Install verified Darkbloom runtime",
-                    );
-                    let d = if !net_ok && !inst {
-                        "Install Apple-signed Darkbloom (SLDQ2GJ6TL) or enable Cloud allowed in Settings.".into()
-                    } else {
-                        lease.detail.clone()
+                "Paused for foreground Chat / Local AI".into(),
+                Some(C::LocalModels(2)),
+            ),
+            LeaseKind::Running(earning) => {
+                let default_note = "No deposit required. Payout balance grows automatically \
+                                    as verified jobs settle.";
+                detail = st
+                    .and_then(|v| js(obj(v, "actionGraph"), "fundingNote"))
+                    .unwrap_or_else(|| default_note.into());
+                let title = pick(
+                    earning,
+                    "Darkbloom is earning on this Mac",
+                    "Darkbloom is serving locally",
+                );
+                (T::LiveGreen, title.into(), Some(C::Tab(4, 2)))
+            }
+            LeaseKind::Idle => {
+                let blocker = st.and_then(|v| arr(obj(v, "actionGraph"), "blockers").first());
+                let (title, action) = if let Some(b) = blocker {
+                    let title = js(b, "title").unwrap_or_else(|| "Next step".into());
+                    detail = js(b, "detail").unwrap_or(detail);
+                    let action = match js(b, "code").as_deref() {
+                        Some("policy_blocked") => C::Settings(4),
+                        Some("no_fitting_model") => C::Tab(4, 3),
+                        _ => C::Tab(4, 1),
                     };
-                    (
+                    (format!("Next step · {}", end_truncate(&title, 48)), action)
+                } else {
+                    ("Darkbloom connected and ready".into(), C::Tab(4, 1))
+                };
+                (T::InfoBlue, title, Some(action))
+            }
+            LeaseKind::Unavailable(k) => {
+                let (tone, title) = match k {
+                    0 => (
+                        T::InfoBlue,
+                        pick(
+                            self.darkbloom.probe.busy,
+                            "Checking local Darkbloom control service…",
+                            "Next step · Check local Darkbloom service",
+                        ),
+                    ),
+                    1 => (
+                        T::SecurityOrange,
+                        "Next step · Repair ~/.darkbloom/desktop/connection.json",
+                    ),
+                    2 => (
                         T::Neutral,
-                        t.into(),
-                        d,
-                        Some(db_p(C::Refresh(4, false), busy_r, cx)),
-                    )
-                }
+                        "Next step · Start local Darkbloom control service",
+                    ),
+                    _ => {
+                        if !net_ok {
+                            detail = "Install Apple-signed Darkbloom (SLDQ2GJ6TL) or enable \
+                                      Cloud allowed in Settings."
+                                .into();
+                        }
+                        (T::Neutral, "Next step · Install verified Darkbloom runtime")
+                    }
+                };
+                (tone, title.into(), Some(C::Refresh(4, k == 0)))
             }
         };
-        let guide = act_banner("darkbloom-action-guide", gt_tone, gt, gd, cta, cx);
+        let cta = command.map(|cmd| {
+            let disabled = matches!(cmd, C::Refresh(..))
+                && (s.locked
+                    || self.darkbloom.probe.busy
+                    || self.break_ui_mode(cx) != BreakUiMode::Normal);
+            db_p(cmd, disabled, cx)
+        });
+        let guide = act_banner("darkbloom-action-guide", tone, title, detail, cta, cx);
         let run = st.is_some_and(st_run);
         col()
             .child(guide)
