@@ -10,7 +10,16 @@ extension AgentsView {
         let status = hermesStatus
         let profile = activeHermesProfile(status)
         let isProtected = profile?.providerWired == true
-        let pill = hermesPill(status: status, profile: profile)
+        let firewallOn = settings.doorBlockSecrets || settings.doorMaskEntities
+        let hermesApp = door.apps.first { $0.name.caseInsensitiveCompare("Hermes") == .orderedSame }
+        let pill = hermesPill(
+            status: status,
+            profile: profile,
+            line: line,
+            firewallOn: firewallOn,
+            hasHermesApp: hermesApp != nil,
+            hermesAppPaused: hermesApp?.policy.isPaused == true
+        )
 
         Section {
             SubtitledLabeledToggle(
@@ -23,9 +32,13 @@ extension AgentsView {
 
             if isProtected {
                 HStack(spacing: 6) {
-                    CalmStatusLabel(hermesLiveCacheBadge ?? "Prompt cache preserved", .ready)
-                    if profile?.contextMcpWired == true { CalmStatusLabel("Context MCP", .ready, sep: true) }
-                    if profile?.localAuxEnabled == true { CalmStatusLabel("Local aux $0", .ready, sep: true) }
+                    if let liveCache = hermesLiveCacheBadge {
+                        CalmStatusLabel(liveCache, .ready)
+                    } else if pill.tone == .ready {
+                        CalmStatusLabel("Prompt cache preserved", .ready)
+                    }
+                    if profile?.contextMcpWired == true { CalmStatusLabel("Context MCP", pill.tone == .ready ? .ready : .off, sep: true) }
+                    if profile?.localAuxEnabled == true { CalmStatusLabel("Local aux $0", pill.tone == .ready ? .ready : .off, sep: true) }
                     if let activeCount = hermesRemoteMCP?.activeLeases.count, activeCount > 0 {
                         CalmStatusLabel("Remote MCP (\(activeCount))", .ready, sep: true)
                     }
@@ -62,22 +75,28 @@ extension AgentsView {
                 SubtitledLabeledToggle(
                     "Keep background tasks on Local AI ($0)",
                     subtitle: "Routes Hermes context compression & session search to your local model via cloak-local-only.",
-                    isOn: $hermesLocalAux,
+                    isOn: Binding(
+                        get: { hermesLocalAux },
+                        set: { next in
+                            hermesLocalAux = next
+                            if isProtected { setHermesPrivacy(enabled: true) }
+                        }
+                    ),
                     disabled: hermesBusy
                 )
-                .onChange(of: hermesLocalAux) { _, _ in
-                    if isProtected { setHermesPrivacy(enabled: true) }
-                }
 
                 SubtitledLabeledToggle(
                     "Permissioned Desktop Vault (MCP)",
                     subtitle: "Exposes Cloak's localhost Context MCP with per-scope approval prompts. Never exposes wallets or keys.",
-                    isOn: $hermesWireMCP,
+                    isOn: Binding(
+                        get: { hermesWireMCP },
+                        set: { next in
+                            hermesWireMCP = next
+                            if isProtected { setHermesPrivacy(enabled: true) }
+                        }
+                    ),
                     disabled: hermesBusy
                 )
-                .onChange(of: hermesWireMCP) { _, _ in
-                    if isProtected { setHermesPrivacy(enabled: true) }
-                }
 
                 SubtitledLabeledToggle(
                     "Share Cloak memory with Hermes",
@@ -276,9 +295,23 @@ extension AgentsView {
         }
     }
 
-    private func hermesPill(status: HermesInstallationStatusDTO?, profile: HermesProfileStatusDTO?) -> (text: String, tone: Tone) {
+    private func hermesPill(
+        status: HermesInstallationStatusDTO?,
+        profile: HermesProfileStatusDTO?,
+        line: DoorLine,
+        firewallOn: Bool,
+        hasHermesApp: Bool,
+        hermesAppPaused: Bool
+    ) -> (text: String, tone: Tone) {
         if hermesBusy { return ("Updating…", .working) }
-        if profile?.providerWired == true { return ("Protected", .ready) }
+        if profile?.providerWired == true {
+            if settings.doorPaused || hermesAppPaused { return ("Paused", .attention) }
+            if line != .open { return ("Waiting", .attention) }
+            if !hasHermesApp { return ("Key missing", .attention) }
+            if !firewallOn { return ("Mask off", .attention) }
+            if profile?.activeModelRouted != true { return ("Model not routed", .attention) }
+            return ("Protected", .ready)
+        }
         if status?.detected == true { return ("Ready", .off) }
         return ("Not installed", .off)
     }
@@ -307,16 +340,24 @@ extension AgentsView {
             do {
                 if enabled {
                     let apiKey: String
+                    var newlyCreatedID: UUID?
+                    var staleIDToRemove: UUID?
                     let existingKey = await Task.detached(priority: .userInitiated) { AgentAutoWirer.wiredAPIKey(toolID: "hermes") }.value
                     if let existingKey,
                        door.apps.contains(where: { $0.matches(apiKey: existingKey) }) {
                         apiKey = existingKey
                     } else {
-                        if let stale = door.apps.first(where: { $0.name == "Hermes" }) { door.remove(stale.id) }
+                        let priorHermes = door.apps.first(where: { $0.name == "Hermes" })
                         guard let fresh = await door.add("Hermes") else {
                             hermesError = door.problem ?? "Couldn't create a Cloak API key for Hermes."
                             return
                         }
+                        let createdID = door.apps.first { $0.matches(apiKey: fresh) }?.id
+                        if let createdID, let priorHermes {
+                            door.updateAppPolicy(createdID) { $0 = priorHermes.policy }
+                        }
+                        newlyCreatedID = createdID
+                        staleIDToRemove = priorHermes?.id
                         apiKey = fresh
                     }
                     let opts = HermesWireOptionsDTO(
@@ -326,10 +367,23 @@ extension AgentsView {
                         localAuxEnabled: localAux,
                         installPlugin: true
                     )
-                    let outcome = try await Task.detached(priority: .userInitiated) {
-                        try CloakFFI.wireHermes(options: opts, apiKey: apiKey, baseURL: baseURL, openAIBaseURL: openAIBase, contextMCPURL: mcpURL, home: homePath)
-                    }.value
-                    hermesNote = "Protected Hermes (\(outcome.profileName)) — open Hermes Desktop or run `hermes`."
+                    do {
+                        let outcome = try await Task.detached(priority: .userInitiated) {
+                            try CloakFFI.wireHermes(
+                                options: opts,
+                                apiKey: apiKey,
+                                baseURL: baseURL,
+                                openAIBaseURL: openAIBase,
+                                contextMCPURL: mcpURL,
+                                home: homePath
+                            )
+                        }.value
+                        if let staleIDToRemove { door.remove(staleIDToRemove) }
+                        hermesNote = "Protected Hermes (\(outcome.profileName)) — open Hermes Desktop or run `hermes`."
+                    } catch {
+                        if let newlyCreatedID { door.remove(newlyCreatedID) }
+                        throw error
+                    }
                 } else {
                     _ = try await Task.detached(priority: .userInitiated) {
                         try CloakFFI.unwireHermes(profileName: targetProfile, home: homePath)

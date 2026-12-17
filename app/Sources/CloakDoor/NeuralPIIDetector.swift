@@ -92,14 +92,14 @@ public final class NeuralPIIManager {
         status = isInstalledOnDisk ? .installed : .notDownloaded
     }
 
-    public func downloadAndLoad(allowsClearnetDownload: Bool = false) {
+    public func downloadAndLoad(allowsClearnetDownload: Bool = false, onReady: (@MainActor () -> Void)? = nil) {
         guard status != .downloading else { return }
         guard allowsClearnetDownload else {
             status = .failed("Model downloads use direct HTTPS and are paused outside All modes.")
             return
         }
         let store = self.store, size = self.size, variant = self.variant
-        runLoadTask(initialStatus: .downloading, errorPrefix: "", logSuccess: true) {
+        runLoadTask(initialStatus: .downloading, errorPrefix: "", logSuccess: true, onReady: onReady) {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.httpCookieStorage = nil
             cfg.httpShouldSetCookies = false
@@ -115,7 +115,19 @@ public final class NeuralPIIManager {
         }
     }
 
-    public func removeModel() { clearTaskAndRedactor(); try? FileManager.default.removeItem(at: modelDirectory); status = .notDownloaded }
+    public func removeModel() {
+        clearTaskAndRedactor()
+        let fm = FileManager.default
+        if fm.fileExists(atPath: modelDirectory.path) {
+            do {
+                try fm.removeItem(at: modelDirectory)
+            } catch {
+                status = .failed("Could not remove Smart masking model: \(error.localizedDescription)")
+                return
+            }
+        }
+        status = isInstalledOnDisk ? .installed : .notDownloaded
+    }
 
     public nonisolated func detectSpans(in text: String) throws(NeuralDetectionError) -> [NeuralSpan] { try Self.detectSpans(in: text, box: redactorBox) }
 
@@ -140,7 +152,13 @@ public final class NeuralPIIManager {
 
     private func clearTaskAndRedactor() { loadGeneration &+= 1; activeTask?.cancel(); activeTask = nil; redactorBox.storage.withLock { $0.redactor = nil; $0.lastUsed = nil } }
 
-    private func runLoadTask(initialStatus: Status, errorPrefix: String, logSuccess: Bool, resolveDir: @escaping @Sendable () async throws -> URL) {
+    private func runLoadTask(
+        initialStatus: Status,
+        errorPrefix: String,
+        logSuccess: Bool,
+        onReady: (@MainActor () -> Void)? = nil,
+        resolveDir: @escaping @Sendable () async throws -> URL
+    ) {
         activeTask?.cancel(); loadGeneration &+= 1; let gen = loadGeneration
         status = initialStatus; let size = self.size, variant = self.variant
         activeTask = Task { [weak self] in
@@ -150,6 +168,7 @@ public final class NeuralPIIManager {
                 let loaded = try await PIIRedactor(size: size, variant: variant, sensitivity: 0, labels: Self.trackedLabels, regex: false, keepEmoji: false, wholeWords: true, strictShortNames: false, allow: Self.developerAllowList, listsId: "cloak-dev-v1", modelDirectory: dir)
                 try Task.checkCancellation(); guard let self, self.loadGeneration == gen else { return }
                 self.redactorBox.storage.withLock { $0.redactor = loaded }; self.status = .ready
+                onReady?()
                 if logSuccess { self.logger.notice("loaded NewmeanPII \(size.rawValue, privacy: .public) (\(variant.rawValue, privacy: .public), \(PIIRedactor.buildInfo, privacy: .public))") }
             } catch is CancellationError { return } catch {
                 guard let self, self.loadGeneration == gen else { return }

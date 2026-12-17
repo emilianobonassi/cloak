@@ -77,7 +77,11 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
     func refresh(settings: AppSettings = .standard, supervisor: Supervisor = Launch.supervisor) async {
         guard !isScanning else { return }; isScanning = true; defer { isScanning = false }
         let torSocket = supervisor.torSocket, profile = settings.effectiveSecurityProfile, profileRaw = profile.rawValue, dataDir = Launch.layout.support.path
-        let canQueryOverTor = profile != .localOnly && settings.tokenTor && supervisor.phase == .running && torSocket != nil
+        let canQueryOverTor = !settings.offlineSessionEnforced
+            && profile == .privateCloud
+            && settings.tokenTor
+            && supervisor.phase == .running
+            && torSocket != nil
         let candidates = await Self.discoverLocalSources(priority: .userInitiated)
         let prevByID = Dictionary(uniqueKeysWithValues: allSources.map { ($0.id, $0) })
         var results: [CloakFundedSourceWallet] = []
@@ -133,7 +137,7 @@ struct SendToPrivateWalletSheet: View {
     private var activeSource: CloakFundedSourceWallet? { selectableSources.first(where: { $0.id == selectedSourceID }) ?? selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first }
     private var needsGaslessFallback: Bool { rail == .privacyPoolsV2 && asset == "USDC" && activeSource != nil && activeSource?.kind != .darkbloom && activeSource?.hasBaseEthGas == false }
     private var willUseRelayPermit: Bool { rail == .railgun || (needsGaslessFallback && useGaslessEthPPv2) }
-    private var profileAllowed: Bool { settings.effectiveSecurityProfile != .localOnly }
+    private var profileAllowed: Bool { !settings.offlineSessionEnforced && settings.effectiveSecurityProfile == .privateCloud }
     private var torReady: Bool { settings.tokenTor && !shielded.allowDirectWithoutTor && supervisor.phase == .running && supervisor.torSocket != nil }
     private var privateDest: String? { if case .ready(let opened) = shielded.phase { return opened.publicAddress }; return nil }
     private var guardsReady: Bool { profileAllowed && torReady && settings.anonFundsTermsAccepted && privateDest != nil }
@@ -170,7 +174,21 @@ struct SendToPrivateWalletSheet: View {
                     if guardsReady {
                         Label("All privacy gates verified · \(settings.securityProfile.title) · Isolated Tor · Vault ready", systemImage: "checkmark.shield.fill").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     } else {
-                        guardRow("Security profile", ok: profileAllowed, detail: profileAllowed ? settings.securityProfile.title : "Blocked by Local only") { Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small) }
+                        guardRow(
+                            "Security profile",
+                            ok: profileAllowed,
+                            detail: profileAllowed
+                                ? settings.securityProfile.title
+                                : (settings.offlineSessionEnforced
+                                    ? "Blocked by Offline Session"
+                                    : "Requires All modes (currently \(settings.effectiveSecurityProfile.title))")
+                        ) {
+                            if settings.offlineSessionEnforced {
+                                Button("End Offline Session") { settings.offlineSessionEnforced = false }.controlSize(.small)
+                            } else {
+                                Button("Open Settings") { AppDelegate.current?.showSettings(on: .general) }.controlSize(.small)
+                            }
+                        }
                         guardRow("Tor isolation", ok: torReady, detail: torReady ? "Tor active · isolated circuits" : (!settings.tokenTor || shielded.allowDirectWithoutTor ? "Tor must be ON (clearnet blocked)" : "Cloak Tor not running")) { Button("Turn On Tor & Start") { settings.tokenTor = true; shielded.allowDirectWithoutTor = false; _ = supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!profileAllowed) }
                         guardRow("Private Funds vault", ok: settings.anonFundsTermsAccepted && privateDest != nil, detail: privateDest.map { "Ready (\(ShieldedWalletAddress.short($0)))" } ?? (!settings.anonFundsTermsAccepted ? "Accept Private Funds Beta Terms first" : "Open & unlock Private Funds first")) { Button("Open Private Funds") { closeAndOpenPrivate(prefill: nil) }.controlSize(.small) }
                     }
@@ -472,14 +490,29 @@ struct SendToPrivateWalletSheet: View {
 
 struct FundedWorkCloudWalletsSection: View {
     @Bindable var store: CloakFundedWalletsStore = .shared; @Bindable var settings: AppSettings = .standard; @State private var depositSource: CloakFundedSourceWallet.SourceKind?
-    private var offlineOrLocalOnly: Bool { settings.offlineSessionEnforced || settings.effectiveSecurityProfile == .localOnly }
+    private var offlineOrLocalOnly: Bool {
+        settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud
+    }
+    private var pausedStatusText: String {
+        if settings.offlineSessionEnforced {
+            return "Work & Cloud wallet checks are paused in Offline Session mode."
+        }
+        if settings.effectiveSecurityProfile == .localOnly {
+            return "Work & Cloud wallet checks are paused in Local only mode."
+        }
+        return "Work & Cloud wallet checks require Cloud allowed."
+    }
     var body: some View {
         Section {
             if store.fundedSources.isEmpty {
                 HStack(spacing: 8) {
                     Text(offlineOrLocalOnly
-                        ? "Work & Cloud wallet checks are paused in \(settings.offlineSessionEnforced ? "Offline Session" : "Local only") mode."
-                        : (store.isScanning ? (settings.tokenTor ? "Checking Work & Cloud wallets over Tor…" : "Checking Work & Cloud wallets…") : (store.allSources.isEmpty ? "No Work or Cloud Base wallets created yet." : "No non-zero Work or Cloud balances detected right now.")))
+                        ? pausedStatusText
+                        : (store.isScanning
+                            ? (settings.tokenTor ? "Checking Work & Cloud wallets over Tor…" : "Checking Work & Cloud wallets…")
+                            : (store.allSources.isEmpty
+                                ? "No Work or Cloud Base wallets created yet."
+                                : "No non-zero Work or Cloud balances detected right now.")))
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     if !offlineOrLocalOnly && store.isScanning { ProgressView().controlSize(.small) }

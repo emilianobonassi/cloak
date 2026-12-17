@@ -103,6 +103,39 @@ class PublicCopyLinterTests(unittest.TestCase):
             violations = ccg.check_public_copy(root)
             self.assertEqual(violations, [])
 
+    def test_catches_past_tense_failed_closed_and_desktop_gpui_copy_while_allowing_comments_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            door_swift = root / "app/Sources/CloakDoor/LocalContextAPI.swift"
+            door_swift.parent.mkdir(parents=True, exist_ok=True)
+            door_swift.write_text(
+                'let msg = "Blocked response: secret redaction failed closed."\n',
+                encoding="utf-8",
+            )
+            desktop_rs = root / "desktop/src/banner.rs"
+            desktop_rs.parent.mkdir(parents=True, exist_ok=True)
+            desktop_rs.write_text(
+                "// Internal comment: failed closed is allowed in comments.\n"
+                'pub const UI_BANNER: &str = "Scanner failed closed on error.";\n'
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                '    const FIXTURE: &str = "fail-closed test string";\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            desktop_test = root / "desktop/tests/ui_test.rs"
+            desktop_test.parent.mkdir(parents=True, exist_ok=True)
+            desktop_test.write_text('const T: &str = "failed closed";\n', encoding="utf-8")
+
+            violations = ccg.check_public_copy(root)
+            self.assertEqual(
+                [(v.file, v.line) for v in violations],
+                [
+                    ("app/Sources/CloakDoor/LocalContextAPI.swift", 1),
+                    ("desktop/src/banner.rs", 2),
+                ],
+            )
+
 
 class AntiLocGamingTests(unittest.TestCase):
     def test_catches_swift_semicolon_packing_and_long_multi_decl(self) -> None:

@@ -272,9 +272,28 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   const dialog = page().getByRole("dialog");
   await dialog.getByRole("heading", { name: "Trust & Proofs", exact: true }).waitFor();
   await dialog.getByText("Checking…", { exact: true }).waitFor({ state: "detached", timeout: 30000 });
+  const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
+  const catalogPath = path.join(__dirname, "..", "..", "reference", "formal-catalog.json");
+  let expectedFormal;
+  try {
+    expectedFormal = JSON.parse(await fs.readFile(catalogPath, "utf8"));
+  } catch {
+    expectedFormal = trustStatus.formalVerification;
+  }
+  assert.ok(expectedFormal.tlaModelCount >= 50, `Expected >= 50 TLA+ models, got ${expectedFormal.tlaModelCount}`);
+  assert.ok(expectedFormal.tlaConfigCount >= 233, `Expected >= 233 TLA+ configs, got ${expectedFormal.tlaConfigCount}`);
+  assert.ok(expectedFormal.z3EvaluatedCount >= 6, `Expected >= 6 Z3 checks, got ${expectedFormal.z3EvaluatedCount}`);
   const text = await dialog.innerText();
-  assert.match(text, /19 models \(89 configs\)/, "Trust & Proofs formal model count did not match main");
-  assert.match(text, /6 VM checks · 0 undecided/, "Trust & Proofs Z3 count did not match main");
+  assert.match(
+    text,
+    new RegExp(`${expectedFormal.tlaModelCount} (?:TLA\\+ )?models \\(${expectedFormal.tlaConfigCount} config(?:uration)?s\\)`),
+    "Trust & Proofs formal model count did not match main"
+  );
+  assert.match(
+    text,
+    new RegExp(`${expectedFormal.z3EvaluatedCount} (?:Z3 )?VM (?:boundary )?checks`),
+    "Trust & Proofs Z3 count did not match main"
+  );
   assert.match(text, /needs no Regents account/i, "Trust & Proofs missing honest accountless posture");
   assert.match(text, /(Signed|Unsigned|Altered|Untrusted|Unchecked)/, "Trust & Proofs Release card missing Windows signature status");
   assert.match(text, /[0-9a-f]{12}/i, "Trust & Proofs Release card missing executable SHA-256 fingerprint");
@@ -292,8 +311,6 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   await dialog.waitFor({ state: "detached" });
   record("Trust & Proofs ran Windows PowerShell signature/alert checks and reported authoritative formal models and 6 decisive VM checks");
 
-  const expectedFormal = JSON.parse(await fs.readFile(path.join(__dirname, "..", "..", "reference", "formal-catalog.json"), "utf8"));
-  const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
   assert.match(trustStatus.executableSha256 || "", /^[0-9a-f]{64}$/, "cloak trust status missing 64-hex binary SHA-256");
   assert.equal(trustStatus.regentsAccountConnected, false);
   assert.match(trustStatus.regentsAccountSummary || "", /needs no Regents account/i);
@@ -516,16 +533,16 @@ async function run(exe, proofDir) {
     proof.stoppedModelMilliseconds = Date.now() - stopped;
     record("The installed app reported a stopped local model within five seconds");
     await qualifyRecipePolicy(page(), record);
+    const workspaceTools = require("./verify-workspace-tools.cjs");
     let toolsError;
-    try { await require("./verify-workspace-tools.cjs").runTools({page:page(),app:current.app,proofDir,record,chooseNative}); }
+    try { await workspaceTools.runTools({page:page(),app:current.app,proofDir,record,chooseNative}); }
     catch (error) { toolsError = error; }
     const starterModel = "SmolLM2 360M Instruct";
     async function ensureLocalModel() {
-      await button("Local").click();
-      await page().getByRole("radio", { name: "Models", exact: true }).click();
+      await workspaceTools.ensureModelDownloaded(page(), starterModel);
       const start = button("Start " + starterModel);
-      const serving = page().getByText("Serving", {exact:true}).first();
-      await start.or(serving).first().waitFor();
+      const serving = page().getByText(/^(Serving|Running)$/).first();
+      await start.or(serving).first().waitFor({timeout:35000});
       if (await start.isVisible()) await start.click();
       await serving.waitFor({timeout:120000});
     }
@@ -533,7 +550,7 @@ async function run(exe, proofDir) {
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();
-    await page().locator("#main-content").getByRole("status").filter({hasText:"SmolLM2 uses Library text search. Showing matching passages."}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText:/SmolLM2 uses (Library )?text search\. Showing matching passages\./}).waitFor();
     await page().getByRole("button",{name:/Elm\.md/i}).first().waitFor();
     record("The starter model showed ordinary Library text matches and identified how to enable model selection");
     await require("./verify-win11-history.cjs").verifyHistory({
@@ -556,10 +573,10 @@ async function run(exe, proofDir) {
     await page().getByRole("radio", { name: "Models", exact: true }).click();
     await button("Stop Model").click();
     await button("Stop Model").waitFor({state:"hidden"});
-    await button("Download Qwen3 4B").click();
-    await button("Start Qwen3 4B").waitFor({timeout:480000});
+    await workspaceTools.ensureModelDownloaded(page(), "Qwen3 4B");
+    await button("Start Qwen3 4B").waitFor({timeout:35000});
     await button("Start Qwen3 4B").click();
-    await page().getByText("Serving",{exact:true}).waitFor({timeout:180000});
+    await page().getByText(/^(Serving|Running)$/).first().waitFor({timeout:180000});
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();

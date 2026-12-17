@@ -251,7 +251,7 @@ pub fn parse_target_evidence_from_models_list(provider_id: &str, endpoint_id: &s
         }
         let serving_context_limit = ["serving_context_limit", "context_length", "max_model_len", "max_context_length", "availableContextTokens", "n_ctx"].into_iter()
             .find_map(|k| item.get(k).or_else(|| spec.get(k)).and_then(Value::as_u64)).filter(|&n| n > 0).map(|n| n.min(u32::MAX as u64) as u32);
-        if serving_context_limit.is_some() { has_declared = true; } let revision_or_artifact_id = ["digest", "sha256", "revision", "artifact_id"]
+        let revision_or_artifact_id = ["digest", "sha256", "revision", "artifact_id"]
             .into_iter().find_map(|k| item.get(k).and_then(Value::as_str)).map(str::to_string);
         let runtime_instance_id = item.get("runtime_instance_id").and_then(Value::as_str).map(str::to_string); let (advertised_capabilities, source) = if has_declared {
             if declared.is_empty() {
@@ -911,7 +911,12 @@ mod tests { use super::*;
         apply_llama_server_props_metadata(&mut ll_ev, &serde_json::json!({ "default_generation_settings": {"n_ctx": 32768}, "modalities": {"vision": false, "audio": false},
             "chat_template_caps": {"supports_tools": true}, "model_path": "/models/qwen3-text.gguf" })); assert_eq!(ll_ev[0].source, EvidenceSource::ProviderDeclared);
         assert_eq!(ll_ev[0].serving_context_limit, Some(32768)); assert!(!ll_ev[0].advertised_capabilities.contains(&"vision".into()));
-        assert!(evaluate_target_candidates(&ll_ev, &req, 110).selected.is_none()); }
+        assert!(evaluate_target_candidates(&ll_ev, &req, 110).selected.is_none());
+        // 3. llama-server router /v1/models with context_length only MUST NOT fabricate ProviderDeclared ["chat"]-only capability claims.
+        let router_list = serde_json::json!({"data": [{"id": "Qwen4-35B-A3B-UD-Q4_K_XL-Vision", "owned_by": "llamacpp", "context_length": 1_048_576}]});
+        let router_ev = parse_target_evidence_from_models_list("On this Mac", "local", &router_list, 100, 60);
+        assert_eq!(router_ev[0].source, EvidenceSource::NameInferred);
+        assert_eq!(router_ev[0].serving_context_limit, Some(1_048_576)); }
     #[test]
     fn external_locality_and_network_exposure_guard_revoke_on_network_change() { assert!(external_loopback_locality_note("LM Studio").contains("LM Link"));
         assert!(external_loopback_locality_note("Ollama").contains("not verified")); let mut guard = NetworkExposureGuard::new();

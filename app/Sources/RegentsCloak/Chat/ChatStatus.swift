@@ -59,6 +59,11 @@ struct LocalBusy: View {
         return answering.stage == .startingModel ? "Starting local model…" : (phrases.isEmpty ? "Answering query…" : phrases[phraseIndex % phrases.count])
     }
 
+    private var statusTransitionKey: String {
+        if answering.partial.isEmpty, case .downloading = activeVmlxState { return "vmlx-downloading" }
+        return statusText
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             CrownThinkingStrip(
@@ -68,9 +73,9 @@ struct LocalBusy: View {
                 label: statusText,
                 started: answering.started
             )
-            .id(statusText)
+            .id(statusTransitionKey)
             .transition(reduceMotion ? .identity : .opacity)
-            .animation(reduceMotion ? nil : Motion.settle, value: statusText)
+            .animation(reduceMotion ? nil : Motion.settle, value: statusTransitionKey)
             if case .downloading(let done, let total) = activeVmlxState, total > 0 {
                 HStack(spacing: 8) {
                     ProgressView(value: Double(done), total: Double(total)).controlSize(.small).frame(maxWidth: 220)

@@ -18,10 +18,16 @@ for (const name of ["Image", "initrd.gz"]) await copyFile(new URL(name, at("../.
 
 uv("../../web-tools/build.py", at("../src-tauri/target/web-tools"));
 uv("./stage-llama.py", at("../src-tauri/target/llama-runtime"));
-uv("../workspace-agent/build.py", at("../src-tauri/target/workspace-agent/"));
 
 // Cloud & Private Funds helpers (NEAR, Boundless/Venice sender, Private Funds wallet, Tor, and iOS Companion handoff), pinned together.
 const binaries = at("../src-tauri/target/cloud-binaries/");
+// Unified confined Cloak Agent & passage-selection worker (`cloak-agent.exe`), built with agent-worker/rust-toolchain.toml.
+await cargoBin("../../agent-worker/", at("../src-tauri/target/agent-worker-build/"), "cloak-agent.exe", binaries, ["--bin", "cloak-agent"]);
+const nanocodeLicenses = new URL("Nanocode-Licenses/", binaries);
+await mkdir(nanocodeLicenses, { recursive: true });
+for (const lic of ["LICENSE-APACHE", "LICENSE-MIT"]) {
+  await copyFile(new URL(lic, at("../../agent-worker/THIRD_PARTY_LICENSES/nanocode/")), new URL(lic, nanocodeLicenses));
+}
 await cargoBin("../../guest/near/", at("../src-tauri/target/near-build/"), "cloak-near.exe", binaries);
 await cargoBin("../../guest/sender/", at("../src-tauri/target/sender-build/"), "cloak-sender.exe", binaries);
 await cargoBin("../../wallet/", at("../src-tauri/target/wallet-build/"), "cloak-wallet.exe", binaries, ["-p", "cloak-wallet", "--bin", "cloak-wallet"]);

@@ -10,7 +10,7 @@ struct BrandLogoAssetsTests {
         "molecule", "near", "opengradient-dark", "opengradient-light",
         "openrouter-dark", "openrouter-light", "orbio", "pearl", "phala", "poidh",
         "prime", "privacy-pools", "qwen", "railgun", "seal", "surplus", "tacit",
-        "taskmarket", "techtree", "tempo", "thinking-machines", "venice", "yukon", "zcash",
+        "taskmarket", "techtree", "tempo", "thinking-machines", "venice", "visa", "yukon", "zcash",
     ]
     private static let devLogos: [String] = []
     private static let forbiddenProdSubstrings: [String] = []

@@ -44,10 +44,37 @@ pub struct RequestProtection { pub data: Vec<u8>, pub masked_count: usize, pub d
 #[derive(Debug, Clone, Default)]
 pub struct RedactionMap { forward: HashMap<String, String>, reverse: BTreeMap<String, String>, counters: HashMap<String, usize> }
 struct EntityRule { kind: &'static str, case_insensitive: bool, may_match: fn(&str) -> bool, regex: fn() -> &'static Regex, accept: fn(&str, usize, usize, &str) -> bool }
+fn has_valid_email_tld(val: &str) -> bool {
+    let Some((_, domain)) = val.rsplit_once('@') else {
+        return false;
+    };
+    domain
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
 const ENTITY_RULES: &[EntityRule] = &[
     EntityRule { kind: "PATH", case_insensitive: false, may_match: |s| s.contains("/Users/") || s.contains("/home/"), regex: unix_home_path_regex, accept: |s, start, _, val| !is_alias_token(val) && !prev_byte_matches(s, start, is_ascii_word_byte) },
     EntityRule { kind: "PATH", case_insensitive: false, may_match: |s| [":\\Users\\", ":/Users/", ":\\users\\", ":/users/"].iter().any(|p| s.contains(p)), regex: windows_home_path_regex, accept: |s, start, _, val| !is_alias_token(val) && !prev_byte_matches(s, start, is_ascii_word_byte) },
-    EntityRule { kind: "EMAIL", case_insensitive: true, may_match: |s| s.as_bytes().contains(&b'@'), regex: email_regex, accept: |s, start, end, val| !is_alias_token(val) && !prev_byte_matches(s, start, is_email_local_byte) && !next_byte_matches(s, end, is_email_trail_byte) && !s.get(end..).is_some_and(|r| r.starts_with('.') && r.as_bytes().get(1).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-')) },
+    EntityRule {
+        kind: "EMAIL",
+        case_insensitive: true,
+        may_match: |s| s.as_bytes().contains(&b'@'),
+        regex: email_regex,
+        accept: |s, start, end, val| {
+            !is_alias_token(val)
+                && has_valid_email_tld(val)
+                && !prev_byte_matches(s, start, is_email_local_byte)
+                && !next_byte_matches(s, end, is_email_trail_byte)
+                && !s.get(end..).is_some_and(|r| {
+                    r.starts_with('.')
+                        && r.as_bytes()
+                            .get(1)
+                            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        },
+    },
     EntityRule { kind: "SHIELDED_ADDR", case_insensitive: true, may_match: |s| s.contains("0zk1") || s.contains("u1") || s.contains("zs1") || s.contains("SEAL_"), regex: shielded_address_regex, accept: |s, start, end, val| !is_alias_token(val) && !prev_byte_matches(s, start, is_ascii_word_byte) && !next_byte_matches(s, end, is_ascii_word_byte) },
     EntityRule { kind: "NOTE_REF", case_insensitive: true, may_match: |s| (s.contains("0x") || s.contains("0X")) && (contains_ascii_case_insensitive(s, "commitment") || contains_ascii_case_insensitive(s, "nullifier")), regex: note_ref_regex, accept: |_, _, _, val| !is_alias_token(val) },
     EntityRule { kind: "ETH", case_insensitive: true, may_match: |s| s.contains("0x") || s.contains("0X"), regex: eth_address_regex, accept: |s, start, end, val| !is_alias_token(val) && !prev_byte_matches(s, start, |b| b.is_ascii_hexdigit()) && !next_byte_matches(s, end, |b| b.is_ascii_hexdigit()) },
@@ -1001,5 +1028,21 @@ mod tests {
             let (scrubbed, n) = PrivacyShield::scrub_secrets(seed);
             assert!(n >= 1 && !scrubbed.contains("accident") && !scrubbed.contains("abandon"), "Leaked seed words in: {scrubbed}");
         }
+    }
+    #[test]
+    fn email_rule_ignores_semver_package_specs_and_masks_real_emails() {
+        let mut map = RedactionMap::new();
+        let pkg = r#"{"packageManager":"pnpm@10.0.0","dev":"yarn@4.0.0","react":"react@19.3.1"}"#;
+        let (masked_pkg, pkg_count) = map.mask(pkg, &[]);
+        assert_eq!(pkg_count, 0, "semver package specs must not be masked: {masked_pkg}");
+        assert_eq!(masked_pkg, pkg);
+
+        let mixed = "Use pnpm@10.0.0 and email dev@acme-labs.example or a@b.co (punycode u@sub.xn--p1ai).";
+        let (masked_mixed, count) = map.mask(mixed, &[]);
+        assert_eq!(count, 3, "expected 3 real emails masked: {masked_mixed}");
+        assert!(masked_mixed.contains("pnpm@10.0.0"));
+        assert!(!masked_mixed.contains("dev@acme-labs.example"));
+        assert!(!masked_mixed.contains("a@b.co"));
+        assert!(!masked_mixed.contains("u@sub.xn--p1ai"));
     }
 }

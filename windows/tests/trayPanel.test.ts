@@ -109,8 +109,8 @@ test("3-OS menu bar redesign invariants hold in TrayPanelWindow.tsx and MenuPane
   const traySrc = fs.readFileSync(path.join(WINDOWS_ROOT, "src/windows/TrayPanelWindow.tsx"), "utf8");
   assert.doesNotMatch(traySrc, /traypanel-ask|Ask Cloak…/, "Ask Cloak text input must be removed from TrayPanelWindow");
   assert.doesNotMatch(traySrc, /127\.0\.0\.1:\$\{port\}\s*·/, "Truncated 127.0.0.1:<port> · mode string must be removed");
-  assert.doesNotMatch(traySrc, /useAppVersion\("0\.11\.[0123]"\)/, "Stale fallback version must be updated to 0.11.4");
-  assert.match(traySrc, /useAppVersion\("0\.11\.4"\)/);
+  assert.doesNotMatch(traySrc, /useAppVersion\("0\.11\.[012345]"\)/, "Stale fallback version must be updated to 0.11.6");
+  assert.match(traySrc, /useAppVersion\("0\.11\.6"\)/);
   assert.doesNotMatch(traySrc, /\bselect-none\b/, "TrayPanelWindow must never block text selection");
   assert.match(traySrc, /label="Cloak Incognito"/, "Hero On/Off switch must be present in TrayPanelWindow");
   assert.match(traySrc, /disabled=\{!state(?:\s*\|\|\s*savePause\.busy)?\}/, "Hero On/Off switch must wait for initial IPC state on cold wake");

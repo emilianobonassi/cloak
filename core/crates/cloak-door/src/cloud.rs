@@ -21,6 +21,7 @@ const SEALED_VM_WORDS: &str = "zkAPI Anon Inference needs the Sealed VM. Start i
 const SIGNATURE_INVALID_STOP: &str = "the reply was refused: response signature failed verification:";
 const SIGNATURE_REQUIRED_STOP: &str = "the reply was refused: required response signature unavailable:";
 const MAX_BUFFERED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+type SurplusCredentials = (Option<String>, Option<(String, WalletSigningKey)>);
 fn locate_sidecar(env_var: &str, stem: &str, guest_subdir: &str, extra_dev_rel: Option<&str>) -> Option<PathBuf> {
     let bin = if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() };
     let guest_rel = format!("guest/{guest_subdir}/target/release");
@@ -1070,14 +1071,35 @@ impl CompositeUpstreamAdapter {
             (DoorRoute::Phala, true) => PHALA_TOR_STOPPED_WORDS, (DoorRoute::Phala, false) => "Phala through Tor works only in the Cloak app.",
             (_, true) => NEAR_TOR_STOPPED_WORDS, (_, false) => "NEAR AI through Tor works only in the Cloak app.", };
         NearRoute::pick(tor, self.cloak_tor.as_ref().and_then(|t| t())).ok_or_else(|| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "tor_not_running", words)) }
-    fn venice_payer(&self, pays: VenicePays) -> Result<VenicePayer, DoorFailure> { let guard = self.credentials.lock().ok(); match pays {
+    fn check_credentials_unlocked(&self) -> Result<(), DoorFailure> {
+        if self.credentials.lock().ok().is_some_and(|c| c.is_locked()) {
+            return Err(DoorFailure::new(
+                StatusCode::LOCKED,
+                "credentials_locked",
+                "Cloak vault credentials are locked. Unlock Cloak Desktop first, then retry.",
+            ));
+        }
+        Ok(())
+    }
+    fn venice_payer(&self, pays: VenicePays) -> Result<VenicePayer, DoorFailure> {
+        self.check_credentials_unlocked()?;
+        let guard = self.credentials.lock().ok(); match pays {
             VenicePays::Key => guard.and_then(|c| c.venice_api_key().map(str::to_string)).map(VenicePayer::Key)
                 .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "venice_api_key_missing", VENICE_KEY_WORDS)),
             VenicePays::Wallet => guard.and_then(|c| c.wallet_address_for_kind(WalletKind::Venice).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::Venice)))
                 .map(|(address, key)| VenicePayer::Wallet { address, key })
                 .ok_or_else(|| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "venice_wallet_required", VENICE_WALLET_WORDS)), } }
-    fn surplus_credentials(&self) -> (Option<String>, Option<(String, WalletSigningKey)>) { self.credentials.lock().ok().map(|c| (c.surplus_api_key().map(str::to_string),
-            c.wallet_address_for_kind(WalletKind::Surplus).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::Surplus)),)).unwrap_or((None, None)) }
+    fn surplus_credentials(&self) -> Result<SurplusCredentials, DoorFailure> {
+        self.check_credentials_unlocked()?;
+        let creds = self.credentials.lock().ok().map(|c| {
+            let wallet = c
+                .wallet_address_for_kind(WalletKind::Surplus)
+                .map(str::to_string)
+                .zip(c.wallet_signing_key_for_kind(WalletKind::Surplus));
+            (c.surplus_api_key().map(str::to_string), wallet)
+        });
+        Ok(creds.unwrap_or((None, None)))
+    }
     async fn venice_sender(&self, token_tor: bool) -> Result<Arc<SenderSidecarClient>, DoorFailure> { if token_tor { return self.vm_sender_client().ok_or_else(cloak_stopped); }
         let unavail = |w: String| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "sender_sidecar_unavailable", w); let Some(src) = &self.helper_sender else {
             return Err(unavail("Venice without Tor works only in the Cloak app.".into())); }; src().await.map_err(|s| unavail(s.message).with_detail(s.detail)) }
@@ -1130,6 +1152,7 @@ impl CompositeUpstreamAdapter {
         else { Ok(self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))) }
     }
     fn require_compat_key(&self, route: DoorRoute) -> Result<String, DoorFailure> {
+        self.check_credentials_unlocked()?;
         self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
             .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "provider_api_key_missing", format!("Add your {} API key in Private Cloud.", route.provider_name()))) }
     async fn compat_transport(&self, route: DoorRoute, s: &CloudRouteSettings, identity: &str) -> Result<crate::openai_compat::CompatTransport, DoorFailure> {
@@ -1150,6 +1173,7 @@ impl CompositeUpstreamAdapter {
     ) -> Result<(CloudRouteSettings, NearRoute, String, String, Vec<u8>, NearSidecarClient), DoorFailure> {
         let s = self.current_settings();
         let via = self.proof_route(DoorRoute::Near, s.near_tor)?;
+        self.check_credentials_unlocked()?;
         let key = self
             .credentials
             .lock()
@@ -1169,7 +1193,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     self.venice_payer(s.venice_pays)?; let client = VeniceClient::new(self.venice_sender(s.token_tor).await?, fresh_64_hex_identity(), s.token_tor);
                     venice_door_list(&client.fetch_text_models().await?, s.venice_all_tiers) }
                 DoorRoute::Tempo => self.vm_sender_client().ok_or_else(cloak_stopped)?.list_boundless_models().await, DoorRoute::Surplus => { let s = self.current_settings();
-                    let (api_key, wallet) = self.surplus_credentials(); if api_key.is_none() && wallet.is_none() {
+                    let (api_key, wallet) = self.surplus_credentials()?; if api_key.is_none() && wallet.is_none() {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS)); }
                     let client = SurplusClient::new(self.venice_sender(s.token_tor).await?, fresh_64_hex_identity(), s.token_tor);
                     Ok(client.fetch_catalog(api_key.as_deref()).await?.0) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone()); match zk {
@@ -1196,14 +1220,24 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
                 DoorRoute::Local => self.local.complete(route, openai_body, identity).await,
                 DoorRoute::Near => {
-                    let (s, via, key, model, body, client) = self.prepare_near_door(&openai_body, false).await?;
+                    let (s, via, key, model, body, client) =
+                        self.prepare_near_door(&openai_body, false).await?;
                     let res = client
-                        .ask(&model, &key, &body, via, s.proof_age_secs, s.near_require_pq, s.near_require_signature)
+                        .ask(
+                            &model,
+                            &key,
+                            &body,
+                            via,
+                            s.proof_age_secs,
+                            s.near_require_pq,
+                            s.near_require_signature,
+                        )
                         .await
                         .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
                     Ok(res.reply_bytes)
                 }
                 DoorRoute::Phala => { let s = self.current_settings(); let via = self.proof_route(route, s.token_tor)?;
+                    self.check_credentials_unlocked()?;
                     let key = self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
                         .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "phala_api_key_missing", PHALA_KEY_WORDS))?;
                     let res = self.build_near_client(route).await?.phala_ask(&key, &phala_door_body(&openai_body)?, via, s.proof_age_secs).await
@@ -1213,6 +1247,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                         VenicePayer::Key(key) => client.chat_completions(&key, &body).await, VenicePayer::Wallet { address, key } => {
                             let sign_in = sender.venice_sign_in(&key, &address, &client.chat_url()).await.map_err(|st| venice_wallet_failure(st, s.token_tor))?;
                             client.wallet_chat_completions(&sign_in, &body).await.map_err(|st| venice_wallet_failure(st, s.token_tor)) } } } DoorRoute::Tempo => {
+                    self.check_credentials_unlocked()?;
                     let Some(key) = self.credentials.lock().ok().and_then(|c| c.wallet_signing_key_for_kind(WalletKind::Tempo)) else {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "tempo_wallet_required", "Boundless needs a Tempo wallet with USDC.e. Set one up in Private Cloud, then try again."));
                     }; let _lock = self.tempo_gate.lock().await; let sender = self.vm_sender_client().ok_or_else(cloak_stopped)?;
@@ -1223,7 +1258,9 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                         else if !new_state.is_empty() && new_state.trim_ascii() != b"null" { Err("tempo_deposit_path is not configured; refusing to acknowledge unpersisted Tempo channel deposit".into()) }
                         else { Ok(()) }
                     }).await } DoorRoute::Surplus => {
-                    let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials(); if api_key.is_none() && wallet.is_none() {
+                    let s = self.current_settings();
+                    let (api_key, wallet) = self.surplus_credentials()?;
+                    if api_key.is_none() && wallet.is_none() {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS)); } let _lock = self.surplus_gate.lock().await;
                     if self.surplus_guard_reader.lock().ok().and_then(|g| g.clone()).is_some_and(|r| r().is_some()) {
                         return Err(DoorFailure::new(StatusCode::CONFLICT, "surplus_payment_uncertain", "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base USDC balance in Private Cloud and clear the alert before sending again."));
@@ -1249,6 +1286,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let res = if route == DoorRoute::OpenGradientPrivate {
                         svc.run_private_ohttp(s.security_profile, &body, s.token_tor, &s.spend_policy, None).await
                     } else {
+                        self.check_credentials_unlocked()?;
                         let Some((addr, key)) = self.credentials.lock().ok().and_then(|c| c.wallet_address_for_kind(WalletKind::OpenGradient).map(str::to_string).zip(c.wallet_signing_key_for_kind(WalletKind::OpenGradient))) else {
                             return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "opengradient_wallet_missing", "Create an isolated OpenGradient Base wallet in Cloud AI → OpenGradient first."));
                         };
@@ -1292,15 +1330,25 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let raw = self.complete(route, openai_body, identity).await?;
                     return crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map);
                 }
-                let (s, via, key, model, body, client) = self.prepare_near_door(&openai_body, true).await?;
+                let (s, via, key, model, body, client) =
+                    self.prepare_near_door(&openai_body, true).await?;
                 let handle = client
-                    .ask_stream(&model, &key, &body, via, s.proof_age_secs, s.near_require_pq, false, redaction_map)
+                    .ask_stream(
+                        &model,
+                        &key,
+                        &body,
+                        via,
+                        s.proof_age_secs,
+                        s.near_require_pq,
+                        false,
+                        redaction_map,
+                    )
                     .await
                     .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
                 return Ok(handle.rx);
             }
             if route == DoorRoute::Surplus {
-                let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials();
+                let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials()?;
                 if api_key.is_none() && wallet.is_none() {
                     return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_wallet_required", SURPLUS_WALLET_WORDS));
                 }

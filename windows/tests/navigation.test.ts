@@ -93,6 +93,7 @@ test("resolveScreenRoute maps both canonical and legacy tray/IPC routes", () => 
   assert.deepEqual(resolveScreenRoute("taskmarket"), { sphere: "localWork", localWorkTab: "taskmarket" });
   assert.deepEqual(resolveScreenRoute("arkhai"), { sphere: "localWork", localWorkTab: "arkhai" });
   assert.deepEqual(resolveScreenRoute("yukon"), { sphere: "localWork", localWorkTab: "yukon" });
+  assert.deepEqual(resolveScreenRoute("visa"), { sphere: "localWork", localWorkTab: "visa" });
   assert.deepEqual(resolveScreenRoute("malibu"), { sphere: "cloud", cloudTab: "malibu" });
   assert.deepEqual(resolveScreenRoute("regents"), { sphere: "regents", regentsSlug: "gallery" });
   assert.deepEqual(resolveScreenRoute("regents:gallery"), { sphere: "regents", regentsSlug: "gallery" });
