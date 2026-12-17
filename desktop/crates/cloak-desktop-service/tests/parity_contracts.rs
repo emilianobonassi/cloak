@@ -5634,6 +5634,22 @@ impl MockLoopbackHttp {
                             String::new(),
                             br#"{"data":[{"id":"demo"}]}"#.to_vec(),
                         ),
+                        ("POST", "/api/v1/cloak/device-link/start") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "linkId": "test-link", "shortCode": "123456",
+                                "qrUrl": format!("http://127.0.0.1:{port}/device"),
+                                "expiresAtUnix": 200
+                            }).to_string().into_bytes(),
+                        ),
+                        ("POST", "/api/v1/cloak/device-link/poll") => (
+                            "403 Forbidden",
+                            "application/json",
+                            String::new(),
+                            br#"{"status":"denied"}"#.to_vec(),
+                        ),
                         ("POST", "/api/v1/cloak/benchmarks") => (
                             "200 OK",
                             "application/json",
@@ -7411,5 +7427,822 @@ fn ffi_poidh_offline_contracts() {
             "wallet_balance",
         ],
         "parity_contracts::ffi_poidh_offline_contracts",
+    );
+}
+
+// Drive the real sender and guest protocols with fixed replies. No helper, socket or signer.
+#[derive(Clone, Default)]
+struct OfflineWire {
+    replies: std::io::Cursor<Vec<u8>>,
+    sent: std::sync::Arc<Mutex<Vec<u8>>>,
+}
+
+impl std::io::Read for OfflineWire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.replies.read(buf)
+    }
+}
+
+impl Write for OfflineWire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sent.lock().expect("wire").write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl OfflineWire {
+    fn reply(&mut self, kind: u8, body: &Value) {
+        cloak_door::write_wire_frame(self.replies.get_mut(), kind, body.to_string().as_bytes())
+            .expect("encode reply");
+    }
+
+    fn take_frame(&self, expected: u8) -> Vec<u8> {
+        let mut sent = self.sent.lock().expect("wire");
+        let mut frames = sent.as_slice();
+        let (tag, bytes) = cloak_door::read_wire_frame(&mut frames)
+            .expect("read frame")
+            .expect("request");
+        assert_eq!(tag, expected);
+        let consumed = sent.len() - frames.len();
+        sent.drain(..consumed);
+        bytes
+    }
+
+    fn request(&self, expected: u8) -> Value {
+        serde_json::from_slice(&self.take_frame(expected)).expect("request JSON")
+    }
+
+    fn sender(&self) -> cloak_door::SenderSidecarClient {
+        let wire = self.clone();
+        cloak_door::SenderSidecarClient::with_opener(std::sync::Arc::new(move || {
+            Ok(cloak_door::PayConnection {
+                stream: Box::new(wire.clone()),
+                hang_up: Box::new(|| {}),
+            })
+        }))
+    }
+
+    fn turn() -> Self {
+        let mut wire = Self::default();
+        cloak_door::write_wire_frame(wire.replies.get_mut(), cloak_door::SENDER_FRAME_TURN, &[])
+            .expect("grant sender turn");
+        wire
+    }
+
+    fn answered(ok: Value) -> Self {
+        let mut wire = Self::turn();
+        wire.reply(cloak_door::SENDER_FRAME_ANSWER, &json!({"ok": ok}));
+        wire
+    }
+
+    fn provider(status: u16, body: &Value) -> Self {
+        let mut wire = Self::turn();
+        wire.reply(cloak_door::SENDER_FRAME_HEAD, &json!({"status": status}));
+        wire.reply(cloak_door::SENDER_FRAME_PIECE, body);
+        wire.reply(cloak_door::SENDER_FRAME_ANSWER, &json!({"ok": {}}));
+        wire
+    }
+}
+
+#[tokio::test]
+async fn tauri_offline_arc_and_circle() {
+    use cloak_door::sender::{GATEWAY_LEAST_MAX_FEE, GATEWAY_MOST_MAX_FEE};
+    use cloak_door::{SENDER_FRAME_REQUEST, recommended_gateway_max_fee};
+
+    let wire = OfflineWire::default();
+    let sender = wire.sender();
+    let key = "0".repeat(64); // Fits the wire format but cannot sign.
+    let address = format!("0x{}", "12".repeat(20));
+    let bad = |err: cloak_door::DoorFailure, reason: &str| {
+        assert_eq!(err.code, "invalid_request_error");
+        assert!(err.message.contains(reason), "{}", err.message);
+    };
+    bad(
+        sender
+            .send_arc_usdc(&key, "invalid", 1)
+            .await
+            .expect_err("recipient"),
+        "address",
+    );
+    bad(
+        sender
+            .circle_gateway_deposit(&key, 0)
+            .await
+            .expect_err("deposit"),
+        "above",
+    );
+    bad(
+        sender
+            .circle_gateway_estimate(&address, &address, 0)
+            .await
+            .expect_err("estimate"),
+        "above",
+    );
+    bad(
+        sender
+            .circle_gateway_status("../transfer")
+            .await
+            .expect_err("transfer ID"),
+        "transfer number",
+    );
+    for limit in [GATEWAY_LEAST_MAX_FEE - 1, GATEWAY_MOST_MAX_FEE + 1] {
+        bad(
+            sender
+                .circle_gateway_transfer(&key, &address, 1, limit)
+                .await
+                .expect_err("fee"),
+            "fee limit",
+        );
+    }
+    bad(
+        sender
+            .circle_cctp_burn(&key, &address, 0, None)
+            .await
+            .expect_err("burn"),
+        "greater than",
+    );
+    bad(
+        sender
+            .circle_cctp_attestation("0x1234")
+            .await
+            .expect_err("hash"),
+        "transaction",
+    );
+    let hash = format!("0x{}", "34".repeat(32));
+    let burn = OfflineWire::answered(json!({"status":"complete", "message":"0x01"}));
+    let mut proof = burn
+        .sender()
+        .circle_cctp_attestation(&hash)
+        .await
+        .expect("burn check");
+    let req = burn.request(SENDER_FRAME_REQUEST);
+    assert_eq!(req["op"], "circle_cctp_attestation");
+    assert_eq!(req["txHash"], hash);
+    assert!(!proof.is_ready());
+    bad(
+        sender
+            .circle_cctp_mint(&key, &proof)
+            .await
+            .expect_err("unsigned"),
+        "finished",
+    );
+    proof.attestation = Some("0x02".into());
+    assert!(proof.is_ready());
+    proof.already_minted = Some(true);
+    bad(
+        sender
+            .circle_cctp_mint(&key, &proof)
+            .await
+            .expect_err("duplicate"),
+        "finished",
+    );
+    assert!(wire.sent.lock().expect("wire").is_empty());
+
+    let quote = OfflineWire::answered(json!({
+        "baseFeeUSDC": "0.4", "totalFeeUSDC": "0.4", "totalFeeMicros": "400000", "maxBlockHeight": "123"
+    }));
+    let estimate = quote
+        .sender()
+        .circle_gateway_estimate(&address, &address, 2_000_000)
+        .await
+        .expect("quote");
+    assert_eq!(
+        recommended_gateway_max_fee(estimate.total_fee_micros),
+        600_000
+    );
+    let req = quote.request(SENDER_FRAME_REQUEST);
+    assert_eq!(req["op"], "circle_gateway_estimate");
+    assert_eq!(req["sourceDomain"], 26);
+    assert_eq!(req["destinationDomain"], 6);
+    assert_eq!(req["amount"], "2000000");
+    emit_all_pass(
+        &[
+            "tauri.command.funds::send_arc_usdc",
+            "tauri.command.funds::circle_gateway_deposit",
+            "tauri.command.funds::circle_gateway_estimate",
+            "tauri.command.funds::circle_gateway_transfer",
+            "tauri.command.funds::circle_gateway_status",
+            "tauri.command.funds::circle_cctp_burn",
+            "tauri.command.funds::check_cctp_burn",
+            "tauri.command.funds::circle_cctp_mint",
+        ],
+        "parity_contracts::tauri_offline_arc_and_circle",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_boundless_channel() {
+    use cloak_door::{
+        SENDER_FRAME_ANSWER, SENDER_FRAME_KEEP, SENDER_FRAME_KEPT, SENDER_FRAME_REQUEST,
+    };
+
+    let tmp = TempDir::new().expect("deposit directory");
+    let path = tmp.path().join("deposit.json");
+    let key = "0".repeat(64);
+    let deposit = json!({"channelId": "test-channel"});
+    let closed = json!({"channelId": "test-channel", "closed": true});
+    let mut close = OfflineWire::turn();
+    close.reply(SENDER_FRAME_KEEP, &closed);
+    close.reply(SENDER_FRAME_ANSWER, &json!({"ok": {}}));
+    let err = close
+        .sender()
+        .close_boundless_channel(&key, deposit.clone(), "qwen", |_| Err("disk full".into()))
+        .await
+        .expect_err("cannot acknowledge an unsaved deposit");
+    assert_eq!(err.code, "deposit_persist_failed");
+    assert_eq!(close.request(SENDER_FRAME_REQUEST)["deposit"], deposit);
+    assert!(close.sent.lock().expect("wire").is_empty());
+    let dest = path.clone();
+    close
+        .sender()
+        .close_boundless_channel(&key, deposit, "qwen", move |bytes| {
+            cloak_core::write_owner_only_atomically(&dest, bytes).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("persist closed channel");
+    assert_eq!(close.request(SENDER_FRAME_REQUEST)["op"], "close");
+    assert!(close.take_frame(SENDER_FRAME_KEPT).is_empty());
+    assert!(close.sent.lock().expect("wire").is_empty());
+    let saved: Value =
+        serde_json::from_slice(&fs::read(path).expect("deposit")).expect("deposit JSON");
+    assert_eq!(saved, closed);
+
+    let withdraw = OfflineWire::answered(json!({"step":"requested", "transaction":"test-tx"}));
+    let receipt = withdraw
+        .sender()
+        .withdraw_boundless_channel(&key, saved)
+        .await
+        .expect("withdrawal response");
+    assert_eq!(receipt.step, "requested");
+    assert_eq!(receipt.transaction, "test-tx");
+    let req = withdraw.request(SENDER_FRAME_REQUEST);
+    assert_eq!(req["op"], "withdraw");
+    assert_eq!(req["deposit"], closed);
+    emit_all_pass(
+        &[
+            "tauri.command.funds::close_boundless_channel",
+            "tauri.command.funds::withdraw_boundless_channel",
+        ],
+        "parity_contracts::tauri_offline_boundless_channel",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_venice() {
+    use cloak_door::{SENDER_FRAME_REQUEST, VeniceClient, VeniceStopKind};
+
+    let credits = OfflineWire::provider(
+        200,
+        &json!({"data": {
+            "accessPermitted": false, "balances": {"USD": 12.5, "DIEM": "4.75"}
+        }}),
+    );
+    let client = VeniceClient::new(std::sync::Arc::new(credits.sender()), "test", true);
+    let balance = client
+        .fetch_api_key_balance("fixture")
+        .await
+        .expect("credits");
+    assert_eq!((balance.usd, balance.diem), (Some(12.5), Some(4.75)));
+    assert!(balance.via_tor && !balance.can_spend);
+    assert_eq!(
+        credits.request(SENDER_FRAME_REQUEST)["url"],
+        "https://api.venice.ai/api/v1/api_keys/rate_limits"
+    );
+
+    let terms = OfflineWire::provider(
+        402,
+        &json!({"accepts": [{
+            "scheme": "exact", "network": "eip155:1", "asset": "wrong-chain"
+        }]}),
+    );
+    let sender = terms.sender();
+    let err = sender
+        .read_venice_tokens("not an address")
+        .await
+        .expect_err("invalid holdings address");
+    assert_eq!(err.message, "Invalid Base wallet address.");
+    assert!(terms.sent.lock().expect("wire").is_empty());
+    let stop = sender
+        .add_venice_credit_with_guard("", "", 1_000_000, "test", None, None, |_| {
+            panic!("unsupported terms must not reach signing")
+        })
+        .await
+        .expect_err("no Base USDC terms");
+    assert_eq!(stop.kind, VeniceStopKind::NotUsdc);
+    assert!(!stop.sent);
+    assert_eq!(
+        terms.request(SENDER_FRAME_REQUEST)["url"],
+        "https://api.venice.ai/api/v1/x402/top-up"
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.funds::get_venice_credit_balance",
+            "tauri.command.funds::get_venice_onchain_holdings",
+            "tauri.command.funds::top_up_venice_credit",
+        ],
+        "parity_contracts::tauri_offline_venice",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_surplus() {
+    use cloak_core::surplus::{
+        SURPLUS_MAX_PERMIT2_APPROVAL_MICRO_USD, SurplusError, SurplusPaymentGuard,
+        SurplusPaymentGuardResolution, validate_permit2_approval_cap,
+    };
+    use cloak_door::{SENDER_FRAME_REQUEST, SurplusClient};
+
+    let wire = OfflineWire::answered(json!({
+        "usdcBalance": "450000", "permit2Allowance": "0x100", "hasMinimumGas": false
+    }));
+    let address = format!("0x{}", "23".repeat(20));
+    let status = wire
+        .sender()
+        .surplus_permit2_status(&address)
+        .await
+        .expect("Permit2 status");
+    assert_eq!(
+        wire.request(SENDER_FRAME_REQUEST)["op"],
+        "surplus_permit2_status"
+    );
+    assert_eq!(status.address, address);
+    assert_eq!(status.usdc_balance_micro_usd, 450_000);
+    assert_eq!(status.allowance_micro_usd, 256);
+    assert!(status.upto_ready && !status.has_gas_for_approval);
+    let guard = SurplusPaymentGuard::new(Some(address), 50_000, Some(500_000), 100, None);
+    let settle = |nonce| guard.evaluate_with_nonce(status.usdc_balance_micro_usd, Some(nonce), 101);
+    assert_eq!(settle(false), SurplusPaymentGuardResolution::StillPending);
+    assert_eq!(settle(true), SurplusPaymentGuardResolution::Settled);
+
+    let cap = SURPLUS_MAX_PERMIT2_APPROVAL_MICRO_USD;
+    assert!(matches!(
+        validate_permit2_approval_cap(0, true),
+        Err(SurplusError::Permit2ChangeBlockedWhileUncertain)
+    ));
+    assert!(validate_permit2_approval_cap(0, false).is_ok());
+    assert!(validate_permit2_approval_cap(cap, false).is_ok());
+    assert!(matches!(
+        validate_permit2_approval_cap(cap + 1, false),
+        Err(SurplusError::Permit2AllowanceOutOfRange { .. })
+    ));
+    let revoke = OfflineWire::answered(json!({"transaction":"test-revoke"}));
+    let receipt = revoke
+        .sender()
+        .surplus_permit2_approve(&"0".repeat(64), 0)
+        .await
+        .expect("revoke");
+    assert_eq!(receipt, "test-revoke");
+    let req = revoke.request(SENDER_FRAME_REQUEST);
+    assert_eq!(req["op"], "surplus_permit2_approve");
+    assert_eq!(req["amount"], "0");
+
+    let probe = OfflineWire::provider(402, &json!({}));
+    let client = SurplusClient::new(std::sync::Arc::new(probe.sender()), "test", false);
+    let cfg = cloak_core::CloakConfig::default();
+    let err = client
+        .probe_route(
+            "openai/gpt-4o-mini",
+            true,
+            cfg.surplus_privacy_level,
+            cfg.surplus_route_objective,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&cfg.spend_policy),
+            |_| panic!("a probe without a wallet must not sign"),
+        )
+        .await
+        .expect_err("payment requires a wallet");
+    assert_eq!(err.code, "surplus_wallet_required");
+    let req = probe.request(SENDER_FRAME_REQUEST);
+    assert_eq!(req["op"], "surplus");
+    assert_eq!(req["headers"]["x-si-require"], "data.zdr");
+    assert!(req["headers"].get("payment-signature").is_none());
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::surplus_permit2_status",
+            "tauri.command.parity_070::surplus_permit2_approve",
+            "tauri.command.parity_070::probe_surplus_route",
+        ],
+        "parity_contracts::tauri_offline_surplus",
+    );
+}
+
+#[test]
+fn tauri_offline_permission_prompts() {
+    use cloak_platform::chrome::{
+        PermissionDecision, PermissionHudController, PermissionPrompt, TransientSurfaceKind,
+        TransientWindowManager,
+    };
+
+    let mut windows = TransientWindowManager::default();
+    let mut hud = PermissionHudController::default();
+    let prompt = |id: &str| PermissionPrompt {
+        id: id.into(),
+        app_name: "Claude Code".into(),
+        tool_name: "cloak_get_ai_profile".into(),
+        resource_scope: "Approved profile categories".into(),
+    };
+    let kind = TransientSurfaceKind::PermissionHud;
+    assert!(hud.active().is_none());
+    let preview = prompt("preview");
+    hud.enqueue(preview.clone(), &mut windows);
+    let first = hud.generation();
+    let slot = windows.slot(kind).expect("preview");
+    assert!(slot.visible && slot.has_sensitive_state);
+    hud.enqueue(prompt("next"), &mut windows);
+    assert_eq!(hud.active(), Some(&preview));
+    assert_eq!(hud.queue_len(), 1);
+    assert_eq!(
+        hud.resolve(first, PermissionDecision::Deny, &mut windows),
+        Some((preview.id, PermissionDecision::Deny))
+    );
+    assert_eq!(
+        hud.resolve(first, PermissionDecision::AllowOnce, &mut windows),
+        None
+    );
+    assert_eq!(hud.active(), Some(&prompt("next")));
+    assert_eq!(
+        hud.resolve(
+            hud.generation(),
+            PermissionDecision::AllowOnce,
+            &mut windows
+        ),
+        Some(("next".into(), PermissionDecision::AllowOnce))
+    );
+    assert!(hud.active().is_none());
+    let slot = windows.slot(kind).expect("hidden HUD");
+    assert!(!slot.visible && !slot.has_sensitive_state);
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::preview_permission_hud",
+            "tauri.command.parity_070::get_active_permission_prompt",
+            "tauri.command.parity_070::respond_permission_prompt",
+        ],
+        "parity_contracts::tauri_offline_permission_prompts",
+    );
+}
+
+#[test]
+fn tauri_offline_knowledge_rollback() {
+    use cloak_core::knowledge_history::{KnowledgeHistoryStore, KnowledgeSnapshotKind};
+    use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
+
+    let tmp = TempDir::new().expect("knowledge history");
+    let history = KnowledgeHistoryStore::open(tmp.path());
+    let mut inbox = PrivateInboxStore::open(tmp.path());
+    let note = inbox
+        .add_item(
+            None,
+            "Keep this note".into(),
+            PrivateInboxSource::Note,
+            None,
+        )
+        .expect("note");
+    let capture = |store: &PrivateInboxStore, label| {
+        let bytes = store.serialize_state().expect("inbox state");
+        history
+            .capture(
+                KnowledgeSnapshotKind::Inbox,
+                label,
+                std::str::from_utf8(&bytes).expect("UTF-8"),
+            )
+            .expect("capture")
+    };
+    let original = capture(&inbox, "Before deletion");
+    inbox.delete(note.id).expect("delete");
+    let backup = capture(&inbox, "Before rollback");
+    let restore = |store: &mut PrivateInboxStore, id| {
+        let snap = history.get(id).expect("saved snapshot");
+        assert_eq!(snap.meta.kind, KnowledgeSnapshotKind::Inbox);
+        store
+            .restore_state(snap.payload_utf8.as_bytes())
+            .expect("restore inbox");
+    };
+    restore(&mut inbox, original.id);
+    assert_eq!(PrivateInboxStore::open(tmp.path()).list(), [note]);
+    restore(&mut inbox, backup.id);
+    assert!(PrivateInboxStore::open(tmp.path()).list().is_empty());
+    emit_pass(
+        "tauri.command.parity_070::rollback_knowledge_snapshot",
+        "parity_contracts::tauri_offline_knowledge_rollback",
+    );
+}
+
+#[test]
+fn tauri_offline_wallet_and_clipboard_ownership() {
+    use cloak_core::{EncryptedCredentialStore, PrivacyShield, SecretStore, WalletKind};
+    use cloak_platform::ClipboardGuard;
+    #[cfg(target_os = "linux")]
+    use cloak_platform::linux::LinuxClipboardGuard as Guard;
+    #[cfg(target_os = "macos")]
+    use cloak_platform::macos::MacOsClipboardGuard as Guard;
+    #[cfg(target_os = "windows")]
+    use cloak_platform::windows::WindowsClipboardGuard as Guard;
+
+    let tmp = TempDir::new().expect("isolated wallet");
+    let path = tmp.path().join("credentials.enc");
+    let local = || SecretStore::with_local_key_file(tmp.path());
+    let mut store = EncryptedCredentialStore::open(&path, local()).expect("empty store");
+    let wallet = store
+        .create_wallet(WalletKind::Arc, "Fixture")
+        .expect("test wallet");
+    let locked = EncryptedCredentialStore::open_locked(&path, local(), "locked");
+    assert!(locked.is_locked() && locked.wallet_private_key_by_id(wallet.id).is_none());
+    assert!(store.wallet_private_key_by_id(uuid::Uuid::nil()).is_none());
+    let (address, key) = store
+        .wallet_private_key_by_id(wallet.id)
+        .expect("wallet by ID");
+    assert_eq!(address, wallet.address);
+    assert!(key.starts_with("0x") && key.len() == 66);
+    assert!(
+        !serde_json::to_string(&wallet)
+            .expect("public metadata")
+            .contains(key)
+    );
+
+    // The platform guard retains only a digest. It never reads or writes the system clipboard.
+    let guard = Guard::default();
+    assert!(!guard.clear_owned_secret().expect("empty guard"));
+    guard.write_owned_secret(key).expect("track key");
+    assert!(guard.matches_owned_secret(key));
+    assert!(!guard.matches_owned_secret("later copy"));
+    assert!(guard.clear_owned_secret().expect("release key"));
+    assert!(!guard.matches_owned_secret(key));
+    assert!(!guard.clear_owned_secret().expect("already cleared"));
+
+    let text = format!("Before ghp_{} after", "a1B2".repeat(9));
+    let (clean, count) = PrivacyShield::scrub_secrets(&text);
+    assert_eq!(count, 1);
+    assert_eq!(clean, "Before [REDACTED_SECRET] after");
+    assert_eq!(PrivacyShield::scrub_secrets(&clean), (clean, 0));
+    emit_all_pass(
+        &[
+            "tauri.command.funds::reveal_wallet_private_key",
+            "tauri.command.clipboard_guard::copy_private_key",
+            "tauri.command.clipboard_guard::clear_clipboard",
+            "tauri.command.clipboard_guard::scrub_clipboard_secrets",
+        ],
+        "parity_contracts::tauri_offline_wallet_and_clipboard_ownership",
+    );
+}
+
+fn offline_account(dir: &Path, base: &str) -> cloak_core::regents_account::RegentsAccountManager {
+    cloak_core::regents_account::RegentsAccountManager::with_api_base(
+        dir,
+        cloak_core::SecretStore::with_local_key_file(dir),
+        base,
+        true,
+    )
+    .expect("isolated account")
+}
+
+#[tokio::test]
+async fn tauri_offline_regents_account() {
+    use cloak_core::regents_account::RegentsAccountError as Error;
+
+    let tmp = TempDir::new().expect("account directory");
+    let manager = offline_account(tmp.path(), "http://127.0.0.1:1");
+    let dest = tmp.path().join("packages");
+    for profile in [SecurityProfile::LocalOnly, SecurityProfile::AnonCloud] {
+        assert!(matches!(
+            manager
+                .start_device_link(profile, "Fixture", current_platform(), "test")
+                .await,
+            Err(Error::ProfileBlocked(_))
+        ));
+        assert!(matches!(
+            manager.refresh_summary(profile).await,
+            Err(Error::ProfileBlocked(_))
+        ));
+        assert!(matches!(
+            manager.fetch_techtree_orders(profile).await,
+            Err(Error::ProfileBlocked(_))
+        ));
+        assert!(matches!(
+            manager
+                .download_techtree_order_package(profile, "ab12", None, None, &dest)
+                .await,
+            Err(Error::ProfileBlocked(_))
+        ));
+    }
+    let cloud = SecurityProfile::PrivateCloud;
+    assert!(!manager.status(cloud).expect("status").connected);
+    assert!(matches!(
+        manager.refresh_summary(cloud).await,
+        Err(Error::ChallengeRejected(_))
+    ));
+    assert!(matches!(
+        manager.fetch_techtree_orders(cloud).await,
+        Err(Error::ChallengeRejected(_))
+    ));
+    assert!(matches!(
+        manager
+            .download_techtree_order_package(cloud, "../ab12", None, None, &dest)
+            .await,
+        Err(Error::InvalidEndpoint(_))
+    ));
+    assert!(matches!(
+        manager
+            .download_techtree_order_package(cloud, "ab12", Some("bad-digest"), None, &dest)
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        manager
+            .download_techtree_order_package(cloud, "ab12", None, None, &dest)
+            .await,
+        Err(Error::ChallengeRejected(_))
+    ));
+    assert!(!dest.exists());
+    emit_all_pass(
+        &[
+            "tauri.command.regents_account::start_regents_device_link",
+            "tauri.command.regents_account::refresh_regents_account",
+            "tauri.command.regents_account::list_regents_techtree_orders",
+            "tauri.command.regents_account::download_regents_techtree_package",
+        ],
+        "parity_contracts::tauri_offline_regents_account",
+    );
+}
+
+#[tokio::test]
+async fn tauri_loopback_regents_device_poll() {
+    use cloak_core::regents_account::{DeviceLinkPollStatus, RegentsAccountError};
+
+    let tmp = TempDir::new().expect("device link");
+    let server = MockLoopbackHttp::start();
+    let mut manager = offline_account(tmp.path(), &server.base_url);
+    manager.set_clock_override_unix(Some(100));
+    let cloud = SecurityProfile::PrivateCloud;
+    let link = manager
+        .start_device_link(cloud, "Fixture", current_platform(), "test")
+        .await
+        .expect("local challenge");
+    assert!(matches!(
+        manager
+            .poll_device_link(SecurityProfile::LocalOnly, &link)
+            .await,
+        Err(RegentsAccountError::ProfileBlocked(_))
+    ));
+    assert_eq!(server.recorded_requests().len(), 1);
+    assert_eq!(
+        manager
+            .poll_device_link(cloud, &link)
+            .await
+            .expect("denial"),
+        DeviceLinkPollStatus::Denied
+    );
+    manager.set_clock_override_unix(Some(link.expires_at_unix));
+    assert!(matches!(
+        manager.poll_device_link(cloud, &link).await,
+        Err(RegentsAccountError::ChallengeExpired)
+    ));
+    assert_eq!(
+        server.recorded_requests(),
+        [
+            ("POST".into(), "/api/v1/cloak/device-link/start".into()),
+            ("POST".into(), "/api/v1/cloak/device-link/poll".into()),
+        ]
+    );
+    assert!(!manager.status(cloud).expect("account state").connected);
+    emit_pass(
+        "tauri.command.regents_account::poll_regents_device_link",
+        "parity_contracts::tauri_loopback_regents_device_poll",
+    );
+}
+
+#[test]
+fn tauri_offline_dataset_level_and_download_policy() {
+    use cloak_core::{CloakConfig, check_provisioning_allowed};
+    use cloak_desktop_service::inspect_readonly_host_dir;
+
+    let tmp = TempDir::new().expect("offline data");
+    let path = tmp.path().join("config.json");
+    let folder = tmp.path().join("offline-data/kiwix");
+    let pack = || {
+        inspect_readonly_host_dir(Some(tmp.path()))
+            .offline_packs
+            .into_iter()
+            .find(|p| p.id == "kiwix")
+            .expect("Kiwix pack")
+    };
+    let mut config = CloakConfig::default();
+    config.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    config.offline_session_enforced = true;
+    for level in [2, 3] {
+        config.offline_data_levels.insert("kiwix".into(), level);
+        config.save(&path).expect("save level");
+        assert_eq!(pack().active_level, level);
+    }
+    let saved = CloakConfig::load_or_default(&path);
+    let download =
+        |profile, offline| check_provisioning_allowed(profile, offline, "Offline dataset download");
+    let err =
+        download(saved.security_profile(), saved.offline_session_enforced).expect_err("offline");
+    assert!(err.contains("Offline Session"));
+    assert!(download(SecurityProfile::LocalOnly, false).is_err());
+    assert!(download(SecurityProfile::AnonCloud, false).is_err());
+    assert!(download(saved.security_profile(), false).is_ok());
+    assert!(!folder.exists());
+
+    let datasets: Vec<Value> =
+        serde_json::from_str(cloak_core::models::OFFLINE_DATASETS_JSON).expect("catalog");
+    let kiwix = datasets.iter().find(|d| d["id"] == "kiwix").expect("Kiwix");
+    let name = kiwix["files"][0]["installedName"]
+        .as_str()
+        .expect("filename");
+    fs::create_dir_all(&folder).expect("pack directory");
+    let partial = folder.join(format!("{name}.part"));
+    fs::write(&partial, b"fixture").expect("partial file");
+    assert_eq!(pack().installed_files, 0);
+    fs::rename(partial, folder.join(name)).expect("finish file");
+    let installed = pack();
+    assert_eq!(
+        (
+            installed.active_level,
+            installed.installed_files,
+            installed.installed_bytes
+        ),
+        (3, 1, 7)
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.offline_data::set_offline_data_level",
+            "tauri.command.offline_data::download_offline_data",
+        ],
+        "parity_contracts::tauri_offline_dataset_level_and_download_policy",
+    );
+}
+
+#[test]
+fn tauri_offline_agent_task_interruption() {
+    use cloak_core::agent_home::{DurableJob, JobJournal, JobState};
+    use cloak_core::agent_task::{
+        PiEvent, RunnerRequest, RunnerStop, TaskEnd, TaskLines, run_task,
+    };
+    use cloak_desktop_service::domains::agent_home::AGENT_TURN_OP_ID;
+
+    let tmp = TempDir::new().expect("agent jobs");
+    let mut journal = JobJournal::open(tmp.path()).expect("journal");
+    let request = RunnerRequest {
+        session: uuid::Uuid::new_v4().to_string(),
+        task: "Read notes.md".into(),
+        model: "fixture".into(),
+        pass: "offline".into(),
+    };
+    let now = Utc::now();
+    let job = journal
+        .upsert(DurableJob {
+            job_id: uuid::Uuid::new_v4(),
+            op_id: AGENT_TURN_OP_ID.into(),
+            state: JobState::Running,
+            checkpoint_json: Some(json!({"threadId": request.session, "runGeneration": 1})),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        })
+        .expect("start agent job");
+    assert!(journal.confirm_stop(job.job_id, now).is_err());
+
+    let mut wire = OfflineWire::default();
+    wire.reply(
+        b'O',
+        &json!({"type":"tool_execution_start","toolName":"read","args":{"path":"notes.md"}}),
+    );
+    let mut lines = TaskLines::default();
+    let result = run_task(&mut wire, &request, |line| {
+        let step = lines
+            .take(PiEvent::read(line).expect("guest event"))
+            .expect("tool step");
+        assert_eq!(step.tool, "read");
+        assert_eq!(step.detail.as_deref(), Some("notes.md"));
+        let stop = journal.request_stop(job.job_id, now).expect("request stop");
+        assert_eq!(stop.state, JobState::StopRequested);
+    });
+    assert_eq!(
+        wire.request(b'T'),
+        serde_json::to_value(&request).expect("task JSON")
+    );
+    assert_eq!(result, Err(RunnerStop::Ended));
+    assert_eq!(lines.ending(result.err(), true), TaskEnd::Stopped);
+    let stopped = journal
+        .confirm_stop(job.job_id, now)
+        .expect("confirm stop after guest EOF");
+    assert_eq!(stopped.state, JobState::Stopped);
+    assert!(journal.request_stop(job.job_id, now).is_err());
+    let reopened = JobJournal::open(tmp.path()).expect("reopen journal");
+    assert_eq!(reopened.list().expect("jobs"), [stopped]);
+    emit_all_pass(
+        &[
+            "tauri.command.agent_tasks::start_agent_task",
+            "tauri.command.agent_tasks::stop_agent_task",
+        ],
+        "parity_contracts::tauri_offline_agent_task_interruption",
     );
 }
