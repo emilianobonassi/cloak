@@ -1742,6 +1742,7 @@ async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
 }
 
 fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntime) {
+    crate::pearl::cancel_active_playground(&runtime.data_dir);
     if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
     cloak_core::visa::stop();
     runtime.phone_companion.shutdown();
@@ -1761,6 +1762,7 @@ async fn teardown_offline_or_local(
     cancel_imports: bool,
 ) -> AppStateSnapshot {
     runtime.stop_cloud_chat_turns(false);
+    crate::pearl::cancel_active_playground(&runtime.data_dir);
     shutdown_near_helper();
     if let Some(c) = app.try_state::<Arc<Control>>() {
         c.force_local_only().await;
@@ -1978,6 +1980,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
                 snap = teardown_offline_or_local(&app, &runtime, true).await;
             } else {
                 runtime.stop_cloud_chat_turns(false);
+                crate::pearl::cancel_active_playground(&runtime.data_dir);
                 shutdown_near_helper();
                 teardown_restricted_cloud_integrations(&app, &runtime);
                 runtime.invalidate_sender_client().await;
@@ -2811,7 +2814,10 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                         }
                         Ok(tr) => {
                             let settings = CloudRouteSettings::from_config(cfg);
-                            if let Some(ref mut guard) = pearl_guard { guard.mark_sent(); }
+                            if let Some(ref mut guard) = pearl_guard {
+                                guard.set_privacy_masked_count(ctx.redaction_map.len().min(u32::MAX as usize) as u32);
+                                guard.mark_sent();
+                            }
                             let pearl_progress = std::sync::Mutex::new((
                                 String::new(),
                                 Option::<String>::None,

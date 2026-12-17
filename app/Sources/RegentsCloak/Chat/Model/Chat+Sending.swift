@@ -204,6 +204,7 @@ extension Chat {
                     var pearlHandle: PearlReservationHandle?
                     let pearlResidency = PearlResidency(rawValue: self.settings.pearlResidency) ?? .global
                     let pearlPosture = PearlStorePromptsPosture(rawValue: self.settings.pearlStorePrompts) ?? .unknownUserDeclared
+                    let pearlViaTor = self.settings.pearlTor
                     let pearlHost: String = {
                         switch pearlResidency {
                         case .global: return "inference.pearlresearch.ai"
@@ -219,7 +220,7 @@ extension Chat {
                             completionTokens: toks.map { UInt64(max(0, $0.output)) },
                             cachedPromptTokens: cached.map { UInt64(max(0, $0)) },
                             estimatedMicroUsd: cost, status: status, clientStopped: stopped,
-                            storePromptsPosture: pearlPosture, redactedSummary: summary
+                            storePromptsPosture: pearlPosture, viaTor: pearlViaTor, redactedSummary: summary
                         )
                     }
                     let finishCancelledPearl: () async -> Void = {

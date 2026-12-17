@@ -3199,6 +3199,24 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
     match op {
         "pearl.load_state" => val(cloak_core::load_pearl_state(&dir)),
         "pearl.spend_summary" => val(cloak_core::pearl_active_spend_summary(&dir, now)),
+        "pearl.reset_session_spend" => val(cloak_core::pearl_reset_session_spend(&dir, now)),
+        "pearl.preview_egress" => {
+            let st = cloak_core::load_pearl_state(&dir);
+            let private_terms = params.get("privateTerms").and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let policy = cloak_core::PrivacyShieldPolicy {
+                block_secrets: jp.bool("blockSecrets", true),
+                mask_entities: jp.bool("maskEntities", true),
+                private_terms,
+                ..cloak_core::PrivacyShieldPolicy::default()
+            };
+            val(cloak_core::preview_pearl_egress(
+                &st, jp.opt("modelId").or_else(|| jp.opt("model")),
+                jp.opt("systemPrompt").unwrap_or(""),
+                jp.opt("userPrompt").or_else(|| jp.opt("prompt")).unwrap_or(""), &policy,
+            ))
+        }
         "pearl.save_profile" => {
             let mut profile: cloak_core::PearlConnectionProfile =
                 parse_params(params.get("profile").cloned().unwrap_or(params))?;

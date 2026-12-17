@@ -165,6 +165,7 @@ export const cloakIpc = {
     onCommandWheelOpened: ev<{ holdMode: boolean }>("cloak://commandwheel-opened"), onTripwirePrompt: ev<T.TripwirePromptEvent>("cloak://tripwire-prompt"),
     onClipboardSecretDetected: ev<T.ClipboardSecretAlertDto>("cloak://clipboard-secret-detected"), onPermissionPrompt: ev<T.ContextPermissionPrompt>("cloak://permission-prompt"),
     onNetworkTelemetry: ev<T.NetworkTelemetrySnapshotDto>("cloak://network-telemetry"),
+    onPearlStream: ev<{ runId: string, kind: string, delta?: string, status?: string }>("cloak://pearl-stream"),
   }),
   ...bindSig({
     onAppsChanged: "cloak://apps-changed", onActivityChanged: "cloak://activity-changed", onTorChanged: "cloak://tor-changed", onCoverLogChanged: "cloak://cover-log-changed",

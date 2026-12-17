@@ -355,7 +355,7 @@ struct LocalWorkWorkspaceView: View {
                 onExternalURL: { confirmExternalURL = $0 }
             )
         case .pearl:
-            PearlWorkspaceView(settings: settings, supervisor: supervisor)
+            PearlWorkspaceView(settings: settings, supervisor: supervisor, isVisible: isVisible)
         }
     }
 

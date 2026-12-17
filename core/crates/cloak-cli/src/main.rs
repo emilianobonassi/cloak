@@ -154,6 +154,15 @@ enum PearlAction {
     ValidateJson { #[arg(long)] schema: String, #[arg(long)] candidate: String },
     /// Show recent redacted Pearl usage receipts.
     Receipts { #[arg(long, default_value_t = 20)] limit: u64 },
+    /// Preview local Privacy Shield redaction, residency host, and cost without sending a request.
+    Preview {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "")]
+        system: String,
+        #[arg(long)]
+        prompt: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1897,6 +1906,28 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
         offline_session_enforced: cfg.offline_session_enforced,
         tor_running: false,
     };
+    if let PearlAction::Preview { model, system, prompt } = action {
+        let mut st = cloak_core::load_pearl_state(&dir);
+        st.profile.via_tor = cfg.pearl_tor;
+        let preview = cloak_core::preview_pearl_egress(
+            &st,
+            model.as_deref(),
+            &system,
+            &prompt,
+            &cfg.privacy_shield_policy(),
+        );
+        let val = serde_json::to_value(&preview).unwrap_or_else(|_| json!({}));
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()));
+        } else {
+            let status = if preview.allowed { "allowed" } else { "blocked" };
+            println!(
+                "Pearl Preview ({status}) · {} · {} · {} masked · Local AI $0.00",
+                preview.residency_host, preview.transport_label, preview.masked_pii_count
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let (tool, args) = match action {
         PearlAction::Status => ("cloak_pearl_status", json!({})),
         PearlAction::Models { query } => ("cloak_pearl_list_models", json!({ "query": query.unwrap_or_default() })),
@@ -1905,6 +1936,7 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
             ("cloak_pearl_validate_json", json!({ "schema": s_val, "candidate": candidate }))
         }
         PearlAction::Receipts { limit } => ("cloak_pearl_audit_receipts", json!({ "limit": limit })),
+        PearlAction::Preview { .. } => unreachable!(),
     };
     let res = cloak_core::dispatch_pearl_mcp_tool(&ctx, tool, &args).map_err(|e| e.to_string())?;
     if as_json {

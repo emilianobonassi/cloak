@@ -1934,7 +1934,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let pearl_data_dir = (route == DoorRoute::Pearl).then(|| state.taskmarket_data_dir());
     let mut pearl_guard = if let Some(ref pdir) = pearl_data_dir {
         match cloak_core::PearlReservationGuard::reserve(pdir, held_micro_usd_est) {
-            Ok(g) => Some(g),
+            Ok(mut g) => {
+                g.set_privacy_masked_count(masked_count.min(u32::MAX as usize) as u32);
+                Some(g)
+            }
             Err(e) => {
                 return reject_before_send(
                     reservation_id,
@@ -2214,7 +2217,7 @@ fn settle_pearl_door_guard(
         &st.profile,
         cloak_core::PearlReceiptInput {
             endpoint_host, model_id, upstream_request_id, usage, estimated_micro_usd,
-            status, partial_stream, client_stopped, raw_summary,
+            status, partial_stream, client_stopped, raw_summary, ..Default::default()
         },
     );
     let _ = active.settle_with_receipt(receipt);
