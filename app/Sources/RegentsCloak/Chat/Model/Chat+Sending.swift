@@ -215,7 +215,7 @@ extension Chat {
                             completionTokens: toks.map { UInt64(max(0, $0.output)) },
                             cachedPromptTokens: cached.map { UInt64(max(0, $0)) },
                             estimatedMicroUsd: cost, status: status, clientStopped: stopped,
-                            storePromptsPosture: pearlPosture, redactedSummary: summary
+                            storePromptsPosture: pearlPosture, viaTor: self.settings.pearlTor, redactedSummary: summary
                         )
                     }
                     let finishCancelledPearl: () async -> Void = {

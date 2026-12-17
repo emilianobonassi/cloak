@@ -590,7 +590,7 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
       ...prev, [key]: key === "conc" ? Math.max(1, Math.min(16, Number(val) || 1)) : val,
     }));
   };
-  const setQ = (key: keyof typeof queries) => (val: string | Capability | null) =>
+  const setQ = <K extends keyof typeof queries>(key: K) => (val: (typeof queries)[K]) =>
     setQueries((prev) => ({ ...prev, [key]: val }));
   const refreshBtnDisabled = !snap?.hasApiKey || !allowed || refreshModelsAct.busy || torBlocked;
 
