@@ -56,7 +56,6 @@ const TEMPO_USDCE_ADDRESS: &str = "0x20C000000000000000000000b9537d11c60E8b50";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 const QUOTE_SIM_ADDRESS: &str = "0x000000000000000000000000000000000000dEaD";
 const MAX_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
-const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const PERMIT_MAX_FUTURE_VALID_AFTER_SECS: u64 = 300;
 const PERMIT_MAX_LIFETIME_SECS: u64 = 86_400;
 
@@ -323,11 +322,8 @@ fn lookup_bridge_addresses_readonly(
     dest: BridgeAsset,
 ) -> (String, String, bool) {
     let cred_path = data_dir.join("credentials.enc");
-    if read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-        .ok()
-        .flatten()
-        .is_some()
-        && let Ok(store) = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+    if let Ok(store) =
+        EncryptedCredentialStore::open_existing(&cred_path, SecretStore::new(data_dir))
     {
         let u = wallet_address_for_bridge_asset(&store, origin);
         let r = wallet_address_for_bridge_asset(&store, dest);
@@ -678,11 +674,7 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
                     0,
                 )
             }
-            Ok(_) => match read_bounded_regular_file_if_present(
-                &cred_path,
-                MAX_VAULT_FILE_BYTES,
-                "credentials.enc",
-            ) {
+            Ok(_) => match EncryptedCredentialStore::read_sealed_if_present(&cred_path) {
                 Ok(None) => (
                     "No credentials.enc on disk yet (create a wallet or save an API key first)"
                         .into(),
@@ -698,10 +690,16 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
                     corrupt_details.push(format!("credentials.enc: {msg}"));
                     (msg, true, 0, 0)
                 }
-                Ok(Some(_)) => {
-                    match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)) {
+                Ok(Some(bytes)) => {
+                    let backing =
+                        SecretStore::envelope_backing(&bytes).map_or("Unknown", |b| b.label());
+                    match EncryptedCredentialStore::open_from_bytes(
+                        &cred_path,
+                        SecretStore::new(data_dir),
+                        &bytes,
+                    ) {
                         Ok(store) => (
-                            format!("Readable ({})", store.secret_backing_status().label),
+                            format!("Readable ({backing})"),
                             false,
                             store.list_wallets().len(),
                             store.configured_provider_ids().len(),
@@ -732,8 +730,6 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
     }
 }
 
-// Core opens credentials and imports archives by path. Keep the bounded reads until
-// those APIs can consume the checked bytes directly. A path can change on reopen.
 fn export_cloakvault_to_path(
     data_dir: &Path,
     dest: &Path,
@@ -743,32 +739,16 @@ fn export_cloakvault_to_path(
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     cloak_core::storage::with_file_lock(&cred_path, || {
-        Ok::<Result<VaultExportSummary, String>, std::io::Error>((|| {
-            let _ = read_bounded_regular_file_if_present(
-                &cred_path,
-                MAX_VAULT_FILE_BYTES,
-                "credentials.enc",
-            )
-            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-            let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-            store
-                .export_cloakvault(passphrase, dest)
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))
-        })())
+        let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))?;
+        store.export_cloakvault(passphrase, dest)
     })
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))
 }
 
 fn verify_cloakvault_file(source: &Path, passphrase: &str) -> Result<String, String> {
-    let bytes = read_bounded_regular_file_if_present(
-        source,
-        WalletRecoveryVault::MAX_VAULT_BYTES as u64,
-        "cloakvault",
-    )
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-    .ok_or_else(|| "Selected .cloakvault file was not found.".to_owned())?;
-    let payload = WalletRecoveryVault::open(&bytes, passphrase)
+    let bytes = EncryptedCredentialStore::read_cloakvault(source)
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    let payload = EncryptedCredentialStore::inspect_cloakvault_bytes(&bytes, passphrase)
         .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let wallets: Vec<String> = payload
         .entries
@@ -788,31 +768,15 @@ fn import_cloakvault_from_path(
     source: &Path,
     passphrase: &str,
 ) -> Result<VaultImportSummary, String> {
-    let _ = read_bounded_regular_file_if_present(
-        source,
-        WalletRecoveryVault::MAX_VAULT_BYTES as u64,
-        "cloakvault",
-    )
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-    .ok_or_else(|| "Selected .cloakvault file was not found.".to_owned())?;
+    let bytes = EncryptedCredentialStore::read_cloakvault(source)
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     cloak_core::storage::with_file_lock(&cred_path, || {
-        Ok::<Result<VaultImportSummary, String>, std::io::Error>((|| {
-            let _ = read_bounded_regular_file_if_present(
-                &cred_path,
-                MAX_VAULT_FILE_BYTES,
-                "credentials.enc",
-            )
-            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-            let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-            store
-                .import_cloakvault(source, passphrase)
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))
-        })())
+        let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))?;
+        store.import_cloakvault_bytes(&bytes, passphrase)
     })
-    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))
 }
 
 pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div {

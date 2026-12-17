@@ -36,7 +36,8 @@ use cloak_core::secrets_broker::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{
-    SecretStore, make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path,
+    FileAccess, SecretStore, make_owner_only_dir, open_verified_regular_file,
+    read_bounded_regular_file_if_present, reject_symlink_path, remove_verified_file,
     set_owner_only_file_permissions, write_owner_only_atomically,
 };
 use cloak_platform::OwnerPresenceAuth;
@@ -247,56 +248,20 @@ fn load_or_create_sealed_kv_key(data_dir: &Path) -> Result<[u8; 32], String> {
 
 fn remove_sealed_kv_key(data_dir: &Path) -> Result<(), String> {
     let key_path = data_dir.join(KV_SEALED_KEY_FILE);
-    reject_symlink_path(&key_path)
-        .map_err(|e| format!("Could not access the sealed cache key: {e}"))?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let mut file = match options.open(&key_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "Could not open the sealed cache key for removal: {e}"
-            ));
-        }
+    let Some(mut file) =
+        open_verified_regular_file(&key_path, FileAccess::WriteForRemoval, "sealed cache key")
+            .map_err(|e| format!("Could not open the sealed cache key for removal: {e}"))?
+    else {
+        return Ok(());
     };
     let meta = file
         .metadata()
         .map_err(|e| format!("Could not inspect the sealed cache key: {e}"))?;
-    if !meta.is_file() {
-        return Err("The sealed cache key is not a regular file.".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(
-                "The sealed cache key has another file link. It was left unchanged.".into(),
-            );
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("The sealed cache key path is redirected. It was left unchanged.".into());
-        }
-    }
     let len = meta.len().min(MAX_SEALED_KEY_BYTES) as usize;
     file.write_all(&vec![0; len])
         .map_err(|e| format!("Could not clear the sealed cache key: {e}"))?;
-    drop(file);
-    fs::remove_file(&key_path).map_err(|e| format!("Could not remove the sealed cache key: {e}"))
+    remove_verified_file(&key_path, file)
+        .map_err(|e| format!("Could not remove the sealed cache key: {e}"))
 }
 
 fn snapshot_from_kv_state(st: &KvCacheOwnerState, shred_in_flight: bool) -> KvCacheRuntimeSnapshot {

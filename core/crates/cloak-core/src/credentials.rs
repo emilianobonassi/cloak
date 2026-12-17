@@ -17,6 +17,7 @@ use crate::storage::{self, SecretBacking, SecretBackingStatus, SecretStore, Stor
 use crate::vault::{VaultEntry, VaultError, WalletKind, WalletRecoveryVault};
 
 const CREDENTIALS_ENTROPY: &[u8] = b"regents-cloak-credentials-v1";
+const MAX_CREDENTIALS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
@@ -184,34 +185,60 @@ impl EncryptedCredentialStore {
         Self::open(Self::default_path(), SecretStore::default_store())
     }
 
+    pub fn read_sealed_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        storage::read_bounded_regular_file_if_present(path, MAX_CREDENTIALS_BYTES, "credentials.enc")
+    }
+
     fn load_payload(path: &Path, secret_store: &SecretStore) -> Result<PersistedCredentials, CredentialError> {
-        if !path.exists() {
-            return Ok(PersistedCredentials::default());
+        let bytes = Self::read_sealed_if_present(path)?.ok_or_else(|| {
+            CredentialError::CorruptedStore(format!(
+                "Saved credentials file at {} is missing. Restore it or import a backup before unlocking.",
+                path.display()
+            ))
+        })?;
+        Self::decode_payload(secret_store, &bytes)
+    }
+
+    fn check_sealed_size(bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.len() as u64 > MAX_CREDENTIALS_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Saved credentials exceed the 4 MiB limit."));
         }
-        let mut plain = secret_store.unprotect(&fs::read(path)?, CREDENTIALS_ENTROPY)?;
+        Ok(())
+    }
+
+    fn decode_payload(secret_store: &SecretStore, bytes: &[u8]) -> Result<PersistedCredentials, CredentialError> {
+        Self::check_sealed_size(bytes)?;
+        let mut plain = secret_store.unprotect(bytes, CREDENTIALS_ENTROPY)?;
         let decoded = serde_json::from_slice::<PersistedCredentials>(&plain);
         plain.zeroize();
         decoded.map_err(|e| CredentialError::CorruptedStore(e.to_string()))
     }
 
-    /// Opens or initializes an encrypted credential store at `path` (fails closed on corrupt store).
+    /// Only this initialization path treats a missing file as an empty store.
     pub fn open(path: impl Into<PathBuf>, secret_store: SecretStore) -> Result<Self, CredentialError> {
         let path = path.into();
-        let payload = Self::load_payload(&path, &secret_store)?;
-        Ok(Self { path, secret_store, payload, locked_reason: None })
+        match Self::read_sealed_if_present(&path)? {
+            Some(bytes) => Self::open_from_bytes(path, secret_store, &bytes),
+            None => Ok(Self { path, secret_store, payload: PersistedCredentials::default(), locked_reason: None }),
+        }
+    }
+
+    /// Decodes the verified ciphertext directly. The path is retained for subsequent saves.
+    pub fn open_from_bytes(
+        path: impl Into<PathBuf>,
+        secret_store: SecretStore,
+        bytes: &[u8],
+    ) -> Result<Self, CredentialError> {
+        let payload = Self::decode_payload(&secret_store, bytes)?;
+        Ok(Self { path: path.into(), secret_store, payload, locked_reason: None })
     }
 
     /// Opens an existing encrypted credential store at `path`, refusing to initialize an empty store
     /// if the file is missing (used when retrying unlock of a previously locked store).
     pub fn open_existing(path: impl Into<PathBuf>, secret_store: SecretStore) -> Result<Self, CredentialError> {
         let path = path.into();
-        if !path.exists() {
-            return Err(CredentialError::CorruptedStore(format!(
-                "Saved credentials file at {} is missing; restore it or import a backup before unlocking.",
-                path.display()
-            )));
-        }
-        Self::open(path, secret_store)
+        let payload = Self::load_payload(&path, &secret_store)?;
+        Ok(Self { path, secret_store, payload, locked_reason: None })
     }
 
     /// Opens a fail-closed read-only placeholder when an existing `credentials.enc` could not be unlocked.
@@ -234,14 +261,6 @@ impl EncryptedCredentialStore {
     pub fn try_unlock(&mut self) -> Result<bool, CredentialError> {
         if !self.is_locked() {
             return Ok(false);
-        }
-        if !self.path.exists() {
-            let msg = format!(
-                "Saved credentials file at {} is missing; restore it or import a backup before unlocking.",
-                self.path.display()
-            );
-            self.locked_reason = Some(msg.clone());
-            return Err(CredentialError::CorruptedStore(msg));
         }
         match Self::load_payload(&self.path, &self.secret_store) {
             Ok(payload) => {
@@ -419,8 +438,17 @@ impl EncryptedCredentialStore {
         })
     }
 
+    pub fn read_cloakvault(source: &Path) -> std::io::Result<Vec<u8>> {
+        storage::read_bounded_regular_file_if_present(source, WalletRecoveryVault::MAX_VAULT_BYTES as u64, "cloakvault")?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Selected .cloakvault file was not found."))
+    }
+
     pub fn inspect_cloakvault(source: &Path, passphrase: &str) -> Result<VaultInspectSummary, CredentialError> {
-        let payload = WalletRecoveryVault::open(&fs::read(source)?, passphrase)?;
+        Self::inspect_cloakvault_bytes(&Self::read_cloakvault(source)?, passphrase)
+    }
+
+    pub fn inspect_cloakvault_bytes(bytes: &[u8], passphrase: &str) -> Result<VaultInspectSummary, CredentialError> {
+        let payload = WalletRecoveryVault::open(bytes, passphrase)?;
         let entries = payload
             .entries
             .iter()
@@ -437,7 +465,12 @@ impl EncryptedCredentialStore {
 
     pub fn import_cloakvault(&mut self, source: &Path, passphrase: &str) -> Result<VaultImportSummary, CredentialError> {
         self.ensure_unlocked()?;
-        let payload = WalletRecoveryVault::open(&fs::read(source)?, passphrase)?;
+        self.import_cloakvault_bytes(&Self::read_cloakvault(source)?, passphrase)
+    }
+
+    pub fn import_cloakvault_bytes(&mut self, bytes: &[u8], passphrase: &str) -> Result<VaultImportSummary, CredentialError> {
+        self.ensure_unlocked()?;
+        let payload = WalletRecoveryVault::open(bytes, passphrase)?;
         let mut existing: HashSet<(WalletKind, String)> = self
             .payload
             .wallets
@@ -480,7 +513,9 @@ impl EncryptedCredentialStore {
         let mut plain = serde_json::to_vec(&self.payload).map_err(|e| CredentialError::CorruptedStore(e.to_string()))?;
         let sealed = self.secret_store.protect(&plain, CREDENTIALS_ENTROPY);
         plain.zeroize();
-        storage::write_owner_only_atomically(&self.path, &sealed?)?;
+        let sealed = sealed?;
+        Self::check_sealed_size(&sealed)?;
+        storage::write_owner_only_atomically(&self.path, &sealed)?;
         Ok(())
     }
 }

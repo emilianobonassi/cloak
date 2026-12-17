@@ -927,31 +927,19 @@ fn with_readonly_credential_stores<T>(
     let mut primary_err: Option<String> = None;
     for (dir, is_ro) in dirs {
         let cred_path = dir.join("credentials.enc");
-        let Ok(meta) = fs::symlink_metadata(&cred_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            if !is_ro {
-                primary_err = Some(
-                    concat!(
-                        "Cloak credentials vault (`credentials.enc`) is not a regular file. ",
-                        "Inspect your Cloak data folder — your draft was preserved."
-                    )
-                    .into(),
-                );
+        let opened = match EncryptedCredentialStore::read_sealed_if_present(&cred_path) {
+            // Legacy keyfile migration must never write to an external read-only directory.
+            Ok(Some(bytes)) if is_ro && bytes.starts_with(b"CLKSEC01") => continue,
+            Ok(Some(bytes)) => {
+                EncryptedCredentialStore::open_from_bytes(&cred_path, SecretStore::new(dir), &bytes)
+                    .map_err(|e| e.to_string())
             }
-            continue;
-        }
-        // Never trigger legacy `CLKSEC01` keyfile lock/migration writes inside an external RO dir.
-        if is_ro
-            && read_bounded_regular_file_if_present(&cred_path, 4 * 1024 * 1024, "credentials.enc")
-                .ok()
-                .flatten()
-                .is_some_and(|b| b.starts_with(b"CLKSEC01"))
-        {
-            continue;
-        }
-        let store = match EncryptedCredentialStore::open(&cred_path, SecretStore::new(dir)) {
+            Ok(None) => continue,
+            Err(e) => Err(cloak_core::diagnostics::redact_diagnostic_text(
+                &e.to_string(),
+            )),
+        };
+        let store = match opened {
             Ok(s) => s,
             Err(e) => {
                 if !is_ro {

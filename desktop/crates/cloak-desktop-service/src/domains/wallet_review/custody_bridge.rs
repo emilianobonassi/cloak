@@ -3335,9 +3335,11 @@ impl DesktopService {
             "cloakvault_restore",
             "Restored encrypted .cloakvault recovery backup into local credential store.",
         )?;
+        let bytes = EncryptedCredentialStore::read_cloakvault(source_path)
+            .map_err(|e| ServiceError::Worker(e.to_string()))?;
         let mut store = self.open_verified_credential_store()?;
         let imported = store
-            .import_cloakvault(source_path, passphrase)
+            .import_cloakvault_bytes(&bytes, passphrase)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
         Ok(VaultRestoreResult {
             imported_count: imported.imported_count,

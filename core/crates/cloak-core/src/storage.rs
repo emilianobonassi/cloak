@@ -6,6 +6,8 @@ use std::fs::{self, OpenOptions}; use std::io::{self, Read, Write}; use std::pat
 #[cfg(not(windows))] use sha2::Sha512; use thiserror::Error; use uuid::Uuid;
 #[cfg(not(windows))] use zeroize::Zeroize;
 use zeroize::Zeroizing;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem as win;
 /// Process-wide cache of shared instances keyed by canonicalized path (handles non-existent leaf paths via parent canonicalization).
 pub struct PathKeyedCache<T>(std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<T>>>>);
 impl<T> PathKeyedCache<T> {
@@ -78,36 +80,49 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens an existing regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix),
-/// returning `Ok(None)` when absent.
-pub fn open_regular_file_no_follow(
+pub enum FileAccess {
+    Read,
+    WriteForRemoval,
+    Lock,
+}
+
+/// Opens a single-link regular file without truncating it. Only lock files may be created.
+/// The open flags protect the final component, not ancestors. Use trusted directories.
+pub fn open_verified_regular_file(
     path: &Path,
+    access: FileAccess,
     label: &str,
-) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+) -> io::Result<Option<fs::File>> {
     reject_symlink_path(path)?;
+    // Avoid opening known devices or pipes. The handle checks below are authoritative.
     match fs::symlink_metadata(path) {
-        Ok(lmeta) if lmeta.file_type().is_symlink() => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing symlink {label}"),
-            ));
-        }
-        Ok(lmeta) if !lmeta.file_type().is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{label} is not a regular file"),
-            ));
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{label} is not a regular file")));
         }
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    match access {
+        FileAccess::Read => opts.read(true),
+        FileAccess::WriteForRemoval => opts.write(true),
+        FileAccess::Lock => opts.read(true).write(true).create(true).truncate(false),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(win::FILE_FLAG_OPEN_REPARSE_POINT);
+        if matches!(access, FileAccess::WriteForRemoval) {
+            opts.access_mode(win::FILE_GENERIC_WRITE | win::FILE_READ_ATTRIBUTES | win::DELETE).share_mode(0);
+        } else if matches!(access, FileAccess::Lock) {
+            opts.share_mode(win::FILE_SHARE_READ | win::FILE_SHARE_WRITE);
+        }
     }
     let file = match opts.open(path) {
         Ok(f) => f,
@@ -115,12 +130,77 @@ pub fn open_regular_file_no_follow(
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{label} is not a regular file"),
         ));
     }
+    #[cfg(unix)]
+    let single_link = std::os::unix::fs::MetadataExt::nlink(&meta) == 1;
+    #[cfg(windows)]
+    let single_link = {
+        use std::os::windows::io::AsRawHandle;
+        let mut info = std::mem::MaybeUninit::<win::BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the file stays open and the API initializes the output on success.
+        if unsafe { win::GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dwFileAttributes & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{label} is redirected")));
+        }
+        info.nNumberOfLinks == 1
+    };
+    if !single_link {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{label} must have exactly one file link")));
+    }
+    Ok(Some(file))
+}
+
+/// Removes only the file opened with `WriteForRemoval`, keeping its handle live through unlink.
+pub fn remove_verified_file(path: &Path, file: fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        if current.nlink() != 1 || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file changed before removal"));
+        }
+        fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        // Delete by the exclusive handle, without resolving the path again.
+        let _ = path;
+        let disposition = win::FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: both the file handle and the disposition remain valid for the call.
+        let ok = unsafe {
+            win::SetFileInformationByHandle(
+                file.as_raw_handle(),
+                win::FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                size_of::<win::FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Opens an existing verified file and returns metadata from that handle.
+pub fn open_regular_file_no_follow(
+    path: &Path,
+    label: &str,
+) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+    let Some(file) = open_verified_regular_file(path, FileAccess::Read, label)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
     Ok(Some((file, meta)))
 }
 
@@ -355,23 +435,35 @@ pub fn purge_non_financial_app_data(data_dir: &Path) -> io::Result<Vec<PathBuf>>
         let p = data_dir.join(rel); if p.is_dir() { fs::remove_dir_all(&p)?; removed.push(p); } else if p.exists() { fs::remove_file(&p)?; removed.push(p); } } Ok(removed) }
 /// Returns `(modified_time, byte_len)` for cheap external-edit detection across CLI/GUI/Door processes.
 pub fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> { let m = fs::metadata(path).ok()?; Some((m.modified().ok()?, m.len())) }
-/// Serializes read-modify-write updates to `path` across threads and processes via an owner-only lockfile.
-pub fn with_file_lock<T, E: From<io::Error>>(path: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> { use std::collections::HashMap; use std::sync::{Arc, LazyLock, Mutex};
-    static INPROC: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new())); let parent = parent_or_dot(path); make_owner_only_dir(parent)?;
-    let key = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()).join(path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("cloak")));
-    let m = Arc::clone(INPROC.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(Mutex::new(()))));
-    let _inproc_guard = m.lock().unwrap_or_else(|e| e.into_inner()); let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cloak");
+/// Hold the in-process mutex first, then the OS lock. Never unlink the shared sidecar.
+pub fn with_file_lock<T, E: From<io::Error>>(path: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    use std::fs::TryLockError;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static INPROC: PathKeyedCache<Mutex<()>> = PathKeyedCache::new();
+    let parent = parent_or_dot(path);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cloak");
     let lock_path = parent.join(format!(".{name}.lock"));
-    let start = std::time::Instant::now();
+    reject_symlink_path(&lock_path)?;
+    make_owner_only_dir(parent)?;
+    let mutex = INPROC.get_or_init(&lock_path, Mutex::default);
+    let _inproc_guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let file = open_verified_regular_file(&lock_path, FileAccess::Lock, "lock file")?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let start = Instant::now();
     loop {
-        match create_new_owner_only_file(&lock_path) {
-            Ok(mut lf) => { let _ = write!(lf, "{}", std::process::id()); break; } Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::metadata(&lock_path).and_then(|md| md.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(30))
-                { let _ = fs::remove_file(&lock_path); continue; }
-                if start.elapsed() > std::time::Duration::from_secs(5) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("timed out waiting for lock {}", lock_path.display())).into()); }
-                std::thread::sleep(std::time::Duration::from_millis(10)); } Err(e) => return Err(e.into()), } } struct Guard(PathBuf);
-    impl Drop for Guard { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } } let _file_guard = Guard(lock_path); f() }
+        match file.try_lock() {
+            Ok(()) => return f(),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Err(TryLockError::WouldBlock) if start.elapsed() >= Duration::from_secs(5) => {
+                let msg = format!("timed out waiting for lock {}", lock_path.display());
+                return Err(io::Error::new(io::ErrorKind::TimedOut, msg).into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
 fn parent_or_dot(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")) }
 /// Creates `dir` (and parents) with owner-only permissions (`0o700` on Unix, owner-only DACL on Windows).
 pub fn make_owner_only_dir(dir: &Path) -> io::Result<()> { fs::create_dir_all(dir)?;
