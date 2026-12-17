@@ -972,27 +972,25 @@ fn detect_audio_playback_backend(os: &str) -> Option<String> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        meta.is_file()
+        true
     }
 }
 
 fn explicit_supertonic_override_bin() -> Option<PathBuf> {
-    let env_bin = std::env::var("CLOAK_SUPERTONIC_BIN").ok()?;
-    let trimmed = env_bin.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(trimmed);
+    let path = cloak_core::env_override_binary("CLOAK_SUPERTONIC_BIN")?;
     is_executable_file(&path).then_some(path)
 }
 
@@ -3774,6 +3772,13 @@ async fn run_cancellable_external_synthesis(
     spoken: String,
 ) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
+        cloak_core::storage::reject_symlink_path(&runtime_bin)
+            .map_err(|e| format!("Supertonic runtime rejected: {e}"))?;
+        if !is_executable_file(&runtime_bin) {
+            return Err("Supertonic runtime is missing or not a regular executable.".into());
+        }
+        cloak_core::verify_sidecar_before_spawn(&runtime_bin)
+            .map_err(|e| format!("Supertonic runtime integrity check failed: {e}"))?;
         let mut cmd = Command::new(&runtime_bin);
         cmd.args([
             "--model-dir",

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use cloak_core::control::Reason;
 use cloak_core::models::{
     default_models_dir, detect_system_memory_gib, inspect_rewording_model, rewording_model,
     verify_rewording_model,
@@ -168,6 +169,7 @@ pub(crate) struct DoorGatewayRuntime {
     zkapi_client_attached: AtomicBool,
     tor_probe_inflight: AtomicBool,
     tor_start_inflight: AtomicBool,
+    tor_gen: AtomicU64,
     tor_manager: Arc<TorManager>,
     bootstrapped: AtomicBool,
     closed: AtomicBool,
@@ -878,6 +880,7 @@ impl DoorGatewayRuntime {
             zkapi_client_attached: AtomicBool::new(false),
             tor_probe_inflight: AtomicBool::new(false),
             tor_start_inflight: AtomicBool::new(false),
+            tor_gen: AtomicU64::new(0),
             tor_manager,
             bootstrapped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1246,39 +1249,78 @@ impl DoorGatewayRuntime {
             return false;
         }
         let st = lock_unpoison(&self.state);
-        !st.offline
+        st.enabled
+            && !st.offline
             && !st.suspended_by_lock
             && !st.paused
             && st.security_profile.allows_any_cloud()
             && st.tor_available_flag
     }
 
+    fn has_external_tor_proxy(&self) -> bool {
+        let Some(found) =
+            discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), true)
+        else {
+            return false;
+        };
+        #[cfg(unix)]
+        if default_tor_unix_socket_path(&self.data_dir).to_str() == Some(found.as_str()) {
+            // Ignore our own possibly stale socket file when our TorManager is stopped/failed.
+            return UnixStream::connect(&found).is_ok();
+        }
+        true
+    }
+
+    fn reconcile_managed_tor_async(self: &Arc<Self>) {
+        if self.should_run_managed_tor() {
+            self.ensure_managed_tor_async();
+        } else {
+            self.stop_managed_tor_async();
+        }
+    }
+
     fn ensure_managed_tor_async(self: &Arc<Self>) {
         if !self.should_run_managed_tor()
             || self.tor_manager.status().state == TorState::Bootstrapped
-            || self.discover_tor_proxy(true).is_some()
+            || self.has_external_tor_proxy()
             || locate_tor_binary().is_none()
         {
             return;
         }
+        let my_gen = self.tor_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if self.tor_start_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let _guard = crate::service::AtomicFlagResetGuard(&rt.tor_start_inflight);
-            let mgr = Arc::clone(&rt.tor_manager);
-            let started = tokio::task::spawn_blocking(move || mgr.start(|_| Ok(())))
+            let started = {
+                let _guard = crate::service::AtomicFlagResetGuard(&rt.tor_start_inflight);
+                let mgr = Arc::clone(&rt.tor_manager);
+                let rt_chk = Arc::clone(&rt);
+                let ok = tokio::task::spawn_blocking(move || {
+                    mgr.start(|_| {
+                        if rt_chk.tor_gen.load(Ordering::Acquire) == my_gen
+                            && rt_chk.should_run_managed_tor()
+                        {
+                            Ok(())
+                        } else {
+                            Err((Reason::TorUnavailable, "Tor start superseded".into()))
+                        }
+                    })
+                })
                 .await
                 .ok()
                 .is_some_and(|r| r.is_ok());
-            if !rt.should_run_managed_tor() {
-                if started {
-                    let mgr = Arc::clone(&rt.tor_manager);
-                    let _ = tokio::task::spawn_blocking(move || mgr.stop()).await;
+                if !rt.should_run_managed_tor() || rt.tor_gen.load(Ordering::Acquire) != my_gen {
+                    if ok {
+                        let mgr = Arc::clone(&rt.tor_manager);
+                        let _ = tokio::task::spawn_blocking(move || mgr.stop()).await;
+                    }
+                    false
+                } else {
+                    ok
                 }
-                return;
-            }
+            };
             if started {
                 rt.invalidate_probes();
                 let rt_probe = Arc::clone(&rt);
@@ -1286,16 +1328,23 @@ impl DoorGatewayRuntime {
                     tokio::task::spawn_blocking(move || rt_probe.refresh_tor_probe_sync()).await;
                 rt.sync_door_config_and_readiness();
                 rt.notify_ui();
+            } else if rt.tor_gen.load(Ordering::Acquire) != my_gen && rt.should_run_managed_tor() {
+                rt.ensure_managed_tor_async();
             }
         });
     }
 
-    fn stop_managed_tor_async(&self) {
+    fn stop_managed_tor_async(self: &Arc<Self>) {
+        let my_gen = self.tor_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if self.fixture_mode || self.has_external_readonly_host {
             return;
         }
-        let mgr = Arc::clone(&self.tor_manager);
+        let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
+            if rt.tor_gen.load(Ordering::Acquire) != my_gen || rt.should_run_managed_tor() {
+                return;
+            }
+            let mgr = Arc::clone(&rt.tor_manager);
             let _ = tokio::task::spawn_blocking(move || mgr.stop()).await;
         });
     }
@@ -1579,6 +1628,7 @@ impl DoorGatewayRuntime {
         self.closed.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.server_gen.fetch_add(1, Ordering::SeqCst);
+        self.tor_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_cover_worker(true);
         self.drop_tor_cache();
         let _ = self.tor_manager.stop();
@@ -2149,9 +2199,10 @@ impl DesktopService {
         rewrite_mode: FirewallRewriteMode,
     ) -> DoorGatewaySnapshot {
         let rt = self.door_rt();
-        if rt.bootstrapped.swap(true, Ordering::SeqCst) {
+        if rt.closed.load(Ordering::Acquire) || rt.bootstrapped.swap(true, Ordering::SeqCst) {
             return self.door_gateway_snapshot();
         }
+        let start_gen = rt.generation.load(Ordering::SeqCst);
         let (fixture, paused, offline, locked) = {
             let g = self.inner.lock().expect("service lock");
             (
@@ -2174,22 +2225,29 @@ impl DesktopService {
         } else {
             FirewallRewriteMode::Off
         };
-        {
+        let (eff_paused, eff_offline, eff_locked) = {
+            if rt.closed.load(Ordering::Acquire) {
+                return self.door_gateway_snapshot();
+            }
             let mut st = lock_unpoison(&rt.state);
             st.configured_port = safe_port;
             if !rt.paranoid_enabled_atomic.load(Ordering::Acquire) {
                 st.rewrite_mode = mode_to_sync;
             }
-            st.paused = paused;
-            st.offline = offline;
-            st.suspended_by_lock = locked;
-            st.suspend_reason = locked.then(|| {
-                "CloakDoor is suspended while the session is locked. Unlock to start.".to_owned()
-            });
+            if rt.generation.load(Ordering::SeqCst) == start_gen {
+                st.paused = paused;
+                st.offline = offline;
+                st.suspended_by_lock = locked;
+                st.suspend_reason = locked.then(|| {
+                    "CloakDoor is suspended while the session is locked. Unlock to start."
+                        .to_owned()
+                });
+            }
             st.enabled = true;
             rt.generation.fetch_add(1, Ordering::SeqCst);
             rt.server_gen.fetch_add(1, Ordering::SeqCst);
-        }
+            (st.paused, st.offline, st.suspended_by_lock)
+        };
         rt.door_state.update_config(|c| {
             c.spend_policy.enabled = spend_guard_enabled;
             c.spend_policy.daily_limit_micro_usd = daily_cap_micro_usd;
@@ -2199,7 +2257,7 @@ impl DesktopService {
         });
         let _ = rt.refresh_tor_probe_sync();
         rt.sync_door_config_and_readiness();
-        if !paused && !offline && !locked {
+        if !eff_paused && !eff_offline && !eff_locked {
             rt.ensure_managed_tor_async();
             rt.reconcile_server(false);
             rt.reconcile_cover_worker(false);
@@ -2318,17 +2376,27 @@ impl DesktopService {
 
         let mut paused_changed = None;
         let mut need_server_reconcile = cfg.restart;
+        let mut stop_rewriter = false;
         {
             let mut st = lock_unpoison(&rt.state);
+            if st.suspended_by_lock
+                && (cfg.enabled == Some(true) || cfg.paused == Some(false) || cfg.restart)
+            {
+                st.action_error = Some(
+                    "CloakDoor is suspended while the session is locked. Unlock first.".to_owned(),
+                );
+                drop(st);
+                rt.notify_ui();
+                return self.door_gateway_snapshot();
+            }
             st.action_error = None;
             if let Some(enabled) = cfg.enabled {
                 if st.enabled != enabled {
                     need_server_reconcile = true;
                 }
                 st.enabled = enabled;
-                if enabled && !session_locked {
-                    st.suspended_by_lock = false;
-                    st.suspend_reason = None;
+                if !enabled {
+                    stop_rewriter = true;
                 }
             }
             if let Some(paused) = cfg.paused {
@@ -2337,9 +2405,8 @@ impl DesktopService {
                     paused_changed = Some(paused);
                 }
                 st.paused = paused;
-                if !paused && !session_locked {
-                    st.suspended_by_lock = false;
-                    st.suspend_reason = None;
+                if paused {
+                    stop_rewriter = true;
                 }
             }
             if let Some(port) = cfg.port {
@@ -2351,12 +2418,11 @@ impl DesktopService {
             }
             if let Some(mode) = desired_rewrite_mode {
                 st.rewrite_mode = mode;
+                if mode == FirewallRewriteMode::Off {
+                    stop_rewriter = true;
+                }
             }
             if cfg.restart {
-                if !session_locked {
-                    st.suspended_by_lock = false;
-                    st.suspend_reason = None;
-                }
                 st.bind_error = None;
             }
             rt.generation.fetch_add(1, Ordering::SeqCst);
@@ -2401,6 +2467,9 @@ impl DesktopService {
             });
         }
 
+        if stop_rewriter {
+            rt.stop_rewriter_worker();
+        }
         rt.invalidate_probes();
         let _ = rt.refresh_tor_probe_sync();
         rt.sync_door_config_and_readiness();
@@ -2408,7 +2477,7 @@ impl DesktopService {
             rt.reconcile_server(cfg.restart);
         }
         rt.reconcile_cover_worker(false);
-        rt.ensure_managed_tor_async();
+        rt.reconcile_managed_tor_async();
         rt.notify_ui();
         self.door_gateway_snapshot()
     }
@@ -2748,19 +2817,19 @@ impl DesktopService {
                 rt.reconcile_server(false);
             }
             DoorLifecycleAction::DoorPaused(paused) => {
-                let session_locked = self.inner.lock().expect("service lock").meta.locked;
                 {
                     let mut st = lock_unpoison(&rt.state);
                     st.paused = paused;
-                    if !paused && !session_locked {
-                        st.suspended_by_lock = false;
-                        st.suspend_reason = None;
-                    }
                     rt.generation.fetch_add(1, Ordering::SeqCst);
                     rt.server_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 if paused {
                     rt.stop_cover_worker(false);
+                    rt.drop_tor_cache();
+                    rt.stop_managed_tor_async();
+                    rt.stop_rewriter_worker();
+                } else {
+                    rt.ensure_managed_tor_async();
                 }
                 rt.sync_door_config_and_readiness();
                 rt.reconcile_server(false);
@@ -2780,6 +2849,7 @@ impl DesktopService {
                     rt.ensure_managed_tor_async();
                 } else {
                     rt.stop_managed_tor_async();
+                    rt.stop_rewriter_worker();
                 }
                 rt.sync_door_config_and_readiness();
                 rt.reconcile_cover_worker(false);

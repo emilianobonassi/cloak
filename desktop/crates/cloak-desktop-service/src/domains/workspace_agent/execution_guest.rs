@@ -1760,7 +1760,11 @@ fn verify_macos_bundled_helper(path: &Path, label: &str) -> Result<(), String> {
     cloak_core::storage::reject_symlink_path(path).map_err(|e| format!("{label} rejected: {e}"))?;
     let exe = std::env::current_exe().ok();
     match cloak_core::sidecar_integrity::locate_bundled_manifest(exe.as_deref()) {
-        Some(m) => manifest::verify_helper_binary_strict(path, &m, label),
+        Some(m) => {
+            let clean = manifest::resolve_non_symlink_path(&m)
+                .map_err(|e| format!("{label} manifest rejected: {e}"))?;
+            manifest::verify_helper_binary_strict(path, &clean, label)
+        }
         None => {
             if !cfg!(debug_assertions) {
                 return Err(format!("{label} cannot launch without a bundled manifest."));
@@ -1773,15 +1777,19 @@ fn verify_macos_bundled_helper(path: &Path, label: &str) -> Result<(), String> {
 
 /// Locates a bundled helper (`cloak-check-host`, `cloak-check-linux-arm64`, etc.).
 pub fn locate_helper_binary(name: &str) -> Option<PathBuf> {
+    let is_regular = |p: &Path| {
+        manifest::resolve_non_symlink_path(p).ok().filter(|r| {
+            std::fs::symlink_metadata(r)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        })
+    };
     let exe = std::env::current_exe().ok()?;
-    let direct = exe.with_file_name(name);
-    if let Ok(resolved) = manifest::resolve_non_symlink_path(&direct) {
+    if let Some(resolved) = is_regular(&exe.with_file_name(name)) {
         return Some(resolved);
     }
     if let Some(contents_dir) = exe.parent().and_then(Path::parent) {
         for sub in ["Helpers", "Resources"] {
-            let cand = contents_dir.join(sub).join(name);
-            if let Ok(resolved) = manifest::resolve_non_symlink_path(&cand) {
+            if let Some(resolved) = is_regular(&contents_dir.join(sub).join(name)) {
                 return Some(resolved);
             }
         }

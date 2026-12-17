@@ -114,12 +114,36 @@ fn is_known_mainnet_chain(chain_id: u64) -> bool {
 fn is_live_custody_clear_sign_op(op: &str) -> bool {
     matches!(
         op,
-        "evm.allowance.revoke"
-            | "safe.v141.execTransaction"
-            | "ppv2.deposit"
-            | "ppv2.relayed_withdraw"
-            | "evm.eoa.call"
-            | "defi.local.plan"
+        "evm.allowance.revoke" | "ppv2.deposit" | "ppv2.relayed_withdraw"
+    )
+}
+
+fn is_live_outcome_blocking_resubmit(
+    service: &cloak_desktop_service::DesktopService,
+    plan: &PrivateClearSignPlan,
+    receipt: Option<
+        &cloak_desktop_service::domains::wallet_review::custody_bridge::LiveClearSignDispatchOutcome,
+    >,
+) -> bool {
+    let pid = cloak_desktop_service::clear_sign_proposal_id(plan.revision, &plan.plan_jcs_sha256);
+    let outcome = receipt
+        .filter(|r| r.proposal_id == pid)
+        .map(|r| cloak_desktop_service::ActivityOutcome::from_stage(&r.stage, r.receipt_verified))
+        .or_else(|| {
+            service
+                .list_clear_sign_outcomes()
+                .into_iter()
+                .find(|r| r.proposal_id == pid)
+                .map(|r| r.outcome)
+        });
+    matches!(
+        outcome,
+        Some(
+            cloak_desktop_service::ActivityOutcome::AwaitingSignature
+                | cloak_desktop_service::ActivityOutcome::Submitted
+                | cloak_desktop_service::ActivityOutcome::Confirmed
+                | cloak_desktop_service::ActivityOutcome::OutcomeUnknown
+        )
     )
 }
 
@@ -245,16 +269,20 @@ impl WorkspaceWindow {
                         plan.amount_display.clone(),
                         cx,
                     ),
-                    kv_sub(
+                    selectable_row(
+                        "pf-cs-target",
                         "Target / Counterparty",
-                        middle_truncate(&plan.target_display, 34),
-                        middle_truncate(&plan.target_display, 18),
+                        plan.target_display.clone(),
+                        true,
+                        div(),
                         cx,
                     ),
-                    kv_sub(
+                    selectable_row(
+                        "pf-cs-jcs-digest",
                         "RFC 8785 JCS Digest",
-                        middle_truncate(&plan.plan_jcs_sha256, 34),
-                        middle_truncate(&plan.plan_jcs_sha256, 18),
+                        plan.plan_jcs_sha256.clone(),
+                        true,
+                        div(),
                         cx,
                     ),
                 ];
@@ -273,14 +301,20 @@ impl WorkspaceWindow {
                         plan.requested_micro_usd.unwrap_or(0),
                         st.safe_zodiac_cap_micro_usd,
                     );
-                    rows.push(kv_sub(
+                    rows.push(selectable_row(
+                        "pf-cs-safe-tx-hash",
                         "Safe v1.4.1 EIP-712 Hash",
-                        pol.reason,
-                        middle_truncate(&sh.safe_tx_hash_hex, 20),
+                        sh.safe_tx_hash_hex.clone(),
+                        true,
+                        quiet_value(pol.reason, cx),
                         cx,
                     ));
                 }
-                let selected_hw = st.selected_hardware_device();
+                let selected_hw = if plan.operation_kind.starts_with("ppv2.") {
+                    None
+                } else {
+                    st.selected_hardware_device()
+                };
                 let sidecar_ready = st.wallet_sidecar_ready();
                 let live_custody_path = !self.service.is_fixture_mode()
                     && !PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx))
@@ -426,7 +460,12 @@ impl WorkspaceWindow {
                             format!("pf-cs-ack-{id}"),
                             lbl.clone(),
                             st.clear_sign_acks.contains(id),
-                            g.stale || g.posture_blocked || st.clear_sign_dry_run_confirmed,
+                            dispatching
+                                || offline_or_local
+                                || live_blocks_resubmit
+                                || g.stale
+                                || g.posture_blocked
+                                || st.clear_sign_dry_run_confirmed,
                             cx.listener(move |this, checked, _, cx| {
                                 let (id_c, c) = (aid.clone(), *checked);
                                 this.pf_update(cx, |s| {
@@ -576,6 +615,7 @@ impl WorkspaceWindow {
                 || s.clear_sign_dispatch_gen.is_some()
                 || s.clear_sign_mutated_banner.is_some()
                 || !all_acks
+                || is_live_outcome_blocking_resubmit(&svc, &p, s.clear_sign_live_receipt.as_ref())
             {
                 return None;
             }
@@ -647,7 +687,11 @@ impl WorkspaceWindow {
             }
             let seq = s.next_async_seq();
             s.clear_sign_dispatch_gen = Some(seq);
-            let hw = s.selected_hardware_device();
+            let hw = if p.operation_kind.starts_with("ppv2.") {
+                None
+            } else {
+                s.selected_hardware_device()
+            };
             let eff = s
                 .staged_effect
                 .as_ref()
@@ -721,9 +765,30 @@ impl WorkspaceWindow {
                         return false;
                     }
                     let ok = with_window_state(cx, &win_id, |s| {
+                        let all_acks = plan
+                            .required_acks
+                            .iter()
+                            .all(|(id, _)| s.clear_sign_acks.contains(id));
+                        let guard = eval_clear_sign_guard(
+                            &svc,
+                            s,
+                            &plan,
+                            now.service_generation,
+                            now.policy_epoch,
+                        );
                         let matches = s.ui_generation == ui_gen
                             && s.clear_sign_dispatch_gen == Some(seq)
                             && s.active_modal == ActivePrivateModal::ClearSign
+                            && s.clear_sign_revision == plan.revision
+                            && s.clear_sign_mutated_banner.is_none()
+                            && all_acks
+                            && !guard.stale
+                            && !guard.posture_blocked
+                            && !is_live_outcome_blocking_resubmit(
+                                &svc,
+                                &plan,
+                                s.clear_sign_live_receipt.as_ref(),
+                            )
                             && s.clear_sign_plan
                                 .as_ref()
                                 .is_some_and(|p| p.revision == plan.revision);
@@ -783,6 +848,7 @@ impl WorkspaceWindow {
                             let is_awaiting_hw = rec.stage == "awaiting_hardware_signature";
                             let is_failed =
                                 matches!(rec.stage.as_str(), "failed" | "reverted_with_fees");
+                            let is_expired = rec.stage == "expired";
                             if let Some(StagedConfirmEffect::AllowanceRevoke {
                                 ref allowance_id,
                                 prior_state,
@@ -792,13 +858,12 @@ impl WorkspaceWindow {
                             {
                                 item.state = if rec.stage == "confirmed" && rec.receipt_verified {
                                     AllowanceBadgeState::RevokedVerified
-                                } else if is_awaiting_hw || is_failed {
+                                } else if is_awaiting_hw || is_failed || is_expired {
                                     prior_state
                                 } else {
                                     AllowanceBadgeState::RevokePending
                                 };
                             }
-                            let is_expired = rec.stage == "expired";
                             if !is_awaiting_hw && !is_failed && !is_expired {
                                 // Live outcomes are persisted as typed `ClearSignActivityRecord`
                                 // rows in `DesktopService` before returning — never inserted into
@@ -2064,14 +2129,18 @@ impl WorkspaceWindow {
             return;
         };
         let sp: String = sp_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let chain_id = with_window_state(cx, &win_id, |s| {
+        let Some(chain_id) = with_window_state(cx, &win_id, |s| {
             s.clear_sign_live_receipt = None;
             s.allowance_chain_ids
                 .get(&item.id)
                 .copied()
                 .or(s.wallet_chain_id)
-                .unwrap_or(1)
-        });
+        }) else {
+            self.pf_update(cx, |s| {
+                s.set_error("Rescan allowances to confirm the chain ID before revoking.");
+            });
+            return;
+        };
         let is_mainnet = is_known_mainnet_chain(chain_id);
         let mut spec = RailClearSignSpec::simple(
             PrivateFundsRailId::NativeSignerDefi,

@@ -138,6 +138,7 @@ struct ManagedTorInner {
     last_error: Option<String>,
     failure: Reason,
     command: Option<Vec<String>>,
+    stop_epoch: u64,
 }
 
 pub struct TorManager {
@@ -166,6 +167,7 @@ impl TorManager {
                 binary_path: discovered,
                 bootstrap: Arc::new((Mutex::new(SharedBootstrapState::default()), Condvar::new())),
                 last_error: None, failure: Reason::TorUnavailable, command: None,
+                stop_epoch: 0,
             }),
         }
     }
@@ -187,6 +189,7 @@ impl TorManager {
     pub fn resolve_binary(&self) -> Option<PathBuf> { self.binary_override.clone().filter(|p| p.is_file()).or_else(locate_tor_binary) }
     pub fn start(&self, check: impl FnOnce(&Path) -> Result<(), (Reason, String)>) -> Result<TorStatus, TorError> {
         let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let my_epoch = self.lock_inner().stop_epoch;
         let current = self.status();
         if current.state == TorState::Bootstrapped { return Ok(current); }
         let _ = self.reset();
@@ -198,7 +201,7 @@ impl TorManager {
             g.failure = reason;
             return Err(TorError::Refused(reason, detail));
         }
-        self.launch(binary).inspect_err(|err| {
+        self.launch(binary, my_epoch).inspect_err(|err| {
             self.terminate_child_locked();
             let mut g = self.lock_inner();
             g.state = TorState::Failed;
@@ -207,9 +210,15 @@ impl TorManager {
             g.failure = Reason::TorUnavailable;
         })
     }
-    fn launch(&self, binary: PathBuf) -> Result<TorStatus, TorError> {
+    fn launch(&self, binary: PathBuf, my_epoch: u64) -> Result<TorStatus, TorError> {
+        if self.lock_inner().stop_epoch != my_epoch {
+            return Err(TorError::ExitedEarly("stopped before launch".into()));
+        }
         crate::sidecar_integrity::verify_sidecar_before_spawn(&binary)
             .map_err(|e| TorError::Refused(Reason::PartChanged, e.to_string()))?;
+        if self.lock_inner().stop_epoch != my_epoch {
+            return Err(TorError::ExitedEarly("stopped during verification".into()));
+        }
         let tor_data_dir = self.data_dir.join("tor");
         make_owner_only_dir(&tor_data_dir).map_err(|e| TorError::DataDir(e.to_string()))?;
         let socks_port = allocate_loopback_port()?;
@@ -243,6 +252,12 @@ impl TorManager {
         let bootstrap = Arc::new((Mutex::new(SharedBootstrapState::default()), Condvar::new()));
         {
             let mut g = self.lock_inner();
+            if g.stop_epoch != my_epoch {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(sock) = unix_socks_path { let _ = fs::remove_file(sock); }
+                return Err(TorError::ExitedEarly("stopped during spawn".into()));
+            }
             g.state = TorState::Starting;
             g.child = Some(child);
             g.job = job;
@@ -285,7 +300,7 @@ impl TorManager {
         let deadline = Instant::now() + self.bootstrap_timeout;
         let (lock, cv) = &*bootstrap;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.bootstrapped && !st.eof && Instant::now() < deadline {
+        while !st.bootstrapped && !st.eof && self.lock_inner().stop_epoch == my_epoch && Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             let (next_st, timeout_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
             st = next_st;
@@ -312,7 +327,11 @@ impl TorManager {
         Err(err)
     }
     pub fn stop(&self) -> TorStatus {
-        let bootstrap = Arc::clone(&self.lock_inner().bootstrap);
+        let bootstrap = {
+            let mut g = self.lock_inner();
+            g.stop_epoch = g.stop_epoch.saturating_add(1);
+            Arc::clone(&g.bootstrap)
+        };
         {
             let mut st = bootstrap.0.lock().unwrap_or_else(|e| e.into_inner());
             st.eof = true;

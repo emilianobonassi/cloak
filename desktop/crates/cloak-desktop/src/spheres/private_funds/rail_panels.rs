@@ -508,18 +508,31 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let probing = st.rails_status_gen.is_some();
+        let locked = self.service.snapshot().map(|s| s.locked).unwrap_or(true);
+        let rp = self
+            .service
+            .evaluate_rail_posture(rail, false, st.monerium_prod_opted_in, false);
         let (badge, tone, detail) = match st.rail_runtime_status(rail) {
             Some(rt) => {
-                let tone = match rt.connection {
-                    RailConnectionState::ConnectedSynced => NoticeTone::LiveGreen,
-                    RailConnectionState::StagedDisconnected => NoticeTone::InfoBlue,
-                    RailConnectionState::NotConnected => NoticeTone::SecurityOrange,
+                let (badge, tone) = if locked || !rp.network_allowed {
+                    (rp.short_human_status(), NoticeTone::Neutral)
+                } else {
+                    let t = match rt.connection {
+                        RailConnectionState::ConnectedSynced => NoticeTone::LiveGreen,
+                        RailConnectionState::StagedDisconnected => NoticeTone::InfoBlue,
+                        RailConnectionState::NotConnected => NoticeTone::SecurityOrange,
+                    };
+                    (rt.connection.label(), t)
                 };
-                let mut d = rt.detail.clone();
-                if let Some(ref bal) = rt.balance_summary {
-                    d = format!("{bal} · {d}");
+                let mut d = if locked {
+                    "Unlock Private Funds to view live sidecar status.".into()
+                } else {
+                    rt.detail.clone()
+                };
+                if !locked && let Some(ref bal) = rt.balance_summary {
+                    d = format!("{} · {d}", mask_if_shielded(bal, st.privacy_shield_hidden));
                 }
-                (rt.connection.label(), tone, d)
+                (badge, tone, d)
             }
             None => (
                 "Sidecar / daemon not connected",
@@ -962,6 +975,11 @@ impl WorkspaceWindow {
                     ),
                 };
                 let tag = pick(rp.network_allowed, rt_label, rp.short_human_status());
+                let pill_tone = if rp.network_allowed {
+                    rt_tone
+                } else {
+                    NoticeTone::Neutral
+                };
                 let open = act_btn(
                     format!("overview-open-{}", rail.key()),
                     "Open",
@@ -983,7 +1001,7 @@ impl WorkspaceWindow {
                     row_wrap()
                         .gap_1p5()
                         .items_center()
-                        .child(status_pill(tag, rt_tone, cx))
+                        .child(status_pill(tag, pill_tone, cx))
                         .child(open),
                     cx,
                 )

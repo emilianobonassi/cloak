@@ -154,6 +154,8 @@ impl WorkspaceWindow {
         let wid = self.window_id.clone();
         state::teardown_window_if_present(cx, &wid);
         self.evict_private_funds_qr_slot(cx);
+        self.service
+            .teardown_custody_sidecars("Left Private Funds surface");
     }
 
     pub(crate) fn render_private_funds_sphere(

@@ -328,11 +328,24 @@ impl SpendLedger { const MAX_TRACKED_DAYS: usize = 14; const MAX_TRACKED_MONTHS:
             spent_today_micro_usd, reserved_micro_usd, spent_this_month_micro_usd, reserved_this_month_micro_usd, recent_receipts: self.receipts.iter().take(30).cloned().collect(),
             app_totals: self.all_app_totals(now), corruption: self.corrupt_state.clone(), } }
     pub fn snapshot(&self, now: DateTime<Utc>) -> SpendSnapshot {
-        if let Some(p) = &self.file && p.is_file() && storage::file_stamp(p) != self.disk_stamp { return Self::open_live(Some(p.clone()), self.max_stored_receipts).snapshot_inner(now); }
-        self.snapshot_inner(now) }
+        if let Some(p) = &self.file
+            && p.is_file()
+            && storage::file_stamp(p) != self.disk_stamp
+        {
+            return Self::open_readonly(Some(p.clone()), self.max_stored_receipts)
+                .snapshot_inner(now);
+        }
+        self.snapshot_inner(now)
+    }
     pub fn all_receipts(&self) -> Vec<SpendReceipt> {
-        if let Some(p) = &self.file && p.is_file() && storage::file_stamp(p) != self.disk_stamp { return Self::open_live(Some(p.clone()), self.max_stored_receipts).receipts; }
-        self.receipts.clone() }
+        if let Some(p) = &self.file
+            && p.is_file()
+            && storage::file_stamp(p) != self.disk_stamp
+        {
+            return Self::open_readonly(Some(p.clone()), self.max_stored_receipts).receipts;
+        }
+        self.receipts.clone()
+    }
     pub fn acknowledge_and_reset_corrupt_ledger(&mut self, carry_forward_spent_today_micro_usd: u64, now: DateTime<Utc>) -> Option<PathBuf> { self.corrupt_state.as_ref()?;
         let backup = self.quarantined_path.take(); self.corrupt_state = None; self.last_persistence_error = None; self.receipts.clear(); self.daily_committed_micro_usd.clear();
         self.daily_committed_by_app_micro_usd.clear(); self.monthly_committed_micro_usd.clear(); self.monthly_committed_by_app_micro_usd.clear();

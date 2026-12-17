@@ -2174,7 +2174,7 @@ pub(crate) fn restore_unsent_draft(t: &mut ConversationThread, unsent: &str) {
     if t.draft.trim().is_empty() {
         t.draft = trimmed.to_owned();
         t.search_content_rev = t.search_content_rev.wrapping_add(1);
-    } else if !t.draft.contains(trimmed) {
+    } else if t.draft.trim() != trimmed {
         t.draft = format!("{trimmed}\n{}", t.draft);
         t.search_content_rev = t.search_content_rev.wrapping_add(1);
     }
@@ -2814,6 +2814,8 @@ fn bind_project_grant_locked(
         }
         t.project_grant_id = Some(grant_id);
         t.pending_mode_upgrade_prompt = None;
+        t.pending_cloud_prompt = None;
+        t.cloud_inspector = None;
         t.clear_staged_review();
         t.run_state = AgentRunState::Ready;
         t.log_event("grant", log_msg);
@@ -3569,6 +3571,8 @@ impl DesktopService {
                     t.selected_model = chosen.display_name.clone();
                 }
                 t.clear_route_switch_prompt();
+                t.pending_cloud_prompt = None;
+                t.cloud_inspector = None;
                 t.last_submission_rejected = None;
                 let contract_m = chosen
                     .model_id
@@ -4115,6 +4119,11 @@ impl DesktopService {
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
         let (pending_prompt, active_id) = {
             let mut g = self.lock_inner();
+            if g.meta.locked {
+                return Err(ServiceError::Locked(
+                    "Unlock Cloak before resolving cloud folder disclosure.".into(),
+                ));
+            }
             let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
             let restore_and_clear = |t: &mut ConversationThread| {
@@ -4126,6 +4135,9 @@ impl DesktopService {
             };
             if !approve {
                 if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    if t.pending_cloud_prompt.is_none() && t.cloud_inspector.is_none() {
+                        return Ok(finish_ws_update(&mut g, Some(active_id)));
+                    }
                     restore_and_clear(t);
                     if exclude_folder {
                         t.project_grant_id = None;
@@ -4144,18 +4156,38 @@ impl DesktopService {
                 }
                 return Ok(finish_ws_update(&mut g, Some(active_id)));
             }
+            let now = Utc::now();
             let binding_ok = g.workspace_agent.active_thread().is_some_and(|t| {
-                let epoch_ok = t
-                    .cloud_inspector
+                let Some(pending) = t.pending_cloud_prompt.as_deref() else {
+                    return false;
+                };
+                let Some(gid) = t.project_grant_id.as_deref() else {
+                    return false;
+                };
+                let Some(gr) = g.workspace_agent.grants.get(gid) else {
+                    return false;
+                };
+                if gr.revoked {
+                    return false;
+                }
+                let route_id = t.selected_route_id.as_str();
+                let Some(route_def) = ROUTE_CATALOG.iter().find(|r| r.route_id == route_id) else {
+                    return false;
+                };
+                let expected_sha = format!(
+                    "sha256:{}",
+                    sha256_hex(format!("{gid}|{route_id}|{}", pending.trim()).as_bytes())
+                );
+                t.cloud_inspector
                     .as_ref()
                     .and_then(|c| c.approval_binding.as_ref())
-                    .is_some_and(|b| b.policy_epoch == policy_epoch);
-                let grant_ok = t
-                    .project_grant_id
-                    .as_deref()
-                    .and_then(|gid| g.workspace_agent.grants.get(gid))
-                    .is_some_and(|gr| !gr.revoked);
-                epoch_ok && grant_ok
+                    .is_some_and(|b| {
+                        b.policy_epoch == policy_epoch
+                            && b.destination == route_def.destination_host
+                            && b.artifact_or_args_sha256 == expected_sha
+                            && chrono::DateTime::parse_from_rfc3339(&b.expires_at_rfc3339)
+                                .is_ok_and(|exp| exp.with_timezone(&Utc) >= now)
+                    })
             });
             if !binding_ok {
                 if let Some(t) = g.workspace_agent.active_thread_mut() {

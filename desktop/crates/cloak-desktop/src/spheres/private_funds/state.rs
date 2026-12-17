@@ -24,9 +24,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateClearSignPlan, PrivateFundsRailId, PrivateTransportPolicy, SealBackupGate,
     contains_banking_pii_or_secret,
 };
-use cloak_ui_kit::{
-    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
-};
+use cloak_ui_kit::{BreakUiMode, WindowStateStore, WindowStoreGlobal};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use wallet_clear_sign_core::{
@@ -186,15 +184,38 @@ pub fn copy_owned_secret_to_clipboard(
     let _ = service.set_owned_clipboard_secret(Some(OWNED_CLIPBOARD_MARKER.to_owned()));
     let wid = window_id.to_owned();
     let svc = service.clone();
-    cx.spawn(async move |weak, cx| {
+    cx.spawn(async move |_, cx| {
         cx.background_executor()
             .timer(Duration::from_secs(30))
             .await;
-        let _ = weak.update(cx, |_, cx| {
-            scrub_owned_clipboard_if_matching(cx, &wid, Some(clip_seq), &svc);
+        cx.update(|cx| {
+            let live_exists = cx
+                .try_global::<PrivateFundsUiRegistry>()
+                .is_some_and(|r| r.0.windows.contains_key(&wid));
+            if live_exists {
+                scrub_owned_clipboard_if_matching(cx, &wid, Some(clip_seq), &svc);
+            } else {
+                scrub_clipboard_digest(cx, (salt, digest));
+                let _ = svc.set_owned_clipboard_secret(None);
+            }
         });
     })
     .detach();
+}
+
+fn scrub_clipboard_digest(cx: &mut App, (mut salt, mut digest): ([u8; 16], [u8; 32])) {
+    if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let matches = salted_clipboard_digest(&salt, &cur) == digest;
+        wipe_secret_string(&mut cur);
+        if matches {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+    }
+    for b in salt.iter_mut().chain(digest.iter_mut()) {
+        // SAFETY: `b` points to an initialized byte inside a local stack array.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Clears the OS clipboard iff its current text matches the stored salted digest for this window,
@@ -214,21 +235,10 @@ pub fn scrub_owned_clipboard_if_matching(
         s.pending_clipboard_scrub = false;
         s.owned_clipboard_digest.take()
     });
-    let Some((mut salt, mut digest)) = target else {
+    let Some(target) = target else {
         return;
     };
-    if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
-        let matches = salted_clipboard_digest(&salt, &cur) == digest;
-        wipe_secret_string(&mut cur);
-        if matches {
-            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-        }
-    }
-    for b in salt.iter_mut().chain(digest.iter_mut()) {
-        // SAFETY: `b` points to an initialized byte inside a local stack array.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    scrub_clipboard_digest(cx, target);
     let _ = service.set_owned_clipboard_secret(None);
 }
 
@@ -1008,6 +1018,7 @@ impl PrivateFundsUiState {
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
         self.staged_effect = None;
         self.clear_sign_live_receipt = None;
+        self.clear_sign_dispatch_gen = None;
         if self.clear_sign_plan.is_some() {
             self.clear_sign_acks.clear();
             self.clear_sign_dry_run_confirmed = false;
@@ -1166,19 +1177,32 @@ impl PrivateFundsUiState {
             self.clear_sign_plan = None;
             self.clear_sign_mutated_banner = None;
             self.hw_selected_device_id = None;
+            self.hw_scanned_once = false;
+            self.hw_derivation_path = None;
             self.hw_live_devices.clear();
             self.hw_scan_status = None;
             self.allowance_scan_status = None;
+            self.allowances.clear();
             self.seed_status_note = None;
+            self.vault_last_backup = None;
+            self.pqai_dry_run_note = None;
+            self.dry_run_records.clear();
+            self.zama_wrapper_valid = false;
+            self.zama_wrapper_revoked = false;
+            self.zama_unwrap_ready_to_finish = false;
+            self.zama_interrupted_reconcile_count = 0;
+            self.zama_auditor_grant_active = false;
             self.wallet_public_address = None;
             self.wallet_private_address = None;
             self.wallet_chain_id = None;
             self.allowance_chain_ids.clear();
             self.rails_status_loaded = false;
+            self.rails_runtime = AllRailsRuntimeStatus::default();
             self.zcash_unified_address = None;
             self.zcash_spendable_zatoshis = 0;
             self.zcash_synced_height = 0;
             self.zcash_tip_height = 0;
+            self.zcash_unknown_outcome_txs.clear();
             self.amount_draft.clear();
             self.recipient_draft.clear();
             self.memo_draft.clear();
@@ -1338,6 +1362,9 @@ impl PrivateFundsUiState {
             }),
             sub(&memo, &wid, weak_win.clone(), cx, |s, v| {
                 s.memo_draft = v.chars().take(128).collect();
+                s.invalidate_clear_sign(
+                    "Memo edited — re-stage clear-sign preview before confirming.",
+                );
                 if s.active_rail == PrivateFundsRailId::Aztec
                     || contains_banking_pii_or_secret(&s.memo_draft)
                 {
@@ -1395,8 +1422,17 @@ impl WindowStoreGlobal<PrivateFundsUiState> for PrivateFundsUiRegistry {
 }
 
 pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
-    ensure_global_window_eviction::<PrivateFundsUiState, PrivateFundsUiRegistry>(
-        window_id, window, cx,
+    cloak_ui_kit::ensure_global_window_eviction_with::<PrivateFundsUiState, PrivateFundsUiRegistry>(
+        window_id,
+        window,
+        cx,
+        |st, cx| {
+            st.force_volatile_teardown(None, true);
+            st.pending_clipboard_scrub = false;
+            if let Some(target) = st.owned_clipboard_digest.take() {
+                scrub_clipboard_digest(cx, target);
+            }
+        },
     );
 }
 
@@ -1412,12 +1448,18 @@ pub fn with_window_state<R>(
 }
 
 pub(crate) fn teardown_window_if_present(cx: &mut App, window_id: &str) {
-    if cx.has_global::<PrivateFundsUiRegistry>() {
-        cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
-            if let Some(st) = reg.0.windows.get_mut(window_id) {
-                st.force_volatile_teardown(None, true);
-            }
-        });
+    let target = if cx.has_global::<PrivateFundsUiRegistry>() {
+        cx.update_global::<PrivateFundsUiRegistry, Option<([u8; 16], [u8; 32])>>(|reg, _| {
+            let st = reg.0.windows.get_mut(window_id)?;
+            st.force_volatile_teardown(None, true);
+            st.pending_clipboard_scrub = false;
+            st.owned_clipboard_digest.take()
+        })
+    } else {
+        None
+    };
+    if let Some(t) = target {
+        scrub_clipboard_digest(cx, t);
     }
 }
 
