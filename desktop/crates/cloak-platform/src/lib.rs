@@ -12,9 +12,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+#[cfg(target_os = "linux")]
+use linux::{
+    LinuxGlobalHotkeyBackend as NativeHotkeys, LinuxNativeTray as NativeTray,
+    post_linux_redacted_notification as post_notification,
+};
+#[cfg(target_os = "macos")]
+use macos::{
+    MacOsCarbonHotkeyBackend as NativeHotkeys, MacOsNativeTray as NativeTray,
+    post_macos_redacted_notification as post_notification,
+};
+#[cfg(target_os = "windows")]
+use windows::{
+    WindowsGlobalHotkeyBackend as NativeHotkeys, WindowsNativeTray as NativeTray,
+    post_windows_redacted_notification as post_notification,
+};
 
 pub const MAX_DEEP_LINK_BYTES: usize = 2048;
 pub const DEFAULT_PKCE_TTL_SECS: u64 = 300;
@@ -68,46 +84,40 @@ pub struct PlatformCapabilities {
 impl PlatformCapabilities {
     pub const fn current() -> Self {
         #[cfg(target_os = "macos")]
-        let (os, tray, sandbox, mac_mig, zero_gtk) = (
-            "macos",
+        let (tray_backend, sandbox_backend) = (
             TrayBackend::TrayIconNative,
             SandboxBackend::MacOsSeatbeltAndVirtualization,
-            true,
-            false,
         );
         #[cfg(target_os = "windows")]
-        let (os, tray, sandbox, mac_mig, zero_gtk) = (
-            "windows",
+        let (tray_backend, sandbox_backend) = (
             TrayBackend::TrayIconNative,
             SandboxBackend::WindowsAppContainer,
-            false,
-            false,
         );
         #[cfg(target_os = "linux")]
-        let (os, tray, sandbox, mac_mig, zero_gtk) = (
-            "linux",
+        let (tray_backend, sandbox_backend) = (
             TrayBackend::LinuxKsniDbus,
             SandboxBackend::LinuxBwrapLandlockAppArmor,
-            false,
-            true,
         );
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let (os, tray, sandbox, mac_mig, zero_gtk) = (
-            std::env::consts::OS,
-            TrayBackend::HeadlessStub,
-            SandboxBackend::None,
-            false,
-            false,
-        );
+        let (tray_backend, sandbox_backend) = (TrayBackend::HeadlessStub, SandboxBackend::None);
         Self {
-            os,
+            os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
-            tray_backend: tray,
-            sandbox_backend: sandbox,
-            supports_macos_keychain_migration: mac_mig,
-            requires_zero_gtk3: zero_gtk,
+            tray_backend,
+            sandbox_backend,
+            supports_macos_keychain_migration: cfg!(target_os = "macos"),
+            requires_zero_gtk3: cfg!(target_os = "linux"),
         }
     }
+}
+
+fn lock_storage<'a, T>(
+    storage: &'a Mutex<T>,
+    error: &str,
+) -> Result<MutexGuard<'a, T>, PlatformError> {
+    storage
+        .lock()
+        .map_err(|_| PlatformError::Storage(error.into()))
 }
 
 /// Abstract OS secret storage boundary (Keychain / DPAPI / Freedesktop Secret Service `oo7`).
@@ -285,25 +295,19 @@ macro_rules! impl_owned_clipboard_guard {
                 let digest = crate::sha256_bytes(candidate.as_bytes());
                 self.owned_sha256
                     .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .is_some_and(|saved| saved == digest)
+                    .is_ok_and(|saved| *saved == Some(digest))
             }
         }
         impl crate::ClipboardGuard for $name {
             fn write_owned_secret(&self, secret: &str) -> Result<(), crate::PlatformError> {
-                *self.owned_sha256.lock().map_err(|_| {
-                    crate::PlatformError::Storage("clipboard guard poisoned".into())
-                })? = Some(crate::sha256_bytes(secret.as_bytes()));
+                *crate::lock_storage(&self.owned_sha256, "clipboard guard poisoned")? =
+                    Some(crate::sha256_bytes(secret.as_bytes()));
                 Ok(())
             }
             fn clear_owned_secret(&self) -> Result<bool, crate::PlatformError> {
-                Ok(self
-                    .owned_sha256
-                    .lock()
-                    .map_err(|_| crate::PlatformError::Storage("clipboard guard poisoned".into()))?
-                    .take()
-                    .is_some())
+                let mut saved =
+                    crate::lock_storage(&self.owned_sha256, "clipboard guard poisoned")?;
+                Ok(saved.take().is_some())
             }
         }
     };
@@ -369,46 +373,27 @@ impl NativeNotificationSink {
                 "notification requires non-empty id and title".into(),
             ));
         }
-        let app_name = sanitize_notification_text(&self.app_name, 80);
-        let app_name = if app_name.is_empty() {
-            "Regents Cloak"
-        } else {
-            &app_name
-        };
         #[cfg(target_os = "macos")]
-        {
-            let _ = app_name;
-            macos::post_macos_redacted_notification(
-                &clean_id,
-                &clean_title,
-                &clean_body,
-                play_sound,
-            )
-        }
+        let sender = &clean_id;
         #[cfg(target_os = "windows")]
-        {
-            let _ = (clean_id, app_name);
-            let app_id = sanitize_notification_text(&self.app_id, 120);
-            let app_id = if app_id.is_empty() {
-                windows::WINDOWS_APP_USER_MODEL_ID
-            } else {
-                &app_id
-            };
-            windows::post_windows_redacted_notification(
-                app_id,
-                &clean_title,
-                &clean_body,
-                play_sound,
-            )
-        }
+        let (app, default) = (
+            sanitize_notification_text(&self.app_id, 120),
+            windows::WINDOWS_APP_USER_MODEL_ID,
+        );
         #[cfg(target_os = "linux")]
+        let (app, default) = (
+            sanitize_notification_text(&self.app_name, 80),
+            "Regents Cloak",
+        );
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let sender = if app.is_empty() { default } else { &app };
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
-            let _ = clean_id;
-            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body, play_sound)
+            post_notification(sender, &clean_title, &clean_body, play_sound)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
-            let _ = (clean_body, app_name, play_sound);
+            let _ = (clean_body, play_sound);
             Err(PlatformError::Unsupported("unsupported host OS"))
         }
     }
@@ -440,22 +425,26 @@ pub enum TrayAction {
 }
 
 impl TrayAction {
-    pub const fn tag(self) -> i32 {
+    const fn metadata(self) -> (i32, &'static str) {
         match self {
-            Self::OpenCloak => 1,
-            Self::OpenChat => 2,
-            Self::ToggleDoor => 3,
-            Self::OpenQuickBar => 4,
-            Self::OpenCommandWheel => 5,
-            Self::ShowLocal => 6,
-            Self::ShowWork => 7,
-            Self::ShowCloud => 8,
-            Self::ShowPrivateFunds => 9,
-            Self::CheckUpdates => 10,
-            Self::OpenSettings => 11,
-            Self::LockNow => 12,
-            Self::Quit => 13,
+            Self::OpenCloak => (1, "tray.open_cloak"),
+            Self::OpenChat => (2, "tray.show_chat"),
+            Self::ToggleDoor => (3, "tray.toggle_door"),
+            Self::OpenQuickBar => (4, "tray.quick_bar"),
+            Self::OpenCommandWheel => (5, "tray.command_wheel"),
+            Self::ShowLocal => (6, "tray.show_local"),
+            Self::ShowWork => (7, "tray.show_work"),
+            Self::ShowCloud => (8, "tray.show_cloud"),
+            Self::ShowPrivateFunds => (9, "tray.show_private_funds"),
+            Self::CheckUpdates => (10, "tray.check_updates"),
+            Self::OpenSettings => (11, "tray.show_settings"),
+            Self::LockNow => (12, "tray.lock_now"),
+            Self::Quit => (13, "tray.quit"),
         }
+    }
+
+    pub const fn tag(self) -> i32 {
+        self.metadata().0
     }
 
     pub const fn from_tag(tag: isize) -> Option<Self> {
@@ -478,21 +467,7 @@ impl TrayAction {
     }
 
     pub const fn action_key(self) -> &'static str {
-        match self {
-            Self::OpenCloak => "tray.open_cloak",
-            Self::OpenChat => "tray.show_chat",
-            Self::ToggleDoor => "tray.toggle_door",
-            Self::OpenQuickBar => "tray.quick_bar",
-            Self::OpenCommandWheel => "tray.command_wheel",
-            Self::ShowLocal => "tray.show_local",
-            Self::ShowWork => "tray.show_work",
-            Self::ShowCloud => "tray.show_cloud",
-            Self::ShowPrivateFunds => "tray.show_private_funds",
-            Self::CheckUpdates => "tray.check_updates",
-            Self::OpenSettings => "tray.show_settings",
-            Self::LockNow => "tray.lock_now",
-            Self::Quit => "tray.quit",
-        }
+        self.metadata().1
     }
 }
 
@@ -566,22 +541,25 @@ pub type TrayEventCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
 /// Formats the single concise CloakDoor status line used in the native tray menu.
 pub fn format_tray_door_status(state: &TrayMenuState) -> (String, bool) {
-    let port = state.door_port;
-    if state.offline_session {
-        (format!("CloakDoor: localhost:{port} (Offline)"), false)
+    let (status, enabled) = if state.offline_session {
+        ("Offline", false)
     } else if state.door_suspended || state.locked {
-        (format!("CloakDoor: localhost:{port} (Locked)"), false)
+        ("Locked", false)
     } else if state.door_running {
-        (format!("CloakDoor: localhost:{port} (Running)"), true)
+        ("Running", true)
     } else if state.door_paused {
-        (format!("CloakDoor: localhost:{port} (Paused)"), true)
+        ("Paused", true)
     } else {
-        (format!("CloakDoor: localhost:{port} (Stopped)"), true)
-    }
+        ("Stopped", true)
+    };
+    let port = state.door_port;
+    (format!("CloakDoor: localhost:{port} ({status})"), enabled)
 }
 
 /// Builds the canonical native tray menu layout with zero redundant status clutter.
 pub fn build_native_tray_menu(state: &TrayMenuState, is_macos: bool) -> Vec<TrayMenuEntry> {
+    use TrayAction::*;
+
     let entry =
         |action: TrayAction, label: String, enabled: bool, key: &'static str| TrayMenuEntry {
             tag: action.tag(),
@@ -607,84 +585,49 @@ pub fn build_native_tray_menu(state: &TrayMenuState, is_macos: bool) -> Vec<Tray
         Some(v) => format!("Update Available v{v}"),
         None => "Check for Updates…".into(),
     };
-    let quick_label = if is_macos {
-        // The macOS shortcut is optional and can be reassigned in Settings.
-        "Quick Bar"
+    // The macOS Quick Bar shortcut is optional and can be reassigned in Settings.
+    let (quick_label, wheel_label) = if is_macos {
+        ("Quick Bar", "Command Wheel (⌥⇧Space)")
     } else {
-        "Quick Bar (Alt+Space)"
+        ("Quick Bar (Alt+Space)", "Command Wheel (Alt+Shift+Space)")
     };
-    let wheel_label = if is_macos {
-        "Command Wheel (⌥⇧Space)"
-    } else {
-        "Command Wheel (Alt+Shift+Space)"
-    };
+    let unlocked = !state.locked;
     vec![
-        entry(TrayAction::OpenCloak, "Open Cloak".into(), true, ""),
-        entry(TrayAction::OpenChat, "Open Chat".into(), true, ""),
-        entry(TrayAction::ToggleDoor, door_label, door_enabled, ""),
+        entry(OpenCloak, "Open Cloak".into(), true, ""),
+        entry(OpenChat, "Open Chat".into(), true, ""),
+        entry(ToggleDoor, door_label, door_enabled, ""),
         sep(),
-        entry(
-            TrayAction::OpenQuickBar,
-            quick_label.into(),
-            !state.locked,
-            "",
-        ),
-        entry(
-            TrayAction::OpenCommandWheel,
-            wheel_label.into(),
-            !state.locked,
-            "",
-        ),
+        entry(OpenQuickBar, quick_label.into(), unlocked, ""),
+        entry(OpenCommandWheel, wheel_label.into(), unlocked, ""),
         sep(),
-        entry(TrayAction::ShowLocal, "Local".into(), true, ""),
-        entry(TrayAction::ShowWork, "Work".into(), true, ""),
-        entry(TrayAction::ShowCloud, "Cloud".into(), true, ""),
-        entry(
-            TrayAction::ShowPrivateFunds,
-            "Private Funds".into(),
-            true,
-            "",
-        ),
+        entry(ShowLocal, "Local".into(), true, ""),
+        entry(ShowWork, "Work".into(), true, ""),
+        entry(ShowCloud, "Cloud".into(), true, ""),
+        entry(ShowPrivateFunds, "Private Funds".into(), true, ""),
         sep(),
-        entry(TrayAction::CheckUpdates, update_label, !state.locked, ""),
-        entry(TrayAction::OpenSettings, "Settings…".into(), true, ","),
+        entry(CheckUpdates, update_label, unlocked, ""),
+        entry(OpenSettings, "Settings…".into(), true, ","),
         sep(),
-        entry(TrayAction::LockNow, "Lock Now".into(), !state.locked, ""),
-        entry(TrayAction::Quit, "Quit Cloak".into(), true, "q"),
+        entry(LockNow, "Lock Now".into(), unlocked, ""),
+        entry(Quit, "Quit Cloak".into(), true, "q"),
     ]
 }
 
 /// Cross-platform zero-dependency handle to the live OS menu bar / system tray icon.
 /// Automatically removes the OS tray icon on `Drop`.
 pub struct NativeTrayHandle {
-    #[cfg(target_os = "macos")]
-    inner: macos::MacOsNativeTray,
-    #[cfg(target_os = "windows")]
-    inner: windows::WindowsNativeTray,
-    #[cfg(target_os = "linux")]
-    inner: linux::LinuxNativeTray,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    inner: NativeTray,
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     status: TrayStatus,
 }
 
 impl NativeTrayHandle {
     pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             Self {
-                inner: macos::MacOsNativeTray::attach(config, callback),
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self {
-                inner: windows::WindowsNativeTray::attach(config, callback),
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self {
-                inner: linux::LinuxNativeTray::attach(config, callback),
+                inner: NativeTray::attach(config, callback),
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -821,16 +764,20 @@ pub struct GlobalHotkeySpec {
     pub hold_flick_supported: bool,
 }
 
+fn shortcut_label(macos: &str, other: &str) -> String {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        other
+    }
+    .into()
+}
+
 impl GlobalHotkeySpec {
     pub fn default_quick_bar() -> Self {
         Self {
             action_id: "quick_bar".into(),
-            display_keys: if cfg!(target_os = "macos") {
-                "⌥Space"
-            } else {
-                "Alt+Space"
-            }
-            .into(),
+            display_keys: shortcut_label("⌥Space", "Alt+Space"),
             modifiers: vec!["alt".into()],
             key: "space".into(),
             hold_flick_supported: false,
@@ -840,12 +787,7 @@ impl GlobalHotkeySpec {
     pub fn default_command_wheel() -> Self {
         Self {
             action_id: "command_wheel".into(),
-            display_keys: if cfg!(target_os = "macos") {
-                "⌥⇧Space"
-            } else {
-                "Alt+Shift+Space"
-            }
-            .into(),
+            display_keys: shortcut_label("⌥⇧Space", "Alt+Shift+Space"),
             modifiers: vec!["alt".into(), "shift".into()],
             key: "space".into(),
             hold_flick_supported: true,
@@ -855,21 +797,8 @@ impl GlobalHotkeySpec {
     pub fn default_pop_out_chat() -> Self {
         Self {
             action_id: "pop_out_chat".into(),
-            display_keys: if cfg!(target_os = "macos") {
-                "⌘⇧P"
-            } else {
-                "Ctrl+Shift+P"
-            }
-            .into(),
-            modifiers: vec![
-                if cfg!(target_os = "macos") {
-                    "cmd"
-                } else {
-                    "ctrl"
-                }
-                .into(),
-                "shift".into(),
-            ],
+            display_keys: shortcut_label("⌘⇧P", "Ctrl+Shift+P"),
+            modifiers: vec![shortcut_label("cmd", "ctrl"), "shift".into()],
             key: "p".into(),
             hold_flick_supported: false,
         }
@@ -926,36 +855,27 @@ impl GlobalHotkeySpec {
     }
 
     pub fn validate(&self) -> Result<(), PlatformError> {
+        let invalid = |message: &str| Err(PlatformError::InvalidInput(message.into()));
         let lower_key = normalize_hotkey_key_name(&self.key);
         if self.action_id.trim().is_empty() || lower_key.is_empty() {
-            return Err(PlatformError::InvalidInput(
-                "shortcut requires an action and a key".into(),
-            ));
+            return invalid("shortcut requires an action and a key");
         }
         let mods = self.normalized_modifiers();
         if mods.is_empty() {
-            return Err(PlatformError::InvalidInput(
-                "global shortcuts require at least one modifier key".into(),
-            ));
+            return invalid("global shortcuts require at least one modifier key");
         }
-        if mods.iter().any(|m| {
-            !matches!(
-                m.as_str(),
-                "cmd" | "ctrl" | "alt" | "shift" | "super" | "meta"
-            )
-        }) {
-            return Err(PlatformError::InvalidInput(
-                "global shortcut contains an unsupported modifier".into(),
-            ));
+        if mods
+            .iter()
+            .any(|modifier| !matches!(modifier.as_str(), "cmd" | "ctrl" | "alt" | "shift"))
+        {
+            return invalid("global shortcut contains an unsupported modifier");
         }
         let is_function_key = lower_key
             .strip_prefix('f')
             .and_then(|n| n.parse::<u8>().ok())
             .is_some_and(|n| (1..=24).contains(&n));
         if mods.len() == 1 && mods[0] == "shift" && !is_function_key {
-            return Err(PlatformError::InvalidInput(
-                "Shift alone cannot be bound as a global shortcut for text keys".into(),
-            ));
+            return invalid("Shift alone cannot be bound as a global shortcut for text keys");
         }
         let reserved = (mods.len() == 1
             && matches!(mods[0].as_str(), "cmd" | "ctrl")
@@ -1027,34 +947,18 @@ pub trait GlobalHotkeyRegistry: Send + Sync {
 /// Cross-platform native OS global hotkey manager (macOS Carbon `RegisterEventHotKey`,
 /// Windows Win32 `RegisterHotKey`, Linux X11 `XGrabKey` / honest Wayland `InAppOnly`).
 pub struct NativeGlobalHotkeyManager {
-    #[cfg(target_os = "macos")]
-    inner: macos::MacOsCarbonHotkeyBackend,
-    #[cfg(target_os = "windows")]
-    inner: windows::WindowsGlobalHotkeyBackend,
-    #[cfg(target_os = "linux")]
-    inner: linux::LinuxGlobalHotkeyBackend,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    inner: NativeHotkeys,
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     inner: InMemoryHotkeyRegistry,
 }
 
 impl NativeGlobalHotkeyManager {
     pub fn new(callback: HotkeyEventCallback) -> Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             Self {
-                inner: macos::MacOsCarbonHotkeyBackend::new(callback),
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self {
-                inner: windows::WindowsGlobalHotkeyBackend::new(callback),
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self {
-                inner: linux::LinuxGlobalHotkeyBackend::new(callback),
+                inner: NativeHotkeys::new(callback),
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1067,15 +971,7 @@ impl NativeGlobalHotkeyManager {
     }
 
     pub fn status(&self) -> GlobalHotkeyBackendStatus {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.status()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.status()
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.inner.status()
         }
@@ -1101,13 +997,10 @@ impl NativeGlobalHotkeyManager {
     pub fn sync_bindings(&self, desired: &[GlobalHotkeySpec]) -> Result<(), PlatformError> {
         let previous = self.active_hotkeys();
         let desired_ids: BTreeSet<&str> = desired.iter().map(|s| s.action_id.as_str()).collect();
-        let mut seen_chords: BTreeMap<(String, Vec<String>), &str> = BTreeMap::new();
+        let mut seen_chords = BTreeMap::new();
         for spec in desired {
-            let mut norm = spec.clone();
-            norm.modifiers = norm.normalized_modifiers();
-            norm.validate()?;
-            let chord = norm.canonical_chord();
-            if let Some(other) = seen_chords.insert(chord, spec.action_id.as_str())
+            spec.validate()?;
+            if let Some(other) = seen_chords.insert(spec.canonical_chord(), spec.action_id.as_str())
                 && other != spec.action_id
             {
                 return Err(PlatformError::InvalidInput(format!(
@@ -1123,29 +1016,21 @@ impl NativeGlobalHotkeyManager {
             }
         }
         // Handle swaps between two actions (e.g. A<->B) by unregistering colliding targets first.
-        let mut temp_unregistered: Vec<GlobalHotkeySpec> = Vec::new();
-        for spec in desired {
-            let mut norm = spec.clone();
-            norm.modifiers = norm.normalized_modifiers();
-            let chord = norm.canonical_chord();
-            let colliding_prev: Vec<GlobalHotkeySpec> = self
-                .active_hotkeys()
-                .into_iter()
-                .filter(|cur| cur.action_id != norm.action_id && cur.canonical_chord() == chord)
-                .collect();
-            for c in colliding_prev {
-                if self.unregister(&c.action_id).is_ok() {
-                    temp_unregistered.push(c);
+        for mut spec in desired.iter().cloned() {
+            spec.modifiers = spec.normalized_modifiers();
+            let chord = spec.canonical_chord();
+            for current in self.active_hotkeys() {
+                if current.action_id != spec.action_id && current.canonical_chord() == chord {
+                    let _ = self.unregister(&current.action_id);
                 }
             }
-            if let Err(err) = self.register(norm) {
+            if let Err(err) = self.register(spec) {
                 for cur in self.active_hotkeys() {
                     let _ = self.unregister(&cur.action_id);
                 }
                 for old in previous {
                     let _ = self.register(old);
                 }
-                let _ = temp_unregistered;
                 return Err(err);
             }
         }
@@ -1176,12 +1061,9 @@ impl GlobalHotkeyRegistry for InMemoryHotkeyRegistry {
     fn register(&self, mut spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
         spec.modifiers = spec.normalized_modifiers();
         spec.validate()?;
-        let mut g = self
-            .bindings
-            .lock()
-            .map_err(|_| PlatformError::Storage("hotkey registry poisoned".into()))?;
+        let mut bindings = lock_storage(&self.bindings, "hotkey registry poisoned")?;
         let chord = spec.canonical_chord();
-        for (existing_id, existing) in g.iter() {
+        for (existing_id, existing) in bindings.iter() {
             if existing_id != &spec.action_id && existing.canonical_chord() == chord {
                 return Err(PlatformError::InvalidInput(format!(
                     "shortcut '{}' is already bound to '{}'",
@@ -1189,16 +1071,13 @@ impl GlobalHotkeyRegistry for InMemoryHotkeyRegistry {
                 )));
             }
         }
-        g.insert(spec.action_id.clone(), spec);
+        bindings.insert(spec.action_id.clone(), spec);
         Ok(())
     }
 
     fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
-        let mut g = self
-            .bindings
-            .lock()
-            .map_err(|_| PlatformError::Storage("hotkey registry poisoned".into()))?;
-        Ok(g.remove(action_id).is_some())
+        let mut bindings = lock_storage(&self.bindings, "hotkey registry poisoned")?;
+        Ok(bindings.remove(action_id).is_some())
     }
 
     fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
@@ -1373,9 +1252,11 @@ pub fn evaluate_signed_updater_gate(
     }
 }
 
+type VaultEntries = BTreeMap<(String, String), String>;
+
 #[derive(Default)]
 pub struct InMemorySecretVault {
-    entries: Mutex<BTreeMap<(String, String), String>>,
+    entries: Mutex<VaultEntries>,
     locked: Mutex<bool>,
 }
 
@@ -1387,44 +1268,37 @@ impl InMemorySecretVault {
     }
 
     fn ensure_unlocked(&self) -> Result<(), PlatformError> {
-        let locked = self
-            .locked
-            .lock()
-            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
+        let locked = lock_storage(&self.locked, "vault lock poisoned")?;
         if *locked {
             return Err(PlatformError::StoreLocked("in-memory vault locked".into()));
         }
         Ok(())
     }
+
+    fn unlocked_entries(&self) -> Result<MutexGuard<'_, VaultEntries>, PlatformError> {
+        self.ensure_unlocked()?;
+        lock_storage(&self.entries, "vault lock poisoned")
+    }
 }
 
 impl SecretVault for InMemorySecretVault {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
-        self.ensure_unlocked()?;
-        let g = self
-            .entries
-            .lock()
-            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
-        Ok(g.get(&(service.to_owned(), account.to_owned())).cloned())
+        let entries = self.unlocked_entries()?;
+        Ok(entries
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned())
     }
 
     fn set_secret(&self, service: &str, account: &str, value: &str) -> Result<(), PlatformError> {
-        self.ensure_unlocked()?;
-        let mut g = self
-            .entries
-            .lock()
-            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
-        g.insert((service.to_owned(), account.to_owned()), value.to_owned());
+        let mut entries = self.unlocked_entries()?;
+        entries.insert((service.to_owned(), account.to_owned()), value.to_owned());
         Ok(())
     }
 
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, PlatformError> {
-        self.ensure_unlocked()?;
-        let mut g = self
-            .entries
-            .lock()
-            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
-        Ok(g.remove(&(service.to_owned(), account.to_owned()))
+        let mut entries = self.unlocked_entries()?;
+        Ok(entries
+            .remove(&(service.to_owned(), account.to_owned()))
             .is_some())
     }
 
@@ -1433,15 +1307,11 @@ impl SecretVault for InMemorySecretVault {
         service: &str,
         account: &str,
     ) -> Result<bool, PlatformError> {
-        self.ensure_unlocked()?;
-        let g = self
-            .entries
-            .lock()
-            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
+        let entries = self.unlocked_entries()?;
         if account.is_empty() {
-            Ok(g.keys().any(|(svc, _)| svc == service))
+            Ok(entries.keys().any(|(name, _)| name == service))
         } else {
-            Ok(g.contains_key(&(service.to_owned(), account.to_owned())))
+            Ok(entries.contains_key(&(service.to_owned(), account.to_owned())))
         }
     }
 }

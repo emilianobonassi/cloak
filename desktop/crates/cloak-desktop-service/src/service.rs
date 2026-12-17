@@ -101,19 +101,13 @@ fn init_memory_governor() -> MemoryGovernor {
 
 fn default_platform_owner_presence_auth() -> Arc<dyn OwnerPresenceAuth> {
     #[cfg(target_os = "macos")]
-    {
-        Arc::new(cloak_platform::macos::MacOsTouchIdAuth::default())
-    }
+    let auth = cloak_platform::macos::MacOsTouchIdAuth::default();
     #[cfg(target_os = "windows")]
-    {
-        Arc::new(cloak_platform::windows::WindowsHelloAuth)
-    }
+    let auth = cloak_platform::windows::WindowsHelloAuth;
     #[cfg(target_os = "linux")]
-    {
-        Arc::new(cloak_platform::linux::LinuxPolkitPamAuth)
-    }
+    let auth = cloak_platform::linux::LinuxPolkitPamAuth;
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
+    let auth = {
         struct UnsupportedOwnerPresenceAuth;
         impl OwnerPresenceAuth for UnsupportedOwnerPresenceAuth {
             fn verify_presence(
@@ -127,16 +121,19 @@ fn default_platform_owner_presence_auth() -> Arc<dyn OwnerPresenceAuth> {
                 ))
             }
         }
-        Arc::new(UnsupportedOwnerPresenceAuth)
-    }
+        UnsupportedOwnerPresenceAuth
+    };
+    Arc::new(auth)
 }
 
 fn derive_owner_identity(dir: &Path) -> (Uuid, String) {
+    use std::env::consts::{ARCH, OS};
+
     let mut hasher = Sha256::new();
     hasher.update(b"cloak-desktop-owner:v1:");
-    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(OS.as_bytes());
     hasher.update(b":");
-    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(ARCH.as_bytes());
     hasher.update(b":");
     hasher.update(dir.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
@@ -145,11 +142,7 @@ fn derive_owner_identity(dir: &Path) -> (Uuid, String) {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let principal = Uuid::from_bytes(bytes);
-    let device_id = format!(
-        "cloak-desktop-{}-{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let device_id = format!("cloak-desktop-{OS}-{ARCH}");
     (principal, device_id)
 }
 
@@ -163,29 +156,75 @@ impl DesktopService {
         dir: &Path,
         readonly_host_dir: Option<&Path>,
     ) -> Result<Self, ServiceError> {
+        Self::open(dir, readonly_host_dir, false)
+    }
+
+    /// Opens the isolated fixture pilot service (only compiled with `test` or `fixture-pilot`).
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub fn open_fixture_pilot(dir: &Path) -> Result<Self, ServiceError> {
+        Self::open(dir, None, true)
+    }
+
+    #[cfg(not(any(test, feature = "fixture-pilot")))]
+    pub fn open_fixture_pilot(_dir: &Path) -> Result<Self, ServiceError> {
+        Err(ServiceError::FixtureDisabled)
+    }
+
+    fn open(
+        dir: &Path,
+        readonly_host_dir: Option<&Path>,
+        fixture_mode: bool,
+    ) -> Result<Self, ServiceError> {
         let runtime_bridge =
-            RuntimeBridge::new().map_err(|e| ServiceError::Runtime(e.to_string()))?;
+            RuntimeBridge::new().map_err(|err| ServiceError::Runtime(err.to_string()))?;
         let db_path = dir.join("host_ledger.sqlite");
         let is_fresh = !db_path.exists();
         let ledger = HostLedger::open(&db_path)?;
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        let worker = fixture_mode
+            .then(|| FakeCustodyWorker::open(&dir.join("fake_custody_worker.sqlite")))
+            .transpose()
+            .map_err(|err| ServiceError::Worker(err.to_string()))?;
         let mut meta = ledger.load_meta()?;
-        if !is_fresh {
+        if !fixture_mode && !is_fresh {
             meta.service_generation = meta.service_generation.saturating_add(1);
             ledger.save_meta(&meta)?;
         }
-        let preferences = ledger.load_preferences()?.unwrap_or_default();
-        let disposable_apps_home = dir.join("apps_home");
+        let preferences = ledger.load_preferences()?;
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        let preferences = match preferences {
+            None if fixture_mode => {
+                let seeded = seed_juniper_pottery_preferences();
+                ledger.save_preferences(&seeded)?;
+                Some(seeded)
+            }
+            saved => saved,
+        };
+        let preferences = preferences.unwrap_or_default();
+        let disposable_apps_home = dir.join(if fixture_mode {
+            "disposable_apps_home"
+        } else {
+            "apps_home"
+        });
         let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
         let readonly_host_snapshot = inspect_readonly_host_dir(readonly_host_dir);
         let governor = init_memory_governor();
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        let messages = if fixture_mode {
+            Self::fixture_chat_messages()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(any(test, feature = "fixture-pilot")))]
+        let messages = Vec::new();
 
         let inner = ServiceInner {
             ledger,
             #[cfg(any(test, feature = "fixture-pilot"))]
-            worker: None,
+            worker,
             meta,
             ledger_was_fresh: is_fresh,
-            fixture_mode: false,
+            fixture_mode,
             os_auth_in_progress: false,
             presence_lock_epoch: 0,
             pending_presence_nonces: BTreeSet::new(),
@@ -194,9 +233,9 @@ impl DesktopService {
             subscribers: Vec::new(),
             next_event_seq: 0,
             chat: ChatReplayState {
-                messages: Vec::new(),
+                messages,
                 total_chunks_emitted: 0,
-                streaming_active: false,
+                streaming_active: fixture_mode,
             },
             chat_stream_cursor: 0,
             db_path,
@@ -213,7 +252,7 @@ impl DesktopService {
             workspace_agent: WorkspaceAgentState::new(
                 dir.to_path_buf(),
                 readonly_host_dir.map(Path::to_path_buf),
-                false,
+                fixture_mode,
             ),
             door_gateway: DoorGatewaySlot::new_unattached(),
         };
@@ -232,6 +271,8 @@ impl DesktopService {
         #[cfg(any(test, feature = "fixture-pilot"))]
         if !is_fresh {
             svc.reconcile_on_startup()?;
+        } else if fixture_mode {
+            svc.seed_pilot_fixtures()?;
         }
         if let Some(host_dir) = readonly_host_dir {
             let _ = svc.attach_readonly_host_dir(host_dir)?;
@@ -240,34 +281,11 @@ impl DesktopService {
         Ok(svc)
     }
 
-    /// Opens the isolated fixture pilot service (only compiled with `test` or `fixture-pilot`).
     #[cfg(any(test, feature = "fixture-pilot"))]
-    pub fn open_fixture_pilot(dir: &Path) -> Result<Self, ServiceError> {
-        let runtime_bridge =
-            RuntimeBridge::new().map_err(|e| ServiceError::Runtime(e.to_string()))?;
-        let db_path = dir.join("host_ledger.sqlite");
-        let worker_path = dir.join("fake_custody_worker.sqlite");
-        let is_fresh = !db_path.exists();
-        let ledger = HostLedger::open(&db_path)?;
-        let worker = FakeCustodyWorker::open(&worker_path)
-            .map_err(|e| ServiceError::Worker(e.to_string()))?;
-        let meta = ledger.load_meta()?;
-        let preferences = match ledger.load_preferences()? {
-            Some(saved) => saved,
-            None => {
-                let seeded = seed_juniper_pottery_preferences();
-                ledger.save_preferences(&seeded)?;
-                seeded
-            }
-        };
-        let disposable_apps_home = dir.join("disposable_apps_home");
-        let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
-        let readonly_host_snapshot = inspect_readonly_host_dir(None);
-        let governor = init_memory_governor();
-
-        let mut initial_messages = Vec::with_capacity(64);
+    fn fixture_chat_messages() -> Vec<ChatMessage> {
+        let mut messages = Vec::with_capacity(64);
         for i in 0..48u64 {
-            initial_messages.push(ChatMessage {
+            messages.push(ChatMessage {
                 id: i * 2 + 1,
                 role: "user".into(),
                 content: format!(
@@ -277,7 +295,7 @@ impl DesktopService {
                 ),
                 streaming: false,
             });
-            initial_messages.push(ChatMessage {
+            messages.push(ChatMessage {
                 id: i * 2 + 2,
                 role: "assistant".into(),
                 content: format!(
@@ -287,69 +305,13 @@ impl DesktopService {
                 streaming: false,
             });
         }
-        initial_messages.push(ChatMessage {
+        messages.push(ChatMessage {
             id: 200,
             role: "assistant".into(),
             content: "Live replay stream initialized. ".into(),
             streaming: true,
         });
-
-        let inner = ServiceInner {
-            ledger,
-            worker: Some(worker),
-            meta,
-            ledger_was_fresh: is_fresh,
-            fixture_mode: true,
-            os_auth_in_progress: false,
-            presence_lock_epoch: 0,
-            pending_presence_nonces: BTreeSet::new(),
-            active_prover: None,
-            governor,
-            subscribers: Vec::new(),
-            next_event_seq: 0,
-            chat: ChatReplayState {
-                messages: initial_messages,
-                total_chunks_emitted: 0,
-                streaming_active: true,
-            },
-            chat_stream_cursor: 0,
-            db_path,
-            preferences,
-            ephemeral_chat_notes: BTreeMap::new(),
-            juniper_project: JuniperProjectFixture::default(),
-            last_juniper_run: None,
-            pending_share_plan: None,
-            disposable_apps_home,
-            cloak_onefold_data_dir,
-            readonly_host_dir: None,
-            readonly_host_snapshot,
-            pending_oauth_callbacks: BTreeMap::new(),
-            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), None, true),
-            door_gateway: DoorGatewaySlot::new_unattached(),
-        };
-        let (owner_principal_id, device_id) = derive_owner_identity(dir);
-        let svc = Self {
-            inner: Arc::new(Mutex::new(inner)),
-            dispatch_invalidation_gate: Arc::new(Mutex::new(())),
-            agent_home_gate: Arc::new(Mutex::new(())),
-            runtime_bridge,
-            platform_caps: PlatformCapabilities::current(),
-            owner_presence_auth: default_platform_owner_presence_auth(),
-            owner_principal_id,
-            device_id,
-        };
-        svc.init_door_gateway();
-        if is_fresh {
-            svc.seed_pilot_fixtures()?;
-        } else {
-            svc.reconcile_on_startup()?;
-        }
-        Ok(svc)
-    }
-
-    #[cfg(not(any(test, feature = "fixture-pilot")))]
-    pub fn open_fixture_pilot(_dir: &Path) -> Result<Self, ServiceError> {
-        Err(ServiceError::FixtureDisabled)
+        messages
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
@@ -436,24 +398,22 @@ impl DesktopService {
     }
 
     pub fn subscribe(&self, capacity: usize) -> Arc<Mutex<EventSubscriber>> {
-        let mut g = self.inner.lock().expect("service lock");
-        let cursor = g.ledger.last_audit_seq().unwrap_or(0);
-        let sub = Arc::new(Mutex::new(EventSubscriber::new(capacity, cursor)));
-        g.subscribers.push(Arc::clone(&sub));
-        sub
+        self.subscribe_at(capacity, None)
     }
 
     /// Subscribes to service events (`WorkspaceUpdated { thread_id, event_seq }`, `SaveAck`, and
     /// durable ledger events) starting from an optional durable ledger cursor.
     pub fn subscribe_events(&self, cursor: Option<u64>) -> Arc<Mutex<EventSubscriber>> {
-        let mut g = self.inner.lock().expect("service lock");
-        let live_cursor = g.ledger.last_audit_seq().unwrap_or(0);
-        let sub = Arc::new(Mutex::new(EventSubscriber::new(
-            DEFAULT_EVENT_QUEUE_CAPACITY,
-            cursor.unwrap_or(live_cursor),
-        )));
-        g.subscribers.push(Arc::clone(&sub));
-        sub
+        self.subscribe_at(DEFAULT_EVENT_QUEUE_CAPACITY, cursor)
+    }
+
+    fn subscribe_at(&self, capacity: usize, cursor: Option<u64>) -> Arc<Mutex<EventSubscriber>> {
+        let mut inner = self.inner.lock().expect("service lock");
+        let live_cursor = inner.ledger.last_audit_seq().unwrap_or(0);
+        let subscriber = EventSubscriber::new(capacity, cursor.unwrap_or(live_cursor));
+        let subscriber = Arc::new(Mutex::new(subscriber));
+        inner.subscribers.push(Arc::clone(&subscriber));
+        subscriber
     }
 
     /// Lock-order-safe subscriber drain: releases `subscriber.lock()` on `ResyncNeeded`, then
@@ -519,19 +479,14 @@ impl DesktopService {
 }
 
 pub(crate) fn profile_to_wire(p: SecurityProfile) -> &'static str {
-    match p {
-        SecurityProfile::LocalOnly => "localOnly",
-        SecurityProfile::AnonCloud => "anonCloud",
-        SecurityProfile::PrivateCloud => "privateCloud",
-    }
+    p.as_str()
 }
 
 pub(crate) fn wire_to_profile(s: &str) -> SecurityProfile {
-    match s {
-        "anonCloud" => SecurityProfile::AnonCloud,
-        "privateCloud" => SecurityProfile::PrivateCloud,
-        _ => SecurityProfile::LocalOnly,
-    }
+    SecurityProfile::ALL
+        .into_iter()
+        .find(|profile| profile.as_str() == s)
+        .unwrap_or(SecurityProfile::LocalOnly)
 }
 
 pub(crate) fn build_policy_snapshot(meta: &ServiceMeta) -> Result<PolicySnapshot, ServiceError> {
@@ -589,35 +544,28 @@ pub(crate) fn broadcast_event(g: &mut ServiceInner, event: ServiceEvent) {
     }
 }
 
+fn event_at_current_cursor(inner: &ServiceInner, kind: ServiceEventKind) -> ServiceEvent {
+    ServiceEvent {
+        seq: inner.ledger.last_audit_seq().unwrap_or(0),
+        service_generation: inner.meta.service_generation,
+        kind,
+    }
+}
+
 pub(crate) fn broadcast_workspace_update(g: &mut ServiceInner, thread_id: Option<String>) {
-    let seq = g.ledger.last_audit_seq().unwrap_or(0);
-    let sgen = g.meta.service_generation;
-    g.next_event_seq = g.next_event_seq.saturating_add(1);
-    let event_seq = g.next_event_seq;
-    broadcast_event(
-        g,
-        ServiceEvent {
-            seq,
-            service_generation: sgen,
-            kind: ServiceEventKind::WorkspaceUpdated {
-                thread_id,
-                event_seq,
-            },
-        },
-    );
+    let event_seq = g.next_event_seq.saturating_add(1);
+    let kind = ServiceEventKind::WorkspaceUpdated {
+        thread_id,
+        event_seq,
+    };
+    let event = event_at_current_cursor(g, kind);
+    g.next_event_seq = event_seq;
+    broadcast_event(g, event);
 }
 
 pub(crate) fn broadcast_save_ack(g: &mut ServiceInner, ack: ThreadSaveAck) {
-    let seq = g.ledger.last_audit_seq().unwrap_or(0);
-    let sgen = g.meta.service_generation;
-    broadcast_event(
-        g,
-        ServiceEvent {
-            seq,
-            service_generation: sgen,
-            kind: ServiceEventKind::SaveAck { ack },
-        },
-    );
+    let event = event_at_current_cursor(g, ServiceEventKind::SaveAck { ack });
+    broadcast_event(g, event);
 }
 
 type ServiceSlotEntries<T> = Vec<(std::sync::Weak<std::sync::Mutex<ServiceInner>>, T)>;

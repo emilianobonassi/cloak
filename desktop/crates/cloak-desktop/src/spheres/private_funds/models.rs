@@ -12,7 +12,9 @@ use cloak_desktop_service::{
     ActivityOutcome, ClearSignActivityRecord, DesktopService, ServiceError,
 };
 use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate};
-use wallet_clear_sign_core::{TxStatus, UntrustedSource, UntrustedText, parse_checked_decimal};
+use wallet_clear_sign_core::{
+    DisplayLocale, TxObservation, TxStatus, UntrustedSource, UntrustedText, parse_checked_decimal,
+};
 
 use super::state::{AllowanceItem, PrivateFundsUiState};
 
@@ -49,6 +51,7 @@ impl PrivateListRow {
         status: (&'static str, NoticeTone),
         action: Option<(&'static str, String)>,
     ) -> Self {
+        let (action_label, action_payload) = action.unzip();
         Self {
             id: id.into(),
             primary: primary.into(),
@@ -56,9 +59,15 @@ impl PrivateListRow {
             trailing_value: trailing_value.into(),
             status_label: status.0.into(),
             status_tone: status.1,
-            action_label: action.as_ref().map(|(l, _)| *l),
-            action_payload: action.map(|(_, p)| p),
+            action_label,
+            action_payload,
         }
+    }
+
+    fn activity(id: &str, fields: [&str; 3], outcome: ActivityOutcome, hidden: bool) -> Self {
+        let [headline, detail, amount] = fields.map(|value| mask_if_shielded(value, hidden));
+        let badge = activity_outcome_badge(outcome);
+        Self::new(id, headline, detail, amount, badge, None)
     }
 }
 
@@ -71,25 +80,6 @@ pub struct HardwareDeviceRow {
     pub allowed: bool,
     pub verified: bool,
     pub note: &'static str,
-}
-
-const fn hw(
-    id: &'static str,
-    model: &'static str,
-    transport: &'static str,
-    firmware: &'static str,
-    flags: (bool, bool),
-    note: &'static str,
-) -> HardwareDeviceRow {
-    HardwareDeviceRow {
-        id,
-        model,
-        transport,
-        firmware,
-        allowed: flags.0,
-        verified: flags.1,
-        note,
-    }
 }
 
 pub fn mask_if_shielded(value: &str, hidden: bool) -> String {
@@ -142,151 +132,132 @@ pub fn vault_summary(v: &EphemeralVaultStatus) -> String {
 }
 
 pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
-    const SAMPLE: [HardwareDeviceRow; 3] = [
-        hw(
-            "ledger-flex-usb",
-            "Ledger Flex",
-            "USB HID",
-            "FW v1.2.0 · ETH v1.12.0",
-            (true, true),
-            "Vector-verified USB HID framing (physical audit pending).",
-        ),
-        hw(
-            "trezor-safe5-usb",
-            "Trezor Safe 5",
-            "USB HID",
-            "FW v2.8.7",
-            (true, true),
-            "USB HID 452/464 vector-verified; physical audit pending.",
-        ),
-        hw(
-            "ledger-nanos-eol",
-            "Ledger Nano S (EOL)",
-            "USB HID",
-            "FW v2.1.0",
-            (false, false),
-            "Blocked by minimum firmware policy: Nano S is end-of-life.",
-        ),
-    ];
+    const FLEX: HardwareDeviceRow = HardwareDeviceRow {
+        id: "ledger-flex-usb",
+        model: "Ledger Flex",
+        transport: "USB HID",
+        firmware: "FW v1.2.0 · ETH v1.12.0",
+        allowed: true,
+        verified: true,
+        note: "Vector-verified USB HID framing (physical audit pending).",
+    };
+    const SAFE_5: HardwareDeviceRow = HardwareDeviceRow {
+        id: "trezor-safe5-usb",
+        model: "Trezor Safe 5",
+        transport: "USB HID",
+        firmware: "FW v2.8.7",
+        allowed: true,
+        verified: true,
+        note: "USB HID 452/464 vector-verified; physical audit pending.",
+    };
+    const NANO_S: HardwareDeviceRow = HardwareDeviceRow {
+        id: "ledger-nanos-eol",
+        model: "Ledger Nano S (EOL)",
+        transport: "USB HID",
+        firmware: "FW v2.1.0",
+        allowed: false,
+        verified: false,
+        note: "Blocked by minimum firmware policy: Nano S is end-of-life.",
+    };
     match mode {
         BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![SAMPLE[0]],
+        BreakUiMode::One => vec![FLEX],
         BreakUiMode::WorstCase => vec![
-            SAMPLE[2],
-            hw(
-                "ledger-nanox-ble",
-                "Ledger Nano X",
-                "Bluetooth (blocked)",
-                "FW v2.2.4",
-                (false, false),
-                "Wireless bridges refused. Connect via USB cable.",
-            ),
-            hw(
-                "trezor-unverified",
-                "Trezor Safe 5",
-                "USB HID",
-                "Unverified firmware",
-                (true, false),
-                "Firmware unverified; manual device check required.",
-            ),
+            NANO_S,
+            HardwareDeviceRow {
+                id: "ledger-nanox-ble",
+                model: "Ledger Nano X",
+                transport: "Bluetooth (blocked)",
+                firmware: "FW v2.2.4",
+                allowed: false,
+                verified: false,
+                note: "Wireless bridges refused. Connect via USB cable.",
+            },
+            HardwareDeviceRow {
+                id: "trezor-unverified",
+                firmware: "Unverified firmware",
+                verified: false,
+                note: "Firmware unverified; manual device check required.",
+                ..SAFE_5
+            },
         ],
-        BreakUiMode::Huge => SAMPLE.to_vec(),
-    }
-}
-
-fn mk_allowance(
-    id: &str,
-    tok: (&str, u8, &str),
-    sp: (String, &str),
-    amt: &str,
-    state: AllowanceBadgeState,
-) -> AllowanceItem {
-    AllowanceItem {
-        id: id.into(),
-        token_symbol: tok.0.into(),
-        token_decimals: tok.1,
-        token_address: tok.2.into(),
-        spender_label: sp.0,
-        spender_address: sp.1.into(),
-        amount_display: amt.into(),
-        state,
+        BreakUiMode::Huge => vec![FLEX, SAFE_5, NANO_S],
     }
 }
 
 pub fn allowances_for_mode(base: &[AllowanceItem], mode: BreakUiMode) -> Vec<AllowanceItem> {
-    use AllowanceBadgeState as A;
+    use AllowanceBadgeState::*;
     match mode {
         BreakUiMode::Normal => base.to_vec(),
         BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One if !base.is_empty() => base.iter().take(1).cloned().collect(),
-        BreakUiMode::One => vec![mk_allowance(
-            "allow-permit2-usdc",
-            ("USDC", 6, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-            (
-                "Uniswap Permit2".into(),
-                "0x000000000022D473030F116dDEE9F6B43aC78BA3",
-            ),
-            "Unlimited USDC",
-            A::UnlimitedRisk,
-        )],
+        BreakUiMode::One => vec![AllowanceItem {
+            id: "allow-permit2-usdc".into(),
+            token_symbol: "USDC".into(),
+            token_decimals: 6,
+            token_address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".into(),
+            spender_label: "Uniswap Permit2".into(),
+            spender_address: "0x000000000022D473030F116dDEE9F6B43aC78BA3".into(),
+            amount_display: "Unlimited USDC".into(),
+            state: UnlimitedRisk,
+        }],
         BreakUiMode::WorstCase => vec![
-            mk_allowance(
-                "allow-worst-1",
-                ("USDC.e", 6, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
-                (
-                    sanitize_untrusted("Aleksandra Wiśniewska-Kowalczyk Vault\u{202E}evil"),
-                    "0xdeadbeef00000000000000000000000000000000",
+            AllowanceItem {
+                id: "allow-worst-1".into(),
+                token_symbol: "USDC.e".into(),
+                token_decimals: 6,
+                token_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
+                spender_label: sanitize_untrusted(
+                    "Aleksandra Wiśniewska-Kowalczyk Vault\u{202E}evil",
                 ),
-                "115,792,089,237,316,195,423,570 USDC.e",
-                A::UnlimitedRisk,
-            ),
-            mk_allowance(
-                "allow-worst-2",
-                ("wstETH", 18, "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"),
-                (
-                    "northwind-treasury.long-subdomain.eth".into(),
-                    "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
-                ),
-                "0.000000000000000001 wstETH",
-                A::RevokePending,
-            ),
-            mk_allowance(
-                "allow-worst-3",
-                ("J", 18, "0x1111111111111111111111111111111111111111"),
-                ("Jo".into(), "0x2222222222222222222222222222222222222222"),
-                "0 J",
-                A::RevokedVerified,
-            ),
+                spender_address: "0xdeadbeef00000000000000000000000000000000".into(),
+                amount_display: "115,792,089,237,316,195,423,570 USDC.e".into(),
+                state: UnlimitedRisk,
+            },
+            AllowanceItem {
+                id: "allow-worst-2".into(),
+                token_symbol: "wstETH".into(),
+                token_decimals: 18,
+                token_address: "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0".into(),
+                spender_label: "northwind-treasury.long-subdomain.eth".into(),
+                spender_address: "0x9641d764fc13c8B624c04430C7356C1C7C8102e2".into(),
+                amount_display: "0.000000000000000001 wstETH".into(),
+                state: RevokePending,
+            },
+            AllowanceItem {
+                id: "allow-worst-3".into(),
+                token_symbol: "J".into(),
+                token_decimals: 18,
+                token_address: "0x1111111111111111111111111111111111111111".into(),
+                spender_label: "Jo".into(),
+                spender_address: "0x2222222222222222222222222222222222222222".into(),
+                amount_display: "0 J".into(),
+                state: RevokedVerified,
+            },
         ],
         BreakUiMode::Huge => (0..1_284usize)
-            .map(|i| {
-                let state = [
-                    A::UnlimitedRisk,
-                    A::BoundedActive,
-                    A::RevokePending,
-                    A::RevokedVerified,
-                ][i % 4];
-                let (sym, dec) = if i % 2 == 0 {
+            .map(|index| {
+                let (symbol, decimals) = if index.is_multiple_of(2) {
                     ("USDC", 6)
                 } else {
                     ("WETH", 18)
                 };
-                let amt = match state {
-                    A::UnlimitedRisk => format!("Unlimited {sym}"),
-                    A::BoundedActive => format!("{}.00 {sym}", (i % 500) + 1),
-                    A::RevokePending => format!("0 {sym} (pending)"),
-                    A::RevokedVerified => format!("0 {sym}"),
+                let (state, amount) = match index % 4 {
+                    0 => (UnlimitedRisk, format!("Unlimited {symbol}")),
+                    1 => (BoundedActive, format!("{}.00 {symbol}", index % 500 + 1)),
+                    2 => (RevokePending, format!("0 {symbol} (pending)")),
+                    _ => (RevokedVerified, format!("0 {symbol}")),
                 };
-                mk_allowance(
-                    &format!("allow-huge-{i}"),
-                    (sym, dec, &format!("0x{:040x}", i + 0x1000)),
-                    (
-                        format!("Protocol Spender #{:04}", i + 1),
-                        &format!("0x{:040x}", i + 0x9000),
-                    ),
-                    &amt,
+                AllowanceItem {
+                    id: format!("allow-huge-{index}"),
+                    token_symbol: symbol.into(),
+                    token_decimals: decimals,
+                    token_address: format!("0x{:040x}", index + 0x1000),
+                    spender_label: format!("Protocol Spender #{:04}", index + 1),
+                    spender_address: format!("0x{:040x}", index + 0x9000),
+                    amount_display: amount,
                     state,
-                )
+                }
             })
             .collect(),
     }
@@ -307,13 +278,11 @@ pub fn activity_outcome_badge(outcome: ActivityOutcome) -> (&'static str, Notice
 }
 
 pub fn live_clear_sign_row(rec: &ClearSignActivityRecord, hidden: bool) -> PrivateListRow {
-    PrivateListRow::new(
+    PrivateListRow::activity(
         &rec.attempt_id,
-        mask_if_shielded(&rec.headline, hidden),
-        mask_if_shielded(&rec.detail, hidden),
-        mask_if_shielded(&rec.amount_display, hidden),
-        activity_outcome_badge(rec.outcome),
-        None,
+        [&rec.headline, &rec.detail, &rec.amount_display],
+        rec.outcome,
+        hidden,
     )
 }
 
@@ -323,16 +292,16 @@ pub fn rail_rows_for_mode_with_live(
     mode: BreakUiMode,
     service_live_outcomes: &[ClearSignActivityRecord],
 ) -> Vec<PrivateListRow> {
-    let h = st.privacy_shield_hidden;
+    let hidden = st.privacy_shield_hidden;
     let raw = match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::Normal => live_honest_rows(st, rail, h, service_live_outcomes),
-        BreakUiMode::One => one_sample_row(rail, h),
-        BreakUiMode::WorstCase => worst_case_rows(rail, h),
-        BreakUiMode::Huge => huge_rows(rail, h),
+        BreakUiMode::Normal => live_honest_rows(st, rail, hidden, service_live_outcomes),
+        BreakUiMode::One => one_sample_row(rail, hidden),
+        BreakUiMode::WorstCase => worst_case_rows(rail, hidden),
+        BreakUiMode::Huge => huge_rows(rail, hidden),
     };
-    let q = st.filter_query.trim().to_ascii_lowercase();
-    raw.into_iter().filter(|r| r.matches(&q)).collect()
+    let query = st.filter_query.trim().to_ascii_lowercase();
+    raw.into_iter().filter(|row| row.matches(&query)).collect()
 }
 
 pub struct ActivityEntry {
@@ -342,41 +311,37 @@ pub struct ActivityEntry {
     pub row: PrivateListRow,
 }
 
+fn transaction_badge(tx: &TxObservation) -> (&'static str, NoticeTone) {
+    let outcome = match tx.status {
+        TxStatus::PreparedNotSent => return ("Prepared · Not sent", NoticeTone::Neutral),
+        TxStatus::Submitted | TxStatus::AwaitingConfirmation => ActivityOutcome::Submitted,
+        TxStatus::Confirmed if tx.receipt_verified => ActivityOutcome::Confirmed,
+        TxStatus::RevertedWithFees if tx.receipt_verified => ActivityOutcome::RevertedWithFees,
+        TxStatus::Expired => ActivityOutcome::Expired,
+        _ => ActivityOutcome::OutcomeUnknown,
+    };
+    activity_outcome_badge(outcome)
+}
+
 pub fn wallet_activity(service: &DesktopService) -> Result<Vec<ActivityEntry>, ServiceError> {
     let mut entries = Vec::new();
-    let snapshot = service.snapshot()?;
-    for item in snapshot.inbox {
+    for item in service.snapshot()?.inbox {
         let review = service.open_owner_review(&item.proposal_id)?;
         let Some(op) = review.operation else { continue };
+        let network = review.plan.chain_context.network_class.persistent_badge();
+        let headline = sanitize_untrusted(&review.plan.headline);
         for (index, tx) in op.transactions.into_iter().enumerate() {
-            let badge = match tx.status {
-                TxStatus::PreparedNotSent => ("Prepared · Not sent", NoticeTone::Neutral),
-                TxStatus::Submitted | TxStatus::AwaitingConfirmation => {
-                    activity_outcome_badge(ActivityOutcome::Submitted)
-                }
-                TxStatus::Confirmed if tx.receipt_verified => {
-                    activity_outcome_badge(ActivityOutcome::Confirmed)
-                }
-                TxStatus::RevertedWithFees if tx.receipt_verified => {
-                    activity_outcome_badge(ActivityOutcome::RevertedWithFees)
-                }
-                TxStatus::Expired => activity_outcome_badge(ActivityOutcome::Expired),
-                _ => activity_outcome_badge(ActivityOutcome::OutcomeUnknown),
-            };
-            let network = review.plan.chain_context.network_class.persistent_badge();
+            let badge = transaction_badge(&tx);
             entries.push(ActivityEntry {
                 source: "Transactions",
                 network,
                 updated: item.updated_at_rfc3339.clone(),
                 row: PrivateListRow::new(
                     format!("activity-{}-{index}", item.proposal_id),
-                    format!("{network} · {}", sanitize_untrusted(&review.plan.headline)),
+                    format!("{network} · {headline}"),
                     sanitize_untrusted(&tx.tx_ref),
                     tx.fee_charged
-                        .and_then(|f| {
-                            f.format_with_unit(wallet_clear_sign_core::DisplayLocale::EnUs)
-                                .ok()
-                        })
+                        .and_then(|fee| fee.format_with_unit(DisplayLocale::EnUs).ok())
                         .map(|fee| format!("Fee {fee}"))
                         .unwrap_or_default(),
                     badge,
@@ -447,31 +412,26 @@ pub fn activity_csv<'a>(entries: impl Iterator<Item = &'a ActivityEntry>) -> Str
 fn live_honest_rows(
     st: &PrivateFundsUiState,
     rail: PrivateFundsRailId,
-    h: bool,
+    hidden: bool,
     service_live_outcomes: &[ClearSignActivityRecord],
 ) -> Vec<PrivateListRow> {
     use NoticeTone as T;
     let rail_key = format!("{rail:?}");
     let mut rows: Vec<PrivateListRow> = service_live_outcomes
         .iter()
-        .filter(|r| r.rail_key == rail_key)
-        .map(|r| live_clear_sign_row(r, h))
+        .filter(|record| record.rail_key == rail_key)
+        .map(|record| live_clear_sign_row(record, hidden))
         .collect();
-    rows.extend(
-        st.dry_run_records
-            .iter()
-            .filter(|r| rail == PrivateFundsRailId::Overview || r.rail == rail)
-            .map(|r| {
-                PrivateListRow::new(
-                    &r.id,
-                    mask_if_shielded(&r.headline, h),
-                    mask_if_shielded(&r.detail, h),
-                    mask_if_shielded(&r.amount_display, h),
-                    activity_outcome_badge(ActivityOutcome::PreviewDryRun),
-                    None,
-                )
-            }),
-    );
+    for record in &st.dry_run_records {
+        if rail == PrivateFundsRailId::Overview || record.rail == rail {
+            rows.push(PrivateListRow::activity(
+                &record.id,
+                [&record.headline, &record.detail, &record.amount_display],
+                ActivityOutcome::PreviewDryRun,
+                hidden,
+            ));
+        }
+    }
     match rail {
         PrivateFundsRailId::PqaiEthereum => rows.extend([
             PrivateListRow::new(
@@ -505,7 +465,7 @@ fn live_honest_rows(
                 ),
                 mask_if_shielded(
                     &format!("{} {}", st.aztec_fiat_currency, st.amount_draft),
-                    h,
+                    hidden,
                 ),
                 ("Local draft", T::InfoBlue),
                 None,
