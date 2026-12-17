@@ -79,11 +79,7 @@ const PROVIDER_META: &[(&str, &str, &str)] = &[
         "Surplus",
         "Base USDC Permit2 x402 & strict :zdr multi-provider inference router.",
     ),
-    (
-        "pearl",
-        "Pearl",
-        "Global, Enterprise EU, or validated custom HTTPS with durable daily caps.",
-    ),
+    ("pearl", "Pearl", crate::state::PEARL_DESCRIPTION),
     (
         "tempo",
         "Boundless",
@@ -119,11 +115,7 @@ const PROVIDER_META: &[(&str, &str, &str)] = &[
         "Malibu",
         "Apple Silicon MLX inference pool with coding-agent routing.",
     ),
-    (
-        "antseed",
-        "Antseed",
-        "Local P2P buyer proxy (127.0.0.1:8377/v1, auth: none) over clearnet serving peers.",
-    ),
+    ("antseed", "Antseed", crate::state::ANTSEED_DESCRIPTION),
     (
         "chutes",
         "Chutes (SN64)",

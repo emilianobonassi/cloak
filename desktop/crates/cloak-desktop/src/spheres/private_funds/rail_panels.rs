@@ -82,7 +82,7 @@ use wallet_clear_sign_core::{
     SAFE_MULTISEND_CALL_ONLY_V141_HEX, SafeTxInputCore, format_exact_decimal,
 };
 
-use crate::state::{AppSession, FundsStore};
+use crate::state::{AppSession, FundsStore, gallery};
 use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
@@ -90,7 +90,7 @@ use super::models::{
     ActivityEntry, activity_csv, allowances_for_mode, mask_if_shielded,
     rail_rows_for_mode_with_live,
 };
-use super::shell::{choice_bar, input_strip, pf_row};
+use super::shell::{choice_bar, input_strip, pf_row, private_rail_pin_key};
 use super::state::{
     ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, OverviewTab,
     PqaiDevnetChoice, PrivateFundsUiState, SharedInputs, StagedConfirmEffect, WalletRead,
@@ -471,34 +471,19 @@ impl WorkspaceWindow {
         wrap_bar().flex_1().children(inputs).into_any_element()
     }
 
-    fn open_rail_button(
-        &self,
-        id: impl Into<ElementId>,
-        label: &'static str,
-        rail: PrivateFundsRailId,
-        cx: &Context<Self>,
-    ) -> Button {
-        act_btn(
-            id,
-            label,
-            Btn::Ghost,
-            cx.listener(move |this, _, window, cx| {
-                scrub_owned_clipboard_if_matching(cx, &this.window_id, None, &this.service);
-                this.service
-                    .teardown_custody_sidecars("Switched Private Funds rail");
-                this.switch_private_rail(rail, window, cx);
-            }),
-        )
+    fn open_rail(&mut self, rail: PrivateFundsRailId, window: &mut Window, cx: &mut Context<Self>) {
+        scrub_owned_clipboard_if_matching(cx, &self.window_id, None, &self.service);
+        self.service
+            .teardown_custody_sidecars("Switched Private Funds rail");
+        self.switch_private_rail(rail, window, cx);
     }
 
-    fn rail_runtime_status_row(
+    fn rail_status(
         &self,
         st: &PrivateFundsUiState,
         rail: PrivateFundsRailId,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (&'static str, NoticeTone, String, bool) {
         let overview = st.active_rail == PrivateFundsRailId::Overview;
-        let probing = st.rails_status_gen.is_some();
         let prod = st.monerium_env == MoneriumEnvChoice::Production;
         let p = self
             .service
@@ -532,22 +517,29 @@ impl WorkspaceWindow {
                 rail.spec().summary.to_owned(),
             ),
         };
-        let action = if overview {
-            self.open_rail_button(format!("overview-open-{}", rail.key()), "Open", rail, cx)
-        } else {
-            btn(
-                format!("pf-rail-refresh-{}", rail.key()),
-                pick(probing, "Checking…", "Refresh"),
-                Btn::Ghost,
-                probing || p.requires_hard_teardown || st.last_locked,
-                cx.listener(move |this, _, _, cx| {
-                    if rail == PrivateFundsRailId::PrivacyPoolsV2 {
-                        this.refresh_all_stores(cx);
-                    }
-                    this.refresh_private_rails_runtime_status(cx);
-                }),
-            )
-        };
+        (badge, tone, detail, p.requires_hard_teardown)
+    }
+
+    fn rail_runtime_status_row(
+        &self,
+        st: &PrivateFundsUiState,
+        rail: PrivateFundsRailId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (badge, tone, detail, teardown) = self.rail_status(st, rail);
+        let probing = st.rails_status_gen.is_some();
+        let action = btn(
+            format!("pf-rail-refresh-{}", rail.key()),
+            pick(probing, "Checking…", "Refresh"),
+            Btn::Ghost,
+            probing || teardown || st.last_locked,
+            cx.listener(move |this, _, _, cx| {
+                if rail == PrivateFundsRailId::PrivacyPoolsV2 {
+                    this.refresh_all_stores(cx);
+                }
+                this.refresh_private_rails_runtime_status(cx);
+            }),
+        );
         pf_row(
             rail.spec().title,
             detail,
@@ -1242,9 +1234,31 @@ impl WorkspaceWindow {
                 "observed positions",
             ),
         };
+        let pins = self.command_wheel_state(cx).pinned_sphere_apps;
         let rail_rows: Vec<_> = PrivateFundsRailId::RAILS_ONLY
             .iter()
-            .map(|&rail| self.rail_runtime_status_row(st, rail, cx))
+            .map(|&rail| {
+                let pin_key = private_rail_pin_key(rail, &pins)
+                    .cloned()
+                    .unwrap_or_else(|| format!("private.{}", rail.key()));
+                let (card, actions) = gallery::card(
+                    div().id(format!("private-card-{}", rail.key())).w_full(),
+                    cx.weak_entity(),
+                    (&pins, pin_key),
+                    rail.spec().title,
+                    (format!("overview-open-{}", rail.key()), "Open"),
+                    cx,
+                    move |this, w, cx| this.open_rail(rail, w, cx),
+                );
+                let (badge, tone, detail, _) = self.rail_status(st, rail);
+                card.child(pf_row(
+                    rail.spec().title,
+                    detail,
+                    btn_pair(status_pill(badge, tone, cx), actions),
+                    cx,
+                ))
+                .into_any_element()
+            })
             .collect();
         let bkp = match &st.seal_backup_gate {
             SealBackupGate::VerifiedByBinary { .. } => "Binary Verified",
@@ -1768,11 +1782,11 @@ impl WorkspaceWindow {
     }
 
     fn panel_pqai(&self, st: &PrivateFundsUiState, cx: &mut Context<Self>) -> impl IntoElement {
-        let seal_link = self.open_rail_button(
+        let seal_link = act_btn(
             "pqai-crosslink-seal",
             "Open SEAL (Sepolia) →",
-            PrivateFundsRailId::Seal,
-            cx,
+            Btn::Ghost,
+            cx.listener(|this, _, w, cx| this.open_rail(PrivateFundsRailId::Seal, w, cx)),
         );
         col()
             .gap_3()

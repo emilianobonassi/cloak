@@ -12,7 +12,7 @@ use super::state::{
     AntseedOfferSort, AntseedProjectNav, AntseedSubTab, ArkhaiDealStageParams, Cx,
     TaskDetailIntent, WorkWorkbenchView,
 };
-use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
+use crate::state::{AbortSlot, AppSession, GuardToken, gallery, spawn_guarded};
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
     AlkahestStage, ArkhaiGpu, ArkhaiNetwork, ArkhaiProposalStatus, ArkhaiSnapshot,
@@ -32,10 +32,10 @@ use cloak_core::science::{
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_core::visa::Command;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_strip, col,
-    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
-    notice_banner, quiet_value, row_sub, row_wrap, section_header, section_sub, v_btn, v_ghost,
-    v_primary, v_row_btn, v_toggle, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, card_box,
+    choice_strip, col, end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group,
+    kv_sub, metrics_rows, notice_banner, quiet_value, row_sub, row_wrap, section_header,
+    section_heading_sm, section_sub, v_btn, v_ghost, v_primary, v_row_btn, v_toggle, wrap_bar,
 };
 use gpui_kit::component::{
     h_flex,
@@ -171,7 +171,11 @@ impl WorkWorkbenchView {
                 "Open Pearl to inspect durable spend".into(),
             ),
         };
-        let quick = wrap_bar().gap_1p5().children(
+        let pins = self
+            .workspace
+            .read_with(cx, |ws, cx| ws.command_wheel_state(cx).pinned_sphere_apps)
+            .unwrap_or_default();
+        let quick = wrap_bar().items_stretch().gap_1p5().children(
             WORK_TAB_SPECS
                 .iter()
                 .filter(|x| x.id != WorkTabId::Overview)
@@ -182,9 +186,31 @@ impl WorkWorkbenchView {
                         PlatformSupportKind::MacOsAppleSiliconHostOnly => "macOS Host",
                         PlatformSupportKind::ClientAllOsHostMacSilicon => "3-OS / MLX",
                     };
-                    let cb = cx.listener(move |t, _, w, cx| t.select_tab(tgt, w, cx));
-                    let id = format!("work-quick-{}", sp.slug);
-                    act_btn(id, format!("{} · {sfx}", sp.label), Btn::Ghost, cb)
+                    let pin_key = if tgt == WorkTabId::Arkhai && pins.contains("work.arkhai scm") {
+                        "work.arkhai scm".to_owned()
+                    } else {
+                        format!("work.{}", sp.slug)
+                    };
+                    let (card, actions) = gallery::card(
+                        card_box(format!("work-card-{}", sp.slug), cx),
+                        self.workspace.clone(),
+                        (&pins, pin_key),
+                        sp.label,
+                        (format!("work-quick-{}", sp.slug), "Open"),
+                        cx,
+                        move |this, w, cx| this.select_tab(tgt, w, cx),
+                    );
+                    card.w(px(236.))
+                        .flex_grow(1.)
+                        .child(section_heading_sm(sp.label))
+                        .child(quiet_value(sp.subtitle, cx))
+                        .child(
+                            wrap_bar()
+                                .mt_auto()
+                                .justify_between()
+                                .child(quiet_value(sfx, cx))
+                                .child(actions),
+                        )
                 }),
         );
         let plat_s = pick(

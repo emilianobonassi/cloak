@@ -6,17 +6,18 @@
 
 use super::schema::{REGENTS_PRODUCTS, RegentsResultItem, RegentsSlug, regents_online_allowed};
 use super::state::RegentsWorkbenchView;
-use crate::state::AppSession;
+use crate::state::{AppSession, gallery};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, card_box, choice_strip, col,
-    compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate, human_plural,
-    middle_truncate, notice_banner, pick, quiet_value, regents_crown_mark, regents_crown_tile,
-    row_wrap, section_heading_sm, section_heading_xs, section_sub, selectable_vlist_row,
-    sidebar_rail, toggle_btn, virtual_list_frame, wrap_bar,
+    BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, banner, btn, btn_pair, card_box,
+    choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate,
+    human_plural, middle_truncate, notice_banner, pick, quiet_value, regents_crown_mark,
+    regents_crown_tile, row_wrap, section_heading_sm, section_heading_xs, section_sub,
+    selectable_vlist_row, sidebar_rail, toggle_btn, virtual_list_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, button::Button, h_flex, input::Input, v_flex, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Sizable as _, button::Button, h_flex, input::Input, v_flex,
+    v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -334,6 +335,11 @@ impl RegentsWorkbenchView {
         sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pins = self
+            .workspace
+            .read_with(cx, |ws, cx| ws.command_wheel_state(cx).pinned_sphere_apps)
+            .unwrap_or_default();
+        let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         v_flex()
             .id("regents-all-apps-gallery")
             .w_full()
@@ -375,8 +381,30 @@ impl RegentsWorkbenchView {
                         .filter(|p| p.slug != RegentsSlug::Gallery)
                         .map(|spec| {
                             let target = spec.slug;
-                            card_box(format!("regents-card-box-{}", spec.slug_str), cx)
-                                .w(px(236.))
+                            let (card, actions) = gallery::card(
+                                card_box(format!("regents-card-box-{}", spec.slug_str), cx),
+                                self.workspace.clone(),
+                                (&pins, format!("regents.{}", spec.slug_str)),
+                                spec.display_title,
+                                (format!("regents-card-{}", spec.slug_str), "Open"),
+                                cx,
+                                move |this, w, cx| this.select_slug(target, w, cx),
+                            );
+                            let web_url = spec.web_url;
+                            let website = gallery::icon(
+                                format!("regents-website-{}", spec.slug_str),
+                                format!("Review {} website", spec.display_title),
+                                LucideIcon::ArrowUpRight,
+                            )
+                            .disabled(!online || sess.locked)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pending_external_url = Some(web_url.to_owned());
+                                    cx.notify();
+                                },
+                            ));
+                            card.w(px(236.))
                                 .min_w(px(180.))
                                 .flex_grow(1.0)
                                 .child(
@@ -407,14 +435,7 @@ impl RegentsWorkbenchView {
                                         ),
                                 )
                                 .child(quiet_value(end_truncate(spec.detail, 88), cx))
-                                .child(act_btn(
-                                    format!("regents-card-{}", spec.slug_str),
-                                    format!("Open {}", spec.display_title),
-                                    Btn::Ghost,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.select_slug(target, window, cx)
-                                    }),
-                                ))
+                                .child(actions.mt_auto().justify_end().child(website))
                         }),
                 ),
             )

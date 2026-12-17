@@ -82,6 +82,112 @@ impl CloakSphere {
     }
 }
 
+pub(crate) const ANTSEED_DESCRIPTION: &str =
+    "Serve local inference with Antseed Colony or route requests to peer providers.";
+pub(crate) const PEARL_DESCRIPTION: &str = concat!(
+    "Run inference on curated open-weight models via Pearl’s prepaid USD ",
+    "OpenAI-compatible API with local spend caps."
+);
+
+pub(crate) mod gallery {
+    use crate::workspace::WorkspaceWindow;
+    use cloak_ui_kit::{Btn, LucideIcon, NoticeTone, act_btn, lucide_icon, row_wrap};
+    use gpui_kit::component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    };
+    use gpui_kit::prelude::FluentBuilder as _;
+    use gpui_kit::*;
+    use std::collections::BTreeSet;
+
+    const GROUP: &str = "sphere-gallery-card";
+
+    // Keep the button in layout and in the tab order, including when the pointer is elsewhere.
+    fn action(button: Button) -> Button {
+        button
+            .opacity(0.)
+            .group_hover(GROUP, |s| s.opacity(1.))
+            .focus_visible(|s| s.opacity(1.))
+    }
+
+    pub(crate) fn icon(id: String, label: String, icon: LucideIcon) -> Button {
+        action(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .size(px(24.))
+                .p_0()
+                .rounded(px(6.))
+                .accessibility_label(label.clone())
+                .tooltip(label)
+                .child(lucide_icon(icon, 14.)),
+        )
+    }
+
+    pub(crate) fn card<V: 'static>(
+        base: Stateful<Div>,
+        workspace: WeakEntity<WorkspaceWindow>,
+        (pins, key): (&BTreeSet<String>, String),
+        title: &str,
+        (id, verb): (String, &'static str),
+        cx: &Context<V>,
+        navigate: impl Fn(&mut V, &mut Window, &mut Context<V>) + Copy + 'static,
+    ) -> (Stateful<Div>, Div) {
+        let pinned = pins.contains(&key);
+        let open = move |this: &mut V, _: &ClickEvent, w: &mut Window, cx: &mut Context<V>| {
+            cx.stop_propagation();
+            navigate(this, w, cx);
+        };
+        let launch = act_btn(id, verb, Btn::Ghost, cx.listener(open))
+            .accessibility_label(format!("{verb} {title}"));
+        let card = base
+            .relative()
+            .group(GROUP)
+            .rounded(px(10.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(open))
+            .when(pinned, |card| {
+                let blue = Hsla::from(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())));
+                card.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        // GPUI caps radii at half the box size. Keep the blue tip inside the padding.
+                        .size(px(20.))
+                        .rounded_tr(px(10.))
+                        .bg(linear_gradient(
+                            45.,
+                            linear_color_stop(blue.opacity(0.), 0.68),
+                            linear_color_stop(blue, 0.72),
+                        )),
+                )
+            });
+        let owner = cx.entity_id();
+        let (label, glyph) = if pinned {
+            ("Unpin", LucideIcon::PinOff)
+        } else {
+            ("Pin", LucideIcon::Pin)
+        };
+        let pin = icon(format!("pin-{key}"), format!("{label} {title}"), glyph)
+            .toggled(pinned)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = workspace.update(cx, |ws, cx| {
+                    let mut pins = ws.command_wheel_state(cx).pinned_sphere_apps;
+                    if !pins.remove(&key) {
+                        pins.insert(key.clone());
+                    }
+                    let hidden = ws.settings_hidden_spheres(cx);
+                    ws.set_command_wheel_sidebar_visibility(hidden, pins, cx);
+                });
+                cx.notify(owner);
+            });
+        (card, row_wrap().gap_1().child(action(launch)).child(pin))
+    }
+}
+
 /// All 10 Work integrations from `MainWorkspaceView.swift:28` (`LocalWorkTab.integrations`)
 /// plus Overview, explicitly distinguishing shared vs. host-only operations.
 #[derive(Debug, Clone, Copy)]

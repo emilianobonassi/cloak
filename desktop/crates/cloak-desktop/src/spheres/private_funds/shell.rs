@@ -45,12 +45,12 @@ fn private_rail_mark(rail: PrivateFundsRailId, size_px: f32, cx: &App) -> AnyEle
     }
 }
 
-fn private_rail_is_pinned(
+pub(super) fn private_rail_pin_key(
     rail: PrivateFundsRailId,
     pinned: &std::collections::BTreeSet<String>,
-) -> bool {
+) -> Option<&String> {
     let key = rail.key();
-    pinned.iter().any(|p| {
+    pinned.iter().find(|p| {
         let low = p.to_ascii_lowercase();
         low == key
             || low.ends_with(&format!(".{key}"))
@@ -271,7 +271,7 @@ impl WorkspaceWindow {
                 ];
                 for &rail in *rails {
                     let selected = active == rail;
-                    let pinned = private_rail_is_pinned(rail, &pinned_apps);
+                    let pinned = private_rail_pin_key(rail, &pinned_apps).is_some();
                     let b = Button::new(format!("private-rail-nav-{}", rail.key()))
                         .xsmall()
                         .w_full()

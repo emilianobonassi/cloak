@@ -249,7 +249,7 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
     ),
     tab(
         (WorkTabId::Antseed, "antseed", "Antseed"),
-        "Buyer offer compare (peerId@service), Colony Serve/Use, Plane-A.",
+        crate::state::ANTSEED_DESCRIPTION,
         (Earn, AllOs, 1),
         "cloak_antseed_health, cloak_antseed_market_search, cloak_antseed_job_status, cloak_antseed_propose_action",
         "peerId@service or model",
@@ -312,7 +312,7 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
     ),
     tab(
         (WorkTabId::Pearl, "pearl", "Pearl"),
-        "8 flagship coding agents, residency telemetry, $0 preview, UTC cap.",
+        crate::state::PEARL_DESCRIPTION,
         (Earn, AllOs, 1),
         "cloak_pearl_status, cloak_pearl_models, cloak_pearl_spend_summary, cloak_pearl_gate_tool_call",
         "model, agent, or residency",

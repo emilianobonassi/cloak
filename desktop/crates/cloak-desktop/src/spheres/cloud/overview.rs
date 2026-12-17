@@ -8,6 +8,7 @@ use super::state::{
     CloudPostureStamp, CloudSphereGlobal, CloudUiState, LiveBridgeQuoteView, StampedNote,
     VaultDiskReport, discover_live_tor_proxy_in,
 };
+use crate::state::gallery;
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
 use cloak_core::TorSocksResolver;
@@ -1881,8 +1882,20 @@ impl WorkspaceWindow {
                 cx,
             );
         }
+        let pins = self.command_wheel_state(cx).pinned_sphere_apps;
         let rows = providers.iter().map(|schema| {
             let key = schema.key;
+            let (card, actions) = gallery::card(
+                div().id(format!("provider-card-{}", key.id())).w_full(),
+                cx.weak_entity(),
+                (&pins, format!("cloud.{}", key.id())),
+                &schema.display_name,
+                (format!("open-provider-{}", key.id()), "Configure"),
+                cx,
+                move |this, _, cx| {
+                    this.update_cloud_ui(cx, |st| st.active_tab = CloudTab::Provider(key));
+                },
+            );
             let mode = schema
                 .modes
                 .iter()
@@ -1897,19 +1910,13 @@ impl WorkspaceWindow {
                         .map(|meta| render_privacy_tag_chip(meta, dark))
                 })
             });
-            row_sub(
+            card.child(row_sub(
                 schema.display_name.clone(),
-                end_truncate(schema.subtitle, 108),
-                row_wrap().children(chips).child(act_btn(
-                    format!("open-provider-{}", key.id()),
-                    "Configure ›",
-                    Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| {
-                        this.update_cloud_ui(cx, |st| st.active_tab = CloudTab::Provider(key));
-                    }),
-                )),
+                schema.subtitle,
+                row_wrap().children(chips).child(actions),
                 cx,
-            )
+            ))
+            .into_any_element()
         });
         grouped_rows("cloud-provider-gallery", rows, cx)
     }
