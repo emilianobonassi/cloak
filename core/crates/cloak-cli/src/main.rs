@@ -2334,8 +2334,10 @@ enum SiwaAction {
         ttl_minutes: u64,
         #[arg(long)]
         task: Option<String>,
-        #[arg(long, default_value = cloak_core::DEFAULT_REGENTS_SERVICE_URL)]
-        origin: String,
+        #[arg(long)]
+        audience: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
     },
     /// List pending and resolved SIWA grant proposals awaiting owner approval.
     Proposals {
@@ -2414,14 +2416,29 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
             let rec = block_on_current_thread("cloak siwa runtime", mgr.pair_with_regents(id, &code, prof))?.ctx("cloak siwa pair")?;
             Ok(emit_json_or(json, &rec, |r| println!("Paired {} ({}) with Regents account", r.name, r.subject)))
         }
-        SiwaAction::Grant { agent_id, actions, caller_app, max_calls, ttl_minutes, task, origin } => {
+        SiwaAction::Grant {
+            agent_id,
+            actions,
+            caller_app,
+            max_calls,
+            ttl_minutes,
+            task,
+            audience,
+            origin,
+        } => {
             let id = parse_uuid_arg(&agent_id, "agent ")?;
             let caller = parse_grant_caller(caller_app)?;
             let parsed: Vec<SiwaServiceAction> = actions.split(',').map(str::trim).filter(|s| !s.is_empty())
                 .map(|p| SiwaServiceAction::parse(p).ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{p}'"))))
                 .collect::<Result<_, _>>()?;
+            let resolved_aud = match audience.as_deref() {
+                Some(aud) => aud,
+                None => SiwaServiceAction::default_audience(&parsed)
+                    .ok_or_else(|| CliErr::fail("--audience is required for mcp_tool_call grants"))?,
+            };
+            let origins = origin.into_iter().collect();
             let proposal = default_mgr()
-                .propose_action_grant(id, caller, cloak_core::DEFAULT_SIWA_AUDIENCE, vec![origin], parsed, max_calls, Some(ttl_minutes), task)
+                .propose_action_grant(id, caller, resolved_aud, origins, parsed, max_calls, Some(ttl_minutes), task)
                 .ctx("cloak siwa grant")?;
             Ok(emit_json_or(json, &proposal, |p| {
                 println!(

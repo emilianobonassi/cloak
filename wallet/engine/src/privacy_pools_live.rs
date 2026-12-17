@@ -30,10 +30,11 @@ use crate::{
     privacy_pools::{
         AssetRoute, BrokerPolicy, BrokerRole, CeremonyTier, PINNED_APP_IDENTIFIER,
         PrivacyPoolsBroker, PrivacyPoolsChainManifest, PrivacyPoolsOpKind,
-        SandboxedPrivacyPoolsWorker, VerifiedArtifactCache, VerifiedCircuitFiles,
-        is_receipt_success, parse_hex_u64_strict, parse_string_array, unix_now_i64 as unix_now,
-        codehash_params, nullifiers_spent_params, sync_bulk_asp_params,
-        verify_relayer_details_params,
+        SandboxedPrivacyPoolsWorker, VerifiedArtifactCache, VerifiedCircuitFiles, codehash_params,
+        extract_verified_asp_root, is_receipt_success, nullifiers_spent_params,
+        parse_hex_u64_strict, parse_hex_u128_strict as parse_hex_u128, parse_nonzero_tx_hash,
+        parse_string_array, resolve_finalized_block, sync_bulk_asp_params,
+        unix_now_i64 as unix_now, verify_relayer_details_params,
     },
     privacy_pools_lifecycle::{
         PrivacyPoolsNoteRecord, PrivacyPoolsNoteStatus, PrivacyPoolsRecoveryRow,
@@ -532,17 +533,7 @@ impl PrivacyPoolsLiveSession {
 
         let fin = self.call_worker("broker_rpc_finalized_block", json!({ "rpcUrl": self.rpc_url, "opId": op_id })).await?;
         let latest_block = self.latest_block_number(&op_id).await?;
-        let synced_block = if fin["status"] == "finalized" {
-            parse_hex_u64_strict(fin["blockNumber"].as_str())
-                .ok_or_else(|| Failure::network("pp rpc finalized_block"))?
-        } else if self.require_finalized_block {
-            return Err(Failure::rejected(
-                "RPC finality tag is unavailable; refusing unsafe unfinalized Privacy Pools sync.",
-                "pp rpc finality_unavailable",
-            ));
-        } else {
-            latest_block
-        };
+        let synced_block = resolve_finalized_block(&fin, self.require_finalized_block)?.unwrap_or(latest_block);
 
         let owner_checksum = signer.address().to_checksum(None);
         let ks = self.query_keystore_registration(&op_id, &owner_checksum).await?;
@@ -554,11 +545,7 @@ impl PrivacyPoolsLiveSession {
             "sync_bulk_asp",
             sync_bulk_asp_params(&self.asp_base_url, &self.rpc_url, &self.manifest, self.state.pending_asp_labels(), true, &op_id),
         ).await?;
-        Failure::reject_if(
-            asp["rootMatchesOnChain"] != Value::Bool(true),
-            "ASP association-set leaves failed Poseidon LeanIMT verification against ASPRegistry.latestASPRoot().",
-            "pp asp root_mismatch",
-        )?;
+        let on_chain_root = extract_verified_asp_root(&asp)?;
         self.state.relayer_processor_verified = true;
         self.state.keystore_registered = ks_registered;
         self.update_viewing_key(&ks);
@@ -572,7 +559,7 @@ impl PrivacyPoolsLiveSession {
         self.cached_asp_leaves = parse_string_array(&asp["leavesHex"]);
         let leaf_count = asp["leafCount"].as_u64().unwrap_or(self.cached_asp_leaves.len() as u64);
         if leaf_count > 0 { self.state.last_asp_leaf_count = leaf_count; }
-        let snapshot_block = self.refresh_merkle_trees(&op_id, latest_block).await?;
+        let snapshot_block = self.sync_merkle_trees_inner(&op_id, latest_block, false).await?;
         let scan_from = if rescan_notes || self.state.last_note_scan_block == 0 {
             self.manifest.from_block
         } else {
@@ -643,13 +630,8 @@ impl PrivacyPoolsLiveSession {
             }
         }
 
-        let on_chain_root = asp["onChainRoot"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))?;
         self.state.last_synced_block = synced_block;
-        self.state.last_verified_asp_root = on_chain_root.to_owned();
+        self.state.last_verified_asp_root = on_chain_root;
         // Reconcile tracked in-flight rows BEFORE self-healing arbitrary spent nullifiers so
         // Ragequit rows transition cleanly (InFlight -> RagequitExited) without colliding with Spent.
         self.reconcile_rows_inner(None).await?;
@@ -723,14 +705,9 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn refresh_keystore_tree_rpc_only(&mut self, op_id: &str) -> Result<(), Failure> {
-        let latest = self.call_worker("broker_rpc_block_number", json!({ "rpcUrl": self.rpc_url, "opId": op_id })).await?;
-        let latest_block = parse_hex_u64_strict(latest["blockNumber"].as_str()).ok_or_else(|| Failure::network("pp rpc block_number"))?;
+        let latest_block = self.latest_block_number(op_id).await?;
         self.sync_merkle_trees_inner(op_id, latest_block, true).await?;
         Ok(())
-    }
-
-    async fn refresh_merkle_trees(&mut self, op_id: &str, to_block: u64) -> Result<u64, Failure> {
-        self.sync_merkle_trees_inner(op_id, to_block, false).await
     }
 
     async fn fetch_relayer_quote(
@@ -1196,7 +1173,7 @@ impl PrivacyPoolsLiveSession {
                 );
                 let resp = self.broker.post_json(BrokerRole::PpRelayer, &exec_op_id, endpoint, &tx_res["relayPayload"], "pp broker json").await
                     .map_err(|_| Failure::new(Code::Network, "Relayer submission timed out or failed; recovery row saved in CSW2. Run Reconcile before retrying.", "pp relayer submit_ambiguous"))?;
-                let hash = parse_tx_hash(resp["txHash"].as_str().or_else(|| resp["hash"].as_str()), "pp relayer tx_hash")?;
+                let hash = parse_nonzero_tx_hash(resp["txHash"].as_str().or_else(|| resp["hash"].as_str()), "pp relayer tx_hash")?;
                 for n in &mut self.state.notes {
                     if output_commitments.contains(&n.commitment) {
                         n.deposit_tx_hash = Some(hash.clone());
@@ -1828,10 +1805,10 @@ impl PrivacyPoolsLiveSession {
         let Some(lh) = self.state.note_label_hashes.get(commitment) else {
             return false;
         };
-        let lh_val = parse_u256_str(lh);
+        let lh_val = parse_u256_dec_or_hex(lh);
         self.cached_asp_leaves.iter().any(|leaf| {
             leaf.eq_ignore_ascii_case(lh)
-                || lh_val.is_some_and(|target| parse_u256_str(leaf) == Some(target))
+                || lh_val.is_some_and(|target| parse_u256_dec_or_hex(leaf) == Some(target))
         })
     }
 
@@ -1843,20 +1820,8 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn fetch_commitment_timestamp(&mut self, op_id: &str, commitment: &str) -> Result<u64, Failure> {
-        {
-            let mut guard = self.worker_slot.lock().await;
-            if guard.worker.is_none() {
-                if let Some((node, script)) = resolve_worker_paths()
-                    && let Ok(spawned) = SandboxedPrivacyPoolsWorker::spawn(&node, &script, self.stderr_log.clone())
-                {
-                    guard.worker_pid.store(spawned.child_id(), Ordering::Release);
-                    guard.worker = Some(spawned);
-                    guard.unlocked = false;
-                    guard.last_activity = Some(Instant::now());
-                } else {
-                    return Ok(0);
-                }
-            }
+        if self.ensure_worker_spawned().await.is_err() {
+            return Ok(0);
         }
         let res = self.query_commitment_timestamps(op_id, &[commitment]).await?;
         Ok(res["timestamps"][commitment].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
@@ -1959,7 +1924,7 @@ impl PrivacyPoolsLiveSession {
     ) -> Result<bool, Failure> {
         let selector = &keccak256(b"spentNullifiers(uint256)")[..4];
         for nf in nullifiers {
-            let nf_u256 = parse_u256_str(nf)
+            let nf_u256 = parse_u256_dec_or_hex(nf)
                 .ok_or_else(|| Failure::network("pp spent_nullifier parse"))?;
             let mut calldata = Vec::with_capacity(36);
             calldata.extend_from_slice(selector);
@@ -2095,23 +2060,26 @@ impl PrivacyPoolsLiveSession {
 
     async fn broadcast_raw_tx(&mut self, op_id: &str, raw_tx_hex: &str) -> Result<String, Failure> {
         let res = self.broker.rpc_call(op_id, &self.rpc_url, "eth_sendRawTransaction", json!([raw_tx_hex]), "pp broker json", "pp rpc broadcast error").await?;
-        parse_tx_hash(res.as_str(), "pp rpc tx_hash")
+        parse_nonzero_tx_hash(res.as_str(), "pp rpc tx_hash")
+    }
+
+    async fn ensure_worker_spawned(&mut self) -> Result<bool, Failure> {
+        let mut guard = self.worker_slot.lock().await;
+        if guard.worker.is_none() {
+            let (node, script) = resolve_worker_paths().ok_or_else(|| {
+                Failure::rejected("Privacy Pools v2 runtime pack is not installed yet.", "pp worker missing")
+            })?;
+            let spawned = SandboxedPrivacyPoolsWorker::spawn(&node, &script, self.stderr_log.clone())?;
+            guard.worker_pid.store(spawned.child_id(), Ordering::Release);
+            guard.worker = Some(spawned);
+            guard.unlocked = false;
+        }
+        guard.last_activity = Some(Instant::now());
+        Ok(!guard.unlocked)
     }
 
     async fn ensure_worker_unlocked(&mut self, signer: &PrivateKeySigner) -> Result<(), Failure> {
-        let needs_unlock = {
-            let mut guard = self.worker_slot.lock().await;
-            if guard.worker.is_none() {
-                let (node, script) = resolve_worker_paths().ok_or_else(|| Failure::rejected("Privacy Pools v2 runtime pack is not installed yet.", "pp worker missing"))?;
-                let spawned = SandboxedPrivacyPoolsWorker::spawn(&node, &script, self.stderr_log.clone())?;
-                guard.worker_pid.store(spawned.child_id(), Ordering::Release);
-                guard.worker = Some(spawned);
-                guard.unlocked = false;
-            }
-            guard.last_activity = Some(Instant::now());
-            !guard.unlocked
-        };
-        if needs_unlock {
+        if self.ensure_worker_spawned().await? {
             let (sig, addr, addr_hash) = sign_pp_secret_derivation(signer)?;
             self.call_worker("derive_account", json!({ "signature": sig, "signerAddress": addr, "addressHash": addr_hash, "revocableKeyIndex": "0x0" })).await?;
             let mut guard = self.worker_slot.lock().await;
@@ -2237,12 +2205,12 @@ fn json_u128(val: &Value, key: &str, err: impl FnOnce() -> Failure) -> Result<u1
     val[key].as_str().and_then(|s| s.parse::<u128>().ok()).ok_or_else(err)
 }
 
-fn parse_tx_hash(raw: Option<&str>, place: &'static str) -> Result<String, Failure> {
-    let hash = raw.unwrap_or("").trim();
-    if !hash.starts_with("0x") || hash.len() != 66 {
-        return Err(Failure::network(place));
-    }
-    Ok(hash.to_owned())
+fn parse_u256_dec_or_hex(raw: &str) -> Option<U256> {
+    let t = raw.trim();
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .map_or_else(|| U256::from_str_radix(t, 10), |h| U256::from_str_radix(h, 16))
+        .ok()
 }
 
 fn note_tx_hash(note: &PrivacyPoolsNoteRecord) -> String {
@@ -2254,15 +2222,6 @@ enum ReceiptExpiryCheck {
     KeepInFlight,
     ConfirmedSpent,
     ExpiredUnspent,
-}
-
-fn parse_u256_str(raw: &str) -> Option<U256> {
-    let t = raw.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        U256::from_str_radix(h, 16).ok()
-    } else {
-        U256::from_str_radix(t, 10).ok()
-    }
 }
 
 fn is_relayer_row_expired_at(row: &PrivacyPoolsRecoveryRow, now_unix: i64) -> bool {
@@ -2331,9 +2290,8 @@ fn hash_plan(
 }
 
 fn parse_bn254_label_hex(raw: &str) -> Result<String, Failure> {
-    let t = raw.trim();
-    let parsed = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).map_or_else(|| U256::from_str_radix(t, 10), |h| U256::from_str_radix(h, 16))
-        .map_err(|_| Failure::rejected("Invalid BN254 Poseidon note label.", "pp label parse"))?;
+    let parsed = parse_u256_dec_or_hex(raw)
+        .ok_or_else(|| Failure::rejected("Invalid BN254 Poseidon note label.", "pp label parse"))?;
     let modulus = U256::from_str_radix(BN254_FR_MODULUS_HEX, 16).expect("valid BN254 Fr modulus");
     if parsed.is_zero() { return Err(Failure::rejected("BN254 Poseidon note label cannot be zero.", "pp label zero")); }
     if parsed >= modulus {
@@ -2342,7 +2300,6 @@ fn parse_bn254_label_hex(raw: &str) -> Result<String, Failure> {
     Ok(format!("0x{parsed:x}"))
 }
 
-fn parse_hex_u128(raw: Option<&str>) -> Option<u128> { u128::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok() }
 fn random_hex_tag() -> String { let mut b = [0u8; 6]; let _ = SysRng.try_fill_bytes(&mut b); hex::encode(b) }
 fn short_prefix(s: &str) -> String { if s.len() > 14 { format!("{}…{}", &s[..6], &s[s.len() - 6..]) } else { s.to_owned() } }
 fn has_https_proxy() -> bool { crate::http::has_active_proxy() }

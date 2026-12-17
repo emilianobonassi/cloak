@@ -60,6 +60,7 @@ pub mod local_ai_power;
 pub mod local_ai_wave2;
 pub mod local_models_studio;
 pub mod local_models_workflows;
+pub mod malibu;
 pub mod mcp_firewall;
 pub mod memory_governor;
 pub mod model_matrix;
@@ -178,6 +179,14 @@ pub use app_platform::{
     reconcile_saved_record_digest, reject_symlink_path, sanitize_shell_comment,
     validate_remote_domain_mcp_call,
 };
+pub use malibu::{
+    MALIBU_API_BASE, MALIBU_API_ORIGIN, MALIBU_DEFAULT_MODEL, MALIBU_GITHUB_KEY_START_URL,
+    MALIBU_HOST_PORTAL_URL, MALIBU_MODEL_STATS_URL, MALIBU_MODELS_URL, MALIBU_STATUS_URL,
+    MalibuAgentRoutePlan, MalibuDisclosureFacts, MalibuHarnessRecipe, MalibuMergedModel,
+    MalibuPoolCounts, MalibuPoolSnapshot, MalibuRoutePlanInput, build_malibu_agent_route_plan,
+    fetch_malibu_pool_snapshot, load_cached_malibu_pool_snapshot, parse_malibu_pool_snapshot,
+    save_cached_malibu_pool_snapshot,
+};
 pub use remote_mcp::{
     CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_ARKHAI_PROPOSE_TOOLS,
     REMOTE_MCP_ARKHAI_READ_TOOLS, REMOTE_MCP_CONTEXT_TOOLS,
@@ -202,7 +211,7 @@ pub use notebooks::{
     NotebookTrustLevel, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION, ProposedCellEdit,
     WasmCompatibilityReport, build_hub_disclosure_preview, build_pep723_header,
     check_wasm_compatibility, clear_hub_token, compute_capability_fingerprint, configure_hub,
-    dispatch_notebook_mcp_tool_with_context, ensure_hub_egress_allowed,
+    dispatch_notebook_mcp_tool_with_context, dispatch_notebooks_action, ensure_hub_egress_allowed,
     evaluate_hub_sync_precondition, import_ipynb_bytes, import_python_script_bytes,
     is_hub_excluded_path, load_hub_config, notebook_mcp_tool_definitions,
     notebook_template_catalog, render_marimo_source, trust_allows_runtime,
@@ -216,17 +225,18 @@ pub use science::{
     MAX_REMOTE_SCIENCE_INLINE_BYTES, MOLECULE_LOCAL_CONFIDENTIAL_LABEL,
     MOLECULE_PRIVATE_ENCRYPTED_LABEL, MOLECULE_PRIVATE_UNENCRYPTED_LABEL, MOLECULE_PUBLIC_LABEL,
     MoleculeEnvelope, MoleculeLab, MoleculeRole, MoleculeTokenizationInspection, OnchainIpState,
-    OpenLabsPostDraft, OpenLabsProject, RIGHTS_INTERPRETATION_NOT_COMPUTED, ScienceController,
-    ScienceError, ScienceIdentityKind, ScienceIdentityStatus, ScienceMcpContext,
+    OpenLabsPostDraft, OpenLabsProject, RIGHTS_INTERPRETATION_NOT_COMPUTED, ScienceActionPolicy,
+    ScienceController, ScienceError, ScienceIdentityKind, ScienceIdentityStatus, ScienceMcpContext,
     ScienceNetworkGate, ScienceOpJournal, ScienceOpKind, ScienceOpPhase, ScienceOperation,
     ScienceOutcomeTrack, SciencePaymentBinding, SciencePrivacyProfile, ScienceRuntimeConfig,
     ScienceWorkspaceSnapshot, StagedSciencePayload, UnverifiedProtocolEnvelope,
     authorize_science_payment_quote, baseline_lab_files, baseline_launch_listings,
     baseline_molecule_labs, baseline_openlabs_catalog, baseline_tokenization_inspections,
-    build_research_disclosure_preview, dispatch_science_mcp_tool_with_context,
-    reject_any_symlink_in_path, sanitize_mcp_json, science_mcp_tool_definitions,
-    stage_science_payload, to_eip55_checksum as science_eip55_checksum,
-    validate_scientific_safety_request, verify_manifest_contract,
+    build_research_disclosure_preview, dispatch_science_action,
+    dispatch_science_mcp_tool_with_context, reject_any_symlink_in_path, sanitize_mcp_json,
+    science_mcp_tool_definitions, stage_science_payload,
+    to_eip55_checksum as science_eip55_checksum, validate_scientific_safety_request,
+    verify_manifest_contract,
 };
 pub use hermes::{
     HERMES_REMOTE_MCP_SAFE_TOOLS, HERMES_REMOTE_MCP_TOKEN_PREFIX, HERMES_SESSION_AFFINITY_HEADER,

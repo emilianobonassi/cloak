@@ -1019,3 +1019,103 @@ fn pass2_science_mcp_private_terms_propagation_and_action_graph_readiness() {
         .is_empty());
     assert!(cloak_core::domain_needs_private_corpus("cloak_bio_research"));
 }
+
+#[test]
+fn shared_science_action_dispatch_enforces_host_policy_and_blocks_spoofing() {
+    let dir = tempdir().unwrap();
+    let strict_local = cloak_core::ScienceActionPolicy {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: false,
+        require_tor: Some(true),
+        allow_anon_public_reads: Some(false),
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: vec!["CMPD-SECRET-99".into()],
+        private_corpus: vec![(
+            "Private Memo".into(),
+            "Confidential senolytic cohort omega-5510 internal calibration curve".into(),
+        )],
+        allow_param_gate: false,
+        allow_param_corpus: false,
+        human_confirmed_override: Some(false),
+    };
+    // Untrusted JS attempting to spoof privateCloud + requireTor=false must remain blocked in LocalOnly.
+    let spoofed_snap = cloak_core::dispatch_science_action(
+        dir.path(),
+        "science.snapshot",
+        &json!({ "securityProfile": "privateCloud", "requireTor": false }),
+        &strict_local,
+    )
+    .unwrap();
+    assert_eq!(spoofed_snap["networkGate"]["allowed"], json!(false));
+
+    // Host private_terms + private_corpus block staging even when params pass empty privateCorpus.
+    let blocked = cloak_core::dispatch_science_action(
+        dir.path(),
+        "molecule.stage_upload",
+        &json!({
+            "labId": "mol-local-draft-lab",
+            "fileName": "draft.md",
+            "inlineContent": "Notes about CMPD-SECRET-99 and confidential senolytic cohort omega-5510 internal calibration curve",
+            "privateCorpus": []
+        }),
+        &strict_local,
+    )
+    .unwrap();
+    assert_eq!(blocked["readyForReview"], json!(false));
+
+    // Clean stage + propose works locally, but spoofed humanConfirmed=true in params is refused when override=Some(false).
+    let clean = cloak_core::dispatch_science_action(
+        dir.path(),
+        "molecule.stage_upload",
+        &json!({
+            "labId": "mol-local-draft-lab",
+            "fileName": "clean.md",
+            "inlineContent": "Benign open literature citation summary."
+        }),
+        &strict_local,
+    )
+    .unwrap();
+    assert_eq!(clean["readyForReview"], json!(true));
+    let op = cloak_core::dispatch_science_action(
+        dir.path(),
+        "molecule.propose_upload",
+        &json!({
+            "labId": "mol-local-draft-lab",
+            "stageId": clean["stageId"],
+            "visibility": "localConfidential"
+        }),
+        &strict_local,
+    )
+    .unwrap();
+    let spoof_approve = cloak_core::dispatch_science_action(
+        dir.path(),
+        "science.approve_op",
+        &json!({
+            "opId": op["opId"],
+            "expectedPayloadSha256": op["payloadSha256"],
+            "humanConfirmed": true
+        }),
+        &strict_local,
+    );
+    assert!(matches!(
+        spoof_approve,
+        Err(ScienceError::ApprovalRequired(_))
+    ));
+
+    let authed_policy = cloak_core::ScienceActionPolicy {
+        human_confirmed_override: Some(true),
+        ..strict_local
+    };
+    let approved = cloak_core::dispatch_science_action(
+        dir.path(),
+        "science.approve_op",
+        &json!({
+            "opId": op["opId"],
+            "expectedPayloadSha256": op["payloadSha256"]
+        }),
+        &authed_policy,
+    )
+    .unwrap();
+    assert_eq!(approved["phase"], json!("completed"));
+}

@@ -6,7 +6,7 @@
   "tlaConfigCount": 233,
   "z3EvaluatedCount": 6,
   "z3UnsupportedCount": 0,
-  "lean4TheoremCount": 13,
+  "lean4TheoremCount": 21,
   "lean4Toolchain": "leanprover/lean4:v4.36.0",
   "traceConformanceCheckCount": 196,
   "z3SummaryNote": "6 OpenShell Z3 checks pass in repo CI with zero unsupported outcomes: 4 against cloak-guest-boundary.yaml (valid candidate + network/L4/root rejections) and 2 read-only filesystem write-denial checks against cloak-guest-readonly-boundary.yaml (/opt/cloak/wrapper and /var/lib/cloak-pay). Writable /workspace + /tmp isolation with symlink canonicalization is modeled in GuestFilesystemIsolation.tla.",
@@ -1295,6 +1295,34 @@
       ]
     },
     {
+      "id": "CloakPPv2BinaryCarryGadget",
+      "title": "Privacy Pools v2 GF(2) carry-witness gadget (Lean 4)",
+      "name": "formal/lean/CloakPPv2/BinaryCarryGadget.lean",
+      "engine": "Lean 4 (leanprover/lean4:v4.36.0)",
+      "scope": "Implementation-boundary gadget (Shared engine)",
+      "platforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "configCount": 8,
+      "evidenceStatus": "machine_checked_abstract_model",
+      "traceConformanceChecked": false,
+      "devOnly": false,
+      "mappedCode": "wallet/lean-interop/src/ppv2_binary_gadget.rs · wallet/lean-interop/tests/ppv2_binary_gadget.rs",
+      "summary": "Unbounded completeness, soundness, carry-tamper rejection, and 128-bit overflow rejection for the degree-2 GF(2) ripple-carry 1x2 addition gadget mirrored bit-for-bit in Rust (0 sorryAx; does not cover Poseidon, Merkle paths, or ZK-WHIR hiding).",
+      "invariants": [
+        "fullAdder_nat_eq",
+        "rippleCarry_sound",
+        "rippleCarry_complete",
+        "binary_carry_1x2_complete",
+        "binary_carry_1x2_sound",
+        "decode_encode_carry_roundtrip",
+        "carry_tamper_rejected",
+        "overflow_128_rejected"
+      ]
+    },
+    {
       "id": "CloakPPv2SpentNullifierMonotonicity",
       "title": "Privacy Pools v2 nullifier monotonicity (Lean 4)",
       "name": "formal/lean/CloakPPv2/SpentNullifierMonotonicity.lean",
@@ -1309,7 +1337,7 @@
       "evidenceStatus": "machine_checked_abstract_model",
       "traceConformanceChecked": false,
       "devOnly": false,
-      "mappedCode": "wallet/engine/src/privacy_pools_live.rs · wallet/engine/tests/ppv2_recovery_demo_e2e.rs",
+      "mappedCode": "wallet/engine/src/privacy_pools_live.rs · wallet/engine/tests/ppv2_recovery_demo_e2e.rs · wallet/engine/tests/ppv2_milestone1_process_crash.rs",
       "summary": "Hand-written abstract transition proofs that spent nullifier sets grow monotonically and verifier upgrades cannot revive spent notes (0 sorryAx; does not extract from Solidity bytecode).",
       "invariants": [
         "step_spent_monotone",

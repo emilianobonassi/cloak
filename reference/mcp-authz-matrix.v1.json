@@ -183,6 +183,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "visa-cli-work"
+    },
+    {
+      "domainId": "siwa",
+      "prefixes": ["cloak_siwa_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "siwa-mcp-site-coupling"
     }
   ]
 }

@@ -1022,11 +1022,13 @@ fn validate_op_id(op_id: &str) -> Result<(), Failure> {
 }
 
 fn parse_hex_u128(raw: &str, place: &'static str) -> Result<u128, Failure> {
-    let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
-    if trimmed.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0x" {
         return Ok(0);
     }
-    u128::from_str_radix(trimmed, 16).map_err(|_| Failure::network(place))
+    crate::privacy_pools::parse_hex_u128_strict(Some(trimmed))
+        .or_else(|| u128::from_str_radix(trimmed, 16).ok())
+        .ok_or_else(|| Failure::network(place))
 }
 
 fn verify_plan_nonce_keys(plan: &PreparedFramesPlan, nonce_keys: &[[u8; 32]]) -> Result<(), Failure> {

@@ -740,7 +740,7 @@ mod tests {
                 c.lean4_theorem_count,
                 c.lean4_models.len(),
             ),
-            (50, 50, 233, 6, 0, 2, 13, 2)
+            (50, 50, 233, 6, 0, 2, 21, 3)
         );
         assert_eq!(
             c.state_machines.iter().map(|s| s.config_count).sum::<usize>(),

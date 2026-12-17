@@ -1,3 +1,4 @@
 import CloakPPv2.ValueConservation
+import CloakPPv2.BinaryCarryGadget
 import CloakPPv2.SpentNullifierMonotonicity
 import CloakPPv2.AxiomsCheck

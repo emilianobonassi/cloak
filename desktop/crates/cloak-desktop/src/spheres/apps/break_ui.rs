@@ -33,6 +33,7 @@ pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
     ("zama", "Zama"),
     ("blackthorn", "Blackthorn"),
     ("visa", "Visa"),
+    ("siwa", "SIWA"),
 ];
 
 /// Normalizes domain IDs emitted by `cloak_core::app_platform::collect_pending_proposals`
@@ -40,7 +41,7 @@ pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
 pub fn canonical_domain_filter_id(raw: &str) -> String {
     match raw {
         "science" | "bio" | "molecule" => "science_bio_mol".into(),
-        "agent_home" | "siwa" => "agent_home_packs".into(),
+        "agent_home" => "agent_home_packs".into(),
         "regents" => "regents_work".into(),
         "aztec" => "aztec_zkmoney".into(),
         other => other.to_owned(),

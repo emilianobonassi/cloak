@@ -1558,3 +1558,98 @@ fn pass2_notebook_mcp_private_terms_and_action_graph_readiness() {
     .unwrap_err();
     assert_eq!(pub_err.1, "disclosure_blocked");
 }
+
+#[test]
+fn shared_notebooks_action_dispatch_batch_commit_and_dismiss_all() {
+    let dir = tempdir().unwrap();
+    let policy = cloak_core::ScienceActionPolicy {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: false,
+        ..Default::default()
+    };
+    let created = cloak_core::dispatch_notebooks_action(
+        dir.path(),
+        "notebooks.create_from_template",
+        &json!({ "templateId": "bioemu2-mlx", "title": "Batch Review Test" }),
+        &policy,
+    )
+    .unwrap();
+    let doc_id = created["documentId"].as_str().unwrap().to_string();
+    let rev0 = created["localDocumentRevision"].as_u64().unwrap();
+
+    // Queue 2 edits and commit them atomically via notebooks.commit_all_edits.
+    for (cid, code) in [
+        ("cell-batch-1", "x_batch = 1\nmo.md('batch 1')"),
+        ("cell-batch-2", "y_batch = 2\nmo.md('batch 2')"),
+    ] {
+        cloak_core::dispatch_notebooks_action(
+            dir.path(),
+            "notebooks.propose_edit",
+            &json!({
+                "documentId": doc_id,
+                "cellId": cid,
+                "code": code,
+                "rationale": "Batch review test edit",
+                "proposedBy": "Claude Code"
+            }),
+            &policy,
+        )
+        .unwrap();
+    }
+    let committed = cloak_core::dispatch_notebooks_action(
+        dir.path(),
+        "notebooks.commit_all_edits",
+        &json!({ "documentId": doc_id }),
+        &policy,
+    )
+    .unwrap();
+    assert!(committed["localDocumentRevision"].as_u64().unwrap() > rev0);
+    assert!(
+        committed["proposedEdits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["committed"] == json!(true))
+    );
+
+    // Empty batch commit returns InvalidState.
+    assert!(matches!(
+        cloak_core::dispatch_notebooks_action(
+            dir.path(),
+            "notebooks.commit_all_edits",
+            &json!({ "documentId": doc_id }),
+            &policy,
+        ),
+        Err(ScienceError::InvalidState(_))
+    ));
+
+    // Queue 2 more edits and dismiss all cleanly.
+    for cid in ["cell-drop-1", "cell-drop-2"] {
+        cloak_core::dispatch_notebooks_action(
+            dir.path(),
+            "notebooks.propose_edit",
+            &json!({
+                "documentId": doc_id,
+                "cellId": cid,
+                "code": "mo.md('drop')",
+                "rationale": "Discard test"
+            }),
+            &policy,
+        )
+        .unwrap();
+    }
+    let dismissed = cloak_core::dispatch_notebooks_action(
+        dir.path(),
+        "notebooks.dismiss_all_edits",
+        &json!({ "documentId": doc_id }),
+        &policy,
+    )
+    .unwrap();
+    assert!(
+        dismissed["proposedEdits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["committed"] == json!(true))
+    );
+}

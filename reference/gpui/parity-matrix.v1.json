@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "c15af053ffd247efd0f1e6b871bfc69dbe559c93",
-  "totalOutcomes": 1134,
+  "lastCollectedCommit": "306adbcf47824e80d37b7c471d7f2b628f8e73a8",
+  "totalOutcomes": 1137,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -11445,6 +11445,29 @@
       "notes": []
     },
     {
+      "id": "ffi.literal.notebooks.commit_all_edits",
+      "category": "ffi.literal",
+      "source": "ffi",
+      "line": 2464,
+      "origin": "live-306adbcf4",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
       "id": "ffi.literal.notebooks.commit_edit",
       "category": "ffi.literal",
       "source": "ffi",
@@ -11582,6 +11605,29 @@
             "commit": "5e44fc402f9db4774063a519688974e8ebe1a72e",
             "timestamp": "2026-12-17T12:28:38Z"
           }
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "ffi.literal.notebooks.dismiss_all_edits",
+      "category": "ffi.literal",
+      "source": "ffi",
+      "line": 2468,
+      "origin": "live-306adbcf4",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
         },
         "windows": {
           "status": "unverified",
@@ -25112,6 +25158,29 @@
             "commit": "36c56cbf75f9c1780a17504acad5b25b2d0a2673",
             "timestamp": "2026-12-17T12:14:47Z"
           }
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "mcp.domain.siwa",
+      "category": "mcp",
+      "source": "mcp",
+      "line": 1,
+      "origin": "live-306adbcf4",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
         }
       },
       "notes": []

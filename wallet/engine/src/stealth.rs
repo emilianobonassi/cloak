@@ -30,6 +30,8 @@ pub const ERC5564_ANNOUNCER_ADDRESS: Address = address!("0x55649E01B5Df198D18F95
 pub const ERC6538_REGISTRY_ADDRESS: Address = address!("0x6538E6bf4B0eBd30A8Ea093027Ac2422ce5d6538");
 pub const ENS_REGISTRY_ADDRESS: Address = address!("0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e");
 pub const ENS_STEALTH_TEXT_KEY: &str = "stealth-address-scheme-1";
+pub const EXTENDED_RESOLVER_INTERFACE_ID: [u8; 4] = [0x90, 0x61, 0xb9, 0x23];
+pub const MAX_ENS_WILDCARD_DEPTH: usize = 8;
 pub const MAX_CCIP_RESPONSE_BYTES: usize = 64 * 1024;
 
 sol! {
@@ -41,6 +43,8 @@ sol! {
         function stealthMetaAddressOf(address registrant, uint256 schemeId) external view returns (bytes memory);
     }
     interface IENSRegistry { function resolver(bytes32 node) external view returns (address); }
+    interface IERC165 { function supportsInterface(bytes4 interfaceID) external view returns (bool); }
+    interface IExtendedResolver { function resolve(bytes calldata name, bytes calldata data) external view returns (bytes memory); }
     interface IENSPublicResolver {
         function addr(bytes32 node) external view returns (address);
         function text(bytes32 node, string calldata key) external view returns (string memory);
@@ -273,6 +277,22 @@ pub struct ResolvedEnsRecord {
     pub stealth_meta_address: Option<String>,
     pub routed_via_isolated_tor: bool,
     pub ccip_used: bool,
+    #[serde(default)]
+    pub wildcard_used: bool,
+}
+
+/// Encodes a validated ENS name into RFC-1035 / ENSIP-10 DNS wire format (`\x05alice\x04base\x03eth\x00`).
+pub fn dns_encode_ens_name(name: &str) -> Result<Vec<u8>, Failure> {
+    let trimmed = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let _ = validate_resolvable_ens_name(&trimmed)?;
+    let mut out = Vec::with_capacity(trimmed.len() + 2);
+    for label in trimmed.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0u8);
+    Failure::reject_if(out.len() > 255, "ENS DNS wire name exceeds 255 bytes.", "ens dns_len")?;
+    Ok(out)
 }
 
 pub fn validate_resolvable_ens_name(name: &str) -> Result<B256, Failure> {
@@ -347,6 +367,31 @@ pub fn validate_ccip_gateway_url(raw: &str) -> Result<Url, Failure> {
     Ok(url)
 }
 
+async fn resolve_ens_call(
+    rpc: &QuorumRpc,
+    resolver: Address,
+    dns_name: Option<&Bytes>,
+    inner_calldata: Bytes,
+    at: BlockId,
+    ccip_used: &mut bool,
+) -> Result<Option<Bytes>, Failure> {
+    if let Some(dns) = dns_name {
+        let wrapped = Bytes::from(
+            IExtendedResolver::resolveCall {
+                name: dns.clone(),
+                data: inner_calldata,
+            }
+            .abi_encode(),
+        );
+        let Some(raw) = call_with_ccip_tor(rpc, resolver, wrapped, at, ccip_used).await? else {
+            return Ok(None);
+        };
+        Ok(IExtendedResolver::resolveCall::abi_decode_returns(&raw).ok())
+    } else {
+        call_with_ccip_tor(rpc, resolver, inner_calldata, at, ccip_used).await
+    }
+}
+
 pub async fn resolve_ens_over_tor(
     rpc: &QuorumRpc,
     name: &str,
@@ -354,29 +399,88 @@ pub async fn resolve_ens_over_tor(
 ) -> Result<ResolvedEnsRecord, Failure> {
     let normalized = name.trim().trim_end_matches('.').to_ascii_lowercase();
     let node = validate_resolvable_ens_name(&normalized)?;
+    let labels: Vec<&str> = normalized.split('.').collect();
+    Failure::reject_if(
+        labels.len() > MAX_ENS_WILDCARD_DEPTH,
+        "ENS name exceeds maximum supported subdomain depth.",
+        "ens wildcard_depth",
+    )?;
     let at = BlockId::latest();
-    let resolver = rpc.read_required(ens_registry_override.unwrap_or(ENS_REGISTRY_ADDRESS), IENSRegistry::resolverCall { node }, at).await?;
-    if resolver == Address::ZERO {
-        let msg = if normalized.ends_with(".base.eth") || normalized.split('.').count() >= 3 {
-            "No direct ENS resolver is configured for this subdomain (ENSIP-10 wildcard / Basenames are not supported yet — paste the checksummed 0x address)."
+    let registry = ens_registry_override.unwrap_or(ENS_REGISTRY_ADDRESS);
+    let mut found: Option<(Address, bool)> = None;
+    for offset in 0..labels.len() {
+        let candidate_node = if offset == 0 {
+            node
         } else {
-            "No ENS resolver is configured for that name."
+            ens_namehash(&labels[offset..].join("."))?
         };
-        return Err(Failure::rejected(msg, "ens no_resolver"));
+        let r = rpc.read_required(registry, IENSRegistry::resolverCall { node: candidate_node }, at).await?;
+        if r != Address::ZERO {
+            found = Some((r, offset > 0));
+            break;
+        }
     }
+    let Some((resolver, wildcard_used)) = found else {
+        return Err(Failure::rejected("No ENS resolver is configured for that name.", "ens no_resolver"));
+    };
+    let dns_name = if wildcard_used {
+        let check = Bytes::from(
+            IERC165::supportsInterfaceCall { interfaceID: EXTENDED_RESOLVER_INTERFACE_ID.into() }.abi_encode(),
+        );
+        let supported = match rpc.primary().call(TransactionRequest::default().to(resolver).input(check.into())).block(at).await {
+            Ok(out) => IERC165::supportsInterfaceCall::abi_decode_returns(&out).unwrap_or(false),
+            Err(err) if err.as_error_resp().is_some() => false,
+            Err(_) => return Err(Failure::network("ens rpc")),
+        };
+        Failure::reject_if(
+            !supported,
+            "Parent ENS resolver does not implement ENSIP-10 wildcard resolution.",
+            "ens wildcard_unsupported",
+        )?;
+        Some(Bytes::from(dns_encode_ens_name(&normalized)?))
+    } else {
+        None
+    };
     let mut ccip_used = false;
-    let resolved_addr = call_with_ccip_tor(rpc, resolver, Bytes::from(IENSPublicResolver::addrCall { node }.abi_encode()), at, &mut ccip_used)
-        .await?.as_ref().and_then(|raw| IENSPublicResolver::addrCall::abi_decode_returns(raw).ok())
-        .filter(|a| *a != Address::ZERO).map(|a| a.to_checksum(None));
-    let stealth_meta_address = call_with_ccip_tor(
-        rpc, resolver, Bytes::from(IENSPublicResolver::textCall { node, key: ENS_STEALTH_TEXT_KEY.to_owned() }.abi_encode()), at, &mut ccip_used,
-    ).await?.as_ref().and_then(|raw| IENSPublicResolver::textCall::abi_decode_returns(raw).ok())
-        .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    if let Some(ref uri) = stealth_meta_address { let _ = StealthMetaAddress::parse_uri(uri)?; }
+    let resolved_addr = resolve_ens_call(
+        rpc,
+        resolver,
+        dns_name.as_ref(),
+        Bytes::from(IENSPublicResolver::addrCall { node }.abi_encode()),
+        at,
+        &mut ccip_used,
+    )
+    .await?
+    .as_ref()
+    .and_then(|raw| IENSPublicResolver::addrCall::abi_decode_returns(raw).ok())
+    .filter(|a| *a != Address::ZERO)
+    .map(|a| a.to_checksum(None));
+    let stealth_meta_address = resolve_ens_call(
+        rpc,
+        resolver,
+        dns_name.as_ref(),
+        Bytes::from(IENSPublicResolver::textCall { node, key: ENS_STEALTH_TEXT_KEY.to_owned() }.abi_encode()),
+        at,
+        &mut ccip_used,
+    )
+    .await?
+    .as_ref()
+    .and_then(|raw| IENSPublicResolver::textCall::abi_decode_returns(raw).ok())
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty());
+    if let Some(ref uri) = stealth_meta_address {
+        let _ = StealthMetaAddress::parse_uri(uri)?;
+    }
     Ok(ResolvedEnsRecord {
-        schema_version: "cloak-wallet/v1".to_owned(), name: normalized,
-        namehash: format!("{node:#x}"), resolver: resolver.to_checksum(None),
-        address: resolved_addr, stealth_meta_address, routed_via_isolated_tor: crate::http::has_active_proxy(), ccip_used,
+        schema_version: "cloak-wallet/v1".to_owned(),
+        name: normalized,
+        namehash: format!("{node:#x}"),
+        resolver: resolver.to_checksum(None),
+        address: resolved_addr,
+        stealth_meta_address,
+        routed_via_isolated_tor: crate::http::has_active_proxy(),
+        ccip_used,
+        wildcard_used,
     })
 }
 

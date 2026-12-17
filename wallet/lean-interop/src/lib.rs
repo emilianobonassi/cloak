@@ -16,6 +16,7 @@ pub mod daisugi_rlp;
 pub mod derivation;
 pub mod eip8182;
 pub mod envelope;
+pub mod ppv2_binary_gadget;
 pub mod prover;
 pub mod spec_profile;
 pub mod traits;

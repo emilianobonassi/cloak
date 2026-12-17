@@ -109,6 +109,7 @@ pub trait ContextBackend: Send + Sync {
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
     fn on_agent_home_proposal(&self) {}
+    fn on_science_mutation(&self, _tool: &str) {}
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
     fn private_terms(&self) -> Vec<String> { Vec::new() }
     fn route_via_tor(&self) -> bool { false }
@@ -697,7 +698,8 @@ async fn dispatch_mcp_tool_call(
                 | "cloak_darkbloom_autopilot"
                 | "cloak_antseed_propose_action"
                 | "cloak_visa_draft_save"
-                | "cloak_visa_propose_submission" => &[ContextPermissionScope::WriteDrafts],
+                | "cloak_visa_propose_submission"
+                | "cloak_siwa_propose_grant" => &[ContextPermissionScope::WriteDrafts],
                 "cloak_notebook_list"
                 | "cloak_notebook_get"
                 | "cloak_notebook_get_cells"
@@ -732,10 +734,34 @@ async fn dispatch_mcp_tool_call(
             let data_dir = backend.taskmarket_data_dir();
             let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
             let (tool_name, args_owned) = (n.to_string(), args.clone());
-            spawn_mcp_blocking("mcp_worker_error", move || {
+            let out = spawn_mcp_blocking("mcp_worker_error", move || {
                 dispatch_domain_mcp_tool_sync(&data_dir, &home, &tool_name, &args_owned, &ctx)
             })
-            .await
+            .await?;
+            if (n.starts_with("cloak_bio_")
+                || n.starts_with("cloak_mol_")
+                || n.starts_with("cloak_science_")
+                || n.starts_with("cloak_notebook_"))
+                && !matches!(
+                    n,
+                    "cloak_bio_list_openlabs"
+                        | "cloak_bio_list_launches"
+                        | "cloak_bio_get_research"
+                        | "cloak_mol_list_labs"
+                        | "cloak_mol_list_files"
+                        | "cloak_mol_get_provenance"
+                        | "cloak_mol_get_tokenization"
+                        | "cloak_science_status"
+                        | "cloak_science_verify_contract"
+                        | "cloak_notebook_list"
+                        | "cloak_notebook_get"
+                        | "cloak_notebook_get_cells"
+                        | "cloak_notebook_get_outputs"
+                )
+            {
+                backend.on_science_mutation(n);
+            }
+            Ok(out)
         }
         n if n.starts_with("cloak_pack_") => {
             validate_remote_mcp(n, is_remote, eff_profile, offline)?;

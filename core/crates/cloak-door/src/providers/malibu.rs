@@ -76,6 +76,13 @@ impl OpenAiCompatHooks for MalibuHooks {
                 "Malibu request body must be a JSON object.",
             ));
         };
+        let needs_default_model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.trim().is_empty() || m.trim() == "cloak-local");
+        if needs_default_model {
+            obj.insert("model".into(), json!(MALIBU_DEFAULT_MODEL));
+        }
         match obj.get("n") {
             None | Some(Value::Null) => {
                 obj.insert("n".into(), json!(1));
@@ -90,6 +97,24 @@ impl OpenAiCompatHooks for MalibuHooks {
             }
         }
         Ok(())
+    }
+
+    fn normalize_models(&self, raw: Vec<u8>) -> Result<Vec<u8>, DoorFailure> {
+        let parsed: Value = serde_json::from_slice(&raw).map_err(|_| {
+            DoorFailure::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_response",
+                "Malibu returned an unreadable /v1/models catalog.",
+            )
+        })?;
+        if !parsed.is_object() {
+            return Err(DoorFailure::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid_upstream_response",
+                "Malibu /v1/models response must be a JSON object.",
+            ));
+        }
+        Ok(raw)
     }
 
     fn map_http_error(&self, status: u16, body: &[u8]) -> DoorFailure {
@@ -109,7 +134,11 @@ impl OpenAiCompatHooks for MalibuHooks {
                 let is_quota = body_lower.contains("quota_exhausted");
                 DoorFailure::new(
                     StatusCode::TOO_MANY_REQUESTS,
-                    if is_quota { "malibu_quota_exhausted" } else { "rate_limited" },
+                    if is_quota {
+                        "malibu_quota_exhausted"
+                    } else {
+                        "rate_limited"
+                    },
                     if is_quota {
                         "Malibu daily free quota (1M tokens/day on GLM 5.3 Flash Uncensored) is exhausted. Wait for reset or switch providers."
                     } else {
@@ -117,6 +146,11 @@ impl OpenAiCompatHooks for MalibuHooks {
                     },
                 )
             }
+            503 => DoorFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "malibu_no_ready_host",
+                "No Malibu Apple Silicon hosts have a free slot right now. Retry shortly or switch providers.",
+            ),
             _ => DoorFailure::new(
                 StatusCode::BAD_GATEWAY,
                 "malibu_upstream_error",
