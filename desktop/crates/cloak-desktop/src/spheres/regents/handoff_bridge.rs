@@ -4,9 +4,10 @@
 
 use cloak_core::sidecar_integrity::{locate_installed_sidecar, verify_sidecar_before_spawn};
 use cloak_core::storage::{
-    ProcessJobObject, SecretStore, read_bounded_regular_file_if_present, spawn_managed_child,
-    write_owner_only_atomically,
+    ProcessJobObject, SecretStore, read_bounded_regular_file_if_present, reject_symlink_path,
+    spawn_managed_child, write_owner_only_atomically,
 };
+use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::resolve_non_symlink_path;
 use cloak_ui_kit::QrMatrix;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,14 +16,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const HANDOFF_KEY_DOMAIN: &[u8] = b"regents-cloak/phone-handoff/key/v1";
 const HANDOFF_KEY_FILE: &str = "phone-handoff.key";
 const HANDOFF_STORE_FILE: &str = "phone-handoff.sealed";
 const HANDOFF_TAILSCALE_FILE: &str = "phone-handoff-tailscale.txt";
+const HANDOFF_TLS_KEY: &str = "phone-handoff.sealed.tls.key";
+const HANDOFF_TLS_CERT: &str = "phone-handoff.sealed.tls.crt";
 const MAX_HANDOFF_LINE_BYTES: usize = 4 * 1024 * 1024;
 const HANDOFF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 const PAUSED_MSG: &str = "Phone Companion paused by privacy policy.";
@@ -78,6 +81,7 @@ pub(crate) struct CompanionStatusOutcome {
 }
 
 struct ActiveChild {
+    spawn_id: u64,
     child: Child,
     _job: Option<ProcessJobObject>,
 }
@@ -90,6 +94,7 @@ impl Drop for ActiveChild {
 }
 
 struct HandoffIo {
+    spawn_id: u64,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
@@ -132,6 +137,7 @@ pub(crate) struct HandoffBridge {
     active_child: Mutex<Option<ActiveChild>>,
     io: Mutex<Option<HandoffIo>>,
     shutdown_epoch: AtomicU64,
+    next_spawn_id: AtomicU64,
 }
 
 impl HandoffBridge {
@@ -141,6 +147,7 @@ impl HandoffBridge {
             active_child: Mutex::new(None),
             io: Mutex::new(None),
             shutdown_epoch: AtomicU64::new(1),
+            next_spawn_id: AtomicU64::new(1),
         })
     }
 
@@ -153,11 +160,16 @@ impl HandoffBridge {
         } else {
             "cloak-handoff"
         };
+        let dirs = if cfg!(windows) {
+            ["binaries", ""]
+        } else {
+            ["", "binaries"]
+        };
         locate_installed_sidecar(
             "CLOAK_HANDOFF_BIN",
             &[bin],
-            &["binaries", "../binaries", ""],
-            &["binaries", ""],
+            &dirs,
+            &["", "binaries"],
             &[
                 "windows/src-tauri/target/cloud-binaries",
                 "guest/handoff/target/release",
@@ -166,6 +178,7 @@ impl HandoffBridge {
             ],
             false,
         )
+        .and_then(|path| resolve_non_symlink_path(&path).ok())
     }
 
     pub(crate) fn has_persisted_pairing(&self) -> bool {
@@ -176,12 +189,21 @@ impl HandoffBridge {
         self.active_child.lock().ok().is_some_and(|g| g.is_some())
     }
 
-    fn is_stale(&self, epoch: u64) -> bool {
-        self.shutdown_epoch.load(Ordering::SeqCst) != epoch
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.shutdown_epoch.load(Ordering::SeqCst)
     }
 
-    fn terminate_child_now(&self) {
-        drop(self.active_child.lock().ok().and_then(|mut g| g.take()));
+    fn is_stale(&self, epoch: u64) -> bool {
+        self.current_epoch() != epoch
+    }
+
+    fn terminate_child_now(&self, spawn_id: u64) {
+        let child = self
+            .active_child
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take_if(|child| child.spawn_id == spawn_id));
+        drop(child);
     }
 
     fn child_has_exited(&self) -> bool {
@@ -214,6 +236,11 @@ impl HandoffBridge {
     }
 
     fn load_or_create_key(&self, allow_create: bool) -> Result<[u8; 32], String> {
+        // Each window owns a separate bridge, but they can share the same key file.
+        static KEY_LOCK: Mutex<()> = Mutex::new(());
+        let _key_lock = KEY_LOCK
+            .lock()
+            .map_err(|_| "Companion key storage is unavailable.")?;
         let key_path = self.data_dir.join(HANDOFF_KEY_FILE);
         let store = SecretStore::new(&self.data_dir);
         if let Some(sealed) =
@@ -242,13 +269,19 @@ impl HandoffBridge {
         for chunk in seed.as_chunks_mut::<16>().0 {
             chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
-        let key = cloak_core::state::sha256(&seed);
+        let mut key = cloak_core::state::sha256(&seed);
         zeroize_bytes(&mut seed);
-        let sealed = store
+        let result = store
             .protect(&key, HANDOFF_KEY_DOMAIN)
-            .map_err(|e| format!("Could not seal companion storage key: {e}"))?;
-        write_owner_only_atomically(&key_path, &sealed)
-            .map_err(|e| format!("Could not save companion storage key: {e}"))?;
+            .map_err(|e| format!("Could not seal companion storage key: {e}"))
+            .and_then(|sealed| {
+                write_owner_only_atomically(&key_path, &sealed)
+                    .map_err(|e| format!("Could not save companion storage key: {e}"))
+            });
+        if let Err(err) = result {
+            zeroize_bytes(&mut key);
+            return Err(err);
+        }
         Ok(key)
     }
 
@@ -260,50 +293,37 @@ impl HandoffBridge {
         let hex = cloak_core::trust_bundle::sha256_hex(&pre);
         zeroize_bytes(&mut pre);
         zeroize_bytes(&mut key);
-        Ok(hex[..16.min(hex.len())].to_owned())
+        Ok(hex.chars().take(16).collect())
     }
 
     fn exchange_io_bounded(
         self: &Arc<Self>,
         io: &mut HandoffIo,
         msg: &Value,
-        epoch: u64,
     ) -> Result<Value, ExchangeError> {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let (done_w, to_w, bridge_w) =
-            (Arc::clone(&done), Arc::clone(&timed_out), Arc::clone(self));
+        let (done, wait) = mpsc::channel();
+        let bridge = Arc::clone(self);
+        let spawn_id = io.spawn_id;
         let watchdog = std::thread::Builder::new()
             .name("cloak-gpui-handoff-wd".into())
             .spawn(move || {
-                if let Ok(guard) = done_w.0.lock()
-                    && let Ok((g, _)) =
-                        done_w
-                            .1
-                            .wait_timeout_while(guard, HANDOFF_EXCHANGE_TIMEOUT, |f| !*f)
-                    && !*g
-                {
-                    to_w.store(true, Ordering::SeqCst);
-                    if !bridge_w.is_stale(epoch) {
-                        bridge_w.terminate_child_now();
-                    }
+                if wait.recv_timeout(HANDOFF_EXCHANGE_TIMEOUT).is_ok() {
+                    return false;
                 }
+                bridge.terminate_child_now(spawn_id);
+                true
             })
-            .ok();
-        let res = io.exchange_raw(msg);
-        if let Ok(mut f) = done.0.lock() {
-            *f = true;
-            done.1.notify_one();
-        }
-        if let Some(h) = watchdog {
-            let _ = h.join();
-        }
-        if timed_out.load(Ordering::SeqCst) {
+            .map_err(|err| {
+                ExchangeError::Transport(format!("Could not monitor Phone Companion: {err}"))
+            })?;
+        let result = io.exchange_raw(msg);
+        let _ = done.send(());
+        if watchdog.join().unwrap_or(true) {
             return Err(ExchangeError::Transport(
                 "Phone Companion helper timed out and was stopped.".into(),
             ));
         }
-        res
+        result
     }
 
     fn spawn_and_open(self: &Arc<Self>, epoch: u64) -> Result<HandoffIo, String> {
@@ -311,16 +331,44 @@ impl HandoffBridge {
             "Bundled Phone Companion sidecar (`cloak-handoff`) is not installed in this build."
                 .to_owned()
         })?;
+        let store_path = self.data_dir.join(HANDOFF_STORE_FILE);
+        for path in [
+            &binary,
+            &self.data_dir,
+            &store_path,
+            &self.data_dir.join(HANDOFF_TLS_KEY),
+            &self.data_dir.join(HANDOFF_TLS_CERT),
+        ] {
+            reject_symlink_path(path)
+                .map_err(|e| format!("Cannot use Phone Companion files: {e}"))?;
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            use cloak_core::sidecar_integrity::{
+                locate_bundled_manifest, verify_sidecar_against_manifest,
+            };
+            let manifest = locate_bundled_manifest(std::env::current_exe().ok().as_deref())
+                .ok_or("Phone Companion requires the bundled app manifest.")?;
+            let manifest = resolve_non_symlink_path(&manifest)?;
+            verify_sidecar_against_manifest(&binary, &manifest)
+                .map_err(|e| format!("Could not verify Phone Companion: {e}"))?;
+        }
         verify_sidecar_before_spawn(&binary)
             .map_err(|e| format!("Phone Companion binary integrity check failed: {e}"))?;
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("Could not prepare Phone Companion storage: {e}"))?;
         let mut key = self.load_or_create_key(true)?;
-        let store_path = self.data_dir.join(HANDOFF_STORE_FILE);
-        if let Some(parent) = store_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if self.is_stale(epoch) {
+            zeroize_bytes(&mut key);
+            return Err(PAUSED_MSG.into());
         }
         let mut cmd = Command::new(&binary);
         cmd.arg(&store_path)
             .arg(host_device_label())
+            .env_remove("CLOAK_HANDOFF_INSECURE_HTTP")
+            .env_remove("CLOAK_HANDOFF_TLS_CERT")
+            .env_remove("CLOAK_HANDOFF_TLS_KEY")
+            .env_remove("CLOAK_HANDOFF_BIND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -355,11 +403,17 @@ impl HandoffBridge {
                     while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
                 });
         }
-        if self.is_stale(epoch) {
-            return Err(abort(&mut child, &mut key, PAUSED_MSG));
-        }
+        let spawn_id = self.next_spawn_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut active) = self.active_child.lock() {
-            *active = Some(ActiveChild { child, _job: job });
+            if self.is_stale(epoch) {
+                drop(active);
+                return Err(abort(&mut child, &mut key, PAUSED_MSG));
+            }
+            *active = Some(ActiveChild {
+                spawn_id,
+                child,
+                _job: job,
+            });
         } else {
             return Err(abort(
                 &mut child,
@@ -368,27 +422,27 @@ impl HandoffBridge {
             ));
         }
         let mut io = HandoffIo {
+            spawn_id,
             input,
             output: BufReader::new(stdout),
         };
-        let mut key_b64 = encode_base64_standard(&key);
+        let mut open = json!({ "command": "open" });
+        open["key"] = Value::String(encode_base64_standard(&key));
         zeroize_bytes(&mut key);
-        let open_res = self.exchange_io_bounded(
-            &mut io,
-            &json!({ "command": "open", "key": key_b64 }),
-            epoch,
-        );
-        zeroize_string(&mut key_b64);
+        let open_res = self.exchange_io_bounded(&mut io, &open);
+        if let Value::String(key) = &mut open["key"] {
+            zeroize_string(key);
+        }
         if let Err(err) = open_res {
             drop(io);
-            self.terminate_child_now();
+            self.terminate_child_now(spawn_id);
             return Err(match err {
                 ExchangeError::App(m) | ExchangeError::Transport(m) => m,
             });
         }
         if self.is_stale(epoch) {
             drop(io);
-            self.terminate_child_now();
+            self.terminate_child_now(spawn_id);
             return Err(PAUSED_MSG.into());
         }
         Ok(io)
@@ -399,14 +453,21 @@ impl HandoffBridge {
         req: &Value,
         spawn_if_missing: bool,
     ) -> Result<Value, String> {
-        let epoch = self.shutdown_epoch.load(Ordering::SeqCst);
+        self.exchange_at_epoch(self.current_epoch(), req, spawn_if_missing)
+    }
+
+    pub(crate) fn exchange_at_epoch(
+        self: &Arc<Self>,
+        expected_epoch: u64,
+        req: &Value,
+        spawn_if_missing: bool,
+    ) -> Result<Value, String> {
         let mut io_slot = self
             .io
             .lock()
             .map_err(|_| "Phone Companion helper lock poisoned.".to_owned())?;
-        if self.is_stale(epoch) {
-            *io_slot = None;
-            self.terminate_child_now();
+        if self.is_stale(expected_epoch) {
+            // This request may have waited behind a newer connection.
             return Err(PAUSED_MSG.into());
         }
         if io_slot.is_some() && self.child_has_exited() {
@@ -416,15 +477,21 @@ impl HandoffBridge {
             if !spawn_if_missing {
                 return Err("Phone Companion helper is stopped.".into());
             }
-            *io_slot = Some(self.spawn_and_open(epoch)?);
+            *io_slot = Some(self.spawn_and_open(expected_epoch)?);
         }
         let io = io_slot
             .as_mut()
             .ok_or_else(|| "Phone Companion helper unavailable.".to_owned())?;
-        let res = self.exchange_io_bounded(io, req, epoch);
-        if self.is_stale(epoch) {
+        let spawn_id = io.spawn_id;
+        if self.is_stale(expected_epoch) {
             *io_slot = None;
-            self.terminate_child_now();
+            self.terminate_child_now(spawn_id);
+            return Err(PAUSED_MSG.into());
+        }
+        let res = self.exchange_io_bounded(io, req);
+        if self.is_stale(expected_epoch) {
+            *io_slot = None;
+            self.terminate_child_now(spawn_id);
             return Err(PAUSED_MSG.into());
         }
         match res {
@@ -437,47 +504,82 @@ impl HandoffBridge {
             }
             Err(ExchangeError::Transport(msg)) => {
                 *io_slot = None;
-                self.terminate_child_now();
+                self.terminate_child_now(spawn_id);
                 Err(msg)
             }
         }
     }
 
+    fn detach_child(&self) -> Option<ActiveChild> {
+        // Never wait for a blocked exchange. Its stale check will drop its own pipes.
+        let io = self.io.try_lock().ok();
+        let active = {
+            let mut slot = self.active_child.lock().unwrap_or_else(|e| e.into_inner());
+            self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
+            slot.take()
+        };
+        if let Some(mut slot) = io {
+            *slot = None;
+        }
+        active
+    }
+
     pub(crate) fn shutdown_async(self: &Arc<Self>) {
-        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        let active = self.active_child.lock().ok().and_then(|mut g| g.take());
-        let bridge = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("cloak-gpui-handoff-stop".into())
-            .spawn(move || {
-                drop(active);
-                if let Ok(mut io) = bridge.io.lock() {
-                    *io = None;
-                }
-            });
+        if let Some(active) = self.detach_child() {
+            let _ = std::thread::Builder::new()
+                .name("cloak-gpui-handoff-stop".into())
+                .spawn(move || drop(active));
+        }
     }
 
     pub(crate) fn shutdown_sync(&self) {
-        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        self.terminate_child_now();
-        if let Ok(mut io) = self.io.try_lock() {
-            *io = None;
-        }
+        drop(self.detach_child());
     }
 
     pub(crate) fn clear_persisted_pairing_offline(&self) {
+        let _ = self.clear_persisted_pairing_offline_checked();
+    }
+
+    pub(crate) fn clear_persisted_pairing_offline_checked(&self) -> Result<(), String> {
         self.shutdown_sync();
-        if let Ok(mut io) = self.io.lock() {
-            *io = None;
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| "Phone Companion is unavailable.")?;
+        if self.is_running() {
+            return Err("Phone Companion restarted. Stop it and try again.".into());
         }
-        for file in [HANDOFF_STORE_FILE, HANDOFF_TAILSCALE_FILE] {
-            let _ = fs::remove_file(self.data_dir.join(file));
+        *io = None;
+        reject_symlink_path(&self.data_dir)
+            .map_err(|e| format!("Could not open Phone Companion storage: {e}"))?;
+        let mut errors = Vec::new();
+        for file in [
+            HANDOFF_STORE_FILE,
+            HANDOFF_TAILSCALE_FILE,
+            HANDOFF_TLS_KEY,
+            HANDOFF_TLS_CERT,
+        ] {
+            if let Err(err) = fs::remove_file(self.data_dir.join(file))
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                errors.push(format!("{file} ({err})"));
+            }
         }
+        if !errors.is_empty() {
+            return Err(format!(
+                "Could not clear all Phone Companion files. Check {}",
+                errors.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 
 fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
+    for byte in buf {
+        // SAFETY: each byte is exclusively borrowed and valid for a byte write.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
@@ -546,7 +648,7 @@ fn is_valid_tailscale_origin(raw: &str) -> bool {
         return false;
     };
     let auth = rest.trim_end_matches('/');
-    if auth.contains(['/', '?', '#', '@', ' ']) {
+    if auth.contains(['/', '?', '#', '@']) || auth.contains(char::is_whitespace) {
         return false;
     }
     let host = auth.split(':').next().unwrap_or("").to_ascii_lowercase();
