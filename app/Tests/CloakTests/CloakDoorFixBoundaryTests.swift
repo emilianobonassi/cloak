@@ -264,6 +264,67 @@ struct CloakDoorFixBoundaryTests {
         #expect(mockUpstream.snapshot().requestCount == 1)
         await door.close()
     }
+    @Test("T7: long non-rewording prompts pass, rewording returns 413, cloak alias & OpenGradient pre-charge codes")
+    @MainActor func t7HermesLongPromptsCloakAliasAndOpenGradientPreChargeCodes() async throws {
+        // 1. OpenGradient pre-charge code alignment (matches OpenGradientError::code()).
+        for (code, status, want) in [
+            ("opengradient_payment_uncertain", 409, false),
+            ("opengradient_registry_error", 503, true),
+            ("opengradient_unsupported_request", 422, true),
+            ("opengradient_payment_error", 402, true),
+            ("security_profile_blocked", 403, true),
+            ("budget_limit_exceeded", 402, true),
+            ("opengradient_verification_failed", 502, false),
+            ("opengradient_upstream_error", 502, false),
+        ] {
+            #expect(Door.isDefinitePreChargeCode(code, status: status) == want, "code=\(code) status=\(status)")
+        }
+        // 2. >10k-char prompt passes on non-rewording NEAR route and fails 413 on rewording Venice route.
+        let okPayload = #"{"id":"long-ok","object":"chat.completion","model":"qwen/qwen3-coder","#
+            + #""choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Long ok."}}]}"#
+        let mockUpstream = try await LoopbackMockUpstreamServer.start { _ in Data(okPayload.utf8) }
+        defer { mockUpstream.stop() }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "cloak-t7-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SymmetricKey(size: .bits256)
+        let standIn = PayTests.StandIn(answers: ["GET /v1/models": Self.modelsPayload])
+        let routeLock = OSAllocatedUnfairLock(initialState: Door.MacRoute.near)
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue(line: standIn.line),
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { key },
+            macRoute: { routeLock.withLock { $0 } },
+            nearModels: { Data(Self.modelsPayload.utf8) },
+            nearComplete: { try await Self.forwardToMockUpstream(port: mockUpstream.port, body: $0) },
+            veniceModels: { Data(Self.modelsPayload.utf8) },
+            veniceComplete: { body, _ in try await Self.forwardToMockUpstream(port: mockUpstream.port, body: body) },
+            compatModels: { _ in Data(Self.modelsPayload.utf8) }
+        )
+        let door = Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: parts, port: { 0 })
+        await door.open()
+        try #require(door.state == .open)
+        let pass = try #require(await door.add("HermesT7Agent"))
+        let auth = "Authorization: Bearer \(pass)"
+        let longBody = #"{"model":"qwen/qwen3-coder","messages":[{"role":"user","content":"\#(String(repeating: "x", count: 12_000))"}]}"#
+        let okResp = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", apiKeyHeader: auth, body: longBody)
+        #expect(okResp.status == 200)
+        #expect(okResp.body.contains("Long ok."))
+        routeLock.withLock { $0 = .venice }
+        let tooLong = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", apiKeyHeader: auth, body: longBody)
+        #expect(tooLong.status == 413)
+        #expect(tooLong.body.contains("input_too_long"))
+        // 3. Pearl still rejects "cloak" alias with 404 (SM-03 strict model enforcement preserved).
+        routeLock.withLock { $0 = .pearl }
+        let pearlBody = #"{"model":"cloak","messages":[{"role":"user","content":"hi"}]}"#
+        let pearl404 = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", apiKeyHeader: auth, body: pearlBody)
+        #expect(pearl404.status == 404)
+        #expect(pearl404.body.contains("pearl_model_not_found"))
+        await door.close()
+    }
     private final class PolicyBox: Sendable {
         private let state: OSAllocatedUnfairLock<PrivacyShieldPolicy>
         init(_ policy: PrivacyShieldPolicy) { self.state = OSAllocatedUnfairLock(initialState: policy) }

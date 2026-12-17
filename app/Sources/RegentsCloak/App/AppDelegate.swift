@@ -817,11 +817,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }),
             port: { AppSettings.standard.doorPort })
         instance.onSecretTripwire = { prompt in
-            guard AppSettings.standard.doorTripwireHUD else { return .block }
+            guard AppSettings.standard.doorTripwireHUD,
+                  NSApp.activationPolicy() != .prohibited,
+                  !NSScreen.screens.isEmpty else { return .block }
             return await PrivacyTripwireHUDController.shared.decide(for: prompt)
         }
         instance.permissionCenter.onRequestPermission = { prompt in
-            guard AppSettings.standard.contextAPIPromptOnAccess else { return .deny }
+            guard AppSettings.standard.contextAPIPromptOnAccess,
+                  NSApp.activationPolicy() != .prohibited,
+                  !NSScreen.screens.isEmpty else { return .deny }
             return await PermissionPromptHUDController.shared.decide(for: prompt)
         }
         return instance
@@ -841,12 +845,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private nonisolated static func mapOpenGradientFFIError(_ err: CloakFFIError) -> CloakDoor.Failure {
         switch err.code {
-        case "opengradient_profile_blocked": return CloakDoor.Failure(403, err.code, err.message)
+        case "security_profile_blocked", "opengradient_disallowed_url": return CloakDoor.Failure(403, err.code, err.message)
         case "opengradient_not_configured", "opengradient_refresh_uncertain": return CloakDoor.Failure(401, err.code, err.message)
-        case "opengradient_budget_rejected", "opengradient_payment_pending", "opengradient_wallet_missing":
+        case "budget_limit_exceeded", "opengradient_wallet_missing", "opengradient_payment_error":
             return CloakDoor.Failure(402, err.code, err.message)
-        case "opengradient_unsupported": return CloakDoor.Failure(422, err.code, err.message)
-        case "opengradient_tor_not_qualified", "opengradient_disallowed_url": return CloakDoor.Failure(503, err.code, err.message)
+        case "opengradient_payment_uncertain": return CloakDoor.Failure(409, err.code, err.message)
+        case "opengradient_unsupported_request": return CloakDoor.Failure(422, err.code, err.message)
+        case "opengradient_tor_not_qualified", "opengradient_registry_error": return CloakDoor.Failure(503, err.code, err.message)
         default: return CloakDoor.Failure(502, err.code, err.message)
         }
     }

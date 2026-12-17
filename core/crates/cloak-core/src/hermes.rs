@@ -50,6 +50,14 @@ pub fn read_active_profile(home: &Path) -> String { let raw = fs::read_to_string
 pub fn hermes_home_for_profile(home: &Path, profile_name: Option<&str>) -> PathBuf { let name = sanitize_profile_name(profile_name, home); if name == "default" {
         home.join(".hermes") } else { home.join(".hermes").join("profiles").join(name) } }
 fn backup_file_for_profile(backups: &Path, profile_name: &str) -> PathBuf { backups.join(format!("hermes-{profile_name}.json")) }
+#[cfg(any(windows, test))]
+fn find_windows_msix_hermes(packages_dir: &Path) -> Option<String> {
+    fs::read_dir(packages_dir).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let is_msix = name.to_str().is_some_and(|s| s.starts_with("HermesBundled"));
+        (is_msix && entry.path().is_dir()).then(|| entry.path().to_string_lossy().into_owned())
+    })
+}
 fn detect_desktop_app(home: &Path, check_app_bundles: bool) -> (Option<String>, Option<String>) { if !check_app_bundles { return (None, None); }
     #[cfg(target_os = "macos")] { for (bundle, variant) in [("/Applications/Hermes.app", "full"), ("/Applications/Hermes Agent.app", "bundled"),
             ("/Applications/Hermes Light.app", "light"),] { if Path::new(bundle).exists() { return (Some(bundle.into()), Some(variant.into())); } } for (rel, variant) in [
@@ -57,7 +65,10 @@ fn detect_desktop_app(home: &Path, check_app_bundles: bool) -> (Option<String>, 
             if p.exists() { return (Some(p.to_string_lossy().into_owned()), Some(variant.into())); } } }
     #[cfg(windows)] { for (rel, variant) in [(r"AppData\Local\Programs\Hermes\Hermes.exe", "full"), (r"AppData\Local\Programs\Hermes Agent\Hermes Agent.exe", "bundled"),
             (r"AppData\Local\Programs\Hermes Light\Hermes Light.exe", "light"),] { let p = home.join(rel); if p.exists() {
-                return (Some(p.to_string_lossy().into_owned()), Some(variant.into())); } } }
+                return (Some(p.to_string_lossy().into_owned()), Some(variant.into())); } }
+        if let Some(msix) = find_windows_msix_hermes(&home.join(r"AppData\Local\Packages")) {
+            return (Some(msix), Some("bundled".into()));
+        } }
     #[cfg(target_os = "linux")] { for (rel, variant) in [(".config/Hermes", "full"), (".config/Hermes Agent", "bundled")] { let p = home.join(rel); if p.exists() {
                 return (Some(p.to_string_lossy().into_owned()), Some(variant.into())); } } } let _ = home; (None, None) }
 fn find_hermes_cli(home: &Path, search_dirs: Option<&[PathBuf]>) -> Option<String> { let mut dirs = match search_dirs { Some(d) => d.to_vec(),
@@ -221,7 +232,11 @@ fn save_backup(path: &Path, backup: &HermesBackup) -> Result<(), AgentError> { s
         .map(|s| format!("{} (Cloak Local $0)", s.display_name)).unwrap_or_else(|| "Cloak Local AI ($0)".into()); let url = yaml_escape(openai_base_url);
     let key = yaml_escape(api_key); let local_name = yaml_escape(&local_display); let provider_block = [format!("  {HERMES_PROVIDER_START}"), "  cloak:".into(),
         "    name: \"Regents Cloak\"".into(), format!("    base_url: \"{url}\""), format!("    api_key: \"{key}\""), "    api_mode: \"chat_completions\"".into(),
-        "    discover_models: true".into(), format!("    session_affinity_header: \"{HERMES_SESSION_AFFINITY_HEADER}\""), format!("    context_length: {ctx_len}"),
+        "    discover_models: true".into(),
+        "    request_timeout_seconds: 300".into(),
+        "    stale_timeout_seconds: 600".into(),
+        format!("    session_affinity_header: \"{HERMES_SESSION_AFFINITY_HEADER}\""),
+        format!("    context_length: {ctx_len}"),
         "    capabilities:".into(), format!("      tools: {supports_tools}"), format!("      vision: {supports_vision}"), "    models:".into(), "      cloak:".into(),
         "        display_name: \"Cloak (Active Rail)\"".into(), "      cloak-local-only:".into(), format!("        display_name: \"{local_name}\""),
         format!("  {HERMES_PROVIDER_END}"),].join("\n"); let (next_text, created_prov, displaced_prov) = upsert_yaml_mapping_child(
@@ -456,6 +471,11 @@ mcp_servers:
         assert!(wired_yaml.contains("existing_local:")); assert!(wired_yaml.contains("docs:")); assert!(wired_yaml.contains("\n  cloak:\n    name: \"Regents Cloak\""));
         assert!(wired_yaml.contains("\n  compression:\n    provider: cloak\n    model: cloak-local-only")); assert!(wired_yaml.contains("\n  cloak-context:\n    url: "));
         assert!(wired_yaml.contains("session_affinity_header: \"X-Cloak-Session-Id\"")); assert!(wired_yaml.contains("vision:"));
+        assert!(wired_yaml.contains("request_timeout_seconds: 300") && wired_yaml.contains("stale_timeout_seconds: 600"));
+        let pkgs = tmp.path().join("Packages");
+        let msix = pkgs.join("HermesBundled_1.0.0_x64__abc");
+        fs::create_dir_all(&msix).unwrap();
+        assert_eq!(find_windows_msix_hermes(&pkgs).as_deref(), Some(msix.to_string_lossy().as_ref()));
         let plugin_py = fs::read_to_string(hermes_dir.join("plugins/model-providers/cloak/__init__.py")).unwrap(); assert!(plugin_py.contains("    name=\"cloak\","));
         // Idempotent second wire must not duplicate blocks!
         let _ = wire_hermes(&opts, base, openai, mcp, key, home, None, TargetShell::Unix, None).unwrap(); let rewired = fs::read_to_string(hermes_dir.join("config.yaml")).unwrap();

@@ -16,7 +16,27 @@ camel_struct!(pub struct LocalMemorySnapshotDto {
 
 pub fn memories_dir(data_dir: &Path) -> PathBuf { data_dir.join("memories") }
 pub fn hermes_memories_dir() -> Option<PathBuf> { user_home_dir().map(|h| h.join(".hermes").join("memories")) }
-fn clamp_chars(raw: &str, limit: usize) -> String { raw.chars().take(limit).collect() }
+pub const HERMES_ENTRY_SEPARATOR: &str = "\n§\n";
+fn clamp_chars(raw: &str, limit: usize) -> String {
+    if raw.chars().count() <= limit {
+        return raw.to_string();
+    }
+    if !raw.contains(HERMES_ENTRY_SEPARATOR) {
+        return raw.chars().take(limit).collect();
+    }
+    let (mut out, mut used) = (String::new(), 0usize);
+    for entry in raw.split(HERMES_ENTRY_SEPARATOR) {
+        let sep = if out.is_empty() { "" } else { HERMES_ENTRY_SEPARATOR };
+        let add = entry.chars().count() + sep.chars().count();
+        if used + add > limit {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(entry);
+        used += add;
+    }
+    if out.is_empty() { raw.chars().take(limit).collect() } else { out }
+}
 
 fn read_memory_file(path: &Path, limit: usize) -> Option<(String, Option<SystemTime>)> {
     let meta = fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file())?;
@@ -209,6 +229,13 @@ mod tests {
         let block = build_local_context_prefix(dir.path(), &cfg).unwrap();
         assert!(block.contains("## This PC") && block.contains("## User Profile (USER.md)") && block.contains("Remember Q4 goals"));
         assert_eq!(load_one_file(&mdir, None, "USER.md", USER_MEMORY_LIMIT, false).chars().count(), USER_MEMORY_LIMIT);
+        let entry1 = "Prefers Rust and concise answers";
+        let entry2 = "Uses Base mainnet for USDC";
+        let entry3 = "Should drop whole entry instead of slicing mid-sentence";
+        let joined = format!("{entry1}{HERMES_ENTRY_SEPARATOR}{entry2}{HERMES_ENTRY_SEPARATOR}{entry3}");
+        let limit = entry1.len() + HERMES_ENTRY_SEPARATOR.chars().count() + entry2.len() + 10;
+        assert_eq!(clamp_chars(&joined, limit), format!("{entry1}{HERMES_ENTRY_SEPARATOR}{entry2}"));
+        assert_eq!(clamp_chars(&joined, 12), entry1.chars().take(12).collect::<String>());
         assert_eq!(parse_os_release_pretty_name("NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 26.04 LTS\"\n").as_deref(), Some("Ubuntu 26.04 LTS"));
         assert_eq!(parse_cpuinfo_model_name("processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\n").as_deref(), Some("AMD Ryzen 9 9950X"));
     }

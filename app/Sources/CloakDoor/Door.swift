@@ -1085,7 +1085,9 @@ public final class Door {
             throw Failure(503, msg.0, msg.1)
         case .tempo, .zkapi:
             if side == .mac, let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
-            guard anthropic || isVirtualAlias else { throw Failure(404, "model_not_found", "The provider has no model \(askedModel).") }
+            guard anthropic || isVirtualAlias || askedModel == "cloak" || askedModel == "cloak/cloak" else {
+                throw Failure(404, "model_not_found", "The provider has no model \(askedModel).")
+            }
             if let pref = parts.preferredModel(route == .tempo ? .tempo : .zkapi), ids.contains(pref) { return pref }
             if let first = ordered.first { return first }; throw Failure(404, "model_not_found", "The provider lists no models right now.")
         }
@@ -1844,9 +1846,9 @@ public final class Door {
             "orbio_broker_blocked", "orbio_not_connected", "orbio_scope_required", "orbio_profile_blocked",
             "orbio_incognito_unavailable", "orbio_gateway_unavailable",
             "opengradient_not_configured", "opengradient_tor_not_qualified",
-            "opengradient_profile_blocked", "opengradient_wallet_missing",
-            "opengradient_payment_pending", "opengradient_budget_rejected",
-            "opengradient_disallowed_url", "opengradient_unsupported",
+            "opengradient_wallet_missing", "opengradient_payment_pending",
+            "opengradient_payment_error", "opengradient_registry_error",
+            "opengradient_disallowed_url", "opengradient_unsupported_request",
             "pearl_profile_blocked", "pearl_not_configured", "pearl_residency_mismatch",
             "pearl_redirect_refused", "pearl_unauthorized", "pearl_credit_exhausted",
             "pearl_model_not_found", "pearl_bad_request", "pearl_rate_limited",

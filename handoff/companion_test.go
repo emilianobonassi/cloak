@@ -1470,3 +1470,52 @@ func TestLoopbackDoorRejectsRedirectsSlidingLeakAndBoundedChunkTimeout(t *testin
 		t.Fatalf("backpressured chunk stalled control loop for %v (expected < 2s)", elapsed)
 	}
 }
+
+func TestApprovalSignatureAcceptsIOSP256AndEd25519EqualsPrefixes(t *testing.T) {
+	// Live iOS TestFlight Build 29 signs Face ID approvals as "ecdsa-p256-sha256=" + base64(DER).
+	srv, _ := newTestServer(t, "iOS Interop Mac")
+	inv := mustControl(t, srv, command{Command: "invite", LAN: "https://192.168.1.9:17654"}).(map[string]string)
+
+	// 1. P-256 (DER + raw R||S) with "ecdsa-p256-sha256=" prefix
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&p256Priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Tok := pairNewDevice(t, srv, inv["invite"], "iPhone 16 Pro", base64.StdEncoding.EncodeToString(spki), nil)
+	rec1 := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
+		ID: "11111111-2222-3333-4444-555555555555", Kind: "shielded_withdrawal", Title: "Withdraw 0.5 ETH",
+		Summary: "P-256 prefix check", AmountMicroUSD: 1_000_000_000, FormattedAmount: "0.5 ETH",
+		SourceRail: "shielded", DestinationRail: "base", Reason: "Face ID", TTLSeconds: 300,
+	}}).(*approvalRecord)
+	digest := sha256.Sum256([]byte(rec1.ID + "|" + rec1.ChallengeNonce + "|approved"))
+	derSig, err := ecdsa.SignASN1(rand.Reader, p256Priv, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixedP256 := "ecdsa-p256-sha256=" + base64.StdEncoding.EncodeToString(derSig)
+	wantStatus(t, doReq(srv, p256Tok, "POST", "/v1/approvals/"+rec1.ID+"/decision", approvalDecisionRequest{
+		Decision: "approved", ChallengeNonce: rec1.ChallengeNonce, BiometricVerified: true,
+		DecidedByDevice: "iPhone 16 Pro", Signature: &prefixedP256,
+	}), 200)
+
+	// 2. Ed25519 with "ed25519=" prefix
+	inv2 := mustControl(t, srv, command{Command: "invite", LAN: "https://192.168.1.9:17654"}).(map[string]string)
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edTok := pairNewDevice(t, srv, inv2["invite"], "Pixel 9", base64.StdEncoding.EncodeToString(edPub), nil)
+	rec2 := mustControl(t, srv, command{Command: "approval-create", Approval: &approvalCreateInput{
+		ID: "22222222-3333-4444-5555-666666666666", Kind: "shielded_withdrawal", Title: "Withdraw 0.2 ETH",
+		Summary: "Ed25519 prefix check", AmountMicroUSD: 400_000_000, FormattedAmount: "0.2 ETH",
+		SourceRail: "shielded", DestinationRail: "base", Reason: "Biometric", TTLSeconds: 300,
+	}}).(*approvalRecord)
+	prefixedEd := "ed25519=" + signEd25519Decision(edPriv, rec2, "approved")
+	wantStatus(t, doReq(srv, edTok, "POST", "/v1/approvals/"+rec2.ID+"/decision", approvalDecisionRequest{
+		Decision: "approved", ChallengeNonce: rec2.ChallengeNonce, BiometricVerified: true, DecidedByDevice: "Pixel 9", Signature: &prefixedEd,
+	}), 200)
+}

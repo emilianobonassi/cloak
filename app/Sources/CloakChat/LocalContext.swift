@@ -35,7 +35,18 @@ public struct LocalMemoryStore: Sendable {
         public var isEmpty: Bool { user.trimmed.isEmpty && memory.trimmed.isEmpty }
     }
 
-    public static func clamped(_ text: String, limit: Int) -> String { text.count > limit ? String(text.prefix(limit)) : text }
+    public static let hermesEntrySeparator = "\n§\n"
+    public static func clamped(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        guard text.contains(hermesEntrySeparator) else { return String(text.prefix(limit)) }
+        var out = ""
+        for entry in text.components(separatedBy: hermesEntrySeparator) {
+            let sep = out.isEmpty ? "" : hermesEntrySeparator
+            guard out.count + sep.count + entry.count <= limit else { break }
+            out += sep + entry
+        }
+        return out.isEmpty ? String(text.prefix(limit)) : out
+    }
 
     public func load(syncHermes: Bool = false) -> Contents {
         var user = readTrimmed(userFile, limit: Self.userLimit), memory = readTrimmed(memoryFile, limit: Self.memoryLimit)
