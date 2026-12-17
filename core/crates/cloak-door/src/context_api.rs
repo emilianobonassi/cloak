@@ -695,7 +695,9 @@ async fn dispatch_mcp_tool_call(
                 | "cloak_zama_propose_payment"
                 | "cloak_darkbloom_switch_model"
                 | "cloak_darkbloom_autopilot"
-                | "cloak_antseed_propose_action" => &[ContextPermissionScope::WriteDrafts],
+                | "cloak_antseed_propose_action"
+                | "cloak_visa_draft_save"
+                | "cloak_visa_propose_submission" => &[ContextPermissionScope::WriteDrafts],
                 "cloak_notebook_list"
                 | "cloak_notebook_get"
                 | "cloak_notebook_get_cells"

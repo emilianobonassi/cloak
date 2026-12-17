@@ -1950,11 +1950,13 @@ impl WorkWorkbenchView {
             "{} active on Tempo 4217.",
             human_plural(n, "Visa submission", "Visa submissions")
         );
-        let g_l = pick(n == 0, "No Active Guard", "Release Tempo Guard");
+        let g_l = pick(n == 0, "No Active Guard", "Active Guard Info");
         let cb = cx.listener(|t, _, _, cx| {
             if !t.session.read(cx).locked {
-                t.visa_active_tempo_tasks.clear();
-                t.succeed("Cleared Tempo (4217) collision lock.", cx);
+                t.fail(
+                    "Reconcile active Tempo (4217) Visa submissions before clearing this guard.",
+                    cx,
+                );
             }
         });
         let r0 = kv_sub(

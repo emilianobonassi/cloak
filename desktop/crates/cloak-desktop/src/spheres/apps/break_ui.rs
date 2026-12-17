@@ -32,6 +32,7 @@ pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
     ("aztec_zkmoney", "Aztec zk.money"),
     ("zama", "Zama"),
     ("blackthorn", "Blackthorn"),
+    ("visa", "Visa"),
 ];
 
 /// Normalizes domain IDs emitted by `cloak_core::app_platform::collect_pending_proposals`

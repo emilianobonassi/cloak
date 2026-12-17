@@ -1075,7 +1075,7 @@ pub fn parse_deep_link_with_oauth_params(
             None,
         )),
         "work" | "local-work" | "taskmarket" | "arkhai" | "antseed" | "darkbloom" | "yukon"
-        | "pearl" | "poidh" | "imd" => {
+        | "pearl" | "poidh" | "imd" | "visa" | "visa-cli" => {
             let sub = if host == "work" || host == "local-work" {
                 tail.first().cloned()
             } else {

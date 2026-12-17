@@ -1103,4 +1103,172 @@ async fn state_machine_p0_fixes_margin_cap_evaluator_private_unlock_and_action_g
     .unwrap();
     assert_eq!(mcp_status["legalState"], "draft_unenforced");
     assert!(mcp_status["actionGraph"]["goals"]["browse"].is_object());
+    assert!(mcp_status["tapStatus"].is_object());
+}
+
+#[tokio::test]
+async fn tap_meme_bounty_eligibility_free_submit_and_multi_artifact_gif_bundle() {
+    let dir = std::env::temp_dir().join(format!("cloak-tap-bounty-{}", Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut ctrl = TaskmarketController::open(dir.clone()).unwrap();
+    ctrl.config.enabled = true;
+    ctrl.config.chain_id = TASKMARKET_TEMPO_CHAIN_ID;
+    ctrl.config.base_url = TASKMARKET_PROD_BASE_URL.into();
+    ctrl.config.security_profile = SecurityProfile::PrivateCloud;
+    ctrl.config.require_tor = false;
+    ctrl.create_dedicated_wallet().unwrap();
+
+    // Mirrors live Tempo $100 OUSD TAP-verified meme bounty (TSK-DJ4XSQAG).
+    let raw_bounty = json!({
+        "id": "0x690d2514175b0a30d765cfbc602afa1bf6c9e93dd989d33224d93af0d072f043",
+        "referenceCode": "TSK-DJ4XSQAG",
+        "chainId": 4217,
+        "mode": "bounty",
+        "status": "open",
+        "phase": "active",
+        "title": "Best current events meme (last 7 days)",
+        "description": "Attach entry.md and an animated GIF (<30s).",
+        "reward": "100000000",
+        "netReward": "100000000",
+        "submissionWindowOpen": true,
+        "submissionVisibility": "public",
+        "submissionCount": 14,
+        "verifiedBy": ["tap:identity:verified"],
+        "identity": [],
+        "pendingActions": [
+            { "role": "worker", "action": "submit", "requiresPayment": false, "paymentAmount": null }
+        ]
+    });
+
+    // Without TAP verification, eligibility shows actionable Visa TAP reason (not dead-end)
+    let det_unverified = parse_rich_task_detail_with_context(&raw_bounty, Utc::now(), false, false);
+    assert_eq!(det_unverified.summary.verified_by, vec!["tap:identity:verified"]);
+    assert_eq!(det_unverified.summary.submit_requires_payment, Some(false));
+    assert!(!det_unverified.summary.eligibility.eligible);
+    assert!(det_unverified.summary.eligibility.reasons[0].contains("Visa TAP"));
+
+    // With TAP verification active, the exact same bounty is ELIGIBLE
+    let det_verified = parse_rich_task_detail_with_context(&raw_bounty, Utc::now(), false, true);
+    assert!(det_verified.summary.eligibility.eligible);
+
+    // Action graph with $0 OUSD wallet & free submission (submit_requires_payment = Some(false)):
+    // Must surface TM_TAP_VERIFICATION_REQUIRED (NOT TM_TASK_INELIGIBLE or TM_WALLET_INSUFFICIENT_BALANCE!)
+    let g_unverified = ctrl.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            wallet_balance_micro_usd: Some(0),
+            legal_accepted: Some(true),
+            task_id: Some(det_unverified.summary.id.clone()),
+            task_chain_id: Some(4217),
+            task_requires_tap: true,
+            tap_verified: Some(false),
+            submit_requires_payment: Some(false),
+            entry_eligible: Some(false),
+            entry_reasons: det_unverified.summary.eligibility.reasons.clone(),
+            staged_artifact_count: Some(2),
+            staged_ready: Some(true),
+            required_fee_micro_usd: 10_000,
+            ..Default::default()
+        },
+    );
+    assert!(
+        g_unverified.goals["submitWork"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TAP_VERIFICATION_REQUIRED")
+    );
+    assert!(
+        !g_unverified.goals["submitWork"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WALLET_INSUFFICIENT_BALANCE")
+    );
+    assert!(
+        !g_unverified.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_INELIGIBLE")
+    );
+
+    // Once TAP is verified, free submission with $0 OUSD wallet is 100% READY!
+    let g_ready = ctrl.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            wallet_balance_micro_usd: Some(0),
+            legal_accepted: Some(true),
+            task_id: Some(det_verified.summary.id.clone()),
+            task_chain_id: Some(4217),
+            task_requires_tap: true,
+            tap_verified: Some(true),
+            submit_requires_payment: Some(false),
+            entry_eligible: Some(true),
+            staged_artifact_count: Some(2),
+            staged_ready: Some(true),
+            required_fee_micro_usd: 10_000,
+            ..Default::default()
+        },
+    );
+    assert!(g_ready.goals["submitWork"].ready);
+
+    // Multi-artifact bundle: entry.md + valid GIF89a animated GIF stages, approves, and validates!
+    let md_art = ctrl
+        .stage_artifact_bytes_with_options(
+            &det_verified.summary.id,
+            b"# Meme Entry\n\n- Event: Example news\n- Joke: Punchline\n",
+            "entry.md",
+            "text/markdown",
+            "final",
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    let minimal_gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    assert!(is_verified_raster_media_bytes("image/gif", "meme.gif", minimal_gif));
+    let gif_art = ctrl
+        .stage_artifact_bytes_with_options(
+            &det_verified.summary.id,
+            minimal_gif,
+            "meme.gif",
+            "image/gif",
+            "attachment",
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    let op = ctrl
+        .prepare_op(PrepareOpRequest {
+            kind: OpKind::SubmitWork,
+            task_id: Some(det_verified.summary.id.clone()),
+            worker_address: ctrl.config.wallet.wallet_address.clone(),
+            submission_id: None,
+            artifact_id: Some(md_art.artifact_id.clone()),
+            artifact_ids: vec![md_art.artifact_id.clone(), gif_art.artifact_id.clone()],
+            body: json!({}),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 0,
+        })
+        .unwrap();
+    let approved = ctrl.approve_op_with_biometric(op.op_id, None, true).unwrap();
+    assert_eq!(approved.effective_artifact_ids().len(), 2);
+    assert!(approved.approved_artifact_hashes.contains_key(&md_art.artifact_id));
+    assert!(approved.approved_artifact_hashes.contains_key(&gif_art.artifact_id));
+
+    // Verify ownerAction TAP refusal parsing
+    let api_err = TaskmarketApiError::from_response(
+        "/tasks/0x1/submissions/from-keys",
+        403,
+        &HeaderMap::new(),
+        json!({
+            "error": "Visa TAP verification required",
+            "taskmarket": { "reason": "task_requirement_not_met" },
+            "ownerAction": { "code": "tap_owner_verify", "message": "Verify card via Visa TAP" }
+        }),
+    );
+    assert_eq!(api_err.owner_action_code.as_deref(), Some("tap_owner_verify"));
+    let (code, slug, msg) = map_taskmarket_error_to_mcp(TaskmarketError::ApiError(Box::new(api_err)));
+    assert_eq!(code, 403);
+    assert_eq!(slug, "tm_tap_verification_required");
+    assert!(msg.contains("ENROL_TAP_KEY"));
 }

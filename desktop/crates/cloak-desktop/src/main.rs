@@ -744,13 +744,19 @@ impl BundleContext {
         }
     }
 
-    fn propagate_bundled_helper_env(&self) {
+    fn propagate_bundled_helper_env(&self, launch: &ResolvedLaunchIdentity) {
         let set_if_unset = |var: &str, path: &Path| {
             if std::env::var_os(var).is_none() {
                 // SAFETY: called once at process startup before spawning any threads or runtimes.
                 unsafe { std::env::set_var(var, path) };
             }
         };
+        if launch.app.is_dev {
+            set_if_unset(
+                "CLOAK_VISA_CLI_PREFIX",
+                &launch.default_data_dir.join("visa-cli"),
+            );
+        }
         if cfg!(debug_assertions) {
             if let Some(dictate) = self.bundled_helper("cloak-dictate")
                 && verify_sidecar_before_spawn(&dictate).is_ok()
@@ -986,7 +992,7 @@ fn main() {
         &default_data_dir(),
         std::env::consts::OS,
     );
-    bundle.propagate_bundled_helper_env();
+    bundle.propagate_bundled_helper_env(&launch);
 
     let args: Vec<String> = std::env::args().collect();
     if let Some(probe_target) = flag_value(&args, "--bundle-probe-json") {

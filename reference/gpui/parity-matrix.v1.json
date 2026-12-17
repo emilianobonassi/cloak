@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "2c373ac91cb3ad118e533d48f9ccc5bac8ad7f9b",
-  "totalOutcomes": 1129,
+  "lastCollectedCommit": "1feb8d1c3116f8cdbd65c15e1dbb3dbb474ade04",
+  "totalOutcomes": 1132,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -581,6 +581,29 @@
       "source": "manifest",
       "line": 283,
       "origin": "seed-0.11.4",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "capability.visa_local_workspace",
+      "category": "capability",
+      "source": "manifest",
+      "line": 1,
+      "origin": "live-1feb8d1c3",
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
@@ -15642,6 +15665,29 @@
       "notes": []
     },
     {
+      "id": "ffi.namespace.visa",
+      "category": "ffi.namespace",
+      "source": "ffi",
+      "line": 582,
+      "origin": "live-1feb8d1c3",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
       "id": "ffi.namespace.yukon",
       "category": "ffi.namespace",
       "source": "ffi",
@@ -21911,6 +21957,29 @@
             "commit": "5fed689fa62a29f760819cd3d8c1a36424a72b22",
             "timestamp": "2026-12-17T11:40:11Z"
           }
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "mcp.domain.visa",
+      "category": "mcp",
+      "source": "mcp",
+      "line": 1,
+      "origin": "live-1feb8d1c3",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
         }
       },
       "notes": []

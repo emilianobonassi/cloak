@@ -177,7 +177,7 @@ fn wheel_contracts_match_matrix_six_sectors() {
 #[test]
 fn mcp_domain_contracts_match_matrix_and_authz_policy() {
     let expected = matrix_ids_for_category("mcp");
-    assert_eq!(expected.len(), 17);
+    assert_eq!(expected.len(), 18);
 
     let raw = fs::read_to_string(repo_root().join("reference/mcp-authz-matrix.v1.json"))
         .expect("read mcp-authz-matrix.v1.json");
@@ -218,7 +218,7 @@ fn mcp_domain_contracts_match_matrix_and_authz_policy() {
 #[test]
 fn capability_manifest_contracts_match_matrix_and_runtime_gates() {
     let expected = matrix_ids_for_category("capability");
-    assert_eq!(expected.len(), 11);
+    assert_eq!(expected.len(), 12);
 
     let raw = fs::read_to_string(repo_root().join("reference/capability-manifest.v1.json"))
         .expect("read capability-manifest.v1.json");

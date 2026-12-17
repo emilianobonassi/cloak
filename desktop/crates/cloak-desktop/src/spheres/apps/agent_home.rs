@@ -116,6 +116,10 @@ fn cross_domain_destination(item: &PendingProposalItem) -> Option<CloakDestinati
             sub: WorkSubRoute::Pearl,
             item_id: target,
         }),
+        ("localWork", "visa", _) | (_, _, "visa") => Some(CloakDestination::Work {
+            sub: WorkSubRoute::Visa,
+            item_id: target,
+        }),
         ("privateFunds", "zama", _) | (_, _, "zama") => Some(CloakDestination::PrivateFunds {
             sub: PrivateFundsSubRoute::Zama,
         }),

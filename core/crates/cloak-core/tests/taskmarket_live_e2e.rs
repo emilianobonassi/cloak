@@ -469,6 +469,99 @@ async fn live_public_api_contract_verification_when_enabled() {
     .unwrap()
     .unwrap();
     assert!(tempo_res["tasks"].is_array());
+
+    // 6. Live Tempo $100 OUSD TAP-verified meme bounty (cross-chain paste + Public Gallery + >2MB GIF preview)
+    const LIVE_MEME_BOUNTY_ID: &str =
+        "0x690d2514175b0a30d765cfbc602afa1bf6c9e93dd989d33224d93af0d072f043";
+    ctrl.update_config(TaskmarketConfigPatch {
+        chain_id: Some(8453),
+        ..Default::default()
+    })
+    .unwrap();
+    let link_res = dispatch_taskmarket_action(
+        &mut ctrl,
+        tmp.path(),
+        "get_task_link",
+        json!({ "link": format!("https://taskmarket.dev/tasks/{LIVE_MEME_BOUNTY_ID}") }),
+        &ctx,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(link_res["id"].as_str(), Some(LIVE_MEME_BOUNTY_ID));
+    assert_eq!(link_res["chainId"].as_u64(), Some(4217));
+    assert_eq!(link_res["submissionVisibility"].as_str(), Some("public"));
+    assert_eq!(link_res["submitRequiresPayment"].as_bool(), Some(false));
+    let verified_by: Vec<&str> = link_res["verifiedBy"]
+        .as_array()
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        verified_by.iter().any(|v| v.starts_with("tap:")),
+        "expected tap: verifier requirement on live meme bounty, got {verified_by:?}"
+    );
+
+    ctrl.update_config(TaskmarketConfigPatch {
+        chain_id: Some(4217),
+        ..Default::default()
+    })
+    .unwrap();
+    let subs_res = dispatch_taskmarket_action(
+        &mut ctrl,
+        tmp.path(),
+        "list_submissions",
+        json!({ "taskId": LIVE_MEME_BOUNTY_ID }),
+        &ctx,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let subs = subs_res["submissions"].as_array().expect("submissions array");
+    assert!(
+        !subs.is_empty(),
+        "expected live public entries on meme bounty {LIVE_MEME_BOUNTY_ID}"
+    );
+    let gif_target = subs.iter().find_map(|s| {
+        let sid = s["submissionId"].as_str()?;
+        let art = s["artifacts"].as_array()?.iter().find(|a| {
+            a["mimeType"].as_str() == Some("image/gif")
+                || a["fileName"].as_str().is_some_and(|n| n.ends_with(".gif"))
+        })?;
+        let aid = art["id"].as_str()?;
+        Some((
+            sid.to_string(),
+            aid.to_string(),
+            art["fileName"].as_str().unwrap_or("meme.gif").to_string(),
+            art["sha256Hash"].as_str().map(str::to_string),
+        ))
+    });
+    if let Some((sid, aid, fname, sha)) = gif_target {
+        let preview = dispatch_taskmarket_action(
+            &mut ctrl,
+            tmp.path(),
+            "fetch_artifact_preview",
+            json!({
+                "taskId": LIVE_MEME_BOUNTY_ID,
+                "submissionId": sid,
+                "artifactId": aid,
+                "fileName": fname,
+                "mimeType": "image/gif",
+                "expectedSha256": sha,
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(preview["renderKind"].as_str(), Some("image"));
+        assert_eq!(preview["truncated"].as_bool(), Some(false));
+        assert!(
+            preview["imageDataUrl"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("data:image/gif;base64,")),
+            "expected valid un-truncated GIF data URL for live meme entry"
+        );
+    }
 }
 
 #[tokio::test]

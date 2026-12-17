@@ -531,8 +531,10 @@ impl WorkWorkbenchView {
                     ReadinessActionKind::ReconcileAll => this.batch_reconcile_active_tab(cx),
                     ReadinessActionKind::ClearCollision => {
                         if !this.session.read(cx).locked {
-                            this.visa_active_tempo_tasks.clear();
-                            this.succeed("Cleared Tempo (4217) collision lock.", cx);
+                            this.fail(
+                                "Reconcile active Tempo (4217) Visa submissions before clearing this guard.",
+                                cx,
+                            );
                         }
                     }
                     ReadinessActionKind::ReviewProposal => {

@@ -1643,13 +1643,13 @@ fn preview_one_row(tab: WorkTabId) -> WorkItemRow {
         WorkTabId::Visa => (
             "tm-tempo-4217-01",
             "Summarize changelog (0.000000 OUSD stake)",
-            "visa:tempo:4217:tm-tempo-4217-01",
+            "visa:taskmarket:submit:tm-tempo-4217-01",
             "0 OUSD Stake",
             Some(4_250_000),
             Some("4.25 OUSD"),
             Some(4217),
             0,
-            Some("visa.submit_free_bounty.v3"),
+            Some("visa.submit_free"),
         ),
         WorkTabId::Arkhai => (
             "ark-deal-01",
