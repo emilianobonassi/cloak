@@ -295,6 +295,8 @@ pub fn btn(
 ) -> Button {
     let b = Button::new(id)
         .xsmall()
+        .max_w_full()
+        .min_w_0()
         .label(label)
         .disabled(disabled)
         .on_click(on_click);

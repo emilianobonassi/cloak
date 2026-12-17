@@ -409,12 +409,23 @@ impl WorkspaceWindow {
                 if !still_current {
                     return;
                 }
-                let fresh = this.service.benchmark_list_receipts().unwrap_or_default();
-                let store = BenchStore::new(&this.service.data_dir());
-                let stamp = (
-                    file_stamp(&store.receipts_dir()),
-                    file_stamp(&store.submissions_index_path()),
-                );
+                let posture_ok = post_snap.as_ref().is_some_and(|p| {
+                    !p.locked
+                        && p.policy_epoch == start_epoch
+                        && p.service_generation == start_svc_gen
+                        && direct_downloads_allowed(p.security_profile, p.offline_session_enforced)
+                });
+                let fresh_receipts = if posture_ok {
+                    let fresh = this.service.benchmark_list_receipts().unwrap_or_default();
+                    let store = BenchStore::new(&this.service.data_dir());
+                    let stamp = (
+                        file_stamp(&store.receipts_dir()),
+                        file_stamp(&store.submissions_index_path()),
+                    );
+                    Some((fresh, stamp))
+                } else {
+                    None
+                };
                 let _ = weak_ent.update(cx, |s, cx| {
                     if s.bench_submit_gen != next_gen {
                         return;
@@ -422,25 +433,16 @@ impl WorkspaceWindow {
                     if let Some(mut h) = s.active_bench_submit.take() {
                         h.mark_finished();
                     }
-                    s.bench_receipts = fresh;
-                    s.bench_store_stamp = Some(stamp);
-                    s.bench_receipts_loaded = true;
-                    let posture_ok = post_snap.as_ref().is_some_and(|p| {
-                        !p.locked
-                            && p.policy_epoch == start_epoch
-                            && p.service_generation == start_svc_gen
-                            && direct_downloads_allowed(
-                                p.security_profile,
-                                p.offline_session_enforced,
-                            )
-                    });
-                    if !posture_ok {
+                    let Some((fresh, stamp)) = fresh_receipts else {
                         s.status_notice = Some(
                             "Submission outcome discarded after privacy or lock change.".into(),
                         );
                         cx.notify();
                         return;
-                    }
+                    };
+                    s.bench_receipts = fresh;
+                    s.bench_store_stamp = Some(stamp);
+                    s.bench_receipts_loaded = true;
                     s.status_notice = Some(match result {
                         Ok(Ok(sub)) => {
                             let safe_link = if is_safe_https_permalink(&sub.permalink) {

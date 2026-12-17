@@ -153,6 +153,7 @@ impl WorkspaceWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.ensure_local_session_policy_observer(cx);
         self.sync_private_inbox_from_disk(false, cx);
         let sess = self.session.read(cx).clone();
         let host_store = self.host_readonly.read(cx).clone();

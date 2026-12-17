@@ -153,6 +153,7 @@ pub(crate) struct YukonPanelView {
     via_tor: bool,
     rate_limited_until: Option<DateTime<Utc>>,
     fetch_gen: u64,
+    browse_gen: u64,
     active_fetch: Option<ActiveYukonFetch>,
     busy_label: Option<String>,
     notice: Option<String>,
@@ -251,6 +252,7 @@ impl YukonPanelView {
             via_tor: false,
             rate_limited_until: None,
             fetch_gen: 1,
+            browse_gen: 1,
             active_fetch: None,
             busy_label: None,
             notice: None,
@@ -2016,6 +2018,18 @@ impl YukonPanelView {
                                     {
                                         return;
                                     }
+                                    let Some(svc_gen) = this
+                                        .service
+                                        .snapshot()
+                                        .ok()
+                                        .filter(|s| !s.locked)
+                                        .map(|s| s.service_generation)
+                                    else {
+                                        return;
+                                    };
+                                    this.browse_gen = this.browse_gen.saturating_add(1);
+                                    let browse_gen = this.browse_gen;
+                                    let track_id = this.selected_track_id;
                                     let inp_c = dir_inp.clone();
                                     let win_handle = window.window_handle();
                                     let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -2040,8 +2054,14 @@ impl YukonPanelView {
                                                         .update(cx, |w, cx| {
                                                             w.is_any_break_ui_active(cx)
                                                         })
-                                                        .unwrap_or(false);
-                                                    !v.session.read(cx).locked
+                                                        .unwrap_or(true);
+                                                    v.is_visible
+                                                        && v.service.snapshot().is_ok_and(|s| {
+                                                            !s.locked
+                                                                && s.service_generation == svc_gen
+                                                        })
+                                                        && v.selected_track_id == track_id
+                                                        && v.browse_gen == browse_gen
                                                         && v.break_ui_mode(cx)
                                                             == BreakUiMode::Normal
                                                         && !ws_break

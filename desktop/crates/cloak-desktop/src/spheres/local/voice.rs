@@ -1662,7 +1662,6 @@ impl WorkspaceWindow {
                     )
                     .child(
                         row_wrap()
-                            .flex_shrink_0()
                             .child(btn(
                                 "voice-note-detail-summarize",
                                 pick(is_sum, "Summarizing...", "Summarize (127.0.0.1)"),

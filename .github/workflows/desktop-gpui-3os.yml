@@ -12,6 +12,8 @@ on:
       - "web-tools/**"
       - "wallet/clear-sign-core/**"
       - "app/AppIcon.icns"
+      - "scripts/gpui/**"
+      - "reference/**"
       - ".github/workflows/desktop-gpui-3os.yml"
   workflow_dispatch:
 
@@ -69,8 +71,27 @@ jobs:
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot --all-targets -- -D warnings
 
-      - name: Run GPUI desktop workspace tests
-        run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
+      - name: Run GPUI desktop workspace tests & record macOS parity evidence
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          EV_DIR="$RUNNER_TEMP/parity-macos"
+          mkdir -p "$EV_DIR"
+          python3 scripts/gpui/check_offline_docs.py --all-platforms \
+            --emit-evidence "$EV_DIR/evidence.jsonl" --platform macos --commit "${{ github.sha }}" \
+            2>&1 | tee "$EV_DIR/test.log"
+          CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
+            cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
+            2>&1 | tee -a "$EV_DIR/test.log"
+          python3 scripts/gpui/record_parity_evidence.py --platform macos \
+            --evidence "$EV_DIR/evidence.jsonl" --log "$EV_DIR/test.log" --commit "${{ github.sha }}" --dry-run
+
+      - name: Upload macOS parity evidence artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gpui-parity-evidence-macos
+          path: ${{ runner.temp }}/parity-macos
+          retention-days: 14
 
       - name: Verify macOS dev bundle structure, cloak-handoff, web-tools syntax check & ad-hoc signing
         env:
@@ -116,10 +137,29 @@ jobs:
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot --all-targets -- -D warnings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Run GPUI desktop workspace tests
+      - name: Run GPUI desktop workspace tests & record Windows parity evidence
+        env:
+          CARGO_TERM_COLOR: never
         run: |
-          cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
+          $ErrorActionPreference = "Continue"
+          $evDir = Join-Path $env:RUNNER_TEMP "parity-windows"
+          New-Item -ItemType Directory -Force -Path $evDir | Out-Null
+          $ev = Join-Path $evDir "evidence.jsonl"
+          $log = Join-Path $evDir "test.log"
+          python scripts/gpui/check_offline_docs.py --all-platforms --emit-evidence $ev --platform windows --commit "${{ github.sha }}" 2>&1 | Tee-Object -FilePath $log -Encoding utf8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CLOAK_PARITY_EVIDENCE_OUT = $ev
+          cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never 2>&1 | Tee-Object -FilePath $log -Append -Encoding utf8
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/gpui/record_parity_evidence.py --platform windows --evidence $ev --log $log --commit "${{ github.sha }}" --dry-run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Upload Windows parity evidence artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gpui-parity-evidence-windows
+          path: ${{ runner.temp }}/parity-windows
+          retention-days: 14
 
       - name: Build cloak-desktop.exe & cloak-handoff.exe and validate Windows packaging
         run: |
@@ -189,8 +229,27 @@ jobs:
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot --all-targets -- -D warnings
 
-      - name: Run GPUI desktop workspace tests
-        run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
+      - name: Run GPUI desktop workspace tests & record Linux parity evidence
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          EV_DIR="$RUNNER_TEMP/parity-linux"
+          mkdir -p "$EV_DIR"
+          python3 scripts/gpui/check_offline_docs.py --all-platforms \
+            --emit-evidence "$EV_DIR/evidence.jsonl" --platform linux --commit "${{ github.sha }}" \
+            2>&1 | tee "$EV_DIR/test.log"
+          CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
+            cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
+            2>&1 | tee -a "$EV_DIR/test.log"
+          python3 scripts/gpui/record_parity_evidence.py --platform linux \
+            --evidence "$EV_DIR/evidence.jsonl" --log "$EV_DIR/test.log" --commit "${{ github.sha }}" --dry-run
+
+      - name: Upload Linux parity evidence artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gpui-parity-evidence-linux
+          path: ${{ runner.temp }}/parity-linux
+          retention-days: 14
 
       - name: Build cloak-desktop & cloak-handoff and validate Linux packaging templates
         run: |

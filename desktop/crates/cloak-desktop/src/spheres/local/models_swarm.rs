@@ -1269,11 +1269,13 @@ impl WorkspaceWindow {
                     live.offline_session_enforced,
                 );
                 let prev_gen = s.engines.last_service_generation;
-                if live.locked {
+                let gen_changed = prev_gen != 0 && prev_gen != live.service_generation;
+                if live.locked && (!s.last_locked || gen_changed) {
                     s.on_session_locked();
-                } else if prev_gen != 0 && prev_gen != live.service_generation {
+                } else if !live.locked && gen_changed {
                     s.engines.cancel_all(true);
                 }
+                s.last_locked = live.locked;
                 s.engines.last_service_generation = live.service_generation;
                 cx.notify();
                 aborted
@@ -1312,6 +1314,9 @@ impl WorkspaceWindow {
                 .flatten();
             let swarm_effect = if let Some(swarm_ent) = existing_swarm.as_ref() {
                 swarm_ent.update(cx, |sw, cx| {
+                    if live.locked {
+                        sw.cancel_window_tasks();
+                    }
                     let effect = sw.enforce_policy_teardown(
                         live.policy_epoch,
                         live.security_profile,
@@ -2013,7 +2018,8 @@ impl WorkspaceWindow {
     }
 
     fn is_swarm_visible(&self, cx: &App) -> bool {
-        self.active_sphere == CloakSphere::Local
+        !self.session.read(cx).locked
+            && self.active_sphere == CloakSphere::Local
             && cx.has_global::<crate::spheres::local::state::LocalWorkspaceGlobal>()
             && cx
                 .global::<crate::spheres::local::state::LocalWorkspaceGlobal>()
@@ -2365,7 +2371,16 @@ impl WorkspaceWindow {
                         }
                     })
                     .unwrap_or(false);
-                if let Some(repo) = newly_completed_repo {
+                let unlocked = weak_self
+                    .update(cx, |this, cx| {
+                        let ok = this.service.snapshot().is_ok_and(|s| !s.locked);
+                        if ok {
+                            cx.notify();
+                        }
+                        ok
+                    })
+                    .unwrap_or(false);
+                if unlocked && let Some(repo) = newly_completed_repo {
                     set_weak_ui_notice(
                         &weak_ui,
                         format!(
@@ -2374,8 +2389,7 @@ impl WorkspaceWindow {
                         cx,
                     );
                 }
-                let alive = weak_self.update(cx, |_, cx| cx.notify()).is_ok();
-                if !alive || !keep_polling {
+                if !unlocked || !keep_polling {
                     let _ = weak_sw.update(cx, |s, _| {
                         if s.is_gen(SwarmGen::Poll, captured_poll_gen) {
                             s.poll_active = false;
@@ -2798,14 +2812,22 @@ impl WorkspaceWindow {
             if let Some(adopted) = adopted_ok {
                 let mid = adopted.model_id.clone();
                 let mut route_lock_prompt: Option<String> = None;
+                let mut applied = false;
                 let _ = weak_self.update(cx, |this, cx| {
+                    if this.service.snapshot().map_or(true, |s| s.locked) {
+                        return;
+                    }
                     let ws_snap = this.service.model_share_use_adopted_in_chat(&adopted);
                     route_lock_prompt = ws_snap
                         .active_thread
                         .as_deref()
                         .and_then(|t| t.route_change_prompt.clone());
+                    applied = true;
                     cx.notify();
                 });
+                if !applied {
+                    return;
+                }
                 let msg = if let Some(prompt) = route_lock_prompt {
                     format!(
                         "Adopted {} ({} · {}) for Local Chat & Local Models. {prompt}",
@@ -3029,6 +3051,14 @@ fn apply_swarm_task_outcome(
     done: impl FnOnce(&mut SwarmUiState) -> (Option<String>, bool),
     cx: &mut AsyncApp,
 ) {
+    let unlocked = weak_self
+        .update(cx, |this, _| {
+            this.service.snapshot().is_ok_and(|s| !s.locked)
+        })
+        .unwrap_or(false);
+    if !unlocked {
+        return;
+    }
     let mut outcome = None;
     let _ = weak_sw.update(cx, |s, cx| {
         if s.is_gen(fence.0, fence.1) {
@@ -3168,6 +3198,7 @@ fn render_models_return_bar(
     h_flex()
         .w_full()
         .min_w_0()
+        .flex_wrap()
         .gap_2()
         .items_center()
         .justify_between()
@@ -3177,22 +3208,25 @@ fn render_models_return_bar(
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(cx.theme().border)
-        .child(quiet_value(
+        .child(div().flex_1().min_w_0().child(quiet_value(
             format!("Opened from {ret_label} · Return route: {ret_url}"),
             cx,
-        ))
-        .child(act_btn(
-            "local-models-return-btn",
-            format!("← Return to {ret_label}"),
-            Btn::Primary,
-            cx.listener(move |this, _, window, cx| {
-                local_ui_entity(&this.window_id, cx).update(cx, |st, cx| {
-                    st.return_deep_link = None;
-                    cx.notify();
-                });
-                let _ = this.apply_deep_link(ret_url, window, cx);
-            }),
-        ))
+        )))
+        .child(
+            act_btn(
+                "local-models-return-btn",
+                format!("← Return to {ret_label}"),
+                Btn::Primary,
+                cx.listener(move |this, _, window, cx| {
+                    local_ui_entity(&this.window_id, cx).update(cx, |st, cx| {
+                        st.return_deep_link = None;
+                        cx.notify();
+                    });
+                    let _ = this.apply_deep_link(ret_url, window, cx);
+                }),
+            )
+            .flex_shrink_0(),
+        )
 }
 
 struct RecommendedModelCtx<'a> {
@@ -3393,6 +3427,9 @@ fn render_swarm_reports_and_transfers(
                         "Use in Chat",
                         Btn::Primary,
                         cx.listener(move |this, _, window, cx| {
+                            if this.service.snapshot().map_or(true, |s| s.locked) {
+                                return;
+                            }
                             let _ = this.service.model_share_use_adopted_in_chat(&adopted_open);
                             this.select_sphere(CloakSphere::Chat, window, cx);
                         }),
@@ -4557,18 +4594,28 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
+        let Some(svc_gen) = self
+            .service
+            .snapshot()
+            .ok()
+            .filter(|s| !s.locked)
+            .map(|s| s.service_generation)
+        else {
+            return;
+        };
         let prompt_title = pick(
             is_mlx,
             "Choose an Apple Silicon MLX Snapshot Folder",
             "Choose a Local GGUF Model File",
         );
-        let path_input = local_ui_entity(&self.window_id, cx)
-            .read(cx)
-            .studio_local_path_input
-            .clone();
+        let ui_ent = local_ui_entity(&self.window_id, cx);
+        let (path_input, inspect_gen) = ui_ent.update(cx, |st, _| {
+            st.studio_inspect_gen = st.studio_inspect_gen.saturating_add(1);
+            (st.studio_local_path_input.clone(), st.studio_inspect_gen)
+        });
         let win_handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !is_mlx,
@@ -4583,12 +4630,26 @@ impl WorkspaceWindow {
             };
             let display_path = path.to_string_lossy().into_owned();
             let _ = win_handle.update(cx, |_, window, cx| {
+                let allowed = weak
+                    .update(cx, |this, cx| {
+                        let st = local_ui_entity(&this.window_id, cx).read(cx);
+                        this.service
+                            .snapshot()
+                            .is_ok_and(|s| !s.locked && s.service_generation == svc_gen)
+                            && st.studio_inspect_gen == inspect_gen
+                            && st.studio_format_mlx == is_mlx
+                            && !this.is_any_break_ui_active(cx)
+                    })
+                    .unwrap_or(false);
+                if !allowed {
+                    return;
+                }
                 if let Some(inp) = path_input.as_ref() {
                     inp.update(cx, |st, cx| st.set_value(display_path, window, cx));
                 }
-            });
-            let _ = weak.update(cx, |this, cx| {
-                this.trigger_studio_inspect_local_path(path, is_mlx, cx);
+                let _ = weak.update(cx, |this, cx| {
+                    this.trigger_studio_inspect_local_path(path, is_mlx, cx);
+                });
             });
         })
         .detach();

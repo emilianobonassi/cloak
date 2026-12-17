@@ -1795,7 +1795,7 @@ impl WorkspaceWindow {
         success_notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.door_action_gen != my_gen {
+        if self.door_action_gen != my_gen || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
         }
         Self::notify_settings_posture_change(

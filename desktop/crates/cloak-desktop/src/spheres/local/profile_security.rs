@@ -1282,8 +1282,27 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let weak_ent = ent.downgrade();
+        let Some(expected_svc_gen) = self
+            .service
+            .snapshot()
+            .ok()
+            .filter(|s| !s.locked)
+            .map(|s| s.service_generation)
+        else {
+            return;
+        };
         cx.spawn(async move |weak_self, cx| {
             let result = cx.background_executor().spawn(async move { work() }).await;
+            let allowed = weak_self
+                .update(cx, |this, _| {
+                    this.service
+                        .snapshot()
+                        .is_ok_and(|s| !s.locked && s.service_generation == expected_svc_gen)
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return;
+            }
             let _ = weak_ent.update(cx, |s, cx| {
                 apply(s, result);
                 cx.notify();
@@ -1299,6 +1318,9 @@ impl WorkspaceWindow {
         kind_override: Option<LegacyStoreKind>,
         cx: &mut Context<Self>,
     ) {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         let dir_override =
             (!path_override.trim().is_empty()).then(|| PathBuf::from(path_override.trim()));
         if let Some(ref explicit) = dir_override
@@ -1463,7 +1485,7 @@ impl WorkspaceWindow {
                             "legacy-chat-import-run-btn",
                             pick(import_running, "Importing…", "Import Legacy Chats"),
                             Btn::Primary,
-                            import_running,
+                            import_running || self.session.read(cx).locked,
                         ),
                         cx.listener(move |this, _, _, cx| {
                             let path_val = path_for_btn
@@ -2053,8 +2075,9 @@ fn render_offline_pack_group(
                     }),
                 )
             };
-            let controls = h_flex()
-                .flex_shrink_0()
+            let controls = row_wrap()
+                .max_w_full()
+                .min_w_0()
                 .gap_1()
                 .when(has_tiers, |el| {
                     el.children([1u8, 2, 3, 4].into_iter().map(|lvl| {

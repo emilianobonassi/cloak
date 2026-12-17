@@ -2248,18 +2248,21 @@ impl WorkspaceWindow {
                         cx.notify();
                     });
                     if let Some(task) = task {
-                        static TEST_NOTIF_SEQ: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        let seq = TEST_NOTIF_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                            + 1;
+                        let mut seq = 0u64;
                         this.update_settings_ui(cx, |s| {
+                            s.d.test_notif_seq = s.d.test_notif_seq.saturating_add(1);
+                            seq = s.d.test_notif_seq;
                             s.d.last_notification_test =
                                 Some("Sending redacted test notification to OS…".into());
                         });
                         cx.spawn(async move |weak, cx| {
                             let res = task.await;
                             let _ = weak.update(cx, |this, cx| {
-                                if TEST_NOTIF_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                                let cur_seq =
+                                    SettingsGlobal::test_notif_seq(&this.window_id, cx);
+                                if cur_seq != Some(seq)
+                                    || !this.service.snapshot().is_ok_and(|s| !s.locked)
+                                {
                                     return;
                                 }
                                 let msg = match res {

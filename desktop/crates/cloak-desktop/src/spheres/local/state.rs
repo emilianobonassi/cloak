@@ -308,6 +308,7 @@ pub(crate) struct LocalUiState {
     pub last_synced_sub_tab: LocalSubTab,
     pub last_synced_deep_link: Option<String>,
     pub last_policy_epoch: u64,
+    pub last_locked: bool,
     pub last_online_allowed: bool,
 
     // Dev-only /break-ui controls
@@ -532,6 +533,7 @@ impl Default for LocalUiState {
             last_synced_sub_tab: LocalSubTab::AiProfile,
             last_synced_deep_link: None,
             last_policy_epoch: 0,
+            last_locked: false,
             last_online_allowed: false,
             narrow_320_preview: false,
             show_agent_details: false,
@@ -782,6 +784,19 @@ impl LocalUiState {
 
     pub fn on_session_locked(&mut self) {
         self.cancel_online_jobs();
+        if let Some(mut bench) = self.active_benchmark.take() {
+            bench.request_cancel();
+        }
+        self.benchmark_gen = self.benchmark_gen.saturating_add(1);
+        self.bench_running = false;
+        self.bench_progress = None;
+        self.legacy_import_gen = self.legacy_import_gen.saturating_add(1);
+        self.legacy_import_running = false;
+        self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
+        self.kv_cache_busy = false;
+        self.pqc_audit_gen = self.pqc_audit_gen.saturating_add(1);
+        self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
+        self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
         self.website_open_gen = self.website_open_gen.saturating_add(1);
         self.website_search_gen = self.website_search_gen.saturating_add(1);
         self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
@@ -835,6 +850,9 @@ impl LocalUiState {
         self.invalidate_recipes_scoped_state();
         self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
         self.kv_cache_busy = false;
+        self.pqc_audit_gen = self.pqc_audit_gen.saturating_add(1);
+        self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
+        self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
         self.studio_import_gen = self.studio_import_gen.saturating_add(1);
         self.studio_importing = false;
         self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);

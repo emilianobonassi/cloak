@@ -980,7 +980,7 @@ impl WorkspaceWindow {
                 pf_row(
                     sp.title,
                     rt_sub,
-                    h_flex()
+                    row_wrap()
                         .gap_1p5()
                         .items_center()
                         .child(status_pill(tag, rt_tone, cx))

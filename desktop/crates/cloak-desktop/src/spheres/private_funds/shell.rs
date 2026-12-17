@@ -820,7 +820,9 @@ impl WorkspaceWindow {
                                 let row = &list_rows[idx];
                                 let (pay, weak) = (row.action_payload.clone(), weak_self.clone());
                                 let right = h_flex()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .justify_end()
                                     .gap_1p5()
                                     .items_center()
                                     .child(

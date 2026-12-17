@@ -394,6 +394,9 @@ impl WorkspaceWindow {
                         row.child(
                             h_flex()
                                 .id("cloud-tab-strip")
+                                .max_w_full()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_1()
                                 .p(px(2.))
@@ -527,6 +530,8 @@ impl WorkspaceWindow {
             .id("cloud-providers-menu")
             .w_full()
             .min_w_0()
+            .max_h(px(360.))
+            .overflow_y_scroll()
             .p_3()
             .gap_3()
             .rounded(px(10.))

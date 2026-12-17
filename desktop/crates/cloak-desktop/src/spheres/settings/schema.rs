@@ -859,6 +859,7 @@ pub struct SettingsTransient {
     pub recording_shortcut_id: Option<String>,
     pub shortcut_error: Option<String>,
     pub last_notification_test: Option<String>,
+    pub test_notif_seq: u64,
     pub verified_bundle: Option<VerifiedBundleSummary>,
     pub door_port_error: Option<String>,
     pub spend_error: Option<String>,
@@ -2198,6 +2199,12 @@ impl SettingsGlobal {
         });
     }
 
+    pub fn test_notif_seq(window_id: &str, cx: &App) -> Option<u64> {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .map(|u| u.d.test_notif_seq)
+    }
+
     pub fn on_hard_lock(cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
@@ -2210,9 +2217,11 @@ impl SettingsGlobal {
                     ui.d.pending_external_browser = None;
                     ui.d.recording_shortcut_id = None;
                     ui.d.restore_confirm_open = false;
+                    ui.d.test_notif_seq = ui.d.test_notif_seq.saturating_add(1);
                 }
             });
         }
+        super::tabs_system::invalidate_all_kv_toggle_state(cx);
         crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
     }
 }

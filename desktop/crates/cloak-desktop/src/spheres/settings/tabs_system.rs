@@ -105,10 +105,25 @@ impl SettingsKvToggleGlobal {
             });
         }
     }
+
+    fn invalidate_all(cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|g, _| {
+                for gen_v in g.gen_by_window.values_mut() {
+                    *gen_v = gen_v.saturating_add(1);
+                }
+                g.pending_by_window.clear();
+            });
+        }
+    }
 }
 
 pub(super) fn evict_kv_toggle_state(window_id: &str, cx: &mut App) {
     SettingsKvToggleGlobal::evict_window(window_id, cx);
+}
+
+pub(super) fn invalidate_all_kv_toggle_state(cx: &mut App) {
+    SettingsKvToggleGlobal::invalidate_all(cx);
 }
 
 fn sync_local_kv_snapshot(window_id: &str, snap: KvCacheRuntimeSnapshot, cx: &mut App) {
@@ -315,7 +330,9 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.kv_cache_set_sealed_persist(persist) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if !SettingsKvToggleGlobal::clear_pending_if_current(&win_id, my_gen, cx) {
+                if !SettingsKvToggleGlobal::clear_pending_if_current(&win_id, my_gen, cx)
+                    || !this.service.snapshot().is_ok_and(|s| !s.locked)
+                {
                     return;
                 }
                 match res {
@@ -662,6 +679,9 @@ impl WorkspaceWindow {
                     BtnStyle::Danger,
                     false,
                     |this, window, cx| {
+                        if !this.service.snapshot().is_ok_and(|s| !s.locked) {
+                            return;
+                        }
                         if this.is_any_break_ui_active(cx) {
                             this.sync_settings_door_banner(
                                 "BreakUI preview active — defaults reset skipped.".into(),

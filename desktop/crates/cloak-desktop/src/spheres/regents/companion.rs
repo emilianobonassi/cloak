@@ -793,10 +793,11 @@ impl RegentsWorkbenchView {
                 .w_full()
                 .children(self.siwa_agents.iter().map(|a| {
                     let aid = a.agent_id.clone();
+                    let short = end_truncate(&a.name, 32);
                     let lbl = if a.paired {
-                        format!("{} · Paired", a.name)
+                        format!("{short} · Paired")
                     } else {
-                        a.name.clone()
+                        short
                     };
                     v_choice(
                         format!("siwa-select-{}", a.agent_id),

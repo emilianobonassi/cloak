@@ -664,10 +664,17 @@ impl RegentsWorkbenchView {
                                 let active = sel_id.as_deref() == Some(item.id.as_str());
                                 let (iid, iid_btn) = (item.id.clone(), item.id.clone());
                                 let right = v_flex()
+                                    .max_w(px(160.))
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .items_end()
                                     .gap_1()
                                     .child(quiet_value(
-                                        format!("{} · {}", item.kind, item.updated_label),
+                                        format!(
+                                            "{} · {}",
+                                            end_truncate(&item.kind, 18),
+                                            item.updated_label
+                                        ),
                                         cx,
                                     ))
                                     .child(act_btn(

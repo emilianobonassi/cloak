@@ -1623,7 +1623,7 @@ impl WorkspaceWindow {
             Some(inp) => col()
                 .gap_2()
                 .child(input_strip(
-                    div().flex_1().min_w(px(240.)).child(
+                    div().flex_1().min_w(px(240.)).max_w_full().child(
                         Input::new(&inp.seed_import)
                             .id("pf-seed-import-input")
                             .mask_toggle(),
@@ -1633,7 +1633,7 @@ impl WorkspaceWindow {
                     wrap_bar()
                         .flex_1()
                         .child(
-                            div().flex_1().min_w(px(160.)).child(
+                            div().flex_1().min_w(px(160.)).max_w_full().child(
                                 Input::new(&inp.vault_passphrase)
                                     .id("pf-vault-passphrase-input")
                                     .mask_toggle(),
@@ -1643,6 +1643,7 @@ impl WorkspaceWindow {
                             div()
                                 .flex_1()
                                 .min_w(px(180.))
+                                .max_w_full()
                                 .child(Input::new(&inp.vault_path).id("pf-vault-path-input")),
                         ),
                 ))

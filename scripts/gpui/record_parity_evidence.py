@@ -17,12 +17,13 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from check_parity import REQUIRED_PLATFORMS, validate_matrix
 from collect_inventory import MATRIX_PATH, git_head
 
-RUNNING_RE = re.compile(r"^\s*Running\s+(?:unittests\s+)?(?:tests/)?([^\s(]+)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+RUNNING_RE = re.compile(r"^\s*Running\s+(?:unittests\s+)?([^\s(]+)")
 TEST_OK_RE = re.compile(r"^test\s+([^\s]+)\s+\.\.\.\s+ok\b")
 SCRIPT_PASS_RE = re.compile(r"^SCRIPT_PASS:\s*([^\s]+)")
 
@@ -33,10 +34,10 @@ def parse_passing_tests(log_paths: list[Path]) -> set[str]:
     for lp in log_paths:
         target: str | None = None
         for raw in lp.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip("\r")
+            line = ANSI_RE.sub("", raw).strip("\r")
             rm = RUNNING_RE.match(line)
             if rm:
-                stem = Path(rm.group(1)).stem
+                stem = PurePosixPath(rm.group(1).replace("\\", "/")).stem
                 target = None if stem in {"lib", "main"} else stem
                 continue
             tm = TEST_OK_RE.match(line)
