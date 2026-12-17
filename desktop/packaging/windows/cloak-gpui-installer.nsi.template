@@ -11,7 +11,7 @@
   !define CLOAK_CHANNEL "dev"
 !endif
 !ifndef CLOAK_VERSION
-  !define CLOAK_VERSION "1.0.0-gpui-dev"
+  !define CLOAK_VERSION "0.12.0-dev"
 !endif
 !ifndef CLOAK_STAGE_DIR
   !define CLOAK_STAGE_DIR "staging\windows-x64"

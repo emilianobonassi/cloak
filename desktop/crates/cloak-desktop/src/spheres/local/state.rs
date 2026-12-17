@@ -928,7 +928,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         8_192,
     );
     let legacy_import_path_input = input(
-        "Optional legacy 0.11.5 data folder (blank uses default OS Cloak path)",
+        "Optional legacy Cloak (0.11.x) data folder (blank uses default OS Cloak path)",
         4_096,
     );
     let notebook_import_path_input = input(

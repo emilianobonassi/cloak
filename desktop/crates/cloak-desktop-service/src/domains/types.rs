@@ -445,34 +445,20 @@ impl EventSubscriber {
     }
 
     pub(crate) fn push_event(&mut self, event: ServiceEvent) {
-        match event.kind {
-            ServiceEventKind::ProgressCoalesced { .. } => {
-                // High-rate progress coalesces independently and never crowds out durable events.
-                self.coalesced_progress = Some(event);
-            }
-            ServiceEventKind::WorkspaceUpdated {
-                ref thread_id,
-                event_seq,
-            } => {
-                // High-rate chat/agent stream updates coalesce without crowding durable events.
-                // When two different threads coalesce before drain, clear `thread_id` to `None`
-                // so receivers refetch all open thread views while retaining the latest `event_seq`.
-                let merged_thread_id =
-                    match self.coalesced_workspace.as_ref().map(|prev| &prev.kind) {
-                        Some(ServiceEventKind::WorkspaceUpdated {
-                            thread_id: prev_tid,
-                            ..
-                        }) if prev_tid != thread_id => None,
-                        _ => thread_id.clone(),
-                    };
-                self.coalesced_workspace = Some(ServiceEvent {
-                    seq: event.seq,
-                    service_generation: event.service_generation,
-                    kind: ServiceEventKind::WorkspaceUpdated {
-                        thread_id: merged_thread_id,
-                        event_seq,
-                    },
-                });
+        use ServiceEventKind::{ProgressCoalesced, WorkspaceUpdated};
+
+        let mut event = event;
+        match &mut event.kind {
+            ProgressCoalesced { .. } => self.coalesced_progress = Some(event),
+            WorkspaceUpdated { thread_id, .. } => {
+                // Keep the latest sequence, but refresh all views if multiple threads changed.
+                let previous = self.coalesced_workspace.as_ref().map(|ev| &ev.kind);
+                if let Some(WorkspaceUpdated { thread_id: old, .. }) = previous
+                    && old != thread_id
+                {
+                    *thread_id = None;
+                }
+                self.coalesced_workspace = Some(event);
             }
             _ => {
                 if self.queue.len() >= self.capacity {
@@ -482,7 +468,7 @@ impl EventSubscriber {
                 self.queue.push_back(event);
             }
         }
-        let _ = self.wakeup_tx.try_send(());
+        self.rearm_wakeup();
     }
 
     pub fn needs_resync(&self) -> bool {
@@ -504,12 +490,8 @@ impl EventSubscriber {
                 self.last_delivered_seq = self.last_delivered_seq.max(ev.seq);
             }
         }
-        if let Some(prog) = self.coalesced_progress.take() {
-            out.push(prog);
-        }
-        if let Some(ws) = self.coalesced_workspace.take() {
-            out.push(ws);
-        }
+        out.extend(self.coalesced_progress.take());
+        out.extend(self.coalesced_workspace.take());
         DrainOutcome::Events(out)
     }
 
@@ -525,7 +507,7 @@ impl EventSubscriber {
             || self.coalesced_progress.is_some()
             || self.coalesced_workspace.is_some()
         {
-            let _ = self.wakeup_tx.try_send(());
+            self.rearm_wakeup();
         }
     }
 
@@ -537,22 +519,16 @@ impl EventSubscriber {
     /// Legacy single-threaded drain helper kept for existing test compatibility.
     /// Concurrent callers MUST use [`Self::drain_events`] or `DesktopService::drain_subscriber`.
     pub fn drain(&mut self, snapshot_fn: impl FnOnce() -> ServiceSnapshot) -> Vec<ServiceEvent> {
-        match self.drain_events() {
-            DrainOutcome::Events(events) => events,
-            DrainOutcome::ResyncNeeded { .. } => {
-                let snap = snapshot_fn();
-                let seq = snap.cursor_seq;
-                let sgen = snap.service_generation;
-                self.apply_snapshot_resync(seq);
-                vec![ServiceEvent {
-                    seq,
-                    service_generation: sgen,
-                    kind: ServiceEventKind::SnapshotResync {
-                        snapshot: Box::new(snap),
-                    },
-                }]
-            }
+        if let DrainOutcome::Events(events) = self.drain_events() {
+            return events;
         }
+        let snapshot = Box::new(snapshot_fn());
+        self.apply_snapshot_resync(snapshot.cursor_seq);
+        vec![ServiceEvent {
+            seq: snapshot.cursor_seq,
+            service_generation: snapshot.service_generation,
+            kind: ServiceEventKind::SnapshotResync { snapshot },
+        }]
     }
 }
 

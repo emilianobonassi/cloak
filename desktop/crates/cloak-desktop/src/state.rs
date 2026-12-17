@@ -14,8 +14,8 @@ use cloak_ui_kit::BreakUiMode;
 use gpui_kit::{App, Context};
 use std::collections::BTreeSet;
 use wallet_clear_sign_core::{
-    DecimalParseError, DisplayLocale, InboxProposalRef, OwnerReviewProjection, Position, U256,
-    parse_checked_decimal,
+    DecimalParseError, DisplayLocale, InboxProposalRef, OwnerReviewProjection, Position,
+    ReviewSemantics, U256, parse_checked_decimal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,14 +70,11 @@ impl CloakSphere {
 
     pub const fn full_title(self) -> &'static str {
         match self {
-            Self::Chat => "Chat",
-            Self::Local => "Local",
             Self::Cloud => "Cloud & Credits",
             Self::Apps => "Connected Apps & Agent Home",
             Self::PrivateFunds => "Private Funds",
             Self::Work => "Local Work",
-            Self::Regents => "Regents",
-            Self::Settings => "Settings",
+            Self::Chat | Self::Local | Self::Regents | Self::Settings => self.rail_label(),
         }
     }
 }
@@ -198,74 +195,60 @@ pub struct LocalWorkIntegration {
     pub scope_note: &'static str,
 }
 
-pub const LOCAL_WORK_INTEGRATIONS: &[LocalWorkIntegration] = &[
-    LocalWorkIntegration {
-        id: "overview",
-        label: "Overview",
-        category: "Summary",
-        scope_note: "Shared desktop overview",
-    },
-    LocalWorkIntegration {
-        id: "darkbloom",
-        label: "Darkbloom",
-        category: "Earn & Compute",
-        scope_note: "Host-only (macOS upstream)",
-    },
-    LocalWorkIntegration {
-        id: "antseed",
-        label: "Antseed",
-        category: "Earn & Compute",
-        scope_note: "Shared route (macOS / Win / Linux)",
-    },
-    LocalWorkIntegration {
-        id: "malibu",
-        label: "Malibu",
-        category: "Earn & Compute",
-        scope_note: "Client shared route pending; MLX Host macOS-only",
-    },
-    LocalWorkIntegration {
-        id: "taskmarket",
-        label: "Taskmarket",
-        category: "Markets & Bounties",
-        scope_note: "Shared route (macOS / Win / Linux)",
-    },
-    LocalWorkIntegration {
-        id: "poidh",
-        label: "POIDH",
-        category: "Markets & Bounties",
-        scope_note: "Pending shared route",
-    },
-    LocalWorkIntegration {
-        id: "arkhai",
-        label: "Arkhai SCM",
-        category: "Markets & Bounties",
-        scope_note: "Shared route (macOS / Win / Linux)",
-    },
-    LocalWorkIntegration {
-        id: "yukon",
-        label: "Yukon",
-        category: "Markets & Bounties",
-        scope_note: "Shared route (macOS / Win / Linux)",
-    },
-    LocalWorkIntegration {
-        id: "bio",
-        label: "Bio & marimo",
-        category: "Science & Bio",
-        scope_note: "macOS-first; embedded notebook evaluated separately",
-    },
-    LocalWorkIntegration {
-        id: "pearl",
-        label: "Pearl",
-        category: "Earn & Compute",
-        scope_note: "Shared route (joined Windows post-0.11.1)",
-    },
-    LocalWorkIntegration {
-        id: "imd",
-        label: "IMD",
-        category: "Monitoring & Quotes",
-        scope_note: "Pending shared route",
-    },
-];
+pub const LOCAL_WORK_INTEGRATIONS: &[LocalWorkIntegration] = {
+    const COMPUTE: &str = "Earn & Compute";
+    const MARKETS: &str = "Markets & Bounties";
+    const SHARED: &str = "Shared route (macOS / Win / Linux)";
+    const PENDING: &str = "Pending shared route";
+
+    const fn integration(
+        id: &'static str,
+        label: &'static str,
+        category: &'static str,
+        scope_note: &'static str,
+    ) -> LocalWorkIntegration {
+        LocalWorkIntegration {
+            id,
+            label,
+            category,
+            scope_note,
+        }
+    }
+
+    &[
+        integration("overview", "Overview", "Summary", "Shared desktop overview"),
+        integration(
+            "darkbloom",
+            "Darkbloom",
+            COMPUTE,
+            "Host-only (macOS upstream)",
+        ),
+        integration("antseed", "Antseed", COMPUTE, SHARED),
+        integration(
+            "malibu",
+            "Malibu",
+            COMPUTE,
+            "Client shared route pending; MLX Host macOS-only",
+        ),
+        integration("taskmarket", "Taskmarket", MARKETS, SHARED),
+        integration("poidh", "POIDH", MARKETS, PENDING),
+        integration("arkhai", "Arkhai SCM", MARKETS, SHARED),
+        integration("yukon", "Yukon", MARKETS, SHARED),
+        integration(
+            "bio",
+            "Bio & marimo",
+            "Science & Bio",
+            "macOS-first; embedded notebook evaluated separately",
+        ),
+        integration(
+            "pearl",
+            "Pearl",
+            COMPUTE,
+            "Shared route (joined Windows post-0.11.1)",
+        ),
+        integration("imd", "IMD", "Monitoring & Quotes", PENDING),
+    ]
+};
 
 /// App-lifetime session store (profile, policy epoch, generation, connectivity, locale).
 #[derive(Debug, Clone)]
@@ -457,9 +440,7 @@ pub struct ReviewSession {
 impl ReviewSession {
     pub fn new(projection: OwnerReviewProjection, live_service_generation: u64) -> Self {
         let initial_parse = match &projection.plan.semantics {
-            wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
-                amount.atomic_u256()
-            }
+            ReviewSemantics::EvmTransfer { amount, .. } => amount.atomic_u256(),
             _ => Ok(U256::ZERO),
         };
         Self {
@@ -485,24 +466,19 @@ impl ReviewSession {
             || self.revision != new_projection.plan.revision
             || self.service_generation != live_service_generation;
         if key_changed {
-            self.checked_acks.clear();
-            self.amount_check_result = match &new_projection.plan.semantics {
-                wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
-                    amount.atomic_u256()
-                }
-                _ => Ok(U256::ZERO),
+            *self = Self {
+                show_technical_details: self.show_technical_details,
+                ..Self::new(new_projection, live_service_generation)
             };
+        } else {
+            self.projection = new_projection;
         }
-        self.proposal_id = new_projection.plan.proposal_id.clone();
-        self.revision = new_projection.plan.revision;
-        self.service_generation = live_service_generation;
-        self.projection = new_projection;
         self.stale_banner = reason;
     }
 
     pub fn amount_matches_plan(&self) -> bool {
         match &self.projection.plan.semantics {
-            wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
+            ReviewSemantics::EvmTransfer { amount, .. } => {
                 amount.atomic_u256() == self.amount_check_result
             }
             _ => true,
