@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -35,8 +36,8 @@ use cloak_core::secrets_broker::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{
-    SecretStore, make_owner_only_dir, reject_symlink_path, set_owner_only_file_permissions,
-    write_owner_only_atomically,
+    SecretStore, make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path,
+    set_owner_only_file_permissions, write_owner_only_atomically,
 };
 use cloak_platform::OwnerPresenceAuth;
 use rand::RngCore;
@@ -55,9 +56,11 @@ use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
 const KV_MODE_FILE: &str = "kv-cache-mode.txt";
 const KV_SEALED_KEY_FILE: &str = "kv-cache.key.sealed";
+const MAX_SEALED_KEY_BYTES: u64 = 16 * 1024;
 const KV_SEALED_KEY_AAD: &[u8] = b"regents-cloak/kv-cache-key/v1";
 const INFERENCE_POLICY_FILE: &str = "local-inference-policy.json";
 const IMPORTED_MODELS_FILE: &str = "imported-local-models.json";
+const MAX_IMPORTED_MODELS_BYTES: u64 = 16 * 1024 * 1024;
 const RECIPES_DB_FILE: &str = "recipes.sqlite3";
 
 // ============================================================================
@@ -103,8 +106,12 @@ fn prune_dead_service_kv_slots() {
 }
 
 fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
+    if let Some(slot) = SERVICE_KV_SLOTS.get(svc) {
+        return slot;
+    }
+    // Do disk I/O before taking the registry lock shared with other profiles.
+    let requested = read_requested_kv_sealed_readonly(&svc.data_dir());
     SERVICE_KV_SLOTS.get_or_init(svc, |data_dir| {
-        let requested = read_requested_kv_sealed_readonly(data_dir);
         Arc::new(ServiceKvSlot {
             kv: Arc::new(Mutex::new(KvCacheOwnerState {
                 data_dir: data_dir.to_path_buf(),
@@ -181,9 +188,11 @@ fn read_requested_kv_sealed_readonly(data_dir: &Path) -> bool {
     if reject_symlink_path(&mode_path).is_err() {
         return false;
     }
-    fs::read_to_string(&mode_path)
+    read_bounded_regular_file_if_present(&mode_path, 64, "KV cache mode")
         .ok()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("sealed"))
+        .flatten()
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("sealed"))
 }
 
 fn scan_kv_dir_readonly(kv_dir: &Path) -> (usize, u64) {
@@ -212,8 +221,10 @@ fn load_or_create_sealed_kv_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let key_path = data_dir.join(KV_SEALED_KEY_FILE);
     reject_symlink_path(&key_path).map_err(|e| format!("Refusing unsafe KV key path: {e}"))?;
     let store = SecretStore::new(data_dir);
-    if key_path.is_file() {
-        let raw = fs::read(&key_path).map_err(|e| format!("Could not read sealed KV key: {e}"))?;
+    if let Some(raw) =
+        read_bounded_regular_file_if_present(&key_path, MAX_SEALED_KEY_BYTES, "sealed KV key")
+            .map_err(|e| format!("Could not read the sealed cache key: {e}"))?
+    {
         let plain = store
             .unprotect(&raw, KV_SEALED_KEY_AAD)
             .map_err(|e| format!("Could not unseal KV cache key: {e}"))?;
@@ -236,24 +247,56 @@ fn load_or_create_sealed_kv_key(data_dir: &Path) -> Result<[u8; 32], String> {
 
 fn remove_sealed_kv_key(data_dir: &Path) -> Result<(), String> {
     let key_path = data_dir.join(KV_SEALED_KEY_FILE);
-    match fs::symlink_metadata(&key_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err("Refusing to remove symlinked KV key file.".into());
-            }
-            if meta.is_file() {
-                let len = (meta.len() as usize).min(4096);
-                if len > 0 {
-                    let _ = fs::write(&key_path, vec![0u8; len]);
-                }
-                fs::remove_file(&key_path)
-                    .map_err(|e| format!("Could not remove sealed KV key: {e}"))?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Could not inspect sealed KV key: {e}")),
+    reject_symlink_path(&key_path)
+        .map_err(|e| format!("Could not access the sealed cache key: {e}"))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut file = match options.open(&key_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Could not open the sealed cache key for removal: {e}"
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect the sealed cache key: {e}"))?;
+    if !meta.is_file() {
+        return Err("The sealed cache key is not a regular file.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(
+                "The sealed cache key has another file link. It was left unchanged.".into(),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("The sealed cache key path is redirected. It was left unchanged.".into());
+        }
+    }
+    let len = meta.len().min(MAX_SEALED_KEY_BYTES) as usize;
+    file.write_all(&vec![0; len])
+        .map_err(|e| format!("Could not clear the sealed cache key: {e}"))?;
+    drop(file);
+    fs::remove_file(&key_path).map_err(|e| format!("Could not remove the sealed cache key: {e}"))
 }
 
 fn snapshot_from_kv_state(st: &KvCacheOwnerState, shred_in_flight: bool) -> KvCacheRuntimeSnapshot {
@@ -358,8 +401,9 @@ fn load_inference_policy_readonly(data_dir: &Path) -> LocalInferencePolicy {
     if reject_symlink_path(&path).is_err() {
         return LocalInferencePolicy::default();
     }
-    fs::read(&path)
+    read_bounded_regular_file_if_present(&path, 64 * 1024, "local inference settings")
         .ok()
+        .flatten()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
 }
@@ -406,7 +450,6 @@ pub struct PersistedImportedModel {
 struct PersistedImportedModelsFile {
     #[serde(default = "default_import_schema_v1")]
     version: u32,
-    #[serde(default)]
     models: Vec<PersistedImportedModel>,
 }
 
@@ -417,20 +460,39 @@ fn default_import_schema_v1() -> u32 {
 /// Strictly side-effect-free loader for `<data_dir>/imported-local-models.json`.
 /// Never creates files or directories on blank profiles and refuses symlinks.
 pub fn load_persisted_imported_models_readonly(data_dir: &Path) -> Vec<PersistedImportedModel> {
+    load_persisted_imported_models_checked(data_dir).unwrap_or_default()
+}
+
+fn load_persisted_imported_models_checked(
+    data_dir: &Path,
+) -> Result<Vec<PersistedImportedModel>, String> {
     let path = data_dir.join(IMPORTED_MODELS_FILE);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return Vec::new();
+    reject_symlink_path(&path)
+        .map_err(|e| format!("Could not access the imported model list: {e}"))?;
+    let Some(bytes) = read_bounded_regular_file_if_present(
+        &path,
+        MAX_IMPORTED_MODELS_BYTES,
+        "imported model list",
+    )
+    .map_err(|e| format!("Could not read the imported model list: {e}"))?
+    else {
+        return Ok(Vec::new());
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || reject_symlink_path(&path).is_err() {
-        return Vec::new();
+    let invalid = |_: serde_json::Error| {
+        "The imported model list is damaged or incomplete. Cloak left the file unchanged."
+            .to_owned()
+    };
+    if bytes.trim_ascii_start().starts_with(b"[") {
+        return serde_json::from_slice(&bytes).map_err(invalid);
     }
-    let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<PersistedImportedModelsFile>(&bytes)
-        .map(|f| f.models)
-        .or_else(|_| serde_json::from_slice::<Vec<PersistedImportedModel>>(&bytes))
-        .unwrap_or_default()
+    let file: PersistedImportedModelsFile = serde_json::from_slice(&bytes).map_err(invalid)?;
+    if file.version != 1 {
+        return Err(format!(
+            "Imported model list version {} is unsupported. The file was left unchanged.",
+            file.version
+        ));
+    }
+    Ok(file.models)
 }
 
 fn save_persisted_imported_models(
@@ -445,6 +507,11 @@ fn save_persisted_imported_models(
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("Could not serialize imported local models: {e}"))?;
+    if bytes.len() as u64 > MAX_IMPORTED_MODELS_BYTES {
+        return Err(
+            "The imported model list would exceed 16 MiB. The file was left unchanged.".into(),
+        );
+    }
     write_owner_only_atomically(&path, &bytes)
         .map_err(|e| format!("Could not persist imported local models: {e}"))
 }
@@ -1751,6 +1818,24 @@ pub fn prepare_cloud_recipe_brief_preview(
 // ============================================================================
 
 impl DesktopService {
+    fn unlocked_generation_for(&self, action: &str) -> Result<u64, String> {
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked {
+            return Err(format!("Unlock Cloak before {action}."));
+        }
+        Ok(g.meta.service_generation)
+    }
+
+    fn require_unlocked_same_gen(&self, expected: u64) -> Result<(), String> {
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked || g.meta.service_generation != expected {
+            return Err(
+                "Cloak locked or changed sessions. Try again in an unlocked window.".into(),
+            );
+        }
+        Ok(())
+    }
+
     // --- Encrypted KV Cache Runtime Owner ---
 
     /// Strictly side-effect-free snapshot of the single KV cache runtime owner.
@@ -1767,11 +1852,10 @@ impl DesktopService {
         &self,
         persist: bool,
     ) -> Result<KvCacheRuntimeSnapshot, String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before changing KV cache persistence.".into());
-        }
+        let expected_gen = self.unlocked_generation_for("changing KV cache persistence")?;
         let slot = kv_slot_for_service(self);
         let _op_guard = slot.kv_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
         let kv_dir = EncryptedKvCache::default_dir(&data_dir);
         let mode_path = data_dir.join(KV_MODE_FILE);
@@ -1900,9 +1984,7 @@ impl DesktopService {
     /// `Ephemeral` handle), records honest partial failures, rotates the live session key, and
     /// re-reads real remaining disk entries/bytes.
     pub fn kv_cache_shred_all(&self) -> Result<KvCacheShredOutcome, String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before shredding the encrypted KV cache.".into());
-        }
+        let expected_gen = self.unlocked_generation_for("shredding the encrypted KV cache")?;
         let slot = kv_slot_for_service(self);
         if slot
             .shred_in_flight
@@ -1913,6 +1995,7 @@ impl DesktopService {
         }
         let _in_flight_guard = crate::service::AtomicFlagResetGuard(&slot.shred_in_flight);
         let _op_guard = slot.kv_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
         let kv_dir = EncryptedKvCache::default_dir(&data_dir);
 
@@ -2022,14 +2105,13 @@ impl DesktopService {
         &self,
         mutate: impl FnOnce(&mut LocalInferencePolicy),
     ) -> Result<LocalInferencePolicy, String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before updating local inference settings.".into());
-        }
+        let expected_gen = self.unlocked_generation_for("updating local inference settings")?;
         let slot = kv_slot_for_service(self);
         let _lock = slot
             .inference_policy_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
         let mut next = {
             let guard = slot
@@ -2041,6 +2123,7 @@ impl DesktopService {
                 .unwrap_or_else(|| load_inference_policy_readonly(&data_dir))
         };
         mutate(&mut next);
+        self.require_unlocked_same_gen(expected_gen)?;
         save_inference_policy(&data_dir, &next)?;
         let mut guard = slot
             .inference_policy
@@ -2201,7 +2284,7 @@ impl DesktopService {
                 .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
             (dir, g.readonly_host_dir.clone())
         };
-        let mut persisted = load_persisted_imported_models_readonly(&data_dir);
+        let mut persisted = load_persisted_imported_models_checked(&data_dir)?;
         // Resolve persisted & read-only host entries strictly off-lock so disk I/O never
         // blocks `ServiceInner` and new imports never shadow same-named `readonly_host_dir` keys.
         let mut disk_known: Vec<(String, PathBuf)> = persisted
@@ -2402,7 +2485,7 @@ impl DesktopService {
 
     fn studio_remove_imported_model_locked(&self, model_id: &str) -> Result<bool, String> {
         let data_dir = self.data_dir();
-        let mut persisted = load_persisted_imported_models_readonly(&data_dir);
+        let mut persisted = load_persisted_imported_models_checked(&data_dir)?;
         let removed_entry = persisted.iter().find(|m| m.model_id == model_id).cloned();
         let before = persisted.len();
         persisted.retain(|m| m.model_id != model_id);
@@ -2476,10 +2559,11 @@ impl DesktopService {
     /// Starts the real owner-only `SecretsBroker` on `secrets.sock` and `agent.sock`.
     /// Refuses while locked, in `LocalOnly`, or in `OfflineSession`.
     pub fn secrets_broker_start(&self) -> Result<SecretsBrokerRuntimeSnapshot, String> {
-        let (locked, profile, offline) = {
+        let (locked, expected_gen, profile, offline) = {
             let g = self.inner.lock().expect("service lock");
             (
                 g.meta.locked,
+                g.meta.service_generation,
                 wire_to_profile(&g.meta.security_profile),
                 g.meta.offline_session_enforced,
             )
@@ -2505,6 +2589,7 @@ impl DesktopService {
             .secrets_broker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
         let base_dir = broker_base_dir_for_data_dir(&data_dir);
         if guard.is_none() || guard.as_ref().is_some_and(|s| s.base_dir != base_dir) {
@@ -2519,19 +2604,17 @@ impl DesktopService {
             Ok(()) => {
                 // Re-check live posture AFTER bind to close TOCTOU races with concurrent Lock /
                 // LocalOnly / OfflineSession teardown.
-                let (post_locked, post_profile, post_offline) = {
+                let allowed = {
                     let g = self.inner.lock().expect("service lock");
-                    (
-                        g.meta.locked,
-                        wire_to_profile(&g.meta.security_profile),
-                        g.meta.offline_session_enforced,
-                    )
+                    !g.meta.locked
+                        && g.meta.service_generation == expected_gen
+                        && !g.meta.offline_session_enforced
+                        && wire_to_profile(&g.meta.security_profile) != SecurityProfile::LocalOnly
                 };
-                if post_locked || post_offline || post_profile == SecurityProfile::LocalOnly {
+                if !allowed {
                     live.broker.stop();
                     return Err(
-                        "Cloak session locked or privacy posture tightened while starting the \
-                         Secrets & SSH Broker; sockets were stopped immediately."
+                        "Cloak stopped the Secrets & SSH Broker because the session or privacy settings changed."
                             .into(),
                     );
                 }
@@ -2588,14 +2671,13 @@ impl DesktopService {
         &self,
         enabled: bool,
     ) -> Result<SecretsBrokerRuntimeSnapshot, String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before updating Secrets & SSH Broker policy.".into());
-        }
+        let expected_gen = self.unlocked_generation_for("updating Secrets & SSH Broker policy")?;
         let slot = kv_slot_for_service(self);
         let mut guard = slot
             .secrets_broker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
         let base_dir = broker_base_dir_for_data_dir(&data_dir);
         if guard.is_none() || guard.as_ref().is_some_and(|s| s.base_dir != base_dir) {
