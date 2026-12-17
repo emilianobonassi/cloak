@@ -318,12 +318,12 @@ impl WorkspaceWindow {
     /// Surface 1: `Local -> AI Profile -> How I work` (Onefold v0.2.3).
     pub(crate) fn render_local_ai_profile_sphere(
         &self,
+        narrow_320: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.prefs.read(cx).clone();
         let (
             break_mode,
-            narrow_320,
             prefs_scroll,
             capture_input,
             pending_guide_edit_input,
@@ -334,7 +334,6 @@ impl WorkspaceWindow {
             let ui = local_ui_entity(&self.window_id, cx).read(cx);
             (
                 break_mode,
-                ui.narrow_320_preview,
                 ui.prefs_scroll.clone(),
                 ui.capture_input.clone(),
                 ui.pending_guide_edit_input.clone(),
@@ -857,7 +856,7 @@ impl WorkspaceWindow {
                                     .min_w_0()
                                     .text_xs()
                                     .font_medium()
-                                    .child(end_truncate(text, 160)),
+                                    .child(end_truncate(text, if narrow_320 { 68 } else { 160 })),
                             )
                             .child(quiet_value(meta.clone(), cx))
                     },

@@ -1556,7 +1556,11 @@ impl WorkspaceWindow {
         Some(grouped_rows("websites-search-hits-group", rows, cx).into_any_element())
     }
 
-    pub(crate) fn render_local_websites_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_websites_page(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if self.websites_locked(cx) {
             return local_page_shell("local-websites-page")
                 .child(quiet_value("Unlock Cloak to view saved websites.", cx));
@@ -1576,8 +1580,7 @@ impl WorkspaceWindow {
             self.launch_website_search(raw_q.clone(), cx);
         }
         let ui = ui_ent.read(cx);
-        let (narrow, scroll, scope, searching) = (
-            ui.narrow_320_preview,
+        let (scroll, scope, searching) = (
             ui.websites_scroll.clone(),
             ui.website_scope,
             ui.website_searching,
@@ -1639,7 +1642,8 @@ impl WorkspaceWindow {
                 &scroll,
                 cx,
                 move |_, ix, _, cx| {
-                    let (id, title, sub) = site_row_parts(&rows[ix], ix, 56);
+                    let (id, title, sub) =
+                        site_row_parts(&rows[ix], ix, if narrow { 28 } else { 56 });
                     match &rows[ix] {
                         SiteRowItem::Live(r) => {
                             vrow_line(id, title, sub, Self::website_row_buttons(r, locked, cx), cx)

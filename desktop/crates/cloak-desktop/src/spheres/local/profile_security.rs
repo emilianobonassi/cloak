@@ -345,23 +345,18 @@ impl WorkspaceWindow {
         }
     }
 
-    pub(crate) fn render_local_inbox_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_inbox_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.sync_private_inbox_from_disk(false, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (
-            items,
-            narrow_320,
-            refused_notice,
-            corrupt_notice,
-            inbox_scroll,
-            selected_id,
-            note_input,
-        ) = {
+        let (items, refused_notice, corrupt_notice, inbox_scroll, selected_id, note_input) = {
             let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
                 inbox_items_for_mode(&ui.inbox_items, break_mode),
-                ui.narrow_320_preview,
                 ui.inbox_refused_notice.clone(),
                 ui.inbox_corrupt_notice.clone(),
                 ui.inbox_scroll.clone(),
@@ -464,11 +459,11 @@ impl WorkspaceWindow {
                     None,
                 ),
                 "local-inbox-virtual",
-                (if narrow_320 { 136.0 } else { 92.0 }, 360.0),
+                (if narrow_320 { 160.0 } else { 92.0 }, 360.0),
                 &inbox_scroll,
                 cx,
                 move |_this, item, _ix, _win, cx| {
-                    render_inbox_row(item, selected_id.as_deref(), read_only, cx)
+                    render_inbox_row(item, narrow_320, selected_id.as_deref(), read_only, cx)
                 },
             ))
     }
@@ -517,17 +512,17 @@ impl WorkspaceWindow {
 
     pub(crate) fn render_local_memory_and_projects(
         &self,
+        narrow_320: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.sync_snapshots_from_disk(false, cx);
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (snaps, narrow_320, snaps_scroll) = {
+        let (snaps, snaps_scroll) = {
             let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
                 snapshots_for_mode(&ui.snapshots, break_mode),
-                ui.narrow_320_preview,
                 ui.snapshots_scroll.clone(),
             )
         };
@@ -804,7 +799,11 @@ impl WorkspaceWindow {
         );
     }
 
-    pub(crate) fn render_local_secrets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_secrets_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.ensure_local_session_policy_observer(cx);
         let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
@@ -812,11 +811,10 @@ impl WorkspaceWindow {
         if !sess.locked && !ui_ent.read(cx).secrets_broker_loaded {
             self.refresh_secrets_broker_snapshot_async(cx);
         }
-        let (narrow_320, busy, broker_snap, pqc_running, pqc_scroll, pqc_report) = {
+        let (busy, broker_snap, pqc_running, pqc_scroll, pqc_report) = {
             let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
-                ui.narrow_320_preview,
                 ui.secrets_broker_busy,
                 ui.secrets_broker_snapshot.clone(),
                 ui.pqc_audit_running,
@@ -1091,7 +1089,11 @@ impl WorkspaceWindow {
             .child(render_pqc_report(pqc_report, narrow_320, &pqc_scroll, cx))
     }
 
-    pub(crate) fn render_local_datasets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_datasets_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let policy = PackPolicy::from_session(&sess);
         let host = self.host_readonly.read(cx).host.clone();
@@ -1100,12 +1102,11 @@ impl WorkspaceWindow {
             RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
         let pack_notice = RuntimePacksGlobal::notice(&self.window_id, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, narrow_320, pack_levels, packs_scroll, return_link) = {
+        let (break_mode, pack_levels, packs_scroll, return_link) = {
             let break_mode = self.break_ui_mode(cx);
             let u = ui_ent.read(cx);
             (
                 break_mode,
-                u.narrow_320_preview,
                 u.offline_pack_levels.clone(),
                 u.packs_scroll.clone(),
                 u.return_deep_link,
@@ -1790,6 +1791,7 @@ fn render_inbox_detail_card(
 
 fn render_inbox_row(
     item: &LocalInboxEntry,
+    narrow_320: bool,
     selected_id: Option<&str>,
     read_only: bool,
     cx: &mut Context<WorkspaceWindow>,
@@ -1825,10 +1827,14 @@ fn render_inbox_row(
     };
     vrow_line(
         format!("inbox-row-{item_id}"),
-        format!("{} · {}", end_truncate(&item.title, 44), status),
+        format!(
+            "{} · {}",
+            end_truncate(&item.title, if narrow_320 { 26 } else { 44 }),
+            status
+        ),
         format!(
             "{} · {} · {}",
-            end_truncate(&item.preview, 84),
+            end_truncate(&item.preview, if narrow_320 { 42 } else { 84 }),
             item.source_label,
             item.created_at
         ),

@@ -296,7 +296,11 @@ impl WorkspaceWindow {
     }
 
     /// Pillar 1, Page 1: `Local -> Models`.
-    pub(crate) fn render_local_models_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_models_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
         self.ensure_local_session_policy_observer(cx);
@@ -306,8 +310,7 @@ impl WorkspaceWindow {
         }
         let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (narrow_320, active_cat, active_studio) =
-            (ui.narrow_320_preview, ui.model_category, ui.studio_tab);
+        let (active_cat, active_studio) = (ui.model_category, ui.studio_tab);
         let blocked_label = ui.blocked_download_label.clone();
         let return_link = ui.return_deep_link;
         let active_dl = ui.active_download.as_ref().map(ActiveModelDownload::view);
@@ -785,7 +788,11 @@ impl WorkspaceWindow {
     }
 
     /// Pillar 2, Page 3: `Local -> Swarm` (OpenFace 10x Hub / PirateFace).
-    pub(crate) fn render_local_swarm_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_swarm_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         self.ensure_local_session_policy_observer(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
@@ -815,8 +822,7 @@ impl WorkspaceWindow {
 
         let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (narrow_320, transport, seeding_on, upload_kib, cow_cross_seed) = (
-            ui.narrow_320_preview,
+        let (transport, seeding_on, upload_kib, cow_cross_seed) = (
             ui.swarm_transport,
             ui.swarm_seeding_enabled,
             ui.swarm_upload_kib_s,
@@ -3746,7 +3752,7 @@ fn render_swarm_catalog_section(
                 None,
             ),
             "swarm-catalog-virtual",
-            (if narrow_320 { 116.0 } else { 88.0 }, 340.0),
+            (if narrow_320 { 132.0 } else { 88.0 }, 340.0),
             swarm_scroll,
             cx,
             move |_this, row, _ix, _win, cx| {
@@ -3789,14 +3795,14 @@ fn render_swarm_catalog_section(
                 };
                 vrow_line(
                     format!("swarm-row-{}", sel.id),
-                    middle_truncate(&it.repo_id, 64),
+                    middle_truncate(&it.repo_id, if narrow_320 { 28 } else { 64 }),
                     format!(
                         "rev {} · {} · {} · {} · {witness_lbl} · {}{warn_suffix}",
-                        middle_truncate(&it.revision, 14),
+                        middle_truncate(&it.revision, if narrow_320 { 8 } else { 14 }),
                         format_bytes(it.total_size_bytes),
                         human_plural(it.seeder_count as usize, "peer", "peers"),
                         it.health,
-                        middle_truncate(&url, 44)
+                        middle_truncate(&url, if narrow_320 { 22 } else { 44 })
                     ),
                     btn(
                         format!("swarm-dl-{}", sel.id),
@@ -3831,17 +3837,17 @@ fn render_swarm_catalog_section(
                 None,
             ),
             "swarm-catalog-virtual",
-            (if narrow_320 { 116.0 } else { 86.0 }, 340.0),
+            (if narrow_320 { 132.0 } else { 86.0 }, 340.0),
             swarm_scroll,
             cx,
             move |_this, item, _ix, _win, cx| {
                 let (repo_for_dl, witness_ok) = (item.repo_id.clone(), item.witness_verified);
                 vrow_line(
                     format!("swarm-row-{}", item.id),
-                    middle_truncate(&item.repo_id, 64),
+                    middle_truncate(&item.repo_id, if narrow_320 { 28 } else { 64 }),
                     format!(
                         "rev {} · {} · {} · {} · {} · {}",
-                        middle_truncate(&item.revision, 14),
+                        middle_truncate(&item.revision, if narrow_320 { 8 } else { 14 }),
                         item.size_label,
                         human_plural(item.seeders as usize, "peer", "peers"),
                         item.health_label,
@@ -3850,7 +3856,7 @@ fn render_swarm_catalog_section(
                             "OpenFace Ed25519 verified",
                             "Unverified witness (P2P blocked)"
                         ),
-                        middle_truncate(&item.source_url, 48)
+                        middle_truncate(&item.source_url, if narrow_320 { 22 } else { 48 })
                     ),
                     btn(
                         format!("swarm-dl-{}", item.id),

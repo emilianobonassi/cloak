@@ -1154,13 +1154,16 @@ impl WorkspaceWindow {
         }
     }
 
-    pub(crate) fn render_local_library_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_library_page(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let mode = self.break_ui_mode(cx);
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (narrow, scroll, renewal_note, filter_in) = (
-            ui.narrow_320_preview,
+        let (scroll, renewal_note, filter_in) = (
             ui.rag_scroll.clone(),
             ui.rag_renewal_notice.clone(),
             ui.rag_filter_input.clone(),
@@ -1443,13 +1446,17 @@ impl WorkspaceWindow {
             ))
     }
 
-    pub(crate) fn render_local_media_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_media_page(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
         let mode = self.break_ui_mode(cx);
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (narrow, scroll) = (ui.narrow_320_preview, ui.media_scroll.clone());
+        let scroll = ui.media_scroll.clone();
         let grants = self.active_project_grants();
         if mode == BreakUiMode::Normal {
             self.sync_live_rag_state(&grants, None, sess.locked, sess.service_generation, cx);
@@ -1536,7 +1543,7 @@ impl WorkspaceWindow {
                 (row_h, 340.0),
                 &scroll,
                 cx,
-                |_, item, _, _, cx| match item {
+                move |_, item, _, _, cx| match item {
                     MediaRowItem::Live(m) => {
                         let (mc, ma) = (m.clone(), m.clone());
                         let btns = btn_pair(
@@ -1555,16 +1562,21 @@ impl WorkspaceWindow {
                         );
                         vrow_line(
                             format!("media-row-{}", m.id),
-                            middle_truncate(&m.relative_path, 56),
-                            format!("{} · {} · sha256:{}", m.kind, format_bytes(m.size_bytes), middle_truncate(&m.sha256, 20)),
+                            middle_truncate(&m.relative_path, if narrow { 28 } else { 56 }),
+                            format!(
+                                "{} · {} · sha256:{}",
+                                m.kind,
+                                format_bytes(m.size_bytes),
+                                middle_truncate(&m.sha256, if narrow { 12 } else { 20 })
+                            ),
                             btns,
                             cx,
                         )
                     }
                     MediaRowItem::Preview { id, filename, summary, meta } => vrow_line(
                         format!("media-row-{id}"),
-                        middle_truncate(filename, 56),
-                        end_truncate(summary, 120),
+                        middle_truncate(filename, if narrow { 28 } else { 56 }),
+                        end_truncate(summary, if narrow { 52 } else { 120 }),
                         quiet_value(meta.clone(), cx),
                         cx,
                     ),

@@ -334,29 +334,56 @@ impl WorkspaceWindow {
                                 el.w_full()
                             }
                         })
-                        .child(self.render_local_active_page(active_page, cx)),
+                        .child(self.render_local_active_page(active_page, narrow_320, cx)),
                 ),
             )
     }
 
-    fn render_local_active_page(&self, page: LocalPage, cx: &mut Context<Self>) -> AnyElement {
+    fn render_local_active_page(
+        &self,
+        page: LocalPage,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match page {
-            LocalPage::Models => self.render_local_models_page(cx).into_any_element(),
-            LocalPage::Benchmarks => self.render_local_benchmarks_page(cx).into_any_element(),
-            LocalPage::Swarm => self.render_local_swarm_page(cx).into_any_element(),
-            LocalPage::Library => self.render_local_library_page(cx).into_any_element(),
-            LocalPage::Websites => self.render_local_websites_page(cx).into_any_element(),
+            LocalPage::Models => self
+                .render_local_models_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Benchmarks => self
+                .render_local_benchmarks_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Swarm => self
+                .render_local_swarm_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Library => self
+                .render_local_library_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Websites => self
+                .render_local_websites_page(narrow_320, cx)
+                .into_any_element(),
             LocalPage::Notebooks => self.render_local_notebooks_page(cx).into_any_element(),
             LocalPage::Recipes => self.render_local_recipes_page(cx).into_any_element(),
-            LocalPage::Voice => self.render_local_voice_page(cx).into_any_element(),
-            LocalPage::Media => self.render_local_media_page(cx).into_any_element(),
-            LocalPage::Inbox => self.render_local_inbox_page(cx).into_any_element(),
-            LocalPage::AiProfile => self.render_local_ai_profile_sphere(cx).into_any_element(),
-            LocalPage::MemoryProjects => {
-                self.render_local_memory_and_projects(cx).into_any_element()
-            }
-            LocalPage::SecretsBroker => self.render_local_secrets_page(cx).into_any_element(),
-            LocalPage::Datasets => self.render_local_datasets_page(cx).into_any_element(),
+            LocalPage::Voice => self
+                .render_local_voice_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Media => self
+                .render_local_media_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Inbox => self
+                .render_local_inbox_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::AiProfile => self
+                .render_local_ai_profile_sphere(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::MemoryProjects => self
+                .render_local_memory_and_projects(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::SecretsBroker => self
+                .render_local_secrets_page(narrow_320, cx)
+                .into_any_element(),
+            LocalPage::Datasets => self
+                .render_local_datasets_page(narrow_320, cx)
+                .into_any_element(),
             LocalPage::Archive => self.render_local_archive_page(cx).into_any_element(),
             LocalPage::LocalAccess => self.render_local_access_page(cx).into_any_element(),
             LocalPage::Overview => self.render_local_overview_page(cx).into_any_element(),

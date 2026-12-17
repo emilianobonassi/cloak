@@ -657,7 +657,11 @@ impl WorkspaceWindow {
     }
 
     /// Pillar 1, Page 2: `Local -> Benchmarks`.
-    pub(crate) fn render_local_benchmarks_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_benchmarks_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.ensure_local_session_policy_observer(cx);
         let sess = self.session.read(cx).clone();
         let door_port = self.host_readonly.read(cx).host.door_port;
@@ -665,12 +669,8 @@ impl WorkspaceWindow {
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (narrow_320, suite, running, bench_scroll) = (
-            ui.narrow_320_preview,
-            ui.bench_suite,
-            ui.bench_running,
-            ui.bench_scroll.clone(),
-        );
+        let (suite, running, bench_scroll) =
+            (ui.bench_suite, ui.bench_running, ui.bench_scroll.clone());
         let (progress, submit_preview, submitting, endpoint_input, model_input) = (
             ui.bench_progress.clone(),
             ui.bench_pending_submit_preview.clone(),
@@ -874,11 +874,18 @@ impl WorkspaceWindow {
                     None,
                 ),
                 "bench-receipts-virtual",
-                (if narrow_320 { 132.0 } else { 92.0 }, 360.0),
+                (if narrow_320 { 156.0 } else { 92.0 }, 360.0),
                 &bench_scroll,
                 cx,
                 move |_this, r, _ix, _win, cx| {
-                    render_bench_receipt_row(r, submit_allowed, sess_locked, submitting, cx)
+                    render_bench_receipt_row(
+                        r,
+                        narrow_320,
+                        submit_allowed,
+                        sess_locked,
+                        submitting,
+                        cx,
+                    )
                 },
             ))
             .when(live_rows.is_empty() && break_mode == BreakUiMode::Normal, |el| {
@@ -892,6 +899,7 @@ impl WorkspaceWindow {
 
 fn render_bench_receipt_row(
     r: &BenchmarkReceiptRow,
+    narrow_320: bool,
     submit_allowed: bool,
     sess_locked: bool,
     submitting: bool,
@@ -917,16 +925,27 @@ fn render_bench_receipt_row(
     } else {
         PrivacyBadgeTone::Caution
     };
-    let mut sub = format!("{} · {}", r.headline, middle_truncate(&r.sha256_short, 24));
+    let mut sub = format!(
+        "{} · {}",
+        end_truncate(&r.headline, if narrow_320 { 26 } else { usize::MAX }),
+        middle_truncate(&r.sha256_short, if narrow_320 { 14 } else { 24 })
+    );
     if let Some(ref signer) = r.signer_key_short {
         sub.push_str(&format!(" · {signer}"));
     }
     if let Some(ref url) = permalink_opt {
-        sub.push_str(&format!(" · {url}"));
+        sub.push_str(&format!(
+            " · {}",
+            middle_truncate(url, if narrow_320 { 24 } else { usize::MAX })
+        ));
     }
     vrow_line(
         format!("bench-row-{rid}"),
-        format!("{} · {}", end_truncate(&r.model_name, 52), r.suite),
+        format!(
+            "{} · {}",
+            end_truncate(&r.model_name, if narrow_320 { 24 } else { 52 }),
+            r.suite
+        ),
         sub,
         row_wrap()
             .gap_1()

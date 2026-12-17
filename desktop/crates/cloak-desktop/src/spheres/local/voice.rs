@@ -386,18 +386,22 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub(crate) fn render_local_voice_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_voice_page(
+        &self,
+        narrow_320: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host_link = self.host_readonly.read(cx).last_deep_link.clone();
         let caps = self.service.platform_capabilities();
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
 
-        let (break_mode, narrow_320, translate_pair) = {
+        let (break_mode, translate_pair) = {
             let break_mode = self.break_ui_mode(cx);
             let local_ui = local_ui_entity(&self.window_id, cx);
             let u = local_ui.read(cx);
-            (break_mode, u.narrow_320_preview, u.voice_translate_pair)
+            (break_mode, u.voice_translate_pair)
         };
 
         let voice_ui = voice_ui_entity(&self.window_id, cx);
@@ -1180,7 +1184,7 @@ impl WorkspaceWindow {
                     None,
                 ),
                 "voice-notes-virtual-list",
-                (if narrow_320 { 148.0 } else { 86.0 }, 300.0),
+                (if narrow_320 { 156.0 } else { 86.0 }, 300.0),
                 notes_scroll,
                 cx,
                 move |_this, note, _ix, _win, cx| {
@@ -1207,7 +1211,7 @@ impl WorkspaceWindow {
                         end_truncate(&note.title, if narrow_320 { 28 } else { 58 }),
                         meta,
                         row_wrap()
-                            .flex_shrink_0()
+                            .min_w_0()
                             .child(act_btn(
                                 format!("voice-note-open-{note_id}"),
                                 pick(is_selected, "Reopened", "Open"),

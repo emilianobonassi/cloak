@@ -723,7 +723,13 @@ where
         sizes,
         move |this, range: Range<usize>, w, cx| {
             range
-                .map(|ix| render_row(this, ix, w, cx).w_full())
+                .map(|ix| {
+                    render_row(this, ix, w, cx)
+                        .w_full()
+                        .h(px(row_height_px))
+                        .min_w_0()
+                        .overflow_hidden()
+                })
                 .collect::<Vec<_>>()
         },
     )

@@ -1194,6 +1194,7 @@ pub(super) fn virtual_two_line_row(
         .w_full()
         .min_w_0()
         .h(px(height))
+        .overflow_hidden()
         .px_3()
         .py_1()
         .gap_2()
@@ -1206,9 +1207,18 @@ pub(super) fn virtual_two_line_row(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(div().text_xs().font_semibold().child(title))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_semibold()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(subtitle),
