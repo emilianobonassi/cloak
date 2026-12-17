@@ -639,11 +639,7 @@ pub fn probe_private_funds_tor_socks(data_dir: &Path) -> Option<String> {
         unix_cands.push(default_tor_unix_socket_path(data_dir));
         unix_cands.push(default_tor_unix_socket_path(&data_dir.join("tor")));
         for path in unix_cands {
-            let is_sock = reject_symlink_path(&path).is_ok()
-                && fs::symlink_metadata(&path)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
-                && unix_socket_owned_by_self(&path);
-            if !is_sock {
+            if validate_managed_tor_unix_socket(&path).is_err() {
                 continue;
             }
             if let Ok(mut stream) = UnixStream::connect(&path) {
@@ -2030,7 +2026,7 @@ impl ServiceCustodySlot {
         };
 
         #[cfg(unix)]
-        if raw.starts_with("unix:") {
+        if raw.trim().starts_with("unix:") {
             let canonical = validate_loopback_socks5h(&raw)?;
             let sock_path = canonical.strip_prefix("unix:").unwrap_or("");
             let mut g = self.tor_resolver.lock().unwrap_or_else(|e| e.into_inner());
@@ -2307,6 +2303,24 @@ impl DesktopService {
         }
         let slot = custody_slot_for_service(self);
         slot.teardown_hard(reason);
+    }
+
+    /// Clears any cached Private Funds Tor endpoint and Unix bridge for this service if a custody
+    /// slot already exists (zero allocation when idle). Must be called after dropping `ServiceInner`.
+    pub(crate) fn clear_custody_cached_tor(&self) {
+        let Some(reg) = SERVICE_CUSTODY_SLOTS.get() else {
+            return;
+        };
+        let target = Arc::downgrade(&self.inner);
+        let slot = {
+            let g = reg.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .find(|(weak, _)| Weak::ptr_eq(weak, &target))
+                .map(|(_, s)| Arc::clone(s))
+        };
+        if let Some(slot) = slot {
+            slot.clear_cached_tor();
+        }
     }
 
     /// Records the latest verified Private Funds Tor SOCKS5 endpoint (or `None` when Tor stops).

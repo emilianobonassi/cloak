@@ -5267,8 +5267,9 @@ impl WorkspaceWindow {
             server_rows.push(row_sub(
                 format!("Approved External Endpoint · {kind_lbl}"),
                 format!(
-                    "{approved} · Saved in local-engines.json (routing {} — when enabled, local \
-                     and External Local chat dispatch prefer this numeric loopback endpoint).",
+                    "{approved} · Saved in local-engines.json (routing {} — when enabled with \
+                     Offline Session off, local and External Local chat dispatch prefer this \
+                     numeric loopback endpoint).",
                     pick(routing_on, "enabled", "paused")
                 ),
                 row_wrap()
@@ -5286,7 +5287,8 @@ impl WorkspaceWindow {
                                         next,
                                         "Enabled external loopback routing in local-engines.json. \
                                          Local and External Local chat dispatch now prefer this \
-                                         approved numeric loopback endpoint.",
+                                         approved numeric loopback endpoint whenever Offline \
+                                         Session is off.",
                                         "Paused external loopback routing in local-engines.json. \
                                          Local chat dispatch uses built-in or configured \
                                          endpoints.",

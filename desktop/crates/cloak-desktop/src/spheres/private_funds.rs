@@ -776,7 +776,7 @@ fn resolve_rail_value_wei_dec(spec: &RailClearSignSpec) -> String {
 
 fn parse_native_wei_from_display(display: &str) -> Option<String> {
     let mut parts = display.split_whitespace();
-    let num = parts.next()?.trim_start_matches('+');
+    let raw_num = parts.next()?;
     let unit = parts
         .next()?
         .trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -786,16 +786,17 @@ fn parse_native_wei_from_display(display: &str) -> Option<String> {
         "WEI" => 0,
         _ => return None,
     };
-    if !num
+    let num = raw_num.strip_prefix('+').unwrap_or(raw_num);
+    let looks_numeric = num
         .chars()
         .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '-')
-    {
+        .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+' || (c == '.' && num.len() > 1));
+    if !looks_numeric {
         return None;
     }
     match parse_checked_decimal(num, decimals) {
         Ok(u) => Some(u.to_dec_string()),
-        Err(_) => Some(num.to_owned()),
+        Err(_) => Some(format!("invalid-amount:{raw_num}")),
     }
 }
 

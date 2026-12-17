@@ -1132,6 +1132,7 @@ pub(crate) fn resolve_builtin_local_endpoint(
     selected_model: &str,
     wire_model: &str,
     workspace_root: &Path,
+    allow_approved_external: bool,
     live_models: &[ResolvedLocalModel],
     managed_llama: &ManagedLlamaRuntime,
 ) -> Result<LocalEndpointPlan, String> {
@@ -1157,7 +1158,9 @@ pub(crate) fn resolve_builtin_local_endpoint(
         });
     }
 
-    if let Some(approved_url) = load_approved_local_engine_url(workspace_root) {
+    if allow_approved_external
+        && let Some(approved_url) = load_approved_local_engine_url(workspace_root)
+    {
         let model_id = if !wire_model.trim().is_empty() {
             wire_model.to_owned()
         } else {
@@ -1491,11 +1494,13 @@ pub(crate) fn prepare_ask_dispatch(
                 def.display_name
             ));
         }
+        let allow_external = route_by_id("external_local").is_allowed(input.profile, input.offline);
         let plan = resolve_builtin_local_endpoint(
             input.selected_model_id,
             input.selected_model,
             &model_id,
             input.workspace_root,
+            allow_external,
             input.live_local_models,
             input.managed_llama,
         )?;
@@ -3476,11 +3481,12 @@ pub(crate) fn prepare_agent_dispatch(
     route_id: &str,
     selected_model_id: Option<&str>,
     selected_model: &str,
-    workspace_root: &Path,
-    readonly_host_dir: Option<&Path>,
+    roots: (&Path, Option<&Path>),
+    allow_approved_external: bool,
     managed_llama: &ManagedLlamaRuntime,
     live_local_models: &[ResolvedLocalModel],
 ) -> Result<PreparedAgentDispatch, String> {
+    let (workspace_root, readonly_host_dir) = roots;
     if route_id != "local" && route_id != "external_local" {
         return Err(format!(
             concat!(
@@ -3499,6 +3505,12 @@ pub(crate) fn prepare_agent_dispatch(
     };
     let wire_model = wire_model_id(route_id, selected_model_id, selected_model);
     if route_id == "external_local" {
+        if !allow_approved_external {
+            return Err(format!(
+                "{} is blocked under the current privacy posture. Your draft was preserved.",
+                route_by_id("external_local").display_name
+            ));
+        }
         let cfg = load_readonly_config(workspace_root, readonly_host_dir);
         let configured = load_approved_local_engine_url(workspace_root).or_else(|| {
             cfg.local_server_url
@@ -3520,6 +3532,7 @@ pub(crate) fn prepare_agent_dispatch(
         selected_model,
         &wire_model,
         workspace_root,
+        allow_approved_external,
         live_local_models,
         managed_llama,
     )?;

@@ -4431,12 +4431,13 @@ impl DesktopService {
         }
 
         let managed_llama = Arc::clone(&g.workspace_agent.managed_llama);
+        let allow_approved_external = route_by_id("external_local").is_allowed(profile, offline);
         let agent_prepared = prepare_agent_dispatch(
             &route_id,
             model_id.as_deref(),
             &model_name,
-            &workspace_root,
-            readonly_host_dir.as_deref(),
+            (&workspace_root, readonly_host_dir.as_deref()),
+            allow_approved_external,
             &managed_llama,
             &live_local_models,
         );

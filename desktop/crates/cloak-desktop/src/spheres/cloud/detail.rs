@@ -1778,7 +1778,7 @@ impl WorkspaceWindow {
         };
         cx.notify();
 
-        let svc_reload = self.service.clone();
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let oauth =
@@ -1800,6 +1800,9 @@ impl WorkspaceWindow {
                     )
                 })
                 .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();
@@ -1809,11 +1812,6 @@ impl WorkspaceWindow {
             let Ok(res) = rx.recv().await else {
                 return;
             };
-            if res.is_ok() {
-                cx.background_executor()
-                    .spawn(async move { svc_reload.door_gateway_reload_credentials() })
-                    .detach();
-            }
             let _ = weak.update(cx, |this, cx| {
                 let (_, now_live) = this.live_cloud_ctx(cx);
                 let locked = this.session.read(cx).locked;
@@ -1868,7 +1866,7 @@ impl WorkspaceWindow {
         };
         cx.notify();
 
-        let svc_reload = self.service.clone();
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let oauth = OrbioOAuthManager::new(data_dir);
@@ -1876,6 +1874,9 @@ impl WorkspaceWindow {
                 .disconnect_local()
                 .await
                 .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();
@@ -1885,11 +1886,6 @@ impl WorkspaceWindow {
             let Ok(res) = rx.recv().await else {
                 return;
             };
-            if res.is_ok() {
-                cx.background_executor()
-                    .spawn(async move { svc_reload.door_gateway_reload_credentials() })
-                    .detach();
-            }
             let _ = weak.update(cx, |this, cx| {
                 let (_, now_live) = this.live_cloud_ctx(cx);
                 let locked = this.session.read(cx).locked;
@@ -1955,6 +1951,21 @@ impl WorkspaceWindow {
                 stamp: live,
             });
         });
+    }
+
+    /// Detached off-Tokio listener so `door_gateway_reload_credentials` still runs if the window
+    /// entity drops after a Tokio OAuth/PKCE task commits credentials to disk.
+    fn spawn_deferred_credential_reload(&self, cx: &Context<Self>) -> smol::channel::Sender<()> {
+        let (tx, rx) = smol::channel::bounded(1);
+        let svc = self.service.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if rx.recv().await.is_ok() {
+                    svc.door_gateway_reload_credentials();
+                }
+            })
+            .detach();
+        tx
     }
 
     fn complete_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
@@ -2038,7 +2049,7 @@ impl WorkspaceWindow {
             });
         };
 
-        let svc_reload = self.service.clone();
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (op_gen, abort_slot) = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
@@ -2093,6 +2104,9 @@ impl WorkspaceWindow {
                 save_provider_api_key_in(&data_dir, "openrouter", api_key)
             }
             .await;
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();
@@ -2102,11 +2116,6 @@ impl WorkspaceWindow {
             let Ok(res) = rx.recv().await else {
                 return;
             };
-            if res.is_ok() {
-                cx.background_executor()
-                    .spawn(async move { svc_reload.door_gateway_reload_credentials() })
-                    .detach();
-            }
             let _ = weak.update(cx, |this, cx| {
                 let (_, now_live) = this.live_cloud_ctx(cx);
                 let locked = this.session.read(cx).locked;

@@ -10,7 +10,7 @@ use crate::domains::types::{
     LifecycleEvent, PresenceEvidence, ProverLeaseHandle, ServiceError, ServiceEvent,
     ServiceEventKind, TeardownAck,
 };
-use crate::domains::wallet_review::custody_bridge::OWNED_CLIPBOARD_MARKER;
+use crate::domains::wallet_review::custody_bridge::{OWNED_CLIPBOARD_MARKER, wipe_string};
 use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
 use crate::service::{DesktopService, broadcast_event, profile_to_wire, wire_to_profile};
 use uuid::Uuid;
@@ -61,8 +61,14 @@ impl Drop for OsAuthInProgressGuard<'_> {
 }
 
 impl DesktopService {
-    pub fn set_owned_clipboard_secret(&self, token: Option<String>) -> Result<(), ServiceError> {
+    pub fn set_owned_clipboard_secret(
+        &self,
+        mut token: Option<String>,
+    ) -> Result<(), ServiceError> {
         let marker = token.is_some().then(|| OWNED_CLIPBOARD_MARKER.to_owned());
+        if let Some(ref mut raw) = token {
+            wipe_string(raw);
+        }
         drop(token);
         let mut g = self.inner.lock().expect("service lock");
         g.meta.owned_clipboard_token = marker;
@@ -265,6 +271,7 @@ impl DesktopService {
         let mut preserved_claimed = Vec::new();
         let mut door_action: Option<DoorLifecycleAction> = None;
         let mut custody_teardown_reason: Option<&'static str> = None;
+        let mut custody_clear_tor_cache = false;
         let message: String;
 
         match event {
@@ -377,6 +384,7 @@ impl DesktopService {
                 door_action = Some(DoorLifecycleAction::TorChanged(avail));
                 if !avail {
                     custody_teardown_reason = Some("Tor route unavailable");
+                    custody_clear_tor_cache = true;
                 }
                 message = if avail {
                     "Tor route available.".into()
@@ -625,6 +633,9 @@ impl DesktopService {
             || custody_teardown_reason.is_some()
         {
             drop(g);
+            if custody_clear_tor_cache {
+                self.clear_custody_cached_tor();
+            }
             if let Some(reason) = custody_teardown_reason {
                 self.teardown_custody_sidecars(reason);
             }

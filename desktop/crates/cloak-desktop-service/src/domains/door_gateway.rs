@@ -522,9 +522,10 @@ fn open_credentials_non_mutating(data_dir: &Path, fixture_mode: bool) -> Encrypt
             "Fixture pilot isolates host cloud credentials.",
         );
     }
-    let is_regular = fs::symlink_metadata(&cred_path)
-        .ok()
-        .is_some_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    let is_regular = reject_symlink_path(&cred_path).is_ok()
+        && fs::symlink_metadata(&cred_path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
     if !is_regular {
         return EncryptedCredentialStore::open_locked(
             &cred_path,
@@ -2372,15 +2373,16 @@ impl DesktopService {
             return self.door_gateway_snapshot();
         }
         let _paranoid_guard = lock_unpoison(&rt.paranoid_op_lock);
+        if rt.closed.load(Ordering::Acquire) {
+            lock_unpoison(&rt.state).action_error =
+                Some("CloakDoor gateway has been shut down.".to_owned());
+            rt.notify_ui();
+            return self.door_gateway_snapshot();
+        }
         let already = rt.paranoid_enabled_atomic.load(Ordering::Acquire);
-        let (session_locked, cur_profile, cur_offline, cur_save_history) = {
+        let (session_locked, mut cur_profile) = {
             let g = self.inner.lock().expect("service lock");
-            (
-                g.meta.locked,
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.workspace_agent.save_history_enabled,
-            )
+            (g.meta.locked, wire_to_profile(&g.meta.security_profile))
         };
         if already == enabled {
             if !session_locked {
@@ -2410,6 +2412,25 @@ impl DesktopService {
 
         if enabled {
             let _ = self.refresh_local_models_off_lock();
+            // Re-check lock & posture after off-lock model discovery to close lock-transition races.
+            let (locked_now, cur_offline, cur_save_history) = {
+                let g = self.inner.lock().expect("service lock");
+                cur_profile = wire_to_profile(&g.meta.security_profile);
+                (
+                    g.meta.locked,
+                    g.meta.offline_session_enforced,
+                    g.workspace_agent.save_history_enabled,
+                )
+            };
+            if locked_now || rt.closed.load(Ordering::Acquire) {
+                lock_unpoison(&rt.state).action_error = Some(if locked_now {
+                    "Unlock Cloak before turning on Paranoid Mode.".to_owned()
+                } else {
+                    "CloakDoor gateway has been shut down.".to_owned()
+                });
+                rt.notify_ui();
+                return self.door_gateway_snapshot();
+            }
             let prev_cfg = rt.door_state.config();
             let updated_cfg = rt.door_state.update_config(|c| {
                 c.firewall_snapshot.security_profile = cur_profile;

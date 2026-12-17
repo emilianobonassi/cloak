@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::domains::model_share::{
     AdoptedLocalModelEntry, available_volume_bytes, compute_imported_model_key,
+    load_valid_adopted_local_models_readonly,
 };
 use crate::domains::workspace_agent::runtime::{imported_model_labels, inspect_imported_model};
 use crate::domains::workspace_agent::sha256_hex;
@@ -2253,20 +2254,44 @@ impl DesktopService {
 
         let slot = kv_slot_for_service(self);
         let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = self.data_dir();
+        let (data_dir, ro_dir) = {
+            let g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err("Unlock Cloak before importing a local model.".into());
+            }
+            let dir = g
+                .db_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
+            (dir, g.readonly_host_dir.clone())
+        };
         let mut persisted = load_persisted_imported_models_readonly(&data_dir);
+        // Resolve persisted & read-only host entries strictly off-lock so disk I/O never
+        // blocks `ServiceInner` and new imports never shadow same-named `readonly_host_dir` keys.
+        let mut disk_known: Vec<(String, PathBuf)> = persisted
+            .iter()
+            .filter(|item| !item.model_id.trim().is_empty())
+            .map(|item| {
+                let p = fs::canonicalize(&item.path).unwrap_or_else(|_| PathBuf::from(&item.path));
+                (item.model_id.clone(), p)
+            })
+            .collect();
+        if let Some(ro) = ro_dir.as_deref().filter(|ro| *ro != data_dir.as_path()) {
+            for item in load_valid_adopted_local_models_readonly(ro) {
+                if !item.model_id.trim().is_empty() {
+                    disk_known.push((item.model_id, item.file_path));
+                }
+            }
+        }
         let model_id = {
             let g = self.inner.lock().expect("service lock");
             if g.meta.locked {
                 return Err("Unlock Cloak before importing a local model.".into());
             }
             let mut known = g.workspace_agent.imported_local_models.clone();
-            for item in &persisted {
-                if !item.model_id.trim().is_empty() && !known.contains_key(&item.model_id) {
-                    let p =
-                        fs::canonicalize(&item.path).unwrap_or_else(|_| PathBuf::from(&item.path));
-                    known.insert(item.model_id.clone(), p);
-                }
+            for (id, p) in disk_known {
+                known.entry(id).or_insert(p);
             }
             compute_imported_model_key(&known, &canon)
         };
