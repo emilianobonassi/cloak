@@ -158,8 +158,8 @@ pub struct MalibuAgentRoutePlan {
     pub allowed_by_posture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<String>,
-    pub api_key_configured: bool,
-    pub privacy_shield_enabled: bool,
+    pub api_key_configured: Option<bool>,
+    pub privacy_shield_enabled: Option<bool>,
     pub tor_requested: bool,
     pub tor_running: bool,
     pub hosting_platform_note: String,
@@ -176,8 +176,8 @@ pub struct MalibuRoutePlanInput<'a> {
     pub offline_session_enforced: bool,
     pub via_tor: bool,
     pub tor_running: bool,
-    pub privacy_shield_enabled: bool,
-    pub api_key_configured: bool,
+    pub privacy_shield_enabled: Option<bool>,
+    pub api_key_configured: Option<bool>,
     pub harness_filter: Option<&'a str>,
 }
 
@@ -324,7 +324,7 @@ fn find_stat<'a>(
             let tail = status_id?.rsplit('/').next().map(norm)?;
             stats
                 .iter()
-                .find(|(k, _)| tail.starts_with(*k))
+                .find(|(k, _)| !k.is_empty() && tail.starts_with(*k))
                 .map(|(_, v)| v)
         })
 }
@@ -407,7 +407,10 @@ pub fn parse_malibu_pool_snapshot(
                 .or_else(|| {
                     status_by_key
                         .iter()
-                        .find(|(k, _)| k.rsplit('/').next().is_some_and(|t| t.starts_with(&key)))
+                        .find(|(k, _)| {
+                            !key.is_empty()
+                                && k.rsplit('/').next().is_some_and(|t| t.starts_with(&key))
+                        })
                         .map(|(_, v)| *v)
                 });
             let sid = joined.map(|s| s.id.clone());
@@ -571,13 +574,7 @@ pub async fn fetch_malibu_pool_snapshot(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(20));
     if via_tor {
-        let proxy_url = tor_socks_proxy
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                "Tor routing is enabled for Malibu, and Tor is stopped. Start Tor or disable Tor routing."
-                    .to_string()
-            })?;
+        let proxy_url = validate_tor_socks_proxy(tor_socks_proxy)?;
         builder = builder
             .proxy(Proxy::all(proxy_url).map_err(|e| format!("Invalid Tor SOCKS proxy: {e}"))?);
     } else {
@@ -673,14 +670,44 @@ pub fn save_cached_malibu_pool_snapshot(
         .map_err(|e| e.to_string())
 }
 
+const MAX_MALIBU_MODEL_ID_LEN: usize = 160;
+
+fn validate_tor_socks_proxy(tor_socks_proxy: Option<&str>) -> Result<&str, String> {
+    let proxy_url = tor_socks_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Tor routing is enabled for Malibu, and Tor is stopped. Start Tor or disable Tor routing."
+                .to_string()
+        })?;
+    let rest = proxy_url.strip_prefix("socks5h://").ok_or_else(|| {
+        "Tor proxy must use socks5h:// so DNS lookups stay inside Tor.".to_string()
+    })?;
+    if rest.trim().is_empty() {
+        return Err("Tor proxy must include a host after socks5h://.".to_string());
+    }
+    Ok(proxy_url)
+}
+
+/// Sanitizes a model ID with a strict ASCII allowlist before interpolating into shell/TOML snippets.
+pub fn sanitize_malibu_model_id(raw: Option<&str>) -> String {
+    raw.map(|s| s.trim_matches([' ', '\t']))
+        .filter(|m| {
+            !m.is_empty()
+                && m.len() <= MAX_MALIBU_MODEL_ID_LEN
+                && *m != "cloak-local"
+                && m.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+                })
+        })
+        .unwrap_or(MALIBU_DEFAULT_MODEL)
+        .to_string()
+}
+
 /// Builds a secret-free Cloak Incognito (`127.0.0.1:<port>/v1`) coding-agent routing plan.
 pub fn build_malibu_agent_route_plan(input: MalibuRoutePlanInput<'_>) -> MalibuAgentRoutePlan {
-    let model = input
-        .model_id
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "cloak-local")
-        .unwrap_or(MALIBU_DEFAULT_MODEL)
-        .to_string();
+    let model = sanitize_malibu_model_id(input.model_id);
     let base_url = format!("http://127.0.0.1:{}/v1", input.door_port);
     let block_reason = if input.offline_session_enforced {
         Some("Offline Session is active — disable Offline Session to reach Malibu.".into())
@@ -903,12 +930,14 @@ mod tests {
             offline_session_enforced: false,
             via_tor: false,
             tor_running: false,
-            privacy_shield_enabled: true,
-            api_key_configured: false,
+            privacy_shield_enabled: Some(true),
+            api_key_configured: Some(false),
             harness_filter: None,
         });
         assert!(!blocked.allowed_by_posture);
         assert_eq!(blocked.model_id, MALIBU_DEFAULT_MODEL);
+        assert_eq!(blocked.privacy_shield_enabled, Some(true));
+        assert_eq!(blocked.api_key_configured, Some(false));
         assert!(blocked.block_reason.is_some());
 
         let tor_blocked = build_malibu_agent_route_plan(MalibuRoutePlanInput {
@@ -918,12 +947,108 @@ mod tests {
             offline_session_enforced: false,
             via_tor: true,
             tor_running: false,
-            privacy_shield_enabled: true,
-            api_key_configured: true,
+            privacy_shield_enabled: None,
+            api_key_configured: None,
             harness_filter: Some("codex"),
         });
         assert!(!tor_blocked.allowed_by_posture);
+        assert_eq!(tor_blocked.privacy_shield_enabled, None);
+        assert_eq!(tor_blocked.api_key_configured, None);
         assert_eq!(tor_blocked.recipes.len(), 1);
         assert_eq!(tor_blocked.recipes[0].id, "codex");
+    }
+
+    #[test]
+    fn sanitize_model_id_rejects_shell_and_toml_injection_and_oversized_inputs() {
+        assert_eq!(
+            sanitize_malibu_model_id(Some("  zai-org/GLM-5.3-Flash:free@v1_0.1  ")),
+            "zai-org/GLM-5.3-Flash:free@v1_0.1"
+        );
+        let max_valid = "a".repeat(MAX_MALIBU_MODEL_ID_LEN);
+        assert_eq!(sanitize_malibu_model_id(Some(&max_valid)), max_valid);
+
+        let too_long = "a".repeat(MAX_MALIBU_MODEL_ID_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "cloak-local",
+            "glm\"; rm -rf / #",
+            "glm$(id)",
+            "glm`id`",
+            "glm\\nmodel",
+            "glm\nexport EVIL=1",
+            "glm\n",
+            "glm\revil",
+            "glm with space",
+            "glm\x00null",
+            &too_long,
+        ] {
+            assert_eq!(
+                sanitize_malibu_model_id(Some(bad)),
+                MALIBU_DEFAULT_MODEL,
+                "expected fallback for {bad:?}"
+            );
+            let plan = build_malibu_agent_route_plan(MalibuRoutePlanInput {
+                door_port: 8742,
+                model_id: Some(bad),
+                profile: SecurityProfile::PrivateCloud,
+                offline_session_enforced: false,
+                via_tor: false,
+                tor_running: false,
+                privacy_shield_enabled: None,
+                api_key_configured: None,
+                harness_filter: None,
+            });
+            assert_eq!(plan.model_id, MALIBU_DEFAULT_MODEL);
+            assert!(
+                plan.env_snippet
+                    .contains(&format!("OPENAI_MODEL=\"{MALIBU_DEFAULT_MODEL}\""))
+            );
+            let codex = plan.recipes.iter().find(|r| r.id == "codex").unwrap();
+            assert!(
+                codex
+                    .snippet
+                    .contains(&format!("model = \"{MALIBU_DEFAULT_MODEL}\""))
+            );
+        }
+    }
+
+    #[test]
+    fn empty_keys_never_prefix_match_and_tor_proxy_requires_socks5h() {
+        let status = br#"{"status":"ok","models":[{"id":"org/alpha-7b","slots_free":2}]}"#;
+        let stats = br#"{"models":{"":{"ttft_p50_ms":999}}}"#;
+        let models = br#"{"data":[{"id":""},{"id":"org/alpha-7b"}]}"#;
+        let snap = parse_malibu_pool_snapshot(
+            Some(status),
+            Some(stats),
+            Some(models),
+            Vec::new(),
+            None,
+            "2026-12-17T00:00:00Z".into(),
+        );
+        let empty = snap.models.iter().find(|m| m.id.is_empty()).unwrap();
+        assert_eq!(empty.slots_free, 0);
+        assert_eq!(empty.status_id, None);
+        let alpha = snap.models.iter().find(|m| m.id == "org/alpha-7b").unwrap();
+        assert_eq!(alpha.slots_free, 2);
+        assert_eq!(alpha.ttft_p50_ms, None);
+
+        assert_eq!(
+            validate_tor_socks_proxy(Some("socks5h://127.0.0.1:9050")),
+            Ok("socks5h://127.0.0.1:9050")
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("socks5://127.0.0.1:9050"),
+            Some("http://127.0.0.1:8080"),
+            Some("socks5h://"),
+            Some("socks5h://   "),
+        ] {
+            assert!(
+                validate_tor_socks_proxy(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
     }
 }

@@ -398,8 +398,8 @@ export interface MalibuAgentRoutePlanDto {
   apiKeyPolicy: string;
   allowedByPosture: boolean;
   blockReason?: string | null;
-  apiKeyConfigured: boolean;
-  privacyShieldEnabled: boolean;
+  apiKeyConfigured: boolean | null;
+  privacyShieldEnabled: boolean | null;
   torRequested: boolean;
   torRunning: boolean;
   hostingPlatformNote: string;

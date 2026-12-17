@@ -14,6 +14,23 @@ public enum MalibuEndpoints {
     public static let installScriptURL = URL(string: "https://get.malibu.tech/install.sh")!
     public static let uninstallScriptURL = URL(string: "https://get.malibu.tech/uninstall.sh")!
     public static let defaultChatModel = "glm-5.3-flash-uncensored"
+    public static let maxModelIDLength = 160
+
+    public static func sanitizeModelID(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        let utf8 = trimmed.utf8
+        guard !utf8.isEmpty, utf8.count <= maxModelIDLength, trimmed != "cloak-local",
+              utf8.allSatisfy(isAllowedModelByte)
+        else { return defaultChatModel }
+        return trimmed
+    }
+
+    private static func isAllowedModelByte(_ b: UInt8) -> Bool {
+        (0x30...0x39).contains(b)
+            || (0x41...0x5A).contains(b)
+            || (0x61...0x7A).contains(b)
+            || b == 0x2E || b == 0x5F || b == 0x3A || b == 0x2F || b == 0x40 || b == 0x2D
+    }
 }
 
 public struct MalibuPoolSummary: Codable, Equatable, Sendable {
@@ -304,7 +321,10 @@ public enum MalibuCatalogBridge {
         let canonical = entry?.id ?? statusModelID
         let stats = statsByModel[canonical] ?? statsByModel[statusModelID]
             ?? statsByModel.first { $0.key.lowercased() == canonical.lowercased() }?.value
-            ?? statsByModel.first { tail.hasPrefix($0.key.lowercased()) }?.value
+            ?? statsByModel.first {
+                let key = $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !key.isEmpty && tail.hasPrefix(key)
+            }?.value
         return JoinedModel(canonicalID: canonical, entry: entry, stats: stats)
     }
 }

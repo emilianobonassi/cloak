@@ -515,4 +515,43 @@ struct MalibuTests {
         #expect(summary.tier == "Trusted")
         #expect(summary.activeSlots == 2)
     }
+
+    @Test("Model ID sanitizer rejects shell injection and empty stats keys never prefix-match")
+    func modelSanitizerAndEmptyStatsKeyGuard() throws {
+        #expect(
+            MalibuEndpoints.sanitizeModelID("  zai-org/GLM-5.3-Flash:free@v1_0.1  ")
+                == "zai-org/GLM-5.3-Flash:free@v1_0.1"
+        )
+        let maxValid = String(repeating: "a", count: MalibuEndpoints.maxModelIDLength)
+        #expect(MalibuEndpoints.sanitizeModelID(maxValid) == maxValid)
+
+        let badInputs = [
+            "",
+            "   ",
+            "cloak-local",
+            "glm\"; rm -rf / #",
+            "glm$(id)",
+            "glm`id`",
+            "glm\\nmodel",
+            "glm\nexport EVIL=1",
+            "glm\n",
+            "glm\revil",
+            "glm with space",
+            "glm\u{0000}null",
+            String(repeating: "a", count: MalibuEndpoints.maxModelIDLength + 1),
+        ]
+        for bad in badInputs {
+            #expect(MalibuEndpoints.sanitizeModelID(bad) == MalibuEndpoints.defaultChatModel)
+        }
+
+        let emptyStatJSON = Data(#"{"models":{"":{"ttft_p50_ms":999},"   ":{"ttft_p50_ms":888}}}"#.utf8)
+        let emptyStats = try JSONDecoder().decode(MalibuModelStatsResponse.self, from: emptyStatJSON)
+        let statsMap = Dictionary(uniqueKeysWithValues: emptyStats.models.map { ($0.model, $0) })
+        let joined = MalibuCatalogBridge.resolve(
+            statusModelID: "org/unlisted-model",
+            catalog: nil,
+            statsByModel: statsMap
+        )
+        #expect(joined.stats == nil)
+    }
 }

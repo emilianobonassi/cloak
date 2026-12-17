@@ -307,11 +307,26 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
     )
     .unwrap();
     assert_eq!(plan["plan"]["allowedByPosture"], json!(true));
+    assert_eq!(plan["plan"]["privacyShieldEnabled"], json!(null));
+    assert_eq!(plan["plan"]["apiKeyConfigured"], json!(null));
     assert_eq!(
         plan["plan"]["cloakBaseUrl"],
         json!("http://127.0.0.1:8742/v1")
     );
     assert_eq!(plan["plan"]["recipes"][0]["id"], json!("codex"));
+
+    let injected = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_agent_route_plan",
+        &json!({ "model": "bad\"$(id)`id`\n" }),
+        &cloud_ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        injected["plan"]["modelId"],
+        json!("glm-5.3-flash-uncensored")
+    );
 
     let remote_pool_err = dispatch_domain_mcp_tool_sync(
         &data_dir,

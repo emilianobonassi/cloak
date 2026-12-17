@@ -56,11 +56,12 @@ export function MalibuCloudPanel({
   useEffect(() => {
     if (!canQuery) {
       poolAct.invalidate();
+      poolAct.clearError();
       setPool(null);
       return;
     }
     void poolAct.run();
-  }, [canQuery, poolAct.invalidate, poolAct.run]);
+  }, [canQuery, poolAct.clearError, poolAct.invalidate, poolAct.run]);
 
   useEffect(() => {
     void planAct.run(activeModel);

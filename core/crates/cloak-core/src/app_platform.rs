@@ -1195,8 +1195,8 @@ fn dispatch_malibu_mcp_tool(
                     offline_session_enforced: ctx.offline_session_enforced,
                     via_tor,
                     tor_running,
-                    privacy_shield_enabled: true,
-                    api_key_configured: false,
+                    privacy_shield_enabled: None,
+                    api_key_configured: None,
                     harness_filter: args.get("harness").and_then(Value::as_str),
                 },
             );

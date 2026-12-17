@@ -31,6 +31,7 @@ test("Windows/Linux MalibuCloudPanel & Tauri IPC wire pool telemetry, agent rout
   assert.match(panel, /getMalibuAgentRoutePlan/);
   assert.match(panel, /setDefaultRoute\("malibu"\)/);
   assert.match(panel, /malibuAttribution/);
+  assert.match(panel, /poolAct\.clearError\(\)/);
   assert.doesNotMatch(panel, /PaginatedList|ShowMoreFooter|PagedListFooter/);
   assert.doesNotMatch(panel, /fail[- ]?closed/i);
 

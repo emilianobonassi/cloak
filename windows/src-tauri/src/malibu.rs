@@ -90,8 +90,8 @@ pub fn get_malibu_agent_route_plan(
         offline_session_enforced: cfg.offline_session_enforced,
         via_tor: fw.token_tor,
         tor_running: runtime.tor_manager.socks_addr().is_some(),
-        privacy_shield_enabled: shield_on,
-        api_key_configured: has_key,
+        privacy_shield_enabled: Some(shield_on),
+        api_key_configured: Some(has_key),
         harness_filter: harness.as_deref(),
     }))
 }

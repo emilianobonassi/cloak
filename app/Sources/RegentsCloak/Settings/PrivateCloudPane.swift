@@ -431,7 +431,7 @@ struct PrivateCloudPane: View {
                         }
                     }
                 }
-                if let st = store?.status {
+                if let store, store.canUseNetwork(settings: settings), let st = store.status {
                     LabeledContent("Live pool") {
                         Text(verbatim: "\(st.pool.ready)/\(st.pool.totalProviders) Apple Silicon hosts ready")
                             .font(.caption.monospacedDigit())

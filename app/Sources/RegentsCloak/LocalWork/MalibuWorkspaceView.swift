@@ -55,17 +55,17 @@ struct MalibuWorkspaceView: View {
         }
         .textSelection(.enabled)
         .task(id: "\(isVisible)|\(settings.effectiveSecurityProfile.rawValue)|\(settings.offlineSessionEnforced)") {
+            if !store.canUseNetwork(settings: settings) {
+                store.clearForPostureChange()
+                return
+            }
             guard isVisible else {
                 store.cancelTelemetryRefresh()
                 return
             }
             await store.refreshKeychainPresence()
             await store.refreshLocalHostProbe()
-            if store.canUseNetwork(settings: settings) {
-                store.refreshPublicTelemetry(settings: settings)
-            } else {
-                store.clearForPostureChange()
-            }
+            store.refreshPublicTelemetry(settings: settings)
         }
         .confirmationDialog(
             "Run Verified Dry-Run Preview?",
@@ -163,11 +163,12 @@ struct MalibuWorkspaceView: View {
 
     private func agentRoutingCard(allowed: Bool) -> some View {
         let activeModel = settings.compatModel(for: .malibu)
+        let safeModel = MalibuEndpoints.sanitizeModelID(activeModel)
         let isDefault = settings.doorPayment == .malibu
         let receipts = (AppDelegate.current?.door.spendSnapshot.recentReceipts ?? [])
             .filter { $0.provider.lowercased().contains("malibu") }
         let envSnippet = "export OPENAI_BASE_URL=\"http://127.0.0.1:\(settings.doorPort)/v1\"\n"
-            + "export OPENAI_API_KEY=\"<Cloak Connected App token>\"\nexport OPENAI_MODEL=\"\(activeModel)\""
+            + "export OPENAI_API_KEY=\"<Cloak Connected App token>\"\nexport OPENAI_MODEL=\"\(safeModel)\""
         return card {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
                 TMFlowLayout(spacing: 6) {
@@ -177,7 +178,7 @@ struct MalibuWorkspaceView: View {
             } trailing: {
                 TMFlowLayout(spacing: 8) {
                     Button(isDefault ? "Sync Model to Agents" : "Route Agents via Malibu") {
-                        store.routeAgentsViaMalibu(settings: settings, modelID: activeModel)
+                        store.routeAgentsViaMalibu(settings: settings, modelID: safeModel)
                     }.buttonStyle(.borderedProminent).controlSize(.small).fixedSize().disabled(!allowed || !store.hasApiKey)
                     CopyButton("Copy Env", text: envSnippet)
                 }
