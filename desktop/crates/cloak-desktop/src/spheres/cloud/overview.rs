@@ -28,8 +28,11 @@ use cloak_core::provider_registry::{
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::spend_guard::SpendPolicy;
 use cloak_core::state::CURRENT_WALLET_TERMS_VERSION;
-use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
+use cloak_core::storage::{
+    SecretStore, make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path,
+};
 use cloak_core::vault::{VaultEnvelope, WalletKind, WalletRecoveryVault, is_valid_evm_address};
+use cloak_desktop_service::ServiceSnapshot;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, check_row, choice_btn,
     choice_strip, empty_group, end_truncate, format_usd_micros, grouped_rows, header_bar,
@@ -356,13 +359,14 @@ fn parse_circle_iris_fast_fee_bps(iris_val: &Value) -> Option<u64> {
 
 async fn fetch_live_bridge_quote(
     data_dir: PathBuf,
-    origin: BridgeAsset,
-    dest: BridgeAsset,
+    route: (BridgeAsset, BridgeAsset),
     amount_preset: &'static str,
+    spend_policy: SpendPolicy,
     via_tor: bool,
     tor_proxy: Option<String>,
     stamp: CloudPostureStamp,
 ) -> Result<LiveBridgeQuoteView, String> {
+    let (origin, dest) = route;
     if stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud {
         return Err(
             "Cross-rail bridge quotes require Private cloud with Offline Session off.".into(),
@@ -370,6 +374,19 @@ async fn fetch_live_bridge_quote(
     }
     if origin == dest {
         return Err("Choose two different networks to bridge between.".into());
+    }
+    // Reject disallowed routes before looking up or sending either wallet address.
+    if spend_policy.enabled {
+        for asset in [origin, dest] {
+            if !spend_policy.allowed_networks.contains(&asset.network_id()) {
+                return Err(
+                    cloak_core::bridge::CrossRailBridgeViolation::NetworkBlocked(
+                        asset.network_id(),
+                    )
+                    .to_string(),
+                );
+            }
+        }
     }
     let amount_atomic = origin
         .parse_atomic_amount(amount_preset)
@@ -430,7 +447,7 @@ async fn fetch_live_bridge_quote(
     let quote = parse_relay_quote_v2(&payload, origin, dest, &user_addr, &amount_atomic)?;
     let policy_violation = CrossRailBridgePolicy::validate(
         SecurityProfile::PrivateCloud,
-        &SpendPolicy::default(),
+        &spend_policy,
         origin,
         dest,
         &recipient_addr,
@@ -715,6 +732,8 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
     }
 }
 
+// Core opens credentials and imports archives by path. Keep the bounded reads until
+// those APIs can consume the checked bytes directly. A path can change on reopen.
 fn export_cloakvault_to_path(
     data_dir: &Path,
     dest: &Path,
@@ -808,7 +827,25 @@ pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div 
         .child(format!("{} {}", tag_marker(meta.id), meta.label))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultAction {
+    Export,
+    Import,
+    Verify,
+}
+
 impl WorkspaceWindow {
+    fn cloud_overview_session(&self, cx: &App) -> Option<ServiceSnapshot> {
+        let session = self.session.read(cx);
+        if session.locked || self.is_any_break_ui_active(cx) {
+            return None;
+        }
+        self.service
+            .snapshot()
+            .ok()
+            .filter(|s| !s.locked && s.service_generation == session.service_generation)
+    }
+
     fn trigger_bridge_journal_scan(&self, cx: &mut Context<Self>) {
         if !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
@@ -847,18 +884,20 @@ impl WorkspaceWindow {
 
     fn trigger_live_bridge_quote(&self, cx: &mut Context<Self>) {
         self.ensure_cloud_session_observer(cx);
-        let sess = self.session.read(cx).clone();
-        if sess.locked
-            || sess.offline_session_enforced
-            || sess.security_profile != SecurityProfile::PrivateCloud
-        {
+        let Some(sess) = self.cloud_overview_session(cx) else {
+            return;
+        };
+        if sess.offline_session_enforced || sess.security_profile != SecurityProfile::PrivateCloud {
             return;
         }
         let (origin, dest, amount_preset, via_tor, live, op_gen, abort_slot) = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
-            if !st.terms_accepted || st.bridge_origin == st.bridge_dest {
+            if !st.terms_accepted
+                || st.bridge_origin == st.bridge_dest
+                || (st.token_tor && !sess.tor_available)
+            {
                 return;
             }
             let live = st.live_stamp(
@@ -894,14 +933,16 @@ impl WorkspaceWindow {
         cx.notify();
 
         let data_dir = self.service.data_dir();
+        let policy = self.service.door_gateway_spend_policy();
+        let spend_policy = policy.clone();
         let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let res = fetch_live_bridge_quote(
                 data_dir,
-                origin,
-                dest,
+                (origin, dest),
                 amount_preset,
+                spend_policy,
                 via_tor,
                 tor_proxy,
                 live,
@@ -917,12 +958,7 @@ impl WorkspaceWindow {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
-                let s = this.session.read(cx).clone();
-                let eff = if s.offline_session_enforced {
-                    SecurityProfile::LocalOnly
-                } else {
-                    s.security_profile
-                };
+                let session = this.cloud_overview_session(cx);
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -931,19 +967,24 @@ impl WorkspaceWindow {
                 }
                 st.bridge_quote_abort.disarm();
                 st.bridge_quote_busy = false;
+                st.bridge_status_note = None;
+                let Some(s) = session else {
+                    return cx.notify();
+                };
                 let now_live = st.live_stamp(
                     s.policy_epoch,
                     s.service_generation,
-                    eff,
+                    s.security_profile,
                     s.offline_session_enforced,
                     s.tor_available,
                 );
-                if s.locked
-                    || now_live != live
+                if now_live != live
                     || !st.terms_accepted
+                    || st.token_tor != via_tor
                     || st.bridge_origin != origin
                     || st.bridge_dest != dest
                     || st.bridge_amount_preset != amount_preset
+                    || this.service.door_gateway_spend_policy() != policy
                 {
                     return cx.notify();
                 }
@@ -985,12 +1026,10 @@ impl WorkspaceWindow {
 
     fn trigger_vault_disk_inspect(&self, cx: &mut Context<Self>) {
         self.ensure_cloud_session_observer(cx);
-        if self.session.read(cx).locked {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note =
-                    Some("Unlock Cloak before inspecting the encrypted keystore.".into());
-            });
-        }
+        let Some(session) = self.cloud_overview_session(cx) else {
+            return;
+        };
+        let generation = session.service_generation;
         self.trigger_bridge_journal_scan(cx);
         let data_dir = self.service.data_dir();
         let op_gen = {
@@ -1010,7 +1049,7 @@ impl WorkspaceWindow {
                 .spawn(async move { inspect_vault_and_backups_readonly(&data_dir) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let locked = this.session.read(cx).locked;
+                let unlocked = this.cloud_overview_session(cx).is_some_and(|s| s.service_generation == generation);
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -1018,7 +1057,8 @@ impl WorkspaceWindow {
                     return;
                 }
                 st.vault_busy = false;
-                if locked {
+                if !unlocked {
+                    st.vault_status_note = None;
                     return cx.notify();
                 }
                 st.vault_status_note = Some(format!(
@@ -1044,236 +1084,111 @@ impl WorkspaceWindow {
                 .read_for(&self.window_id);
             (st.vault_passphrase_input, st.vault_confirm_input)
         };
-        if let Some(i) = p1 {
-            i.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
-        if let Some(i) = p2 {
-            i.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        for input in [p1, p2].into_iter().flatten() {
+            input.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+                s.set_masked(true, window, cx);
+            });
         }
     }
 
-    fn trigger_vault_export_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
-            self.clear_vault_passphrase_inputs(window, cx);
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note =
-                    Some("Unlock Cloak before exporting a .cloakvault backup.".into());
-            });
-        }
-        let (terms_ok, pass, confirm) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .read_for(&self.window_id);
-            let p1 = SecretBuf::new(
-                st.vault_passphrase_input
-                    .as_ref()
-                    .map(|i| i.read(cx).value().to_string())
-                    .unwrap_or_default(),
-            );
-            let p2 = SecretBuf::new(
-                st.vault_confirm_input
-                    .as_ref()
-                    .map(|i| i.read(cx).value().to_string())
-                    .unwrap_or_default(),
-            );
-            (st.terms_accepted, p1, p2)
-        };
-        if !terms_ok {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note =
-                    Some("Accept the Self-Custodial Terms Gate before exporting.".into());
-            });
-        }
-        if pass.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note = Some(format!(
-                    "Use a recovery passphrase of at least {} characters.",
-                    WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
-                ));
-            });
-        }
-        if pass != confirm {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note =
-                    Some("Recovery passphrase and confirmation do not match.".into());
-            });
-        }
-        self.clear_vault_passphrase_inputs(window, cx);
-        let default_dir = self.service.data_dir().join("backups");
-        let suggested = format!("cloak-recovery-{}.cloakvault", Utc::now().format("%Y%m%d"));
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-        let pass_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(pass)));
-        let op_gen = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            if let Some(prev) = st.pending_vault_passphrase.take()
-                && let Ok(mut g) = prev.lock()
-            {
-                *g = None;
-            }
-            st.pending_vault_passphrase = Some(std::sync::Arc::clone(&pass_slot));
-            st.vault_op_gen = st.vault_op_gen.saturating_add(1);
-            st.vault_busy = true;
-            st.vault_status_note =
-                Some("Choose a destination for your encrypted .cloakvault archive…".into());
-            st.vault_op_gen
-        };
-        cx.notify();
-
-        let data_dir = self.service.data_dir();
-        let svc_check = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
-            let take_pass = |slot: &std::sync::Arc<std::sync::Mutex<Option<SecretBuf>>>| {
-                slot.lock().ok().and_then(|mut g| g.take())
-            };
-            let Some(dest_path) = picked else {
-                let _ = take_pass(&pass_slot);
-                let _ = weak.update(cx, |this, cx| {
-                    let st = cx
-                        .default_global::<CloudSphereGlobal>()
-                        .entry_mut(&this.window_id);
-                    if st.vault_op_gen == op_gen {
-                        st.pending_vault_passphrase = None;
-                        st.vault_busy = false;
-                        st.vault_status_note = Some("Export cancelled.".into());
-                        cx.notify();
-                    }
-                });
-                return;
-            };
-            let allowed = weak
-                .update(cx, |this, cx| {
-                    let in_break = this.is_any_break_ui_active(cx);
-                    let unlocked = !this.session.read(cx).locked
-                        && svc_check.snapshot().is_ok_and(|s| !s.locked);
-                    let st = cx
-                        .default_global::<CloudSphereGlobal>()
-                        .entry_mut(&this.window_id);
-                    if st.vault_op_gen != op_gen || !st.terms_accepted || in_break || !unlocked {
-                        if st.vault_op_gen == op_gen {
-                            st.pending_vault_passphrase = None;
-                            st.vault_busy = false;
-                            st.vault_status_note =
-                                Some("Export cancelled because session or state changed.".into());
-                            cx.notify();
-                        }
-                        return false;
-                    }
-                    st.pending_vault_passphrase = None;
-                    true
-                })
-                .unwrap_or(false);
-            let Some(pass) = (if allowed {
-                take_pass(&pass_slot)
-            } else {
-                let _ = take_pass(&pass_slot);
-                None
-            }) else {
-                return;
-            };
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    if !svc_check.snapshot().is_ok_and(|s| !s.locked) {
-                        return Err("Export cancelled because Cloak was locked.".into());
-                    }
-                    let sum = export_cloakvault_to_path(&data_dir, &dest_path, pass.as_str())?;
-                    let rep = inspect_vault_and_backups_readonly(&data_dir);
-                    Ok::<(VaultExportSummary, VaultDiskReport), String>((sum, rep))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let locked = this.session.read(cx).locked;
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.vault_op_gen != op_gen {
-                    return;
-                }
-                st.vault_busy = false;
-                if locked {
-                    return cx.notify();
-                }
-                st.vault_status_note = Some(match res {
-                    Ok((sum, rep)) => {
-                        st.vault_disk_report = Some(rep);
-                        format!(
-                            "{} (sha256:{}… · 0600 atomic write).",
-                            sum.summary, sum.sha256_prefix
-                        )
-                    }
-                    Err(err) => format!("Export failed: {err}"),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn trigger_vault_open_picker(
+    fn trigger_vault_picker(
         &self,
-        import_into_store: bool,
+        action: VaultAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
+        self.ensure_cloud_session_observer(cx);
+        let Some(session) = self.cloud_overview_session(cx) else {
             self.clear_vault_passphrase_inputs(window, cx);
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note = Some(
-                    "Unlock Cloak before verifying or importing a .cloakvault archive.".into(),
-                );
-            });
-        }
-        let (terms_ok, pass) = {
+            return;
+        };
+        let generation = session.service_generation;
+        let (terms, pass, matches) = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .read_for(&self.window_id);
-            let p1 = SecretBuf::new(
+            let pass = SecretBuf::new(
                 st.vault_passphrase_input
                     .as_ref()
                     .map(|i| i.read(cx).value().to_string())
                     .unwrap_or_default(),
             );
-            (st.terms_accepted, p1)
+            let matches = action != VaultAction::Export
+                || st
+                    .vault_confirm_input
+                    .as_ref()
+                    .is_some_and(|i| i.read(cx).value().as_str() == pass.as_str());
+            (st.terms_accepted, pass, matches)
         };
-        if import_into_store && !terms_ok {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note =
-                    Some("Accept the Self-Custodial Terms Gate before importing wallets.".into());
-            });
-        }
-        if pass.trim().is_empty() {
-            return self.update_cloud_ui(cx, |st| {
-                st.vault_status_note = Some(
-                    "Enter the archive passphrase before selecting a .cloakvault file.".into(),
-                );
-            });
-        }
         self.clear_vault_passphrase_inputs(window, cx);
-        let prompt = pick(
-            import_into_store,
-            "Select .cloakvault archive to import",
-            "Select .cloakvault archive to decrypt & verify",
-        );
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
+        let needs_terms = action != VaultAction::Verify;
+        let problem = if needs_terms && !terms {
+            Some("Accept the self-custody terms before exporting or importing wallets.".into())
+        } else if action == VaultAction::Export
+            && pass.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
+        {
+            Some(format!(
+                "Use a recovery passphrase of at least {} characters.",
+                WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
+            ))
+        } else if !matches {
+            Some("Recovery passphrase and confirmation do not match.".into())
+        } else if pass.trim().is_empty() {
+            Some("Enter the archive passphrase before selecting a .cloakvault file.".into())
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            return self.update_cloud_ui(cx, |st| st.vault_status_note = Some(message));
+        }
+
+        let data_dir = self.service.data_dir();
+        let prompt = match action {
+            VaultAction::Export => "Choose a destination for your encrypted .cloakvault archive",
+            VaultAction::Import => "Select .cloakvault archive to import",
+            VaultAction::Verify => "Select .cloakvault archive to decrypt & verify",
+        };
+        let selection = if action == VaultAction::Export {
+            let dir = data_dir.join("backups");
+            if reject_symlink_path(&dir)
+                .and_then(|()| make_owner_only_dir(&dir))
+                .is_err()
+            {
+                return self.update_cloud_ui(cx, |st| {
+                    st.vault_status_note = Some(
+                        "Could not prepare the private backup folder. Check folder permissions."
+                            .into(),
+                    );
+                });
+            }
+            let suggested = format!("cloak-recovery-{}.cloakvault", Utc::now().format("%Y%m%d"));
+            let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+            cx.spawn(async move |_, _| rx.await.ok().and_then(Result::ok))
+        } else {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(prompt.into()),
+            });
+            cx.spawn(async move |_, _| {
+                rx.await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|paths| paths.and_then(|mut v| v.pop()))
+            })
+        };
         let pass_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(pass)));
         let op_gen = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
-            if let Some(prev) = st.pending_vault_passphrase.take()
+            if let Some(prev) = st.pending_vault_passphrase.replace(pass_slot.clone())
                 && let Ok(mut g) = prev.lock()
             {
                 *g = None;
             }
-            st.pending_vault_passphrase = Some(std::sync::Arc::clone(&pass_slot));
             st.vault_op_gen = st.vault_op_gen.saturating_add(1);
             st.vault_busy = true;
             st.vault_status_note = Some(format!("{prompt}…"));
@@ -1281,104 +1196,93 @@ impl WorkspaceWindow {
         };
         cx.notify();
 
-        let data_dir = self.service.data_dir();
-        let svc_check = self.service.clone();
-        let reload_tx = import_into_store.then(|| {
-            // Detached off-Tokio listener (matches `cloud/detail.rs::spawn_deferred_credential_reload`)
-            // so `door_gateway_reload_credentials` still runs if the window entity drops after
-            // `credentials.enc` is updated, and `DesktopService` is never dropped inside Tokio.
-            let (tx, rx) = smol::channel::bounded::<()>(1);
-            let svc = self.service.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    if rx.recv().await.is_ok() {
-                        svc.door_gateway_reload_credentials();
-                    }
-                })
-                .detach();
-            tx
-        });
+        let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
-            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
-            let take_pass = |slot: &std::sync::Arc<std::sync::Mutex<Option<SecretBuf>>>| {
-                slot.lock().ok().and_then(|mut g| g.take())
-            };
-            let Some(src_path) = picked.and_then(|mut v| v.pop()) else {
-                let _ = take_pass(&pass_slot);
-                let _ = weak.update(cx, |this, cx| {
-                    let st = cx
-                        .default_global::<CloudSphereGlobal>()
-                        .entry_mut(&this.window_id);
-                    if st.vault_op_gen == op_gen {
-                        st.pending_vault_passphrase = None;
-                        st.vault_busy = false;
-                        st.vault_status_note = Some("Archive selection cancelled.".into());
-                        cx.notify();
+            let selected = selection.await;
+            let pass = pass_slot.lock().ok().and_then(|mut g| g.take());
+            let ready = weak.update(cx, |this, cx| {
+                let unlocked = this
+                    .cloud_overview_session(cx)
+                    .is_some_and(|s| s.service_generation == generation);
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.vault_op_gen != op_gen {
+                    return None;
+                }
+                st.pending_vault_passphrase = None;
+                let note = match (selected, pass) {
+                    _ if !unlocked || (needs_terms && !st.terms_accepted) => {
+                        "Operation cancelled because the session changed."
                     }
-                });
-                return;
-            };
-            let allowed = weak
-                .update(cx, |this, cx| {
-                    let in_break = this.is_any_break_ui_active(cx);
-                    let unlocked = !this.session.read(cx).locked
-                        && svc_check.snapshot().is_ok_and(|s| !s.locked);
-                    let st = cx
-                        .default_global::<CloudSphereGlobal>()
-                        .entry_mut(&this.window_id);
-                    let terms_ok = !import_into_store || st.terms_accepted;
-                    if st.vault_op_gen != op_gen || !terms_ok || in_break || !unlocked {
-                        if st.vault_op_gen == op_gen {
-                            st.pending_vault_passphrase = None;
-                            st.vault_busy = false;
-                            st.vault_status_note = Some(
-                                "Operation cancelled because session or state changed.".into(),
-                            );
-                            cx.notify();
-                        }
-                        return false;
-                    }
-                    st.pending_vault_passphrase = None;
-                    true
-                })
-                .unwrap_or(false);
-            let Some(pass) = (if allowed {
-                take_pass(&pass_slot)
-            } else {
-                let _ = take_pass(&pass_slot);
+                    (Some(Some(path)), Some(pass)) => return Some((path, pass)),
+                    (None, _) => "Could not open the file picker. Try again.",
+                    _ => "Archive selection cancelled.",
+                };
+                st.vault_busy = false;
+                st.vault_status_note = Some(note.into());
+                cx.notify();
                 None
-            }) else {
+            });
+            let Ok(Some((path, pass))) = ready else {
                 return;
             };
+
+            // Reload after a successful import even if the window closes during the write.
+            let reload_tx = (action == VaultAction::Import).then(|| {
+                let (tx, rx) = smol::channel::bounded::<()>(1);
+                let service = svc.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if rx.recv().await.is_ok() {
+                            service.door_gateway_reload_credentials();
+                        }
+                    })
+                    .detach();
+                tx
+            });
             let res: Result<(String, Option<VaultDiskReport>), String> = cx
                 .background_executor()
                 .spawn(async move {
-                    if !svc_check.snapshot().is_ok_and(|s| !s.locked) {
-                        return Err("Operation cancelled because Cloak was locked.".into());
+                    if !svc
+                        .snapshot()
+                        .is_ok_and(|s| !s.locked && s.service_generation == generation)
+                    {
+                        return Err("Operation cancelled because the session changed.".into());
                     }
-                    if import_into_store {
-                        let sum = import_cloakvault_from_path(&data_dir, &src_path, pass.as_str())?;
-                        if sum.imported_count > 0
-                            && let Some(tx) = reload_tx
-                        {
-                            let _ = tx.try_send(());
+                    let message = match action {
+                        VaultAction::Verify => {
+                            return Ok((verify_cloakvault_file(&path, pass.as_str())?, None));
                         }
-                        let rep = inspect_vault_and_backups_readonly(&data_dir);
-                        Ok((
+                        VaultAction::Export => {
+                            let sum = export_cloakvault_to_path(&data_dir, &path, pass.as_str())?;
+                            format!(
+                                "{} (sha256:{}… · 0600 atomic write).",
+                                sum.summary, sum.sha256_prefix
+                            )
+                        }
+                        VaultAction::Import => {
+                            let sum = import_cloakvault_from_path(&data_dir, &path, pass.as_str())?;
+                            if sum.imported_count > 0
+                                && let Some(tx) = reload_tx
+                            {
+                                let _ = tx.try_send(());
+                            }
                             format!(
                                 "Imported {} ({} duplicate(s) skipped) into encrypted SecretStore.",
                                 human_plural(sum.imported_count, "wallet", "wallets"),
                                 sum.skipped_duplicates
-                            ),
-                            Some(rep),
-                        ))
-                    } else {
-                        Ok((verify_cloakvault_file(&src_path, pass.as_str())?, None))
-                    }
+                            )
+                        }
+                    };
+                    drop(pass);
+                    Ok((message, Some(inspect_vault_and_backups_readonly(&data_dir))))
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let locked = this.session.read(cx).locked;
+                let unlocked = this
+                    .cloud_overview_session(cx)
+                    .is_some_and(|s| s.service_generation == generation);
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -1386,21 +1290,26 @@ impl WorkspaceWindow {
                     return;
                 }
                 st.vault_busy = false;
-                if locked {
+                if !unlocked || (needs_terms && !st.terms_accepted) {
+                    st.vault_status_note = None;
                     return cx.notify();
                 }
-                let ok_import = import_into_store && res.is_ok();
+                let ok_import = action == VaultAction::Import && res.is_ok();
                 st.vault_status_note = Some(match res {
-                    Ok((msg, rep_opt)) => {
-                        if let Some(rep) = rep_opt {
-                            st.vault_disk_report = Some(rep);
+                    Ok((msg, report)) => {
+                        if let Some(report) = report {
+                            st.vault_disk_report = Some(report);
                         }
                         msg
                     }
-                    Err(err) => format!(
-                        "{} failed: {err}",
-                        pick(import_into_store, "Import", "Verification")
-                    ),
+                    Err(err) => {
+                        let label = match action {
+                            VaultAction::Export => "Export",
+                            VaultAction::Import => "Import",
+                            VaultAction::Verify => "Verification",
+                        };
+                        format!("{label} failed: {err}")
+                    }
                 });
                 cx.notify();
                 if ok_import {
@@ -1420,7 +1329,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.ensure_cloud_session_observer(cx);
-        if !ui.bridge_journal_loaded {
+        if !ui.bridge_journal_loaded && !self.is_any_break_ui_active(cx) {
             self.trigger_bridge_journal_scan(cx);
         }
         let now = Utc::now();
@@ -1496,7 +1405,10 @@ impl WorkspaceWindow {
             }
         );
 
-        scroll_pane("cloud-overview-scroll")
+        let content = v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .gap_4()
             .child(section_sub(
                 "Unified Balance Summary",
@@ -1654,7 +1566,8 @@ impl WorkspaceWindow {
                 "Portable PBKDF2-HMAC-SHA512 (600k) + ChaCha20-Poly1305 encrypted wallet backup.",
                 cx,
             ))
-            .child(self.render_terms_and_vault_card(ui, cx))
+            .child(self.render_terms_and_vault_card(ui, cx));
+        scroll_pane("cloud-overview-scroll").child(content)
     }
 
     fn bridge_asset_bar(
@@ -1683,6 +1596,7 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let sess_locked = self.session.read(cx).locked;
         let allowed = !sess_locked
+            && !self.is_any_break_ui_active(cx)
             && ui.terms_accepted
             && stamp.effective_profile == SecurityProfile::PrivateCloud
             && !stamp.offline
@@ -1690,15 +1604,20 @@ impl WorkspaceWindow {
         let circle =
             CrossRailBridgePolicy::circle_alternative_note(ui.bridge_origin, ui.bridge_dest);
         let privacy = CrossRailBridgePolicy::privacy_notice(ui.bridge_origin, ui.bridge_dest);
+        let same_transport = ui
+            .bridge_live_quote
+            .as_ref()
+            .is_none_or(|q| q.via_tor == ui.token_tor);
         let note = ui
             .bridge_status_note
             .as_ref()
+            .filter(|_| same_transport)
             .and_then(|n| n.current(stamp))
             .map(str::to_owned);
         let live_quote = ui
             .bridge_live_quote
             .as_ref()
-            .filter(|q| q.stamp == stamp)
+            .filter(|q| same_transport && q.stamp == stamp)
             .cloned();
         let burn_sub = match &ui.bridge_journal_note {
             Some(err) => format!("{err} · Max fee cap $25"),
@@ -1915,7 +1834,7 @@ impl WorkspaceWindow {
         ui: &CloudUiState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sess_locked = self.session.read(cx).locked;
+        let unavailable = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
         let mut rows: Vec<AnyElement> = vec![
             check_row(
                 format!("Self-Custodial Terms Gate (v{CURRENT_WALLET_TERMS_VERSION})"),
@@ -1924,7 +1843,7 @@ impl WorkspaceWindow {
                     "cloud-terms-accept-checkbox",
                     pick(ui.terms_accepted, "Accepted", "Accept terms"),
                     ui.terms_accepted,
-                    false,
+                    unavailable,
                 ),
                 cx.listener(|this, checked, _, cx| {
                     let v = *checked;
@@ -1973,7 +1892,7 @@ impl WorkspaceWindow {
                         "Format: regents-cloak-wallet-vault v1 · PBKDF2-HMAC-SHA512 (600,000 iters) + ChaCha20-Poly1305 + versioned AAD.",
                         cx,
                     ))
-                    .when(!sess_locked, |el| {
+                    .when(!unavailable, |el| {
                         el.when_some(ui.vault_passphrase_input.clone(), |inner, inp| {
                             inner.child(
                                 Input::new(&inp)
@@ -1998,14 +1917,14 @@ impl WorkspaceWindow {
                                 "cloud-vault-inspect-btn",
                                 pick(ui.vault_busy, "Scanning…", "Inspect Disk & Keystore"),
                                 Btn::Ghost,
-                                sess_locked || ui.vault_busy,
+                                unavailable || ui.vault_busy,
                                 cx.listener(|this, _, _, cx| this.trigger_vault_disk_inspect(cx)),
                             ))
                             .child(btn(
                                 "cloud-vault-passphrase-btn",
                                 pick(has_pass_inputs, "Focus Passphrase", "Enter Passphrase…"),
                                 Btn::Ghost,
-                                sess_locked || ui.vault_busy,
+                                unavailable || ui.vault_busy,
                                 cx.listener(|this, _, window, cx| {
                                     if this.session.read(cx).locked {
                                         return;
@@ -2049,27 +1968,27 @@ impl WorkspaceWindow {
                                 "cloud-vault-export-btn",
                                 "Export .cloakvault…",
                                 Btn::Primary,
-                                sess_locked || !ui.terms_accepted || ui.vault_busy,
+                                unavailable || !ui.terms_accepted || ui.vault_busy,
                                 cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_export_picker(window, cx);
+                                    this.trigger_vault_picker(VaultAction::Export, window, cx);
                                 }),
                             ))
                             .child(btn(
                                 "cloud-vault-verify-btn",
                                 "Verify .cloakvault…",
                                 Btn::Ghost,
-                                sess_locked || ui.vault_busy,
+                                unavailable || ui.vault_busy,
                                 cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_open_picker(false, window, cx);
+                                    this.trigger_vault_picker(VaultAction::Verify, window, cx);
                                 }),
                             ))
                             .child(btn(
                                 "cloud-vault-import-btn",
                                 "Import .cloakvault…",
                                 Btn::Ghost,
-                                sess_locked || !ui.terms_accepted || ui.vault_busy,
+                                unavailable || !ui.terms_accepted || ui.vault_busy,
                                 cx.listener(|this, _, window, cx| {
-                                    this.trigger_vault_open_picker(true, window, cx);
+                                    this.trigger_vault_picker(VaultAction::Import, window, cx);
                                 }),
                             )),
                     )
