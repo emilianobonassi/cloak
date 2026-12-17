@@ -107,6 +107,20 @@ pub(crate) enum ModelDownloadStartError {
     InvalidManifest(String),
 }
 
+/// Typed failure classification retained alongside the user-facing `message` so tests and
+/// diagnostics never lose the underlying `ModelError` detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelDownloadFailureKind {
+    Download,
+    ChecksumMismatch,
+    ModifiedModel,
+    ProfileBlocked,
+    Manifest,
+    NotFound,
+    UnsafePath,
+    Io,
+}
+
 /// Terminal outcome emitted by the Tokio download worker after inspecting real disk state.
 #[derive(Debug, Clone)]
 pub(crate) enum ModelDownloadOutcome {
@@ -118,9 +132,40 @@ pub(crate) enum ModelDownloadOutcome {
         status: InstalledModelStatus,
     },
     Failed {
+        kind: ModelDownloadFailureKind,
         message: String,
+        detail: String,
         status: InstalledModelStatus,
     },
+}
+
+fn classify_download_outcome(
+    res: Result<VerifiedInstallReceipt, ModelError>,
+    status: InstalledModelStatus,
+) -> ModelDownloadOutcome {
+    match res {
+        Ok(receipt) => ModelDownloadOutcome::Completed { receipt, status },
+        Err(ModelError::Cancelled) => ModelDownloadOutcome::Cancelled { status },
+        Err(err) => {
+            let kind = match &err {
+                ModelError::Download { .. } => ModelDownloadFailureKind::Download,
+                ModelError::ChecksumMismatch { .. } => ModelDownloadFailureKind::ChecksumMismatch,
+                ModelError::ModifiedModel(_) => ModelDownloadFailureKind::ModifiedModel,
+                ModelError::ProfileBlocked(_) => ModelDownloadFailureKind::ProfileBlocked,
+                ModelError::Manifest(_) => ModelDownloadFailureKind::Manifest,
+                ModelError::NotFound(_) => ModelDownloadFailureKind::NotFound,
+                ModelError::UnsafePath(_) => ModelDownloadFailureKind::UnsafePath,
+                ModelError::Io(_) => ModelDownloadFailureKind::Io,
+                ModelError::Cancelled => unreachable!(),
+            };
+            ModelDownloadOutcome::Failed {
+                kind,
+                message: err.to_string(),
+                detail: format!("{err:?}"),
+                status,
+            }
+        }
+    }
 }
 
 /// Events bridged from the Tokio download worker into GPUI over a bounded `smol::channel`.
@@ -292,7 +337,6 @@ pub(crate) fn spawn_model_download(
             .unwrap_or_else(Instant::now);
         let mut last_file_idx: Option<usize> = None;
 
-        let cancel_for_check = Arc::clone(&cancel_for_task);
         let res = download_files_verified_with_cancel(
             &models_dir_for_task,
             &spec_for_task.id,
@@ -317,24 +361,7 @@ pub(crate) fn spawn_model_download(
         .await;
 
         let disk_status = inspect_model_on_disk(&models_dir_for_task, spec_for_task);
-        let outcome = match res {
-            Ok(receipt) => ModelDownloadOutcome::Completed {
-                receipt,
-                status: disk_status,
-            },
-            Err(ModelError::Cancelled) => ModelDownloadOutcome::Cancelled {
-                status: disk_status,
-            },
-            Err(ModelError::Download { .. }) if cancel_for_check.load(Ordering::SeqCst) => {
-                ModelDownloadOutcome::Cancelled {
-                    status: disk_status,
-                }
-            }
-            Err(err) => ModelDownloadOutcome::Failed {
-                message: err.to_string(),
-                status: disk_status,
-            },
-        };
+        let outcome = classify_download_outcome(res, disk_status);
         let _ = tx
             .send(ModelDownloadEvent::Finished(Box::new(outcome)))
             .await;
@@ -407,6 +434,25 @@ mod tests {
         }
     }
 
+    fn read_http_request_headers(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        while buf.len() < 16_384 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     fn spawn_loopback_http_server(
         payload: Vec<u8>,
         chunk_delay: Option<Duration>,
@@ -432,8 +478,7 @@ mod tests {
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let mut req_buf = [0u8; 1024];
-                            let _ = stream.read(&mut req_buf);
+                            let _ = read_http_request_headers(&mut stream);
                             if hang_without_headers {
                                 while !stop_conn.load(Ordering::Relaxed) {
                                     std::thread::sleep(Duration::from_millis(20));
@@ -628,9 +673,17 @@ mod tests {
             }
         }
 
-        let Some(ModelDownloadOutcome::Failed { message, status }) = finished else {
+        let Some(ModelDownloadOutcome::Failed {
+            kind,
+            message,
+            detail,
+            status,
+        }) = finished
+        else {
             panic!("expected Failed outcome, got {finished:?}");
         };
+        assert_eq!(kind, ModelDownloadFailureKind::ChecksumMismatch);
+        assert!(detail.contains("ChecksumMismatch"));
         assert!(!status.installed);
         assert!(message.contains("didn't match") || message.contains("verification"));
         assert!(!models_dir.join("tampered-model/weights.gguf").exists());
@@ -761,9 +814,7 @@ mod tests {
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let mut req_buf = [0u8; 2048];
-                            let n = stream.read(&mut req_buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&req_buf[..n]);
+                            let req = read_http_request_headers(&mut stream);
                             let first = req.lines().next().unwrap_or("");
                             let mut parts = first.split_whitespace();
                             let method = parts.next().unwrap_or("GET");
@@ -1085,5 +1136,34 @@ mod tests {
         assert!(st2.weights_path.is_some());
         assert!(st2.mmproj_path.is_some());
         stop_fast.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn classify_download_outcome_preserves_failure_and_detail_without_blanket_cancel_remap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = make_test_spec("diag-model", 16, TEST_PAYLOAD_SHA256);
+        let status = inspect_model_on_disk(dir.path(), spec);
+        let out = classify_download_outcome(
+            Err(ModelError::Download {
+                path: "weights.gguf".into(),
+                detail: "HTTP 500 upstream".into(),
+            }),
+            status.clone(),
+        );
+        let ModelDownloadOutcome::Failed {
+            kind,
+            message,
+            detail,
+            ..
+        } = out
+        else {
+            panic!("expected Failed outcome, got {out:?}");
+        };
+        assert_eq!(kind, ModelDownloadFailureKind::Download);
+        assert!(message.contains("download stopped"));
+        assert!(detail.contains("HTTP 500 upstream"));
+
+        let cancelled = classify_download_outcome(Err(ModelError::Cancelled), status);
+        assert!(matches!(cancelled, ModelDownloadOutcome::Cancelled { .. }));
     }
 }

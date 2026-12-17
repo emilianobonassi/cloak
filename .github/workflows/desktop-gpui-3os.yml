@@ -143,7 +143,12 @@ jobs:
           }
           Remove-Item Env:CLOAK_HANDOFF_BIN -ErrorAction SilentlyContinue
           Remove-Item Env:CLOAK_WEB_HELPER_BIN -ErrorAction SilentlyContinue
-          & (Join-Path $stage "cloak-desktop.exe") --bundle-probe-json -
+          $probe = & (Join-Path $stage "cloak-desktop.exe") --bundle-probe-json -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $probe
+          $probe | python scripts/gpui/check_bundle_probe.py --platform windows --channel prod --require-helper cloak-handoff
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/gpui/check_bundle_probe.py --self-test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   linux-x64:
@@ -196,7 +201,10 @@ jobs:
           (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/usr/lib/regents-cloak/cloak-handoff" .)
           chmod 0755 "$STAGE/usr/lib/regents-cloak/cloak-handoff"
           ls -lh "$STAGE/usr/bin/cloak-desktop" "$STAGE/usr/lib/regents-cloak/cloak-handoff"
-          env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN "$STAGE/usr/bin/cloak-desktop" --bundle-probe-json -
+          PROBE_JSON="$(env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN "$STAGE/usr/bin/cloak-desktop" --bundle-probe-json -)"
+          printf '%s\n' "$PROBE_JSON"
+          printf '%s\n' "$PROBE_JSON" | python3 scripts/gpui/check_bundle_probe.py --platform linux --channel prod --require-helper cloak-handoff
+          python3 scripts/gpui/check_bundle_probe.py --self-test
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak.desktop
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak-dev.desktop
           bash -n desktop/packaging/linux/AppRun.template

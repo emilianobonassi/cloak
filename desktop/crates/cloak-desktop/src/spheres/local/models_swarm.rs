@@ -1915,7 +1915,15 @@ impl WorkspaceWindow {
                                     .insert(status.spec.id.clone(), status);
                                 s.status_notice = Some(notice);
                             }
-                            ModelDownloadOutcome::Failed { message, status } => {
+                            ModelDownloadOutcome::Failed {
+                                kind,
+                                message,
+                                detail,
+                                status,
+                            } => {
+                                eprintln!(
+                                    "cloak-desktop: model download failed ({kind:?}): {detail}"
+                                );
                                 s.observed_model_statuses
                                     .insert(status.spec.id.clone(), status);
                                 s.status_notice = Some(format!(
