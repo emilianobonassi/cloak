@@ -1,7 +1,7 @@
 import CloakChat
 import Foundation
 
-public struct FeedbackAckRecord: Codable, Equatable, Identifiable, Sendable {
+public struct FeedbackAckRecord: Codable, Equatable, Identifiable, Sendable, CustomDebugStringConvertible {
     public let id: String
     public let statusToken: String
     public let kind: String
@@ -41,6 +41,11 @@ public struct FeedbackAckRecord: Codable, Equatable, Identifiable, Sendable {
     public var validatedPatchbayURL: URL? {
         FeedbackStatusUpdate.validatePatchbayURL(patchbayThreadURL)
     }
+
+    public var debugDescription: String {
+        "FeedbackAckRecord(id: \(id), kind: \(kind), acknowledged: \(isAcknowledged), "
+            + "dismissed: \(dismissedAt != nil), statusToken: [redacted])"
+    }
 }
 
 /// Pure, testable state reducer for locally tracked feedback receipts and their
@@ -49,6 +54,7 @@ public struct FeedbackAckRecord: Codable, Equatable, Identifiable, Sendable {
 /// Strict Offline Session).
 public enum FeedbackAckLedger {
     public static let maxStoredRecords = 20
+    public static let maxAcknowledgmentNoteCharacters = 500
     public static let retentionSeconds: TimeInterval = 60 * 24 * 60 * 60
     public static let postAckPatchbayPollSeconds: TimeInterval = 14 * 24 * 60 * 60
 
@@ -87,6 +93,7 @@ public enum FeedbackAckLedger {
     public static func queryItems(
         from records: [FeedbackAckRecord],
         securityProfile: SecurityProfile,
+        includeDismissed: Bool = false,
         now: Date = Date()
     ) -> [FeedbackStatusQueryItem] {
         guard securityProfile == .privateCloud else {
@@ -96,6 +103,9 @@ public enum FeedbackAckLedger {
             .filter { record in
                 if !record.isAcknowledged {
                     return true
+                }
+                if !includeDismissed && record.dismissedAt != nil {
+                    return false
                 }
                 if record.patchbayThreadURL == nil && now.timeIntervalSince(record.sentAt) <= postAckPatchbayPollSeconds {
                     return true
@@ -114,7 +124,7 @@ public enum FeedbackAckLedger {
         guard !updates.isEmpty else {
             return prune(records, now: now)
         }
-        let byID = Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
+        let byID = Dictionary(updates.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let updated = records.map { record -> FeedbackAckRecord in
             guard let update = byID[record.id] else {
                 return record
@@ -124,8 +134,10 @@ public enum FeedbackAckLedger {
                 if copy.acknowledgedAt == nil {
                     copy.acknowledgedAt = update.acknowledgedAt.flatMap(parseISO8601) ?? now
                 }
-                let trimmedNote = update.acknowledgmentNote?.trimmingCharacters(in: .whitespacesAndNewlines)
-                copy.acknowledgmentNote = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
+                let trimmedNote = update.acknowledgmentNote?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(maxAcknowledgmentNoteCharacters)
+                copy.acknowledgmentNote = (trimmedNote?.isEmpty == false) ? trimmedNote.map(String.init) : nil
             }
             if let validURL = update.validatedPatchbayURL {
                 copy.patchbayThreadURL = validURL.absoluteString

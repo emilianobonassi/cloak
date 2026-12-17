@@ -47,12 +47,24 @@ final class FeedbackNotificationCenter {
 
     private(set) var records: [FeedbackAckRecord] = []
     private(set) var isChecking = false
-    private var lastCheckedAt: Date?
-    private var generation: UInt64 = 0
-    private var activeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastCheckedAt: Date?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var activeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var profileObserver: (any NSObjectProtocol)?
 
     private init() {
         records = loadRecords()
+        profileObserver = NotificationCenter.default.addObserver(
+            forName: .cloakSecurityProfileChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if AppSettings.standard.effectiveSecurityProfile != .privateCloud {
+                    self?.cancelInFlight()
+                }
+            }
+        }
     }
 
     func visibleNotifications(for profile: SecurityProfile) -> [FeedbackAckRecord] {
@@ -87,7 +99,11 @@ final class FeedbackNotificationCenter {
             cancelInFlight()
             return
         }
-        let items = FeedbackAckLedger.queryItems(from: records, securityProfile: profile)
+        let items = FeedbackAckLedger.queryItems(
+            from: records,
+            securityProfile: profile,
+            includeDismissed: force
+        )
         guard !items.isEmpty else {
             return
         }
@@ -253,6 +269,7 @@ private struct BugReportCornerOverlay: ViewModifier {
                         Text(note)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(4)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     } else {
@@ -363,7 +380,15 @@ struct FeedbackBugReportSheet: View {
     }
 
     var body: some View {
-        ActionSheetChrome(title: "Feedback & Bug Report", subtitle: "Cloak \(Self.release) · Nothing leaves your Mac without your action.", symbol: "ladybug.fill", symbolTint: .orange, width: 650, height: 600, onDismissRequest: onClose) {
+        ActionSheetChrome(
+            title: "Feedback & Bug Report",
+            subtitle: "Cloak \(Self.release) · Drafts stay local; All modes checks Sentinel for sent report updates.",
+            symbol: "ladybug.fill",
+            symbolTint: .orange,
+            width: 650,
+            height: 600,
+            onDismissRequest: onClose
+        ) {
             Button { confirmExternalURL = Self.xURL } label: {
                 HStack(spacing: 5) { XBrandIcon(size: 12); Text("@regents_sh").font(.caption.weight(.medium)) }
                     .padding(.horizontal, 9).padding(.vertical, 5).background(Color.primary.opacity(0.08), in: Capsule())
@@ -389,11 +414,11 @@ struct FeedbackBugReportSheet: View {
             if screenCapture == nil {
                 screenCapture = initialScreenCapture
             }
-            Task {
-                await FeedbackNotificationCenter.shared.refreshIfAllowed(
-                    profile: AppSettings.standard.effectiveSecurityProfile
-                )
-            }
+        }
+        .task {
+            await FeedbackNotificationCenter.shared.refreshIfAllowed(
+                profile: AppSettings.standard.effectiveSecurityProfile
+            )
         }
         .onChange(of: AppSettings.standard.effectiveSecurityProfile) { _, next in
             if next != .privateCloud {

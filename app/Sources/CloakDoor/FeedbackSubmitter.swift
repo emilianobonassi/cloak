@@ -103,12 +103,27 @@ public struct FeedbackStatusUpdate: Sendable, Decodable, Equatable {
     }
 
     public static func validatePatchbayURL(_ raw: String?) -> URL? {
-        guard let raw,
-              let url = URL(string: raw),
-              url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "regents.sh",
-              url.path.hasPrefix("/patchbay/")
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("\\"),
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "regents.sh",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              let url = components.url,
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              !url.pathComponents.contains(".."),
+              !url.standardized.pathComponents.contains(".."),
+              url.standardized.path.hasPrefix("/patchbay/")
         else {
+            return nil
+        }
+        let encodedPath = components.percentEncodedPath.lowercased()
+        if encodedPath.contains("%2e") || encodedPath.contains("%2f") || encodedPath.contains("%5c") {
             return nil
         }
         return url

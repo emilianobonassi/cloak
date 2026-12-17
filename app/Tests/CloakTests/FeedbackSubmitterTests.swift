@@ -179,4 +179,64 @@ struct FeedbackSubmitterTests {
         let items = try #require(decoded?["items"] as? [[String: String]])
         #expect(items.count == FeedbackSubmitter.maxStatusQueryItems)
     }
+
+    @Test func applyHandlesDuplicateIDsCapsNoteAndRedactsDebugDescription() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let secret = "tok-very-secret-value-1234567890"
+        let receipt = FeedbackSubmissionReceipt(
+            ok: true,
+            id: "fb_dup",
+            statusToken: secret,
+            riskLevel: "clean",
+            attachmentCount: 0,
+            secretsRedacted: false,
+            message: "ok"
+        )
+        let records = FeedbackAckLedger.recordSubmission(
+            records: [],
+            receipt: receipt,
+            kind: .feedback,
+            preview: "Check dupes",
+            now: now
+        )
+        let longNote = String(repeating: "x", count: 700)
+        let updates = [
+            FeedbackStatusUpdate(id: "fb_dup", acknowledged: true, acknowledgedAt: "2026-12-15T05:20:00Z", acknowledgmentNote: "first"),
+            FeedbackStatusUpdate(id: "fb_dup", acknowledged: true, acknowledgedAt: "2026-12-15T05:21:00Z", acknowledgmentNote: longNote)
+        ]
+        let applied = FeedbackAckLedger.apply(updates: updates, to: records, now: now)
+        #expect(applied.count == 1)
+        #expect(applied.first?.acknowledgmentNote?.count == FeedbackAckLedger.maxAcknowledgmentNoteCharacters)
+        let debug = applied.first.map(String.init(reflecting:)) ?? ""
+        #expect(!debug.contains(secret))
+        #expect(debug.contains("[redacted]"))
+
+        let dismissed = FeedbackAckLedger.dismiss(id: "fb_dup", in: applied, now: now)
+        #expect(FeedbackAckLedger.queryItems(from: dismissed, securityProfile: .privateCloud, now: now).isEmpty)
+        #expect(FeedbackAckLedger.queryItems(from: dismissed, securityProfile: .privateCloud, includeDismissed: true, now: now).count == 1)
+    }
+
+    @Test func validatePatchbayURLRejectsCredentialsPortsAndTraversal() {
+        #expect(FeedbackStatusUpdate.validatePatchbayURL("  https://regents.sh/patchbay/posts/42/slug  ") != nil)
+        #expect(FeedbackStatusUpdate.validatePatchbayURL("https://regents.sh/patchbay/cloak/threads/123") != nil)
+        let rejected = [
+            nil,
+            "",
+            "http://regents.sh/patchbay/cloak",
+            "https://evil.example/patchbay/cloak",
+            "https://regents.sh/patchbay-evil",
+            "https://user@regents.sh/patchbay/cloak",
+            "https://user:pass@regents.sh/patchbay/cloak",
+            "https://regents.sh:8443/patchbay/cloak",
+            "https://regents.sh:443/patchbay/cloak",
+            "https://regents.sh/patchbay/../account",
+            "https://regents.sh/patchbay/%2e%2e/account",
+            "https://regents.sh/patchbay/..%2faccount",
+            "https://regents.sh/patchbay\\..\\account",
+            "https://regents.sh/patchbay/%5caccount"
+        ]
+        for candidate in rejected {
+            #expect(FeedbackStatusUpdate.validatePatchbayURL(candidate) == nil, "Expected rejection for \(String(describing: candidate))")
+        }
+    }
 }
