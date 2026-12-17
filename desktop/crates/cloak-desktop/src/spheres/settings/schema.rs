@@ -4,8 +4,6 @@
 
 use crate::workspace::WorkspaceWindow;
 use cloak_core::FirewallRewriteMode;
-use cloak_core::diagnostics::redact_diagnostic_text;
-use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::spend_guard::parse_usd_to_micro;
 use cloak_core::trust_bundle::{
@@ -27,6 +25,7 @@ use cloak_platform::{
     NativeGlobalHotkeyManager, SecretVault, normalize_hotkey_key_name,
 };
 use cloak_ui_kit::{AgentDetailsSpec, BreakUiMode, ElementTier};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Entity, FocusHandle, Global, KeyDownEvent,
@@ -42,6 +41,7 @@ static ACTIVE_SHORTCUTS_MIRROR: OnceLock<RwLock<Vec<GlobalHotkeySpec>>> = OnceLo
 
 fn default_shortcuts_list() -> Vec<GlobalHotkeySpec> {
     vec![
+        #[cfg(not(target_os = "macos"))]
         GlobalHotkeySpec::default_quick_bar(),
         GlobalHotkeySpec::default_command_wheel(),
         GlobalHotkeySpec::default_pop_out_chat(),
@@ -105,6 +105,12 @@ macro_rules! labeled_pref_enum {
 labeled_pref_enum!(RemoteHostProtocol { Https => "HTTPS", Http => "HTTP", Ssh => "SSH" });
 labeled_pref_enum!(ColorSchemePref { Auto => "Auto", Light => "Light", Dark => "Dark" });
 labeled_pref_enum!(InterfaceStylePref { Classic => "Classic", Glass => "Glass" });
+#[cfg(target_os = "macos")]
+labeled_pref_enum!(AppIconVisibility {
+    DockAndMenuBar => "Dock and menu bar",
+    MenuBarOnly => "Menu bar only",
+    DockOnly => "Dock only",
+});
 labeled_pref_enum!(PaneDensityPref { Comfortable => "Comfortable", Compact => "Compact" });
 
 /// The 10 Apple System Settings tabs grouped in canonical sidebar order.
@@ -180,9 +186,9 @@ const TAB_SPECS: [TabMeta; 10] = [
     tab_meta(
         "settings-tab-themes",
         "Themes",
-        "Curated Light and Dark reading palettes with verified high-contrast surfaces.",
+        "Choose a light palette, a dark palette and an accent for controls.",
         "settings.themes",
-        "Light/Dark palette tokens (WCAG >= 4.5:1 contrast)",
+        "Local appearance preferences",
         &[],
     ),
     tab_meta(
@@ -281,21 +287,21 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
     (
         "search.profile",
         "Global Security Profile & Offline Session",
-        "Switch Local only, Anonymous cloud, or Private cloud and enforce Offline Session",
+        "Choose Local only, Anon only, or All modes and manage Offline Session",
         SettingsTab::General,
         "security profile local tor anon offline cloud",
     ),
     (
         "search.paranoid",
         "Paranoid Mode",
-        "One-click posture locking Anonymous cloud (Tor), Cover Traffic, and Prompt Rewriting",
+        "Use Anon only with Tor, cover traffic, and prompt rewriting",
         SettingsTab::General,
         "paranoid mode tor cover rewrite ephemeral high security",
     ),
     (
         "search.updates",
         "Signed Software Updates",
-        "Paused automatically under Local only, Anonymous cloud, and Offline Session",
+        "Paused automatically with Local only, Anon only, or Offline Session",
         SettingsTab::General,
         "update sparkle channel version pq",
     ),
@@ -311,7 +317,14 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "Launch at Login & Save Chat History",
         "Start in tray/menu bar and control whether chats persist encrypted on disk",
         SettingsTab::General,
-        "login startup history ephemeral save",
+        "login startup history ephemeral save dock menu bar app icon",
+    ),
+    (
+        "search.voice",
+        "Read aloud",
+        "Use Supertonic 3 to read new answers on this device",
+        SettingsTab::General,
+        "speech voice english answer download read aloud supertonic",
     ),
     (
         "search.remote",
@@ -325,14 +338,14 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "Appearance, Surface Style & Density",
         "Switch Auto/Light/Dark, Classic/Glass style, sidebar, and Compact panes",
         SettingsTab::Interface,
-        "dark light appearance glass compact sidebar 320",
+        "auto light dark appearance color scheme classic glass tint customize sidebar always show collapse pane comfortable compact density",
     ),
     (
         "search.themes",
         "Light & Dark Surface Themes",
         "Independent Light and Dark reading palettes with accent tinting",
         SettingsTab::Themes,
-        "theme palette oled paper slate contrast",
+        "theme color palette tint default warm paper coastal linen alpine crisp contrast abyssal slate warm charcoal oled midnight",
     ),
     (
         "search.shortcuts",
@@ -359,8 +372,8 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "search.port",
         "CloakDoor Localhost Port",
         "Configure the loopback port used by Connected Apps (default 8742)",
-        SettingsTab::Advanced,
-        "port 8742 localhost door incognito",
+        SettingsTab::Developer,
+        "port 8742 localhost door incognito connected apps server",
     ),
     (
         "search.cover",
@@ -384,6 +397,13 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "spend cap budget usd limit",
     ),
     (
+        "search.models",
+        "Models",
+        "Free memory, NEAR hardware check, Venice Anonymous and encrypted KV cache",
+        SettingsTab::Advanced,
+        "memory timeout idle hardware proof venice kv shred",
+    ),
+    (
         "search.tooltips",
         "Show Agent Tooltips",
         "Opt-in hover popovers, Element IDs, CLI commands, endpoints, and MCP tools for agents",
@@ -394,14 +414,14 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "search.onboarding",
         "Replay Onboarding & Tour",
         "Reopen the Welcome to Cloak walkthrough and inline Route Tour examples",
-        SettingsTab::Advanced,
+        SettingsTab::StatusAndProofs,
         "onboarding welcome tour walkthrough first run guide",
     ),
     (
         "search.packs",
         "Categorized Optional Runtime Packs",
         "Local AI, Private Cloud & Sealed Sandbox, and Private Money packs",
-        SettingsTab::Advanced,
+        SettingsTab::General,
         "runtime pack vm tor zcash aztec mlx",
     ),
     #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
@@ -578,31 +598,18 @@ impl SurfaceTheme {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Neutral => "Neutral",
+            Self::Neutral => "Default",
             Self::WarmPaper => "Warm Paper",
             Self::CoastalLinen => "Coastal Linen",
-            Self::HighContrast => "High Contrast",
+            Self::HighContrast => "Alpine Crisp",
             Self::AbyssalSlate => "Abyssal Slate",
             Self::WarmCharcoal => "Warm Charcoal",
             Self::OledMidnight => "OLED Midnight",
         }
     }
-
-    pub const fn preview_hex(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Self::WarmPaper, false) => 0xFAF6EE,
-            (Self::CoastalLinen, false) => 0xF1F6F8,
-            (Self::HighContrast, false) => 0xFFFFFF,
-            (Self::AbyssalSlate, true) => 0x131922,
-            (Self::WarmCharcoal, true) => 0x201D1A,
-            (Self::OledMidnight, true) => 0x0A0A0C,
-            (_, false) => 0xF5F5F7,
-            (_, true) => 0x1C1C1E,
-        }
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RuntimePackGroup {
     LocalAi,
     PrivateCloudSandbox,
@@ -663,8 +670,9 @@ fn private_cloud_sandbox_settings_subtitle() -> &'static str {
     }
 }
 
-const fn default_true() -> bool {
-    true
+#[cfg(target_os = "macos")]
+const fn default_icon_visibility() -> AppIconVisibility {
+    AppIconVisibility::DockAndMenuBar
 }
 
 const fn default_rewrite_mode() -> FirewallRewriteMode {
@@ -677,7 +685,12 @@ const fn default_rewrite_mode() -> FirewallRewriteMode {
 pub struct PersistedSettings {
     pub schema_version: u32,
     pub device_label: String,
+    #[cfg(target_os = "macos")]
+    #[serde(default = "default_icon_visibility")]
+    pub app_icon_visibility: AppIconVisibility,
     pub launch_at_login: bool,
+    #[serde(default)]
+    pub local_voice_auto_speak: bool,
     pub save_chat_history: bool,
     pub auto_check_updates: bool,
     pub color_scheme: ColorSchemePref,
@@ -686,7 +699,7 @@ pub struct PersistedSettings {
     pub light_theme: SurfaceTheme,
     pub dark_theme: SurfaceTheme,
     pub pane_density: PaneDensityPref,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sidebar_auto_collapse: bool,
     pub hidden_spheres: BTreeSet<String>,
     pub allow_notifications: bool,
@@ -705,7 +718,8 @@ pub struct PersistedSettings {
     #[serde(default = "default_rewrite_mode")]
     pub rewrite_mode: FirewallRewriteMode,
     pub persist_kv_cache: bool,
-    pub free_memory_minutes: u16,
+    #[serde(default)]
+    pub model_preferences: Option<cloak_desktop_service::domains::door_gateway::ModelPreferences>,
     pub remote_hosts: Vec<RemoteHostEntry>,
     pub shortcuts: Vec<GlobalHotkeySpec>,
     #[serde(default)]
@@ -719,16 +733,19 @@ impl Default for PersistedSettings {
         Self {
             schema_version: 1,
             device_label: "Cloak Desktop".into(),
+            #[cfg(target_os = "macos")]
+            app_icon_visibility: default_icon_visibility(),
             launch_at_login: false,
+            local_voice_auto_speak: false,
             save_chat_history: false,
             auto_check_updates: false,
             color_scheme: ColorSchemePref::Auto,
-            interface_style: InterfaceStylePref::Classic,
-            tint_with_theme: false,
+            interface_style: InterfaceStylePref::Glass,
+            tint_with_theme: true,
             light_theme: SurfaceTheme::Neutral,
             dark_theme: SurfaceTheme::Neutral,
             pane_density: PaneDensityPref::Comfortable,
-            sidebar_auto_collapse: true,
+            sidebar_auto_collapse: false,
             hidden_spheres: BTreeSet::new(),
             allow_notifications: true,
             play_notification_sound: true,
@@ -745,20 +762,16 @@ impl Default for PersistedSettings {
             cover_traffic: true,
             rewrite_mode: FirewallRewriteMode::Review,
             persist_kv_cache: false,
-            free_memory_minutes: 2,
+            model_preferences: None,
             remote_hosts: Vec::new(),
-            shortcuts: vec![
-                GlobalHotkeySpec::default_quick_bar(),
-                GlobalHotkeySpec::default_command_wheel(),
-                GlobalHotkeySpec::default_pop_out_chat(),
-            ],
+            shortcuts: default_shortcuts_list(),
             onboarding_completed: false,
             tour_dismissed: false,
         }
     }
 }
 
-/// All 7 Settings text inputs, each wired to a native `gpui_kit::component::input::InputState`.
+/// Settings single-line inputs, each wired to a native `gpui_kit::component::input::InputState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsInputField {
     Search = 0,
@@ -767,7 +780,7 @@ pub enum SettingsInputField {
     RemoteHostAddr = 3,
     DoorPort = 4,
     DailySpendUsd = 5,
-    FeedbackBody = 6,
+    RemoteHostFilter = 6,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -788,22 +801,20 @@ const INPUT_SPECS: [(&str, &str, usize); 7] = [
     ),
     ("settings-door-port-input", "8742", 5),
     ("settings-daily-spend-input", "10.00", 12),
-    (
-        "settings-feedback-input",
-        "Describe what happened and what you expected…",
-        4000,
-    ),
+    ("settings-host-filter", "Filter remote hosts", 120),
 ];
 
+pub type SettingsInputs = [Entity<InputState>; INPUT_SPECS.len()];
+
 impl SettingsInputField {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; INPUT_SPECS.len()] = [
         Self::Search,
         Self::DeviceLabel,
         Self::RemoteHostName,
         Self::RemoteHostAddr,
         Self::DoorPort,
         Self::DailySpendUsd,
-        Self::FeedbackBody,
+        Self::RemoteHostFilter,
     ];
 
     pub const fn idx(self) -> usize {
@@ -847,12 +858,21 @@ pub struct VerifiedBundleSummary {
     pub pretty_preview: String,
 }
 
+#[derive(Clone, Default)]
+pub(super) enum Fingerprint {
+    #[default]
+    Idle,
+    Calculating,
+    Ready(String),
+    Unavailable,
+}
+
 /// Defaultable transient per-window state (no duplicated persisted preferences).
 #[derive(Default)]
 pub struct SettingsTransient {
     pub back_stack: Vec<SettingsTab>,
     pub forward_stack: Vec<SettingsTab>,
-    pub drafts: [String; 7],
+    pub drafts: [String; INPUT_SPECS.len()],
     pub narrow_preview_320: bool,
     pub host_form_error: Option<String>,
     pub recording_shortcut_id: Option<String>,
@@ -863,8 +883,13 @@ pub struct SettingsTransient {
     pub door_port_error: Option<String>,
     pub spend_error: Option<String>,
     pub restore_confirm_open: bool,
-    pub diagnostics_snapshot: Option<String>,
+    pub show_proofs: bool,
+    pub show_technical: bool,
+    pub(super) fingerprint: Fingerprint,
+    #[cfg(target_os = "macos")]
+    pub(super) login_item: cloak_platform::macos::LoginItem,
     pub pack_notice: Option<String>,
+    pub expanded_packs: BTreeSet<RuntimePackGroup>,
     pub migration_sim_locked: bool,
     pub migration_report_is_simulated: bool,
     pub migration_report: Option<MigrationRunReport>,
@@ -873,7 +898,7 @@ pub struct SettingsTransient {
     pub tripwire_hud: TripwireHudController,
     pub popout_chat: PopOutChatState,
     pub chrome_preview_notice: Option<String>,
-    pub feedback_scrubbed: Option<(String, usize)>,
+    pub(super) feedback: super::feedback::Draft,
     pub pending_external_browser: Option<(ExternalConfirmOrigin, ExternalBrowserConfirmState)>,
     pub status_banner: Option<String>,
     pub save_error: Option<String>,
@@ -890,8 +915,9 @@ pub struct SettingsUiState {
     pub prefs_path: PathBuf,
     pub bound_window_id: Option<WindowId>,
     pub parent: Option<WeakEntity<WorkspaceWindow>>,
-    pub inputs: Option<[Entity<InputState>; 7]>,
+    pub inputs: Option<SettingsInputs>,
     _subs: Vec<Subscription>,
+    input_subs: Vec<Subscription>,
     pub d: SettingsTransient,
 }
 
@@ -933,6 +959,7 @@ impl SettingsUiState {
             parent: None,
             inputs: None,
             _subs: Vec::new(),
+            input_subs: Vec::new(),
             d: SettingsTransient {
                 save_error: load_err,
                 ..Default::default()
@@ -970,14 +997,6 @@ impl SettingsUiState {
             }
             SettingsInputField::DoorPort => self.d.door_port_error = None,
             SettingsInputField::DailySpendUsd => self.d.spend_error = None,
-            SettingsInputField::FeedbackBody => {
-                let text = self.d.drafts[field.idx()].clone();
-                if text.is_empty() {
-                    self.d.feedback_scrubbed = None;
-                } else {
-                    self.scrub_feedback_text(&text);
-                }
-            }
             _ => {}
         }
         true
@@ -1009,12 +1028,9 @@ impl SettingsUiState {
                 self.d.forward_stack.push(self.active_tab);
             }
             self.active_tab = target;
+            self.clear_draft(SettingsInputField::Search);
             self.d.recording_shortcut_id = None;
         }
-    }
-
-    pub fn on_break_ui_mode_changed(&mut self) {
-        self.d.feedback_scrubbed = None;
     }
 
     /// Handles shortcut chord recording when active; all text inputs use native `InputState`.
@@ -1050,8 +1066,21 @@ impl SettingsUiState {
         .filter(|&(on, _)| on)
         .map(|(_, name)| name.to_owned())
         .collect();
+        (
+            true,
+            self.assign_shortcut(prefs, &action_id, mods, norm_key),
+        )
+    }
+
+    pub(super) fn assign_shortcut(
+        &mut self,
+        prefs: &mut PersistedSettings,
+        action_id: &str,
+        mods: Vec<String>,
+        norm_key: String,
+    ) -> bool {
         let mut spec = GlobalHotkeySpec {
-            action_id: action_id.clone(),
+            action_id: action_id.to_owned(),
             display_keys: format_shortcut_display(&mods, &norm_key),
             modifiers: mods,
             key: norm_key,
@@ -1068,8 +1097,14 @@ impl SettingsUiState {
                     .find(|s| s.action_id != action_id && s.canonical_chord() == chord)
                 {
                     self.d.shortcut_error = Some(format!(
-                        "Shortcut '{}' is already used by '{}'.",
-                        spec.display_keys, existing.action_id
+                        "{} is already used by {}.",
+                        spec.display_keys,
+                        match existing.action_id.as_str() {
+                            "command_wheel" => "Radial Command Wheel",
+                            "quick_bar" => "Quick Bar",
+                            "pop_out_chat" => "Pop Out / Dock Conversation",
+                            _ => existing.action_id.as_str(),
+                        }
                     ));
                 } else {
                     if let Some(slot) = prefs
@@ -1088,7 +1123,7 @@ impl SettingsUiState {
             }
             Err(err) => self.d.shortcut_error = Some(err.to_string()),
         }
-        (true, dirty)
+        dirty
     }
 
     fn commit_field_draft(&mut self, field: SettingsInputField, value: String, banner: String) {
@@ -1178,16 +1213,6 @@ impl SettingsUiState {
                 false
             }
         }
-    }
-
-    pub fn scrub_feedback_text(&mut self, raw: &str) {
-        if raw.trim().is_empty() {
-            self.d.feedback_scrubbed = None;
-            return;
-        }
-        let res = ScrubEngine::scrub_text(raw, true, &[]);
-        let redacted = redact_diagnostic_text(&res.scrubbed);
-        self.d.feedback_scrubbed = Some((redacted, res.secret_count + res.entity_count));
     }
 
     pub fn generate_and_verify_trust_bundle(&mut self, profile: SecurityProfile) {
@@ -1333,6 +1358,7 @@ impl SettingsUiState {
         *prefs = PersistedSettings {
             onboarding_completed,
             tour_dismissed,
+            model_preferences: Some(Default::default()),
             ..PersistedSettings::default()
         };
         self.sync_drafts_from_prefs(prefs, true);
@@ -1552,7 +1578,7 @@ impl SettingsGlobal {
             .find(|s| s.action_id == action_id)
             .map(|s| s.display_keys.clone())
             .unwrap_or_else(|| match action_id {
-                "quick_bar" => GlobalHotkeySpec::default_quick_bar().display_keys,
+                "quick_bar" => "Quick Bar".into(),
                 "command_wheel" => GlobalHotkeySpec::default_command_wheel().display_keys,
                 "pop_out_chat" => GlobalHotkeySpec::default_pop_out_chat().display_keys,
                 _ => String::new(),
@@ -1715,6 +1741,12 @@ impl SettingsGlobal {
         )
     }
 
+    pub(crate) fn read_aloud(db_path: &Path, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|g| g.prefs_by_path.get(&Self::prefs_key(db_path)))
+            .is_some_and(|p| p.local_voice_auto_speak)
+    }
+
     pub fn has_load_error(db_path: &Path, cx: &App) -> bool {
         let pkey = Self::prefs_key(db_path);
         cx.try_global::<Self>()
@@ -1748,11 +1780,14 @@ impl SettingsGlobal {
                         .collect()
                 }
                 Err(err) => {
-                    g.load_error_by_path.insert(pkey, err);
+                    g.load_error_by_path.insert(pkey.clone(), err);
                     Vec::new()
                 }
             }
         });
+        if let Some(prefs) = cx.global::<Self>().prefs_by_path.get(&pkey) {
+            prefs.appearance().apply(cx);
+        }
         for peer in peers {
             let _ = peer.update(cx, |_, cx| cx.notify());
         }
@@ -1823,16 +1858,6 @@ impl SettingsGlobal {
         });
     }
 
-    pub fn on_break_ui_mode_changed_if_present(window_id: &str, cx: &mut App) {
-        if cx.has_global::<Self>() {
-            cx.update_global::<Self, _>(|g, _| {
-                if let Some(st) = g.windows.get_mut(window_id) {
-                    st.on_break_ui_mode_changed();
-                }
-            });
-        }
-    }
-
     /// Consumes the latest typed `CloakDestination` for `window_id` keyed on monotonic `nav_seq`.
     /// Scoped per-window so navigating Window A never hijacks an independent Window B.
     pub fn consume_latest_destination(window_id: &str, db_path: &Path, cx: &mut App) -> bool {
@@ -1855,7 +1880,7 @@ impl SettingsGlobal {
         })
     }
 
-    /// Initializes all 7 native `InputState` widgets, binds `on_window_closed` eviction,
+    /// Initializes the native `InputState` widgets, binds `on_window_closed` eviction,
     /// and synchronizes any programmatic draft updates into the live `InputState` entities.
     pub fn ensure_mounted(
         window_id: &str,
@@ -1864,7 +1889,8 @@ impl SettingsGlobal {
         window: &mut Window,
         cx: &mut App,
     ) {
-        Self::bind_window_close_eviction(window_id, db_path, window, cx);
+        // The owning workspace holds the settings record across panel opens.
+        Self::ensure_app(window_id, db_path, cx);
         let needs_inputs = cx
             .global::<Self>()
             .windows
@@ -1879,8 +1905,9 @@ impl SettingsGlobal {
                 .d
                 .drafts
                 .clone();
-            let mut subs = Vec::with_capacity(7);
-            let inputs: [Entity<InputState>; 7] = std::array::from_fn(|ix| {
+            let mut subs = Vec::with_capacity(SettingsInputField::ALL.len());
+            let handle = window.window_handle();
+            let inputs: SettingsInputs = std::array::from_fn(|ix| {
                 let field = SettingsInputField::ALL[ix];
                 let spec = field.spec();
                 let init = init_drafts[ix].clone();
@@ -1961,9 +1988,15 @@ impl SettingsGlobal {
                                 }
                                 let _ = weak.update(cx, |_, cx| cx.notify());
                             } else {
-                                let _ = Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
-                                    ((), save(ui, prefs))
+                                let (valid,saved) = Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
+                                    let valid=save(ui,prefs);
+                                    (valid,valid)
                                 });
+                                if field==SettingsInputField::RemoteHostAddr && valid && saved {
+                                    cx.defer(move|cx|{
+                                        let _=cx.update_window(handle,|_,w,cx|w.close_dialog(cx));
+                                    });
+                                }
                                 let _ = weak.update(cx, |_, cx| cx.notify());
                             }
                         }
@@ -1978,7 +2011,7 @@ impl SettingsGlobal {
                     st.parent = Some(parent);
                     if st.inputs.is_none() {
                         st.inputs = Some(inputs);
-                        st._subs.extend(subs);
+                        st.input_subs = subs;
                     }
                 }
             });
@@ -1995,29 +2028,13 @@ impl SettingsGlobal {
         Self::pull_live_inputs(window_id, cx);
     }
 
-    pub fn scrub_live_feedback(
-        window_id: &str,
-        db_path: &Path,
-        override_raw: Option<&str>,
-        cx: &mut App,
-    ) {
-        Self::ensure_app(window_id, db_path, cx);
-        if override_raw.is_none() {
-            Self::pull_live_inputs(window_id, cx);
+    pub(super) fn unmount_panel(window_id: &str, cx: &mut App) {
+        Self::pull_live_inputs(window_id, cx);
+        if let Some(ui) = cx.global_mut::<Self>().windows.get_mut(window_id) {
+            ui.inputs = None;
+            ui.input_subs.clear();
+            ui.d.recording_shortcut_id = None;
         }
-        cx.update_global::<Self, _>(|g, _| {
-            let ui = g.windows.get_mut(window_id).expect("ui");
-            let text = override_raw
-                .map(str::to_owned)
-                .unwrap_or_else(|| ui.draft(SettingsInputField::FeedbackBody).to_owned());
-            if text.trim().is_empty() {
-                ui.d.feedback_scrubbed = None;
-                ui.d.status_banner =
-                    Some("Enter feedback text to preview secret scrubbing.".into());
-            } else {
-                ui.scrub_feedback_text(&text);
-            }
-        });
     }
 
     fn pull_live_inputs(window_id: &str, cx: &mut App) {
@@ -2101,6 +2118,7 @@ impl SettingsGlobal {
         let pkey = Self::prefs_key(db_path);
         Self::ensure_app(window_id, db_path, cx);
         Self::pull_live_inputs(window_id, cx);
+        let mut appearance = None;
         let (out, saved, peers) = cx
             .update_global::<Self, (R, bool, Vec<WeakEntity<WorkspaceWindow>>)>(|g, _| {
                 let prev_prefs = g.prefs_by_path.get(&pkey).expect("prefs").clone();
@@ -2159,6 +2177,10 @@ impl SettingsGlobal {
                 }
                 match save_persisted_settings(&pkey, &candidate) {
                     Ok(()) => {
+                        let next = candidate.appearance();
+                        if next != prev_prefs.appearance() {
+                            appearance = Some(next);
+                        }
                         let old_fields = synced_pref_fields(&prev_prefs);
                         let new_fields = synced_pref_fields(&candidate);
                         if sync_hotkeys {
@@ -2208,6 +2230,9 @@ impl SettingsGlobal {
                     }
                 }
             });
+        if let Some(next) = appearance {
+            next.apply(cx);
+        }
         if !peers.is_empty() {
             cx.defer(move |cx| {
                 for peer in peers {
@@ -2257,8 +2282,8 @@ impl SettingsGlobal {
                     ui.d.drafts = Default::default();
                     ui.d.sync_inputs_mask = 0;
                     ui.inputs = None;
-                    ui.d.feedback_scrubbed = None;
-                    ui.d.diagnostics_snapshot = None;
+                    ui.d.feedback = Default::default();
+                    ui.d.show_proofs = false;
                     ui.d.verified_bundle = None;
                     ui.d.migration_report = None;
                     ui.d.status_banner = None;

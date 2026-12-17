@@ -586,6 +586,7 @@ fn popout_or_focus_thread(
             window_min_size: Some(POPOUT_WINDOW_FRAME.min_size()),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("Cloak · {}", end_truncate(&thread_title, 44)).into()),
+                appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1063,6 +1064,10 @@ impl Render for PopOutChatWindow {
 
         v_flex()
             .id("popout-chat-window-root")
+            .when(
+                cfg!(target_os = "macos") && !window.is_fullscreen(),
+                |root| root.pt(px(32.)),
+            )
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 set_pending_dock(&this.thread_id, false, cx);
                 if this.editor.update(cx, |e, cx| e.close(window, cx)) {

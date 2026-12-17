@@ -20,11 +20,7 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    checkbox::Checkbox,
-    h_flex,
-    input::Input,
+    ActiveTheme as _, Sizable as _, button::Button, checkbox::Checkbox, h_flex, input::Input,
     v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -56,9 +52,7 @@ fn work_tab_mark(tab: WorkTabId, size_px: f32, cx: &App) -> AnyElement {
                 WorkTabId::Visa => LucideIcon::Terminal,
                 _ => LucideIcon::LayoutGrid,
             };
-            lucide_icon(icon, size_px)
-                .text_color(cx.theme().foreground)
-                .into_any_element()
+            lucide_icon(icon, size_px).into_any_element()
         }
     }
 }
@@ -80,15 +74,6 @@ fn work_live_dot(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .flex_shrink_0()
         .rounded_full()
         .bg(rgb(hex))
-}
-
-fn work_nav_active_variant(cx: &App) -> ButtonCustomVariant {
-    let accent = cx.theme().primary;
-    ButtonCustomVariant::new(cx)
-        .color(accent)
-        .foreground(cx.theme().foreground)
-        .hover(accent.opacity(0.22))
-        .active(accent.opacity(0.26))
 }
 
 impl Render for WorkWorkbenchView {
@@ -367,12 +352,9 @@ impl WorkWorkbenchView {
                             row.child(work_live_dot(format!("work-clive-dot-{}", spec.slug), cx))
                         }),
                 );
-            let styled = if selected {
-                b.custom(work_nav_active_variant(cx))
-            } else {
-                b.ghost()
-            };
-            div().flex_shrink_0().child(styled)
+            div()
+                .flex_shrink_0()
+                .child(cloak_ui_kit::sidebar_button(b, selected, cx))
         });
         h_flex()
             .id("work-compact-tabs")
@@ -466,11 +448,7 @@ impl WorkWorkbenchView {
                                     )
                                 }),
                         );
-                    if selected {
-                        b.custom(work_nav_active_variant(cx))
-                    } else {
-                        b.ghost()
-                    }
+                    cloak_ui_kit::sidebar_button(b, selected, cx)
                 });
             v_flex()
                 .w_full()

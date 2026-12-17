@@ -553,8 +553,24 @@ impl RenderOnce for ChatSphereSurface {
             .min_w_0()
             .w_full()
             .overflow_hidden();
+        let dictate = dictation_toggle(&view_ctx);
         let mut body = v_flex()
             .id("chat-sphere-surface")
+            .track_focus(&self.parent.read(cx).window_focus)
+            .on_key_down(move |event: &KeyDownEvent, w, cx| {
+                let k = &event.keystroke;
+                let primary = if cfg!(target_os = "macos") {
+                    k.modifiers.platform
+                } else {
+                    k.modifiers.control
+                };
+                if primary && k.modifiers.shift && !k.modifiers.alt && k.key == "d" {
+                    if !event.is_held {
+                        dictate(w, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -2058,6 +2074,62 @@ fn render_virtualized_transcript(
         )
 }
 
+fn dictation_toggle(view: &ChatViewCtx<'_>) -> impl Fn(&mut Window, &mut App) + use<> {
+    let (ui, parent, input, editor) = (
+        view.ui.clone(),
+        view.parent.clone(),
+        view.chat_input.clone(),
+        view.saved_work.clone(),
+    );
+    move |window, cx| {
+        let ws = parent.read(cx);
+        if ws.session.read(cx).locked || ws.is_any_break_ui_active(cx) || ws.is_quick_bar_open(cx) {
+            return;
+        }
+        let svc = &ws.service;
+        let voice = svc.voice_snapshot();
+        let message = if let DictationState::Listening { generation, .. } = voice.dictation_state {
+            if ui.read(cx).dictation_generation != Some(generation) {
+                return;
+            }
+            let draft = svc.voice_stop_dictation();
+            editor.update(cx, |e, cx| e.set_draft(draft.clone(), window, cx));
+            ui.update(cx, |u, _| {
+                u.dictation_generation = None;
+                u.last_synced_dictated_draft = draft;
+            });
+            "Stopped on-device dictation. Draft preserved.".to_owned()
+        } else if !voice.live_mic_available {
+            voice
+                .dictation_capability
+                .unavailable_reason
+                .unwrap_or_else(|| "On-device dictation is unavailable.".to_owned())
+        } else {
+            let prefix = input.read(cx).value().to_string();
+            match svc.voice_start_dictation(&prefix) {
+                Ok(DictationState::Listening {
+                    generation,
+                    composed_draft,
+                    ..
+                }) => {
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = Some(generation);
+                        u.last_synced_dictated_draft = composed_draft;
+                    });
+                    "Listening on this device. Existing draft preserved.".to_owned()
+                }
+                Ok(_) => return,
+                Err(error) => error,
+            }
+        };
+        ui.update(cx, |u, cx| {
+            u.bump_gen_and_toast(message);
+            cx.notify();
+        });
+        parent.update(cx, |_, cx| cx.notify());
+    }
+}
+
 fn render_unified_composer(
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
@@ -2066,7 +2138,6 @@ fn render_unified_composer(
     cx: &App,
 ) -> Stateful<Div> {
     let ui = view_ctx.ui;
-    let chat_input = view_ctx.chat_input;
     let saved_work = view_ctx.saved_work;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
@@ -2244,11 +2315,7 @@ fn render_unified_composer(
                                 })
                         })
                         .child({
-                            let svc = service.clone();
-                            let par = parent.clone();
-                            let ui_d = ui.clone();
-                            let inp_d = chat_input.clone();
-                            let sw_d = saved_work.clone();
+                            let dictate = dictation_toggle(view_ctx);
                             let unavail_msg = dict_unavailable_msg.clone();
                             let lbl = if is_chat_dictating {
                                 "Stop Dictation"
@@ -2271,62 +2338,10 @@ fn render_unified_composer(
                             };
                             let mut b = Button::new("chat-composer-dictate-btn")
                                 .xsmall()
-                                .disabled(!dict_avail && !is_chat_dictating)
+                                .disabled((!dict_avail || is_any_dictating) && !is_chat_dictating)
                                 .tooltip(tip)
                                 .label(lbl)
-                                .on_click(move |_, window, cx| {
-                                    if is_chat_dictating {
-                                        let final_draft = svc.voice_stop_dictation();
-                                        sw_d.update(cx, |e, cx| {
-                                            e.set_draft(final_draft.clone(), window, cx);
-                                        });
-                                        ui_d.update(cx, |u, cx| {
-                                            u.dictation_generation = None;
-                                            u.last_synced_dictated_draft = final_draft;
-                                            u.bump_gen_and_toast(
-                                                "Stopped on-device dictation. Draft preserved.",
-                                            );
-                                            cx.notify();
-                                        });
-                                    } else if !dict_avail {
-                                        let msg = unavail_msg.clone().unwrap_or_else(|| {
-                                            "On-device dictation is not available on this OS."
-                                                .to_owned()
-                                        });
-                                        ui_d.update(cx, |u, cx| {
-                                            u.bump_gen_and_toast(msg);
-                                            cx.notify();
-                                        });
-                                    } else {
-                                        let initial_prefix =
-                                            inp_d.read(cx).value().to_string();
-                                        match svc.voice_start_dictation(&initial_prefix) {
-                                            Ok(DictationState::Listening {
-                                                generation,
-                                                composed_draft,
-                                                ..
-                                            }) => {
-                                                ui_d.update(cx, |u, cx| {
-                                                    u.dictation_generation = Some(generation);
-                                                    u.last_synced_dictated_draft = composed_draft;
-                                                    u.bump_gen_and_toast(
-                                                        "Listening on this device (existing draft preserved)...",
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }
-                                            Ok(_) => {}
-                                            Err(err) => {
-                                                ui_d.update(cx, |u, cx| {
-                                                    u.dictation_generation = None;
-                                                    u.bump_gen_and_toast(err);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }
-                                    }
-                                    par.update(cx, |_, cx| cx.notify());
-                                });
+                                .on_click(move |_, window, cx| dictate(window, cx));
                             b = if is_chat_dictating {
                                 b.primary()
                             } else {
@@ -2701,7 +2716,7 @@ fn render_uncertain_recovery_banner(
                     let badge_color = match row.state {
                         FileDiskState::MatchesRequested => cx.theme().primary,
                         FileDiskState::Unchanged => cx.theme().muted_foreground,
-                        FileDiskState::NeedsReview => cx.theme().danger_foreground,
+                        FileDiskState::NeedsReview => cx.theme().danger,
                     };
                     h_flex()
                         .id(format!("chat-uncertain-file-{idx}"))

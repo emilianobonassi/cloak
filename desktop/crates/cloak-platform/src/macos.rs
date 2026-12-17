@@ -2122,6 +2122,19 @@ mod macos_native_shell {
             self.status.clone()
         }
 
+        pub fn set_visible(&self, visible: bool) {
+            if !is_main_thread() {
+                return;
+            }
+            let _pool = PoolGuard::push();
+            if let Ok(guard) = self.inner.lock()
+                && let Some(inner) = guard.as_ref()
+            {
+                // The retained NSStatusItem stays attached and keeps its menu while hidden.
+                unsafe { msg_void_bool(inner.status_item, sel(c"setVisible:"), visible) };
+            }
+        }
+
         pub fn update(&self, state: &TrayMenuState) {
             if !is_main_thread() {
                 return;
@@ -2277,6 +2290,78 @@ mod macos_native_shell {
         unsafe { has_suffix(path, sel(c"hasSuffix:"), suffix.as_ptr()) != 0 }
     }
 
+    objc_method!(fn change_login_item(error: *mut *mut c_void) -> i8);
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub enum LoginItem {
+        #[default]
+        Unavailable,
+        Off,
+        On,
+        NeedsApproval,
+    }
+
+    // SMAppService belongs to the running application bundle. An unbundled
+    // developer binary cannot register a different copy of Cloak at login.
+    impl LoginItem {
+        fn service_class() -> *mut c_void {
+            static FRAMEWORK: OnceLock<bool> = OnceLock::new();
+            let loaded = *FRAMEWORK.get_or_init(|| {
+                let path =
+                    c"/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement";
+                !unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) }.is_null()
+            });
+            if !loaded || !has_main_bundle_identifier() {
+                return ptr::null_mut();
+            }
+            unsafe { objc_getClass(c"SMAppService".as_ptr()) }
+        }
+
+        pub fn current() -> Self {
+            Self::update(None)
+        }
+
+        pub fn set(enabled: bool) -> Self {
+            Self::update(Some(enabled))
+        }
+
+        fn update(change: Option<bool>) -> Self {
+            let _pool = PoolGuard::push();
+            let class = Self::service_class();
+            if class.is_null() {
+                return Self::Unavailable;
+            }
+            // mainAppService returns an autoreleased object. Both selectors
+            // take an optional NSError**. Read back the effective OS state.
+            let service = unsafe { msg_ptr(class, sel(c"mainAppService")) };
+            if service.is_null() {
+                return Self::Unavailable;
+            }
+            if let Some(enabled) = change {
+                let action = if enabled {
+                    c"registerAndReturnError:"
+                } else {
+                    c"unregisterAndReturnError:"
+                };
+                unsafe { change_login_item(service, sel(action), ptr::null_mut()) };
+            }
+            match unsafe { msg_isize(service, sel(c"status")) } {
+                0 => Self::Off,
+                1 => Self::On,
+                2 => Self::NeedsApproval,
+                _ => Self::Unavailable,
+            }
+        }
+
+        pub fn open_settings() {
+            let _pool = PoolGuard::push();
+            let class = Self::service_class();
+            if !class.is_null() {
+                unsafe { msg_void(class, sel(c"openSystemSettingsLoginItems")) };
+            }
+        }
+    }
+
     objc_method!(fn request_authorization(options: usize, completion: *const GlobalAuthBlock));
     objc_method!(fn add_notification(request: *mut c_void, completion: *const GlobalErrBlock));
 
@@ -2416,7 +2501,7 @@ mod macos_native_shell {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos_native_shell::MacOsNativeTray;
+pub use macos_native_shell::{LoginItem, MacOsNativeTray};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn post_macos_redacted_notification(

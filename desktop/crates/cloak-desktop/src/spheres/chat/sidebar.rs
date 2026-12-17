@@ -75,7 +75,7 @@ pub(crate) fn render_thread_sidebar(
         .p_2p5()
         .gap_2()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().background)
         .child(
             h_flex()
                 .w_full()
@@ -138,7 +138,7 @@ pub(crate) fn render_thread_sidebar(
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(if active_save_error.is_some() {
-                                    cx.theme().danger_foreground
+                                    cx.theme().danger
                                 } else {
                                     cx.theme().muted_foreground
                                 })
@@ -227,16 +227,8 @@ pub(crate) fn render_thread_sidebar(
                         .gap_1()
                         .rounded_sm()
                         .border_1()
-                        .border_color(if is_active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
-                        })
-                        .bg(if is_active {
-                            cx.theme().background
-                        } else {
-                            cx.theme().secondary
-                        })
+                        .border_color(if is_active {cx.theme().primary.opacity(0.28)}else{cx.theme().border})
+                        .bg(if is_active {cx.theme().accent}else{cx.theme().background})
                         .child({
                             let svc = service.clone();
                             let sw = saved_work.clone();

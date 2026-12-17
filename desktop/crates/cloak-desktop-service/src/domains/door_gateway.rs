@@ -21,7 +21,7 @@ use cloak_core::models::{
     verify_rewording_model,
 };
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
-use cloak_core::state::{CloakConfig, ParanoidSavedPosture};
+use cloak_core::state::{CloakConfig, FreeMemory, ParanoidSavedPosture, ProofFreshness};
 use cloak_core::storage::{
     SecretStore, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
     write_owner_only_atomically,
@@ -44,6 +44,7 @@ use cloak_door::{
     cover_idle_wait, fetch_cover_page, is_loopback_url, locate_llama_server, pick_cover_page,
     pick_cover_pages, rewrite,
 };
+pub use cloak_door::{CoverEntry, CoverLogClear};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -507,18 +508,59 @@ fn persist_policy_fields(
     .map_err(|e| e.to_string())
 }
 
-fn load_readonly_cloak_config(data_dir: &Path, readonly_host_dir: Option<&Path>) -> CloakConfig {
-    let ro_dedup = readonly_host_dir.filter(|ro| *ro != data_dir);
-    for dir in [Some(data_dir), ro_dedup].into_iter().flatten() {
-        let path = dir.join("config.json");
-        if let Ok(Some(bytes)) =
-            read_bounded_regular_file_if_present(&path, 2 * 1024 * 1024, "config.json")
-            && let Ok(cfg) = serde_json::from_slice::<CloakConfig>(&bytes)
-        {
-            return cfg;
-        }
+/// Only explicit desktop choices override the imported Cloak configuration.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPreferences {
+    pub free_memory: FreeMemory,
+    pub proof_freshness: ProofFreshness,
+    pub venice_all_tiers: bool,
+}
+
+impl ModelPreferences {
+    fn apply(self, config: &mut CloakConfig) {
+        config.free_memory = self.free_memory;
+        config.proof_freshness = self.proof_freshness;
+        config.venice_all_tiers = self.venice_all_tiers;
     }
-    CloakConfig::default()
+}
+
+pub(crate) fn load_readonly_cloak_config(
+    data_dir: &Path,
+    readonly_host_dir: Option<&Path>,
+) -> CloakConfig {
+    let mut cfg = [
+        Some(data_dir),
+        readonly_host_dir.filter(|dir| *dir != data_dir),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|dir| {
+        let data = read_bounded_regular_file_if_present(
+            &dir.join("config.json"),
+            2 * 1024 * 1024,
+            "config.json",
+        )
+        .ok()??;
+        serde_json::from_slice::<CloakConfig>(&data).ok()
+    })
+    .unwrap_or_default();
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings {
+        model_preferences: Option<ModelPreferences>,
+    }
+    if let Ok(Some(bytes)) = read_bounded_regular_file_if_present(
+        &data_dir.join("settings-prefs.json"),
+        4 * 1024 * 1024,
+        "settings-prefs.json",
+    ) && let Ok(Settings {
+        model_preferences: Some(models),
+    }) = serde_json::from_slice(&bytes)
+    {
+        models.apply(&mut cfg);
+    }
+    cfg
 }
 
 fn open_credentials_non_mutating(data_dir: &Path, fixture_mode: bool) -> EncryptedCredentialStore {
@@ -752,6 +794,11 @@ struct DoorGatewayInit {
 }
 
 impl DoorGatewayRuntime {
+    fn cover_history(&self) -> &CoverLog {
+        self.cover_log
+            .get_or_init(|| Arc::new(CoverLog::open(self.data_dir.join("cover-log.jsonl"))))
+    }
+
     fn new(init: DoorGatewayInit) -> Arc<Self> {
         let DoorGatewayInit {
             data_dir,
@@ -2092,10 +2139,7 @@ async fn run_cover_worker(
         }
         rt.sync_door_config_and_readiness();
         if !rt.has_external_readonly_host {
-            let log = rt
-                .cover_log
-                .get_or_init(|| Arc::new(CoverLog::open(rt.data_dir.join("cover-log.jsonl"))));
-            let _ = log.append(entry);
+            let _ = rt.cover_history().append(entry);
         }
         last_state = next_st;
         rt.notify_ui();
@@ -2149,6 +2193,37 @@ impl DesktopService {
             Some(rt) => rt.discover_tor_proxy(tor_available),
             None => discover_live_tor_proxy(&data_dir, ro.as_deref(), tor_available),
         }
+    }
+
+    pub fn settings_firewall(&self) -> cloak_core::FirewallSettingsSnapshot {
+        self.door_rt().door_state.config().firewall_snapshot.clone()
+    }
+
+    pub fn model_preferences(&self) -> ModelPreferences {
+        let cfg = self.door_rt().door_state.config();
+        ModelPreferences {
+            free_memory: cfg.free_memory,
+            proof_freshness: cfg.proof_freshness,
+            venice_all_tiers: cfg.venice_all_tiers,
+        }
+    }
+
+    pub fn apply_model_preferences(&self, prefs: ModelPreferences) {
+        let rt = self.door_rt();
+        let cfg = rt.door_state.update_config(|cfg| prefs.apply(cfg));
+        rt.composite.sync_from_config(&cfg);
+    }
+
+    pub fn cover_entries(&self) -> Vec<CoverEntry> {
+        self.door_rt().cover_history().entries()
+    }
+
+    pub fn clear_cover_entries(&self, which: CoverLogClear) -> Result<(), String> {
+        self.door_rt()
+            .cover_history()
+            .clear(which)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn door_route_settings(&self) -> cloak_door::CloudRouteSettings {
@@ -2235,6 +2310,19 @@ impl DesktopService {
         g.readonly_host_dir
             .as_deref()
             .is_some_and(|ro| ro != data_dir.as_path())
+    }
+
+    pub fn running_model_worker(&self) -> Option<String> {
+        let worker = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .managed_llama
+            .status();
+        worker
+            .running
+            .then(|| worker.model_name.unwrap_or(worker.summary))
     }
 
     fn local_model_readiness(&self) -> (bool, Option<String>) {

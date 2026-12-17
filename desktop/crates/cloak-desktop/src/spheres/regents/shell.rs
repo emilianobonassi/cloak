@@ -16,11 +16,7 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    h_flex,
-    input::Input,
-    v_flex, v_virtual_list,
+    ActiveTheme as _, Sizable as _, button::Button, h_flex, input::Input, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -188,16 +184,11 @@ impl RegentsWorkbenchView {
                                 .child(grp),
                         )
                     })
-                    .child(if self.active_slug == target {
-                        let active_variant = ButtonCustomVariant::new(cx)
-                            .color(cx.theme().primary)
-                            .foreground(cx.theme().foreground)
-                            .hover(cx.theme().primary.opacity(0.22))
-                            .active(cx.theme().primary.opacity(0.26));
-                        b.custom(active_variant)
-                    } else {
-                        b.ghost()
-                    })
+                    .child(cloak_ui_kit::sidebar_button(
+                        b,
+                        self.active_slug == target,
+                        cx,
+                    ))
             }))
     }
 

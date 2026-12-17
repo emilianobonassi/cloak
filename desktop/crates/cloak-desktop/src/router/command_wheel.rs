@@ -675,6 +675,15 @@ impl WorkspaceWindow {
         if !QuickBarModel::route_allowed(route_id, from_core_profile(profile), offline) {
             return None;
         }
+        self.new_thread_on_route(route_id, title, draft)
+    }
+
+    fn new_thread_on_route(
+        &self,
+        route_id: &str,
+        title: &str,
+        draft: Option<&str>,
+    ) -> Option<String> {
         let (new_id, _) = self
             .service
             .workspace_new_thread(ChatMode::Ask, Some(title.to_owned()))?;
@@ -760,12 +769,52 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let prev_id = self.save_active_chat_draft(window, cx);
         let (route_id, title) = match profile {
             SecurityProfile::AnonCloud => ("zkapi", "Anon Cloud Chat"),
             _ => ("near", "Cloud Chat"),
         };
-        let Some(new_id) = self.create_isolated_thread_for_route(route_id, title, None, cx) else {
+        self.open_cloud_thread(route_id, title, window, cx)
+    }
+
+    pub(super) fn start_cloud_mode(
+        &mut self,
+        route: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (profile, offline) = self.live_posture_core(cx);
+        let catalog = self.service.workspace_route_catalog();
+        let current = self.service.workspace_agent_snapshot().active_thread;
+        let selected = current
+            .as_ref()
+            .and_then(|t| catalog.iter().find(|p| p.route_id == t.selected_route_id));
+        let route = if route == "tempo"
+            && let Some(provider) =
+                selected.filter(|p| p.provider_group == "Private Cloud" && p.route_id != "near")
+        {
+            provider.route_id
+        } else {
+            route
+        };
+        let Some(provider) = catalog
+            .iter()
+            .find(|p| p.route_id == route && p.is_allowed(profile, offline))
+        else {
+            return false;
+        };
+        self.dismiss_command_wheel(window, cx);
+        self.open_cloud_thread(route, provider.display_name, window, cx)
+    }
+
+    fn open_cloud_thread(
+        &mut self,
+        route_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let prev_id = self.save_active_chat_draft(window, cx);
+        let Some(new_id) = self.new_thread_on_route(route_id, title, None) else {
             self.restore_chat_thread(&prev_id);
             return self.navigate_destination(
                 CloakDestination::Settings {

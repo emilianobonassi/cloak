@@ -485,12 +485,29 @@ impl WorkspaceWindow {
             self.active_review = None;
             self.teardown_private_funds_on_leave(cx);
             self.refresh_all_stores(cx);
+            // Leaving Private Funds locks the workspace. Keep only the intent to
+            // open Settings. Its window must be created after a successful unlock.
+            if target == CloakSphere::Settings
+                && self.session.read(cx).locked
+                && !matches!(
+                    self.settings_presentation,
+                    crate::spheres::settings::Presentation::Inline
+                )
+            {
+                self.settings_presentation = crate::spheres::settings::Presentation::AfterUnlock;
+            }
         }
         if self.help_open {
             self.help_open = false;
             self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         }
+        if target == CloakSphere::Settings && self.show_settings_window(window, cx) {
+            return;
+        }
         self.active_sphere = target;
+        self.saved_work.update(cx, |editor, _| {
+            editor.chat_visible = target == CloakSphere::Chat
+        });
         self.sync_live_chat_nav_history(cx);
         if record_history {
             if RouterGlobal::history_snapshot(&self.window_id, cx)
@@ -731,8 +748,21 @@ impl WorkspaceWindow {
             CloakDestination::Settings { sub } => {
                 let sub_copy = *sub;
                 self.record_deep_link_summary(CloakSphere::Settings, sub_copy.canonical_slug(), cx);
-                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
-                self.sync_settings_from_router(window, cx);
+                if matches!(
+                    self.settings_presentation,
+                    crate::spheres::settings::Presentation::Inline
+                ) {
+                    RouterGlobal::record_destination(
+                        &self.window_id,
+                        dest,
+                        push_history,
+                        window,
+                        cx,
+                    );
+                    self.sync_settings_from_router(window, cx);
+                } else {
+                    self.select_settings_tab(sub_copy, cx);
+                }
                 self.select_sphere_inner(CloakSphere::Settings, false, window, cx);
                 true
             }
@@ -1028,6 +1058,29 @@ impl WorkspaceWindow {
         }
         let mods = ev.keystroke.modifiers;
         let primary = mods.platform || mods.control;
+        if primary && !ev.is_held && !mods.shift && !self.is_quick_bar_open(cx) {
+            match (mods.alt, ev.keystroke.key.as_str()) {
+                (false, "n" | "1") => {
+                    return self.dispatch_shell_command(ShellCommand::NewLocalChat, window, cx);
+                }
+                (false, key @ ("2" | "3" | "4")) => {
+                    // 0.11.6 uses NEAR, the active private provider (Boundless by
+                    // default), and anonymous zkAPI. A shortcut never sends a prompt.
+                    let route = match key {
+                        "2" => "near",
+                        "3" => "tempo",
+                        _ => "zkapi",
+                    };
+                    return self.start_cloud_mode(route, window, cx);
+                }
+                (true, "s") if self.active_sphere == CloakSphere::Chat && !self.help_open => {
+                    self.chat_sidebar_toggle_seq = self.chat_sidebar_toggle_seq.saturating_add(1);
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if primary && mods.alt && !mods.shift {
             let target = match ev.keystroke.key.as_str() {
                 "1" => Some(CloakSphere::Chat),

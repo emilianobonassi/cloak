@@ -2,7 +2,7 @@
 //! service wakeup loop (zero 250ms polling timers, zero AB-BA subscriber/service lock inversions).
 
 use crate::onboarding::{OnboardingInit, OnboardingState};
-use crate::spheres::chat::saved_work::{CloseWindow, SavedWork, request_quit};
+use crate::spheres::chat::saved_work::{CloseWindow, SavedWork, ShowSettings, request_quit};
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
     PreferencesStore, ReviewSession,
@@ -198,6 +198,8 @@ pub fn dispatch_tray_action_on_app(action: TrayAction, cx: &mut App) {
 }
 
 struct NativeTrayGlobal {
+    #[cfg(target_os = "macos")]
+    icons: crate::spheres::settings::AppIconVisibility,
     handle: Option<Arc<NativeTrayHandle>>,
     status: TrayStatus,
     last_state: Option<TrayMenuState>,
@@ -221,6 +223,29 @@ pub fn teardown_native_tray(cx: &mut App) {
 pub(crate) fn native_tray_status(cx: &App) -> Option<TrayStatus> {
     cx.try_global::<NativeTrayGlobal>()
         .map(|g| g.status.clone())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_app_icons(icons: crate::spheres::settings::AppIconVisibility, cx: &mut App) {
+    use crate::spheres::settings::AppIconVisibility::{DockOnly, MenuBarOnly};
+    use gpui_kit::ActivationPolicy;
+
+    let Some(tray) = cx.try_global::<NativeTrayGlobal>() else {
+        return;
+    };
+    if tray.icons == icons || !matches!(tray.status, TrayStatus::Attached { .. }) {
+        return;
+    }
+    let Some(handle) = &tray.handle else { return };
+    handle.set_visible(icons != DockOnly);
+    let was_accessory = tray.icons == MenuBarOnly;
+    cx.global_mut::<NativeTrayGlobal>().icons = icons;
+    if icons == MenuBarOnly {
+        cx.set_activation_policy(ActivationPolicy::Accessory);
+    } else if was_accessory {
+        cx.set_activation_policy(ActivationPolicy::Regular);
+        cx.activate(true);
+    }
 }
 
 struct RailItemSpec {
@@ -249,9 +274,9 @@ fn rail_item_button(
     } = spec;
     let primary = cx.theme().primary;
     let label_color = if selected {
-        cx.theme().foreground
+        cx.theme().sidebar_accent_foreground
     } else {
-        cx.theme().muted_foreground
+        cx.theme().sidebar_foreground
     };
 
     let icon_box = div()
@@ -314,7 +339,9 @@ fn rail_item_button(
                 .child(label),
         );
 
-    let b = Button::new(id)
+    Button::new(id)
+        .ghost()
+        .aria_selected(selected)
         .w_full()
         .h_auto()
         .px(px(2.))
@@ -322,23 +349,18 @@ fn rail_item_button(
         .rounded(px(10.))
         .accessibility_label(label)
         .on_click(on_click)
-        .child(content);
-    if selected {
-        b.outline().custom(
-            ButtonCustomVariant::new(cx)
-                .color(primary)
-                .foreground(cx.theme().foreground)
-                .hover(primary.opacity(0.22))
-                .active(primary.opacity(0.26)),
-        )
-    } else {
-        b.ghost()
-    }
+        .child(content)
+        .when(selected, |b| {
+            b.bg(cx.theme().sidebar_accent)
+                .border_1()
+                .border_color(primary.opacity(0.34))
+        })
 }
 
 pub struct WorkspaceWindow {
     pub(crate) service: DesktopService,
     pub(crate) window_id: String,
+    pub(crate) settings_presentation: crate::spheres::settings::Presentation,
     pub(crate) window_focus: FocusHandle,
     pub(crate) review_heading_focus: FocusHandle,
     pub(crate) active_sphere: CloakSphere,
@@ -615,6 +637,8 @@ impl WorkspaceWindow {
                 }
             });
             cx.set_global(NativeTrayGlobal {
+                #[cfg(target_os = "macos")]
+                icons: crate::spheres::settings::AppIconVisibility::DockAndMenuBar,
                 handle: Some(handle),
                 status,
                 last_state: Some(initial_state),
@@ -737,6 +761,16 @@ impl WorkspaceWindow {
             window,
             cx,
         );
+        crate::spheres::settings::apply_appearance(&window_id, &init_db_path, cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            crate::spheres::settings::sync_system_appearance(
+                &this.window_id,
+                &this.service.db_path(),
+                window,
+                cx,
+            );
+        })
+        .detach();
         let (onboarding_completed, tour_dismissed, settings_break_ui, prefs_load_error) =
             Self::settings_onboarding_state_for(&window_id, &init_db_path, cx);
         let onboarding = OnboardingState::initial(OnboardingInit {
@@ -752,6 +786,7 @@ impl WorkspaceWindow {
         Self {
             service,
             window_id,
+            settings_presentation: Default::default(),
             window_focus,
             review_heading_focus,
             active_sphere: CloakSphere::Apps,
@@ -1062,6 +1097,15 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let crate::spheres::settings::Presentation::Open { panel, .. } =
+            self.settings_presentation
+            && panel.window_id() == window.window_handle().window_id()
+        {
+            self.in_workspace(window, cx, move |ws, w, cx| {
+                ws.navigate_destination(target, w, cx);
+            });
+            return;
+        }
         self.return_link = Some((return_label.into(), return_dest));
         self.traffic_inspector_open = false;
         self.agents_popover_open = false;
@@ -1159,7 +1203,7 @@ impl WorkspaceWindow {
         Self::default_destination_for_sphere(self.active_sphere)
     }
 
-    fn sphere_rail_icon(sphere: CloakSphere, color: Hsla) -> AnyElement {
+    pub(crate) fn sphere_rail_icon(sphere: CloakSphere, color: Hsla) -> AnyElement {
         match sphere {
             CloakSphere::Chat => lucide_icon(LucideIcon::MessageSquare, 17.0)
                 .text_color(color)
@@ -2038,9 +2082,9 @@ impl WorkspaceWindow {
             .map(|sphere| {
                 let selected = !self.help_open && self.active_sphere == sphere;
                 let icon_color = if selected {
-                    cx.theme().primary
+                    cx.theme().sidebar_primary
                 } else {
-                    cx.theme().muted_foreground
+                    cx.theme().sidebar_foreground
                 };
                 let badge =
                     (sphere == CloakSphere::Apps && pending > 0).then_some((pending, 0xFF9500u32));
@@ -2095,14 +2139,14 @@ impl WorkspaceWindow {
 
         let settings_selected = !self.help_open && self.active_sphere == CloakSphere::Settings;
         let settings_color = if settings_selected {
-            cx.theme().primary
+            cx.theme().sidebar_primary
         } else {
-            cx.theme().muted_foreground
+            cx.theme().sidebar_foreground
         };
         let help_color = if self.help_open {
-            cx.theme().primary
+            cx.theme().sidebar_primary
         } else {
-            cx.theme().muted_foreground
+            cx.theme().sidebar_foreground
         };
 
         v_flex()
@@ -2116,8 +2160,8 @@ impl WorkspaceWindow {
             .gap(px(if compact { 3. } else { 4. }))
             .overflow_y_scroll()
             .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
+            .border_color(cx.theme().sidebar_border)
+            .bg(cx.theme().sidebar)
             .children(top_items)
             .child(
                 v_flex()
@@ -2304,7 +2348,7 @@ impl WorkspaceWindow {
         )
     }
 
-    fn render_network_traffic_sigil(
+    pub(crate) fn render_network_traffic_sigil(
         &self,
         sess: &crate::state::AppSession,
         door: &DoorGatewaySnapshot,
@@ -2397,6 +2441,11 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.session.read(cx).locked {
                     return;
+                }
+                if let crate::spheres::settings::Presentation::Open { main, .. } =
+                    this.settings_presentation
+                {
+                    let _ = cx.update_window(main, |_, w, _| w.activate_window());
                 }
                 this.traffic_inspector_open = !this.traffic_inspector_open;
                 this.agents_popover_open = false;
@@ -3183,6 +3232,16 @@ impl Render for WorkspaceWindow {
                     .map(|id| id.display_name.clone())
                     .unwrap_or_else(|| "Cloak".into());
                 window.set_window_title(&title);
+                // The lock screen's focused Unlock button has just been removed.
+                window.focus(&self.window_focus, cx);
+                if matches!(
+                    self.settings_presentation,
+                    crate::spheres::settings::Presentation::AfterUnlock
+                ) {
+                    cx.defer_in(window, |ws, w, cx| {
+                        ws.show_settings_window(w, cx);
+                    });
+                }
             }
         }
         if sess_snap.locked && (self.onboarding.modal_open || self.onboarding.tour_open) {
@@ -3211,13 +3270,29 @@ impl Render for WorkspaceWindow {
 
         div()
             .id("cloak-desktop-root")
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                if !this.session.read(cx).locked
+                    && !this.onboarding.modal_open
+                    && !window.has_active_dialog(cx)
+                    && !this.is_quick_bar_open(cx)
+                    && !this.is_command_wheel_open(cx)
+                    && !this.is_settings_recording_shortcut(cx)
+                {
+                    this.select_sphere(CloakSphere::Settings, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 if this.saved_work.update(cx, |e, cx| e.close(window, cx)) {
                     window.remove_window();
                 }
             }))
             .relative()
-            .track_focus(&self.window_focus)
+            // Chat hosts the same focus handle while it is visible, so its
+            // shortcuts work before the first click in the composer.
+            .when(
+                self.active_sphere != CloakSphere::Chat || self.help_open || sess_snap.locked,
+                |root| root.track_focus(&self.window_focus),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -3318,6 +3393,15 @@ impl Render for WorkspaceWindow {
             .child(
                 h_flex()
                     .size_full()
+                    .when(
+                        cfg!(target_os = "macos")
+                            && !window.is_fullscreen()
+                            && !matches!(
+                                self.settings_presentation,
+                                crate::spheres::settings::Presentation::Inline
+                            ),
+                        |row| row.pt(px(32.)),
+                    )
                     .when(show_rail, |row| {
                         row.child(self.render_sidebar(&door_snap, narrow_collapse, cx))
                     })

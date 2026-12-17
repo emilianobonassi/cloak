@@ -237,7 +237,7 @@ pub fn selectable_vlist_row(
     cx: &App,
 ) -> Stateful<Div> {
     let border: Hsla = if selected {
-        rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())).into()
+        cx.theme().primary
     } else {
         cx.theme().border
     };
@@ -255,6 +255,7 @@ pub fn selectable_vlist_row(
         .overflow_hidden()
         .border_b_1()
         .border_color(border)
+        .when(selected, |row| row.bg(cx.theme().accent))
         .cursor_pointer()
         .on_click(on_select)
         .child(
@@ -1114,6 +1115,17 @@ impl<V: 'static> SphereViewRegistry<V> {
     }
 }
 
+/// Match the lighter selection used in the secondary navigation column.
+pub fn sidebar_button(button: Button, selected: bool, cx: &App) -> Button {
+    button.ghost().aria_selected(selected).map(|button| {
+        if selected {
+            button.bg(cx.theme().accent).text_color(cx.theme().primary)
+        } else {
+            button.text_color(cx.theme().foreground.opacity(0.82))
+        }
+    })
+}
+
 pub fn sidebar_rail(id: impl Into<ElementId>, width_px: f32, cx: &App) -> Stateful<Div> {
     v_flex()
         .id(id)
@@ -1124,7 +1136,7 @@ pub fn sidebar_rail(id: impl Into<ElementId>, width_px: f32, cx: &App) -> Statef
         .gap_1()
         .border_r_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().background)
         .overflow_y_scroll()
 }
 

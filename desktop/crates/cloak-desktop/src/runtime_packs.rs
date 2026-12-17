@@ -2000,8 +2000,15 @@ impl WorkspaceWindow {
                     view.button_label,
                     idle_style,
                     !view.can_act,
-                    cx.listener(move |this, _, window, cx| {
-                        this.start_runtime_pack_check_or_install(pack, reinstall, window, cx);
+                    cx.listener(move |this, _, _, cx| {
+                        // The main workspace owns pack jobs, even when Settings has its own window.
+                        this.start_pack_job(
+                            pack,
+                            PackRequest::CheckOrInstall {
+                                force_reinstall: reinstall,
+                            },
+                            cx,
+                        );
                     }),
                 ));
             }
@@ -2116,17 +2123,6 @@ impl WorkspaceWindow {
         let d = self.service.data_dir();
         RuntimePacksGlobal::cancel_pack(&self.window_id, &d, pack.id, cx);
         self.emit_runtime_pack_notice(format!("Cancelled operation for '{}'.", pack.title), cx);
-    }
-
-    pub(crate) fn start_runtime_pack_check_or_install(
-        &mut self,
-        pack: RuntimePackSpec,
-        force_reinstall: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        RuntimePacksGlobal::bind_window_lifecycle(&self.window_id, &self.session, window, cx);
-        self.start_pack_job(pack, PackRequest::CheckOrInstall { force_reinstall }, cx);
     }
 
     fn start_pack_job(

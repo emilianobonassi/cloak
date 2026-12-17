@@ -93,6 +93,7 @@ fn open_main_window(
             window_min_size: Some(MAIN_WINDOW_FRAME.min_size()),
             titlebar: Some(TitlebarOptions {
                 title: Some(cfg.window_title.into()),
+                appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             ..Default::default()
@@ -113,6 +114,7 @@ fn open_main_window(
                     cx,
                 )
             });
+            entity.update(cx, |ws, _| ws.enable_settings_window());
             if cfg.persist_window_frame {
                 entity.update(cx, |ws, cx| {
                     let subs = attach_window_frame_debounced_quit(

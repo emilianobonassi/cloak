@@ -72,6 +72,7 @@ enum CloseIntent {
 pub(crate) struct SavedWork {
     service: DesktopService,
     secondary: bool,
+    pub(crate) chat_visible: bool,
     window: AnyWindowHandle,
     input: Entity<TextareaState>,
     thread_id: String,
@@ -195,6 +196,7 @@ impl SavedWork {
             let mut editor = Self {
                 service,
                 secondary,
+                chat_visible: secondary,
                 input,
                 window: window.window_handle(),
                 thread_id: String::new(),
@@ -308,6 +310,36 @@ impl SavedWork {
                 Some(v) if v.scope == edit.scope && v.draft_rev == edit.expected => {}
                 _ => edit.conflict = true,
             }
+        }
+        // Only the foreground conversation may read a newly completed answer.
+        // Reopening history, switching threads and partial replies must stay silent.
+        if self.chat_visible
+            && w.is_window_active()
+            && let (Some(old), Some(new)) = (&previous, &self.view)
+            && old.scope == new.scope
+            && old.active_run_id.is_some()
+            && new.active_run_id.is_none()
+            && let Some(reply) = new.thread.messages.last()
+            && reply.role == "assistant"
+            && !reply.streaming
+            && reply.completion_status.is_none()
+            && !reply.content.trim().is_empty()
+            && old
+                .thread
+                .messages
+                .last()
+                .is_none_or(|m| m.id != reply.id || m.streaming)
+            && (self.secondary || !super::popout::is_thread_popped_out(&self.thread_id, cx))
+            && crate::spheres::settings::SettingsGlobal::read_aloud(&self.service.db_path(), cx)
+            && self.service.voice_snapshot().synthesis_available
+        {
+            let svc = self.service.clone();
+            let turn_id = format!("{}:{}", self.thread_id, reply.id);
+            let content = reply.content.clone();
+            cx.background_spawn(async move {
+                let _ = svc.voice_speak_text(&turn_id, &content);
+            })
+            .detach();
         }
         let preserve =
             previous.is_some_and(|old| self.view.as_ref().is_some_and(|v| old.scope == v.scope));
@@ -1912,6 +1944,7 @@ fn quit_dialog(
         };
         dialog
             .title(title)
+            .entrance(gpui_kit::component::dialog::DialogEntrance::None)
             .centered()
             .w(dialog_width(w))
             .overlay_closable(false)
@@ -1973,7 +2006,7 @@ fn save_copy(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-gpui_kit::actions!(cloak, [CloseWindow, QuitCloak]);
+gpui_kit::actions!(cloak, [CloseWindow, QuitCloak, ShowSettings]);
 
 pub fn install_window_actions(service: DesktopService, cx: &mut App) {
     use MenuItem as Item;
@@ -1982,13 +2015,18 @@ pub fn install_window_actions(service: DesktopService, cx: &mut App) {
         KeyBinding::load(key, action, None, false, None, cx).expect("standard platform shortcut")
     };
     let bindings = [
+        shortcut("secondary-,", Box::new(ShowSettings)),
         shortcut("secondary-w", Box::new(CloseWindow)),
         shortcut("secondary-q", Box::new(QuitCloak)),
     ];
     cx.bind_keys(bindings);
     cx.on_action(move |_: &QuitCloak, cx| request_quit(service.clone(), cx));
     cx.set_menus([
-        Menu::new("Cloak").items([Item::action("Quit Cloak", QuitCloak)]),
+        Menu::new("Cloak").items([
+            Item::action("Settings…", ShowSettings),
+            Item::separator(),
+            Item::action("Quit Cloak", QuitCloak),
+        ]),
         Menu::new("File").items([Item::action("Close Window", CloseWindow)]),
         Menu::new("Edit").items([
             Item::os_action("Undo", edit::Undo, OsAction::Undo),

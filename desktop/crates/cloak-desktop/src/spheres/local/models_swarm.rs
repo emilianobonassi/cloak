@@ -1542,7 +1542,58 @@ impl WorkspaceWindow {
         display_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let pinned_spec = resolve_downloadable_model_spec(model_id);
+        self.handle_pinned_download(
+            model_id,
+            display_name,
+            resolve_downloadable_model_spec(model_id),
+            cx,
+        );
+    }
+
+    // The prompt rewriter is pinned in the release manifest, outside the Chat picker catalog.
+    // Use the same transfer, policy, cancellation and disk verification as the Local page.
+    pub(crate) fn handle_rewriter_download(
+        &mut self,
+        pin: &cloak_core::models::RewordingModelSpec,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = pin
+            .files
+            .iter()
+            .find(|file| file.is_weights_gguf())
+            .map(|weights| CatalogModelSpec {
+                id: pin.name.clone(),
+                manifest_name: pin.name.clone(),
+                display_name: pin.label.clone(),
+                role: cloak_core::models::ModelRole::MoreModels,
+                role_title: "Prompt Rewriter".into(),
+                catalog_category: Default::default(),
+                summary: "Local prompt rewriting".into(),
+                repo: weights.source_repo.clone(),
+                revision: weights.source_revision.clone(),
+                license: "See model repository".into(),
+                declared_license: None,
+                engine: "llama.cpp".into(),
+                is_gguf: true,
+                has_mmproj: pin.files.iter().any(|f| f.is_mmproj()),
+                total_bytes: pin.total_bytes,
+                memory_gib: pin.cloak_memory_gib as f64,
+                context_tokens: pin.context_tokens,
+                files: pin.files.clone(),
+                unfiltered_lora: None,
+                min_engine_build: None,
+                drafters: vec![],
+            });
+        self.handle_pinned_download(&pin.name, &pin.label, spec, cx);
+    }
+
+    fn handle_pinned_download(
+        &mut self,
+        model_id: &str,
+        display_name: &str,
+        pinned_spec: Option<CatalogModelSpec>,
+        cx: &mut Context<Self>,
+    ) {
         let pinned_id = pinned_spec.as_ref().map(|s| s.id.as_str());
         let ent = local_ui_entity(&self.window_id, cx);
 
@@ -4401,7 +4452,7 @@ impl WorkspaceWindow {
         );
     }
 
-    fn trigger_kv_cache_shred_async(&self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_kv_cache_shred_async(&self, cx: &mut Context<Self>) {
         if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
         }

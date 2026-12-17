@@ -608,7 +608,8 @@ pub fn build_native_tray_menu(state: &TrayMenuState, is_macos: bool) -> Vec<Tray
         None => "Check for Updates…".into(),
     };
     let quick_label = if is_macos {
-        "Quick Bar (⌥Space)"
+        // The macOS shortcut is optional and can be reassigned in Settings.
+        "Quick Bar"
     } else {
         "Quick Bar (Alt+Space)"
     };
@@ -719,6 +720,11 @@ impl NativeTrayHandle {
         {
             self.status.clone()
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_visible(&self, visible: bool) {
+        self.inner.set_visible(visible);
     }
 
     pub fn update(&self, state: &TrayMenuState) {

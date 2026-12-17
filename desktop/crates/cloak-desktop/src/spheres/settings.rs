@@ -1,9 +1,16 @@
 //! Searchable 10-Tab Apple System Settings shell (`WP-1D` / Wave 2B).
 
+mod appearance;
+mod feedback;
+mod panel;
+pub(crate) use panel::Presentation;
 mod schema;
 mod tabs_primary;
 mod tabs_system;
+mod theme;
 
+#[cfg(target_os = "macos")]
+pub(crate) use self::schema::AppIconVisibility;
 pub(crate) use self::schema::{ExternalConfirmOrigin, SettingsGlobal, mirror_matches_any_shortcut};
 use self::schema::{
     PersistedSettings, SettingsInputField, SettingsTab, SettingsUiState, search_settings,
@@ -15,10 +22,30 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::{CloakDestination, ExternalBrowserConfirmState, SettingsSubRoute};
 use cloak_platform::{GlobalHotkeyEvent, GlobalHotkeyScope};
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, agent_details_strip, human_plural, notice_banner, page_header,
-    quiet_value, row_divider, settings_group, settings_row, settings_squircle_spec, squircle_icon,
+    BreakUiMode, LucideIcon, NoticeTone, agent_details_strip, lucide_icon, notice_banner,
+    quiet_value, regents_crown_mark, settings_group, settings_row, settings_squircle_spec,
+    squircle_icon,
 };
 use std::path::Path;
+
+pub(crate) fn apply_appearance(window_id: &str, db_path: &Path, cx: &mut App) {
+    SettingsGlobal::ensure(window_id, db_path, cx)
+        .1
+        .appearance()
+        .apply(cx);
+}
+
+pub(crate) fn sync_system_appearance(
+    window_id: &str,
+    db_path: &Path,
+    window: &Window,
+    cx: &mut App,
+) {
+    let prefs = SettingsGlobal::ensure(window_id, db_path, cx).1;
+    if prefs.color_scheme == schema::ColorSchemePref::Auto {
+        prefs.appearance().paint(window.appearance(), cx);
+    }
+}
 
 pub(crate) fn is_recording_shortcut(window_id: &str, cx: &App) -> bool {
     SettingsGlobal::is_recording_shortcut(window_id, cx)
@@ -66,7 +93,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::Input,
+    popover::Popover,
     switch::Switch,
     v_flex,
 };
@@ -132,6 +160,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn on_settings_hard_lock(&self, cx: &mut Context<Self>) {
+        self.close_settings_window(cx);
         SettingsGlobal::on_hard_lock(cx);
         crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
     }
@@ -311,24 +340,26 @@ impl WorkspaceWindow {
         let inputs = st.inputs.clone();
         let show_tooltips = !sess.locked && prefs.show_agent_tooltips;
         let door = self.service.door_gateway_snapshot();
-        let active_port = door.bound_port.unwrap_or(door.configured_port);
-
         let engine_subtitle = if sess.offline_session_enforced || door.offline_session_enforced {
-            "Offline Session".to_owned()
+            "Offline session".to_owned()
         } else if door.suspended {
-            "Suspended · Locked".to_owned()
+            "Locked".to_owned()
+        } else if door.last_error.is_some() && !door.running {
+            "Stopped".to_owned()
+        } else if sess.security_profile == SecurityProfile::LocalOnly {
+            "Local only".to_owned()
+        } else if door.cover_traffic.tor_available {
+            if door.paused || sess.apps_paused {
+                "Tor On · Apps paused".into()
+            } else {
+                "Running · Tor On".into()
+            }
         } else if door.paused || sess.apps_paused {
             "Apps paused".to_owned()
-        } else if door.last_error.is_some() && !door.running {
-            "Error · Stopped".to_owned()
-        } else if door.running {
-            match sess.security_profile {
-                SecurityProfile::LocalOnly => format!("Local only · localhost:{active_port}"),
-                SecurityProfile::AnonCloud => format!("Tor · localhost:{active_port}"),
-                SecurityProfile::PrivateCloud => format!("Running · localhost:{active_port}"),
-            }
+        } else if let Some(port) = door.bound_port {
+            format!("Running · :{port}")
         } else {
-            format!("Stopped · localhost:{active_port}")
+            "Ready".to_owned()
         };
 
         let search_box = self.render_search_box(&search_query, inputs.as_ref(), cx);
@@ -339,12 +370,12 @@ impl WorkspaceWindow {
                 SettingsTab::General => self.render_tab_general(narrow, cx),
                 SettingsTab::RemoteHosts => self.render_tab_remote_hosts(narrow, cx),
                 SettingsTab::Interface => self.render_tab_interface(narrow, cx),
-                SettingsTab::Themes => self.render_tab_themes(narrow, cx),
+                SettingsTab::Themes => self.render_tab_themes(cx),
                 SettingsTab::Shortcuts => {
                     let base = self.render_tab_shortcuts(narrow, cx);
                     self.augment_shortcuts_pane(base, narrow, cx)
                 }
-                SettingsTab::Notifications => self.render_tab_notifications(narrow, cx),
+                SettingsTab::Notifications => self.render_tab_notifications(cx),
                 SettingsTab::StatusAndProofs => self.render_tab_status_proofs(narrow, cx),
                 SettingsTab::Advanced => self.render_tab_advanced(narrow, cx),
                 SettingsTab::Developer => self.render_tab_developer(narrow, cx),
@@ -391,40 +422,6 @@ impl WorkspaceWindow {
                         )),
                 )
             })
-            .child(page_header(
-                if search_query.trim().is_empty() {
-                    tab_meta.title
-                } else {
-                    "Search Settings"
-                },
-                Some(if search_query.trim().is_empty() {
-                    tab_meta.subtitle.into()
-                } else {
-                    format!("Showing settings matching \"{}\"", search_query.trim()).into()
-                }),
-                Some(
-                    h_flex()
-                        .gap_1()
-                        .child(self.action_btn(
-                            "settings-nav-back",
-                            "‹",
-                            BtnStyle::Ghost,
-                            !can_back,
-                            |this, _, cx| this.update_settings_ui(cx, |s| s.step_history(false)),
-                            cx,
-                        ))
-                        .child(self.action_btn(
-                            "settings-nav-forward",
-                            "›",
-                            BtnStyle::Ghost,
-                            !can_forward,
-                            |this, _, cx| this.update_settings_ui(cx, |s| s.step_history(true)),
-                            cx,
-                        ))
-                        .into_any_element(),
-                ),
-                cx,
-            ))
             .when(show_tooltips, |el| {
                 let spec = &tab_meta.agent;
                 let summary = spec.markdown_summary();
@@ -470,109 +467,294 @@ impl WorkspaceWindow {
             })
             .child(detail_body);
 
+        let detached = !matches!(self.settings_presentation, Presentation::Inline);
+        let heading = if search_query.trim().is_empty() {
+            tab_meta.title
+        } else {
+            "Search Settings"
+        };
+        let arrow = |forward: bool, disabled: bool| {
+            let (id, name, icon) = if forward {
+                ("settings-nav-forward", "Forward", LucideIcon::ChevronRight)
+            } else {
+                ("settings-nav-back", "Back", LucideIcon::ChevronLeft)
+            };
+            Button::new(id)
+                .small()
+                .ghost()
+                .w(px(26.))
+                .h(px(24.))
+                .p_0()
+                .disabled(disabled)
+                .accessibility_label(name)
+                .child(lucide_icon(icon, 14.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_settings_ui(cx, |s| s.step_history(forward));
+                }))
+        };
+        let toolbar = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .h(px(if detached { 52. } else { 44. }))
+            .border_b(px(0.5))
+            .border_color(cx.theme().border)
+            .items_center()
+            .pl(px(if narrow { 10. } else { 5. }))
+            .pr(px(10.))
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .p(px(2.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().button)
+                    .child(arrow(false, !can_back))
+                    .child(div().h(px(14.)).w(px(1.)).bg(cx.theme().border))
+                    .child(arrow(true, !can_forward)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_semibold()
+                    .text_size(px(14.))
+                    .child(heading),
+            )
+            .when(detached && !narrow, |el| {
+                el.child(self.render_network_traffic_sigil(
+                    &sess,
+                    &door,
+                    window.viewport_size().width < px(780.),
+                    cx,
+                ))
+            });
         let detail_pane = v_flex()
-            .id("settings-detail-scroll")
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .when(!narrow, |el| el.h_full())
-            .p_4()
-            .overflow_y_scroll()
-            .child(detail_inner);
+            .when(!narrow, |col| col.h_full())
+            .child(toolbar)
+            .child(
+                v_flex()
+                    .id((
+                        "settings-detail-scroll",
+                        if search_query.trim().is_empty() {
+                            active_tab as usize
+                        } else {
+                            usize::MAX
+                        },
+                    ))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .px(px(if narrow { 12. } else { 20. }))
+                    .pt(px(if narrow { 16. } else { 28. }))
+                    .pb(px(24.))
+                    .overflow_y_scroll()
+                    .child(detail_inner),
+            );
 
-        let nav_items = self.render_tab_nav(active_tab, &search_query, narrow, cx);
+        // Preserve the 32-point rows. At short heights reduce only the gaps between groups.
+        let top = if detached { 60. } else { 12. };
+        let gap = ((f32::from(window.viewport_size().height) - top - 84. - 320. - 10.) / 3.)
+            .clamp(12., 32.);
+        let nav_items = self.render_tab_nav(active_tab, &search_query, narrow, gap, cx);
         let root = div()
             .id("settings-sphere-surface")
             .track_focus(&focus_handle)
             .size_full()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.update_settings_both(cx, |ui, prefs| ui.handle_key_down(ev, prefs)) {
                     cx.stop_propagation();
+                    return;
                 }
+                let k = &ev.keystroke;
+                let primary = if cfg!(target_os = "macos") {
+                    k.modifiers.platform
+                } else {
+                    k.modifiers.control
+                };
+                if !primary || k.modifiers.shift || k.modifiers.alt {
+                    return;
+                }
+                match k.key.as_str() {
+                    "[" | "]" => this.update_settings_ui(cx, |s| s.step_history(k.key == "]")),
+                    "f" => {
+                        let db = this.service.db_path();
+                        if let Some(arr) = SettingsGlobal::ensure(&this.window_id, &db, cx)
+                            .0
+                            .inputs
+                            .clone()
+                        {
+                            window
+                                .focus(&arr[SettingsInputField::Search.idx()].focus_handle(cx), cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
             }));
 
         if narrow {
-            let mut col = v_flex().h_full().min_w_0();
-            col = if narrow_preview {
-                col.w(px(320.)).border_r_1().border_color(cx.theme().border)
-            } else {
-                col.w_full()
-            };
-            root.child(
+            let col = v_flex()
+                .h_full()
+                .min_w_0()
+                .w_full()
+                .when(narrow_preview, |el| el.max_w(px(320.)));
+            return root.child(
                 col.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .flex_shrink_0()
                         .p_2()
                         .gap_2()
                         .border_b_1()
                         .border_color(cx.theme().border)
                         .child(search_box)
-                        .child(h_flex().gap_1().flex_wrap().children(nav_items)),
+                        .child(
+                            h_flex()
+                                .id("settings-tabs-scroll")
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .overflow_x_scroll()
+                                .children(nav_items),
+                        ),
                 )
                 .child(detail_pane),
-            )
-        } else {
-            root.child(
+            );
+        }
+        let engine = Button::new("settings-open-main")
+            .ghost()
+            .p_0()
+            .w_full()
+            .h(px(41.))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .bg(cx.theme().foreground.opacity(0.04))
+            .accessibility_label("Open Cloak main window")
+            .child(
                 h_flex()
-                    .size_full()
+                    .w_full()
+                    .items_center()
+                    .px(px(8.))
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .bg(rgb(0x0a0a0a))
+                            .child(regents_crown_mark(17., rgb(0xf5f5f5).into())),
+                    )
                     .child(
                         v_flex()
-                            .id("settings-left-sidebar")
-                            .w(px(210.))
-                            .h_full()
-                            .p_3()
-                            .gap_1p5()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().secondary)
-                            .child(search_box)
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(1.))
                             .child(
-                                v_flex()
-                                    .p_2()
-                                    .my_1()
-                                    .rounded(px(8.))
-                                    .bg(cx.theme().background)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .child(div().text_xs().font_semibold().child("Cloak Engine"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(engine_subtitle),
-                                    ),
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .font_semibold()
+                                    .child("Cloak Engine"),
                             )
-                            .children(nav_items),
-                    )
-                    .child(detail_pane),
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(engine_subtitle),
+                            ),
+                    ),
             )
-        }
+            .on_click(cx.listener(|this, _, w, cx| {
+                if let Presentation::Open { main, .. } = this.settings_presentation {
+                    let _ = cx.update_window(main, |_, win, _| win.activate_window());
+                } else if !this.navigate_back(w, cx) {
+                    this.select_sphere(crate::CloakSphere::Chat, w, cx);
+                }
+            }));
+        root.child(
+            h_flex()
+                .size_full()
+                .child(
+                    v_flex()
+                        .id("settings-left-sidebar")
+                        .w(px(214.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .pt(px(top))
+                        .px(px(10.))
+                        .border_r(px(0.5))
+                        .border_color(cx.theme().foreground.opacity(0.23))
+                        .bg(cx
+                            .theme()
+                            .background
+                            .blend(cx.theme().foreground.opacity(0.025)))
+                        .child(div().px(px(2.)).mb(px(10.)).child(search_box))
+                        .child(engine)
+                        .child(
+                            v_flex()
+                                .id("settings-nav-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .mt(px(6.))
+                                .pb(px(10.))
+                                .overflow_y_scroll()
+                                .children(nav_items),
+                        ),
+                )
+                .child(detail_pane),
+        )
     }
 
     fn render_search_box(
         &self,
         query: &str,
-        inputs: Option<&[Entity<InputState>; 7]>,
+        inputs: Option<&schema::SettingsInputs>,
         cx: &mut Context<Self>,
     ) -> Div {
         h_flex()
             .w_full()
             .min_w_0()
-            .gap_1()
+            .h(px(27.))
+            .flex_shrink_0()
+            .px(px(9.))
+            .gap(px(5.))
             .items_center()
+            .rounded_full()
+            .bg(cx.theme().foreground.opacity(0.08))
+            .child(lucide_icon(LucideIcon::Search, 12.).text_color(cx.theme().muted_foreground))
             .child(self.native_input(SettingsInputField::Search, inputs, true, cx))
             .when(!query.is_empty(), |el| {
-                el.child(self.action_btn(
-                    "settings-search-clear",
-                    "×",
-                    BtnStyle::Ghost,
-                    false,
-                    |this, _, cx| {
-                        this.update_settings_ui(cx, |s| s.clear_draft(SettingsInputField::Search));
-                    },
-                    cx,
-                ))
+                el.child(
+                    Button::new("settings-search-clear")
+                        .ghost()
+                        .xsmall()
+                        .p_0()
+                        .size(px(14.))
+                        .accessibility_label("Clear search")
+                        .child(lucide_icon(LucideIcon::CircleX, 13.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_settings_ui(cx, |s| {
+                                s.clear_draft(SettingsInputField::Search)
+                            });
+                        })),
+                )
             })
     }
 
@@ -581,45 +763,53 @@ impl WorkspaceWindow {
         active_tab: SettingsTab,
         search_query: &str,
         compact: bool,
+        gap: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut items = Vec::new();
         for (g_idx, group) in SettingsTab::SIDEBAR_GROUPS.iter().enumerate() {
             if !compact && g_idx > 0 {
-                items.push(
-                    div()
-                        .h(px(1.))
-                        .w_full()
-                        .my_1()
-                        .bg(cx.theme().border)
-                        .into_any_element(),
-                );
+                items.push(div().h(px(gap)).flex_shrink_0().into_any_element());
             }
             for &tab in *group {
                 let meta = tab.meta();
                 let selected = search_query.trim().is_empty() && active_tab == tab;
-                let (sq_icon, top_rgb, bottom_rgb) = settings_squircle_spec(meta.id);
-                let sq_size = if compact { 16.0 } else { 18.0 };
-                let mut btn = Button::new(meta.id)
-                    .xsmall()
+                let (icon, top, bottom) = settings_squircle_spec(meta.id);
+                let btn = Button::new(meta.id)
+                    .ghost()
+                    .p_0()
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .rounded(px(9.))
+                    .aria_selected(selected)
                     .accessibility_label(meta.title)
+                    .tooltip(meta.subtitle)
+                    .when(!compact, |el| el.w_full())
+                    .when(selected, |el| el.bg(cx.theme().list_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_settings_ui(cx, |s| s.select_tab(tab));
                     }))
                     .child(
                         h_flex()
-                            .w_full()
                             .min_w_0()
+                            .px(px(6.))
                             .items_center()
-                            .justify_start()
-                            .gap_2()
-                            .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, sq_size))
-                            .child(div().min_w_0().truncate().text_xs().child(meta.title)),
+                            .gap(px(9.))
+                            .when(!compact, |el| el.w_full())
+                            .child(squircle_icon(
+                                icon,
+                                top,
+                                bottom,
+                                if compact { 18. } else { 22. },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(meta.title),
+                            ),
                     );
-                btn = if selected { btn.primary() } else { btn.ghost() };
-                if !compact {
-                    btn = btn.w_full();
-                }
                 items.push(btn.into_any_element());
             }
         }
@@ -663,78 +853,101 @@ impl WorkspaceWindow {
                 ),
             );
         }
-        let mut rows: Vec<AnyElement> = hits
-            .iter()
-            .map(|&&(id, title, sub, target, _)| {
-                let (sq_icon, top_rgb, bottom_rgb) = settings_squircle_spec(target.meta().id);
-                responsive_row(
-                    narrow,
-                    false,
-                    title,
-                    Some(sub.into()),
+        let result = |id: String,
+                      title: &'static str,
+                      subtitle: &'static str,
+                      section: &'static str,
+                      (icon, top, bottom)| {
+            Button::new(id)
+                .ghost()
+                .w_full()
+                .h_auto()
+                .px(px(10.))
+                .py(px(9.))
+                .accessibility_label(format!("{title}, {section}"))
+                .child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
-                        .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, 18.0))
-                        .child(quiet_value(target.meta().title, cx))
-                        .child(self.action_btn(
-                            id,
-                            "Open ›",
-                            BtnStyle::Ghost,
-                            false,
-                            move |this, _, cx| {
-                                this.update_settings_ui(cx, |s| s.select_tab(target));
-                            },
-                            cx,
-                        )),
-                    cx,
+                        .gap(px(10.))
+                        .child(squircle_icon(icon, top, bottom, 24.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .gap(px(2.))
+                                .child(div().text_size(px(12.)).font_medium().child(title))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .when(!narrow, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(section),
+                            )
+                        })
+                        .child(
+                            lucide_icon(LucideIcon::ChevronRight, 11.)
+                                .text_color(cx.theme().muted_foreground),
+                        ),
                 )
-            })
-            .collect();
-        for entry in cross_hits {
-            let (sq_icon, top_rgb, bottom_rgb) = entry.squircle;
-            let dest_fn = entry.destination;
-            let btn_id = format!("settings-search-{}", entry.id);
-            rows.push(responsive_row(
-                narrow,
-                false,
-                entry.title,
-                Some(entry.subtitle.into()),
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, 18.0))
-                    .child(quiet_value(entry.sphere_label, cx))
-                    .child(self.action_btn(
-                        btn_id,
-                        "Open ›",
-                        BtnStyle::Ghost,
-                        false,
-                        move |this, window, cx| {
-                            this.update_settings_ui(cx, |s| {
-                                s.clear_draft(SettingsInputField::Search);
-                            });
-                            this.navigate_with_return(
-                                "Settings",
-                                CloakDestination::Settings {
-                                    sub: SettingsSubRoute::General,
-                                },
-                                dest_fn(),
-                                window,
-                                cx,
-                            );
-                        },
-                        cx,
-                    )),
-                cx,
-            ));
+        };
+        let mut rows = Vec::with_capacity(total);
+        for &(id, title, subtitle, tab, _) in hits {
+            let meta = tab.meta();
+            rows.push(
+                result(
+                    id.into(),
+                    title,
+                    subtitle,
+                    meta.title,
+                    settings_squircle_spec(meta.id),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_settings_ui(cx, |s| s.select_tab(tab))
+                }))
+                .into_any_element(),
+            );
         }
-        v_flex()
-            .id("settings-search-results")
-            .w_full()
-            .gap_2()
-            .child(quiet_value(human_plural(total, "match", "matches"), cx))
-            .child(group_rows("settings-search-results-group", rows, cx))
+        for entry in cross_hits {
+            rows.push(
+                result(
+                    format!("settings-search-{}", entry.id),
+                    entry.title,
+                    entry.subtitle,
+                    entry.sphere_label,
+                    entry.squircle,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.update_settings_ui(cx, |s| s.clear_draft(SettingsInputField::Search));
+                    this.navigate_with_return(
+                        "Settings",
+                        CloakDestination::Settings {
+                            sub: SettingsSubRoute::General,
+                        },
+                        (entry.destination)(),
+                        w,
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+            );
+        }
+        settings_pane("settings-search-results").child(tabs_primary::settings_section(
+            "settings-search-results-group",
+            format!("Matches ({total})"),
+            None,
+            rows,
+            cx,
+        ))
     }
 
     fn augment_shortcuts_pane(
@@ -891,6 +1104,24 @@ impl WorkspaceWindow {
         out
     }
 
+    fn toggle_connected_apps(&mut self, cx: &mut Context<Self>) {
+        use cloak_desktop_service::domains::door_gateway::DoorGatewayConfig;
+        if self.is_any_break_ui_active(cx) {
+            return;
+        }
+        let running = self.service.door_gateway_snapshot().running;
+        self.apply_door_config_from_ui(
+            DoorGatewayConfig {
+                paused: Some(running),
+                enabled: (!running).then_some(true),
+                port: (!running).then(|| self.settings_door_port(cx)),
+                ..Default::default()
+            },
+            None,
+            cx,
+        );
+    }
+
     pub(super) fn render_door_toggle_and_restart(
         &self,
         toggle_id: &'static str,
@@ -907,26 +1138,7 @@ impl WorkspaceWindow {
                 toggle_label,
                 toggle_style,
                 disabled,
-                |this, _, cx| {
-                    if this.is_any_break_ui_active(cx) {
-                        return;
-                    }
-                    let snap = this.service.door_gateway_snapshot();
-                    let cfg = if snap.running {
-                        DoorGatewayConfig {
-                            paused: Some(true),
-                            ..DoorGatewayConfig::default()
-                        }
-                    } else {
-                        DoorGatewayConfig {
-                            enabled: Some(true),
-                            paused: Some(false),
-                            port: Some(this.settings_door_port(cx)),
-                            ..DoorGatewayConfig::default()
-                        }
-                    };
-                    this.apply_door_config_from_ui(cfg, None, cx);
-                },
+                |this, _, cx| this.toggle_connected_apps(cx),
                 cx,
             )
             .into_any_element(),
@@ -1020,18 +1232,16 @@ impl WorkspaceWindow {
         &self,
         specs: &[BoolPrefRow],
         prefs: &PersistedSettings,
-        narrow: bool,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         specs
             .iter()
             .map(|r| {
-                responsive_row(
-                    narrow,
-                    false,
+                info_row(
+                    r.id,
                     r.title,
-                    Some(r.subtitle.into()),
+                    r.subtitle,
                     self.pref_switch(r.id, (r.get)(prefs), disabled, r.a11y, r.set, cx),
                     cx,
                 )
@@ -1072,7 +1282,7 @@ impl WorkspaceWindow {
     pub(super) fn input_submit_row(
         &self,
         spec: InputSubmitSpec,
-        inputs: Option<&[Entity<InputState>; 7]>,
+        inputs: Option<&schema::SettingsInputs>,
         on_submit: impl Fn(&mut SettingsUiState, &mut PersistedSettings) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1104,7 +1314,7 @@ impl WorkspaceWindow {
     pub(super) fn native_input(
         &self,
         field: SettingsInputField,
-        inputs: Option<&[Entity<InputState>; 7]>,
+        inputs: Option<&schema::SettingsInputs>,
         expand: bool,
         cx: &App,
     ) -> AnyElement {
@@ -1112,12 +1322,21 @@ impl WorkspaceWindow {
         let inner: AnyElement = if let Some(arr) = inputs {
             Input::new(&arr[field.idx()])
                 .id(spec.id)
+                .when(field == SettingsInputField::Search, |input| {
+                    input.appearance(false).bordered(false)
+                })
+                .when(field == SettingsInputField::RemoteHostFilter, |input| {
+                    input.cleanable(true)
+                })
                 .xsmall()
                 .w_full()
                 .into_any_element()
         } else {
             quiet_value(spec.placeholder, cx).into_any_element()
         };
+        if field == SettingsInputField::DoorPort {
+            return div().w(px(80.)).child(inner).into_any_element();
+        }
         let mut wrap = div().min_w(px(120.)).child(inner);
         wrap = if expand {
             wrap.flex_1().max_w_full()
@@ -1128,8 +1347,67 @@ impl WorkspaceWindow {
     }
 }
 
+fn info_button(
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+    cx: &App,
+) -> impl IntoElement {
+    Popover::new(format!("{id}-info"))
+        .trigger(
+            Button::new(format!("{id}-help"))
+                .ghost()
+                .xsmall()
+                .p_0()
+                .w(px(26.))
+                .h(px(24.))
+                .mx(px(-6.))
+                .my(px(-2.))
+                .accessibility_label(format!("About {title}"))
+                .child(lucide_icon(LucideIcon::Info, 11.).text_color(cx.theme().muted_foreground)),
+        )
+        .content(move |_, w, _| {
+            div()
+                .w((w.viewport_size().width - px(64.)).min(px(250.)))
+                .text_xs()
+                .child(note)
+        })
+}
+
+fn info_row(
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+    trailing: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(4.))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(13.))
+                .line_height(px(16.))
+                .child(title),
+        )
+        .child(info_button(id, title, note, cx))
+        .child(div().flex_1())
+        .child(trailing)
+        .into_any_element()
+}
+
 pub(super) fn settings_pane(id: &'static str) -> Stateful<Div> {
-    v_flex().id(id).w_full().min_w_0().flex_shrink_0().gap_4()
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .gap(px(30.))
 }
 
 pub(super) fn text_note_row(id: &'static str, text: String, muted: bool, cx: &App) -> AnyElement {
@@ -1159,26 +1437,6 @@ pub(super) fn md_preview_row(id: &'static str, md: String) -> AnyElement {
         .p_3()
         .child(gpui_kit::component::text::TextView::markdown(id, md).selectable(true))
         .into_any_element()
-}
-
-pub(super) fn kv_rows(
-    narrow: bool,
-    items: &[(&'static str, Option<&'static str>, &'static str)],
-    cx: &App,
-) -> Vec<AnyElement> {
-    items
-        .iter()
-        .map(|&(t, sub, val)| {
-            responsive_row(
-                narrow,
-                false,
-                t,
-                sub.map(Into::into),
-                quiet_value(val, cx),
-                cx,
-            )
-        })
-        .collect()
 }
 
 pub(super) fn virtual_two_line_row(
@@ -1270,10 +1528,23 @@ pub(super) fn group_rows(
     rows: impl IntoIterator<Item = AnyElement>,
     cx: &App,
 ) -> Stateful<Div> {
-    let mut g = settings_group(id, cx).flex_shrink_0();
+    let mut g = v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(cx.theme().group_box);
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
-            g = g.child(row_divider(cx));
+            g = g.child(
+                div()
+                    .mx(px(10.))
+                    .h(px(1.))
+                    .flex_shrink_0()
+                    .bg(cx.theme().foreground.opacity(0.06)),
+            );
         }
         g = g.child(row);
     }

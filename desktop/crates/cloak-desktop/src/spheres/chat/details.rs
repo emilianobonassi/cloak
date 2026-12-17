@@ -223,7 +223,7 @@ fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
                 div()
                     .text_xs()
                     .font_semibold()
-                    .text_color(cx.theme().warning_foreground)
+                    .text_color(cx.theme().warning)
                     .child(
                         "Isolated Work thread: Personal AI Profile & local memory are excluded.",
                     ),
@@ -441,7 +441,7 @@ fn render_storage_guest_tab(
                         div()
                             .text_xs()
                             .font_medium()
-                            .text_color(cx.theme().danger_foreground)
+                            .text_color(cx.theme().danger)
                             .child(format!("Storage error: {err}")),
                     )
                 }),

@@ -12,6 +12,7 @@
 //! - Level-triggered `watch` cancellation (`ActiveRunCancel`) eliminates lost wakeups across
 //!   pre-connect, discovery, sidecar startup, streaming, and worker teardown.
 
+use crate::domains::door_gateway::load_readonly_cloak_config as load_readonly_config;
 use cloak_agent_client::{
     AgentService, AgentServiceConfig, AgentSessionSnapshot, DoorHttpTransport, HostModelTransport,
     SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
@@ -704,20 +705,6 @@ fn external_loopback_url(workspace_root: &Path, cfg: CloakConfig) -> Option<Stri
     })
 }
 
-fn load_readonly_config(workspace_root: &Path, readonly_host_dir: Option<&Path>) -> CloakConfig {
-    let ro_dedup = readonly_host_dir.filter(|ro| *ro != workspace_root);
-    for dir in [Some(workspace_root), ro_dedup].into_iter().flatten() {
-        let path = dir.join("config.json");
-        if let Ok(Some(bytes)) =
-            read_bounded_regular_file_if_present(&path, 2 * 1024 * 1024, "config.json")
-            && let Ok(cfg) = serde_json::from_slice::<CloakConfig>(&bytes)
-        {
-            return cfg;
-        }
-    }
-    CloakConfig::default()
-}
-
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApprovedLocalEnginePref {
@@ -1111,6 +1098,7 @@ fn tor_unavailable_error(
 
 #[derive(Debug, Clone)]
 pub(crate) struct AutoStartGguf {
+    pub(crate) sleep_idle: Option<Duration>,
     pub(crate) model_id: String,
     pub(crate) display_name: String,
     pub(crate) weights_path: PathBuf,
@@ -1130,8 +1118,8 @@ pub(crate) fn resolve_builtin_local_endpoint(
     selected_model_id: Option<&str>,
     selected_model: &str,
     wire_model: &str,
-    workspace_root: &Path,
-    allow_approved_external: bool,
+    approved_external_dir: Option<&Path>,
+    sleep_idle: Option<Duration>,
     live_models: &[ResolvedLocalModel],
     managed_llama: &ManagedLlamaRuntime,
 ) -> Result<LocalEndpointPlan, String> {
@@ -1144,7 +1132,7 @@ pub(crate) fn resolve_builtin_local_endpoint(
     };
 
     #[cfg(any(debug_assertions, test))]
-    if allow_approved_external
+    if approved_external_dir.is_some()
         && !managed_llama.status().running
         && let Some(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
             .ok()
@@ -1161,9 +1149,7 @@ pub(crate) fn resolve_builtin_local_endpoint(
         });
     }
 
-    if allow_approved_external
-        && let Some(approved_url) = load_approved_local_engine_url(workspace_root)
-    {
+    if let Some(approved_url) = approved_external_dir.and_then(load_approved_local_engine_url) {
         let model_id = if !wire_model.trim().is_empty() {
             wire_model.to_owned()
         } else {
@@ -1254,6 +1240,7 @@ pub(crate) fn resolve_builtin_local_endpoint(
                     mmproj_path: entry.mmproj_path.clone(),
                     context_tokens: entry.picker.context_tokens,
                     engram_ssd_streaming: entry.engram_ssd_streaming,
+                    sleep_idle,
                 }));
             }
             return Err(format!(
@@ -1534,8 +1521,8 @@ pub(crate) fn prepare_ask_dispatch(
             input.selected_model_id,
             input.selected_model,
             &model_id,
-            input.workspace_root,
-            allow_external,
+            allow_external.then_some(input.workspace_root),
+            cfg.free_memory.after(),
             input.live_local_models,
             input.managed_llama,
         )?;
@@ -2267,6 +2254,7 @@ async fn start_local_model(
         cfg.ctx_size = auto.context_tokens;
     }
     cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
+    cfg.sleep_idle = auto.sleep_idle;
     let st = runtime
         .start(cfg)
         .await
@@ -3424,6 +3412,7 @@ pub(crate) fn prepare_agent_dispatch(
         .into());
     };
     let wire_model = wire_model_id(route_id, selected_model_id, selected_model);
+    let cfg = load_readonly_config(workspace_root, readonly_host_dir);
     if route_id == "external_local" {
         if !allow_approved_external {
             return Err(format!(
@@ -3431,7 +3420,6 @@ pub(crate) fn prepare_agent_dispatch(
                 route_by_id("external_local").display_name
             ));
         }
-        let cfg = load_readonly_config(workspace_root, readonly_host_dir);
         let configured = external_loopback_url(workspace_root, cfg);
         return Ok(PreparedAgentDispatch {
             worker_bin,
@@ -3446,8 +3434,8 @@ pub(crate) fn prepare_agent_dispatch(
         selected_model_id,
         selected_model,
         &wire_model,
-        workspace_root,
-        allow_approved_external,
+        allow_approved_external.then_some(workspace_root),
+        cfg.free_memory.after(),
         live_local_models,
         managed_llama,
     )?;

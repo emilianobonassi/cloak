@@ -18,7 +18,7 @@ use cloak_ui_kit::{
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
     v_flex,
@@ -272,7 +272,7 @@ impl WorkspaceWindow {
                 for &rail in *rails {
                     let selected = active == rail;
                     let pinned = private_rail_is_pinned(rail, &pinned_apps);
-                    let mut b = Button::new(format!("private-rail-nav-{}", rail.key()))
+                    let b = Button::new(format!("private-rail-nav-{}", rail.key()))
                         .xsmall()
                         .w_full()
                         .justify_start()
@@ -317,17 +317,7 @@ impl WorkspaceWindow {
                                     )
                                 }),
                         );
-                    let active_variant = ButtonCustomVariant::new(cx)
-                        .color(cx.theme().primary)
-                        .foreground(cx.theme().foreground)
-                        .hover(cx.theme().primary.opacity(0.22))
-                        .active(cx.theme().primary.opacity(0.26));
-                    b = if selected {
-                        b.custom(active_variant)
-                    } else {
-                        b.ghost()
-                    };
-                    els.push(b.into_any_element());
+                    els.push(cloak_ui_kit::sidebar_button(b, selected, cx).into_any_element());
                 }
                 els
             },
