@@ -108,8 +108,8 @@ fn emit_inapplicable(row_id: &str, reason: &str, test_id: &str) {
 #[test]
 fn route_contracts_match_matrix_and_enforce_security_profiles() {
     let expected = matrix_ids_for_category("route");
-    assert_eq!(expected.len(), 20);
-    assert_eq!(DoorRoute::ALL.len(), 20);
+    assert_eq!(expected.len(), 22);
+    assert_eq!(DoorRoute::ALL.len(), 22);
 
     let mut actual = BTreeSet::new();
     for route in DoorRoute::ALL {
@@ -121,7 +121,7 @@ fn route_contracts_match_matrix_and_enforce_security_profiles() {
         assert!(!route.display_name().is_empty(), "{slug} display_name");
         assert!(!route.destination_host().is_empty(), "{slug} host");
 
-        // LocalOnly allows Local strictly; blocks all 19 cloud routes with an explicit refusal.
+        // LocalOnly allows Local and explicitly refuses all 21 cloud routes.
         if route == DoorRoute::Local {
             assert!(!route.is_cloud());
             assert!(SecurityProfile::LocalOnly.allows_route(route));
@@ -177,7 +177,7 @@ fn wheel_contracts_match_matrix_six_sectors() {
 #[test]
 fn mcp_domain_contracts_match_matrix_and_authz_policy() {
     let expected = matrix_ids_for_category("mcp");
-    assert_eq!(expected.len(), 19);
+    assert_eq!(expected.len(), 21);
 
     let raw = fs::read_to_string(repo_root().join("reference/mcp-authz-matrix.v1.json"))
         .expect("read mcp-authz-matrix.v1.json");
@@ -960,7 +960,12 @@ fn ffi_namespace_wave2_core_contracts() {
     let mut pr_hdrs = BTreeMap::new();
     pr_hdrs.insert(
         "payment-response".into(),
-        "eyJzdWNjZXNzIjogdHJ1ZSwgInRyYW5zYWN0aW9uIjogIjB4YWJjMTIzIiwgIm5ldHdvcmsiOiAiZWlwMTU1Ojg0NTMiLCAicGF5ZXIiOiAiMHgxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwgImFtb3VudCI6ICIyNTAwIn0=".into(),
+        concat!(
+            "eyJzdWNjZXNzIjogdHJ1ZSwgInRyYW5zYWN0aW9uIjogIjB4YWJjMTIzIiwgIm5ldHdvcmsiOiAiZWlw",
+            "MTU1Ojg0NTMiLCAicGF5ZXIiOiAiMHgxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEx",
+            "MTExIiwgImFtb3VudCI6ICIyNTAwIn0=",
+        )
+        .into(),
     );
     let pr = SurplusPaymentResponse::parse_headers(&pr_hdrs).expect("parse payment response");
     assert!(pr.success && pr.transaction.as_deref() == Some("0xabc123"));
@@ -1156,7 +1161,11 @@ fn ffi_namespace_wave2_door_contracts() {
         .expect("tokio rt");
 
     // 1. chat (1)
-    let comp = br#"{"id":"chatcmpl-1","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    let comp = concat!(
+        r#"{"id":"chatcmpl-1","created":1,"model":"m","choices":[{"index":0,"#,
+        r#""message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#,
+    )
+    .as_bytes();
     let (_, non_stream) = chat_completion_answer(comp.to_vec(), false).expect("non-stream");
     assert!(String::from_utf8_lossy(&non_stream).contains("hi"));
     let (ct, sse) = chat_completion_answer(comp.to_vec(), true).expect("sse");
@@ -1302,9 +1311,17 @@ fn ffi_namespace_wave2_crypto_and_vault_contracts() {
     })
     .expect("payout");
     assert!(payout.code.starts_with("antseed-link:"));
-    let ct1 = hex::decode("5b0df543f244a8dc08467418816ce11fd8a36ef12f17f753a32d07628241995c06b1b0a943b5c894e35c3d918c1500a40f6ab6e6c6daf700fe4b4e70985167d3aa0b0e6e3394927ddd372d1000b4a3eaca14c22172eed4516dff33a19a780962de7c411d043760e26ab7c5e7").expect("hex");
+    let ct1 = hex::decode(concat!(
+        "5b0df543f244a8dc08467418816ce11fd8a36ef12f17f753a32d07628241995c06b1b0a943b5c894",
+        "e35c3d918c1500a40f6ab6e6c6daf700fe4b4e70985167d3aa0b0e6e3394927ddd372d1000b4a3ea",
+        "ca14c22172eed4516dff33a19a780962de7c411d043760e26ab7c5e7",
+    ))
+    .expect("hex");
     let ch = format!("0x{}", "cd".repeat(32));
-    let bsig = "0x9742b55275ddd202aa328be3fad98e994df6581bae0d7c3070bf751c31dee4211d75690fa52df82a29238aacd4b82b00a32f0dfea95daad36c3a0ee2cab7d09c1b";
+    let bsig = concat!(
+        "0x9742b55275ddd202aa328be3fad98e994df6581bae0d7c3070bf751c31dee4211d75690fa52df8",
+        "2a29238aacd4b82b00a32f0dfea95daad36c3a0ee2cab7d09c1b",
+    );
     assert!(
         verify_buyer_binding(
             &["0x70997970C51812dc3A010C7d01b50e0d17dc79C8".into()],
@@ -3979,7 +3996,11 @@ fn ffi_literal_wave5_science_and_notebooks_contracts() {
     let _ = nbs
         .create_bioemu2_analysis(Some("BioEmu2"))
         .expect("nb bioemu2");
-    let ipynb = br#"{"cells":[{"cell_type":"code","source":["x = 1\n"],"metadata":{},"outputs":[],"execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+    let ipynb = concat!(
+        r#"{"cells":[{"cell_type":"code","source":["x = 1\n"],"metadata":{},"outputs":[],"#,
+        r#""execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+    )
+    .as_bytes();
     let _ = nbs.import_ipynb("Imp NB", ipynb).expect("import_ipynb");
     let _ = nbs
         .import_python_script("Imp Py", b"x = 2\n")
@@ -5329,7 +5350,10 @@ impl MockLoopbackHttp {
 
         let gguf_bytes = build_wave6b_gguf_bytes();
         let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
-        let mlx_cfg = br#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"max_position_embeddings":8192,"hidden_size":1024,"num_hidden_layers":12,"num_key_value_heads":4}"#.to_vec();
+        let mlx_cfg = concat!(
+            r#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"max_position_embeddings":8192,"#,
+            r#""hidden_size":1024,"num_hidden_layers":12,"num_key_value_heads":4}"#,
+        ).as_bytes().to_vec();
         let mlx_cfg_sha = hex::encode(Sha256::digest(&mlx_cfg));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local_addr").port();

@@ -676,6 +676,7 @@ fn chat_route_brand_mark(route_id: &str, size_px: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let logo = match route_id {
         "zkapi" => return zk_api_circle_mark(size_px, cx),
+        "gray" => return super::cloud::gray_brand_mark(size_px, cx),
         "near" => Some(BrandLogo::Near),
         "phala" => Some(BrandLogo::Phala),
         "venice" => Some(BrandLogo::Venice),

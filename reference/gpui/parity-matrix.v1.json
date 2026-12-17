@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "306adbcf47824e80d37b7c471d7f2b628f8e73a8",
-  "totalOutcomes": 1137,
+  "lastCollectedCommit": "716154cecbf4063508107febd943738353a100bf",
+  "totalOutcomes": 1141,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -28899,6 +28899,29 @@
       "notes": []
     },
     {
+      "id": "mcp.domain.blackthorn",
+      "category": "mcp",
+      "source": "mcp",
+      "line": 1,
+      "origin": "live-716154cec",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
       "id": "mcp.domain.core_context",
       "category": "mcp",
       "source": "mcp",
@@ -28982,6 +29005,29 @@
             "commit": "cec3b06688425cee1d4ad9feaffa2aec26c128ec",
             "timestamp": "2026-12-17T14:34:15Z"
           }
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "mcp.domain.gray",
+      "category": "mcp",
+      "source": "mcp",
+      "line": 1,
+      "origin": "live-716154cec",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
         }
       },
       "notes": []
@@ -29647,6 +29693,29 @@
       "notes": []
     },
     {
+      "id": "route.blackthorn",
+      "category": "route",
+      "source": "manifest",
+      "line": 1,
+      "origin": "live-716154cec",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
       "id": "route.chutes",
       "category": "route",
       "source": "manifest",
@@ -29774,6 +29843,29 @@
             "commit": "cec3b06688425cee1d4ad9feaffa2aec26c128ec",
             "timestamp": "2026-12-17T14:34:15Z"
           }
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "route.gray",
+      "category": "route",
+      "source": "manifest",
+      "line": 1,
+      "origin": "live-716154cec",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
         }
       },
       "notes": []

@@ -42,7 +42,11 @@ use cloak_core::security_profile::{PlatformKind, SecurityProfile};
 use cloak_core::state::constant_time_eq;
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_core::vault::WalletKind;
-use cloak_core::{TorSocksResolver, build_strict_loopback_client};
+use cloak_core::{
+    TorSocksResolver, build_strict_loopback_client, fetch_and_verify_blackthorn_attestation,
+    fetch_gray_catalog_snapshot, fetch_gray_key_status, probe_blackthorn_bridge,
+    validate_blackthorn_port,
+};
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     OWNED_CLIPBOARD_MARKER, random_clipboard_salt, salted_clipboard_digest,
 };
@@ -150,6 +154,18 @@ fn provider_accepts_api_key(key: CloudProviderKey, def_opt: Option<&ProviderDefi
     })
 }
 
+fn open_existing_vault(data_dir: &Path) -> Result<Option<EncryptedCredentialStore>, String> {
+    let path = data_dir.join("credentials.enc");
+    let bytes = EncryptedCredentialStore::read_sealed_if_present(&path)
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    bytes
+        .map(|bytes| {
+            EncryptedCredentialStore::open_from_bytes(path, SecretStore::new(data_dir), &bytes)
+        })
+        .transpose()
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+}
+
 /// Strictly side-effect-free inspection of `<data_dir>/credentials.enc` and Orbio OAuth status.
 /// Never creates files, mutates records, or exposes raw API keys or private keys.
 pub(super) fn inspect_credentials_vault_readonly(
@@ -167,32 +183,22 @@ pub(super) fn inspect_credentials_vault_readonly(
         vault_error: None,
     };
 
-    let cred_path = data_dir.join("credentials.enc");
-    match read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-    {
-        Ok(Some(_)) => match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        {
-            Ok(store) => {
-                snap.backing_label = store.secret_backing_status().label;
-                for pid in store.configured_provider_ids() {
-                    if let Some(raw) = store.provider_api_key(&pid) {
-                        snap.configured_keys.insert(pid, mask_secret_hint(raw));
-                    }
-                }
-                for wallet in store.list_wallets() {
-                    snap.wallet_addresses
-                        .entry(wallet.kind.title().to_owned())
-                        .or_insert(wallet.address);
+    match open_existing_vault(data_dir) {
+        Ok(Some(store)) => {
+            snap.backing_label = store.secret_backing_status().label;
+            for pid in store.configured_provider_ids() {
+                if let Some(raw) = store.provider_api_key(&pid) {
+                    snap.configured_keys.insert(pid, mask_secret_hint(raw));
                 }
             }
-            Err(err) => {
-                snap.vault_error = Some(redact_diagnostic_text(&err.to_string()));
+            for wallet in store.list_wallets() {
+                snap.wallet_addresses
+                    .entry(wallet.kind.title().to_owned())
+                    .or_insert(wallet.address);
             }
-        },
-        Ok(None) => {}
-        Err(err) => {
-            snap.vault_error = Some(redact_diagnostic_text(&err.to_string()));
         }
+        Ok(None) => {}
+        Err(err) => snap.vault_error = Some(err),
     }
 
     let orbio_path = data_dir.join("orbio-oauth.sealed");
@@ -243,12 +249,6 @@ fn save_provider_api_key_in(
     let cred_path = data_dir.join("credentials.enc");
     cloak_core::storage::with_file_lock(&cred_path, || {
         Ok::<Result<String, String>, std::io::Error>((|| {
-            read_bounded_regular_file_if_present(
-                &cred_path,
-                MAX_VAULT_FILE_BYTES,
-                "credentials.enc",
-            )
-            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
             reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
             let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
                 .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
@@ -265,54 +265,15 @@ fn clear_provider_api_key_in(data_dir: &Path, route_id: &str) -> Result<(), Stri
     let cred_path = data_dir.join("credentials.enc");
     cloak_core::storage::with_file_lock(&cred_path, || {
         Ok::<Result<(), String>, std::io::Error>((|| {
-            if read_bounded_regular_file_if_present(
-                &cred_path,
-                MAX_VAULT_FILE_BYTES,
-                "credentials.enc",
-            )
-            .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-            .is_none()
-            {
+            let Some(mut store) = open_existing_vault(data_dir)? else {
                 return Ok(());
-            }
-            let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            };
             store
                 .set_provider_api_key(route_id, None)
                 .map_err(|e| redact_diagnostic_text(&e.to_string()))
         })())
     })
     .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-}
-
-fn load_provider_key_readonly(
-    data_dir: &Path,
-    route_id: &str,
-) -> Result<Option<SecretBuf>, String> {
-    let cred_path = data_dir.join("credentials.enc");
-    if read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    Ok(store
-        .provider_api_key(route_id)
-        .map(|k| SecretBuf::new(k.to_owned())))
-}
-
-fn load_wallet_address_readonly(data_dir: &Path, kind: WalletKind) -> Option<String> {
-    let cred_path = data_dir.join("credentials.enc");
-    read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-        .ok()??;
-    let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)).ok()?;
-    store
-        .list_wallets()
-        .into_iter()
-        .find(|w| w.kind == kind)
-        .map(|w| w.address)
 }
 
 fn extract_http_error_summary(status: u16, body: &[u8]) -> String {
@@ -480,7 +441,6 @@ struct ProviderProbeContext {
     tor_proxy: Option<String>,
     chutes_e2ee_enabled: bool,
     blackthorn_port: u16,
-    blackthorn_rekor_index: i64,
     near_model_hint: Option<String>,
 }
 
@@ -489,7 +449,7 @@ struct ProviderProbeOutcome {
     venice_live: Option<VeniceLiveSnapshot>,
     near_verified: bool,
     pearl_verified_host: Option<String>,
-    blackthorn_verified: bool,
+    blackthorn_rekor_index: Option<i64>,
     refresh_vault: bool,
 }
 
@@ -510,7 +470,7 @@ impl ProviderProbeOutcome {
             venice_live: None,
             near_verified: false,
             pearl_verified_host: None,
-            blackthorn_verified: false,
+            blackthorn_rekor_index: None,
             refresh_vault: false,
         }
     }
@@ -600,64 +560,61 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
         };
     }
 
-    if ctx.key == CloudProviderKey::Blackthorn {
-        let digest = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
-        if digest != BLACKTHORN_EXPECTED_POLICY_SHA256 {
-            return fail(
-                "Blackthorn policy SHA-256 mismatch".into(),
-                Some(format!("Computed {digest} != pinned expected digest.")),
-            );
-        }
-        if ctx.via_tor && ctx.tor_proxy.is_none() {
-            return fail(
-                "Tor required for Blackthorn control plane, but Tor is stopped".into(),
-                Some("Clearnet fallback blocked.".into()),
-            );
-        }
-        let client = match loopback_client() {
-            Ok(c) => c,
-            Err(e) => return fail("Loopback client unavailable".into(), Some(e)),
-        };
-        let url = format!("http://127.0.0.1:{}/v1/models", ctx.blackthorn_port);
-        return match probe_json_get!(client.get(&url).header("Accept", "application/json")) {
-            Ok((_, bytes)) => {
-                let count = count_models_in_json(&bytes).unwrap_or(0);
-                let mut out = ok_out(
-                    format!(
-                        "Blackthorn local policy SHA-256 matched & bridge reachable ({})",
-                        cloak_ui_kit::human_plural(count, "model", "models")
-                    ),
-                    Some(format!(
-                        "Loopback 127.0.0.1:{} · Pinned Rekor #{} (local SHA-256 check only)",
-                        ctx.blackthorn_port,
-                        format_thousands(ctx.blackthorn_rekor_index.max(0) as u64)
-                    )),
-                );
-                out.blackthorn_verified = true;
-                out
-            }
-            Err(ProbeGetErr::Http(code, bytes)) => fail(
-                format!(
-                    "Policy SHA-256 matched, but loopback bridge returned {}",
-                    extract_http_error_summary(code, &bytes)
-                ),
-                Some(url),
-            ),
-            Err(ProbeGetErr::Read(e)) => {
-                fail(format!("Blackthorn bridge read error: {e}"), Some(url))
-            }
-            Err(ProbeGetErr::Transport(e)) => fail(
-                "Policy SHA-256 matched, but Blackthorn loopback bridge is not running".into(),
-                Some(format!("{url}: {e}")),
-            ),
-        };
-    }
-
     if ctx.via_tor && ctx.tor_proxy.is_none() {
         return fail(
             "Tor routing is required, but no live managed Tor proxy is available".into(),
             Some("Requests stopped cleanly instead of falling back to direct HTTPS.".into()),
         );
+    }
+
+    if ctx.key == CloudProviderKey::Blackthorn {
+        let profile = ctx.stamp.effective_profile;
+        let offline = ctx.stamp.offline;
+        let bridge = match probe_blackthorn_bridge(profile, offline, ctx.blackthorn_port).await {
+            Ok(bridge) if bridge.reachable => bridge,
+            Ok(bridge) => return fail("Blackthorn bridge unavailable".into(), Some(bridge.detail)),
+            Err(e) => {
+                return fail(
+                    "Could not check the Blackthorn bridge".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                );
+            }
+        };
+        let bundle = match fetch_and_verify_blackthorn_attestation(
+            profile,
+            offline,
+            ctx.via_tor,
+            ctx.tor_proxy.as_deref(),
+        )
+        .await
+        {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                return fail(
+                    "Could not check the live Blackthorn policy".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                );
+            }
+        };
+        if !bundle.verified || bundle.policy.policy_sha256 != BLACKTHORN_EXPECTED_POLICY_SHA256 {
+            return fail(
+                "Blackthorn policy mismatch".into(),
+                Some(
+                    "The live policy must match Cloak’s copy and Arcium’s published statement."
+                        .into(),
+                ),
+            );
+        }
+        let route = pick(bundle.via_tor, "over Tor", "over HTTPS");
+        let mut out = ok_out(
+            format!("Blackthorn policy matched {route}"),
+            Some(format!(
+                "{} The bridge checks the GPU when you send a message.",
+                bridge.detail
+            )),
+        );
+        out.blackthorn_rekor_index = bundle.rekor_log_index;
+        return out;
     }
 
     if ctx.key == CloudProviderKey::Orbio {
@@ -721,10 +678,71 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
         }
     }
 
-    let api_key = match load_provider_key_readonly(&ctx.data_dir, ctx.route_id) {
-        Ok(k) => k,
+    let (api_key, wallet_addr) = match open_existing_vault(&ctx.data_dir) {
+        Ok(Some(store)) if ctx.key == CloudProviderKey::OpenGradient => (
+            None,
+            store
+                .wallet_address_for_kind(WalletKind::OpenGradient)
+                .map(str::to_owned),
+        ),
+        Ok(Some(store)) => (
+            store
+                .provider_api_key(ctx.route_id)
+                .map(|key| SecretBuf::new(key.to_owned())),
+            None,
+        ),
+        Ok(None) => (None, None),
         Err(e) => return fail("Vault read failed".into(), Some(e)),
     };
+
+    let route_via = pick(ctx.via_tor, "via Tor", "direct HTTPS");
+    if ctx.key == CloudProviderKey::Gray {
+        let profile = ctx.stamp.effective_profile;
+        let offline = ctx.stamp.offline;
+        let proxy = ctx.tor_proxy.as_deref();
+        if let Some(key) = api_key {
+            return match fetch_gray_key_status(key.as_str(), profile, offline, ctx.via_tor, proxy)
+                .await
+            {
+                Ok(status) => {
+                    let mut details = vec![match status.balance_micro_usd {
+                        Some(balance) => format!("Balance {}", format_usd_micros(balance)),
+                        None => "Gray.ai did not report a balance.".into(),
+                    }];
+                    if let Some(remaining) = status.limit_remaining_micro_usd {
+                        details.push(format!(
+                            "Key limit remaining {}",
+                            format_usd_micros(remaining)
+                        ));
+                    }
+                    if status.trusted_hosts_only {
+                        details.push("This key requires trusted hosts.".into());
+                    }
+                    ok_out(
+                        format!("Gray.ai accepted your key ({route_via})"),
+                        Some(details.join(" · ")),
+                    )
+                }
+                Err(e) => fail(
+                    "Could not check the Gray.ai key".into(),
+                    Some(redact_diagnostic_text(&e)),
+                ),
+            };
+        }
+        return match fetch_gray_catalog_snapshot(profile, offline, ctx.via_tor, proxy).await {
+            Ok(catalog) => ok_out(
+                format!(
+                    "Gray.ai lists {} ({route_via})",
+                    human_plural(catalog.models.len(), "model", "models")
+                ),
+                Some("Add your Gray.ai API key to check your balance and chat.".into()),
+            ),
+            Err(e) => fail(
+                "Could not load the Gray.ai catalog".into(),
+                Some(redact_diagnostic_text(&e)),
+            ),
+        };
+    }
 
     let tor = TorSocksResolver::new(ctx.tor_proxy.clone());
     let client = match tor.build_http_client(
@@ -739,7 +757,6 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
         Err(e) => return fail("Transport setup blocked".into(), Some(e)),
     };
 
-    let route_via = pick(ctx.via_tor, "via Tor", "direct HTTPS");
     match ctx.key {
         CloudProviderKey::OpenRouter => {
             if let Some(key) = api_key {
@@ -826,7 +843,6 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                 OG_DEFAULT_EXCLUDED_TEE_IDS,
             )
             .await;
-            let wallet_addr = load_wallet_address_readonly(&ctx.data_dir, WalletKind::OpenGradient);
             let opg_res = match wallet_addr.as_deref() {
                 Some(addr) => {
                     Some(fetch_opg_wallet_status(&client, OG_BASE_MAINNET_RPC, addr).await)
@@ -1460,7 +1476,7 @@ impl WorkspaceWindow {
         st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
         let slot = cx.global::<CloudJobStore>().0[&self.window_id].scan.clone();
         let data_dir = self.service.data_dir();
-        let bg = cx.background_executor().clone();
+        let handle = self.service.runtime_bridge().handle();
         let started = spawn_guarded(
             self,
             cx,
@@ -1468,22 +1484,31 @@ impl WorkspaceWindow {
             (&slot, None),
             move |this, cx| this.cloud_guard(cx, start, |st| st.vault_scan_gen),
             async move {
-                bg.spawn(async move {
-                    let missing = if incognito {
-                        match inspect_single_pack_readonly(&data_dir, "orbio_incognito") {
-                            RuntimePackStatus::Unpublished => Some(MissingPack::Unpublished),
-                            status if status.is_on_disk() => None,
-                            _ => Some(MissingPack::Installable),
-                        }
-                    } else {
-                        None
-                    };
-                    (
-                        inspect_credentials_vault_readonly(&data_dir, start.effective_profile),
-                        missing,
-                    )
-                })
-                .await
+                handle
+                    .spawn_blocking(move || {
+                        let missing = if incognito {
+                            match inspect_single_pack_readonly(&data_dir, "orbio_incognito") {
+                                RuntimePackStatus::Unpublished => Some(MissingPack::Unpublished),
+                                status if status.is_on_disk() => None,
+                                _ => Some(MissingPack::Installable),
+                            }
+                        } else {
+                            None
+                        };
+                        (
+                            inspect_credentials_vault_readonly(&data_dir, start.effective_profile),
+                            missing,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        let snap = ProviderVaultSnapshot {
+                            loaded: true,
+                            vault_error: Some("Could not check saved keys. Try again.".into()),
+                            ..Default::default()
+                        };
+                        (snap, None)
+                    })
             },
             |this, (snap, missing), cx| {
                 cx.default_global::<CloudJobStore>()
@@ -1535,7 +1560,31 @@ impl WorkspaceWindow {
         let jobs = &cx.global::<CloudJobStore>().0[&self.window_id];
         let slot = jobs.key.clone();
         let scan = jobs.scan.clone();
-        let bg = cx.background_executor().clone();
+        let handle = self.service.runtime_bridge().handle();
+        let change_key = move || {
+            let session = svc
+                .snapshot()
+                .ok()
+                .filter(|s| {
+                    !s.locked
+                        && s.service_generation == start.service_generation
+                        && s.policy_epoch == start.policy_epoch
+                })
+                .ok_or("Cloak locked or the session changed.")?;
+            let notice = match key {
+                Some(raw) => {
+                    let mask = save_provider_api_key_in(&data_dir, route_id, raw)?;
+                    format!("Saved the {route_id} API key ({mask}) in encrypted storage.")
+                }
+                None => {
+                    clear_provider_api_key_in(&data_dir, route_id)?;
+                    format!("Removed the {route_id} API key.")
+                }
+            };
+            svc.door_gateway_reload_credentials();
+            let snap = inspect_credentials_vault_readonly(&data_dir, session.security_profile);
+            Ok::<_, String>((notice, snap))
+        };
         let started = spawn_guarded(
             self,
             cx,
@@ -1552,32 +1601,10 @@ impl WorkspaceWindow {
                 this.cloud_guard(cx, start, |st| st.provider_key_gen)
             },
             async move {
-                bg.spawn(async move {
-                    let session = svc
-                        .snapshot()
-                        .ok()
-                        .filter(|s| {
-                            !s.locked
-                                && s.service_generation == start.service_generation
-                                && s.policy_epoch == start.policy_epoch
-                        })
-                        .ok_or("Cloak locked or the session changed.")?;
-                    let notice = match key {
-                        Some(raw) => {
-                            let mask = save_provider_api_key_in(&data_dir, route_id, raw)?;
-                            format!("Saved the {route_id} API key ({mask}) in encrypted storage.")
-                        }
-                        None => {
-                            clear_provider_api_key_in(&data_dir, route_id)?;
-                            format!("Removed the {route_id} API key.")
-                        }
-                    };
-                    svc.door_gateway_reload_credentials();
-                    let snap =
-                        inspect_credentials_vault_readonly(&data_dir, session.security_profile);
-                    Ok::<_, String>((notice, snap))
-                })
-                .await
+                handle
+                    .spawn_blocking(change_key)
+                    .await
+                    .map_err(|_| "Key update interrupted. Refresh the vault to check.")?
             },
             move |this, res, cx| {
                 this.update_cloud_ui(cx, |st| {
@@ -1626,7 +1653,8 @@ impl WorkspaceWindow {
             && def.is_some_and(|d| {
                 !cloak_core::local_models_studio::is_strict_loopback_endpoint(&d.base_url)
             }))
-            || (key == CloudProviderKey::Blackthorn && ui.blackthorn_loopback_port == 0);
+            || (key == CloudProviderKey::Blackthorn
+                && validate_blackthorn_port(ui.blackthorn_loopback_port).is_err());
         let missing_pack = cx
             .try_global::<CloudJobStore>()
             .and_then(|jobs| jobs.0.get(&self.window_id))
@@ -1635,7 +1663,7 @@ impl WorkspaceWindow {
         let state = readiness(ReadinessChecks {
             locked: session.locked,
             mode: self.break_ui_mode(cx),
-            offline_forbidden: stamp.offline && !loopback,
+            offline_forbidden: stamp.offline && (!loopback || key == CloudProviderKey::Blackthorn),
             local_only_forbidden: session.security_profile == SecurityProfile::LocalOnly,
             anon_cloud_forbidden: stamp.effective_profile == SecurityProfile::AnonCloud
                 && key != CloudProviderKey::Zkapi,
@@ -1657,6 +1685,12 @@ impl WorkspaceWindow {
         }
         if key == CloudProviderKey::Chutes && ui.chutes_e2ee_enabled {
             return Readiness::Blocked("Encrypted Chutes requests are unavailable", None);
+        }
+        if key == CloudProviderKey::Blackthorn
+            && compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes())
+                != BLACKTHORN_EXPECTED_POLICY_SHA256
+        {
+            return Readiness::Blocked("Cloak’s copy of the Blackthorn policy is invalid", None);
         }
         if ui.provider_uses_tor(key, stamp.effective_profile) && !stamp.tor_available {
             return Readiness::Blocked("Tor is off", Some("Start Tor"));
@@ -1701,7 +1735,6 @@ impl WorkspaceWindow {
             tor_proxy,
             chutes_e2ee_enabled: snap_ui.chutes_e2ee_enabled,
             blackthorn_port: snap_ui.blackthorn_loopback_port,
-            blackthorn_rekor_index: snap_ui.blackthorn_rekor_index,
             near_model_hint,
         };
         self.spawn_cloud_provider_op(
@@ -1732,8 +1765,9 @@ impl WorkspaceWindow {
                     }
                 }
                 if key == CloudProviderKey::Blackthorn {
-                    st.blackthorn_policy_verified_stamp = out.blackthorn_verified.then_some(live);
-                    if out.blackthorn_verified {
+                    st.blackthorn_policy_verified_stamp = out.report.ok.then_some(live);
+                    if out.report.ok {
+                        st.blackthorn_rekor_index = out.blackthorn_rekor_index.unwrap_or(-1);
                         st.blackthorn_verify_details_open = true;
                     }
                 }
@@ -1805,18 +1839,21 @@ impl WorkspaceWindow {
         let Some(start) = required_live.or_else(|| self.live_cloud_stamp(cx)) else {
             return;
         };
-        let reload_tx = reload_on_ok.then(|| self.spawn_deferred_credential_reload(cx));
+        let reload = reload_on_ok.then(|| self.service.clone());
         self.spawn_cloud_provider_op(
             key,
             start,
             async move {
-                let res = work.await;
-                if res.is_ok()
-                    && let Some(rtx) = reload_tx
-                {
-                    let _ = rtx.try_send(());
+                let value = work.await?;
+                if let Some(svc) = reload {
+                    // A committed change must reload even if the window closes.
+                    let handle = svc.runtime_bridge().handle();
+                    handle
+                        .spawn_blocking(move || svc.door_gateway_reload_credentials())
+                        .await
+                        .map_err(|_| "Could not reload saved keys. Refresh the vault.")?;
                 }
-                res
+                Ok(value)
             },
             move |this, res, cx| on_done(this, res, start, cx),
             cx,
@@ -2059,21 +2096,6 @@ impl WorkspaceWindow {
         });
     }
 
-    /// Detached off-Tokio listener so `door_gateway_reload_credentials` still runs if the window
-    /// entity drops after a Tokio OAuth/PKCE task commits credentials to disk.
-    fn spawn_deferred_credential_reload(&self, cx: &Context<Self>) -> smol::channel::Sender<()> {
-        let (tx, rx) = smol::channel::bounded(1);
-        let svc = self.service.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if rx.recv().await.is_ok() {
-                    svc.door_gateway_reload_credentials();
-                }
-            })
-            .detach();
-        tx
-    }
-
     fn complete_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
         let Some((snap_ui, live)) = self.live_cloud_ctx(cx) else {
             return;
@@ -2310,6 +2332,9 @@ impl WorkspaceWindow {
             if accepts_key {
                 parts.push(match saved_mask.as_deref() {
                     Some(m) => format!("API key {m} (shared with Chat & Agent runtime)"),
+                    None if key == CloudProviderKey::Blackthorn => {
+                        "API key optional with a signed-in bridge".into()
+                    }
                     None => "No API key saved in encrypted SecretStore".into(),
                 });
             }
@@ -2481,10 +2506,28 @@ impl WorkspaceWindow {
             }
         }
 
+        let (probe_title, probe_label) = match key {
+            CloudProviderKey::Blackthorn => (
+                "Blackthorn bridge and live policy",
+                "Verify policy and bridge",
+            ),
+            CloudProviderKey::Gray if saved_mask.is_none() => {
+                ("Gray.ai public catalog", "Check models")
+            }
+            CloudProviderKey::Gray => ("Gray.ai account", "Check key and balance"),
+            _ => ("Live Endpoint Health & Balance", "Check Health & Balance"),
+        };
         let probe_sub = match state {
             Readiness::Blocked(reason, Some(action)) => format!("{reason} · {action}"),
             Readiness::Blocked(reason, None) => reason.to_owned(),
             Readiness::Ready if probe_busy => "Checking…".to_owned(),
+            Readiness::Ready if key == CloudProviderKey::Blackthorn => format!(
+                "Check the bridge at 127.0.0.1:{} and compare Arcium’s live policy with its published statement.",
+                ui.blackthorn_loopback_port
+            ),
+            Readiness::Ready if key == CloudProviderKey::Gray && saved_mask.is_none() => {
+                "You can check available models before adding an API key.".into()
+            }
             Readiness::Ready => pearl_endpoint_err.unwrap_or_else(|| {
                 let via = pick(
                     ui.provider_uses_tor(key, stamp.effective_profile),
@@ -2501,12 +2544,12 @@ impl WorkspaceWindow {
         let probe_btns = h_flex()
             .gap_1()
             .child(btn(
-                format!("cloud-health-probe-{}", key.id()),
-                pick(
-                    checking || probe_busy,
-                    "Checking…",
-                    "Check Health & Balance",
-                ),
+                if key == CloudProviderKey::Blackthorn {
+                    "blackthorn-verify-btn".to_owned()
+                } else {
+                    format!("cloud-health-probe-{}", key.id())
+                },
+                pick(checking || probe_busy, "Checking…", probe_label),
                 Btn::Primary,
                 !can_probe || any_probe_busy,
                 cx.listener(move |this, _, _, cx| {
@@ -2534,12 +2577,7 @@ impl WorkspaceWindow {
                     }),
                 ))
             });
-        rows.push(row_sub(
-            "Live Endpoint Health & Balance",
-            probe_sub,
-            probe_btns,
-            cx,
-        ));
+        rows.push(row_sub(probe_title, probe_sub, probe_btns, cx));
 
         col()
             .when_some(health, |el, r| {
@@ -2657,11 +2695,16 @@ impl WorkspaceWindow {
                         .clone()
                         .unwrap_or_else(|| "Billed to provider account".into()),
                 };
+                let verification = match schema.key {
+                    CloudProviderKey::Blackthorn => "The local bridge checks the GPU during inference.",
+                    CloudProviderKey::Gray => "Cloak does not verify Gray.ai receipt IDs.",
+                    _ => verification_status_label(pm.verification_status),
+                };
                 let pm_rows = [
                     kv_row("Execution location", None, execution_location_label(pm.execution_location), cx),
                     kv_row("Account linkage", None, account_linkage_label(pm.account_linkage), cx),
                     kv_row("Plaintext visibility", None, plaintext_access_label(pm.plaintext_access), cx),
-                    kv_row("Verification status", None, verification_status_label(pm.verification_status), cx),
+                    kv_row("Verification status", None, verification, cx),
                     kv_sub("Tor & cancellation", tor_support_label(def.tor_support), cancellation_label(def.cancellation_semantics), cx),
                     selectable_row(
                         format!("cloud-endpoint-{}", def.id),
@@ -2728,7 +2771,12 @@ impl WorkspaceWindow {
                         .find(|t| t.id == *tag)
                         .map(|m| render_privacy_tag_chip(m, dark))
                 }));
-            let st = pick(mode.runnable, "Active", "Unavailable / Toggle off");
+            let st = match schema.key {
+                CloudProviderKey::Blackthorn | CloudProviderKey::Gray => {
+                    pick(mode.runnable, "Configured", "Not selected")
+                }
+                _ => pick(mode.runnable, "Active", "Unavailable / Toggle off"),
+            };
             let sub = match (&mode.non_privacy_badge, &mode.caveat) {
                 (Some(b), Some(c)) => format!("{b} — {c}"),
                 (None, Some(c)) => c.clone(),
@@ -3050,6 +3098,45 @@ impl WorkspaceWindow {
                     ),
                 ],
             ),
+            K::Gray => {
+                let mut rows = vec![
+                    kv_sub(
+                        "Chat routing",
+                        pick(ui.gray_trusted_hosts, "Trusted hosts only", "Open market"),
+                        ui.gray_routing_mode.as_str(),
+                        cx,
+                    ),
+                    kv_row(
+                        "Relay changes",
+                        None,
+                        pick(ui.gray_exclude_relay_changes, "Excluded", "Allowed"),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Connection",
+                        "Applies to Gray.ai checks and chat.",
+                        pick(ui.gray_via_tor, "Tor required", "Direct HTTPS"),
+                        cx,
+                    ),
+                    kv_sub(
+                        "Receipt IDs",
+                        "For independent verification, use gray-lane-verify within 30 days.",
+                        "Unverified by Cloak",
+                        cx,
+                    ),
+                ];
+                if let Some(pin) = ui.gray_pin_ref.as_deref().filter(|p| cloak_core::is_valid_gray_ref_hex(p)) {
+                    rows.push(selectable_row(
+                        "gray-route-pin",
+                        "Pinned provider or supplier",
+                        pin.trim().to_owned(),
+                        true,
+                        quiet_value("Only this route", cx),
+                        cx,
+                    ));
+                }
+                ("gray-panel", rows)
+            }
             K::OpenRouter => {
                 let or_can = self.provider_readiness(K::OpenRouter, ui, stamp, cx) == Readiness::Ready;
                 let or_sub = ui
@@ -3990,63 +4077,15 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let policy_sha = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
-        let sha_matches = policy_sha == BLACKTHORN_EXPECTED_POLICY_SHA256;
-        let tor_blocked = ui.blackthorn_via_tor && !stamp.tor_available;
-        let verified =
-            !tor_blocked && sha_matches && ui.blackthorn_policy_verified_stamp == Some(stamp);
+        let verified = ui.blackthorn_policy_verified_stamp == Some(stamp)
+            && ui.provider_health_busy.is_none()
+            && self.provider_readiness(CloudProviderKey::Blackthorn, ui, stamp, cx)
+                == Readiness::Ready;
         let mut rows = vec![
-            row_sub(
-                format!(
-                    "Loopback bridge (127.0.0.1:{})",
-                    ui.blackthorn_loopback_port
-                ),
-                "Checks pinned policy SHA-256 and probes the local loopback bridge (never binds 0.0.0.0).",
-                btn_pair(
-                    btn(
-                        "blackthorn-verify-btn",
-                        pick(
-                            ui.provider_health_busy == Some(CloudProviderKey::Blackthorn),
-                            "Checking…",
-                            pick(verified, "Re-verify Policy", "Verify Policy & Bridge"),
-                        ),
-                        Btn::Primary,
-                        self.provider_readiness(CloudProviderKey::Blackthorn, ui, stamp, cx)
-                            != Readiness::Ready
-                            || tor_blocked
-                            || !sha_matches
-                            || ui.provider_health_busy.is_some(),
-                        cx.listener(|this, _, _, cx| {
-                            this.trigger_provider_health_probe(
-                                CloudProviderKey::Blackthorn,
-                                String::new(),
-                                None,
-                                cx,
-                            );
-                        }),
-                    ),
-                    act_btn(
-                        "blackthorn-toggle-details-btn",
-                        pick(
-                            ui.blackthorn_verify_details_open,
-                            "Hide Proof",
-                            "Proof Details…",
-                        ),
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_cloud_ui(cx, |st| {
-                                st.blackthorn_verify_details_open =
-                                    !st.blackthorn_verify_details_open;
-                            });
-                        }),
-                    ),
-                ),
-                cx,
-            ),
             self.cloud_tor_sw(
                 "blackthorn-tor-switch",
-                "Route Blackthorn control plane over Tor",
-                "Optional Tor routing; stops cleanly if enabled while Tor is stopped.",
+                "Check the Blackthorn policy over Tor",
+                "Only remote checks use Tor. Chat connects directly to the local bridge.",
                 ui.blackthorn_via_tor,
                 |st, v| {
                     st.blackthorn_via_tor = v;
@@ -4054,32 +4093,59 @@ impl WorkspaceWindow {
                 },
                 cx,
             ),
-            selectable_row(
-                "blackthorn-policy-sha256",
-                "Policy SHA-256 (bllm gateway policy v1)",
-                policy_sha,
-                true,
-                quiet_value("3/3 MPC · 9 prog · 3 launch", cx),
-                cx,
-            ),
-            kv_sub(
-                "Sigstore Rekor Transparency Log (Pinned)",
-                format!(
-                    "Pinned log index #{} · rev 0ae6bfa (2026-12-12) · local SHA-256 check only",
-                    format_thousands(ui.blackthorn_rekor_index.max(0) as u64)
+            action_row(
+                "Gateway policy",
+                pick(
+                    verified,
+                    "The live policy and published statement match Cloak’s copy.",
+                    "Check the live policy before relying on this copy.",
                 ),
-                pick(verified, "Local pin matched", "Pending check"),
+                (
+                    "blackthorn-toggle-details-btn",
+                    pick(
+                        ui.blackthorn_verify_details_open,
+                        "Hide details",
+                        "Show details",
+                    ),
+                    Btn::Ghost,
+                    false,
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.update_cloud_ui(cx, |st| {
+                        st.blackthorn_verify_details_open = !st.blackthorn_verify_details_open;
+                    });
+                }),
                 cx,
             ),
         ];
         if ui.blackthorn_verify_details_open {
+            rows.push(selectable_row(
+                "blackthorn-policy-sha256",
+                "Bundled policy SHA-256",
+                BLACKTHORN_EXPECTED_POLICY_SHA256,
+                true,
+                quiet_value(pick(verified, "Matched", "Reference"), cx),
+                cx,
+            ));
+            if verified {
+                let entry = match u64::try_from(ui.blackthorn_rekor_index) {
+                    Ok(index) => format!("#{} · Unverified", format_thousands(index)),
+                    Err(_) => "No entry reported".into(),
+                };
+                rows.push(kv_sub(
+                    "Sigstore Rekor",
+                    "Run `blackthorn verify` to check the signature and transparency log.",
+                    entry,
+                    cx,
+                ));
+            }
             rows.push(
                 v_flex()
                     .id("blackthorn-mpc-roster")
                     .px_3()
                     .py_2()
                     .gap_1()
-                    .child(section_heading_xs("Pinned 3-Party Ed25519 MPC Roster"))
+                    .child(section_heading_xs("Pinned Arcium signing keys"))
                     .children(
                         BLACKTHORN_PINNED_MPC_PARTIES
                             .iter()
@@ -4095,19 +4161,6 @@ impl WorkspaceWindow {
                     .into_any_element(),
             );
         }
-        attested_shell(
-            "Blackthorn",
-            tor_blocked,
-            verified,
-            (
-                "Blackthorn Local Policy SHA-256 Matched & Bridge Reachable",
-                "Blackthorn GPU-CC · Local Policy & Bridge Check Ready",
-                "Checks pinned local policy SHA-256 and probes 127.0.0.1 loopback bridge \
-                 (does not query Sigstore Rekor live). No CPU TEE in trust chain.",
-            ),
-            "blackthorn-10x-panel",
-            rows,
-            cx,
-        )
+        grouped_rows("blackthorn-10x-panel", rows, cx)
     }
 }

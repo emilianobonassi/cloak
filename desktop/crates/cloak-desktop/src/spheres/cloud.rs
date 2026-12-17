@@ -324,12 +324,6 @@ impl WorkspaceWindow {
                 el.child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().map(|pane| match ui.active_tab {
                     CloudTab::Overview => pane.child(self.render_cloud_overview(&ui, &schemas, &taxonomy, stamp, cx)),
                     CloudTab::Activity => pane.child(self.render_cloud_activity_tab(&ui, cx)),
-                    CloudTab::Provider(CloudProviderKey::Gray) => pane.child(notice_banner(
-                        NoticeTone::InfoBlue,
-                        "Gray.ai setup and chat are unavailable in this build",
-                        Some(CloudProviderKey::Gray.subtitle().into()),
-                        cx,
-                    )),
                     CloudTab::Provider(key) => {
                         if let Some(schema) = schemas.iter().find(|s| s.key == key) {
                             pane.child(self.render_provider_detail(schema, &ui, &taxonomy, stamp, cx))

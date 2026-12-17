@@ -8,8 +8,7 @@
 //!   cloud omits cost — never fake `$0.00` or `"Observed 0 in / 0 out"`).
 //! - Cloud requests pass `SecurityProfile`, `OfflineSession`, per-route Tor policy, and
 //!   `PrivacyShield` BEFORE dispatch; never routes Tor-required calls over clearnet host helpers.
-//! - `ProviderAuthType::None` routes (Antseed `127.0.0.1:8377`) dispatch without an API key and
-//!   never route loopback over Tor.
+//! - Antseed and Blackthorn use direct loopback. Blackthorn can use the bridge's own login.
 //! - Level-triggered `watch` cancellation (`ActiveRunCancel`) eliminates lost wakeups across
 //!   pre-connect, discovery, sidecar startup, streaming, and worker teardown.
 
@@ -197,6 +196,8 @@ pub(crate) fn map_route_to_door(route_id: &str) -> Option<DoorRoute> {
         "opengradient_verified" => DoorRoute::OpenGradientVerified,
         "phala" => DoorRoute::Phala,
         "pearl" => DoorRoute::Pearl,
+        "blackthorn" => DoorRoute::Blackthorn,
+        "gray" => DoorRoute::Gray,
         _ => return None,
     })
 }
@@ -1088,7 +1089,7 @@ fn check_profile_allows_provider(
     Ok(())
 }
 
-/// Evaluates whether a cloud route requires Tor under `0.11.5` `cloak-door` semantics.
+/// Blackthorn's Tor preference applies only to remote policy checks.
 fn route_wants_tor(
     door_route: DoorRoute,
     provider: &ProviderDefinition,
@@ -1098,7 +1099,7 @@ fn route_wants_tor(
 ) -> bool {
     if provider.tor_support == TorSupportPolicy::BlockedByProvider
         || def.blocks_tor()
-        || door_route == DoorRoute::Antseed
+        || matches!(door_route, DoorRoute::Antseed | DoorRoute::Blackthorn)
     {
         return false;
     }
@@ -1111,6 +1112,7 @@ fn route_wants_tor(
     match door_route {
         DoorRoute::PrimeInference => settings.prime_tor,
         DoorRoute::Pearl => settings.pearl_tor,
+        DoorRoute::Gray => settings.gray_via_tor,
         DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito => settings.orbio_tor,
         DoorRoute::Near => settings.near_tor,
         _ => settings.token_tor,
@@ -1742,9 +1744,22 @@ pub(crate) fn prepare_ask_dispatch(
             | DoorRoute::Chutes
             | DoorRoute::OrbioGateway
             | DoorRoute::Pearl
+            | DoorRoute::Blackthorn
+            | DoorRoute::Gray
     ) {
         let auth = if provider_def.auth_type == ProviderAuthType::None {
             CloudCompatAuth::None
+        } else if door_route == DoorRoute::Blackthorn {
+            cloak_core::validate_blackthorn_port(cloud.settings.blackthorn_port)
+                .map_err(|e| format!("{e} Your draft was preserved."))?;
+            load_provider_api_key_readonly(
+                canonical_id,
+                input.workspace_root,
+                input.readonly_host_dir,
+            )?
+            .map_or(CloudCompatAuth::None, |(key, _)| {
+                CloudCompatAuth::ApiKey(key)
+            })
         } else if door_route == DoorRoute::OrbioGateway {
             let fallback_api_key = load_provider_api_key_readonly(
                 "orbio_gateway",

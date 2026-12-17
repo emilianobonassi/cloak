@@ -29,16 +29,18 @@
   "providerSummary": {
     "catalogSchemaVersion": 1,
     "catalogRevision": "2026-12-09.1",
-    "totalRouteDefinitions": 20,
+    "totalRouteDefinitions": 22,
     "localRouteCount": 1,
-    "cloudRouteCount": 19,
-    "cloudProviderGroupCount": 18,
+    "cloudRouteCount": 21,
+    "cloudProviderGroupCount": 20,
     "cloudProviderGroups": [
       "akashml",
       "antseed",
+      "blackthorn",
       "chutes",
       "deepinfra",
       "engy",
+      "gray",
       "malibu",
       "near",
       "opengradient_private",
@@ -565,11 +567,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:c7e4b21ae86804ca0b91087cc59b5b447ea3331bff11a8f8e76d4bfbc208ae4e",
+        "liveFilesSha256": "sha256:379d842ce06a9d6935ebd684a957fdf0d17da84922a32068d8339f6a90127011",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c7e4b21ae86804ca0b91087cc59b5b447ea3331bff11a8f8e76d4bfbc208ae4e",
+            "expectedFilesSha256": "sha256:379d842ce06a9d6935ebd684a957fdf0d17da84922a32068d8339f6a90127011",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +579,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c7e4b21ae86804ca0b91087cc59b5b447ea3331bff11a8f8e76d4bfbc208ae4e",
+            "expectedFilesSha256": "sha256:379d842ce06a9d6935ebd684a957fdf0d17da84922a32068d8339f6a90127011",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +587,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c7e4b21ae86804ca0b91087cc59b5b447ea3331bff11a8f8e76d4bfbc208ae4e",
+            "expectedFilesSha256": "sha256:379d842ce06a9d6935ebd684a957fdf0d17da84922a32068d8339f6a90127011",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +595,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c7e4b21ae86804ca0b91087cc59b5b447ea3331bff11a8f8e76d4bfbc208ae4e",
+            "expectedFilesSha256": "sha256:379d842ce06a9d6935ebd684a957fdf0d17da84922a32068d8339f6a90127011",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -1083,6 +1085,44 @@
       "accountLinkage": "singleWallet",
       "retentionKind": "providerStandard",
       "cancellationSemantics": "nonCancellableOnceAccepted",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "blackthorn",
+      "displayName": "Arcium Blackthorn",
+      "doorRoute": "blackthorn",
+      "protocol": "blackthornGpuMpcE2ee",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "plaintextAccess": "enclaveAfterAttestedE2ee",
+      "verificationStatus": "hardwareAttestedVerified",
+      "executionLocation": "externalLoopback",
+      "accountLinkage": "accountApiKey",
+      "retentionKind": "zeroRetentionContract",
+      "cancellationSemantics": "streamAbortBestEffort",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "gray",
+      "displayName": "MegaETH Gray.ai",
+      "doorRoute": "gray",
+      "protocol": "openAiCompat",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "plaintextAccess": "servingHostOnly",
+      "verificationStatus": "proofReceivedUnverified",
+      "executionLocation": "routedGatewayAndHost",
+      "accountLinkage": "accountApiKey",
+      "retentionKind": "zeroRetentionContract",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,
