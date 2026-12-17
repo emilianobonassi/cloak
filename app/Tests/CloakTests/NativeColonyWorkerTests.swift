@@ -940,7 +940,7 @@ struct NativeColonyWorkerTests {
                 wrapKey, seq: 0, aad: Data("\(ColonyE2E.domain)|wrap|\(workerLower)|qwen3.5-9b".utf8),
                 contentKey.withUnsafeBytes { Data($0) }
             )
-            if tamperWK { wk[0] ^= 0xFF }
+            if tamperWK { wk[wk.startIndex] ^= 0xFF }
             let inner = Data(#"{"model":"qwen3.5-9b","stream":true,"messages":[{"role":"user","content":"\#(prompt)"}]}"#.utf8)
             let ct = try ColonyE2E.sealGCM(
                 contentKey, seq: 0, aad: Data("\(ColonyE2E.domain)|req|POST /v1/chat/completions|\(workerLower)|qwen3.5-9b".utf8),

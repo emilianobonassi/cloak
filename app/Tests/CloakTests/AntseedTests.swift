@@ -278,10 +278,22 @@ struct AntseedTests {
 
     @Test func stopSignalsOnlyTheExactProcessAndForcesOneThatIgnoresIt() async throws {
         func spawn(_ script: String) throws -> Process {
-            let p = Process(); p.executableURL = URL(filePath: "/bin/sh"); p.arguments = ["-c", script]; try p.run(); return p
+            let p = Process()
+            p.executableURL = URL(filePath: "/bin/sh")
+            p.arguments = ["-c", script]
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            return p
         }
         let calm = try spawn("exec sleep 30"), stubborn = try spawn("trap '' TERM; while :; do sleep 1; done")
-        defer { for p in [calm, stubborn] where p.isRunning { kill(-p.processIdentifier, SIGKILL) } }
+        defer {
+            for p in [calm, stubborn] where p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+                kill(-p.processIdentifier, SIGKILL)
+            }
+        }
         let me = try #require(Antseed.identity(of: calm.processIdentifier)), impostor = AntseedProcess(pid: me.pid, started: me.started + 1)
         #expect(Antseed.isAlive(me)); #expect(!Antseed.isAlive(impostor)); #expect(Antseed.identity(of: 0) == nil)
         await Antseed.stop(impostor, grace: .seconds(1))
