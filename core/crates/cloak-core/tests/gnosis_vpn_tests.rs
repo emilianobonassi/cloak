@@ -1005,7 +1005,7 @@ fn p1_prepare_is_read_only_rejects_nil_uuid_and_forged_binding() {
             approving_device_id: "dev-1".into(),
             ttl_seconds: Some(300),
         },
-        &[canon_dir.clone()],
+        std::slice::from_ref(&canon_dir),
         now,
     )
     .unwrap_err();
@@ -1030,7 +1030,7 @@ fn p1_prepare_is_read_only_rejects_nil_uuid_and_forged_binding() {
             approving_device_id: "dev-1".into(),
             ttl_seconds: Some(300),
         },
-        &[canon_dir.clone()],
+        std::slice::from_ref(&canon_dir),
         now,
     )
     .unwrap_err();
@@ -1057,7 +1057,7 @@ fn p1_prepare_is_read_only_rejects_nil_uuid_and_forged_binding() {
             approving_device_id: "dev-1".into(),
             ttl_seconds: Some(300),
         },
-        &[canon_dir.clone()],
+        std::slice::from_ref(&canon_dir),
         now,
     )
     .unwrap_err();
@@ -1075,7 +1075,7 @@ fn p1_prepare_is_read_only_rejects_nil_uuid_and_forged_binding() {
             approving_device_id: "dev-1".into(),
             ttl_seconds: Some(300),
         },
-        &[canon_dir.clone()],
+        std::slice::from_ref(&canon_dir),
         now,
     )
     .unwrap();
@@ -1149,7 +1149,7 @@ fn p1_start_worker_marks_managed_and_failed_teardown_preserves_state() {
             approving_device_id: "dev-1".into(),
             ttl_seconds: Some(300),
         },
-        &[canon_dir.clone()],
+        std::slice::from_ref(&canon_dir),
         now,
     )
     .unwrap();
@@ -1191,7 +1191,7 @@ fn p1_start_worker_marks_managed_and_failed_teardown_preserves_state() {
             ),
     );
     let env = GnosisVpnRuntimeEnv {
-        search_dirs: &[canon_dir.clone()],
+        search_dirs: std::slice::from_ref(&canon_dir),
         socket_path: &sock,
         platform: "macos",
         runner: &fail_runner,
