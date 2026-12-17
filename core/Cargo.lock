@@ -2848,8 +2848,8 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "onefold"
-version = "0.2.1"
-source = "git+https://github.com/0xBreadguy/onefold?rev=9b671c32c292d06d084922d4826898bd54b3d253#9b671c32c292d06d084922d4826898bd54b3d253"
+version = "0.2.3"
+source = "git+https://github.com/0xBreadguy/onefold?rev=9eb009303b8c52dbb5ecb7f98fa38ab1f0563486#9eb009303b8c52dbb5ecb7f98fa38ab1f0563486"
 dependencies = [
  "clap",
  "dirs",

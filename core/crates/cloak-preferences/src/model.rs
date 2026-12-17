@@ -203,7 +203,7 @@ pub struct PreferenceGuide {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Recognized external coding-app copy destinations supported by Onefold v0.2.1.
+/// External copy destinations offered by Cloak.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShareTargetApp {
@@ -240,16 +240,6 @@ impl ShareTargetApp {
             Self::OpenCode => RuntimeKind::Opencode,
             Self::Antigravity => RuntimeKind::Antigravity,
             Self::GrokBuild => RuntimeKind::Grok,
-        }
-    }
-
-    pub const fn from_onefold_runtime(rt: RuntimeKind) -> Self {
-        match rt {
-            RuntimeKind::Claude => Self::ClaudeCode,
-            RuntimeKind::Codex => Self::Codex,
-            RuntimeKind::Opencode => Self::OpenCode,
-            RuntimeKind::Antigravity => Self::Antigravity,
-            RuntimeKind::Grok => Self::GrokBuild,
         }
     }
 }

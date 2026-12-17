@@ -1,4 +1,4 @@
-//! Onefold v0.2.1 host adapter for in-memory guide parsing, read-only folder import,
+//! Onefold host adapter for in-memory guide parsing, read-only folder import,
 //! filtered external-app sharing (`plan_share` / `apply_share`), drift check, and safe removal.
 
 use crate::model::{
@@ -566,8 +566,13 @@ pub fn plan_share_to_apps(
             let has_conflict = row.status == "conflict";
             let backup_will_be_created =
                 planned.is_some_and(|p| p.needs_first_touch_backup || p.needs_override_backup);
-            ShareTargetDiffView {
-                app: ShareTargetApp::from_onefold_runtime(row.runtime),
+            let app = ordered_targets
+                .iter()
+                .copied()
+                .find(|app| app.to_onefold_runtime() == row.runtime)
+                .ok_or_else(|| PreferencesError::Onefold("Unexpected copy destination.".into()))?;
+            Ok(ShareTargetDiffView {
+                app,
                 destination_path: row.path.display().to_string(),
                 status: row.status.clone(),
                 projected_bytes: budget
@@ -581,9 +586,9 @@ pub fn plan_share_to_apps(
                     .note
                     .clone()
                     .unwrap_or_else(|| format!("Action: {}", row.status)),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, PreferencesError>>()?;
 
     let retired_paths: Vec<String> = install_plan
         .target_retirements

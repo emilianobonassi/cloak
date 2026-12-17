@@ -1,4 +1,4 @@
-//! Host-owned portable preferences and optional guides powered by Onefold v0.2.1.
+//! Host-owned portable preferences and optional guides powered by Onefold.
 //!
 //! Architectural boundaries:
 //! - Cloak's structured AI Profile records remain authoritative for Cloak-created preferences.

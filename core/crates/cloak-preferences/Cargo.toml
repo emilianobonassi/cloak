@@ -14,7 +14,7 @@ workspace = true
 chrono.workspace = true
 cloak-core = { path = "../cloak-core" }
 hex.workspace = true
-onefold = { git = "https://github.com/0xBreadguy/onefold", rev = "9b671c32c292d06d084922d4826898bd54b3d253" }
+onefold = { git = "https://github.com/0xBreadguy/onefold", rev = "9eb009303b8c52dbb5ecb7f98fa38ab1f0563486" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
