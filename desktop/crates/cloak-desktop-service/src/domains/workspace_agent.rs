@@ -29,7 +29,7 @@ use self::catalog::{LocalPickerModel, MissingModelRecommendation, ROUTE_CATALOG,
 use self::execution_guest::{
     CheckOutcome, CheckPlan, CheckPlanSummary, CheckRecipe, CheckReport, ExecutionGuestController,
     ExecutionGuestStatus, GuestLaunchOutcome, GuestRuntimeProbe, ObservedGuestExit,
-    build_workspace_approval_binding, format_command_line,
+    build_workspace_approval_binding, effective_compare_original, format_command_line,
 };
 use self::gate_store::{
     GateRecordEntry, GateRecordKind, GateSessionRetention, GateStoreStatus, HostGateStore,
@@ -2213,6 +2213,46 @@ pub fn is_check_report_stale(
             StagedFileStatus::ConflictStale | StagedFileStatus::Reverted
         )
     });
+    let current_binding = compute_check_binding(patch, grant);
+    let compare_mismatch = |effective_compare: bool| {
+        matches!(report.outcome, CheckOutcome::Complete(_))
+            && report.original.is_some() != effective_compare
+    };
+    let options_changed = if report.recipe != thread.check_recipe {
+        true
+    } else if let Some(plan) = thread
+        .check_plan_preview
+        .as_ref()
+        .filter(|p| p.binding == current_binding)
+    {
+        report.recipe != plan.recipe
+            || format_command_line(&report.proposed_argv) != plan.proposed_command
+            || compare_mismatch(plan.compare_original)
+    } else {
+        let selected: Vec<&StagedFileEdit> = patch
+            .edits
+            .iter()
+            .filter(|e| e.selected && e.status != StagedFileStatus::Skipped)
+            .collect();
+        let proposed_names: Vec<String> = selected.iter().map(|e| e.rel_path.clone()).collect();
+        let original_names: Vec<String> = selected
+            .iter()
+            .filter(|e| {
+                !e.original_text.is_empty()
+                    || grant.is_some_and(|g| g.root_path.join(&e.rel_path).exists())
+            })
+            .map(|e| e.rel_path.clone())
+            .collect();
+        let expected_argv = thread
+            .check_recipe
+            .command(&thread.check_search_term, &proposed_names);
+        let effective_compare = effective_compare_original(
+            thread.check_recipe,
+            thread.check_compare_original,
+            &original_names,
+        );
+        report.proposed_argv != expected_argv || compare_mismatch(effective_compare)
+    };
     report.sources_changed
         || has_drift
         || grant.is_none_or(|g| g.revoked || g.generation != patch.grant_generation)
@@ -2220,7 +2260,8 @@ pub fn is_check_report_stale(
             thread.review_state,
             None | Some(ReviewState::Proposed) | Some(ReviewState::Saved)
         )
-        || compute_check_binding(patch, grant) != report.binding
+        || current_binding != report.binding
+        || options_changed
 }
 
 fn is_supported_attachment(filename: &str) -> (bool, Option<String>) {

@@ -411,6 +411,18 @@ pub fn is_javascript(path: &str) -> bool {
     matches!(path.rsplit('.').next(), Some("js" | "mjs" | "cjs"))
 }
 
+/// Derives whether comparing against the original file is actually active for `recipe` and
+/// `original_names` (shared by `CheckPlan::new` and `is_check_report_stale`).
+pub fn effective_compare_original(
+    recipe: CheckRecipe,
+    compare: bool,
+    original_names: &[String],
+) -> bool {
+    compare
+        && !original_names.is_empty()
+        && (!recipe.uses_node() || original_names.iter().any(|p| is_javascript(p)))
+}
+
 pub fn format_command_line(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
@@ -651,9 +663,7 @@ impl CheckPlan {
             .filter(|c| c.after.is_some())
             .map(|c| c.destination.clone().unwrap_or_else(|| c.path.clone()))
             .collect();
-        let compare_original = compare
-            && !original_names.is_empty()
-            && (!recipe.uses_node() || original_names.iter().any(|p| is_javascript(p)));
+        let compare_original = effective_compare_original(recipe, compare, &original_names);
         let copied_files: Vec<String> = changes
             .iter()
             .filter(|c| c.after.is_some() || compare_original)

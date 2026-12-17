@@ -648,7 +648,7 @@ fn render_guest_check_section(
             summary,
             stdout,
         } if report_stale => (
-            "Previous check · Selection, files or access changed".into(),
+            "Previous check · Selection, options, files or access changed".into(),
             format!(
                 "Prior pass (`{command}`, candidate {}) no longer matches the current selection, \
                  disk files, or folder access. Run checks again before relying on it.\n\
@@ -676,7 +676,7 @@ fn render_guest_check_section(
             exit_code,
             stdout,
         } if report_stale => (
-            "Previous check · Selection, files or access changed".into(),
+            "Previous check · Selection, options, files or access changed".into(),
             format!(
                 "Prior failure (exit {exit_code}, `{command}`, candidate {}) no longer matches \
                  the current selection, disk files, or folder access. Run checks again.\n\
@@ -704,7 +704,7 @@ fn render_guest_check_section(
             None,
         ),
         GuestCheckState::Stale { prior_digest } => (
-            "Previous check · Selection, files or access changed".into(),
+            "Previous check · Selection, options, files or access changed".into(),
             format!(
                 "Prior digest {} no longer matches the current selection, disk files, or folder access. \
                  Run checks again if needed.",

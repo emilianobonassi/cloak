@@ -2997,7 +2997,7 @@ fn render_guest_check_report_excerpts(
         .when(stale && !report.sources_changed, |el| {
             el.child(notice_banner(
                 NoticeTone::SecurityOrange,
-                "Previous check · Selection, files or access changed",
+                "Previous check · Selection, options, files or access changed",
                 Some(
                     "Kept for reference only. Run checks again to evaluate the current selection and folder access."
                         .into(),
