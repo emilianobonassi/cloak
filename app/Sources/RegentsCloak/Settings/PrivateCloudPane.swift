@@ -493,7 +493,7 @@ struct PrivateCloudPane: View {
 extension NearMode: KeyMode {}
 extension PhalaMode: KeyMode {}
 
-private struct CloudAPIKeyRow: View {
+struct CloudAPIKeyRow: View {
     @MainActor
     struct Ops {
         let id: String
@@ -508,7 +508,7 @@ private struct CloudAPIKeyRow: View {
         let save: @MainActor (String) async throws -> Void
         let remove: @MainActor () async throws -> Void
 
-        static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
+        fileprivate static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
             Ops(
                 id: id,
                 label: label,

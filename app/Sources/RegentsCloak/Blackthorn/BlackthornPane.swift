@@ -300,7 +300,7 @@ struct BlackthornPane: View {
             "v=$(curl -fsS https://bin.arcium.com/download/blackthorn/latest) && "
             + "curl -fsSLo blackthorn \"https://bin.arcium.com/download/blackthorn/"
             + "blackthorn_$(uname -m | sed s/arm64/aarch64/)_macos_$v\" && chmod +x blackthorn"
-        let doorPort = AppSettings.doorPort(in: .standard)
+        let doorPort = settings.doorPort
         let agentCmd = "export OPENAI_BASE_URL=http://127.0.0.1:\(doorPort)/v1"
 
         return Section("CLI Bridge & Coding Agents") {
