@@ -447,7 +447,9 @@ impl PrivacyPoolsLiveSession {
             })
             .collect();
         let per_tx_tor_isolated = has_https_proxy();
-        let trees_loaded_in_memory = !self.cached_state_leaves.is_empty() && !self.cached_keystore_leaves.is_empty() && !self.cached_asp_leaves.is_empty();
+        let trees_loaded_in_memory = !self.cached_state_leaves.is_empty()
+            && !self.cached_keystore_leaves.is_empty()
+            && !self.cached_asp_leaves.is_empty();
         let next_action = Some(match (
             worker_available,
             per_tx_tor_isolated,
@@ -1611,7 +1613,14 @@ impl PrivacyPoolsLiveSession {
             Ok(h) => h,
             Err(err) => {
                 let lower = err.message.to_ascii_lowercase();
-                let non_inclusion = ["insufficient funds", "intrinsic gas too low", "gas required exceeds allowance", "max fee per gas less than block base fee"].iter().any(|k| lower.contains(k));
+                let non_inclusion = [
+                    "insufficient funds",
+                    "intrinsic gas too low",
+                    "gas required exceeds allowance",
+                    "max fee per gas less than block base fee",
+                ]
+                .iter()
+                .any(|k| lower.contains(k));
                 if non_inclusion
                     && self.broker_tx_by_hash(exec_op_id, expected_hash).await.ok().flatten().is_none()
                     && let Some(row) = self.state.recovery_rows.get(row_key).cloned()

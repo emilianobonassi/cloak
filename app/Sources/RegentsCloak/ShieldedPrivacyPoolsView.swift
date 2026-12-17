@@ -322,7 +322,9 @@ private struct PrivacyPoolsExecutionStatusBanner: View {
         let isReverted = st.contains("revert") || st == "failed" || st.contains("dropped") || st.contains("expired")
         let isAspPending = st == "asp_screening_pending" || st == "deposit_asp_screening_pending"
         let isPending = !isAspPending && (st.contains("in_flight") || st.contains("pending") || st == "outcome_unknown")
-        let revertWhere = actionNoun.lowercased().contains("deposit") ? "funds remain in your public staging wallet" : "funds remain in pool"
+        let revertWhere = actionNoun.lowercased().contains("deposit")
+            ? "funds remain in your public staging wallet"
+            : "funds remain in pool"
         let title = isReverted ? "\(actionNoun) reverted on-chain — \(revertWhere)"
             : (isAspPending ? "\(actionNoun) confirmed on-chain — awaiting ASP screening"
                 : (isPending ? "\(actionNoun) submitted — awaiting on-chain confirmation" : confirmedDetail))
@@ -380,17 +382,28 @@ private struct PrivacyPoolsReadinessRow: View {
     var onOpenDeposit: (() -> Void)? = nil
     private var step: (msg: String, cta: String?, needsNet: Bool, run: () -> Void)? {
         if !pp.workerAvailable {
-            return ("Install the Privacy Pools v2 runtime pack first.", onOpenDeposit == nil ? nil : "Open Setup", false, { onOpenDeposit?() })
+            return (
+                "Install the Privacy Pools v2 runtime pack first.",
+                onOpenDeposit == nil ? nil : "Open Setup", false, { onOpenDeposit?() }
+            )
         }
         if !pp.artifactsReady {
-            return ("Pre-warm SHA-256 verified ZK circuits before quoting.", "Pre-warm Circuits", true, { Task { await wallet.prewarmPrivacyPools() } })
+            return (
+                "Pre-warm SHA-256 verified ZK circuits before quoting.",
+                "Pre-warm Circuits", true, { Task { await wallet.prewarmPrivacyPools() } }
+            )
         }
         if !pp.isSyncedReady {
-            let msg = pp.lastVerifiedAspRoot.isEmpty ? "Run Sync ASP to load the verified association set." : "Run Sync ASP to reload live Merkle trees after restart."
+            let msg = pp.lastVerifiedAspRoot.isEmpty
+                ? "Run Sync ASP to load the verified association set."
+                : "Run Sync ASP to reload live Merkle trees after restart."
             return (msg, "Sync ASP", true, { Task { await wallet.syncPrivacyPools() } })
         }
         if let asset = requiredAsset, pp.spendableAmount(for: asset) <= 0 {
-            return ("No spendable \(asset) in Privacy Pools on \(wallet.network.title) yet.", onOpenDeposit == nil ? nil : "Deposit \(asset)…", false, { onOpenDeposit?() })
+            return (
+                "No spendable \(asset) in Privacy Pools on \(wallet.network.title) yet.",
+                onOpenDeposit == nil ? nil : "Deposit \(asset)…", false, { onOpenDeposit?() }
+            )
         }
         return nil
     }
@@ -483,7 +496,12 @@ struct ShieldedPrivacyPoolsTabView: View {
         .onChange(of: wallet.pendingShieldDeposit, initial: true) { _, _ in consumePendingDepositIfReady() }
         .onChange(of: wallet.privacyPoolsState?.supportedOnChain) { _, _ in consumePendingDepositIfReady() }
         .sheet(item: $opSheet) { launch in
-            PrivacyPoolsOperationSheet(wallet: wallet, opened: opened, state: wallet.effectivePrivacyPoolsState ?? launch.snapshot, kind: launch.kind, presetNote: launch.note, presetSymbol: launch.presetSymbol, presetAmount: launch.presetAmount)
+            PrivacyPoolsOperationSheet(
+                wallet: wallet, opened: opened,
+                state: wallet.effectivePrivacyPoolsState ?? launch.snapshot,
+                kind: launch.kind, presetNote: launch.note,
+                presetSymbol: launch.presetSymbol, presetAmount: launch.presetAmount
+            )
         }
         .applyBreakUILayoutDirection()
     }
@@ -523,7 +541,9 @@ struct ShieldedPrivacyPoolsTabView: View {
                     }
                 } trailing: {
                     if !pp.artifactsReady && !(wallet.ppBusy && wallet.ppProgress != nil) {
-                        Button("Pre-warm") { Task { await wallet.prewarmPrivacyPools() } }.controlSize(.small).fixedSize().disabled(!wallet.online || wallet.isTransportOffline || wallet.ppBusy || !opened.canSend)
+                        Button("Pre-warm") { Task { await wallet.prewarmPrivacyPools() } }
+                            .controlSize(.small).fixedSize()
+                            .disabled(!wallet.online || wallet.isTransportOffline || wallet.ppBusy || !opened.canSend)
                     }
                 }
             }
@@ -547,7 +567,11 @@ struct ShieldedPrivacyPoolsTabView: View {
                     HStack(spacing: 6) {
                         if wallet.ppBusyKind == .sync { ProgressView().controlSize(.small) }
                         Button("Sync ASP") { Task { await wallet.syncPrivacyPools() } }
-                            .controlSize(.small).fixedSize().disabled(!wallet.online || wallet.isTransportOffline || wallet.ppBusy || !pp.workerAvailable || !opened.canSend)
+                            .controlSize(.small).fixedSize()
+                            .disabled(
+                                !wallet.online || wallet.isTransportOffline || wallet.ppBusy
+                                    || !pp.workerAvailable || !opened.canSend
+                            )
                     }
                 }
             }
@@ -576,34 +600,56 @@ struct ShieldedPrivacyPoolsTabView: View {
             if opened.canSend {
                 let canAct = wallet.online && !wallet.isTransportOffline && pp.isFullyReady
                 let canRagequit = wallet.online && !wallet.isTransportOffline && pp.workerAvailable && pp.artifactsReady
-                let canInstallPackInline = wallet.online && !wallet.isTransportOffline && !pp.workerAvailable && Launch.supervisor.manifest.pack(.privacyPoolsV2) != nil
+                let canInstallPackInline = wallet.online && !wallet.isTransportOffline && !pp.workerAvailable
+                    && Launch.supervisor.manifest.pack(.privacyPoolsV2) != nil
                 let hasSpendable = pp.notes.contains { $0.spendable }
                 let hasRagequit = pp.notes.contains { $0.ragequitEligible }
                 let tipReason: String? = !wallet.online ? "Switch out of Local only in Connections first."
                     : wallet.isTransportOffline ? "Wait for Tor to connect (or click Reconnect Tor below)."
-                    : !pp.workerAvailable ? (canInstallPackInline ? "Install the Privacy Pools v2 runtime pack inline before quoting." : pp.workerHint)
+                    : !pp.workerAvailable
+                        ? (canInstallPackInline ? "Install the Privacy Pools v2 runtime pack inline before quoting." : pp.workerHint)
                     : !pp.artifactsReady ? "Pre-warm SHA-256 verified ZK circuits first."
                     : !pp.isSyncedReady ? "Run Sync ASP to verify contracts and load live Merkle trees." : nil
                 TMFlowLayout(spacing: 8, lineSpacing: 6) {
-                    Button { opSheet = OpLaunch(kind: .deposit, note: nil, snapshot: pp) } label: { Label("Deposit", systemImage: "arrow.down.circle.fill") }
+                    Button { opSheet = OpLaunch(kind: .deposit, note: nil, snapshot: pp) } label: {
+                        Label("Deposit", systemImage: "arrow.down.circle.fill")
+                    }
                         .buttonStyle(.cloakProminent).fixedSize().disabled(!canAct && !canInstallPackInline)
                         .tip(tipReason ?? "Shield ETH or USDC into Privacy Pools v2 over a fresh Tor circuit.")
-                    Button { opSheet = OpLaunch(kind: .relayedWithdraw, note: nil, snapshot: pp) } label: { Label("Withdraw", systemImage: "arrow.up.circle") }
+                    Button { opSheet = OpLaunch(kind: .relayedWithdraw, note: nil, snapshot: pp) } label: {
+                        Label("Withdraw", systemImage: "arrow.up.circle")
+                    }
                         .buttonStyle(.cloakPush).fixedSize().disabled((!canAct && !canInstallPackInline) || !hasSpendable)
-                        .tip(tipReason ?? (!hasSpendable ? "Requires at least one ASP-approved spendable note." : "Privately withdraw via a relayer over a fresh Tor circuit."))
-                    Button { opSheet = OpLaunch(kind: .privateTransfer, note: nil, snapshot: pp) } label: { Label("Transfer", systemImage: "paperplane") }
+                        .tip(tipReason ?? (
+                            !hasSpendable
+                                ? "Requires at least one ASP-approved spendable note."
+                                : "Privately withdraw via a relayer over a fresh Tor circuit."
+                        ))
+                    Button { opSheet = OpLaunch(kind: .privateTransfer, note: nil, snapshot: pp) } label: {
+                        Label("Transfer", systemImage: "paperplane")
+                    }
                         .buttonStyle(.cloakPush).fixedSize().disabled((!canAct && !canInstallPackInline) || !hasSpendable)
-                        .tip(tipReason ?? (!hasSpendable ? "Requires at least one ASP-approved spendable note." : "Privately transfer a shielded note over Tor."))
+                        .tip(tipReason ?? (
+                            !hasSpendable
+                                ? "Requires at least one ASP-approved spendable note."
+                                : "Privately transfer a shielded note over Tor."
+                        ))
                     Button("Ragequit", role: .destructive) { opSheet = OpLaunch(kind: .ragequitPublicExit, note: nil, snapshot: pp) }
                         .buttonStyle(.cloakPush).fixedSize().disabled(!canRagequit || !hasRagequit)
                         .accessibilityHint("Publicly links exit back to your original deposit address.")
-                        .tip(!canRagequit ? (tipReason ?? "Pre-warm circuits to use emergency Ragequit.") : (!hasRagequit ? "No eligible note available for public Ragequit exit." : "Emergency public exit back to your original deposit address (works even if ASP is offline)."))
+                        .tip(
+                            !canRagequit ? (tipReason ?? "Pre-warm circuits to use emergency Ragequit.")
+                                : (!hasRagequit ? "No eligible note available for public Ragequit exit."
+                                    : "Emergency public exit back to your original deposit address (works even if ASP is offline).")
+                        )
                 }.padding(.top, 4)
                 if wallet.online, !wallet.isTransportOffline, pp.workerAvailable, !pp.isFullyReady {
                     PrivacyPoolsReadinessRow(wallet: wallet, pp: pp)
                 }
             } else {
-                Text("View-only wallets cannot derive Privacy Pools v2 keys or sign operations. Switch to a full wallet or use RAILGUN read-only view.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                let voCopy = "View-only wallets cannot derive Privacy Pools v2 keys or sign operations. "
+                    + "Switch to a full wallet or use RAILGUN read-only view."
+                Text(voCopy).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             ShieldedWalletOfflineNote(wallet: wallet).font(.caption).foregroundStyle(.secondary)
             if let p = wallet.problem, p.place == .privacyPools { ShieldedWalletProblemText(message: p.message) }
@@ -694,7 +740,8 @@ struct ShieldedPrivacyPoolsTabView: View {
             if active.isEmpty && history.isEmpty {
                 Text(opened.canSend
                     ? "Complete setup above and deposit ETH or USDC — or Rescan notes to discover inbound private transfers."
-                    : "View-only wallets cannot decrypt Privacy Pools v2 notes on this device.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    : "View-only wallets cannot decrypt Privacy Pools v2 notes on this device.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 if active.isEmpty { Text("No active shielded notes.").font(.caption).foregroundStyle(.secondary) }
                 ForEach(active.prefix(visibleActiveNotes)) { noteRow($0, pp: pp, canAct: canAct, canRagequit: canRagequit) }
@@ -751,7 +798,8 @@ struct ShieldedPrivacyPoolsTabView: View {
             }
             if note.ragequitEligible && opened.canSend {
                 if !pp.artifactsReady && wallet.online && !wallet.isTransportOffline && pp.workerAvailable {
-                    Button("Pre-warm to Ragequit") { Task { await wallet.prewarmPrivacyPools() } }.controlSize(.small).disabled(wallet.ppBusy).fixedSize()
+                    Button("Pre-warm to Ragequit") { Task { await wallet.prewarmPrivacyPools() } }
+                        .controlSize(.small).disabled(wallet.ppBusy).fixedSize()
                 } else {
                     Button("Ragequit", role: .destructive) { opSheet = OpLaunch(kind: .ragequitPublicExit, note: note, snapshot: pp) }
                         .controlSize(.small).fixedSize().disabled(!canRagequit)
@@ -778,7 +826,9 @@ struct ShieldedPrivacyPoolsTabView: View {
                 } trailing: {
                     HStack(spacing: 6) {
                         if wallet.ppBusyKind == .reconcile { ProgressView().controlSize(.small) }
-                        Button("Reconcile") { Task { await wallet.reconcilePrivacyPools(opId: row.opId) } }.controlSize(.small).fixedSize().disabled(wallet.ppBusy || !wallet.online || wallet.isTransportOffline)
+                        Button("Reconcile") { Task { await wallet.reconcilePrivacyPools(opId: row.opId) } }
+                            .controlSize(.small).fixedSize()
+                            .disabled(wallet.ppBusy || !wallet.online || wallet.isTransportOffline)
                     }
                 }
             }
@@ -837,7 +887,9 @@ private struct PrivacyPoolsOperationSheet: View {
             .max { (ShieldedDecimalParser.parsePositiveAmount($0.amountDecimal) ?? 0) < (ShieldedDecimalParser.parsePositiveAmount($1.amountDecimal) ?? 0) }
     }
     private func publicBalanceText(for symbol: String) -> String? {
-        guard let tok = (wallet.snapshot ?? opened.snapshot)?.publicTokens.first(where: { $0.symbol.caseInsensitiveCompare(symbol) == .orderedSame }) else { return nil }
+        guard let tok = (wallet.snapshot ?? opened.snapshot)?.publicTokens.first(where: {
+            $0.symbol.caseInsensitiveCompare(symbol) == .orderedSame
+        }) else { return nil }
         return ShieldedAmount(units: tok.amount, decimals: tok.decimals, symbol: tok.symbol).formatted
     }
 
@@ -855,7 +907,8 @@ private struct PrivacyPoolsOperationSheet: View {
         let ppPack = runtimePacks.manifest.pack(.privacyPoolsV2)
         let ppPackState = runtimePacks.state(for: .privacyPoolsV2)
         let needsPack = executed == nil && plan == nil && (!liveState.workerAvailable || (ppPack != nil && !ppPackState.isReady))
-        let needsStep = executed == nil && plan == nil && !needsPack && (!liveState.artifactsReady || (kind != .ragequitPublicExit && !liveState.isSyncedReady))
+        let needsStep = executed == nil && plan == nil && !needsPack
+            && (!liveState.artifactsReady || (kind != .ragequitPublicExit && !liveState.isSyncedReady))
         let blockedSetup = needsPack || needsStep
         ActionSheetChrome(title: "Privacy Pools · \(kind.title)", width: 520, minWidth: 340, onDismissRequest: { if !executing && !preparing && !allocatingFresh && !resolvingEns && !ppPackState.isBusy { dismiss() } }) {
             ScrollView {
@@ -866,7 +919,10 @@ private struct PrivacyPoolsOperationSheet: View {
                                 wallet: wallet, pack: ppPack, state: ppPackState, manager: runtimePacks,
                                 readyDetail: "Installed and verified. Activate runtime to quote.",
                                 activateLabel: "Activate Runtime", activating: wallet.ppRefreshing
-                            ).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            )
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         } else {
                             ShieldedWalletProblemText(message: liveState.workerHint)
                         }
@@ -935,13 +991,24 @@ private struct PrivacyPoolsOperationSheet: View {
                                         Text("Public balance: \(pub)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                                     } else {
                                         HStack(spacing: 8) {
-                                            Text(wallet.snapshot == nil ? "Sync wallet balances or fund your staging 0x address on \(wallet.network.title)." : "No public \(sym) on your \(wallet.network.title) staging address yet.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                            let emptyBalCopy = wallet.snapshot == nil
+                                                ? "Sync wallet balances or fund your staging 0x address on \(wallet.network.title)."
+                                                : "No public \(sym) on your \(wallet.network.title) staging address yet."
+                                            Text(emptyBalCopy).font(.caption).foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
                                             Spacer(minLength: 4)
-                                            if wallet.snapshot == nil { Button("Sync") { wallet.sync() }.controlSize(.mini).disabled(!wallet.online || wallet.syncs > 0).fixedSize() }
+                                            if wallet.snapshot == nil {
+                                                Button("Sync") { wallet.sync() }
+                                                    .controlSize(.mini).disabled(!wallet.online || wallet.syncs > 0).fixedSize()
+                                            }
                                         }
                                     }
                                     if let staging = opened.publicAddress {
-                                        LabeledContent("Staging 0x address") { ShieldedWalletAddress(address: staging, sensitive: false, copyLabel: "Copy staging address") }.font(.caption)
+                                        LabeledContent("Staging 0x address") {
+                                            ShieldedWalletAddress(
+                                                address: staging, sensitive: false, copyLabel: "Copy staging address"
+                                            )
+                                        }.font(.caption)
                                     }
                                     if liveState.keystoreRegistered == false {
                                         Text("First deposit automatically registers your on-chain Keystore auth policy & viewing key.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1021,7 +1088,9 @@ private struct PrivacyPoolsOperationSheet: View {
             }.frame(maxHeight: 520)
         } footer: {
             if blockedSetup {
-                Spacer(); Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(ppPackState.isBusy || wallet.ppBusy).fixedSize()
+                Spacer()
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(ppPackState.isBusy || wallet.ppBusy).fixedSize()
             } else if let _ = executed {
                 Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).fixedSize()
             } else if let plan {
@@ -1195,7 +1264,12 @@ struct ShieldedPPv2CloudWorkFunderView: View {
     }
     @State private var target: Target = .venice; @State private var amount = "25"; @State private var ephemeral: AllocatedEphemeralRecipient?
     @State private var phase2Plan: PrivacyPoolsPhase2PlanReply?; @State private var prepared: PrivacyPoolsPreparedPlan?; @State private var executed: PrivacyPoolsExecutedReply?
-    @State private var riskAck = false; @State private var busy = false; @State private var execStep: ShieldedWalletSendStep?; @State private var errorMsg: String?; @State private var plannerAmt = ""; @State private var plannerError: String?
+    @State private var riskAck = false
+    @State private var busy = false
+    @State private var execStep: ShieldedWalletSendStep?
+    @State private var errorMsg: String?
+    @State private var plannerAmt = ""
+    @State private var plannerError: String?
     @State private var schedule: OfflinePrivacySchedule?; @State private var prepareGen = 0; @State private var nowUnix = Int64(Date().timeIntervalSince1970)
     private var targetsForNetwork: [Target] { wallet.network == .base ? [.venice, .surplus, .openGradient, .taskmarketRequester] : [.zkapi] }
     private var liveReport: PoolAdviceReport {
@@ -1210,7 +1284,8 @@ struct ShieldedPPv2CloudWorkFunderView: View {
             if wallet.network != .base && wallet.network != .ethereum {
                 PrivacyPoolsUnsupportedChainSection(
                     wallet: wallet, title: "Live Privacy Pools v2 → Cloud & Work Funding",
-                    message: "Live Cloud & Work funding through Privacy Pools v2 runs on Base (ppUSDC) and Ethereum (ETH) — not on \(wallet.network.title)."
+                    message: "Live Cloud & Work funding through Privacy Pools v2 runs on "
+                        + "Base (ppUSDC) and Ethereum (ETH) — not on \(wallet.network.title)."
                 )
             } else {
             Section("Live Privacy Pools v2 → Cloud & Work Funding") {
@@ -1278,7 +1353,11 @@ struct ShieldedPPv2CloudWorkFunderView: View {
         .task(id: wallet.network) { await wallet.refreshPrivacyPoolsState() }
         .task { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded() }
         .onChange(of: wallet.pendingPrivateFund) { _, _ in applyInitialTarget() }
-        .onChange(of: wallet.network) { ephemeral = nil; applyInitialTarget(); if !busy { clearQuote() } }
+        .onChange(of: wallet.network) {
+            ephemeral = nil
+            applyInitialTarget()
+            if !busy { clearQuote() }
+        }
         .onChange(of: target) { ephemeral = nil; schedule = nil; plannerError = nil; amount = target.presets[min(1, target.presets.count - 1)]; clearQuote() }
         .task(id: prepared?.opId) { guard prepared != nil else { return }; while !Task.isCancelled { nowUnix = Int64(Date().timeIntervalSince1970); try? await Task.sleep(for: .seconds(1)) } }
         .applyBreakUILayoutDirection()
@@ -1290,7 +1369,13 @@ struct ShieldedPPv2CloudWorkFunderView: View {
             Button("Confirm & Fund with Touch ID") { Task { await runExecute(plan) } }.buttonStyle(.cloakProminent).disabled(!wallet.online || wallet.isTransportOffline || busy || expired).fixedSize()
         } else {
             let ppReady = wallet.effectivePrivacyPoolsState.map { $0.isFullyReady && $0.spendableAmount(for: target.asset) > 0 } ?? false
-            Button("Prepare Private Funding") { Task { await runPrepare() } }.buttonStyle(.cloakProminent).disabled(!wallet.online || wallet.isTransportOffline || !ppReady || busy || (liveReport.requiresExplicitAck && !riskAck)).fixedSize()
+            Button("Prepare Private Funding") { Task { await runPrepare() } }
+                .buttonStyle(.cloakProminent)
+                .disabled(
+                    !wallet.online || wallet.isTransportOffline || !ppReady || busy
+                        || (liveReport.requiresExplicitAck && !riskAck)
+                )
+                .fixedSize()
         }
     }
     private func applyInitialTarget() {
@@ -1321,17 +1406,25 @@ struct ShieldedPPv2CloudWorkFunderView: View {
         let trimmedAmt = amount.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedAmt.count <= 32, let dec = ShieldedDecimalParser.parsePositiveAmount(trimmedAmt), dec <= Decimal(10_000_000_000) else { errorMsg = "Enter a valid positive \(target.asset) amount."; return }
         guard let pp = wallet.privacyPoolsState, pp.isFullyReady else {
-            errorMsg = "Run Pre-warm and Sync ASP in Privacy Pools v2 before preparing funding."; return
+            errorMsg = "Run Pre-warm and Sync ASP in Privacy Pools v2 before preparing funding."
+            return
         }
         guard pp.spendableAmount(for: target.asset) >= dec else {
-            errorMsg = "Not enough spendable \(target.asset) in Privacy Pools on \(wallet.network.title). Deposit \(target.asset) first."; return
+            errorMsg = "Not enough spendable \(target.asset) in Privacy Pools on \(wallet.network.title). Deposit \(target.asset) first."
+            return
         }
         prepareGen += 1; let gen = prepareGen; let startNet = wallet.network; let startTarget = target
         busy = true; errorMsg = nil; defer { if prepareGen == gen { busy = false } }
         do {
             let payToOpt: String?
             if startTarget == .venice || startTarget == .surplus {
-                guard let payTo = try? await (startTarget == .venice ? VeniceWalletKeychain.address() : SurplusWalletKeychain.address()), !payTo.isEmpty else { errorMsg = "Configure your \(startTarget == .venice ? "Venice" : "Surplus") wallet first."; return }
+                let fetchedPayTo = try? await (
+                    startTarget == .venice ? VeniceWalletKeychain.address() : SurplusWalletKeychain.address()
+                )
+                guard let payTo = fetchedPayTo, !payTo.isEmpty else {
+                    errorMsg = "Configure your \(startTarget == .venice ? "Venice" : "Surplus") wallet first."
+                    return
+                }
                 payToOpt = payTo
             } else { payToOpt = nil }
             let eph: AllocatedEphemeralRecipient = if let existing = ephemeral { existing } else { try await wallet.allocateEphemeralRecipient(purpose: startTarget.rawValue, destinationLabel: startTarget.title) }
@@ -1355,9 +1448,19 @@ struct ShieldedPPv2CloudWorkFunderView: View {
     private func runExecute(_ plan: PrivacyPoolsPreparedPlan) async {
         guard nowUnix < plan.expiresAtUnix else { errorMsg = "Quote expired — click Back to refresh."; return }
         let gen = prepareGen
-        busy = true; execStep = .proving; errorMsg = nil; defer { if prepareGen == gen { busy = false; execStep = nil } }
+        busy = true
+        execStep = .proving
+        errorMsg = nil
+        defer {
+            if prepareGen == gen {
+                busy = false
+                execStep = nil
+            }
+        }
         do {
-            let reply = try await wallet.executePrivacyPools(plan, explicitRagequitAck: false) { s in if prepareGen == gen { execStep = s } }
+            let reply = try await wallet.executePrivacyPools(plan, explicitRagequitAck: false) { s in
+                if prepareGen == gen { execStep = s }
+            }
             guard prepareGen == gen else { return }
             executed = reply; prepared = nil
             let st = reply.status.lowercased()

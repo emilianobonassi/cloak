@@ -394,7 +394,8 @@ final class ShieldedWallet {
     func close() {
         showing = false; startingTestChain = false; resetBusyFlags()
         idleSleepMonitor.cancelTimer()
-        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine()
+        ShieldedWalletClipboard.shared.clearNowIfOwned()
+        stopEngine()
         if !Launch.supervisor.runtimePacks.state(for: .privacyPoolsV2).isBusy { stopTor() }
         stopWatching()
         if case .locked = phase { resetSnapshots(); artifactProgress = nil; visit += 1; return }
@@ -741,7 +742,11 @@ final class ShieldedWallet {
         if showing, sessionGeneration == gen { privacyPoolsPoolSnapshot = stats }
     }
     func prewarmPrivacyPools() async {
-        await runPrivacyPoolsTask(.prewarm, clearProgress: true, onError: { await self.refreshPrivacyPoolsState(clearProblem: false) }) { gen in
+        await runPrivacyPoolsTask(
+            .prewarm,
+            clearProgress: true,
+            onError: { await self.refreshPrivacyPoolsState(clearProblem: false) }
+        ) { gen in
             try await engine().privacyPoolsPrewarm { if self.sessionGeneration == gen { self.ppProgress = $0 } }
         }
     }
@@ -1001,7 +1006,10 @@ final class ShieldedWallet {
     }
 
     func forget() {
-        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); stopTor(); problem = nil
+        ShieldedWalletClipboard.shared.clearNowIfOwned()
+        stopEngine()
+        stopTor()
+        problem = nil
         do { try ShieldedWalletVault.delete() } catch { show(error, at: .forget); return }
         Task { await phase3Ledger.reset() }
         do {
@@ -1011,7 +1019,11 @@ final class ShieldedWallet {
                     try FileManager.default.removeItem(at: f)
                 }
             }
-        } catch { reopen(); show(ShieldedWalletProblem.cleanup, at: .forget); return }
+        } catch {
+            reopen()
+            show(ShieldedWalletProblem.cleanup, at: .forget)
+            return
+        }
         reopen()
     }
 

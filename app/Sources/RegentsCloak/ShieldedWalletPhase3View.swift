@@ -126,7 +126,15 @@ struct ShieldedPrivateSwapView: View {
     @ViewBuilder private func content(nowUnix: Int64) -> some View {
         Form {
             if let networkHeader { networkHeader }
-            else if !chains.isEmpty { Section("Source shielded pool") { ShieldedChainPickerStrip(chains: chains.filter(\.hasNativeRailgunPool), selectedChainId: $sourceChainId).disabled(isSubmitting) } }
+            else if !chains.isEmpty {
+                Section("Source shielded pool") {
+                    ShieldedChainPickerStrip(
+                        chains: chains.filter(\.hasNativeRailgunPool),
+                        selectedChainId: $sourceChainId
+                    )
+                    .disabled(isSubmitting)
+                }
+            }
             else if let chainsError {
                 Section("Source shielded pool") {
                     ShieldedWalletProblemText(message: chainsError)

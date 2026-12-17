@@ -157,7 +157,12 @@ struct ShieldedWalletHardwareSheet: View {
                     TextField("Firmware version", text: $firmwareVersion, prompt: Text(vendor == "ledger" ? "e.g. 2.2.4" : "e.g. 2.8.0")).monospacedDigit().disabled(isDeriving)
                     if vendor == "ledger" { TextField("Ethereum App version", text: $appVersion, prompt: Text("e.g. 1.12.0")).monospacedDigit().disabled(isDeriving) }
                     if firmwareVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && matchedVerifiedDevice == nil {
-                        Text("Enter your device’s firmware version (or connect via USB and click Rescan) to verify against the minimum safe allowlist.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        let prompt = "Enter your device’s firmware version (or connect via USB and click Rescan) "
+                            + "to verify against the minimum safe allowlist."
+                        Text(prompt)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else if let reason = policyDecision.blockReason { ShieldedWalletProblemText(message: reason) }
                     else if matchedVerifiedDevice != nil { Label("Device version verified against Cloak minimum safe allowlist.", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
                     else { Label("Unverified (not queried from device) — manually entered version meets minimum allowlist. Confirm on your device screen.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }

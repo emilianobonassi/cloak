@@ -1279,7 +1279,7 @@ async fn handle_context_posture(State(s): State<DoorState>, h: HeaderMap) -> Res
 async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers: HeaderMap) -> Response {
     if let Err(e) = admit_request(&state, &headers, Side::Host) { return e.into_http_response(false); }
     let cfg = state.config();
-    let (profile, offline) = (cfg.security_profile(), cfg.offline_session_enforced);
+    let (profile, offline) = (cfg.effective_security_profile(), cfg.offline_session_enforced);
     let ledger_path = state.taskmarket_data_dir().join("wallet").join("shielded-grants.json");
     let (active_scopes, pending_proposals, ledger_corrupt) = cloak_core::ShieldedGrantLedger::read_only_counts(&ledger_path);
     let blockers: Vec<&'static str> = [
@@ -1298,7 +1298,11 @@ async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers
     context_api::json_ok(json!({
         "supported": true, "mode": "propose_only_host_touch_id",
         "rails": ["privacy-pools-v2-base-usdc", "privacy-pools-v2-eth"],
-        "railPosture": { "privacyPoolsV2": "live_tor_required", "railgunMainnet": "audit_locked_preview_only", "railgunSepolia": "testnet_live" },
+        "railPosture": {
+            "privacyPoolsV2": "live_tor_required",
+            "railgunMainnet": "audit_locked_preview_only",
+            "railgunSepolia": "testnet_live"
+        },
         "zeroSecretBoundary": true, "publicStreamForbidden": true,
         "readiness": {
             "canPropose": blockers.is_empty(), "securityProfile": format!("{profile:?}"),

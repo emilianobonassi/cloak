@@ -843,14 +843,19 @@ struct ShieldedActivityExportSheet: View {
 
     private func presentSavePanel() {
         guard !isWriting else { return }
-        saveError = nil; savedNotice = nil; isWriting = true
+        saveError = nil
+        savedNotice = nil
+        isWriting = true
         let panel = NSSavePanel(); panel.canCreateDirectories = true
         panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.plainText]
         panel.nameFieldStringValue = "cloak-shielded-activity-\(redactionMode == .redacted ? "redacted" : "full").\(format.fileExtension)"
         let snapshotEntries = entries, fmt = format, mode = redactionMode, cid = chainId
         let nowUnix = Int64(Date().timeIntervalSince1970)
         panel.begin { res in
-            guard res == .OK, let dest = panel.url else { isWriting = false; return }
+            guard res == .OK, let dest = panel.url else {
+                isWriting = false
+                return
+            }
             Task {
                 defer { isWriting = false }
                 do {

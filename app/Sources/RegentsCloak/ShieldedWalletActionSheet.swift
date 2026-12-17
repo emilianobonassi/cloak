@@ -3,7 +3,9 @@ import SwiftUI
 
 struct ShieldedWalletActionSheet: View {
     let wallet: ShieldedWallet; let opened: ShieldedWalletOpened; let kind: ShieldedWalletAction.Kind
-    var initialTokenSymbol: String? = nil; var initialAmount: String? = nil; var onConfigureNodes: (() -> Void)? = nil
+    var initialTokenSymbol: String? = nil
+    var initialAmount: String? = nil
+    var onConfigureNodes: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var tokenID: String?; @State private var amount = ""; @State private var recipient = ""
     @State private var broadcastMode: ShieldedWalletBroadcastMode = .selfEoa
@@ -100,22 +102,39 @@ struct ShieldedWalletActionSheet: View {
                             HStack(spacing: 8) {
                                 let emptyText = wallet.syncs > 0 ? "Syncing wallet balances…"
                                     : (wallet.snapshot == nil ? "Sync first to choose a token."
-                                        : (kind == .deposit ? "No public tokens on \(wallet.network.title) yet. Fund your staging 0x address and sync."
+                                        : (kind == .deposit
+                                            ? "No public tokens on \(wallet.network.title) yet. Fund your staging 0x address and sync."
                                             : "No spendable private balance on \(wallet.network.title) yet. Deposit funds first."))
                                 Text(emptyText).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 if wallet.syncs > 0 { ProgressView().controlSize(.small) }
-                                else { Button(wallet.snapshot == nil ? "Sync now" : "Refresh") { wallet.sync() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!wallet.online).fixedSize() }
+                                else {
+                                    Button(wallet.snapshot == nil ? "Sync now" : "Refresh") { wallet.sync() }
+                                        .buttonStyle(.cloakProminent)
+                                        .controlSize(.small)
+                                        .disabled(!wallet.online)
+                                        .fixedSize()
+                                }
                             }
                             if kind == .deposit, wallet.snapshot != nil, let staging = opened.publicAddress {
-                                LabeledContent("Staging 0x address") { ShieldedWalletAddress(address: staging, sensitive: false, copyLabel: "Copy staging address") }.font(.caption)
+                                LabeledContent("Staging 0x address") {
+                                    ShieldedWalletAddress(address: staging, sensitive: false, copyLabel: "Copy staging address")
+                                }.font(.caption)
                             }
                             if let p = wallet.problem, p.place == .sync { ShieldedWalletProblemText(message: p.message) }
                         }
-                    } else { Picker("Token", selection: $tokenID) { ForEach(tokens) { Text(name(of: $0, among: tokens)).tag(Optional($0.id)) } }.disabled(quotes > 0) }
+                    } else {
+                        Picker("Token", selection: $tokenID) {
+                            ForEach(tokens) { Text(name(of: $0, among: tokens)).tag(Optional($0.id)) }
+                        }.disabled(quotes > 0)
+                    }
                     LabeledContent("Amount") {
                         HStack(spacing: 8) {
-                            TextField("", text: $amount, prompt: Text("0")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).disabled(quotes > 0)
+                            TextField("", text: $amount, prompt: Text("0"))
+                                .labelsHidden()
+                                .monospacedDigit()
+                                .textFieldStyle(.roundedBorder)
+                                .disabled(quotes > 0)
                             Button("Max") { if let s = selected { amount = ShieldedAmount(units: s.balance, decimals: s.decimals, symbol: s.symbol).entry } }
                                 .controlSize(.small).disabled(selected == nil || quotes > 0).fixedSize()
                                 .tip(selected == nil ? "Sync wallet first to load token balance." : "Fill your full available balance.")
@@ -159,7 +178,10 @@ struct ShieldedWalletActionSheet: View {
                     Section {
                         ShieldedWalletProblemText(message: problem.message)
                         if problem.message.contains("check Activity") {
-                            Button("Sync now") { wallet.sync(); dismiss() }.controlSize(.small)
+                            Button("Sync now") {
+                                wallet.sync()
+                                dismiss()
+                            }.controlSize(.small)
                         }
                     }
                 }
@@ -169,9 +191,22 @@ struct ShieldedWalletActionSheet: View {
                 HStack {
                     if quotes > 0 { ProgressView().controlSize(.small) }
                     Spacer()
-                    Button("Cancel") { quoteSeq += 1; dismiss() }.keyboardShortcut(.cancelAction).disabled(allocatingFresh || resolvingEns).fixedSize()
+                    Button("Cancel") {
+                        quoteSeq += 1
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(allocatingFresh || resolvingEns)
+                    .fixedSize()
                     let needsAck = selected.map { adviceReport(for: $0).requiresExplicitAck } ?? false
-                    Button("Review") { requestQuote(for: selected) }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!wallet.online || wallet.isTransportOffline || quotes > 0 || allocatingFresh || resolvingEns || selected == nil || (needsAck && !privacyRiskAck)).fixedSize()
+                    Button("Review") { requestQuote(for: selected) }
+                        .buttonStyle(.cloakProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(
+                            !wallet.online || wallet.isTransportOffline || quotes > 0
+                                || allocatingFresh || resolvingEns || selected == nil || (needsAck && !privacyRiskAck)
+                        )
+                        .fixedSize()
                 }
             }.padding(20)
         }
@@ -199,12 +234,25 @@ struct ShieldedWalletActionSheet: View {
                     if wallet.configuredBroadcasterURL.isEmpty {
                         HStack(spacing: 6) {
                             Text("Not configured").foregroundStyle(.orange)
-                            if let onConfigureNodes { Button("Configure…") { dismiss(); onConfigureNodes() }.controlSize(.mini).fixedSize() }
+                            if let onConfigureNodes {
+                                Button("Configure…") {
+                                    dismiss()
+                                    onConfigureNodes()
+                                }.controlSize(.mini).fixedSize()
+                            }
                         }
-                    } else { Text(verbatim: wallet.configuredBroadcasterURL).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(wallet.configuredBroadcasterURL) }
+                    } else {
+                        Text(verbatim: wallet.configuredBroadcasterURL)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(wallet.configuredBroadcasterURL)
+                    }
                 }
                 if wallet.network == .sepolia, selected?.symbol.uppercased() == "USDC" {
-                    Label("Sepolia has no Chainlink USDC/USD feed, so USDC broadcaster fees are blocked automatically. Use WETH or Self-broadcast on Sepolia.", systemImage: "info.circle")
+                    let sepoliaNote = "Sepolia has no Chainlink USDC/USD feed, so USDC broadcaster fees "
+                        + "are blocked automatically. Use WETH or Self-broadcast on Sepolia."
+                    Label(sepoliaNote, systemImage: "info.circle")
                         .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 LabeledContent("Broadcaster fee (\(selected?.symbol ?? "token"))") {

@@ -2660,7 +2660,10 @@ impl Wallet {
         } else {
             Failure::reject_if(
                 !crate::real_rails::execution_allowed_on_chain(self.network.chain_id()),
-                "Mainnet RAILGUN sweep execution is locked pending external audit sign-off. Switch to Privacy Pools v2 on Base/Ethereum or use Sepolia.",
+                concat!(
+                    "Mainnet RAILGUN sweep execution is locked pending external audit sign-off. ",
+                    "Switch to Privacy Pools v2 on Base/Ethereum or use Sepolia."
+                ),
                 "railgun mainnet lock",
             )?;
             let (mut sponsored, gas_msg) = (false, "That ephemeral address holds ERC-20 tokens but needs ETH for gas to re-shield into 0zk. Cloak refuses to fund gas from your main wallet (that would link them).");

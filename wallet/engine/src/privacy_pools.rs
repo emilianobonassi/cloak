@@ -878,7 +878,10 @@ impl PrivacyPoolsBroker {
             if !std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty()) {
                 return Err(meta.fail(
                     &mut self.trace, &scope_tag, "blocked:pp broker proxy_required",
-                    Failure::rejected("Privacy Pools requires a Tor proxy (HTTPS_PROXY) before making network requests.", "pp broker proxy_required"),
+                    Failure::rejected(
+                        "Privacy Pools requires a Tor proxy (HTTPS_PROXY) before making network requests.",
+                        "pp broker proxy_required",
+                    ),
                 ));
             }
             if let Ok(bypass) = std::env::var("CLOAK_WALLET_NO_PROXY") {
@@ -919,7 +922,11 @@ impl PrivacyPoolsBroker {
         for attempt in 0..max_attempts {
             used_scope = if attempt == 0 { scope_tag.clone() } else { format!("{scope_tag}-r{attempt}") };
             let remaining = retry_deadline.saturating_duration_since(std::time::Instant::now());
-            let req_timeout = if attempt == 0 { self.policy.timeout } else { self.policy.timeout.min(remaining.max(Duration::from_secs(5))) };
+            let req_timeout = if attempt == 0 {
+                self.policy.timeout
+            } else {
+                self.policy.timeout.min(remaining.max(Duration::from_secs(5)))
+            };
             let client = http::build_client(&used_scope, req_timeout)?;
             let mut builder = client.request(method.clone(), url.clone());
             for (k, v) in &req.headers {
@@ -960,7 +967,10 @@ impl PrivacyPoolsBroker {
                 bytes.extend_from_slice(&chunk);
             }
 
-            if attempt + 1 < max_attempts && std::time::Instant::now() < retry_deadline && looks_like_edge_tor_block(status, &content_type, &bytes) {
+            if attempt + 1 < max_attempts
+                && std::time::Instant::now() < retry_deadline
+                && looks_like_edge_tor_block(status, &content_type, &bytes)
+            {
                 meta.push(&mut self.trace, &used_scope, format!("retry:tor_exit_block_{status}"));
                 continue;
             }

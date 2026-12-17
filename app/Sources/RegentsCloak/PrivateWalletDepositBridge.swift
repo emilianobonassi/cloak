@@ -203,7 +203,10 @@ struct SendToPrivateWalletSheet: View {
                             }()
                         guardRow("Private Funds vault", ok: settings.anonFundsTermsAccepted && privateDest != nil, detail: vaultDetail) {
                             if case .locked = shielded.phase {
-                                Button(shielded.unlocking ? "Unlocking…" : "Unlock…") { shielded.unlock() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(shielded.unlocking)
+                                Button(shielded.unlocking ? "Unlocking…" : "Unlock…") { shielded.unlock() }
+                                    .buttonStyle(.cloakProminent)
+                                    .controlSize(.small)
+                                    .disabled(shielded.unlocking)
                             } else {
                                 Button("Open Private Funds") { closeAndOpenPrivate(prefill: nil) }.controlSize(.small)
                             }
@@ -219,7 +222,32 @@ struct SendToPrivateWalletSheet: View {
                     if let dest = privateDest { LabeledContent("Staging 0x address (Step 1 · public)") { ShieldedWalletAddress(address: dest, sensitive: false, copyLabel: "Copy staging address") } }
                 }
                 Section("Source Wallet & Amount") {
-                    if !selectableSources.isEmpty { LabeledContent("From") { HStack(spacing: 8) { Picker("From", selection: $selectedSourceID) { ForEach(selectableSources) { w in Text(verbatim: "\(w.label) (\(w.balanceSummary))").tag(w.id) } }.pickerStyle(.menu).labelsHidden().disabled(isBusyAction); if fundedStore.isScanning { ProgressView().controlSize(.small) } else { Button { Task { await fundedStore.refresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).fixedSize().disabled(isBusyAction).help("Refresh balances over Tor").accessibilityLabel("Refresh balances over Tor") } } } }
+                    if !selectableSources.isEmpty {
+                        LabeledContent("From") {
+                            HStack(spacing: 8) {
+                                Picker("From", selection: $selectedSourceID) {
+                                    ForEach(selectableSources) { w in
+                                        Text(verbatim: "\(w.label) (\(w.balanceSummary))").tag(w.id)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .disabled(isBusyAction)
+                                if fundedStore.isScanning {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button { Task { await fundedStore.refresh() } } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .fixedSize()
+                                    .disabled(isBusyAction)
+                                    .help("Refresh balances over Tor")
+                                    .accessibilityLabel("Refresh balances over Tor")
+                                }
+                            }
+                        }
+                    }
                     if activeSource?.kind == .darkbloom { darkbloomGuideRow }
                     else if let src = activeSource {
                         if let addr = src.address { LabeledContent("Source address") { ShieldedWalletAddress(address: addr, sensitive: false) } }
@@ -233,7 +261,23 @@ struct SendToPrivateWalletSheet: View {
                             }
                         }
                         else { LabeledContent("Bridge route") { Text("Base USDC → Ethereum ETH (gasless EIP-3009 over Tor)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
-                        if needsGaslessFallback { Toggle(isOn: $useGaslessEthPPv2) { VStack(alignment: .leading, spacing: 2) { Text("Gasless Tor Permit ($0 Base ETH needed)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true); Text("\(src.label) has 0 Base ETH for L2 gas. Cross-wallet gas sponsoring is disabled to keep Work and Cloud addresses unlinkable — bridge gaslessly via EIP-3009 over Tor instead.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }.toggleStyle(.switch).disabled(isBusyAction) }
+                        if needsGaslessFallback {
+                            let gaslessCopy = "\(src.label) has 0 Base ETH for L2 gas. Cross-wallet gas sponsoring is "
+                                + "disabled to keep Work and Cloud addresses unlinkable — bridge gaslessly via EIP-3009 over Tor instead."
+                            Toggle(isOn: $useGaslessEthPPv2) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Gasless Tor Permit ($0 Base ETH needed)")
+                                        .font(.callout.weight(.medium))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(gaslessCopy)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .disabled(isBusyAction)
+                        }
                         let hasSelectedBalance = (rail == .privacyPoolsV2 && asset == "ETH") ? src.hasNonZeroNativeWei : (src.stableMicroUsd > 0)
                         let amountField = TextField("Amount", text: $amountText, prompt: Text(asset == "ETH" && rail == .privacyPoolsV2 ? "0.05" : "10.00")).labelsHidden().textFieldStyle(.roundedBorder).monospacedDigit().disabled(busy)
                         let presetButtons = HStack(spacing: 6) {
@@ -522,7 +566,8 @@ struct FundedWorkCloudWalletsSection: View {
     var body: some View {
         Section {
             if store.fundedSources.isEmpty {
-                let torPaused = !offlineOrLocalOnly && (!settings.tokenTor || Launch.supervisor.phase != .running || Launch.supervisor.torSocket == nil)
+                let torPaused = !offlineOrLocalOnly
+                    && (!settings.tokenTor || Launch.supervisor.phase != .running || Launch.supervisor.torSocket == nil)
                 HStack(spacing: 8) {
                     Text(offlineOrLocalOnly
                         ? pausedStatusText
@@ -536,7 +581,12 @@ struct FundedWorkCloudWalletsSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     if torPaused {
-                        Button("Start Tor") { settings.tokenTor = true; _ = Launch.supervisor.send(.start) }.controlSize(.small).fixedSize()
+                        Button("Start Tor") {
+                            settings.tokenTor = true
+                            _ = Launch.supervisor.send(.start)
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
                     } else if !offlineOrLocalOnly && store.isScanning { ProgressView().controlSize(.small) }
                     else if !offlineOrLocalOnly { Button("Refresh") { Task { await store.refresh() } }.controlSize(.small) }
                 }

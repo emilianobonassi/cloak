@@ -718,7 +718,13 @@ impl ShieldedWalletManager {
             async move {
                 if wallet.lock_reason().is_some() || !wallet.vault.exists().unwrap_or(false) { return; }
                 if jumped { wallet.lock_session(Some(&app), "Locked when this device went to sleep").await; }
-                else if wallet.active_child_pid.load(Ordering::Relaxed) != 0 && now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600 { wallet.lock_session(Some(&app), "Locked after 60 minutes of inactivity").await; }
+                else if wallet.active_child_pid.load(Ordering::Relaxed) != 0
+                    && now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600
+                {
+                    wallet
+                        .lock_session(Some(&app), "Locked after 60 minutes of inactivity")
+                        .await;
+                }
             }
         });
     }
@@ -1242,7 +1248,11 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             let (engine_op, with_prog, params) = match op.as_str() {
                 "prewarmArtifacts" => ("prewarm", true, json!({})),
                 "privacyPoolsPrewarm" => ("privacyPoolsPrewarm", true, p.get("circuits").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()).map_or_else(|| json!({}), |c| json!({ "circuits": c }))),
-                "privacyPoolsSync" => ("privacyPoolsSync", false, p.get("rescanNotes").and_then(Value::as_bool).filter(|&b| b).map_or_else(|| json!({}), |_| json!({ "rescanNotes": true }))),
+                "privacyPoolsSync" => {
+                    let rescan = p.get("rescanNotes").and_then(Value::as_bool) == Some(true);
+                    let args = if rescan { json!({ "rescanNotes": true }) } else { json!({}) };
+                    ("privacyPoolsSync", false, args)
+                }
                 "privacyPoolsPrepare" => ("privacyPoolsPrepare", false, p),
                 "privacyPoolsExecute" => { let mut m = match p { Value::Object(m) => m, _ => serde_json::Map::new() }; m.insert("ownerAuthenticated".into(), Value::Bool(true)); ("privacyPoolsExecute", true, Value::Object(m)) }
                 "allocateEphemeralRecipient" => ("allocateEphemeralRecipient", false, p),

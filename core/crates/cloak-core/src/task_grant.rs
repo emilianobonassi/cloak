@@ -228,13 +228,26 @@ impl ShieldedGrantLedger {
     pub fn read_only_counts(path: &std::path::Path) -> (usize, usize, bool) {
         let (d, corrupt) = Self::read_only_store(path);
         let now = Utc::now();
-        let active = d.scopes.iter().filter(|s| s.revoked_at.is_none() && s.expires_at.is_none_or(|e| now < e) && s.remaining_budget_atomic > 0).count();
+        let active = d
+            .scopes
+            .iter()
+            .filter(|s| {
+                s.revoked_at.is_none()
+                    && s.expires_at.is_none_or(|e| now < e)
+                    && s.remaining_budget_atomic > 0
+            })
+            .count();
         let pending = d.reservations.iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).count();
         (active, pending, corrupt)
     }
     /// Side-effect-free pending owner-approval rows for Personal Agent Home Proposals Inbox.
     pub fn read_only_pending_proposals(path: &std::path::Path) -> Vec<ShieldedReservation> {
-        Self::read_only_store(path).0.reservations.into_iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).collect()
+        Self::read_only_store(path)
+            .0
+            .reservations
+            .into_iter()
+            .filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval)
+            .collect()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn propose_or_reserve(&mut self, grant_id: Uuid, caller_label: &str, req: &ShieldedSpendRequest, plan_sha256: String, guard_input: Option<&crate::privacy_guardrails::GuardrailInput>, allow_high_risk_ack: bool, now: DateTime<Utc>) -> Result<ShieldedReservationReceipt, GrantDecision> {

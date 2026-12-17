@@ -185,7 +185,8 @@ public struct PrivacyPoolsLiveState: ShieldedRPCModel, Equatable, Sendable {
         lastVerifiedAspRoot: String, verifierCodehashVerified: Bool, relayerProcessorVerified: Bool, perTxTorIsolated: Bool,
         routes: [PrivacyPoolsAssetRoute], notes: [PrivacyPoolsNoteView], inFlightOps: [PrivacyPoolsRecoveryRowView],
         spendableByAsset: [String: String], pendingByAsset: [String: String],
-        aspLeafCount: UInt64? = nil, keystoreRegistered: Bool? = nil, viewingPublicKey: String? = nil, poolStats: PoolAnonymitySnapshot? = nil,
+        aspLeafCount: UInt64? = nil, keystoreRegistered: Bool? = nil,
+        viewingPublicKey: String? = nil, poolStats: PoolAnonymitySnapshot? = nil,
         treesLoadedInMemory: Bool? = nil, maxSpendableNoteByAsset: [String: String]? = nil, nextAction: String? = nil
     ) {
         self.supportedOnChain = supportedOnChain; self.chainId = chainId; self.chainName = chainName
@@ -197,7 +198,8 @@ public struct PrivacyPoolsLiveState: ShieldedRPCModel, Equatable, Sendable {
         self.spendableByAsset = spendableByAsset; self.pendingByAsset = pendingByAsset
         self.aspLeafCount = aspLeafCount; self.keystoreRegistered = keystoreRegistered
         self.viewingPublicKey = viewingPublicKey; self.poolStats = poolStats
-        self.treesLoadedInMemory = treesLoadedInMemory; self.maxSpendableNoteByAsset = maxSpendableNoteByAsset
+        self.treesLoadedInMemory = treesLoadedInMemory
+        self.maxSpendableNoteByAsset = maxSpendableNoteByAsset
         self.nextAction = nextAction
     }
 }
