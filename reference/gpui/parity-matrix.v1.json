@@ -224,8 +224,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -268,8 +268,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -298,8 +298,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -336,8 +336,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -388,8 +395,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -432,8 +439,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -476,8 +483,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -520,8 +527,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -564,8 +571,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -608,8 +615,8 @@
               "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
             ],
             "kind": "contract-test",
-            "commit": "8d13fbc4bb80904c8d5c266fd54a59234b70b0ff",
-            "timestamp": "2026-12-17T12:43:25Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -5547,8 +5554,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -5780,8 +5794,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -8968,8 +8989,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9123,8 +9151,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9440,8 +9475,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9463,8 +9505,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9735,8 +9784,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9818,8 +9874,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9901,8 +9964,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -9924,8 +9994,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10210,8 +10287,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10263,8 +10347,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10286,8 +10377,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10392,8 +10490,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10415,8 +10520,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10588,8 +10700,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -10611,8 +10730,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -11017,8 +11143,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -11453,8 +11586,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -11626,8 +11766,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -17297,8 +17444,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -17954,8 +18108,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -24517,8 +24678,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24561,8 +24722,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24605,8 +24766,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24649,8 +24810,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24693,8 +24854,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24737,8 +24898,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24781,8 +24942,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24825,8 +24986,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24869,8 +25030,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24913,8 +25074,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -24957,8 +25118,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25001,8 +25162,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25045,8 +25206,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25089,8 +25250,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25133,8 +25294,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25171,8 +25332,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25200,8 +25368,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25244,8 +25412,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -25288,8 +25456,8 @@
               "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
             ],
             "kind": "contract-test",
-            "commit": "87ec9739b2d011ac92d58842926a465f7872cb7f",
-            "timestamp": "2026-12-17T11:53:39Z"
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
           }
         },
         "windows": {
@@ -27926,8 +28094,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -28150,8 +28325,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -28684,8 +28866,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -28707,8 +28896,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -30173,8 +30369,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -30242,8 +30445,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -30684,8 +30894,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -31590,8 +31807,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -33848,8 +34072,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -35064,8 +35295,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -35087,8 +35325,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -35198,8 +35443,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -36760,8 +37012,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -36813,8 +37072,15 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wave6b_loopback_http_parity_contracts"
+            ],
+            "kind": "contract-test",
+            "commit": "b779cff70868ce707f35b6e509fd10fde31da0f5",
+            "timestamp": "2026-12-17T13:01:29Z"
+          }
         },
         "windows": {
           "status": "unverified",
