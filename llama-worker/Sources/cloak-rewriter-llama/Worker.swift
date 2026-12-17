@@ -43,9 +43,10 @@ final class Worker: Sendable {
     }
 
     private func finishReply(_ r: Engine.Rewrite, label: String, failMessage: String, includeReasoning: Bool) -> (UInt16, Data) {
+        let hasToolCalls = includeReasoning && !r.toolCalls.isEmpty
         let finishReason: String
         switch r.finish {
-        case .stop: finishReason = "stop"
+        case .stop: finishReason = hasToolCalls ? "tool_calls" : "stop"
         case .length: finishReason = "length"
         case .tooLong:
             guard includeReasoning else { preconditionFailure("only a Local Llama answer has a cap") }
@@ -59,8 +60,15 @@ final class Worker: Sendable {
             return (500, Reply.error(failMessage))
         }
         log.info("\(label, privacy: .public) \(finishReason, privacy: .public): \(r.promptTokens) prompt tokens in \(r.promptSeconds, format: .fixed(precision: 2)) s, \(r.generatedTokens) generated in \(r.generateSeconds, format: .fixed(precision: 2)) s; context \(r.contextTokens) tokens, Metal allocated \(r.metalAllocatedBytes) bytes")
-        return (200, Reply.completion(model: pin.name, text: r.text, reasoning: includeReasoning ? r.reasoning : nil,
-                                      promptTokens: r.promptTokens, completionTokens: r.generatedTokens, finishReason: finishReason))
+        return (200, Reply.completion(
+            model: pin.name,
+            text: r.text,
+            reasoning: includeReasoning ? r.reasoning : nil,
+            toolCalls: hasToolCalls ? r.toolCalls : nil,
+            promptTokens: r.promptTokens,
+            completionTokens: r.generatedTokens,
+            finishReason: finishReason
+        ))
     }
 
     private func respond(to body: Data) async -> (UInt16, Data) {

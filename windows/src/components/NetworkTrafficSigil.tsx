@@ -59,14 +59,47 @@ export function NetworkTrafficSigil({ telemetry: propTelemetry, torRunning, torS
 
   return (
     <div ref={wrapRef} className="relative">
-      <button ref={btnRef} type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open} aria-haspopup="dialog" aria-label={`Live network watcher: ${pres.label}, upload ${fmtRate(snap.uploadBps)}, download ${fmtRate(snap.downloadBps)}`} title={snap.anomalyMessage ?? `Live OS network watcher · ${pres.label} · ↑ ${fmtRate(snap.uploadBps)} · ↓ ${fmtRate(snap.downloadBps)}`} className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-[3px] text-[11px] cursor-pointer ${anomaly ? "border-err-border bg-err-bg text-err hover:brightness-95" : "border-hairline bg-card/90 text-ink hover:bg-hover hover:border-strong"}`}>
-        <span className="inline-flex items-center gap-1 font-semibold"><Icon aria-hidden="true" className={`h-3 w-3 ${TONE_COLOR[pres.tone]}`} /><span>{pres.label}</span></span>
-        <svg width="38" height="16" viewBox="0 0 38 16" aria-hidden="true" className="shrink-0 overflow-visible">
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={
+          `Live network watcher: ${pres.label}, `
+          + `upload ${fmtRate(snap.uploadBps)}, download ${fmtRate(snap.downloadBps)}`
+        }
+        title={
+          snap.anomalyMessage
+          ?? `Live OS network watcher · ${pres.label} · ↑ ${fmtRate(snap.uploadBps)} · ↓ ${fmtRate(snap.downloadBps)}`
+        }
+        className={
+          "inline-flex max-w-full items-center gap-1.5 sm:gap-2 rounded-full border "
+          + "px-2 sm:px-2.5 py-[3px] text-[11px] cursor-pointer "
+          + (anomaly
+            ? "border-err-border bg-err-bg text-err hover:brightness-95"
+            : "border-hairline bg-card/90 text-ink hover:bg-hover hover:border-strong")
+        }
+      >
+        <span className="inline-flex items-center gap-1 font-semibold whitespace-nowrap">
+          <Icon aria-hidden="true" className={`h-3 w-3 shrink-0 ${TONE_COLOR[pres.tone]}`} />
+          <span>{pres.label}</span>
+        </span>
+        <svg width="38" height="16" viewBox="0 0 38 16" aria-hidden="true" className="hidden sm:block shrink-0 overflow-visible">
           <line x1="0" y1="8" x2="38" y2="8" stroke="currentColor" strokeOpacity="0.18" strokeWidth="0.7" />
           {reduceMotion ? snap.txHistory.map((tx, i) => { const x = i * (38 / Math.max(1, snap.txHistory.length)), up = normBar(tx), dn = normBar(snap.rxHistory[i] ?? 0); return <g key={i}>{up > 0.3 && <rect x={x} y={8 - up} width="1.6" height={up} fill={txColor} fillOpacity="0.85" />}{dn > 0.3 && <rect x={x} y={8} width="1.6" height={dn} fill={rxColor} fillOpacity="0.85" />}</g>; })
             : waves.map(({ wave, color }, idx) => <g key={idx}><path d={wave.area} fill={color} fillOpacity="0.22" /><path d={wave.line} fill="none" stroke={color} strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" /></g>)}
         </svg>
-        <span className="font-mono-cloak text-[10px] tabular-nums">{hasFlow ? <span className="inline-flex items-center gap-1"><span style={{ color: txColor }}>↑{formatCompactRate(snap.uploadBps)}</span><span style={{ color: rxColor }}>↓{formatCompactRate(snap.downloadBps)}</span></span> : <span className="text-muted">0 B/s</span>}</span>
+        <span className="hidden min-[460px]:inline font-mono-cloak text-[10px] tabular-nums">
+          {hasFlow ? (
+            <span className="inline-flex items-center gap-1">
+              <span style={{ color: txColor }}>↑{formatCompactRate(snap.uploadBps)}</span>
+              <span style={{ color: rxColor }}>↓{formatCompactRate(snap.downloadBps)}</span>
+            </span>
+          ) : (
+            <span className="text-muted">0 B/s</span>
+          )}
+        </span>
       </button>
 
       {open && (

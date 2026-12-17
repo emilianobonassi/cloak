@@ -407,19 +407,71 @@ impl AgentAutoWirer { const MANAGED_START: &'static str = "# >>> cloak-managed >
             "prime-agent" => { let target = home.join(".prime/agent/mcp.json");
                 merge_named_entry(&target, "mcpServers", srv, http_entry, &backups.join("prime-agent-mcp.json"))?;
                 Ok(make(&target, format!("Added `{srv}` Streamable HTTP MCP server to ~/.prime/agent/mcp.json (0600)."))) }
-            "zed" => { let target = home.join(".config/zed/settings.json");
-                merge_named_entry(&target, "context_servers", srv, json!({"command": {"path": "cloak", "args": ["mcp-bridge", "--app", "zed", "--url", context_mcp_url]}}), &backups.join("zed-mcp.json"))?;
-                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to ~/.config/zed/settings.json."))) }
-            "goose" => { let target = goose_config_path(home, TargetShell::current()); let block = format!(
-                    "{}\nextensions:\n  cloak-context:\n    name: Regents Cloak\n    type: stdio\n    cmd: cloak\n    args: [\"mcp-bridge\", \"--app\", \"goose\", \"--url\", \"{context_mcp_url}\"]\n    enabled: true\n{}",
-                    Self::MCP_MANAGED_START, Self::MCP_MANAGED_END);
-                merge_managed_block_with_markers(&target, Self::MCP_MANAGED_START, Self::MCP_MANAGED_END, &block, &backups.join("goose-mcp.json"))?;
-                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to {}.", target.display()))) }
-            "continue" => { let target = home.join(".continue/config.yaml"); let block = format!(
-                    "{}\nmcpServers:\n  - name: {srv}\n    command: cloak\n    args: [\"mcp-bridge\", \"--app\", \"continue\", \"--url\", \"{context_mcp_url}\"]\n{}",
-                    Self::MCP_MANAGED_START, Self::MCP_MANAGED_END);
-                merge_managed_block_with_markers(&target, Self::MCP_MANAGED_START, Self::MCP_MANAGED_END, &block, &backups.join("continue-mcp.json"))?;
-                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to ~/.continue/config.yaml."))) }
+            "zed" => {
+                let target = home.join(".config/zed/settings.json");
+                let cloak_cmd = cloak_bridge_executable();
+                merge_named_entry(
+                    &target,
+                    "context_servers",
+                    srv,
+                    json!({
+                        "command": {
+                            "path": cloak_cmd,
+                            "args": ["mcp-bridge", "--app", "zed", "--url", context_mcp_url]
+                        }
+                    }),
+                    &backups.join("zed-mcp.json"),
+                )?;
+                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to ~/.config/zed/settings.json.")))
+            }
+            "goose" => {
+                let target = goose_config_path(home, TargetShell::current());
+                let cloak_cmd = yaml_escape_dq(&cloak_bridge_executable());
+                let escaped_url = yaml_escape_dq(context_mcp_url);
+                let indented_block = [
+                    format!("  {}", Self::MCP_MANAGED_START),
+                    format!("  {srv}:"),
+                    "    name: Regents Cloak".to_string(),
+                    "    type: stdio".to_string(),
+                    format!("    cmd: \"{cloak_cmd}\""),
+                    format!("    args: [\"mcp-bridge\", \"--app\", \"goose\", \"--url\", \"{escaped_url}\"]"),
+                    "    enabled: true".to_string(),
+                    format!("  {}", Self::MCP_MANAGED_END),
+                ]
+                .join("\n");
+                upsert_yaml_mcp_mapping(
+                    &target,
+                    "extensions",
+                    srv,
+                    Self::MCP_MANAGED_START,
+                    Self::MCP_MANAGED_END,
+                    &indented_block,
+                    &backups.join("goose-mcp.json"),
+                )?;
+                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to {}.", target.display())))
+            }
+            "continue" => {
+                let target = home.join(".continue/config.yaml");
+                let cloak_cmd = yaml_escape_dq(&cloak_bridge_executable());
+                let escaped_url = yaml_escape_dq(context_mcp_url);
+                let indented_block = [
+                    format!("  {}", Self::MCP_MANAGED_START),
+                    format!("  - name: {srv}"),
+                    format!("    command: \"{cloak_cmd}\""),
+                    format!("    args: [\"mcp-bridge\", \"--app\", \"continue\", \"--url\", \"{escaped_url}\"]"),
+                    format!("  {}", Self::MCP_MANAGED_END),
+                ]
+                .join("\n");
+                upsert_yaml_mcp_sequence(
+                    &target,
+                    "mcpServers",
+                    Self::MCP_MANAGED_START,
+                    Self::MCP_MANAGED_END,
+                    &indented_block,
+                    &backups.join("continue-mcp.json"),
+                )?;
+                Ok(make(&target, format!("Added `{srv}` stdio MCP bridge (`cloak mcp-bridge`) to ~/.continue/config.yaml.")))
+            }
             _ => { let dir = home.join(".cloak/agents");
                 storage::make_owner_only_dir(&dir)?; let target = dir.join(format!("{tool_id}-mcp.json")); let mut root = Map::new();
                 root.insert("mcpServers".into(), json!({ srv: http_entry }));
@@ -436,8 +488,21 @@ impl AgentAutoWirer { const MANAGED_START: &'static str = "# >>> cloak-managed >
             "pi" => restore_provider_entry(&home.join(".pi/agent/mcp.json"), "mcpServers", srv, &backups.join("pi-mcp.json")),
             "prime-agent" => restore_provider_entry(&home.join(".prime/agent/mcp.json"), "mcpServers", srv, &backups.join("prime-agent-mcp.json")),
             "zed" => restore_provider_entry(&home.join(".config/zed/settings.json"), "context_servers", srv, &backups.join("zed-mcp.json")),
-            "goose" => remove_managed_block_with_markers(&goose_config_path(home, TargetShell::current()), Self::MCP_MANAGED_START, Self::MCP_MANAGED_END, &backups.join("goose-mcp.json")),
-            "continue" => remove_managed_block_with_markers(&home.join(".continue/config.yaml"), Self::MCP_MANAGED_START, Self::MCP_MANAGED_END, &backups.join("continue-mcp.json")),
+            "goose" => remove_yaml_mcp_mapping(
+                &goose_config_path(home, TargetShell::current()),
+                "extensions",
+                srv,
+                Self::MCP_MANAGED_START,
+                Self::MCP_MANAGED_END,
+                &backups.join("goose-mcp.json"),
+            ),
+            "continue" => remove_yaml_mcp_sequence(
+                &home.join(".continue/config.yaml"),
+                "mcpServers",
+                Self::MCP_MANAGED_START,
+                Self::MCP_MANAGED_END,
+                &backups.join("continue-mcp.json"),
+            ),
             _ => { let target = home.join(format!(".cloak/agents/{tool_id}-mcp.json"));
                 if !target.exists() { return Ok(false); } fs::remove_file(&target)?; Ok(true) } } }
     pub fn fish_conf_path(home: &Path) -> PathBuf { home.join(".config/fish/conf.d/regents-cloak.fish") }
@@ -559,6 +624,268 @@ fn remove_managed_block_with_markers(target: &Path, start: &str, end: &str, back
     let cleaned = strip_marked_block(&existing, start, end, "\n").trim().to_string(); if cleaned.is_empty() && backup.as_ref().is_some_and(|b| !b.existed) {
         let _ = fs::remove_file(target); } else { let content = if cleaned.is_empty() { String::new() } else { format!("{cleaned}\n") };
         storage::write_owner_only_atomically(target, content.as_bytes())?; } Ok(true) }
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct YamlMcpBackup {
+    config_existed: bool,
+    created_section: bool,
+    previous_entry: Option<String>,
+}
+
+fn cloak_bridge_executable() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = Path::new("/Applications/Cloak.app/Contents/MacOS/cloak");
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
+    }
+    "cloak".to_string()
+}
+
+fn yaml_escape_dq(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn strip_yaml_marker_lines(text: &str, start_marker: &str, end_marker: &str) -> String {
+    let mut out = Vec::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == start_marker {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if trimmed == end_marker {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+fn find_yaml_top_section(lines: &[&str], key: &str) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| {
+        !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.starts_with('#')
+            && line.strip_prefix(key).is_some_and(|rest| rest.starts_with(':'))
+    })?;
+    let mut end = start + 1;
+    while end < lines.len() {
+        let line = lines[end];
+        if !line.is_empty()
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.starts_with('#')
+            && !line.starts_with('-')
+            && line.contains(':')
+        {
+            break;
+        }
+        end += 1;
+    }
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
+fn load_yaml_mcp_backup(backup_file: &Path) -> Option<YamlMcpBackup> {
+    fs::read(backup_file).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn upsert_yaml_mcp_mapping(
+    target: &Path,
+    top_key: &str,
+    entry_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    indented_block: &str,
+    backup_file: &Path,
+) -> Result<(), AgentError> {
+    let existing = fs::read_to_string(target).unwrap_or_default();
+    let (updated, created_section, displaced) = crate::hermes::upsert_yaml_mapping_child(
+        &existing,
+        top_key,
+        &[entry_key],
+        start_marker,
+        end_marker,
+        indented_block,
+    );
+    if !backup_file.exists() {
+        let backup = YamlMcpBackup {
+            config_existed: target.exists(),
+            created_section,
+            previous_entry: displaced.get(entry_key).cloned(),
+        };
+        storage::write_owner_only_atomically(backup_file, &serde_json::to_vec(&backup)?)?;
+    }
+    storage::write_owner_only_atomically(target, updated.as_bytes())?;
+    Ok(())
+}
+
+fn remove_yaml_mcp_mapping(
+    target: &Path,
+    top_key: &str,
+    entry_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    backup_file: &Path,
+) -> Result<bool, AgentError> {
+    if !target.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(target)?;
+    if !existing.contains(start_marker) {
+        return Ok(false);
+    }
+    let backup = load_yaml_mcp_backup(backup_file).unwrap_or_else(|| {
+        let legacy: Option<TextBackup> = fs::read(backup_file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        YamlMcpBackup {
+            config_existed: legacy.is_none_or(|b| b.existed),
+            created_section: false,
+            previous_entry: None,
+        }
+    });
+    let mut restore = BTreeMap::new();
+    if let Some(prev) = backup.previous_entry {
+        restore.insert(entry_key.to_string(), prev);
+    }
+    let cleaned = crate::hermes::remove_yaml_mapping_child(
+        &existing,
+        top_key,
+        start_marker,
+        end_marker,
+        &restore,
+        backup.created_section,
+    );
+    if cleaned.trim().is_empty() && !backup.config_existed {
+        let _ = fs::remove_file(target);
+    } else {
+        storage::write_owner_only_atomically(target, cleaned.as_bytes())?;
+    }
+    Ok(true)
+}
+
+fn detect_yaml_sequence_indent<'a>(section_lines: &[&'a str]) -> &'a str {
+    for line in section_lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let ws_len = line.len() - trimmed.len();
+            return &line[..ws_len];
+        }
+    }
+    "  "
+}
+
+fn reindent_yaml_sequence_block(indented_block: &str, item_indent: &str) -> Vec<String> {
+    indented_block
+        .lines()
+        .map(|line| {
+            let base = line.strip_prefix("  ").unwrap_or(line);
+            format!("{item_indent}{base}")
+        })
+        .collect()
+}
+
+fn upsert_yaml_mcp_sequence(
+    target: &Path,
+    top_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    indented_block: &str,
+    backup_file: &Path,
+) -> Result<(), AgentError> {
+    let existing = fs::read_to_string(target).unwrap_or_default();
+    let stripped = strip_yaml_marker_lines(&existing, start_marker, end_marker);
+    let mut lines: Vec<String> = stripped.lines().map(ToString::to_string).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (updated, created_section) =
+        if let Some((start, end)) = find_yaml_top_section(&refs, top_key) {
+            let item_indent = detect_yaml_sequence_indent(&refs[(start + 1)..end]);
+            let block_lines = reindent_yaml_sequence_block(indented_block, item_indent);
+            let trimmed = lines[start].trim();
+            if trimmed == format!("{top_key}: []")
+                || trimmed == format!("{top_key}: null")
+                || trimmed == format!("{top_key}: ~")
+            {
+                lines[start] = format!("{top_key}:");
+            }
+            lines.splice((start + 1)..(start + 1), block_lines);
+            let mut out = lines.join("\n").trim_end_matches('\n').to_string();
+            out.push('\n');
+            (out, false)
+        } else {
+            let mut out = stripped.trim_end_matches('\n').to_string();
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("{top_key}:\n{indented_block}\n"));
+            (out, true)
+        };
+    if !backup_file.exists() {
+        let backup = YamlMcpBackup {
+            config_existed: target.exists(),
+            created_section,
+            previous_entry: None,
+        };
+        storage::write_owner_only_atomically(backup_file, &serde_json::to_vec(&backup)?)?;
+    }
+    storage::write_owner_only_atomically(target, updated.as_bytes())?;
+    Ok(())
+}
+
+fn remove_yaml_mcp_sequence(
+    target: &Path,
+    top_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    backup_file: &Path,
+) -> Result<bool, AgentError> {
+    if !target.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(target)?;
+    if !existing.contains(start_marker) {
+        return Ok(false);
+    }
+    let backup = load_yaml_mcp_backup(backup_file).unwrap_or_else(|| {
+        let legacy: Option<TextBackup> = fs::read(backup_file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        YamlMcpBackup {
+            config_existed: legacy.is_none_or(|b| b.existed),
+            created_section: false,
+            previous_entry: None,
+        }
+    });
+    let stripped = strip_yaml_marker_lines(&existing, start_marker, end_marker);
+    let mut lines: Vec<String> = stripped.lines().map(ToString::to_string).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if backup.created_section
+        && let Some((start, end)) = find_yaml_top_section(&refs, top_key)
+    {
+        let has_remaining = lines[(start + 1)..end]
+            .iter()
+            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+        if !has_remaining {
+            lines.drain(start..end);
+        }
+    }
+    let trimmed = lines.join("\n").trim_matches('\n').to_string();
+    let cleaned = if trimmed.is_empty() { String::new() } else { format!("{trimmed}\n") };
+    if cleaned.trim().is_empty() && !backup.config_existed {
+        let _ = fs::remove_file(target);
+    } else {
+        storage::write_owner_only_atomically(target, cleaned.as_bytes())?;
+    }
+    Ok(true)
+}
 #[cfg(test)]
 mod tests { use super::*;
     fn mk_tool(id: &str, name: &str, path: &str) -> DetectedCodingTool { DetectedCodingTool { id: id.into(), name: name.into(), path: path.into(), wired: false, wsl: false } }
@@ -703,4 +1030,39 @@ mod tests { use super::*;
         assert_eq!((unsafe_prof.context_window, unsafe_prof.max_tokens, unsafe_prof.compat.supports_store, unsafe_prof.compat.send_session_affinity_headers, unsafe_prof.compat.max_tokens_field.as_str()), (4_096, 2_048, false, false, "max_tokens"));
         assert!(AgentAutoWirer::unwire("prime-agent", home, None).unwrap());
         assert_eq!(read_json_object(&target).unwrap()["providers"]["custom"]["apiKey"], "keep");
-        assert!(!AgentAutoWirer::sync_prime_agent_profile(openai, &near_prof, home, None).unwrap()); } }
+        assert!(!AgentAutoWirer::sync_prime_agent_profile(openai, &near_prof, home, None).unwrap()); }
+
+    #[test]
+    fn continue_yaml_mcp_sequence_matches_zero_indented_existing_entries() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let cfg_path = home.join(".continue/config.yaml");
+        let original = "name: My Assistant\nmcpServers:\n- name: existing\n  command: /usr/bin/foo\nmodels:\n  - name: local\n";
+        storage::write_owner_only_atomically(&cfg_path, original.as_bytes()).unwrap();
+
+        let mcp_url = "http://127.0.0.1:8742/v1/context/mcp";
+        let api_key = format!("cloak-{}", "e".repeat(64));
+        AgentAutoWirer::wire_context_mcp("continue", "Continue", mcp_url, &api_key, home, None)
+            .unwrap();
+        let wired = fs::read_to_string(&cfg_path).unwrap();
+        let expected_prefix = format!(
+            "mcpServers:\n{}\n- name: {}\n  command:",
+            AgentAutoWirer::MCP_MANAGED_START,
+            AgentAutoWirer::CONTEXT_MCP_SERVER_NAME,
+        );
+        assert!(
+            wired.contains(&expected_prefix),
+            "expected 0-indented sequence entry to match sibling '- name: existing', got:\n{wired}"
+        );
+        assert!(wired.contains("\n- name: existing\n  command: /usr/bin/foo\n"));
+
+        // Re-wiring stays idempotent with matching 0-space indent.
+        AgentAutoWirer::wire_context_mcp("continue", "Continue", mcp_url, &api_key, home, None)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), wired);
+
+        // Unwiring restores the original file cleanly.
+        assert!(AgentAutoWirer::unwire_context_mcp("continue", home, None).unwrap());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original);
+    }
+}

@@ -285,7 +285,16 @@ impl MCPFirewallEngine {
                     return self.drop_audit("request", "unparseable", "blocked_secret", kinds, digest, started);
                 }
             }
-            return MCPFirewallDecision::Forward { payload: line.to_vec(), audit: None };
+            // Fail closed: MCP stdio transport requires strict JSON-RPC 2.0 frames.
+            // Forwarding unparseable lines (e.g. UTF-8 BOM or JSON5) would bypass tool policy & semantic checks.
+            return self.drop_audit(
+                "request",
+                "unparseable",
+                "blocked_invalid",
+                Vec::new(),
+                digest,
+                started,
+            );
         };
 
         let is_batch = root_val.is_array();

@@ -3,6 +3,23 @@
     <channel>
         <title>Cloak</title>
         <item>
+            <title>0.11.5</title>
+            <pubDate>Wed, 16 Dec 2026 05:55:49 -0500</pubDate>
+            <link>https://regents.sh/cloak</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/regents-ai/cloak/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>1517</sparkle:version>
+            <sparkle:shortVersionString>0.11.5</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.5 for Mac
+
+- Launches Cloak Agent v1 with native llama-worker structured tool calling (10/10 local models) & live PolicyEpoch sync.
+- Upgrades Taskmarket 10x Workbench with Action-Graph readiness, native virtualized scrolling, and state-machine fixes.
+- Hardens Privacy Shield, mcp-proxy/bridge, and coding agent wirers with strict remote policy and Hermes routing checks.
+]]></description>
+            <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.5-1517/Regents-Cloak-0.11.5-1517.dmg" length="106785266" type="application/octet-stream" sparkle:edSignature="gx0+caftC5Cv+RloYSVpoSymgHmZ2HrIWSiCS/X5UbPz8ZWyWmH2pe+DjJPHfxRMhYzuEsEyyvwpUFsu/IQEBA=="/>
+        </item>
+        <item>
             <title>0.11.4</title>
             <pubDate>Wed, 16 Dec 2026 03:27:14 -0500</pubDate>
             <link>https://regents.sh/cloak</link>

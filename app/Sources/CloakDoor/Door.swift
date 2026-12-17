@@ -335,7 +335,7 @@ public final class Door {
         enum WireFormat: Sendable { case chatCompletions, legacyCompletions(model: String), anthropic(model: String), responses(model: String) }
         let app: UUID, sessionKey: SessionKey, listed: AgentRequest.ID, body: Data, identity: String, streaming: Bool, wire: WireFormat
         let reservationID, permissionHoldID: UUID?, estimatedMaxMicroUSD: UInt64, pricing: ModelPricing?, restoreMap: RedactionMap?, degradedPrivacyReason: String?, way: Way
-        let declaredTools: [String], scanSecretsOnHeal: Bool
+        let declaredTools: [String], scanSecretsOnHeal: Bool, strictProjectAgent: Bool
         let taskID, appName: String?
         let economyDecision, economyReason: String?
     }
@@ -347,11 +347,17 @@ public final class Door {
     @ObservationIgnored private let file: URL; @ObservationIgnored private let walletFolder: URL; @ObservationIgnored private let parts: Parts; @ObservationIgnored private let chosen: () -> UInt16; @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "door")
     @ObservationIgnored private var preparingCancels: [UUID: (app: UUID, isMacUserApp: Bool, cancel: (Bool) -> Void, blockCloud: () -> Void)] = [:]
     @ObservationIgnored private var memories: [SessionKey: Memory] = [:]; @ObservationIgnored private var memorySessionOrder: [SessionKey] = []
-    @ObservationIgnored private var redactionMaps: [SessionKey: RedactionMap] = [:]; @ObservationIgnored private var redactionSessionOrder: [SessionKey] = []; @ObservationIgnored private var probeFingerprints: Set<Data> = []
+    @ObservationIgnored private var redactionMaps: [SessionKey: RedactionMap] = [:]
+    @ObservationIgnored private var redactionSessionOrder: [SessionKey] = []
+    @ObservationIgnored private var probeFingerprints: Set<Data> = []
+    @ObservationIgnored private var internalAgentFingerprints: [Data] = []
     @ObservationIgnored private var memoryTurns: [SessionKey: Task<Void, Never>] = [:]; @ObservationIgnored private var appFlush: Task<Void, Never>?; @ObservationIgnored private var modelsCache: [MacRoute: (data: Data, at: Date)] = [:]
-    @ObservationIgnored private var boxes: [UUID: (pass: String, fingerprint: Data, payment: Payment)] = [:]
+    @ObservationIgnored private var boxes: [UUID: (pass: String, fingerprint: Data, route: MacRoute)] = [:]
 
-    private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, modelsCacheTTL: TimeInterval = 60, maxSessionScopes = 64
+    private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    private static let internalAgentAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    private static let modelsCacheTTL: TimeInterval = 60
+    private static let maxSessionScopes = 64
     private static let cloudSwitchedOff = Failure(403, "private_cloud_off", "Private cloud was switched off for this app before sending. Try the request again.")
     private nonisolated static let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
     private nonisolated static let fallbackInputPerMillionUSD = 5.0, fallbackOutputPerMillionUSD = 15.0, defaultUnboundedOutputTokens = 4_096, minAllowedOutputTokens = 64
@@ -373,6 +379,18 @@ public final class Door {
         guard !isPaused else { return [] }
         let activeAppIDs = Set(apps.filter { !$0.policy.isPaused }.map(\.id))
         return permissionCenter.activeGrants.filter { activeAppIDs.contains($0.appID) }
+    }
+
+    /// Registers an ephemeral in-memory bearer token usable exclusively for
+    /// local `POST /v1/responses` calls with `X-Cloak-Agent-Policy: project_agent`.
+    public func registerInternalProjectAgentToken() -> String {
+        let token = "cloak-agent-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let fp = Pass.fingerprint(Substring(token))
+        internalAgentFingerprints.append(fp)
+        if internalAgentFingerprints.count > 8 {
+            internalAgentFingerprints.removeFirst(internalAgentFingerprints.count - 8)
+        }
+        return token
     }
 
     public func setPaused(_ paused: Bool) {
@@ -527,7 +545,11 @@ public final class Door {
             memories = memories.filter { $0.key.app != c }; memorySessionOrder.removeAll { $0.app == c }
             memoryTurns = memoryTurns.filter { $0.key.app != c }
         }
-        redactionMaps = [:]; redactionSessionOrder = []; probeFingerprints.removeAll(); boxes = [:]
+        redactionMaps = [:]
+        redactionSessionOrder = []
+        probeFingerprints.removeAll()
+        internalAgentFingerprints.removeAll()
+        boxes = [:]
         if let pending = appFlush { pending.cancel(); appFlush = nil; if case .read(let key?) = access { try? AgentStore(file: file, key: key).save(apps) } }
     }
 
@@ -543,6 +565,10 @@ public final class Door {
         return clean.isEmpty ? nil : clean
     }
 
+    private static func requestsProjectAgentPolicy(headers: [String: String]) -> Bool {
+        headers["x-cloak-agent-policy"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "project_agent"
+    }
+
     private static func requestsLocalOnly(headers: [String: String], model: String) -> Bool {
         let hdr = headers["x-cloak-route"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "local"
         let lower = model.lowercased()
@@ -553,6 +579,15 @@ public final class Door {
         let hdr = headers["x-cloak-route"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return hdr == "economy" || hdr == "auto-economy" || lower == "cloak-auto-economy" || lower == "cloak/cloak-auto-economy" || lower == "auto-economy"
+    }
+
+    private static func isVirtualModelAlias(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "cloak-auto-economy"
+            || lower == "cloak/cloak-auto-economy"
+            || lower == "auto-economy"
+            || lower == "cloak-local-only"
+            || lower == "cloak/cloak-local-only"
     }
 
     private func touchRedactionSession(_ key: SessionKey) {
@@ -578,8 +613,19 @@ public final class Door {
     }
 
     public func pass(for conversation: UUID, paying payment: Payment) -> String? {
-        guard state == .open else { return nil }; if let b = boxes[conversation] { return b.pass }
-        let p = Pass.make(); boxes[conversation] = (p, Pass.fingerprint(p), payment); return p
+        let route: MacRoute = switch payment {
+        case .zkapi: .zkapi
+        case .tempo: .tempo
+        case .venice: .venice
+        }
+        return pass(for: conversation, route: route)
+    }
+    public func pass(for conversation: UUID, route: MacRoute) -> String? {
+        guard state == .open else { return nil }
+        if let b = boxes[conversation] { return b.pass }
+        let p = Pass.make()
+        boxes[conversation] = (p, Pass.fingerprint(p), route)
+        return p
     }
     public func reworded(for conversation: UUID) -> String? {
         guard boxes[conversation] != nil, let user = memories[SessionKey(app: conversation, session: nil)]?.transcript.last(where: { $0.user != nil })?.user else { return nil }
@@ -623,6 +669,40 @@ public final class Door {
         } catch { return ConnectionCheck(ok: false, summary: error.localizedDescription) }
     }
 
+    /// Probes the actual configured route and security policy for a specific Connected App (zero spend).
+    public func verifyAppRoute(_ appID: UUID) async -> ConnectionCheck {
+        guard state == .open else {
+            return ConnectionCheck(ok: false, summary: "Cloak Incognito is closed. Start Cloak to open 127.0.0.1:\(port).")
+        }
+        guard !isPaused else {
+            return ConnectionCheck(ok: false, summary: "All Connected Apps are paused.")
+        }
+        guard let app = apps.first(where: { $0.id == appID }) else {
+            return ConnectionCheck(ok: false, summary: "This app is no longer registered in Cloak.")
+        }
+        guard !app.policy.isPaused else {
+            return ConnectionCheck(ok: false, summary: "Paused · requests blocked")
+        }
+        let started = ContinuousClock.now
+        let primary = effectiveRoute(for: app)
+        do {
+            let resolved = try await resolveRouteAndModels(primary: primary, for: app.id, from: .mac)
+            let elapsed = started.duration(to: .now)
+            let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            let count = resolved.ordered.count
+            return ConnectionCheck(
+                ok: true,
+                summary: "Connected on \(resolved.route.providerName) · \(count) \(count == 1 ? "model" : "models") ready",
+                modelCount: count,
+                latencyMs: ms
+            )
+        } catch {
+            let elapsed = started.duration(to: .now)
+            let ms = max(1, Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            return ConnectionCheck(ok: false, summary: error.message, latencyMs: ms)
+        }
+    }
+
     private func accept(_ connection: some Link, from side: Side) { let id = UUID(); serving[id] = Task { await serve(connection, from: side); serving[id] = nil } }
 
     private func serve(_ connection: some Link, from side: Side) async {
@@ -656,8 +736,18 @@ public final class Door {
         await withTaskGroup(of: Routed.self) { group in
             group.addTask { await connection.ended(); return .ended }
             let routeTask = Task { await self.route(request, body: body, for: app, route: route, from: side) }
-            if app != Self.probeAppID {
-                preparingCancels[preparingID] = (app: app, isMacUserApp: side == .mac, cancel: { closing in if closing { stoppedWhilePreparing = true } else { pausedWhilePreparing = true }; routeTask.cancel(); connection.cancel() }, blockCloud: { cloudBlockedWhilePreparing = true })
+            let isInternalApp = app == Self.probeAppID || app == Self.internalAgentAppID
+            if !isInternalApp {
+                preparingCancels[preparingID] = (
+                    app: app,
+                    isMacUserApp: side == .mac,
+                    cancel: { closing in
+                        if closing { stoppedWhilePreparing = true } else { pausedWhilePreparing = true }
+                        routeTask.cancel()
+                        connection.cancel()
+                    },
+                    blockCloud: { cloudBlockedWhilePreparing = true }
+                )
             }
             group.addTask {
                 await withTaskCancellationHandler { await routeTask.value } onCancel: { routeTask.cancel() }
@@ -687,10 +777,13 @@ public final class Door {
                     }
                 case .ready(let ready):
                     preparingCancels.removeValue(forKey: preparingID)
-                    let appPaused = side == .mac && app != Self.probeAppID && (apps.first(where: { $0.id == app })?.policy.isPaused == true)
+                    let isInternal = app == Self.probeAppID || app == Self.internalAgentAppID
+                    let appPaused = side == .mac
+                        && !isInternal
+                        && (apps.first(where: { $0.id == app })?.policy.isPaused == true)
                     let refusal: Failure? = if stoppedWhilePreparing || state != .open || Task.isCancelled {
                         Failure.stopped
-                    } else if side == .mac && app != Self.probeAppID && (isPaused || appPaused || pausedWhilePreparing) {
+                    } else if side == .mac && !isInternal && (isPaused || appPaused || pausedWhilePreparing) {
                         appPaused && !isPaused ? Failure(503, "app_paused", "This app is paused in Cloak. Resume it in Connected Apps to send new requests.") : Failure(503, "connected_apps_paused", "Connected apps are paused in Cloak. Resume connected apps to send new requests.")
                     } else if let r = parts.routeAllowed(ready.way.route) { Failure(403, "security_profile_blocked", r) }
                     else if cloudBlockedWhilePreparing, ready.way.route.isCloud { Self.cloudSwitchedOff } else { nil }
@@ -764,13 +857,20 @@ public final class Door {
         if case .guest = side {
             var found: (UUID, MacRoute)?
             for (c, b) in boxes where Pass.same(b.fingerprint, presented) {
-                let r: MacRoute = switch b.payment { case .zkapi: .zkapi; case .tempo: .tempo; case .venice: .venice }
-                found = (c, r)
+                found = (c, b.route)
             }
             guard let found else { throw .pass }; return found
         }
         if probeFingerprints.contains(where: { Pass.same($0, presented) }) {
-            guard request.method == "GET", request.path == "/v1/models" else { throw .pass }; return (Self.probeAppID, parts.macRoute())
+            guard request.method == "GET", request.path == "/v1/models" else { throw .pass }
+            return (Self.probeAppID, parts.macRoute())
+        }
+        if internalAgentFingerprints.contains(where: { Pass.same($0, presented) }) {
+            guard request.method == "POST",
+                  request.path == "/v1/responses",
+                  Self.requestsProjectAgentPolicy(headers: request.headers)
+            else { throw .pass }
+            return (Self.internalAgentAppID, .local)
         }
         if isPaused { throw Failure(503, "connected_apps_paused", "Connected apps are paused in Cloak. Resume connected apps to allow new requests.") }
         var found: Int?; for (i, a) in apps.enumerated() where Pass.same(a.fingerprint, presented) { found = i }
@@ -782,7 +882,11 @@ public final class Door {
     }
 
     private func candidateRoutes(primary: MacRoute, for app: UUID, from side: Side) -> [MacRoute] {
-        guard side == .mac, app != Self.probeAppID, let rec = apps.first(where: { $0.id == app }) else { return [primary] }
+        guard side == .mac,
+              app != Self.probeAppID,
+              app != Self.internalAgentAppID,
+              let rec = apps.first(where: { $0.id == app })
+        else { return [primary] }
         return rec.policy.localOnly ? [.local] : configuredRoutes(primary: primary, policy: rec.policy)
     }
     private func configuredRoutes(primary: MacRoute, policy: AgentAppPolicy) -> [MacRoute] {
@@ -871,7 +975,11 @@ public final class Door {
             if candidateRoutes(primary: route, for: app, from: side).allSatisfy({ parts.routeAllowed($0) != nil }) {
                 let isCompletion = request.method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" || path == "/v1/responses")
                 let peekModel = isCompletion ? ((try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any])?["model"] as? String ?? "") : ""
-                let allowLocalOrEconomy = isCompletion && parts.routeAllowed(.local) == nil && (Self.requestsLocalOnly(headers: request.headers, model: peekModel) || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
+                let allowLocalOrEconomy = isCompletion
+                    && parts.routeAllowed(.local) == nil
+                    && (Self.requestsProjectAgentPolicy(headers: request.headers)
+                        || Self.requestsLocalOnly(headers: request.headers, model: peekModel)
+                        || Self.requestsEconomyAuto(headers: request.headers, model: peekModel))
                 if !allowLocalOrEconomy {
                     throw Failure(403, "security_profile_blocked", parts.routeAllowed(route) ?? "Route is blocked by Allowed connections.")
                 }
@@ -893,13 +1001,21 @@ public final class Door {
                 if let r = parts.routeAllowed(.local) { throw Failure(403, "security_profile_blocked", r) }
                 let (policy, _) = parts.privacyPolicyForProject(side == .mac ? apps.first(where: { $0.id == app })?.policy.projectID : nil)
                 if policy.blockSecrets {
-                    let hits = PrivacyShield.scanRequestJSONForSecrets(Data(body))
+                    let hits = try PrivacyShield.scanRequestJSONForSecretsStrict(Data(body))
                     if !hits.isEmpty { throw Failure(400, "secret_blocked", CloudRequestInspector.secretBlockedMessage(kinds: hits.map(\.kind))) }
                 }
                 do { return .answer(HTTPResponse(status: 200, body: try await parts.localEmbeddings(Data(body)))) }
                 catch let f as Failure { throw f } catch { throw Failure(503, "local_embeddings_unavailable", error.localizedDescription) }
             case ("POST", "/v1/chat/completions"), ("POST", "/v1/completions"), ("POST", "/v1/messages"), ("POST", "/v1/responses"):
-                let name = side == .mac ? (app == Self.probeAppID ? "Connection test" : (apps.first { $0.id == app }?.name ?? "Connected app")) : "Cloak agent"
+                let name: String = if side != .mac {
+                    "Cloak agent"
+                } else if app == Self.probeAppID {
+                    "Connection test"
+                } else if app == Self.internalAgentAppID {
+                    "Cloak Agent"
+                } else {
+                    apps.first { $0.id == app }?.name ?? "Connected app"
+                }
                 var listed = AgentRequest(sender: side == .mac ? .app(app) : .agent, senderName: name); listed.route = route
                 requests.insert(listed, at: 0); if requests.count > 200 { requests.removeLast() }; if requests.count > Self.latest { requests[Self.latest].messages = [] }
                 let wire: RequestWire = switch path {
@@ -940,12 +1056,30 @@ public final class Door {
         if route != .local { modelsCache[route] = (fresh, .now) }; return fresh
     }
 
-    private func resolveModel(route: MacRoute, askedModel: String, ordered: [String], forced: String?, side: Side, anthropic: Bool) throws(Failure) -> String {
+    private func resolveModel(
+        route: MacRoute,
+        askedModel: String,
+        ordered: [String],
+        forced: String?,
+        side: Side,
+        anthropic: Bool,
+        strictExactModel: Bool = false
+    ) throws(Failure) -> String {
         let ids = Set(ordered)
+        if strictExactModel {
+            if ids.contains(askedModel) { return askedModel }
+            throw Failure(
+                404,
+                "local_model_not_found",
+                "Selected local model '\(askedModel)' is unavailable. Choose an installed model in Settings → Local Models."
+            )
+        }
+        let isVirtualAlias = Self.isVirtualModelAlias(askedModel)
         switch route {
         case .pearl:
             if let forced, ids.contains(forced) { return forced }
             if ids.contains(askedModel) { return askedModel }
+            if isVirtualAlias, let first = ordered.first { return first }
             throw Failure(404, "pearl_model_not_found", "Model '\(askedModel)' is not in Pearl's live /models catalog. Refresh models and choose an available model explicitly.")
         case .local, .near, .venice, .surplus, .phala, .primeInference, .openRouter, .engy, .deepInfra,
              .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway,
@@ -963,7 +1097,7 @@ public final class Door {
             throw Failure(503, msg.0, msg.1)
         case .tempo, .zkapi:
             if side == .mac, let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
-            guard anthropic else { throw Failure(404, "model_not_found", "The provider has no model \(askedModel).") }
+            guard anthropic || isVirtualAlias else { throw Failure(404, "model_not_found", "The provider has no model \(askedModel).") }
             if let pref = parts.preferredModel(route == .tempo ? .tempo : .zkapi), ids.contains(pref) { return pref }
             if let first = ordered.first { return first }; throw Failure(404, "model_not_found", "The provider lists no models right now.")
         }
@@ -994,7 +1128,8 @@ public final class Door {
         note(listed) { $0.model = clientModel; $0.projectName = projectName }
 
         var effectivePrimary = primaryRoute, scrubbedCount = 0, reroutedLocal = false
-        let forceLocalAux = Self.requestsLocalOnly(headers: request.headers, model: clientModel)
+        let strictProjectAgent = Self.requestsProjectAgentPolicy(headers: request.headers)
+        let forceLocalAux = strictProjectAgent || Self.requestsLocalOnly(headers: request.headers, model: clientModel)
         let wantsEconomy = !forceLocalAux && Self.requestsEconomyAuto(headers: request.headers, model: clientModel)
         let sessionKey = SessionKey(app: app, session: Self.sanitizedSessionID(from: request.headers))
         let taskID = Self.sanitizedTaskID(from: request.headers)
@@ -1009,10 +1144,17 @@ public final class Door {
             let retryRaw = request.headers["x-cloak-retry-count"] ?? request.headers["x-cloak-local-retry"]
             let retryCnt = UInt32(retryRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
             var marginOk = true
+            var marginReason: String? = nil
             let tmDir = parts.taskmarketDataDir() ?? parts.contextProvider(appRecord?.policy.projectID).taskmarketDataDir
             if let tid = taskID, let tmDir, !tmDir.isEmpty,
                let chk = try? CloakFFI.checkTaskMarginBudget(dataDir: tmDir, taskID: tid, estimatedMicroUSD: 1), !chk.allowed {
                 marginOk = false
+                marginReason = chk.reason
+            }
+            if !marginOk && !localOk {
+                let fallback = "Task '\(taskID ?? "")' cloud inference margin cap reached and no local model is ready; "
+                    + "install a local model ($0) or raise your margin cap."
+                throw Failure(402, "task_margin_budget_exhausted", marginReason ?? fallback)
             }
             let offlineEnforced = parts.remoteMCPPolicy().offlineEnforced
             if let dec = try? CloakFFI.classifyEconomyRoute(requestJSON: reqJSON, securityProfile: profileStr, offlineEnforced: offlineEnforced, appLocalOnly: appLocalOnly, localAvailable: localOk, cloudAvailable: cloudOk, priorLocalFailures: retryCnt, taskMarginAllowsCloud: marginOk) {
@@ -1024,8 +1166,11 @@ public final class Door {
             }
         }
         if policy.blockSecrets {
-            var findings = PrivacyShield.scanRequestJSONForSecrets(Data(openAIBytes))
-            if wire != .chatCompletions { let seen = Set(findings.map(\.kind)); findings += PrivacyShield.scanRequestJSONForSecrets(Data(body)).filter { !seen.contains($0.kind) } }
+            var findings = try PrivacyShield.scanRequestJSONForSecretsStrict(Data(openAIBytes))
+            if wire != .chatCompletions {
+                let seen = Set(findings.map(\.kind))
+                findings += try PrivacyShield.scanRequestJSONForSecretsStrict(Data(body)).filter { !seen.contains($0.kind) }
+            }
             if !findings.isEmpty {
                 let kinds = findings.map(\.kind), summary = kinds.joined(separator: ", ")
                 func block() throws(Failure) -> Never { note(listed) { $0.blockedSecret = summary }; throw Failure(400, "secret_blocked", CloudRequestInspector.secretBlockedMessage(kinds: kinds)) }
@@ -1053,16 +1198,34 @@ public final class Door {
         }
         let appForced = appRecord?.policy.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), globalForced = parts.forcedModel()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawForced = (appForced?.isEmpty == false ? appForced : nil) ?? (globalForced?.isEmpty == false ? globalForced : nil)
-        let forced = ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local) ? nil : rawForced
+        let clearForcedForLocal = strictProjectAgent
+            || ((forceLocalAux || economyPreferLocal) && primaryRoute.isCloud && route == .local)
+        let forced = clearForcedForLocal ? nil : rawForced
         let effectiveModel: String
         do throws(Failure) {
-            effectiveModel = try resolveModel(route: route, askedModel: asked.model, ordered: resolved.ordered, forced: forced, side: side, anthropic: wire == .anthropic)
+            effectiveModel = try resolveModel(
+                route: route,
+                askedModel: asked.model,
+                ordered: resolved.ordered,
+                forced: forced,
+                side: side,
+                anthropic: wire == .anthropic,
+                strictExactModel: strictProjectAgent
+            )
         } catch let firstErr where route == .pearl && firstErr.status == 404 {
             invalidateModelsCache(route: .pearl)
             let refreshedList = try await models(route: .pearl)
             guard let refreshedIDs = Self.orderedIDs(refreshedList) else { throw Self.unreadable }
             resolved = (route: .pearl, modelList: refreshedList, ordered: refreshedIDs)
-            effectiveModel = try resolveModel(route: .pearl, askedModel: asked.model, ordered: refreshedIDs, forced: forced, side: side, anthropic: wire == .anthropic)
+            effectiveModel = try resolveModel(
+                route: .pearl,
+                askedModel: asked.model,
+                ordered: refreshedIDs,
+                forced: forced,
+                side: side,
+                anthropic: wire == .anthropic,
+                strictExactModel: strictProjectAgent
+            )
         }
         let destination = "\(route.providerName) · \(effectiveModel.split(separator: "/").last.map(String.init) ?? effectiveModel)"
         note(listed) { $0.destination = destination; if effectiveModel != clientModel { $0.model = "\(clientModel) → \(effectiveModel)" } }
@@ -1204,7 +1367,8 @@ public final class Door {
         }
         return Ready(app: app, sessionKey: sessionKey, listed: listed, body: outboundBody, identity: identity, streaming: asked.streaming, wire: readyWire, reservationID: resID, permissionHoldID: holdID,
                      estimatedMaxMicroUSD: estMax, pricing: pricing, restoreMap: restoreMap, degradedPrivacyReason: degradedReason, way: way,
-                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets, taskID: taskID, appName: appRecord?.name,
+                     declaredTools: declaredTools, scanSecretsOnHeal: policy.blockSecrets,
+                     strictProjectAgent: strictProjectAgent, taskID: taskID, appName: appRecord?.name,
                      economyDecision: economyDecisionHeader, economyReason: economyReasonHeader)
     }
 
@@ -1386,7 +1550,7 @@ public final class Door {
                 catch { logger.error("door \(r.rawValue, privacy: .public) failed: \(String(describing: error), privacy: .private)"); throw Failure(502, "provider_failed", error.localizedDescription) }
             }
             providerResponded = true; var completionData = completion
-            if ready.way.route == .local, !ready.declaredTools.isEmpty,
+            if ready.way.route == .local, !ready.strictProjectAgent, !ready.declaredTools.isEmpty,
                let compStr = String(data: completionData, encoding: .utf8),
                let healed = try? CloakFFI.healLocalToolCalls(completionJSON: compStr, declaredTools: ready.declaredTools, scanSecrets: ready.scanSecretsOnHeal),
                healed.healedCount > 0 || healed.strippedMarkupCount > 0 {

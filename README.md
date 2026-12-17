@@ -14,7 +14,7 @@
 ![Regents Cloak](docs/media/cloak-hero.jpg)
 
 > **Desktop releases**
-> - **macOS** synchronized **0.11.4 (Stable + Beta)** supersedes `0.11.3 (1474)` with the 6-sector Apps Radial Command Wheel, native virtualized POIDH/Pearl/Yukon lists with inline filters, `0.0px` `320px` flagship responsive layouts, tightened Antseed/pack principal checks, `SandboxedLinePipe`/Tor teardown fixes, `-4,407` lines of cross-repo deduplication, zero Rust `1.100.1` wallet warnings, and `50` Everystate TLA+ models (`233` configs). Mainnet locks remain active on Aztec, PQAI, SEAL, Tacit, and Zama previews.
+> - **macOS** synchronized **0.11.6 (Stable + Beta)** supersedes `0.11.5 (1517)` with native Taskmarket Visa TAP verification & RFC 9421 signing, public animated GIF competition gallery, zero-dependency local Video-to-GIF studio & 1-click free bounty composer, Work → Visa previews/drafts (purchases off; Visa CLI connect on Apple silicon Mac), 14 patched dependency CVEs, and `50` Everystate TLA+ models (`233` configs). Mainnet locks remain active on Aztec, PQAI, SEAL, Tacit, and Zama previews.
 > - **Upgrading from 0.10.8 (774), 0.10.10 (919), or 0.11.0 (1188)?** In **All modes**, choose **Check for Updates…** in the Cloak menu. See [Mac update instructions](docs/release.md#updating-cloak-on-macos) for offline installation and future previews.
 > - **Windows 11** offers [0.11.1 Beta](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.1) Setup and MSI installers (signed for in-app updates via `windows/beta-update.json`).
 > - **Linux** offers [0.11.1 Beta](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.1) as DEB and RPM packages for x64 and ARM64, plus an AppImage for x64.

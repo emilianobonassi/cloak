@@ -29,6 +29,9 @@ pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
     "cloak_antseed_propose_action",
     "antseed.payout_link",
     "antseed.value_action",
+    "agent_patch_apply",
+    "cloak_visa_propose_submission",
+    "visa.submit_free",
 ];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.
@@ -549,6 +552,11 @@ mod tests {
         );
         assert_eq!(
             ApprovalStage::from_op_id("malibu.start"),
+            ApprovalStage::Execute
+        );
+        assert!(requires_approval_binding_v3("agent_patch_apply"));
+        assert_eq!(
+            ApprovalStage::from_op_id("agent_patch_apply"),
             ApprovalStage::Execute
         );
     }

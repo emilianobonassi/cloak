@@ -9,5 +9,9 @@
   },
   "dependencies": {
     "@0xbow/privacy-pools-v2-sdk": "1.1.0"
+  },
+  "overrides": {
+    "ws": ">=8.23.0",
+    "underscore": ">=1.13.8"
   }
 }

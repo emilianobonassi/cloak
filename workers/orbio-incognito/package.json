@@ -12,5 +12,8 @@
   },
   "dependencies": {
     "@orbiodotso/incognito": "0.1.0-alpha.9"
+  },
+  "overrides": {
+    "undici": "^7.30.1"
   }
 }
