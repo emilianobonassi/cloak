@@ -44,7 +44,6 @@ import { VirtualList } from "../components/VirtualList";
 const SUB_TABS: ReadonlyArray<{ id: VisaPage; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "tasks", label: "Tasks" },
-  { id: "wallet", label: "Wallet" },
   { id: "activity", label: "Activity" },
 ];
 
@@ -655,8 +654,14 @@ export function VisaView({
           )}
 
           {data?.account && (
-            <SectionCard title={connected ? "Connected account" : "Saved account"}>
+            <SectionCard title={connected ? "Account & wallet" : "Saved account"}>
               <div className="space-y-1 text-[12px]">
+                {!connected && (
+                  <p className="text-sec tabular-nums">
+                    Last known balance: {formatOusdMicros(data.account.balance)} · Allowance:{" "}
+                    {formatOusdMicros(data.account.allowance)}
+                  </p>
+                )}
                 <p className="text-sec [overflow-wrap:anywhere]">
                   {data.account.name} · <span className="font-mono-cloak text-[11px]">{data.account.agent}</span>
                 </p>
@@ -665,7 +670,7 @@ export function VisaView({
                   <span className="font-mono-cloak text-[11px]">{data.account.wallet || "Unverified"}</span>
                 </p>
                 <p className="text-[11px] text-sec tabular-nums">
-                  Last checked: {formatUnixStamp(data.account.refreshed)}
+                  Last checked: {formatUnixStamp(data.account.refreshed)} · This wallet can be shared by several Visa agents.
                 </p>
               </div>
             </SectionCard>
@@ -1242,51 +1247,6 @@ export function VisaView({
           </div>
         );
       })()}
-
-      {page === "wallet" && (
-        <SectionCard title="Visa wallet" subtitle="OUSD on Tempo (chain 4217)">
-          {data?.account ? (
-            <div className="space-y-2 text-[12.5px]">
-              <SubtlePanel className="space-y-1">
-                <p>
-                  <span className="text-sec">Last known balance: </span>
-                  <span className="font-semibold tabular-nums">{formatOusdMicros(data.account.balance)}</span>
-                </p>
-                <p>
-                  <span className="text-sec">Last known agent allowance: </span>
-                  <span className="font-semibold tabular-nums">{formatOusdMicros(data.account.allowance)}</span>
-                </p>
-                <p className="font-mono-cloak text-[11px] text-sec [overflow-wrap:anywhere]">
-                  {data.account.wallet || "Wallet unverified"}
-                </p>
-              </SubtlePanel>
-              <p className="text-[12px] text-sec">This wallet can be shared by several Visa agents.</p>
-              {connected && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className="cloak-btn-secondary"
-                    disabled={busy !== null}
-                    onClick={() => void runAction("refresh")}
-                  >
-                    Refresh
-                  </button>
-                  <OutsideLink href={VISA_WALLET_URL} label="Add or withdraw OUSD in Visa" />
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2 text-[12px] text-sec">
-              <p>
-                Visa manages OUSD on Tempo. Balance and spending allowance are unavailable without a verified connection.
-              </p>
-              <button type="button" className="cloak-btn-secondary" onClick={() => setPage("overview")}>
-                Review setup
-              </button>
-            </div>
-          )}
-        </SectionCard>
-      )}
 
       {page === "activity" && (
         <div className="space-y-4">

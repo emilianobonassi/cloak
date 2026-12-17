@@ -320,7 +320,6 @@ struct VisaTab: View {
         switch workspace.page {
         case .overview: overview
         case .tasks: tasks
-        case .wallet: wallet
         case .activity: activity
         }
     }
@@ -585,8 +584,15 @@ struct VisaTab: View {
         }
 
         if let account = workspace.data?.account {
-            Section(connected ? "Connected account" : "Saved account") {
+            Section(connected ? "Account & wallet" : "Saved account") {
+                if !connected {
+                    detail("Last known balance", amount(account.balance))
+                    detail("Last known agent allowance", amount(account.allowance))
+                }
                 accountDetails(account)
+                Text("This wallet can be shared by several Visa agents.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
 
@@ -1455,7 +1461,7 @@ struct VisaTab: View {
                     }
                 }
             } else {
-                Text("Check Wallet and refresh the listing so Visa can confirm the directory, Tempo wallet and deadline.")
+                Text("Check Overview and refresh the listing so Visa can confirm the directory, Tempo wallet and deadline.")
                     .foregroundStyle(.orange)
             }
         } else if prior == nil {
@@ -1478,42 +1484,6 @@ struct VisaTab: View {
                     workspace.send(.submit, settings: settings, operation: operation)
                 }
             }
-    }
-
-    @ViewBuilder private var wallet: some View {
-        if let account = workspace.data?.account {
-            Section("Visa wallet") {
-                accountDetails(account)
-                detail("Last known balance", amount(account.balance))
-                detail("Last known agent allowance", amount(account.allowance))
-                Text("This wallet can be shared by several Visa agents.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if connected {
-                    TMFlowLayout(spacing: 8) {
-                        Button("Refresh") { send(.refresh) }
-                            .buttonStyle(.cloakPush)
-                            .disabled(workspace.busy != nil)
-                        Button {
-                            openAllowedExternal(Self.walletURL, requiresEnabled: true)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("Add or withdraw OUSD in Visa")
-                                Image(systemName: "arrow.up.right").font(.caption2)
-                            }
-                        }
-                        .buttonStyle(.cloakPush)
-                    }
-                }
-            }
-        } else {
-            Section("Visa wallet") {
-                Text("Visa manages OUSD on Tempo. Balance and spending allowance are unavailable without a verified connection.")
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Review setup") { workspace.page = .overview }
-                    .buttonStyle(.cloakPush)
-            }
-        }
     }
 
     @ViewBuilder private func accountDetails(_ account: VisaSnapshot.Account) -> some View {

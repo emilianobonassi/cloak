@@ -80,6 +80,8 @@ test("VisaView enforces isVisible lifecycle, VirtualList, zero StatusPill, and z
   assert.match(viewSrc, /<VirtualList\b/);
   assert.match(viewSrc, /Open Visa Console/);
   assert.match(viewSrc, /Add (&|&amp;) verify (your )?Visa card/);
+  assert.doesNotMatch(viewSrc, /id:\s*"wallet"/);
+  assert.doesNotMatch(viewSrc, /Review setup/);
   assert.doesNotMatch(viewSrc, /ShowMoreFooter|PagedListFooter|Show \d+ more/i);
   assert.doesNotMatch(viewSrc, /\bStatusPill\b/);
   assert.doesNotMatch(viewSrc, /ExternalLink\b/);
