@@ -16,7 +16,7 @@ use super::schema::{
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
     check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
-use crate::spheres::local::local_ui_entity;
+use crate::spheres::local::{LocalUiState, local_ui_entity};
 use crate::state::{
     AbortSlot, AppSession, CancelTask, CloakSphere, GuardToken, HostReadOnlyStore, spawn_guarded,
 };
@@ -44,7 +44,7 @@ use cloak_core::notebooks::{
     check_wasm_compatibility, load_hub_config, render_marimo_source,
 };
 use cloak_core::pearl::{
-    PearlMcpDispatchContext, PearlPersistedState, PearlResidency, PearlSpendSummary,
+    PearlError, PearlMcpDispatchContext, PearlPersistedState, PearlResidency, PearlSpendSummary,
     ToolApprovalDecision, canonicalize_and_gate_tool_call, clear_pearl_receipts_preserving_spend,
     evaluate_pearl_readiness, has_stored_pearl_api_key, mutate_pearl_state,
     pearl_active_spend_summary, pearl_state_path, pearl_utc_day, validate_custom_base_url,
@@ -59,7 +59,7 @@ use cloak_core::poidh::{
 };
 use cloak_core::science::{
     ScienceController, ScienceIdentityStatus, ScienceNetworkGate, ScienceOpJournal,
-    ScienceOperation, SciencePrivacyProfile, ScienceRuntimeConfig,
+    ScienceOperation, ScienceRuntimeConfig,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::taskmarket::{
@@ -80,6 +80,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub(crate) type Cx<'a> = Context<'a, WorkWorkbenchView>;
 
@@ -172,6 +175,8 @@ pub(crate) struct PendingTaskDetailRetry {
     pub error: String,
 }
 
+const FLAGGED_BRIEF: &str = "Refusing isolated draft launch for flagged/untrusted task brief.";
+
 enum TaskmarketFetchOp {
     RefreshAll(String),
     Search(String),
@@ -202,25 +207,24 @@ impl TaskmarketFetchOutcome {
 
     fn detail(row: WorkItemRow, link_base: Option<&str>) -> Self {
         let id = &row.id;
-        let mut out = if row.flagged_untrusted {
-            Self::err(format!(
+        let mut out = Self::default();
+        if row.flagged_untrusted {
+            out.error = Some(format!(
                 "Loaded {id}, but safety checks flagged prompt-injection or secret patterns. Chat handoff blocked."
-            ))
+            ));
         } else {
-            let notice = match link_base {
+            out.notice = Some(match link_base {
                 Some(base) => format!("Loaded task {id} via {base} (safety scan clean)."),
                 None => format!("Resolved full Taskmarket brief for {id} (safety scan clean)."),
-            };
-            Self {
-                notice: Some(notice),
-                ..Self::default()
-            }
-        };
+            });
+        }
         out.rows = link_base.map(|_| vec![row.clone()]);
         out.resolved_detail = Some(row);
         out
     }
 }
+
+type LoadResult<T> = Result<(T, String), String>;
 
 struct FetchSpec<'a> {
     snap: &'a ServiceSnapshot,
@@ -417,7 +421,7 @@ impl Default for LocalPanelsState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PostureCache {
     policy_epoch: u64,
     service_generation: u64,
@@ -462,6 +466,23 @@ impl WorkLiveDots {
         self.checked_at = None;
     }
 }
+
+fn antseed_health(dir: &Path, ctx: &DomainMcpCallContext) -> Result<AntseedHealthReadout, String> {
+    let value = dispatch_antseed_mcp_tool(dir, "cloak_antseed_health", &json!({}), ctx)
+        .map_err(|(_, _, message)| message)?;
+    Ok(AntseedHealthReadout {
+        health: value
+            .get("health")
+            .and_then(|health| serde::Deserialize::deserialize(health).ok())
+            .unwrap_or_default(),
+        pending_proposals: vu(&value, &["pendingProposalCount"]).unwrap_or(0) as usize,
+        buyer_loopback_url: vs(&value, &["buyerLoopbackUrl"])
+            .unwrap_or_else(|| ANTSEED_LOOPBACK.into()),
+        error: None,
+    })
+}
+
+const ANTSEED_LOOPBACK: &str = "http://127.0.0.1:8377/v1";
 
 fn antseed_is_running(h: &AntseedOperationalHealthSnapshot) -> bool {
     let on = |v: &str| matches!(v, "on" | "outside" | "running" | "starting");
@@ -765,6 +786,15 @@ fn deadline_passed(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<bool
         .map(|dl| now >= dl.with_timezone(&chrono::Utc))
 }
 
+fn preview_tempo_tasks(mode: BreakUiMode) -> BTreeSet<String> {
+    match mode {
+        BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge => {
+            BTreeSet::from(["tm-tempo-4217-01".into()])
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
 impl WorkWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
@@ -781,13 +811,6 @@ impl WorkWorkbenchView {
             .iter()
             .map(|&t| (t, build_work_rows(t, init_mode)))
             .collect();
-        let mut visa_active_tempo_tasks = BTreeSet::new();
-        if matches!(
-            init_mode,
-            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
-        ) {
-            visa_active_tempo_tasks.insert("tm-tempo-4217-01".into());
-        }
         let ws_id = workspace.entity_id();
         let s1 = cx.observe(&session, |this, s, cx| {
             let snap = s.read(cx).clone();
@@ -807,17 +830,14 @@ impl WorkWorkbenchView {
             }
         });
         let local_ui = local_ui_entity(&window_id, cx);
-        let init_bench = local_ui
-            .read(cx)
-            .active_benchmark
-            .as_ref()
-            .map(|b| format!("{} on {}", b.suite.id(), b.endpoint));
-        let s4 = cx.observe(&local_ui, |this, ui, cx| {
-            this.darkbloom.active_local_benchmark = ui
-                .read(cx)
-                .active_benchmark
+        let benchmark = |ui: &LocalUiState| {
+            ui.active_benchmark
                 .as_ref()
-                .map(|b| format!("{} on {}", b.suite.id(), b.endpoint));
+                .map(|bench| format!("{} on {}", bench.suite.id(), bench.endpoint))
+        };
+        let init_bench = benchmark(local_ui.read(cx));
+        let s4 = cx.observe(&local_ui, move |this, ui, cx| {
+            this.darkbloom.active_local_benchmark = benchmark(ui.read(cx));
             if this.is_visible && this.active_tab == WorkTabId::Darkbloom {
                 cx.notify();
             }
@@ -843,7 +863,7 @@ impl WorkWorkbenchView {
             tm: TaskmarketUiState::default(),
             selected_item_id: None,
             proposal_drawer: None,
-            visa_active_tempo_tasks,
+            visa_active_tempo_tasks: preview_tempo_tasks(init_mode),
             darkbloom: DarkbloomState::from_loaded_settings(settings, init_bench),
             live_dots: WorkLiveDots::default(),
             antseed_nav_by_project: BTreeMap::new(),
@@ -896,7 +916,11 @@ impl WorkWorkbenchView {
     }
 
     fn unlocked_visible_snap(&mut self, msg: &str, cx: &mut Cx) -> Option<ServiceSnapshot> {
-        let snap = self.visible_snapshot(cx)?;
+        self.is_visible.then(|| self.unlocked_snapshot(msg, cx))?
+    }
+
+    fn unlocked_snapshot(&mut self, msg: &str, cx: &mut Cx) -> Option<ServiceSnapshot> {
+        let snap = self.snapshot_or_fail(cx)?;
         if snap.locked {
             self.fail(msg, cx);
             return None;
@@ -912,6 +936,16 @@ impl WorkWorkbenchView {
             self.fail("Profile data directory is unavailable.", cx);
             None
         })
+    }
+
+    fn proposal_journal(&mut self, cx: &mut Cx) -> Option<ArkhaiJournal> {
+        let dir = self.data_dir().or_else(|| {
+            self.fail("Profile data directory is unavailable.", cx);
+            None
+        })?;
+        ArkhaiJournal::open(&dir)
+            .map_err(|_| self.fail("Could not open Arkhai journal.", cx))
+            .ok()
     }
 
     fn arkhai_posture_sess(s: &AppSession) -> cloak_core::arkhai::ArkhaiNetworkPosture {
@@ -934,7 +968,7 @@ impl WorkWorkbenchView {
         &mut self,
         tab: WorkTabId,
         err_pfx: &str,
-        build: impl FnOnce(&Path, &Path) -> Result<(T, String), String>,
+        build: impl FnOnce(&Path, &Path) -> LoadResult<T>,
         assign: impl FnOnce(&mut Self, LiveLoadState<T>),
         cx: &mut Cx,
     ) {
@@ -945,15 +979,26 @@ impl WorkWorkbenchView {
                 let home = self.user_home_dir(&dir);
                 build(&dir, &home)
             });
-        match res {
-            Ok((val, ok)) => {
-                assign(self, LiveLoadState::Loaded(val));
-                self.sync_tab_rows(tab, cx);
-                self.succeed(ok, cx);
+        let loaded = |view: &mut Self, cx: &mut Cx| view.sync_tab_rows(tab, cx);
+        let finish = Self::load_completion(err_pfx, assign, loaded);
+        finish(self, res, cx);
+    }
+
+    fn load_completion<T>(
+        failure: &str,
+        assign: impl FnOnce(&mut Self, LiveLoadState<T>),
+        on_loaded: impl FnOnce(&mut Self, &mut Cx),
+    ) -> impl FnOnce(&mut Self, LoadResult<T>, &mut Cx) {
+        move |view, result, cx| match result {
+            Ok((value, notice)) => {
+                assign(view, LiveLoadState::Loaded(value));
+                on_loaded(view, cx);
+                view.succeed(notice, cx);
             }
-            Err(r) => {
-                assign(self, LiveLoadState::Error { reason: r.clone() });
-                self.fail(format!("{err_pfx}: {r}"), cx);
+            Err(reason) => {
+                let message = format!("{failure}: {reason}");
+                assign(view, LiveLoadState::Error { reason });
+                view.fail(message, cx);
             }
         }
     }
@@ -987,7 +1032,7 @@ impl WorkWorkbenchView {
         &mut self,
         lk: &str,
         err_pfx: &str,
-        f: impl FnOnce(&Path) -> Result<String, String>,
+        f: impl FnOnce(&Path) -> Result<String, PearlError>,
         cx: &mut Cx,
     ) {
         let Some(dir) = self.unlocked_data_dir(lk, cx) else {
@@ -1100,10 +1145,14 @@ impl WorkWorkbenchView {
             return false;
         };
         self.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref(), cx);
-        self.maybe_auto_refresh_darkbloom_from_session(cx);
-        let sess = self.session.read(cx).clone();
-        self.refresh_live_daemon_dots(&sess, true, false, cx);
+        self.refresh_after_navigation(cx);
         true
+    }
+
+    fn refresh_after_navigation(&mut self, cx: &mut Cx) {
+        self.maybe_auto_refresh_darkbloom_from_session(cx);
+        let session = self.session.read(cx).clone();
+        self.refresh_live_daemon_dots(&session, true, false, cx);
     }
 
     fn select_taskmarket_id(&mut self, id: String) {
@@ -1124,6 +1173,14 @@ impl WorkWorkbenchView {
     }
     pub(crate) fn reset_scroll(&self) {
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn sync_search_input(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(value) = self.pending_sync_search.take()
+            && let Some(input) = &self.search_input
+        {
+            input.update(cx, |state, cx| state.set_value(value, w, cx));
+        }
     }
 
     pub(crate) fn ensure_mounted(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -1150,11 +1207,7 @@ impl WorkWorkbenchView {
             self.search_input = Some(inp);
             self._subscriptions.push(sub);
         }
-        if let Some(v) = self.pending_sync_search.take()
-            && let Some(inp) = &self.search_input
-        {
-            inp.update(cx, |s, cx| s.set_value(v, w, cx));
-        }
+        self.sync_search_input(w, cx);
         if self.mounted_window_id.is_none() {
             let (win_id, ws_id) = (w.window_handle().window_id(), self.workspace_entity_id);
             self.mounted_window_id = Some(win_id);
@@ -1212,10 +1265,8 @@ impl WorkWorkbenchView {
         let p_chg = s.security_profile != lp.profile
             || s.offline_session_enforced != lp.offline
             || s.tor_available != lp.tor_available;
-        let drift = s.policy_epoch != lp.policy_epoch
-            || s.service_generation != lp.service_generation
-            || p_chg
-            || s.locked != lp.locked;
+        let posture = PostureCache::from_session(s);
+        let drift = posture != lp;
         if !drift
             && !(s.locked
                 && (self.proposal_drawer.is_some() || self.local.bio_viewer.has_active_data()))
@@ -1307,7 +1358,7 @@ impl WorkWorkbenchView {
         {
             d.revalidate(Self::live_posture(s, self.fetch_token.revision));
         }
-        self.last_posture = PostureCache::from_session(s);
+        self.last_posture = posture;
         true
     }
 
@@ -1325,14 +1376,8 @@ impl WorkWorkbenchView {
             return;
         }
         self.apply_sub_route(Some(tab.slug()), None, cx);
-        if let Some(v) = self.pending_sync_search.take()
-            && let Some(inp) = &self.search_input
-        {
-            inp.update(cx, |s, cx| s.set_value(v, w, cx));
-        }
-        self.maybe_auto_refresh_darkbloom_from_session(cx);
-        let sess = self.session.read(cx).clone();
-        self.refresh_live_daemon_dots(&sess, true, false, cx);
+        self.sync_search_input(w, cx);
+        self.refresh_after_navigation(cx);
         cx.notify();
     }
 
@@ -1367,14 +1412,7 @@ impl WorkWorkbenchView {
             };
             self.rows_by_tab.insert(tab, rows);
         }
-        self.visa_active_tempo_tasks.clear();
-        if matches!(
-            mode,
-            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
-        ) {
-            self.visa_active_tempo_tasks
-                .insert("tm-tempo-4217-01".into());
-        }
+        self.visa_active_tempo_tasks = preview_tempo_tasks(mode);
         self.selected_item_id = None;
         self.proposal_drawer = None;
         self.reset_scroll();
@@ -1422,68 +1460,67 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn live_rows_for_tab(&self, tab: WorkTabId) -> Vec<WorkItemRow> {
+        use WorkItemRow as Row;
+        let mut rows = Vec::new();
         match tab {
-            WorkTabId::Darkbloom => {
-                let host = is_apple_silicon_host(self.service.platform_capabilities());
-                if host && self.darkbloom.is_live_connected() {
+            WorkTabId::Darkbloom
+                if is_apple_silicon_host(self.service.platform_capabilities())
+                    && self.darkbloom.is_live_connected() =>
+            {
+                rows.extend(
                     self.darkbloom
                         .telemetry
                         .models
                         .iter()
-                        .map(darkbloom_model_to_work_row)
-                        .collect()
-                } else {
-                    Vec::new()
+                        .map(darkbloom_model_to_work_row),
+                );
+            }
+            WorkTabId::Taskmarket => return self.tm.live_rows.clone(),
+            WorkTabId::Arkhai => {
+                if let Some(snapshot) = self.arkhai.snapshot.loaded() {
+                    rows.extend(snapshot.deals.iter().map(Row::from_arkhai_deal));
+                    rows.extend(snapshot.proposals.iter().map(Row::from_arkhai_proposal));
                 }
             }
-            WorkTabId::Taskmarket => self.tm.live_rows.clone(),
-            WorkTabId::Arkhai => self.arkhai.snapshot.loaded().map_or_else(Vec::new, |s| {
-                let d = s.deals.iter().map(WorkItemRow::from_arkhai_deal);
-                d.chain(s.proposals.iter().map(WorkItemRow::from_arkhai_proposal))
-                    .collect()
-            }),
-            WorkTabId::Bio => self.local.bio.loaded().map_or_else(Vec::new, |b| {
-                let nb = b.notebooks.iter().map(WorkItemRow::from_bio_notebook);
-                nb.chain(b.operations.iter().map(WorkItemRow::from_bio_science_op))
-                    .collect()
-            }),
-            WorkTabId::Pearl => self.local.pearl.loaded().map_or_else(Vec::new, |p| {
-                p.persisted
-                    .recent_receipts
-                    .iter()
-                    .map(WorkItemRow::from_pearl_receipt)
-                    .collect()
-            }),
+            WorkTabId::Bio => {
+                if let Some(bio) = self.local.bio.loaded() {
+                    rows.extend(bio.notebooks.iter().map(Row::from_bio_notebook));
+                    rows.extend(bio.operations.iter().map(Row::from_bio_science_op));
+                }
+            }
+            WorkTabId::Pearl => {
+                if let Some(pearl) = self.local.pearl.loaded() {
+                    let receipts = &pearl.persisted.recent_receipts;
+                    rows.extend(receipts.iter().map(Row::from_pearl_receipt));
+                }
+            }
             WorkTabId::Poidh => {
-                let mut r: Vec<WorkItemRow> =
-                    self.local.poidh.loaded().map_or_else(Vec::new, |p| {
-                        p.ops.iter().map(WorkItemRow::from_poidh_op).collect()
-                    });
-                if let Some(f) = self.local.poidh_feed.loaded() {
-                    r.extend(f.items.iter().map(WorkItemRow::from_poidh_feed_item));
+                if let Some(local) = self.local.poidh.loaded() {
+                    rows.extend(local.ops.iter().map(Row::from_poidh_op));
                 }
-                r
+                if let Some(feed) = self.local.poidh_feed.loaded() {
+                    rows.extend(feed.items.iter().map(Row::from_poidh_feed_item));
+                }
             }
-            WorkTabId::Imd => self.local.imd.loaded().map_or_else(Vec::new, |i| {
-                let pr = i.proposals.iter().map(WorkItemRow::from_imd_proposal);
-                let cp = i
-                    .cached_pages
-                    .iter()
-                    .map(|(k, v)| WorkItemRow::from_imd_cached(k, v));
-                let qr = i
-                    .quarantined_items
-                    .iter()
-                    .map(|(n, b)| WorkItemRow::from_imd_quarantined(n, *b));
-                pr.chain(cp).chain(qr).collect()
-            }),
-            WorkTabId::Malibu => self.local.malibu.loaded().map_or_else(Vec::new, |m| {
-                m.proposals
-                    .iter()
-                    .map(WorkItemRow::from_malibu_proposal)
-                    .collect()
-            }),
-            _ => Vec::new(),
+            WorkTabId::Imd => {
+                if let Some(imd) = self.local.imd.loaded() {
+                    rows.extend(imd.proposals.iter().map(Row::from_imd_proposal));
+                    for (key, page) in &imd.cached_pages {
+                        rows.push(Row::from_imd_cached(key, page));
+                    }
+                    for (name, bytes) in &imd.quarantined_items {
+                        rows.push(Row::from_imd_quarantined(name, *bytes));
+                    }
+                }
+            }
+            WorkTabId::Malibu => {
+                if let Some(host) = self.local.malibu.loaded() {
+                    rows.extend(host.proposals.iter().map(Row::from_malibu_proposal));
+                }
+            }
+            _ => {}
         }
+        rows
     }
 
     pub(crate) fn sync_tab_rows(&mut self, tab: WorkTabId, cx: &App) {
@@ -1509,46 +1546,38 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn active_tab_empty_copy(&self, has_filter: bool) -> (&'static str, String) {
-        let spec = self.active_tab.spec();
+        let tab = self.active_tab;
+        let spec = tab.spec();
         if has_filter {
-            return (
-                "No matching records",
-                format!("Try clearing filters ({}).", spec.filter_hint),
-            );
+            let hint = format!("Try clearing filters ({}).", spec.filter_hint);
+            return ("No matching records", hint);
         }
-        if self.active_tab == WorkTabId::Darkbloom {
+        if tab == WorkTabId::Darkbloom {
             let lease = self.live_darkbloom_lease_state();
-            return self
-                .darkbloom
-                .empty_copy(self.service.platform_capabilities(), &lease);
+            let caps = self.service.platform_capabilities();
+            return self.darkbloom.empty_copy(caps, &lease);
         }
-        if self.active_tab == WorkTabId::Taskmarket {
-            let d = "Search or paste taskmarket.dev/tasks/<id> above, or click Refresh when Cloud is allowed.";
-            return ("No live records yet", d.into());
-        }
-        if let Some((loaded, err)) = self.local_load_status(self.active_tab) {
-            if let Some(r) = err {
-                return ("Local snapshot error", r.to_owned());
+        let label = spec.label;
+        let items = spec.item_nouns.1;
+        match self.local_load_status(tab) {
+            Some((_, Some(reason))) => ("Local snapshot error", reason.to_owned()),
+            Some((false, None)) => {
+                let hint = format!("{label} not inspected yet. Click Load Snapshot or Refresh.");
+                ("Snapshot not loaded yet", hint)
             }
-            if !loaded {
-                let d = format!(
-                    "{} not inspected yet. Click Load Snapshot or Refresh.",
-                    spec.label
-                );
-                return ("Snapshot not loaded yet", d);
-            }
-            return (
+            Some((true, None)) => (
                 "No local records",
-                format!(
-                    "{} loaded cleanly with 0 {}.",
-                    spec.label, spec.item_nouns.1
-                ),
-            );
+                format!("{label} loaded cleanly with 0 {items}."),
+            ),
+            None => {
+                let detail = if tab == WorkTabId::Taskmarket {
+                    "Search or paste taskmarket.dev/tasks/<id> above, or click Refresh when Cloud is allowed.".into()
+                } else {
+                    format!("No live {items} loaded for this profile yet.")
+                };
+                ("No live records yet", detail)
+            }
         }
-        (
-            "No live records yet",
-            format!("No live {} loaded for this profile yet.", spec.item_nouns.1),
-        )
     }
 
     pub(crate) fn pending_reconcile_count(&self, tab: WorkTabId, cx: &App) -> usize {
@@ -1715,23 +1744,22 @@ impl WorkWorkbenchView {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let is_locked = self.session.read(cx).locked;
-        if row.tab != WorkTabId::Taskmarket || self.break_ui_mode(cx) != BreakUiMode::Normal {
+        let normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
+        let launch =
+            intent == TaskDetailIntent::IsolatedChat && !self.session.read(cx).locked && normal;
+        if row.tab != WorkTabId::Taskmarket || !normal {
             self.select_row_id(row.id.clone(), cx);
-            if intent == TaskDetailIntent::IsolatedChat
-                && !is_locked
-                && self.break_ui_mode(cx) == BreakUiMode::Normal
-            {
+            if launch {
                 self.launch_isolated_taskmarket_draft_ready(&row, w, cx);
             }
             return;
         }
         self.tm.pending_detail_retry = None;
-        if let Some(res) = self.cached_taskmarket_detail(&row) {
-            self.cache_resolved_taskmarket_detail(&res, cx);
-            self.select_row_id(res.id.clone(), cx);
-            if intent == TaskDetailIntent::IsolatedChat && !is_locked {
-                self.launch_isolated_taskmarket_draft_ready(&res, w, cx);
+        if let Some(detail) = self.cached_taskmarket_detail(&row) {
+            self.cache_resolved_taskmarket_detail(&detail, cx);
+            self.select_row_id(detail.id.clone(), cx);
+            if launch {
+                self.launch_isolated_taskmarket_draft_ready(&detail, w, cx);
             } else {
                 self.error_notice = None;
                 cx.notify();
@@ -1839,10 +1867,14 @@ impl WorkWorkbenchView {
         );
         if started {
             self.refresh_busy = true;
-            self.error_notice = None;
-            self.status_notice = Some(spec.msg);
-            cx.notify();
+            self.succeed(spec.msg, cx);
         }
+    }
+
+    fn accept_taskmarket_detail(&mut self, detail: &WorkItemRow, cx: &App) {
+        self.tm.pending_detail_retry = None;
+        self.cache_resolved_taskmarket_detail(detail, cx);
+        self.select_taskmarket_id(detail.id.clone());
     }
 
     fn fetch_taskmarket_detail_for_row(
@@ -1855,6 +1887,14 @@ impl WorkWorkbenchView {
         let Some(snap) = self.visible_snapshot(cx) else {
             return;
         };
+        let retry = move |this: &mut Self, row: WorkItemRow, error: String, cx: &mut Cx| {
+            this.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
+                row,
+                intent,
+                error: error.clone(),
+            });
+            this.fail(error, cx);
+        };
         let op = TaskmarketFetchOp::Detail {
             task_id: row.id.clone(),
             link: row.identifier.clone(),
@@ -1865,62 +1905,43 @@ impl WorkWorkbenchView {
         let tm = "Managed Tor daemon is not running yet. Start Tor or switch Tor to Direct, then click Retry.";
         let work = match self.taskmarket_request(op, &snap, (lm, nm, tm)) {
             Ok(v) => v,
-            Err(msg) => {
-                self.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
-                    row,
-                    intent,
-                    error: msg.clone(),
-                });
-                return self.fail(msg, cx);
-            }
+            Err(error) => return retry(self, row, error, cx),
         };
         self.tm.pending_detail_retry = None;
         let spec = FetchSpec::new(&snap, format!("Loading full brief for {}…", row.id));
         let win_h = w.window_handle();
-        self.spawn_private_cloud_fetch(
-            spec,
-            work,
-            move |this, out, cx| {
-                if !cx.windows().contains(&win_h) {
+        let finish = move |view: &mut Self, out: TaskmarketFetchOutcome, cx: &mut Cx| {
+            if !cx.windows().contains(&win_h) {
+                return;
+            }
+            let Some(detail) = out.resolved_detail else {
+                let error = out
+                    .error
+                    .unwrap_or_else(|| format!("Could not load full brief for {}.", row.id));
+                return retry(view, row, error, cx);
+            };
+            view.accept_taskmarket_detail(&detail, cx);
+            if detail.flagged_untrusted {
+                let error = out.error.unwrap_or_else(|| FLAGGED_BRIEF.into());
+                return view.fail(error, cx);
+            }
+            if intent == TaskDetailIntent::IsolatedChat {
+                let Some(on_tab) = view.launch_isolated_taskmarket_draft_in_window(&detail, cx)
+                else {
                     return;
-                }
-                if let Some(d) = out.resolved_detail {
-                    this.tm.pending_detail_retry = None;
-                    this.cache_resolved_taskmarket_detail(&d, cx);
-                    this.select_taskmarket_id(d.id.clone());
-                    if d.flagged_untrusted {
-                        let fb = "Refusing isolated draft launch for flagged/untrusted task brief."
-                            .into();
-                        this.fail(out.error.unwrap_or(fb), cx);
-                    } else if intent == TaskDetailIntent::IsolatedChat {
-                        let Some(on_tab) = this.launch_isolated_taskmarket_draft_in_window(&d, cx)
-                        else {
-                            return;
-                        };
-                        let activated = cx
-                            .update_window(win_h, |_, w, cx| {
-                                on_tab && this.activate_taskmarket_draft(w, cx)
-                            })
-                            .unwrap_or(false);
-                        this.finish_isolated_taskmarket_draft_notice(&d.id, activated, cx);
-                    } else {
-                        this.status_notice = out.notice;
-                        this.error_notice = out.error;
-                    }
-                } else {
-                    let e = out
-                        .error
-                        .unwrap_or_else(|| format!("Could not load full brief for {}.", row.id));
-                    this.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
-                        row,
-                        intent,
-                        error: e.clone(),
-                    });
-                    this.fail(e, cx);
-                }
-            },
-            cx,
-        );
+                };
+                let activated = cx
+                    .update_window(win_h, |_, window, cx| {
+                        on_tab && view.activate_taskmarket_draft(window, cx)
+                    })
+                    .unwrap_or(false);
+                view.finish_isolated_taskmarket_draft_notice(&detail.id, activated, cx);
+            } else {
+                view.status_notice = out.notice;
+                view.error_notice = out.error;
+            }
+        };
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
     }
 
     fn run_taskmarket_fetch(&mut self, op: TaskmarketFetchOp, cx: &mut Cx) {
@@ -1936,34 +1957,28 @@ impl WorkWorkbenchView {
             Err(m) => return self.fail(m, cx),
         };
         let spec = FetchSpec::new(&snap, "Loading live Taskmarket data…");
-        self.spawn_private_cloud_fetch(
-            spec,
-            work,
-            move |this, out, cx| {
-                if is_all && (out.rows.is_some() || out.highlighted.is_some()) {
-                    this.tm.resolved_details.clear();
-                    this.tm.pending_detail_retry = None;
-                }
-                if let Some(rows) = out.rows {
-                    this.tm.live_rows = rows;
-                    this.sync_tab_rows(WorkTabId::Taskmarket, cx);
-                }
-                if let Some(d) = out.resolved_detail {
-                    this.cache_resolved_taskmarket_detail(&d, cx);
-                    this.tm.pending_detail_retry = None;
-                    this.select_taskmarket_id(d.id);
-                }
-                if out.highlighted.is_some() || out.highlighted_partial_error.is_some() {
-                    this.tm.highlighted_partial_error = out.highlighted_partial_error;
-                }
-                if let Some(hl) = out.highlighted {
-                    this.tm.highlighted_rows = hl;
-                }
-                this.status_notice = out.notice;
-                this.error_notice = out.error;
-            },
-            cx,
-        );
+        let finish = move |view: &mut Self, out: TaskmarketFetchOutcome, cx: &mut Cx| {
+            if is_all && (out.rows.is_some() || out.highlighted.is_some()) {
+                view.tm.resolved_details.clear();
+                view.tm.pending_detail_retry = None;
+            }
+            if let Some(rows) = out.rows {
+                view.tm.live_rows = rows;
+                view.sync_tab_rows(WorkTabId::Taskmarket, cx);
+            }
+            if let Some(d) = out.resolved_detail {
+                view.accept_taskmarket_detail(&d, cx);
+            }
+            if out.highlighted.is_some() || out.highlighted_partial_error.is_some() {
+                view.tm.highlighted_partial_error = out.highlighted_partial_error;
+            }
+            if let Some(hl) = out.highlighted {
+                view.tm.highlighted_rows = hl;
+            }
+            view.status_notice = out.notice;
+            view.error_notice = out.error;
+        };
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
     }
 
     pub(crate) fn refresh_live_daemon_dots(
@@ -1987,88 +2002,66 @@ impl WorkWorkbenchView {
                 || self
                     .live_dots
                     .checked_at
-                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)))
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10)))
         {
             return;
         }
-        let mac_si = is_apple_silicon_host(self.service.platform_capabilities());
-        let is_fixture = self.service.is_fixture_mode();
+        let local_host = is_apple_silicon_host(self.service.platform_capabilities())
+            && !self.service.is_fixture_mode();
         let data_dir = self.data_dir();
         let home_dir = data_dir.as_deref().map(|d| self.user_home_dir(d));
         let ant_ctx = self.antseed_mcp_ctx(s);
         let db_ctx = self.darkbloom_mcp_ctx(s);
-        let check_malibu = mac_si && !is_fixture;
-        let check_darkbloom = mac_si
-            && !is_fixture
+        let check_darkbloom = local_host
             && self.active_tab != WorkTabId::Darkbloom
             && (self.is_network_allowed(s) || allow_local_darkbloom);
         self.live_dots.cancel();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let probe = move || {
+            let cancelled = || flag.load(Ordering::Acquire);
+            if cancelled() {
+                return None;
+            }
+            let antseed = data_dir
+                .as_deref()
+                .and_then(|dir| antseed_health(dir, &ant_ctx).ok())
+                .is_some_and(|result| antseed_is_running(&result.health));
+            if cancelled() {
+                return None;
+            }
+            let malibu = local_host && is_verified_malibu_owner_socket();
+            if cancelled() {
+                return None;
+            }
+            let darkbloom = data_dir
+                .zip(home_dir)
+                .filter(|_| check_darkbloom)
+                .map(|(dir, home)| probe_darkbloom_running_blocking(&dir, &home, &db_ctx));
+            Some((darkbloom, antseed, malibu))
+        };
         let handle = self.service.runtime_bridge().handle();
+        let abort: CancelTask = Box::new(move || cancel.store(true, Ordering::Release));
         spawn_guarded(
             self,
             cx,
             &self.service,
-            (
-                &self.live_dots.slot,
-                Some(Box::new(move || {
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
-                })),
-            ),
+            (&self.live_dots.slot, Some(abort)),
             |this, cx| this.work_guard(this.live_dots.generation, false, cx),
-            async move {
-                handle
-                    .spawn_blocking(move || {
-                        use std::sync::atomic::Ordering;
-                        if cancel_bg.load(Ordering::Acquire) {
-                            return None;
-                        }
-                        let ant = data_dir.as_deref().is_some_and(|dir| {
-                            dispatch_antseed_mcp_tool(
-                                dir,
-                                "cloak_antseed_health",
-                                &json!({}),
-                                &ant_ctx,
-                            )
-                            .ok()
-                            .and_then(|v| v.get("health").cloned())
-                            .and_then(|h| serde_json::from_value(h).ok())
-                            .is_some_and(|h| antseed_is_running(&h))
-                        });
-                        if cancel_bg.load(Ordering::Acquire) {
-                            return None;
-                        }
-                        let mal = check_malibu && is_verified_malibu_owner_socket();
-                        if cancel_bg.load(Ordering::Acquire) {
-                            return None;
-                        }
-                        let db = if check_darkbloom
-                            && let (Some(dir), Some(home)) =
-                                (data_dir.as_deref(), home_dir.as_deref())
-                        {
-                            Some(probe_darkbloom_running_blocking(dir, home, &db_ctx))
-                        } else {
-                            None
-                        };
-                        Some((db, ant, mal))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-            },
+            async move { handle.spawn_blocking(probe).await.ok().flatten() },
             |this, out, cx| {
-                let Some((db, ant, mal)) = out else {
+                let Some((darkbloom, antseed, malibu)) = out else {
                     return;
                 };
-                let next_db = db.unwrap_or(this.live_dots.darkbloom_running);
-                let changed = this.live_dots.darkbloom_running != next_db
-                    || this.live_dots.antseed_running != ant
-                    || this.live_dots.malibu_running != mal;
-                this.live_dots.darkbloom_running = next_db;
-                this.live_dots.antseed_running = ant;
-                this.live_dots.malibu_running = mal;
-                this.live_dots.checked_at = Some(std::time::Instant::now());
+                let dots = &mut this.live_dots;
+                let darkbloom = darkbloom.unwrap_or(dots.darkbloom_running);
+                let changed = dots.darkbloom_running != darkbloom
+                    || dots.antseed_running != antseed
+                    || dots.malibu_running != malibu;
+                dots.darkbloom_running = darkbloom;
+                dots.antseed_running = antseed;
+                dots.malibu_running = malibu;
+                dots.checked_at = Some(Instant::now());
                 if changed {
                     cx.notify();
                 }
@@ -2164,12 +2157,10 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn open_proposal_for_row(&mut self, row: &WorkItemRow, cx: &mut Cx) {
-        let Some(snap) = self.snapshot_or_fail(cx) else {
+        let locked = "Unlock Cloak before opening approval review.";
+        let Some(snap) = self.unlocked_snapshot(locked, cx) else {
             return;
         };
-        if snap.locked {
-            return self.fail("Unlock Cloak before opening approval review.", cx);
-        }
         if let Some(cid) = row.chain_id
             && row.tab == WorkTabId::Taskmarket
             && let Some(m) = check_visa_tempo_collision(cid, &row.id, &self.visa_active_tempo_tasks)
@@ -2204,15 +2195,10 @@ impl WorkWorkbenchView {
         let Ok(effect_digest_sha256) = cloak_core::jcs::sha256_prefixed_jcs(&eff_p) else {
             return self.fail("Failed to compute JCS digest.", cx);
         };
-        let prof = match snap.security_profile {
-            SecurityProfile::LocalOnly => "localOnly",
-            SecurityProfile::AnonCloud => "anonCloud",
-            SecurityProfile::PrivateCloud => "privateCloud",
-        };
         let pos_p = json!({
             "policyEpoch": snap.policy_epoch, "serviceGeneration": snap.service_generation,
             "offlineSessionEnforced": snap.offline_session_enforced, "torAvailable": snap.tor_available,
-            "securityProfile": prof,
+            "securityProfile": snap.security_profile.as_str(),
         });
         let Ok(posture_hash) = cloak_core::jcs::sha256_prefixed_jcs(&pos_p) else {
             return self.fail("Failed to compute posture hash.", cx);
@@ -2262,15 +2248,14 @@ impl WorkWorkbenchView {
         };
         let live_sess = AppSession::from_snapshot(&snap);
         let posture = Self::live_posture(&live_sess, self.fetch_token.revision);
-        if let Some(d) = self.proposal_drawer.as_mut()
-            && !d.revalidate(posture)
-        {
-            let m = d.stale_reason.clone().unwrap_or_default();
-            return self.fail(m, cx);
-        }
-        let Some(ds) = self.proposal_drawer.clone() else {
+        let Some(drawer) = self.proposal_drawer.as_mut() else {
             return;
         };
+        if !drawer.revalidate(posture) {
+            let reason = drawer.stale_reason.clone().unwrap_or_default();
+            return self.fail(reason, cx);
+        }
+        let ds = drawer.clone();
         if let Some(r) = self.proposal_block_reason(&ds, &live_sess) {
             return self.fail(r, cx);
         }
@@ -2333,19 +2318,14 @@ impl WorkWorkbenchView {
         if ds.operation_id == "arkhai.approve_agent_proposal.v3"
             && self.break_ui_mode(cx) == BreakUiMode::Normal
         {
-            let Some(snap) = self.snapshot_or_fail(cx) else {
+            let locked = "Unlock Cloak before declining an Arkhai proposal.";
+            if self.unlocked_snapshot(locked, cx).is_none() {
+                return;
+            }
+            let Some(journal) = self.proposal_journal(cx) else {
                 return;
             };
-            if snap.locked {
-                return self.fail("Unlock Cloak before declining an Arkhai proposal.", cx);
-            }
-            let Some(dir) = self.data_dir() else {
-                return self.fail("Profile data directory is unavailable.", cx);
-            };
-            let Ok(j) = ArkhaiJournal::open(&dir) else {
-                return self.fail("Could not open Arkhai journal.", cx);
-            };
-            if let Err(e) = j.resolve_proposal(&ds.row_id, false, chrono::Utc::now()) {
+            if let Err(e) = journal.resolve_proposal(&ds.row_id, false, chrono::Utc::now()) {
                 return self.fail(format!("Proposal decline failed: {e}"), cx);
             }
             self.proposal_drawer = None;
@@ -2359,63 +2339,46 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn batch_reconcile_active_tab(&mut self, cx: &mut Cx) {
-        let Some(snap) = self.snapshot_or_fail(cx) else {
+        let locked = "Unlock Cloak before inspecting pending Work operations.";
+        let Some(snap) = self.unlocked_snapshot(locked, cx) else {
             return;
         };
-        if snap.locked {
-            return self.fail(
-                "Unlock Cloak before inspecting pending Work operations.",
-                cx,
-            );
-        }
         let normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
         if normal && self.active_tab == WorkTabId::Darkbloom {
             let l = self.live_darkbloom_lease_state();
             return self.succeed(format!("Darkbloom: {} — {}", l.badge, l.detail), cx);
         }
-        if normal && self.active_tab == WorkTabId::Arkhai {
-            return match &self.arkhai.snapshot {
-                LiveLoadState::NotLoaded => self.succeed(
-                    "Arkhai SCM snapshot not loaded yet — click Load Snapshot first.",
-                    cx,
-                ),
-                LiveLoadState::Error { reason } => {
-                    self.fail(format!("Arkhai SCM snapshot error: {reason}"), cx)
-                }
-                LiveLoadState::Loaded(s) => {
-                    let g = &s.action_graph;
-                    let tot = g.in_flight_tx_count
-                        + s.reclaimable_deal_count
-                        + s.pending_proposal_count
-                        + g.expired_demand_count;
-                    let m = if tot == 0 {
-                        format!(
-                            "Arkhai SCM loaded ({} deals): 0 in-flight, 0 reclaimable, 0 pending proposals.",
-                            s.deals.len()
-                        )
-                    } else {
-                        format!(
-                            "Arkhai SCM: {} in-flight, {} reclaimable, {} pending proposals, {} expired.",
-                            g.in_flight_tx_count,
-                            s.reclaimable_deal_count,
-                            s.pending_proposal_count,
-                            g.expired_demand_count
-                        )
-                    };
-                    self.succeed(m, cx);
-                }
-            };
-        }
-        let lbl = self.active_tab.spec().label;
-        if normal && let Some((loaded, err)) = self.local_load_status(self.active_tab) {
-            if let Some(r) = err {
-                return self.fail(format!("{lbl} snapshot error: {r}"), cx);
+        let tab = self.active_tab;
+        let lbl = tab.spec().label;
+        if normal && let Some((loaded, error)) = self.local_load_status(tab) {
+            if let Some(reason) = error {
+                return self.fail(format!("{lbl} snapshot error: {reason}"), cx);
             }
             if !loaded {
-                return self.succeed(
-                    format!("{lbl} local state not loaded yet — click Load Snapshot first."),
-                    cx,
-                );
+                let resource = pick(tab == WorkTabId::Arkhai, "snapshot", "local state");
+                let message =
+                    format!("{lbl} {resource} not loaded yet — click Load Snapshot first.");
+                return self.succeed(message, cx);
+            }
+            if tab == WorkTabId::Arkhai
+                && let Some(snapshot) = self.arkhai.snapshot.loaded()
+            {
+                let graph = &snapshot.action_graph;
+                let in_flight = graph.in_flight_tx_count;
+                let reclaimable = snapshot.reclaimable_deal_count;
+                let pending = snapshot.pending_proposal_count;
+                let expired = graph.expired_demand_count;
+                let message = if in_flight + reclaimable + pending + expired == 0 {
+                    let count = snapshot.deals.len();
+                    format!(
+                        "Arkhai SCM loaded ({count} deals): 0 in-flight, 0 reclaimable, 0 pending proposals."
+                    )
+                } else {
+                    format!(
+                        "Arkhai SCM: {in_flight} in-flight, {reclaimable} reclaimable, {pending} pending proposals, {expired} expired."
+                    )
+                };
+                return self.succeed(message, cx);
             }
         }
         let online = !snap.offline_session_enforced
@@ -2458,34 +2421,23 @@ impl WorkWorkbenchView {
         if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return None;
         }
-        let snap = self.snapshot_or_fail(cx)?;
-        if snap.locked {
-            self.fail(
-                "Unlock Cloak before opening an isolated Taskmarket draft.",
-                cx,
-            );
-            return None;
-        }
+        self.unlocked_snapshot(
+            "Unlock Cloak before opening an isolated Taskmarket draft.",
+            cx,
+        )?;
         if row.flagged_untrusted {
-            self.fail(
-                "Refusing isolated draft launch for flagged/untrusted task brief.",
-                cx,
-            );
+            self.fail(FLAGGED_BRIEF, cx);
             return None;
         }
-        let draft = match IsolatedTaskmarketDraft::build(
+        let draft = IsolatedTaskmarketDraft::build(
             &row.id,
             &row.title,
             row.chain_id,
             row.public_brief.as_ref(),
             &row.subtitle,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.fail(e, cx);
-                return None;
-            }
-        };
+        )
+        .map_err(|error| self.fail(error, cx))
+        .ok()?;
         debug_assert!(draft.invariants_hold());
         let _ = self.service.workspace_open_isolated_work_thread(
             "taskmarket",
@@ -2646,26 +2598,16 @@ impl WorkWorkbenchView {
         );
         let spec = FetchSpec::new(&snap, format!("Loading live SCM orderbook from {url}…"));
         let work = async move {
-            fetch_live_listings(&url, None, hrs, true, prof, off, chrono::Utc::now(), false)
-                .await
-                .map_err(|e| e.to_string())
+            let value =
+                fetch_live_listings(&url, None, hrs, true, prof, off, chrono::Utc::now(), false)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let count = human_plural(value.listings.len(), "listing", "listings");
+            Ok((value, format!("Fetched {count} from Arkhai SCM registry.")))
         };
-        self.spawn_private_cloud_fetch(
-            spec,
-            work,
-            |this, res, cx| match res {
-                Ok(b) => {
-                    let n = human_plural(b.listings.len(), "listing", "listings");
-                    this.arkhai.orderbook = LiveLoadState::Loaded(b);
-                    this.succeed(format!("Fetched {n} from Arkhai SCM registry."), cx);
-                }
-                Err(r) => {
-                    this.arkhai.orderbook = LiveLoadState::Error { reason: r.clone() };
-                    this.fail(format!("Arkhai orderbook fetch failed: {r}"), cx);
-                }
-            },
-            cx,
-        );
+        let assign = |view: &mut Self, state| view.arkhai.orderbook = state;
+        let finish = Self::load_completion("Arkhai orderbook fetch failed", assign, |_, _| {});
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
     }
 
     pub(crate) fn run_arkhai_route_intent(&mut self, cx: &mut Cx) {
@@ -2790,19 +2732,17 @@ impl WorkWorkbenchView {
     }
 
     fn execute_arkhai_approved_drawer(&mut self, ds: &WorkProposalDrawer, cx: &mut Cx) {
-        let Some(dir) = self.data_dir() else {
-            return self.fail("Profile data directory is unavailable.", cx);
-        };
-        let Ok(j) = ArkhaiJournal::open(&dir) else {
-            return self.fail("Could not open Arkhai journal.", cx);
+        let Some(journal) = self.proposal_journal(cx) else {
+            return;
         };
         let now = chrono::Utc::now();
         let get_deal = || {
-            j.get_deal(&ds.row_id)
+            journal
+                .get_deal(&ds.row_id)
                 .map_err(|_| "Arkhai deal not found.".to_owned())
         };
         let res: Result<(String, bool), String> = match ds.operation_id.as_str() {
-            "arkhai.approve_agent_proposal.v3" => j
+            "arkhai.approve_agent_proposal.v3" => journal
                 .resolve_proposal(&ds.row_id, true, now)
                 .map(|(_, d)| {
                     let m = d.map_or_else(
@@ -2832,7 +2772,8 @@ impl WorkWorkbenchView {
                         return Err("Deal reclaim deadline passed; re-stage fresh terms.".into());
                     }
                     if d.step_a_approved_at_utc.is_none() {
-                        j.approve_step_a(&d.deal_id, &d.terms.approval_digest_a, now)
+                        journal
+                            .approve_step_a(&d.deal_id, &d.terms.approval_digest_a, now)
                             .map_err(|e| format!("Step A binding failed: {e}"))?;
                     }
                     let nl = d.network.label();
@@ -2843,12 +2784,13 @@ impl WorkWorkbenchView {
                     Ok((m, true))
                 } else {
                     let approved = if d.step_a_approved_at_utc.is_none() {
-                        j.approve_step_a(&d.deal_id, &d.terms.approval_digest_a, now)
+                        journal
+                            .approve_step_a(&d.deal_id, &d.terms.approval_digest_a, now)
                             .map_err(|e| format!("Escrow lock failed: {e}"))?
                     } else {
                         d
                     };
-                    let l = j
+                    let locked = journal
                         .approve_step_b(
                             &approved.deal_id,
                             &approved.terms.approval_digest_b,
@@ -2858,11 +2800,11 @@ impl WorkWorkbenchView {
                         )
                         .map_err(|e| format!("Escrow lock failed: {e}"))?;
                     let (a, st) = (
-                        format_usd_cents(l.terms.total_cents),
-                        arkhai_stage_label(l.stage),
+                        format_usd_cents(locked.terms.total_cents),
+                        arkhai_stage_label(locked.stage),
                     );
                     Ok((
-                        format!("Locked simulation escrow {} ({a} · {st}).", l.deal_id),
+                        format!("Locked simulation escrow {} ({a} · {st}).", locked.deal_id),
                         true,
                     ))
                 }
@@ -2900,13 +2842,13 @@ impl WorkWorkbenchView {
                     );
                     Ok((m, false))
                 } else {
-                    let r = j
+                    let reclaimed = journal
                         .settle_or_reclaim(&d.deal_id, "reclaim", now)
                         .map_err(|e| format!("Escrow reclaim failed: {e}"))?;
                     Ok((
                         format!(
                             "Reclaimed simulation escrow {} (100% cap recovered).",
-                            r.deal_id
+                            reclaimed.deal_id
                         ),
                         true,
                     ))
@@ -3109,27 +3051,22 @@ impl WorkWorkbenchView {
 
     pub(crate) fn evaluate_bio_gate(&self, s: &AppSession) -> ScienceNetworkGate {
         let (tp, tu) = self.live_managed_tor_endpoint();
-        let (prof, req_t, anon) =
-            self.local
-                .bio
-                .loaded()
-                .map_or((SciencePrivacyProfile::LocalOnly, false, false), |b| {
-                    (
-                        b.runtime_config.privacy_profile,
-                        b.runtime_config.require_tor,
-                        b.runtime_config.allow_anon_public_reads,
-                    )
-                });
+        let defaults = ScienceRuntimeConfig::default();
+        let config = self
+            .local
+            .bio
+            .loaded()
+            .map_or(&defaults, |bio| &bio.runtime_config);
         let p = s.tor_available.then_some(tp).flatten();
         let u = s.tor_available.then_some(tu.as_deref()).flatten();
         ScienceNetworkGate::evaluate(
             s.security_profile,
             s.offline_session_enforced,
-            prof,
-            req_t,
+            config.privacy_profile,
+            config.require_tor,
             p,
             u,
-            anon,
+            config.allow_anon_public_reads,
         )
     }
 
@@ -3197,13 +3134,8 @@ impl WorkWorkbenchView {
             } else {
                 PearlSpendSummary {
                     utc_day: pearl_utc_day(now),
-                    settled_today_micro_usd: 0,
-                    in_flight_reserved_micro_usd: 0,
-                    effective_today_micro_usd: 0,
-                    session_settled_micro_usd: 0,
-                    session_effective_micro_usd: 0,
-                    active_turns: 0,
                     daily_spend: persisted.daily_spend.clone(),
+                    ..Default::default()
                 }
             };
             let has_key = has_stored_pearl_api_key(dir);
@@ -3239,38 +3171,30 @@ impl WorkWorkbenchView {
 
     pub(crate) fn set_pearl_residency(&mut self, res: PearlResidency, cx: &mut Cx) {
         let custom = if res == PearlResidency::EnterpriseCustom {
-            let cand = self.filter_query.trim();
-            let raw = if !cand.is_empty() {
-                cand.to_owned()
-            } else {
-                self.local
-                    .pearl
-                    .loaded()
-                    .and_then(|p| p.persisted.profile.custom_base_url.clone())
-                    .unwrap_or_default()
-            };
-            match validate_custom_base_url(&raw) {
-                Ok(u) => Some(u),
-                Err(e) => {
-                    let m = format!(
-                        "Enterprise Custom URL rejected ({e}). Enter a public https:// endpoint above first."
-                    );
-                    return self.fail(m, cx);
-                }
+            let saved = self
+                .local
+                .pearl
+                .loaded()
+                .and_then(|state| state.persisted.profile.custom_base_url.as_deref());
+            let input = self.filter_query.trim();
+            let raw = pick(input.is_empty(), saved.unwrap_or_default(), input);
+            match validate_custom_base_url(raw) {
+                Ok(url) => Some(url),
+                Err(error) => return self.fail(format!(
+                    "Enterprise Custom URL rejected ({error}). Enter a public https:// endpoint above first."
+                ), cx),
             }
         } else {
             None
         };
         let f = |dir: &Path| {
-            mutate_pearl_state(dir, |st| {
-                st.profile.residency = res;
-                if let Some(u) = custom.clone() {
-                    st.profile.custom_base_url = Some(u);
+            mutate_pearl_state(dir, |state| {
+                state.profile.residency = res;
+                if custom.is_some() {
+                    state.profile.custom_base_url = custom;
                 }
-                Ok(())
+                Ok(format!("Persisted Pearl residency: {}.", res.label()))
             })
-            .map_err(|e| e.to_string())?;
-            Ok(format!("Persisted Pearl residency: {}.", res.label()))
         };
         self.mutate_pearl_and_reload(
             "Unlock Cloak before changing Pearl residency.",
@@ -3282,15 +3206,11 @@ impl WorkWorkbenchView {
 
     pub(crate) fn toggle_pearl_via_tor(&mut self, cx: &mut Cx) {
         let f = |dir: &Path| {
-            let v = mutate_pearl_state(dir, |st| {
-                st.profile.via_tor = !st.profile.via_tor;
-                Ok(st.profile.via_tor)
+            mutate_pearl_state(dir, |state| {
+                state.profile.via_tor = !state.profile.via_tor;
+                let route = pick(state.profile.via_tor, "Tor SOCKS5", "Direct HTTPS");
+                Ok(format!("Pearl transport saved: {route}."))
             })
-            .map_err(|e| e.to_string())?;
-            Ok(format!(
-                "Pearl transport saved: {}.",
-                pick(v, "Tor SOCKS5", "Direct HTTPS")
-            ))
         };
         self.mutate_pearl_and_reload(
             "Unlock Cloak before changing Pearl routing.",
@@ -3302,10 +3222,9 @@ impl WorkWorkbenchView {
 
     pub(crate) fn clear_pearl_ui_receipts(&mut self, cx: &mut Cx) {
         let f = |dir: &Path| {
-            let (n, _) = clear_pearl_receipts_preserving_spend(dir, chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
+            let (count, _) = clear_pearl_receipts_preserving_spend(dir, chrono::Utc::now())?;
             Ok(format!(
-                "Cleared {n} displayed Pearl receipt(s); durable UTC daily spend preserved."
+                "Cleared {count} displayed Pearl receipt(s); durable UTC daily spend preserved."
             ))
         };
         self.mutate_pearl_and_reload(
@@ -3337,8 +3256,7 @@ impl WorkWorkbenchView {
                 ..Default::default()
             };
             let rcpt = PearlUsageReceipt::new_redacted(&prof, inp);
-            record_pearl_receipt_durable(dir, rcpt, 0, chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
+            record_pearl_receipt_durable(dir, rcpt, 0, chrono::Utc::now())?;
             Ok(format!(
                 "Recorded {} into durable Pearl UTC daily spend ledger.",
                 format_usd_micros(micro_usd)
@@ -3459,27 +3377,17 @@ impl WorkWorkbenchView {
         };
         let spec = FetchSpec::new(&snap, "Loading live POIDH v3 bounties…");
         let work = async move {
-            fetch_poidh_bounties_feed(&filter, &policy)
+            let value = fetch_poidh_bounties_feed(&filter, &policy)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.to_string())?;
+            let count = human_plural(value.items.len(), "v3 bounty", "v3 bounties");
+            Ok((value, format!("Loaded {count} from poidh.xyz.")))
         };
-        self.spawn_private_cloud_fetch(
-            spec,
-            work,
-            |this, res, cx| match res {
-                Ok(f) => {
-                    let n = human_plural(f.items.len(), "v3 bounty", "v3 bounties");
-                    this.local.poidh_feed = LiveLoadState::Loaded(f);
-                    this.sync_tab_rows(WorkTabId::Poidh, cx);
-                    this.succeed(format!("Loaded {n} from poidh.xyz."), cx);
-                }
-                Err(r) => {
-                    this.local.poidh_feed = LiveLoadState::Error { reason: r.clone() };
-                    this.fail(format!("POIDH feed failed: {r}"), cx);
-                }
-            },
-            cx,
-        );
+        let assign = |view: &mut Self, state| view.local.poidh_feed = state;
+        let finish = Self::load_completion("POIDH feed failed", assign, |view, cx| {
+            view.sync_tab_rows(WorkTabId::Poidh, cx)
+        });
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
     }
 
     pub(crate) fn load_imd_state(&mut self, cx: &mut Cx) {
@@ -3585,27 +3493,15 @@ impl WorkWorkbenchView {
             abort: Some(Box::new(move || ImdController::cancel(&cid))),
         };
         let work = async move {
-            ImdController::inspect_or_cached(&dir, &route, &pol, Some(&req_id))
+            let value = ImdController::inspect_or_cached(&dir, &route, &pol, Some(&req_id))
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|error| error.to_string())?;
+            let notice = format!("IMD synced: {}", value.summary);
+            Ok((value, notice))
         };
-        self.spawn_private_cloud_fetch(
-            spec,
-            work,
-            |this, res, cx| match res {
-                Ok(rep) => {
-                    let s = rep.summary.clone();
-                    this.local.imd_live = LiveLoadState::Loaded(rep);
-                    this.load_imd_state(cx);
-                    this.succeed(format!("IMD synced: {s}"), cx);
-                }
-                Err(r) => {
-                    this.local.imd_live = LiveLoadState::Error { reason: r.clone() };
-                    this.fail(format!("IMD live fetch failed: {r}"), cx);
-                }
-            },
-            cx,
-        );
+        let assign = |view: &mut Self, state| view.local.imd_live = state;
+        let finish = Self::load_completion("IMD live fetch failed", assign, Self::load_imd_state);
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
     }
 
     pub(crate) fn load_malibu_state(&mut self, cx: &mut Cx) {
@@ -3738,36 +3634,14 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn read_only_antseed_health(&self, s: &AppSession) -> AntseedHealthReadout {
-        let fb = "http://127.0.0.1:8377/v1";
-        let Some(dir) = self.data_dir() else {
-            return AntseedHealthReadout {
-                buyer_loopback_url: fb.into(),
-                error: Some("Profile data directory unavailable.".into()),
+        self.data_dir()
+            .ok_or_else(|| "Profile data directory unavailable.".to_owned())
+            .and_then(|dir| antseed_health(&dir, &self.antseed_mcp_ctx(s)))
+            .unwrap_or_else(|error| AntseedHealthReadout {
+                buyer_loopback_url: ANTSEED_LOOPBACK.into(),
+                error: Some(error),
                 ..Default::default()
-            };
-        };
-        match dispatch_antseed_mcp_tool(
-            &dir,
-            "cloak_antseed_health",
-            &json!({}),
-            &self.antseed_mcp_ctx(s),
-        ) {
-            Ok(v) => AntseedHealthReadout {
-                health: v
-                    .get("health")
-                    .cloned()
-                    .and_then(|h| serde_json::from_value(h).ok())
-                    .unwrap_or_default(),
-                pending_proposals: vu(&v, &["pendingProposalCount"]).unwrap_or(0) as usize,
-                buyer_loopback_url: vs(&v, &["buyerLoopbackUrl"]).unwrap_or_else(|| fb.into()),
-                error: None,
-            },
-            Err((_, _, m)) => AntseedHealthReadout {
-                buyer_loopback_url: fb.into(),
-                error: Some(m),
-                ..Default::default()
-            },
-        }
+            })
     }
 
     pub(crate) fn read_only_antseed_offers(
@@ -3777,41 +3651,23 @@ impl WorkWorkbenchView {
         cx: &App,
     ) -> AntseedMarketReadout {
         let mode = self.break_ui_mode(cx);
-        let mut out = if mode != BreakUiMode::Normal {
-            AntseedMarketReadout {
-                offers: antseed_preview_offers(mode),
-                has_cache: true,
-                error: None,
-            }
-        } else {
-            let Some(dir) = self.data_dir() else {
-                return AntseedMarketReadout::default();
-            };
+        let mut out = AntseedMarketReadout::default();
+        if mode != BreakUiMode::Normal {
+            out.offers = antseed_preview_offers(mode);
+            out.has_cache = true;
+        } else if let Some(dir) = self.data_dir() {
             let args = json!({ "query": nav.network_query, "maxResults": 50 });
-            match dispatch_antseed_mcp_tool(
-                &dir,
-                "cloak_antseed_market_search",
-                &args,
-                &self.antseed_mcp_ctx(s),
-            ) {
-                Ok(v) => AntseedMarketReadout {
-                    has_cache: vb(&v, &["cached", "hasMarketCache"]).unwrap_or(false),
-                    offers: v
-                        .get("offers")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().enumerate().map(parse_antseed_offer).collect())
-                        .unwrap_or_default(),
-                    error: None,
-                },
-                Err((_, _, m)) => {
-                    return AntseedMarketReadout {
-                        offers: Vec::new(),
-                        has_cache: false,
-                        error: Some(m),
-                    };
+            let ctx = self.antseed_mcp_ctx(s);
+            match dispatch_antseed_mcp_tool(&dir, "cloak_antseed_market_search", &args, &ctx) {
+                Ok(value) => {
+                    out.has_cache = vb(&value, &["cached", "hasMarketCache"]).unwrap_or(false);
+                    if let Some(offers) = value.get("offers").and_then(Value::as_array) {
+                        out.offers = offers.iter().enumerate().map(parse_antseed_offer).collect();
+                    }
                 }
+                Err((_, _, message)) => out.error = Some(message),
             }
-        };
+        }
         filter_and_sort_antseed_offers(&mut out.offers, nav);
         out
     }
@@ -3919,20 +3775,12 @@ fn parse_antseed_offer((ix, val): (usize, &Value)) -> AntseedOfferSelection {
             )
         };
         (tot, free, lbl)
-    } else if let Some(m) = vu(val, &["priceMicroUsd", "inputPriceMicroUsd"]) {
-        let free = f_free.unwrap_or(m == 0);
-        (
-            m,
-            free,
-            pick(free, "Free ($0.00)".into(), format_usd_micros(m)),
-        )
-    } else if let Some(free) = f_free {
-        let m = pick(free, 0, 100_000);
-        (
-            m,
-            free,
-            pick(free, "Free ($0.00)".into(), format_usd_micros(m)),
-        )
+    } else if let Some(price) = vu(val, &["priceMicroUsd", "inputPriceMicroUsd"])
+        .or_else(|| f_free.map(|free| pick(free, 0, 100_000)))
+    {
+        let free = f_free.unwrap_or(price == 0);
+        let label = pick(free, "Free ($0.00)".into(), format_usd_micros(price));
+        (price, free, label)
     } else {
         (0, false, "Price unavailable".into())
     };
@@ -4010,19 +3858,12 @@ fn filter_and_sort_antseed_offers(
         (!nav.free_only || o.is_free)
             && (q.is_empty() || fields.iter().any(|f| f.to_ascii_lowercase().contains(&q)))
     });
-    match nav.sort {
-        AntseedOfferSort::Price => offers.sort_by(|a, b| {
-            a.price_micro_usd
-                .cmp(&b.price_micro_usd)
-                .then(a.offer_id.cmp(&b.offer_id))
-        }),
-        AntseedOfferSort::Latency => offers.sort_by(|a, b| {
-            a.latency_ms
-                .cmp(&b.latency_ms)
-                .then(a.offer_id.cmp(&b.offer_id))
-        }),
-        AntseedOfferSort::Name => {
-            offers.sort_by(|a, b| a.label.cmp(&b.label).then(a.offer_id.cmp(&b.offer_id)))
+    offers.sort_by(|left, right| {
+        match nav.sort {
+            AntseedOfferSort::Price => left.price_micro_usd.cmp(&right.price_micro_usd),
+            AntseedOfferSort::Latency => left.latency_ms.cmp(&right.latency_ms),
+            AntseedOfferSort::Name => left.label.cmp(&right.label),
         }
-    }
+        .then_with(|| left.offer_id.cmp(&right.offer_id))
+    });
 }
