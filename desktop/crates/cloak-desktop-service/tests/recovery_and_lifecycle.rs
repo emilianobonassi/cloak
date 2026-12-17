@@ -1416,6 +1416,251 @@ fn offline_guide_manifest_pages_search_links_and_damaged_fallbacks() {
     );
 }
 
+#[test]
+fn onefold_studio_fixture_and_stale_preview_recheck() {
+    use cloak_desktop_service::domains::preferences::OnefoldAcceptOutcome;
+
+    let dir = TempDir::new().unwrap();
+    let db_dir = dir.path().join("db");
+    let studio = dir.path().join("Studio");
+    std::fs::create_dir_all(studio.join("modules/polish")).unwrap();
+    std::fs::create_dir_all(studio.join("modules/references")).unwrap();
+    std::fs::create_dir_all(studio.join("side/modules")).unwrap();
+    std::fs::create_dir_all(studio.join("team/modules")).unwrap();
+    let outside = dir.path().join("others/modules");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("escape.md"),
+        "---\nwhen: Never\n---\nOUTSIDE_OVERLAY_MUST_NOT_ESCAPE\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("core.md"),
+        "Use grams and millilitres in all recipes.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("onefold.toml"),
+        "schema = 1\noverlays = [\"side\", {path = \"team\", allow_override = true}, \"../others\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("modules/cli.md"),
+        "---\nwhen: Working in the Pi terminal\nruntimes: [pi]\n---\nPrefer a compact status line.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("modules/polish/module.md"),
+        "---\nwhen: Advice on writing\ninline: Focus on the first line\n---\nOpen with the conclusion.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("modules/references/guide.txt"),
+        "References stay outside the profile.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("modules/style.md"),
+        "---\nwhen: Internal glossary\n---\nLeave acronyms alone.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("side/modules/style.md"),
+        "---\nwhen: Internal glossary\n---\nSpell out abbreviations.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("team/modules/polish.md"),
+        "---\nwhen: Advice on writing\ninline: Suggest a title\n---\nBegin editing by suggesting a clear title.\n",
+    )
+    .unwrap();
+
+    let svc = DesktopService::open_production(&db_dir, None).unwrap();
+    let snap_before = list_tree_snapshot(&studio);
+    // Strict Onefold v0.2.3 rejects conflicting unpermitted overlays or escaping paths loudly
+    // (never silently importing the outside `../others` layer), while leaving `Studio` untouched.
+    let raw_studio_res = svc.inspect_onefold_folder_root(&studio);
+    assert_eq!(
+        list_tree_snapshot(&studio),
+        snap_before,
+        "read-only inspection must never mutate the Onefold source folder"
+    );
+    if let Ok(prev) = &raw_studio_res {
+        assert!(
+            !prev
+                .preview
+                .guide_candidates
+                .iter()
+                .any(|g| g.body.contains("OUTSIDE_OVERLAY_MUST_NOT_ESCAPE")),
+            "outside ../others overlay must never be imported silently"
+        );
+        assert!(
+            prev.preview.excluded_references_count >= 1,
+            "modules/references/guide.txt must be excluded by default"
+        );
+    }
+
+    // Verify `../others` overlay does NOT escape into sibling directory when `references/` is in
+    // the valid Onefold v0.2.3 per-module path (`modules/<id>/references/<file>`). Keep one on a
+    // non-overridden folder module (`notes`) because `team/modules/polish.md` is a single-file
+    // override that replaces the base `modules/polish/` folder module when `allow_override = true`.
+    std::fs::remove_dir_all(studio.join("modules/references")).unwrap();
+    std::fs::create_dir_all(studio.join("modules/polish/references")).unwrap();
+    std::fs::write(
+        studio.join("modules/polish/references/guide.txt"),
+        "References stay outside the profile.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(studio.join("modules/notes/references")).unwrap();
+    std::fs::write(
+        studio.join("modules/notes/module.md"),
+        "---\nwhen: Reviewing workshop notes\n---\nKeep dates explicit.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        studio.join("modules/notes/references/checklist.txt"),
+        "Checklist stays outside the profile.\n",
+    )
+    .unwrap();
+    let escape_res = svc.inspect_onefold_folder_root(&studio);
+    assert!(
+        escape_res.is_err(),
+        "Studio with ../others overlay must be rejected, got {escape_res:?}"
+    );
+    // Also isolate `../others` without `side` conflict so an escaping overlay cannot be masked.
+    std::fs::write(
+        studio.join("onefold.toml"),
+        "schema = 1\noverlays = [\"../others\"]\n",
+    )
+    .unwrap();
+    let escape_only = svc.inspect_onefold_folder_root(&studio);
+    assert!(
+        escape_only.is_err(),
+        "isolated ../others overlay must be rejected, got {escape_only:?}"
+    );
+    // Reject absolute and home-relative overlay specs as well.
+    for bad in ["[\"/etc\"]", "[\"~/outside\"]"] {
+        std::fs::write(
+            studio.join("onefold.toml"),
+            format!("schema = 1\noverlays = {bad}\n"),
+        )
+        .unwrap();
+        assert!(
+            svc.inspect_onefold_folder_root(&studio).is_err(),
+            "unsafe overlay {bad} must be rejected"
+        );
+    }
+
+    // Valid Studio copy (permitted `team` override + `pi`-only module + excluded reference):
+    std::fs::write(
+        studio.join("onefold.toml"),
+        "schema = 1\noverlays = [{path = \"team\", allow_override = true}]\n",
+    )
+    .unwrap();
+    let prev1 = svc.inspect_onefold_folder_root(&studio).unwrap();
+    assert!(
+        prev1
+            .preview
+            .guide_candidates
+            .iter()
+            .any(|g| g.id == "cli" && g.restricted_runtimes == vec!["pi".to_owned()])
+    );
+    let polish = prev1
+        .preview
+        .guide_candidates
+        .iter()
+        .find(|g| g.id == "polish")
+        .expect("polish guide resolved");
+    assert!(polish.body.contains("clear title"));
+    assert!(prev1.preview.excluded_references_count >= 1);
+
+    // Import core + polish; repeat adds 0.
+    let sel_core = BTreeSet::from([0usize]);
+    let sel_guides = BTreeSet::from(["polish".to_owned()]);
+    let out1 = svc
+        .accept_onefold_import_if_unchanged(&prev1.preview, &sel_core, &sel_guides, true)
+        .unwrap();
+    assert!(matches!(
+        out1,
+        OnefoldAcceptOutcome::Imported {
+            items: 1,
+            guides: 1
+        }
+    ));
+    let dup = svc
+        .accept_onefold_import_if_unchanged(&prev1.preview, &sel_core, &sel_guides, true)
+        .unwrap();
+    assert!(matches!(
+        dup,
+        OnefoldAcceptOutcome::Imported {
+            items: 0,
+            guides: 0
+        }
+    ));
+
+    // Change core.md twice during review: stale accept must NOT overwrite earlier preference!
+    std::fs::write(studio.join("core.md"), "For drinks, use millilitres.\n").unwrap();
+    let prev2 = svc.inspect_onefold_folder_root(&studio).unwrap();
+    std::fs::write(studio.join("core.md"), "Chop herbs by hand.\n").unwrap();
+    let stale = svc
+        .accept_onefold_import_if_unchanged(&prev2.preview, &sel_core, &BTreeSet::new(), true)
+        .unwrap();
+    let OnefoldAcceptOutcome::Stale { refreshed } = stale else {
+        panic!("expected Stale when core.md changed before accepting, got {stale:?}");
+    };
+    assert!(
+        svc.preferences_snapshot()
+            .items
+            .iter()
+            .any(|i| i.text.contains("grams and millilitres"))
+    );
+    assert!(
+        !svc.preferences_snapshot()
+            .items
+            .iter()
+            .any(|i| i.text.contains("For drinks"))
+    );
+
+    // Accept the refreshed preview; restart preserves updated preference + polish guide.
+    let out3 = svc
+        .accept_onefold_import_if_unchanged(&refreshed.preview, &sel_core, &BTreeSet::new(), true)
+        .unwrap();
+    assert!(matches!(
+        out3,
+        OnefoldAcceptOutcome::Imported {
+            items: 1,
+            guides: 0
+        }
+    ));
+    drop(svc);
+
+    let reopened = DesktopService::open_production(&db_dir, None).unwrap();
+    assert!(
+        reopened
+            .preferences_snapshot()
+            .items
+            .iter()
+            .any(|i| i.text.contains("Chop herbs by hand."))
+    );
+    assert!(
+        reopened
+            .preferences_snapshot()
+            .guides
+            .iter()
+            .any(|g| g.id == "polish")
+    );
+    let dup_after = reopened
+        .accept_onefold_import_if_unchanged(&refreshed.preview, &sel_core, &sel_guides, true)
+        .unwrap();
+    assert!(matches!(
+        dup_after,
+        OnefoldAcceptOutcome::Imported {
+            items: 0,
+            guides: 0
+        }
+    ));
+}
+
 fn list_tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {

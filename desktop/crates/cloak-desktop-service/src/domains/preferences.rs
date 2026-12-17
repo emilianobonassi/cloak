@@ -67,6 +67,19 @@ pub struct OnefoldConflictItem {
     pub detail: String,
 }
 
+/// Outcome of [`DesktopService::accept_onefold_import_if_unchanged`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OnefoldAcceptOutcome {
+    Imported {
+        items: usize,
+        guides: usize,
+    },
+    Stale {
+        refreshed: Box<OnefoldImportPreviewWithConflicts>,
+    },
+}
+
 /// Read-only Onefold v0.2.3 folder preview augmented with live conflict & boundary checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1239,6 +1252,31 @@ impl DesktopService {
             )?;
             Ok((items_added, guides_added + extra_long_guides))
         })
+    }
+
+    /// Re-inspects `preview.config_dir` read-only and commits selected items only if the folder's
+    /// `input_sha256` still matches `preview.input_sha256`. When the source changed during review,
+    /// leaves existing preferences untouched and returns [`OnefoldAcceptOutcome::Stale`].
+    pub fn accept_onefold_import_if_unchanged(
+        &self,
+        preview: &OnefoldImportPreview,
+        selected_core_indices: &BTreeSet<usize>,
+        selected_guide_ids: &BTreeSet<String>,
+        auto_approve: bool,
+    ) -> Result<OnefoldAcceptOutcome, ServiceError> {
+        let fresh = self.inspect_onefold_folder_root(Path::new(&preview.config_dir))?;
+        if fresh.preview.input_sha256 != preview.input_sha256 {
+            return Ok(OnefoldAcceptOutcome::Stale {
+                refreshed: Box::new(fresh),
+            });
+        }
+        let (items, guides) = self.accept_onefold_import(
+            preview,
+            selected_core_indices,
+            selected_guide_ids,
+            auto_approve,
+        )?;
+        Ok(OnefoldAcceptOutcome::Imported { items, guides })
     }
 
     /// Host-only preview for sharing approved preferences to external apps in the isolated home.

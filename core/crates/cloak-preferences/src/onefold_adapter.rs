@@ -9,7 +9,7 @@ use chrono::Utc;
 use cloak_core::ai_profile::AiProfileCategory;
 use cloak_core::jcs::sha256_prefixed_jcs;
 use cloak_core::privacy_shield::PrivacyShield;
-use onefold::config::LoadedConfig;
+use onefold::config::{LoadedConfig, OverlaySpec};
 use onefold::doctor::{DoctorReport, run_doctor};
 use onefold::env::OnefoldEnv;
 use onefold::frontmatter::parse_module_markdown;
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub const SHARE_DISCLOSURE_NOTE: &str = concat!(
@@ -100,6 +100,52 @@ pub struct OnefoldImportPreview {
     pub warnings: Vec<String>,
 }
 
+fn reject_unsafe_overlay_spec(spec: &OverlaySpec) -> Result<(), PreferencesError> {
+    let raw = match spec {
+        OverlaySpec::Path(p) => p.as_str(),
+        OverlaySpec::Detailed(t) => t.path.as_str(),
+    };
+    let trimmed = raw.trim();
+    let has_unsafe_component = Path::new(trimmed).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || Path::new(trimmed).is_absolute()
+        || trimmed.contains('$')
+        || trimmed.contains(':')
+        || has_unsafe_component
+    {
+        return Err(PreferencesError::Onefold(format!(
+            "Refused Onefold overlay outside the selected folder: {raw}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_path_within_root(
+    path: &Path,
+    canon_root: &Path,
+    label: &str,
+) -> Result<PathBuf, PreferencesError> {
+    let canon = fs::canonicalize(path).map_err(|e| {
+        PreferencesError::Onefold(format!(
+            "Could not verify Onefold {label} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !canon.starts_with(canon_root) {
+        return Err(PreferencesError::Onefold(format!(
+            "Refused Onefold {label} outside the selected folder: {}",
+            path.display()
+        )));
+    }
+    Ok(canon)
+}
+
 /// Connects to an existing Onefold folder strictly READ-ONLY with explicit environment roots
 /// (automatic host discovery OFF; references excluded by default and surfaced for review).
 pub fn inspect_onefold_folder_readonly(
@@ -108,6 +154,23 @@ pub fn inspect_onefold_folder_readonly(
     explicit_data_dir: &Path,
     explicit_t3_dir: &Path,
 ) -> Result<OnefoldImportPreview, PreferencesError> {
+    if fs::symlink_metadata(explicit_config_dir)
+        .map_err(|e| PreferencesError::Onefold(format!("Could not read Onefold folder: {e}")))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(PreferencesError::Onefold(
+            "Refused symlink Onefold folder; choose the real folder path directly.".into(),
+        ));
+    }
+    let canon_root = fs::canonicalize(explicit_config_dir)
+        .map_err(|e| PreferencesError::Onefold(format!("Could not resolve Onefold folder: {e}")))?;
+    let manifest_candidate = explicit_config_dir.join("onefold.toml");
+    if let Ok(meta) = fs::symlink_metadata(&manifest_candidate)
+        && (meta.file_type().is_symlink() || meta.is_file())
+    {
+        ensure_path_within_root(&manifest_candidate, &canon_root, "manifest")?;
+    }
     let env = OnefoldEnv::resolve(
         Some(explicit_home_dir),
         Some(explicit_config_dir),
@@ -117,8 +180,22 @@ pub fn inspect_onefold_folder_readonly(
     .map_err(|e| PreferencesError::Onefold(e.to_string()))?;
     let loaded =
         LoadedConfig::load(&env, &[]).map_err(|e| PreferencesError::Onefold(e.to_string()))?;
+    ensure_path_within_root(&loaded.base_dir, &canon_root, "base folder")?;
+    for spec in &loaded.manifest.overlays {
+        reject_unsafe_overlay_spec(spec)?;
+    }
+    for ov in &loaded.overlays {
+        let label = format!("overlay '{}'", ov.label);
+        ensure_path_within_root(&ov.path, &canon_root, &label)?;
+    }
     let bundle =
         render_bundle(&env, &loaded).map_err(|e| PreferencesError::Onefold(e.to_string()))?;
+    for frag in &bundle.core_fragments {
+        ensure_path_within_root(&frag.source_path, &canon_root, "core file")?;
+    }
+    for module in &bundle.modules {
+        ensure_path_within_root(&module.source_path, &canon_root, "module file")?;
+    }
 
     let core_fragments: Vec<ImportedCoreFragment> = bundle
         .core_fragments

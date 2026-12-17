@@ -9,7 +9,8 @@ use crate::state::PreferencesStore;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::ai_profile::AiProfileCategory;
 use cloak_desktop_service::domains::preferences::{
-    LosslessSaveOutcome, MAX_RUST_PROFILE_ENTRY_CHARS, ProvenanceRow,
+    LosslessSaveOutcome, MAX_RUST_PROFILE_ENTRY_CHARS, OnefoldAcceptOutcome,
+    OnefoldImportPreviewWithConflicts, ProvenanceRow,
 };
 use cloak_preferences::model::MAX_SHORT_PREFERENCE_CHARS;
 use cloak_preferences::{
@@ -41,6 +42,27 @@ fn toggle_set<T: Ord>(set: &mut BTreeSet<T>, val: T, on: bool) {
     } else {
         set.remove(&val);
     }
+}
+
+fn apply_onefold_preview_selection(
+    s: &mut crate::spheres::local::LocalUiState,
+    preview: OnefoldImportPreviewWithConflicts,
+) {
+    s.onefold_selected_core = preview
+        .preview
+        .core_fragments
+        .iter()
+        .map(|f| f.index)
+        .collect();
+    s.onefold_selected_guides = preview
+        .preview
+        .guide_candidates
+        .iter()
+        .filter(|g| g.restricted_runtimes.is_empty())
+        .map(|g| g.id.clone())
+        .collect::<BTreeSet<_>>();
+    s.onefold_preview = Some(preview);
+    s.onefold_import_error = None;
 }
 
 struct ProposalCardSpec {
@@ -1162,28 +1184,78 @@ impl WorkspaceWindow {
                         Btn::Primary,
                         nothing_selected,
                         cx.listener(move |this, _, window, cx| {
-                            let (cores, guides) = {
-                                let st = local_ui_entity(&this.window_id, cx).read(cx);
-                                (
-                                    st.onefold_selected_core.clone(),
-                                    st.onefold_selected_guides.clone(),
-                                )
-                            };
+                            let ent = local_ui_entity(&this.window_id, cx);
+                            let (cores, guides, captured_gen) = ent.update(cx, |s, cx| {
+                                let c = s.onefold_selected_core.clone();
+                                let g = s.onefold_selected_guides.clone();
+                                if c.is_empty() && g.is_empty() {
+                                    return (c, g, 0);
+                                }
+                                s.import_gen = s.import_gen.saturating_add(1);
+                                s.onefold_import_error = None;
+                                cx.notify();
+                                (c, g, s.import_gen)
+                            });
                             if cores.is_empty() && guides.is_empty() {
                                 return;
                             }
-                            let res = this
-                                .service
-                                .accept_onefold_import(&preview_accept, &cores, &guides, false)
-                                .map(|(n_items, n_guides)| {
-                                    this.update_local_ui(cx, |s| s.onefold_preview = None);
-                                    format!(
-                                        "Imported {} and {} as Pending review. Zero external files written.",
-                                        human_plural(n_items, "preference item", "preference items"),
-                                        human_plural(n_guides, "guide", "guides"),
-                                    )
+                            let svc = this.service.clone();
+                            let prev = preview_accept.clone();
+                            let weak_ent = ent.downgrade();
+                            let win_handle = window.window_handle();
+                            cx.spawn(async move |weak_self, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        svc.accept_onefold_import_if_unchanged(
+                                            &prev, &cores, &guides, false,
+                                        )
+                                    })
+                                    .await;
+                                let is_current = weak_ent
+                                    .read_with(cx, |s, _| s.import_gen == captured_gen)
+                                    .unwrap_or(false);
+                                if !is_current {
+                                    return;
+                                }
+                                let _ = cx.update_window(win_handle, |_, window, cx| {
+                                    let _ = weak_self.update(cx, |this, cx| match res {
+                                        Ok(OnefoldAcceptOutcome::Imported { items, guides }) => {
+                                            this.update_local_ui(cx, |s| s.onefold_preview = None);
+                                            let msg = format!(
+                                                "Imported {} and {} as Pending review. Zero external files written.",
+                                                human_plural(
+                                                    items,
+                                                    "preference item",
+                                                    "preference items"
+                                                ),
+                                                human_plural(guides, "guide", "guides"),
+                                            );
+                                            this.finish_proposal_save(
+                                                Ok::<_, String>(msg),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Ok(OnefoldAcceptOutcome::Stale { refreshed }) => {
+                                            this.update_local_ui(cx, |s| {
+                                                apply_onefold_preview_selection(s, *refreshed);
+                                            });
+                                            this.set_pref_notice(
+                                                "The Onefold folder changed during review. Review the updated preview before importing.",
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                        Err(err) => {
+                                            this.set_pref_notice(err.to_string(), cx);
+                                            cx.notify();
+                                        }
+                                    });
                                 });
-                            this.finish_proposal_save(res, false, window, cx);
+                            })
+                            .detach();
                         }),
                     ))
                 })
@@ -1221,23 +1293,7 @@ impl WorkspaceWindow {
                     return;
                 }
                 match res {
-                    Ok(preview) => {
-                        s.onefold_selected_core = preview
-                            .preview
-                            .core_fragments
-                            .iter()
-                            .map(|f| f.index)
-                            .collect();
-                        s.onefold_selected_guides = preview
-                            .preview
-                            .guide_candidates
-                            .iter()
-                            .filter(|g| g.restricted_runtimes.is_empty())
-                            .map(|g| g.id.clone())
-                            .collect::<BTreeSet<_>>();
-                        s.onefold_preview = Some(preview);
-                        s.onefold_import_error = None;
-                    }
+                    Ok(preview) => apply_onefold_preview_selection(s, preview),
                     Err(err) => {
                         s.onefold_preview = None;
                         s.onefold_import_error = Some(err.to_string());
