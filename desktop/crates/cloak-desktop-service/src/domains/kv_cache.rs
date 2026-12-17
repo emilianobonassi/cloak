@@ -2212,10 +2212,29 @@ impl DesktopService {
         raw_path: &Path,
         explicit_artifact: Option<&ModelArtifact>,
         pin_source: &str,
+        expected_service_gen: Option<u64>,
     ) -> Result<(PersistedImportedModel, PathBuf), String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before importing a local model.".into());
-        }
+        let pinned_gen = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.meta.locked {
+                return Err("Unlock Cloak before importing a local model.".into());
+            }
+            if let Some(exp) = expected_service_gen
+                && g.meta.service_generation != exp
+            {
+                return Err("Session changed before local model import completed.".into());
+            }
+            expected_service_gen.unwrap_or(g.meta.service_generation)
+        };
+        let ensure_unlocked_gen = |meta: &crate::ledger::ServiceMeta| -> Result<(), String> {
+            if meta.locked {
+                return Err("Unlock Cloak before importing a local model.".into());
+            }
+            if meta.service_generation != pinned_gen {
+                return Err("Session changed before local model import completed.".into());
+            }
+            Ok(())
+        };
         let raw_meta = fs::symlink_metadata(raw_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 format!("path '{}' does not exist on disk.", raw_path.display())
@@ -2246,7 +2265,12 @@ impl DesktopService {
             ));
         }
         let inspected_artifact = if explicit_artifact.is_none() {
-            self.studio_inspect_local_model(&canon, canon.is_dir()).ok()
+            if !canon.is_dir() || insp.engine == "llama.cpp" {
+                let target = insp.weights_path.as_deref().unwrap_or(&canon);
+                Some(self.studio_inspect_local_model(target, false)?)
+            } else {
+                self.studio_inspect_local_model(&canon, true).ok()
+            }
         } else {
             None
         };
@@ -2256,9 +2280,7 @@ impl DesktopService {
         let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (data_dir, ro_dir) = {
             let g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err("Unlock Cloak before importing a local model.".into());
-            }
+            ensure_unlocked_gen(&g.meta)?;
             let dir = g
                 .db_path
                 .parent()
@@ -2286,9 +2308,7 @@ impl DesktopService {
         }
         let model_id = {
             let g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err("Unlock Cloak before importing a local model.".into());
-            }
+            ensure_unlocked_gen(&g.meta)?;
             let mut known = g.workspace_agent.imported_local_models.clone();
             for (id, p) in disk_known {
                 known.entry(id).or_insert(p);
@@ -2356,12 +2376,18 @@ impl DesktopService {
         };
 
         // Persist to disk FIRST so a disk/symlink failure never pollutes live in-memory state.
+        // Deduplicate paths before re-checking lock/generation so canonicalization I/O does not
+        // widen the window right before `save_persisted_imported_models`.
         persisted.retain(|m| {
             m.model_id != model_id
                 && Path::new(&m.path) != canon
                 && fs::canonicalize(&m.path).ok().as_deref() != Some(canon.as_path())
         });
         persisted.push(entry.clone());
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ensure_unlocked_gen(&g.meta)?;
+        }
         save_persisted_imported_models(&data_dir, &persisted)?;
 
         {
@@ -2415,6 +2441,7 @@ impl DesktopService {
             &raw_path,
             Some(artifact),
             "studio-import",
+            None,
         )?;
         let _ = self.workspace_refresh_local_models();
         Ok(entry)

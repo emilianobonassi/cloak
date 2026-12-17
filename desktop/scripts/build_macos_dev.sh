@@ -151,15 +151,17 @@ if [ "$BUNDLE_WALLET" -eq 1 ]; then
   else
     WALLET_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WALLET_TARGET_DIR")"
     CARGO_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CARGO_TARGET_DIR")"
-    DESKTOP_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ROOT/desktop/target")"
+    ROOT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ROOT")"
     if [ "$WALLET_TARGET_REAL" = "$CARGO_TARGET_REAL" ]; then
       echo "error: CLOAK_WALLET_TARGET_DIR must differ from CARGO_TARGET_DIR ('$CARGO_TARGET_DIR')" >&2
       exit 1
     fi
-    if [ "$WALLET_TARGET_REAL" = "$DESKTOP_TARGET_REAL" ]; then
-      echo "error: CLOAK_WALLET_TARGET_DIR must not point to '$ROOT/desktop/target'" >&2
-      exit 1
-    fi
+    case "$WALLET_TARGET_REAL" in
+      "$ROOT_REAL"|"$ROOT_REAL"/*)
+        echo "error: CLOAK_WALLET_TARGET_DIR must not point inside the worktree ('$WALLET_TARGET_DIR')" >&2
+        exit 1
+        ;;
+    esac
   fi
 fi
 
@@ -514,6 +516,9 @@ fi
 
 if [ -n "$WALLET_CANDIDATE" ]; then
   install -m 0755 "$WALLET_CANDIDATE" "$STAGE_APP/Contents/Helpers/cloak-wallet"
+  if [ "$BUILD_PROFILE" = "release" ]; then
+    strip -x "$STAGE_APP/Contents/Helpers/cloak-wallet" 2>/dev/null || true
+  fi
   if [ -f "$ROOT/wallet/THIRD-PARTY-NOTICES.txt" ]; then
     install -m 0644 "$ROOT/wallet/THIRD-PARTY-NOTICES.txt" \
       "$STAGE_APP/Contents/Resources/Shielded-Wallet-Notices.txt"

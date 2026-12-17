@@ -3728,7 +3728,7 @@ impl DesktopService {
         target_thread_id: Option<&str>,
         expected_service_gen: Option<u64>,
     ) -> Result<WorkspaceAgentSnapshot, String> {
-        {
+        let pinned_gen = {
             let g = self.lock_inner();
             if g.meta.locked {
                 return Err("Unlock Cloak before importing a local model.".into());
@@ -3738,12 +3738,18 @@ impl DesktopService {
             {
                 return Err("Session changed before local model import started.".into());
             }
-        }
+            expected_service_gen.unwrap_or(g.meta.service_generation)
+        };
         let trimmed = path.trim();
         let res = if trimmed.is_empty() {
             Err("path '(empty)' does not exist on disk.".into())
         } else {
-            self.persist_and_register_local_model_import(Path::new(trimmed), None, "chat-import")
+            self.persist_and_register_local_model_import(
+                Path::new(trimmed),
+                None,
+                "chat-import",
+                Some(pinned_gen),
+            )
         };
         let (entry, canon) = match res {
             Ok(pair) => pair,
@@ -3754,12 +3760,12 @@ impl DesktopService {
                     format!("Could not import local model: {err}")
                 };
                 let mut g = self.lock_inner();
-                let gen_ok =
-                    expected_service_gen.is_none_or(|exp| g.meta.service_generation == exp);
+                let gen_ok = g.meta.service_generation == pinned_gen;
                 if !g.meta.locked
                     && gen_ok
                     && let Some(tid) = target_thread_id
                     && let Some(t) = g.workspace_agent.thread_mut_by_id(tid)
+                    && !matches!(t.run_state, AgentRunState::Running { .. })
                 {
                     t.run_state = AgentRunState::NeedsReview {
                         reason: reason.clone(),
@@ -3778,7 +3784,7 @@ impl DesktopService {
 
         {
             let mut g = self.lock_inner();
-            let gen_ok = expected_service_gen.is_none_or(|exp| g.meta.service_generation == exp);
+            let gen_ok = g.meta.service_generation == pinned_gen;
             if !g.meta.locked
                 && gen_ok
                 && let Some(tid) = target_thread_id
