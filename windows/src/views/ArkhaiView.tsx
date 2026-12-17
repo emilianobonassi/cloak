@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
-import { Loader2, Settings } from "lucide-react";
-import { StatusPill } from "../components/Controls";
+import { Loader2, Settings, ShieldCheck } from "lucide-react";
+import { Modal, StatusPill } from "../components/Controls";
 import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, CopyButton, SectionCard, SubtlePanel, type Tone } from "../components/primitives";
 import { errText } from "../lib/format";
 import { useCopyText, useDeadlineTimer, useQuoteCountdown } from "../lib/hooks";
 import { cloakIpc } from "../lib/ipc";
 import {
-  arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL,
-  formatBroadcastStatus, formatDealStage, getDealActionState, getNextArkhaiAction, gpus, grouped,
-  guardedHardwareProbeCommand, initialDraft, isDeadlineExpired, mergeListingQuote, networkMeta,
-  nextClientFlipMs, nextDealDeadlineMs, plural, quoteFormat, readDraft, requestIssue, sampleHardwareProbe,
-  shortHash, tabs, usd, validHours,
-  type AlkahestDealDto, type ArkhaiEpochDomain, type ArkhaiNetworkId, type ArkhaiSnapshotDto, type ArkhaiWalletStatusDto,
-  type BountyMarginReportDto, type ComputeRouteRecommendationDto, type Draft, type EphemeralNodeSpecDto,
-  type LiveOrderbookSnapshotDto, type NextActionKind, type Quote, type QuoteExtractionResultDto, type ShieldedFundingPlanDto,
+  arkhaiDealFilters, arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare,
+  createArkhaiEpochGate, dealMatchesFilter, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus,
+  formatDealStage, getDealActionState, getNextArkhaiAction, gpus, grouped, guardedHardwareProbeCommand,
+  initialDraft, isDeadlineExpired, isInFlightBroadcast, matchesSearch, mergeListingQuote, networkMeta,
+  nextClientFlipMs, nextDealDeadlineMs, plural, quoteFormat, readDraft, requestIssue,
+  sampleHardwareProbe, shortHash, tabs, usd, validHours,
+  type AlkahestDealDto, type ArkhaiBatchReconcileDto, type ArkhaiClearSignPreviewDto,
+  type ArkhaiDealFilter, type ArkhaiEpochDomain, type ArkhaiNetworkId, type ArkhaiSnapshotDto,
+  type ArkhaiWalletStatusDto, type BountyMarginReportDto, type ComputeRouteRecommendationDto,
+  type Draft, type EphemeralNodeSpecDto, type LiveOrderbookSnapshotDto, type NextActionKind,
+  type Quote, type QuoteExtractionResultDto, type ShieldedFundingPlanDto,
 } from "../lib/arkhai";
 import { SECURITY_PROFILE_META, type AppStateSnapshot } from "../types/cloak";
 
@@ -35,6 +38,7 @@ const AGENT_PROMPT = "Use Cloak MCP tools cloak_arkhai_fetch_live_listings, cloa
 interface Props {
   state: AppStateSnapshot;
   chatAvailable: boolean;
+  isVisible?: boolean;
   openChat: (brief: string) => void;
   onAnnounce: (text: string) => void;
 }
@@ -69,20 +73,46 @@ function syncCleanDraft(next: string, lastRef: MutableRefObject<string>, setDraf
   });
 }
 
-function PagedFooter({ total, limit, setLimit, singular }: { total: number; limit: number; setLimit: (fn: (n: number) => number) => void; singular: string }) {
-  if (total <= 20) return null;
+function ArkhaiInlineFilter({
+  placeholder,
+  ariaLabel,
+  value,
+  onChange,
+  shown,
+  total,
+}: {
+  placeholder: string;
+  ariaLabel: string;
+  value: string;
+  onChange: (next: string) => void;
+  shown: number;
+  total: number;
+}) {
+  const active = value.trim().length > 0;
+  if (total <= 5 && !active) return null;
   return (
-    <div className={row}>
-      <span className="text-[12px] text-sec tabular-nums">Showing {grouped(Math.min(limit, total))} of {plural(total, singular)}</span>
-      <div className="flex gap-2">
-        {limit < total && <button className="cloak-btn-secondary" onClick={() => setLimit((n) => n + 20)}>Show more</button>}
-        {limit > 20 && <button className="cloak-btn-secondary" onClick={() => setLimit(() => 20)}>Show fewer</button>}
-      </div>
+    <div className="flex flex-wrap items-center gap-2">
+      <input
+        value={value}
+        maxLength={256}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        className="cloak-input flex-1 min-w-[180px] text-[12px]"
+      />
+      {active && (
+        <div className="flex items-center gap-1.5 text-[11.5px] text-sec tabular-nums">
+          <span>{grouped(shown)} of {grouped(total)}</span>
+          <button type="button" className="cloak-btn-secondary px-2 py-0.5 text-[11px]" onClick={() => onChange("")}>
+            Clear
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
-function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Props & { storageKey: string }) {
+function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat, onAnnounce }: Props & { storageKey: string }) {
   const [saved, setSaved] = useState(() => {
     try { return { draft: readDraft(storageKey), error: "", unreadable: false }; }
     catch { return { draft: initialDraft, unreadable: true, error: "Cloak couldn’t load this draft. Clear it in Settings to start again." }; }
@@ -127,11 +157,19 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   const [probeByDeal, setProbeByDeal] = useState<Record<string, string>>({});
   const [bountyPayout, setBountyPayout] = useState("500.00");
   const [bountyCompute, setBountyCompute] = useState("120.00");
-  const [listingsLimit, setListingsLimit] = useState(20);
-  const [dealsLimit, setDealsLimit] = useState(20);
-  const [proposalsLimit, setProposalsLimit] = useState(20);
+  const [listingsQuery, setListingsQuery] = useState("");
+  const [dealsQuery, setDealsQuery] = useState("");
+  const [dealFilter, setDealFilter] = useState<ArkhaiDealFilter>("all");
+  const [proposalsQuery, setProposalsQuery] = useState("");
+  const [reviewModal, setReviewModal] = useState<{ dealId: string; actionKind: "lock" | "reclaim" } | null>(null);
+  const [clearSignPreview, setClearSignPreview] = useState<ArkhaiClearSignPreviewDto | null>(null);
+  const [clearSignLoading, setClearSignLoading] = useState(false);
+  const [clearSignErr, setClearSignErr] = useState("");
+  const [docVisible, setDocVisible] = useState(() => (typeof document === "undefined" ? true : document.visibilityState === "visible"));
+  const autoReconcileKeyRef = useRef("");
   const [, setClockTick] = useState(0);
   const { copy } = useCopyText(onAnnounce);
+  const effectiveVisible = isVisible && docVisible;
   const { draft, error } = saved;
   const project = state.projectProfiles.find((p) => p.id === state.activeProjectId);
   const nowMs = Date.now();
@@ -141,7 +179,14 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   const text = brief(draft, quotes);
   const rate = cents(draft.floor);
   const nextExpiry = Math.min(...quotes.map((q) => q.expiry ?? Infinity));
-  useQuoteCountdown(!settings && draft.tab !== "Sell" && Number.isFinite(nextExpiry) ? nextExpiry / 1000 : null);
+  useQuoteCountdown(effectiveVisible && !settings && draft.tab !== "Sell" && Number.isFinite(nextExpiry) ? nextExpiry / 1000 : null);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setDocVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -154,15 +199,19 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   useEffect(() => {
     let cancelled = false;
     epochGateRef.current.invalidateAll();
+    setReviewModal(null);
+    setClearSignPreview(null);
+    setClearSignErr("");
+    setClearSignLoading(false);
     if (state.offlineSessionEnforced || state.securityProfile !== "privateCloud") {
       setWalletStatus(null);
       setOrderbook(null);
     }
     const loadSnap = () => {
-      const snapTok = epochGateRef.current.begin("snapshot");
+      const snapTok = epochGateRef.current.beginToken("snapshot");
       void cloakIpc.arkhaiAction<ArkhaiSnapshotDto>("snapshot")
         .then((snap) => {
-          if (cancelled || !mountedRef.current || !epochGateRef.current.isCurrent("snapshot", snapTok)) return;
+          if (cancelled || !mountedRef.current || !epochGateRef.current.isCurrentToken("snapshot", snapTok)) return;
           setSnapshot(snap);
           syncCleanDraft(snap.config?.registryUrl?.trim() || DEFAULT_ARKHAI_REGISTRY_URL, lastSyncedRegRef, setRegistryUrl);
           syncCleanDraft(snap.config?.customRpcUrl ?? "", lastSyncedRpcRef, setCustomRpcUrl);
@@ -172,14 +221,25 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     loadSnap();
     if (!import.meta.env.DEV || typeof window === "undefined") return () => { cancelled = true; };
     const onPreset = () => {
-      setListingsLimit(20); setDealsLimit(20); setProposalsLimit(20);
+      setListingsQuery("");
+      setDealsQuery("");
+      setDealFilter("all");
+      setProposalsQuery("");
       loadSnap();
-      const wTok = epochGateRef.current.begin("wallet");
-      const oTok = epochGateRef.current.begin("orderbook");
+      const wTok = epochGateRef.current.beginToken("wallet");
+      const oTok = epochGateRef.current.beginToken("orderbook");
       void cloakIpc.arkhaiAction<ArkhaiWalletStatusDto>("wallet_status", { network: "ethereumMainnet" })
-        .then((w) => { if (!cancelled && mountedRef.current && epochGateRef.current.isCurrent("wallet", wTok)) setWalletStatus(w); }).catch(() => {});
+        .then((w) => {
+          if (!cancelled && mountedRef.current && epochGateRef.current.isCurrentToken("wallet", wTok)) {
+            setWalletStatus(w);
+          }
+        }).catch(() => {});
       void cloakIpc.arkhaiAction<LiveOrderbookSnapshotDto>("fetch_live_listings", { registryUrl: DEFAULT_ARKHAI_REGISTRY_URL, defaultHours: 4 })
-        .then((b) => { if (!cancelled && mountedRef.current && epochGateRef.current.isCurrent("orderbook", oTok)) setOrderbook(b); }).catch(() => {});
+        .then((b) => {
+          if (!cancelled && mountedRef.current && epochGateRef.current.isCurrentToken("orderbook", oTok)) {
+            setOrderbook(b);
+          }
+        }).catch(() => {});
     };
     window.addEventListener("cloak-break-ui-preset-changed", onPreset);
     return () => { cancelled = true; window.removeEventListener("cloak-break-ui-preset-changed", onPreset); };
@@ -202,29 +262,43 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     domain?: ArkhaiEpochDomain,
     opts?: { tag?: string; onErr?: (msg: string) => void },
   ): Promise<boolean> {
-    const snapTok = refreshSnap ? epochGateRef.current.begin("snapshot") : 0;
-    const domTok = domain ? epochGateRef.current.begin(domain) : 0;
+    const snapTok = refreshSnap ? epochGateRef.current.beginToken("snapshot") : null;
+    const domTok = domain ? epochGateRef.current.beginToken(domain) : null;
+    const gen = epochGateRef.current.generation();
     const tag = opts?.tag ?? action;
     inFlightRef.current += 1;
     setBusy(true);
-    setBusyTags((prev) => { const n = new Set(prev); n.add(tag); return n; });
+    setBusyTags((prev) => {
+      const n = new Set(prev);
+      n.add(tag);
+      return n;
+    });
     setActionErr("");
     try {
       if (refreshSnap) {
-        const env = await cloakIpc.arkhaiAction<{ result: T; snapshot: ArkhaiSnapshotDto }>(action, { ...params, includeSnapshot: true });
-        if (!mountedRef.current || !epochGateRef.current.isCurrent("snapshot", snapTok)) return false;
+        const env = await cloakIpc.arkhaiAction<{ result: T; snapshot: ArkhaiSnapshotDto }>(
+          action,
+          { ...params, includeSnapshot: true },
+        );
+        if (!mountedRef.current || !snapTok || !epochGateRef.current.isCurrentToken("snapshot", snapTok)) return false;
         setSnapshot(env.snapshot);
         setEphemeralSpec((cur) => (cur && env.snapshot.deals.some((d) => d.dealId === cur.dealId && d.stage !== "reclaimed") ? cur : null));
         setFundingPlan((cur) => (cur && env.snapshot.deals.some((d) => d.dealId === cur.dealId && d.stage !== "reclaimed") ? cur : null));
         onOk(env.result);
       } else {
         const res = await cloakIpc.arkhaiAction<T>(action, params);
-        if (!mountedRef.current || (domain && !epochGateRef.current.isCurrent(domain, domTok))) return false;
+        if (!mountedRef.current) return false;
+        if (domTok && domain && !epochGateRef.current.isCurrentToken(domain, domTok)) return false;
+        if (!domTok && epochGateRef.current.generation() !== gen) return false;
         onOk(res);
       }
       return true;
     } catch (e) {
-      if (mountedRef.current && (!domain || epochGateRef.current.isCurrent(domain, domTok))) {
+      const stillValid = mountedRef.current
+        && (domTok && domain
+          ? epochGateRef.current.isCurrentToken(domain, domTok)
+          : epochGateRef.current.generation() === gen);
+      if (stillValid) {
         const msg = errText(e);
         if (opts?.onErr) opts.onErr(msg);
         else setActionErr(msg);
@@ -234,7 +308,12 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
       inFlightRef.current = Math.max(0, inFlightRef.current - 1);
       if (mountedRef.current) {
         setBusy(inFlightRef.current > 0);
-        setBusyTags((prev) => { if (!prev.has(tag)) return prev; const n = new Set(prev); n.delete(tag); return n; });
+        setBusyTags((prev) => {
+          if (!prev.has(tag)) return prev;
+          const n = new Set(prev);
+          n.delete(tag);
+          return n;
+        });
       }
     }
   }
@@ -417,13 +496,14 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
   const livePendingProps = pendingProps.filter((p) => !isDeadlineExpired(p.reclaimDeadlineUtc, nowMs));
   const deals = snapshot?.deals ?? [];
   const dealStates = deals.map((d) => getDealActionState(d, nowMs));
-  const nextDealDeadline = nextDealDeadlineMs(deals, nowMs);
-  const nextClientFlip = nextClientFlipMs(deals, pendingProps, nowMs);
+  const inFlightDealsCount = deals.filter((d) => isInFlightBroadcast(d)).length;
+  const nextDealDeadline = effectiveVisible ? nextDealDeadlineMs(deals, nowMs) : null;
+  const nextClientFlip = effectiveVisible ? nextClientFlipMs(deals, pendingProps, nowMs) : null;
   useDeadlineTimer(nextDealDeadline, () => {
-    const tok = epochGateRef.current.begin("snapshot");
+    const tok = epochGateRef.current.beginToken("snapshot");
     void cloakIpc.arkhaiAction<ArkhaiSnapshotDto>("snapshot")
       .then((snap) => {
-        if (mountedRef.current && epochGateRef.current.isCurrent("snapshot", tok)) setSnapshot(snap);
+        if (mountedRef.current && epochGateRef.current.isCurrentToken("snapshot", tok)) setSnapshot(snap);
       })
       .catch(() => {});
   });
@@ -431,6 +511,84 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     if (mountedRef.current) setClockTick((t) => t + 1);
   });
   const postureAllowed = snapshot?.posture.allowed ?? (state.securityProfile === "privateCloud" && !state.offlineSessionEnforced);
+  const reviewDeal = reviewModal ? deals.find((d) => d.dealId === reviewModal.dealId) ?? null : null;
+
+  function loadClearSignPreviewFor(dealId: string, actionKind: "lock" | "reclaim") {
+    const tok = epochGateRef.current.beginToken("clearSign");
+    setClearSignLoading(true);
+    setClearSignErr("");
+    setClearSignPreview(null);
+    void cloakIpc.arkhaiAction<ArkhaiClearSignPreviewDto>("prepare_clear_sign", { dealId, actionKind })
+      .then((preview) => {
+        if (!mountedRef.current || !epochGateRef.current.isCurrentToken("clearSign", tok)) return;
+        setClearSignPreview(preview);
+      })
+      .catch((e) => {
+        if (!mountedRef.current || !epochGateRef.current.isCurrentToken("clearSign", tok)) return;
+        setClearSignErr(errText(e));
+      })
+      .finally(() => {
+        if (mountedRef.current && epochGateRef.current.isCurrentToken("clearSign", tok)) {
+          setClearSignLoading(false);
+        }
+      });
+  }
+
+  function openClearSignModal(deal: AlkahestDealDto, actionKind: "lock" | "reclaim") {
+    setReviewModal({ dealId: deal.dealId, actionKind });
+    loadClearSignPreviewFor(deal.dealId, actionKind);
+  }
+
+  function closeClearSignModal() {
+    epochGateRef.current.beginToken("clearSign");
+    setReviewModal(null);
+    setClearSignPreview(null);
+    setClearSignErr("");
+    setClearSignLoading(false);
+  }
+
+  async function reconcileAllPending(silent = false) {
+    if (!postureAllowed) return;
+    await runAction<ArkhaiBatchReconcileDto>(
+      "reconcile_all_pending",
+      {},
+      (r) => {
+        if (!silent || r.confirmed > 0 || r.reverted > 0 || r.deadlineTransitioned > 0) {
+          const parts = [
+            r.confirmed > 0 ? `${r.confirmed} confirmed` : "",
+            r.reverted > 0 ? `${r.reverted} reverted` : "",
+            r.stillPending > 0 ? `${r.stillPending} still pending` : "",
+            r.failed > 0 ? `${r.failed} RPC error` : "",
+          ].filter(Boolean);
+          setNotice(
+            parts.length > 0
+              ? `Checked ${plural(r.checked, "tx")}: ${parts.join(" · ")}.`
+              : "All pending transactions are up to date.",
+          );
+        }
+      },
+      true,
+      undefined,
+      {
+        tag: "reconcile_all_pending",
+        onErr: (m) => {
+          if (!silent) setActionErr(m);
+        },
+      },
+    );
+  }
+
+  useEffect(() => {
+    if (!effectiveVisible || !postureAllowed || inFlightDealsCount === 0) return;
+    const key = `${state.securityProfile}|${state.offlineSessionEnforced}|${inFlightDealsCount}`;
+    if (autoReconcileKeyRef.current === key) return;
+    autoReconcileKeyRef.current = key;
+    void reconcileAllPending(true);
+  }, [effectiveVisible, postureAllowed, inFlightDealsCount, state.securityProfile, state.offlineSessionEnforced]);
+
+  useEffect(() => {
+    if (!effectiveVisible) autoReconcileKeyRef.current = "";
+  }, [effectiveVisible]);
   const postureText = snapshot?.posture.summary
     ?? (SECURITY_PROFILE_META[state.securityProfile].title + (state.offlineSessionEnforced ? " · Offline" : ""));
   const walletMatchesActiveNet = Boolean(walletStatus && walletStatus.balanceChecked !== false && (!walletStatus.network || walletStatus.network === activeNet.id));
@@ -444,19 +602,24 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     hasUsdc: Boolean(walletMatchesActiveNet && hasUsdc),
     dealStates, pendingLiveProposals: livePendingProps.length, hasQuotes: quotes.some((q) => !q.reason),
   });
-  function livePreflightFor(d: AlkahestDealDto): string | null {
+  function livePreflightFor(d: AlkahestDealDto, actionKind: "lock" | "reclaim" = "lock"): string | null {
     const dealNet = networkMeta(d.network ?? activeNet.id);
-    if (!postureAllowed) return "Switch to Private Cloud (Offline off) or Simulation before locking.";
+    if (!postureAllowed) return "Switch to Private Cloud (Offline off) or Simulation before signing.";
     if (!dealNet.liveEscrowSupported) return `${dealNet.label} is read-only — stage on Ethereum Mainnet or Base Sepolia.`;
-    if (!activeWallet) return "Create your Arkhai Wallet in Market before locking live USDC.";
+    if (!activeWallet) return "Create your Arkhai Wallet in Market before signing live escrow.";
     if (walletStatus && walletStatus.balanceChecked !== false) {
       if (walletStatus.network && walletStatus.network !== dealNet.id) {
-        return `Wallet balances shown are for ${networkMeta(walletStatus.network).label}; switch to ${dealNet.label} and select Refresh Balances before locking.`;
+        const shownNet = networkMeta(walletStatus.network).label;
+        return `Wallet balances shown are for ${shownNet}; switch to ${dealNet.label} and refresh balances.`;
       }
       if (!walletStatus.hasMinimumGas) {
         return `Insufficient ETH gas on ${dealNet.label} (${walletStatus.ethBalanceDisplay ?? "0 ETH"}).`;
       }
-      if (walletStatus.usdcBalanceMicro !== undefined && BigInt(walletStatus.usdcBalanceMicro) < BigInt(d.totalCents) * 10_000n) {
+      if (
+        actionKind === "lock"
+        && walletStatus.usdcBalanceMicro !== undefined
+        && BigInt(walletStatus.usdcBalanceMicro) < BigInt(d.totalCents) * 10_000n
+      ) {
         return `Need ${usd(d.totalCents)} USDC on ${dealNet.label} (have ${walletStatus.usdcBalanceDisplay ?? "$0.00 USDC"}).`;
       }
     }
@@ -659,7 +822,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
                     registryUrl: url, readApiKey: registryReadKey.trim() || undefined,
                     defaultHours: Number(draft.hours) || 4, forceRefresh: true,
                   }, (book) => {
-                    setListingsLimit(20);
+                    setListingsQuery("");
                     setOrderbook(book);
                     setRegistryNote(book.listings.length > 0
                       ? { tone: "ok", text: `Loaded ${plural(book.listings.length, "listing")}${book.droppedInjectionCount ? ` (${plural(book.droppedInjectionCount, "unsafe row")} filtered)` : ""}.` }
@@ -668,43 +831,91 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
                 })()}>{busyIcon("fetch_live_listings")}{isBusyTag("fetch_live_listings") ? "Fetching Listings…" : "Fetch Listings"}</button>
               </div>
               {renderInlineNote(registryNote)}
-              {orderbook && orderbook.listings.length > 0 && (
-                <div className="space-y-2">
-                  {orderbook.descriptor && <p className="text-[12px] text-sec"><bdi>{cleanDisplay(orderbook.descriptor.name) ?? cleanDisplay(orderbook.descriptor.registryUrl) ?? "SCM Registry"}</bdi> · {plural(orderbook.listings.length, "open listing")}</p>}
-                  {orderbook.listings.slice(0, listingsLimit).map((item) => {
-                    const refLabel = cleanDisplay(item.reference) ?? "Provider";
-                    return (
-                      <SubtlePanel key={item.listingId} className="space-y-1.5">
-                        <div className={row}>
-                          <span className="min-w-0 font-semibold line-clamp-2"><bdi>{refLabel}</bdi> · <span className="tabular-nums">{grouped(item.gpuCount)} × {item.gpu}</span></span>
-                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                            <span className="whitespace-nowrap tabular-nums"><StatusPill tone="green">{usd(item.hourlyVmCents)}/hr</StatusPill></span>
-                            {item.alkahestSupported && <StatusPill tone="green">Alkahest Escrow</StatusPill>}
-                          </div>
-                        </div>
-                        {item.warnings.length > 0 && <p className="text-[11px] text-amber-500">{item.warnings.join(" · ")}</p>}
-                        <div className="flex flex-wrap gap-2">
-                          <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => stageDealParams(item.reference, item.gpu, item.gpuCount, Math.min(Number(draft.hours) || 4, item.maxHours), item.hourlyVmCents, item.feesCents)}>Start Escrow</button>
-                          <button className="cloak-btn-secondary" onClick={() => {
-                            const hrs = Math.min(Number(draft.hours) || 4, item.maxHours);
-                            const needCents = item.hourlyVmCents * hrs + item.feesCents;
-                            const curCeil = cents(draft.ceiling) ?? 0;
-                            const patch: Partial<Draft> = { quotes: mergeListingQuote(draft.quotes, item.canonicalQuoteLine), hours: String(hrs), ceiling: curCeil < needCents ? (needCents / 100).toFixed(2) : (draft.ceiling.trim() || "20.00") };
-                            if (!draft.quotes.trim()) {
-                              if ((gpus as readonly string[]).includes(item.gpu)) patch.gpu = item.gpu as Draft["gpu"];
-                              patch.count = String(item.gpuCount);
-                            }
-                            edit(patch);
-                            setCompareNote({ tone: "ok", text: `Added ${refLabel} to comparison below.` });
-                            scrollToComparison();
-                          }}>Compare</button>
-                        </div>
-                      </SubtlePanel>
-                    );
-                  })}
-                  <PagedFooter total={orderbook.listings.length} limit={listingsLimit} setLimit={setListingsLimit} singular="listing" />
-                </div>
-              )}
+              {orderbook && orderbook.listings.length > 0 && (() => {
+                const filteredListings = orderbook.listings.filter((item) => matchesSearch(listingsQuery, [item.reference, item.gpu]));
+                return (
+                  <div className="space-y-2">
+                    {orderbook.descriptor && (
+                      <p className="text-[12px] text-sec">
+                        <bdi>
+                          {cleanDisplay(orderbook.descriptor.name)
+                            ?? cleanDisplay(orderbook.descriptor.registryUrl)
+                            ?? "SCM Registry"}
+                        </bdi>
+                        {" · "}{plural(orderbook.listings.length, "open listing")}
+                      </p>
+                    )}
+                    <ArkhaiInlineFilter
+                      placeholder="Filter listings by provider or GPU"
+                      ariaLabel="Filter live listings"
+                      value={listingsQuery}
+                      onChange={setListingsQuery}
+                      shown={filteredListings.length}
+                      total={orderbook.listings.length}
+                    />
+                    {filteredListings.length === 0 ? (
+                      <p className="text-[12px] text-sec">No listings match your filter.</p>
+                    ) : (
+                      <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1">
+                        {filteredListings.map((item) => {
+                          const refLabel = cleanDisplay(item.reference) ?? "Provider";
+                          return (
+                            <SubtlePanel key={item.listingId} className="space-y-1.5">
+                              <div className={row}>
+                                <span className="min-w-0 font-semibold line-clamp-2">
+                                  <bdi>{refLabel}</bdi> · <span className="tabular-nums">{grouped(item.gpuCount)} × {item.gpu}</span>
+                                </span>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                  <span className="whitespace-nowrap tabular-nums">
+                                    <StatusPill tone="green">{usd(item.hourlyVmCents)}/hr</StatusPill>
+                                  </span>
+                                  {item.alkahestSupported && <StatusPill tone="green">Alkahest Escrow</StatusPill>}
+                                </div>
+                              </div>
+                              {item.warnings.length > 0 && <p className="text-[11px] text-amber-500">{item.warnings.join(" · ")}</p>}
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                  disabled={busy}
+                                  onClick={() => stageDealParams(
+                                    item.reference, item.gpu, item.gpuCount,
+                                    Math.min(Number(draft.hours) || 4, item.maxHours),
+                                    item.hourlyVmCents, item.feesCents,
+                                  )}
+                                >
+                                  Start Escrow
+                                </button>
+                                <button
+                                  className="cloak-btn-secondary"
+                                  onClick={() => {
+                                    const hrs = Math.min(Number(draft.hours) || 4, item.maxHours);
+                                    const needCents = item.hourlyVmCents * hrs + item.feesCents;
+                                    const curCeil = cents(draft.ceiling) ?? 0;
+                                    const patch: Partial<Draft> = {
+                                      quotes: mergeListingQuote(draft.quotes, item.canonicalQuoteLine),
+                                      hours: String(hrs),
+                                      ceiling: curCeil < needCents ? (needCents / 100).toFixed(2) : (draft.ceiling.trim() || "20.00"),
+                                    };
+                                    if (!draft.quotes.trim()) {
+                                      if ((gpus as readonly string[]).includes(item.gpu)) patch.gpu = item.gpu as Draft["gpu"];
+                                      patch.count = String(item.gpuCount);
+                                    }
+                                    edit(patch);
+                                    setCompareNote({ tone: "ok", text: `Added ${refLabel} to comparison below.` });
+                                    scrollToComparison();
+                                  }}
+                                >
+                                  Compare
+                                </button>
+                              </div>
+                            </SubtlePanel>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </SubtlePanel>
             <div className="space-y-2">
               <div className={row}>
@@ -792,119 +1003,355 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
         {draft.tab === "My deals" && <>
           <SectionCard title="Escrow Deals" subtitle={snapshot?.honestyNotice ?? "Simulation mode — no funds leave your wallet."}>
             {deals.length === 0 ? <p className="text-sec">No deals yet. Compare an offer in Market and select Start Escrow.</p>
-              : <>
-                {deals.slice(0, dealsLimit).map((d) => {
-                  const probe = probeByDeal[d.dealId] ?? "";
-                  const live = Boolean(d.liveBroadcast);
-                  const refLabel = cleanDisplay(d.reference) ?? d.dealId;
-                  const act = getDealActionState(d, nowMs);
-                  const canDismiss = canDismissDeal(d);
-                  const dealPreflightHint = live ? livePreflightFor(d) : null;
-                  const bsTone = (d.broadcastStatus === "confirmed" || d.broadcastStatus === "reclaimed") ? "green"
-                    : (d.broadcastStatus === "reverted" || d.broadcastStatus === "approveReverted" || d.broadcastStatus === "reclaimReverted") ? "red" : "amber";
-                  const checkBtn = (primary: boolean) => (
-                    <button className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`} disabled={busy} onClick={() => void runAction<{ receipt: { status: string; txHash: string } }>("reconcile_onchain", { dealId: d.dealId }, (r) => setDealNote(d.dealId, { tone: "info", text: `Transaction ${r.receipt.txHash.slice(0, 12)}… is ${r.receipt.status}.` }), true, undefined, { tag: `check:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`check:${d.dealId}`)}{isBusyTag(`check:${d.dealId}`) ? "Checking…" : "Check Status"}</button>
-                  );
-                  return (
-                    <SubtlePanel key={d.dealId} className="space-y-2">
+              : (() => {
+                const filteredDeals = deals.filter((d) => (
+                  dealMatchesFilter(d, dealFilter)
+                  && matchesSearch(dealsQuery, [d.reference, d.dealId, d.gpu, d.stage, d.escrowTxHash, d.escrowUid])
+                ));
+                return (
+                  <div className="space-y-2.5">
+                    {(deals.length > 1 || inFlightDealsCount > 0) && (
                       <div className={row}>
-                        <span className="min-w-0 font-semibold line-clamp-2"><bdi>{refLabel}</bdi></span>
-                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                          <StatusPill tone={live ? "amber" : "neutral"}>{live ? networkMeta(d.network).label : "Simulation"}</StatusPill>
-                          {live && d.broadcastStatus && <StatusPill tone={bsTone}>{formatBroadcastStatus(d.broadcastStatus)}</StatusPill>}
-                          {act.kind === "demandExpired" && <StatusPill tone="amber">Deadline Passed</StatusPill>}
-                          <StatusPill tone="neutral">{formatDealStage(d.stage)}</StatusPill>
-                          <span className="whitespace-nowrap font-semibold tabular-nums">{usd(d.totalCents)}</span>
+                        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter deals by status">
+                          {arkhaiDealFilters.map((f) => (
+                            <button
+                              key={f.id}
+                              type="button"
+                              aria-pressed={dealFilter === f.id}
+                              onClick={() => setDealFilter(f.id)}
+                              className={`${dealFilter === f.id ? "cloak-btn-primary" : "cloak-btn-secondary"} py-1 text-[11.5px]`}
+                            >
+                              {f.label}
+                            </button>
+                          ))}
                         </div>
-                      </div>
-                      <p className="text-[12px] text-sec tabular-nums">{grouped(d.gpuCount)} × {d.gpu} · {plural(d.hours, "hour")}{cleanDisplay(d.reclaimDeadlineUtc) ? ` · Reclaim after ${d.reclaimDeadlineUtc}` : ""}</p>
-                      <div className="flex flex-wrap gap-2 text-[11px] font-mono-cloak text-sec">
-                        {([["Approve Tx", d.approveTxHash, "approve tx hash"], ["Escrow Tx", d.escrowTxHash, "escrow tx hash"], ["UID", d.escrowUid, "escrow UID"], ["Reclaim Tx", d.reclaimTxHash, "reclaim tx hash"]] as const)
-                          .filter(([, h]) => Boolean(h))
-                          .map(([lbl, h, desc]) => <button key={lbl} type="button" title={h!} className="underline decoration-dotted" onClick={() => void copy(h!, desc)}>{lbl}: {shortHash(h!)}</button>)}
-                      </div>
-                      <details className="text-[11px] text-sec">
-                        <summary className="cursor-pointer">Cryptographic details</summary>
-                        <div className="mt-1 space-y-0.5 font-mono-cloak" dir="ltr">
-                          {d.escrowContract && <p>Contract: {d.escrowContract}</p>}
-                          <p>Step A: {d.approvalDigestA}</p>
-                          <p>Step B: {d.approvalDigestB}</p>
-                        </div>
-                      </details>
-                      {live && (act.kind === "readyToLock" || act.kind === "resumeLock") && dealPreflightHint && (
-                        <AlertBanner tone="warn" title={dealPreflightHint} />
-                      )}
-                      <div className="flex flex-wrap items-center gap-2">
-                        {act.kind === "demandExpired" && (
-                          <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void restageExpiredDeal(d)}>Re-stage Fresh Terms</button>
+                        {inFlightDealsCount > 0 && (
+                          <button
+                            type="button"
+                            className="cloak-btn-primary inline-flex items-center gap-1.5 py-1 text-[11.5px]"
+                            disabled={busy || !postureAllowed}
+                            onClick={() => void reconcileAllPending(false)}
+                          >
+                            {busyIcon("reconcile_all_pending")}
+                            {isBusyTag("reconcile_all_pending")
+                              ? "Checking…"
+                              : `Check All Pending (${grouped(inFlightDealsCount)})`}
+                          </button>
                         )}
-                        {(act.kind === "readyToLock" || act.kind === "resumeLock") && !d.stepAApprovedAtUtc && (
-                          <button className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction("approve_step_a", { dealId: d.dealId, expectedDigestA: d.approvalDigestA }, () => setDealNote(d.dealId, { tone: "ok", text: "Compute terms confirmed. Next: approve and lock escrow." }), true, undefined, { tag: `step_a:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`step_a:${d.dealId}`)}{isBusyTag(`step_a:${d.dealId}`) ? "Confirming…" : "Confirm Terms"}</button>
-                        )}
-                        {(act.kind === "readyToLock" || act.kind === "resumeLock") && d.stepAApprovedAtUtc && (
-                          live ? (
-                            <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy || Boolean(dealPreflightHint)} onClick={() => void runAction("live_lock_escrow", { dealId: d.dealId, expectedDigestB: d.approvalDigestB }, () => setDealNote(d.dealId, { tone: "ok", text: `Escrow broadcast for ${d.dealId}.` }), true, undefined, { tag: `lock:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`lock:${d.dealId}`)}{isBusyTag(`lock:${d.dealId}`) ? "Locking…" : (act.kind === "resumeLock" ? "Resume Lock USDC" : "Approve & Lock USDC")}</button>
-                          ) : (
-                            <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction("approve_step_b", { dealId: d.dealId, expectedDigestB: d.approvalDigestB, liveBroadcast: false }, () => setDealNote(d.dealId, { tone: "ok", text: `Simulated escrow locked (${d.dealId}). No funds left your wallet.` }), true, undefined, { tag: `lock:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`lock:${d.dealId}`)}{isBusyTag(`lock:${d.dealId}`) ? "Locking…" : "Approve & Lock Simulation"}</button>
-                          )
-                        )}
-                        {(act.kind === "awaitingApproveTx" || act.kind === "awaitingEscrowConfirm" || act.kind === "awaitingReclaimConfirm")
-                          ? checkBtn(true)
-                          : (live && (d.escrowTxHash || d.approveTxHash || d.reclaimTxHash) && checkBtn(false))}
-                        {act.kind === "fulfilledSim" && (
-                          <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction("settle_or_reclaim", { dealId: d.dealId, action: "settle" }, () => setDealNote(d.dealId, { tone: "ok", text: "Simulated escrow settled." }), true, undefined, { tag: `settle:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`settle:${d.dealId}`)}{isBusyTag(`settle:${d.dealId}`) ? "Settling…" : "Settle Escrow"}</button>
-                        )}
-                        {act.kind === "fulfilledLive" && <StatusPill tone="green">Hardware Verified · On-Chain</StatusPill>}
-                        {act.kind === "disputedWaiting" && <StatusPill tone="amber">Reclaim unlocks {act.remaining}</StatusPill>}
-                        {act.kind === "readyToReclaim" && (
-                          live ? (
-                            <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy || !d.escrowUid} onClick={() => void runAction("live_reclaim_escrow", { dealId: d.dealId }, () => setDealNote(d.dealId, { tone: "ok", text: `Reclaim broadcast for ${d.dealId}.` }), true, undefined, { tag: `reclaim:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`reclaim:${d.dealId}`)}{isBusyTag(`reclaim:${d.dealId}`) ? "Reclaiming…" : "Reclaim USDC"}</button>
-                          ) : (
-                            <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction("settle_or_reclaim", { dealId: d.dealId, action: "reclaim" }, () => setDealNote(d.dealId, { tone: "ok", text: "Simulated escrow reclaimed." }), true, undefined, { tag: `reclaim:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`reclaim:${d.dealId}`)}{isBusyTag(`reclaim:${d.dealId}`) ? "Reclaiming…" : "Reclaim Full Escrow"}</button>
-                          )
-                        )}
-                        {canDismiss && (
-                          <button className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction("dismiss_deal", { dealId: d.dealId }, () => setNotice(`Dismissed staged deal ${d.dealId}.`), true, undefined, { tag: `dismiss:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) })}>{busyIcon(`dismiss:${d.dealId}`)}Dismiss</button>
-                        )}
-                        <button className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction<EphemeralNodeSpecDto>("ephemeral_node_spec", { dealId: d.dealId, modelId: "Qwen/Qwen3-32B-FP8", engine: "vllm" }, (spec) => setEphemeralSpec({ dealId: d.dealId, spec }), false, undefined, { tag: `node:${d.dealId}` })}>{busyIcon(`node:${d.dealId}`)}{isBusyTag(`node:${d.dealId}`) ? "Preparing…" : "Private Node Setup"}</button>
-                        <button className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={busy} onClick={() => void runAction<ShieldedFundingPlanDto>("shielded_funding_plan", { dealId: d.dealId }, (plan) => setFundingPlan({ dealId: d.dealId, plan }), false, undefined, { tag: `fund:${d.dealId}` })}>{busyIcon(`fund:${d.dealId}`)}{isBusyTag(`fund:${d.dealId}`) ? "Planning…" : "Private Funding Plan"}</button>
-                      </div>
-                      {renderInlineNote(dealNotes[d.dealId] ?? null)}
-                      {(act.kind === "readyToVerify" || act.kind === "disputedWaiting" || (act.kind === "readyToReclaim" && d.stage === "disputed")) && (
-                        <div className="space-y-1.5 border-t border-subtle pt-2">
-                          <textarea aria-label={`Hardware probe for ${d.dealId}`} rows={2} className="cloak-input w-full font-mono-cloak text-[11px]"
-                            placeholder="Paste nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader"
-                            value={probe} onChange={(e) => setProbeByDeal((prev) => ({ ...prev, [d.dealId]: e.target.value }))} />
-                          <div className="flex flex-wrap gap-2">
-                            <button className="cloak-btn-primary inline-flex items-center gap-1.5" disabled={busy} onClick={() => {
-                              if (!probe.trim()) {
-                                setDealNote(d.dealId, { tone: "info", text: `Paste nvidia-smi output above, or select Try Valid ${d.gpu} to test verification.` });
-                                return;
-                              }
-                              void runAction<AlkahestDealDto>("verify_hardware", { dealId: d.dealId, rawText: probe }, (u) => setDealNote(d.dealId, u.hardwareReport?.passed ? { tone: "ok", text: "Hardware verified. Proof and receipt ready to copy." } : { tone: "warn", text: "Hardware mismatch — escrow eligible for reclaim." }), true, undefined, { tag: `verify:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) });
-                            }}>{busyIcon(`verify:${d.dealId}`)}{isBusyTag(`verify:${d.dealId}`) ? "Verifying…" : "Verify Hardware"}</button>
-                            <button className="cloak-btn-secondary" onClick={() => void copy(guardedHardwareProbeCommand(d.reference, d.dealId), "hardware check command")}>Copy SSH Command</button>
-                            <button className="cloak-btn-secondary" onClick={() => { const s = sampleHardwareProbe(d.gpu, d.gpuCount); setProbeByDeal((prev) => ({ ...prev, [d.dealId]: s.text })); }}>Try Valid {d.gpu}</button>
-                            <button className="cloak-btn-secondary" onClick={() => setProbeByDeal((prev) => ({ ...prev, [d.dealId]: "NVIDIA L40S, 48 GiB, ECC Off" }))}>Try Spoofed GPU</button>
-                          </div>
-                        </div>
-                      )}
-                    {d.hardwareReport && (
-                      <AlertBanner tone={d.hardwareReport.passed ? "ok" : "err"} title={d.hardwareReport.passed
-                        ? `Hardware Verified: ${d.hardwareReport.deliveredCount} × ${d.hardwareReport.deliveredGpu} (${d.hardwareReport.deliveredVramGb} GB)`
-                        : `Hardware Mismatch: ${d.hardwareReport.failureReasons.join("; ")}`} />
-                    )}
-                    {d.receipt && (
-                      <div className="flex flex-wrap gap-2">
-                        <button className="cloak-btn-secondary" onClick={() => void copy(d.receipt!.shareableMarkdown, "verification proof")}>Copy Proof</button>
-                        <button className="cloak-btn-secondary" onClick={() => void copy(d.receipt!.receiptSha256, "receipt hash")}>Copy Receipt Hash</button>
                       </div>
                     )}
-                    </SubtlePanel>
-                  );
-                })}
-                <PagedFooter total={deals.length} limit={dealsLimit} setLimit={setDealsLimit} singular="deal" />
-              </>}
+                    <ArkhaiInlineFilter
+                      placeholder="Filter deals by provider, GPU, or tx hash"
+                      ariaLabel="Filter escrow deals"
+                      value={dealsQuery}
+                      onChange={setDealsQuery}
+                      shown={filteredDeals.length}
+                      total={deals.length}
+                    />
+                    {filteredDeals.length === 0 ? (
+                      <p className="text-[12px] text-sec">No deals match your current filter.</p>
+                    ) : (
+                      <div className="max-h-[460px] space-y-2 overflow-y-auto pr-1">
+                        {filteredDeals.map((d) => {
+                          const probe = probeByDeal[d.dealId] ?? "";
+                          const live = Boolean(d.liveBroadcast);
+                          const refLabel = cleanDisplay(d.reference) ?? d.dealId;
+                          const act = getDealActionState(d, nowMs);
+                          const canDismiss = canDismissDeal(d);
+                          const dealPreflightHint = live ? livePreflightFor(d, "lock") : null;
+                          const revertedStatuses = new Set(["reverted", "approveReverted", "reclaimReverted"]);
+                          const bsTone = (d.broadcastStatus === "confirmed" || d.broadcastStatus === "reclaimed")
+                            ? "green"
+                            : (d.broadcastStatus && revertedStatuses.has(d.broadcastStatus) ? "red" : "amber");
+                          const checkBtn = (primary: boolean) => (
+                            <button
+                              className={`${primary ? "cloak-btn-primary" : "cloak-btn-secondary"} inline-flex items-center gap-1.5`}
+                              disabled={busy}
+                              onClick={() => void runAction<{ receipt: { status: string; txHash: string } }>(
+                                "reconcile_onchain",
+                                { dealId: d.dealId },
+                                (r) => setDealNote(d.dealId, {
+                                  tone: "info",
+                                  text: `Transaction ${r.receipt.txHash.slice(0, 12)}… is ${r.receipt.status}.`,
+                                }),
+                                true,
+                                undefined,
+                                { tag: `check:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) },
+                              )}
+                            >
+                              {busyIcon(`check:${d.dealId}`)}{isBusyTag(`check:${d.dealId}`) ? "Checking…" : "Check Status"}
+                            </button>
+                          );
+                          return (
+                            <SubtlePanel key={d.dealId} className="space-y-2">
+                              <div className={row}>
+                                <span className="min-w-0 font-semibold line-clamp-2"><bdi>{refLabel}</bdi></span>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                  <StatusPill tone={live ? "amber" : "neutral"}>
+                                    {live ? networkMeta(d.network).label : "Simulation"}
+                                  </StatusPill>
+                                  {live && d.broadcastStatus && (
+                                    <StatusPill tone={bsTone}>{formatBroadcastStatus(d.broadcastStatus)}</StatusPill>
+                                  )}
+                                  {act.kind === "demandExpired" && <StatusPill tone="amber">Deadline Passed</StatusPill>}
+                                  <StatusPill tone="neutral">{formatDealStage(d.stage)}</StatusPill>
+                                  <span className="whitespace-nowrap font-semibold tabular-nums">{usd(d.totalCents)}</span>
+                                </div>
+                              </div>
+                              <p className="text-[12px] text-sec tabular-nums">
+                                {grouped(d.gpuCount)} × {d.gpu} · {plural(d.hours, "hour")}
+                                {cleanDisplay(d.reclaimDeadlineUtc) ? ` · Reclaim after ${d.reclaimDeadlineUtc}` : ""}
+                                {cleanDisplay(d.lastReconciledAtUtc) ? ` · Checked ${d.lastReconciledAtUtc}` : ""}
+                              </p>
+                              <div className="flex flex-wrap gap-2 text-[11px] font-mono-cloak text-sec">
+                                {([
+                                  ["Approve Tx", d.approveTxHash, "approve tx hash"],
+                                  ["Escrow Tx", d.escrowTxHash, "escrow tx hash"],
+                                  ["UID", d.escrowUid, "escrow UID"],
+                                  ["Reclaim Tx", d.reclaimTxHash, "reclaim tx hash"],
+                                ] as const)
+                                  .filter(([, h]) => Boolean(h))
+                                  .map(([lbl, h, desc]) => (
+                                    <button
+                                      key={lbl}
+                                      type="button"
+                                      title={h!}
+                                      className="underline decoration-dotted"
+                                      onClick={() => void copy(h!, desc)}
+                                    >
+                                      {lbl}: {shortHash(h!)}
+                                    </button>
+                                  ))}
+                              </div>
+                              <details className="text-[11px] text-sec">
+                                <summary className="cursor-pointer">Cryptographic details</summary>
+                                <div className="mt-1 space-y-0.5 font-mono-cloak" dir="ltr">
+                                  {d.escrowContract && <p>Contract: {d.escrowContract}</p>}
+                                  <p>Step A: {d.approvalDigestA}</p>
+                                  <p>Step B: {d.approvalDigestB}</p>
+                                </div>
+                              </details>
+                              {live && (act.kind === "readyToLock" || act.kind === "resumeLock") && dealPreflightHint && (
+                                <AlertBanner tone="warn" title={dealPreflightHint} />
+                              )}
+                              <div className="flex flex-wrap items-center gap-2">
+                                {act.kind === "demandExpired" && (
+                                  <button
+                                    className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                    disabled={busy}
+                                    onClick={() => void restageExpiredDeal(d)}
+                                  >
+                                    Re-stage Fresh Terms
+                                  </button>
+                                )}
+                                {(act.kind === "readyToLock" || act.kind === "resumeLock") && (
+                                  <button
+                                    className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                    disabled={busy}
+                                    onClick={() => openClearSignModal(d, "lock")}
+                                  >
+                                    <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />
+                                    {act.kind === "resumeLock"
+                                      ? "Review & Resume Lock"
+                                      : (live ? "Review & Lock USDC" : "Review & Lock Simulation")}
+                                  </button>
+                                )}
+                                {(act.kind === "awaitingApproveTx"
+                                  || act.kind === "awaitingEscrowConfirm"
+                                  || act.kind === "awaitingReclaimConfirm")
+                                  ? checkBtn(true)
+                                  : (live && (d.escrowTxHash || d.approveTxHash || d.reclaimTxHash) && checkBtn(false))}
+                                {act.kind === "fulfilledSim" && (
+                                  <button
+                                    className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                    disabled={busy}
+                                    onClick={() => void runAction(
+                                      "settle_or_reclaim",
+                                      { dealId: d.dealId, action: "settle" },
+                                      () => setDealNote(d.dealId, { tone: "ok", text: "Simulated escrow settled." }),
+                                      true,
+                                      undefined,
+                                      { tag: `settle:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) },
+                                    )}
+                                  >
+                                    {busyIcon(`settle:${d.dealId}`)}{isBusyTag(`settle:${d.dealId}`) ? "Settling…" : "Settle Escrow"}
+                                  </button>
+                                )}
+                                {act.kind === "fulfilledLive" && <StatusPill tone="green">Hardware Verified · On-Chain</StatusPill>}
+                                {act.kind === "disputedWaiting" && <StatusPill tone="amber">Reclaim unlocks {act.remaining}</StatusPill>}
+                                {act.kind === "readyToReclaim" && (
+                                  live ? (
+                                    <button
+                                      className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                      disabled={busy || !d.escrowUid}
+                                      onClick={() => openClearSignModal(d, "reclaim")}
+                                    >
+                                      <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />
+                                      Review & Reclaim USDC
+                                    </button>
+                                  ) : (
+                                    <button
+                                      className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                      disabled={busy}
+                                      onClick={() => void runAction(
+                                        "settle_or_reclaim",
+                                        { dealId: d.dealId, action: "reclaim" },
+                                        () => setDealNote(d.dealId, { tone: "ok", text: "Simulated escrow reclaimed." }),
+                                        true,
+                                        undefined,
+                                        { tag: `reclaim:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) },
+                                      )}
+                                    >
+                                      {busyIcon(`reclaim:${d.dealId}`)}
+                                      {isBusyTag(`reclaim:${d.dealId}`) ? "Reclaiming…" : "Reclaim Full Escrow"}
+                                    </button>
+                                  )
+                                )}
+                                {canDismiss && (
+                                  <button
+                                    className="cloak-btn-secondary inline-flex items-center gap-1.5"
+                                    disabled={busy}
+                                    onClick={() => void runAction(
+                                      "dismiss_deal",
+                                      { dealId: d.dealId },
+                                      () => setNotice(`Dismissed staged deal ${d.dealId}.`),
+                                      true,
+                                      undefined,
+                                      { tag: `dismiss:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) },
+                                    )}
+                                  >
+                                    {busyIcon(`dismiss:${d.dealId}`)}Dismiss
+                                  </button>
+                                )}
+                                <button
+                                  className="cloak-btn-secondary inline-flex items-center gap-1.5"
+                                  disabled={busy}
+                                  onClick={() => void runAction<EphemeralNodeSpecDto>(
+                                    "ephemeral_node_spec",
+                                    { dealId: d.dealId, modelId: "Qwen/Qwen3-32B-FP8", engine: "vllm" },
+                                    (spec) => setEphemeralSpec({ dealId: d.dealId, spec }),
+                                    false,
+                                    undefined,
+                                    { tag: `node:${d.dealId}` },
+                                  )}
+                                >
+                                  {busyIcon(`node:${d.dealId}`)}{isBusyTag(`node:${d.dealId}`) ? "Preparing…" : "Private Node Setup"}
+                                </button>
+                                <button
+                                  className="cloak-btn-secondary inline-flex items-center gap-1.5"
+                                  disabled={busy}
+                                  onClick={() => void runAction<ShieldedFundingPlanDto>(
+                                    "shielded_funding_plan",
+                                    { dealId: d.dealId },
+                                    (plan) => setFundingPlan({ dealId: d.dealId, plan }),
+                                    false,
+                                    undefined,
+                                    { tag: `fund:${d.dealId}` },
+                                  )}
+                                >
+                                  {busyIcon(`fund:${d.dealId}`)}{isBusyTag(`fund:${d.dealId}`) ? "Planning…" : "Private Funding Plan"}
+                                </button>
+                              </div>
+                              {renderInlineNote(dealNotes[d.dealId] ?? null)}
+                              {(act.kind === "readyToVerify"
+                                || act.kind === "disputedWaiting"
+                                || (act.kind === "readyToReclaim" && d.stage === "disputed")) && (
+                                <div className="space-y-1.5 border-t border-subtle pt-2">
+                                  <textarea
+                                    aria-label={`Hardware probe for ${d.dealId}`}
+                                    rows={2}
+                                    className="cloak-input w-full font-mono-cloak text-[11px]"
+                                    placeholder="Paste nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader"
+                                    value={probe}
+                                    onChange={(e) => setProbeByDeal((prev) => ({ ...prev, [d.dealId]: e.target.value }))}
+                                  />
+                                  <div className="flex flex-wrap gap-2">
+                                    <button
+                                      className="cloak-btn-primary inline-flex items-center gap-1.5"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        if (!probe.trim()) {
+                                          setDealNote(d.dealId, {
+                                            tone: "info",
+                                            text: `Paste nvidia-smi output above, or select Try Valid ${d.gpu} to test verification.`,
+                                          });
+                                          return;
+                                        }
+                                        void runAction<AlkahestDealDto>(
+                                          "verify_hardware",
+                                          { dealId: d.dealId, rawText: probe },
+                                          (u) => setDealNote(
+                                            d.dealId,
+                                            u.hardwareReport?.passed
+                                              ? { tone: "ok", text: "Hardware verified. Proof and receipt ready to copy." }
+                                              : { tone: "warn", text: "Hardware mismatch — escrow eligible for reclaim." },
+                                          ),
+                                          true,
+                                          undefined,
+                                          { tag: `verify:${d.dealId}`, onErr: (m) => setDealNote(d.dealId, { tone: "err", text: m }) },
+                                        );
+                                      }}
+                                    >
+                                      {busyIcon(`verify:${d.dealId}`)}{isBusyTag(`verify:${d.dealId}`) ? "Verifying…" : "Verify Hardware"}
+                                    </button>
+                                    <button
+                                      className="cloak-btn-secondary"
+                                      onClick={() => void copy(
+                                        guardedHardwareProbeCommand(d.reference, d.dealId),
+                                        "hardware check command",
+                                      )}
+                                    >
+                                      Copy SSH Command
+                                    </button>
+                                    <button className="cloak-btn-secondary" onClick={() => {
+                                      const s = sampleHardwareProbe(d.gpu, d.gpuCount);
+                                      setProbeByDeal((prev) => ({ ...prev, [d.dealId]: s.text }));
+                                    }}>
+                                      Try Valid {d.gpu}
+                                    </button>
+                                    <button
+                                      className="cloak-btn-secondary"
+                                      onClick={() => setProbeByDeal((prev) => ({
+                                        ...prev,
+                                        [d.dealId]: "NVIDIA L40S, 48 GiB, ECC Off",
+                                      }))}
+                                    >
+                                      Try Spoofed GPU
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                              {d.hardwareReport && (() => {
+                                const hr = d.hardwareReport;
+                                const reportTitle = hr.passed
+                                  ? `Hardware Verified: ${hr.deliveredCount} × ${hr.deliveredGpu} (${hr.deliveredVramGb} GB)`
+                                  : `Hardware Mismatch: ${hr.failureReasons.join("; ")}`;
+                                return <AlertBanner tone={hr.passed ? "ok" : "err"} title={reportTitle} />;
+                              })()}
+                              {d.receipt && (
+                                <div className="flex flex-wrap gap-2">
+                                  <button
+                                    className="cloak-btn-secondary"
+                                    onClick={() => void copy(d.receipt!.shareableMarkdown, "verification proof")}
+                                  >
+                                    Copy Proof
+                                  </button>
+                                  <button
+                                    className="cloak-btn-secondary"
+                                    onClick={() => void copy(d.receipt!.receiptSha256, "receipt hash")}
+                                  >
+                                    Copy Receipt Hash
+                                  </button>
+                                </div>
+                              )}
+                            </SubtlePanel>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             {ephemeralSpec && (
               <SubtlePanel className="space-y-1">
                 <p className="font-semibold">Ephemeral {ephemeralSpec.spec.engine.toUpperCase()} Node · {ephemeralSpec.dealId}</p>
@@ -968,28 +1415,84 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
           </SectionCard>
           <SectionCard title={pendingProps.length ? `Pending Proposals (${grouped(pendingProps.length)})` : "Pending Proposals"}>
             {pendingProps.length === 0 ? <p className="text-sec">No pending proposals from connected agents.</p>
-              : <>
-                {pendingProps.slice(0, proposalsLimit).map((p) => {
-                  const expired = isDeadlineExpired(p.reclaimDeadlineUtc, nowMs);
-                  return (
-                    <SubtlePanel key={p.proposalId} className="space-y-1.5">
-                      <div className={row}>
-                        <span className="min-w-0 font-semibold line-clamp-2"><bdi>{cleanDisplay(p.callerLabel) ?? "Connected Agent"}</bdi> → <bdi>{cleanDisplay(p.reference) ?? "Offer"}</bdi></span>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {expired && <StatusPill tone="amber">Expired</StatusPill>}
-                          <span className="whitespace-nowrap font-semibold tabular-nums">{usd(p.totalCents)}</span>
-                        </div>
+              : (() => {
+                const filteredProps = pendingProps.filter((p) => matchesSearch(
+                  proposalsQuery,
+                  [p.callerLabel, p.reference, p.gpu, p.rationale],
+                ));
+                return (
+                  <div className="space-y-2">
+                    <ArkhaiInlineFilter
+                      placeholder="Filter proposals by agent, reference, or GPU"
+                      ariaLabel="Filter pending proposals"
+                      value={proposalsQuery}
+                      onChange={setProposalsQuery}
+                      shown={filteredProps.length}
+                      total={pendingProps.length}
+                    />
+                    {filteredProps.length === 0 ? (
+                      <p className="text-[12px] text-sec">No proposals match your filter.</p>
+                    ) : (
+                      <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1">
+                        {filteredProps.map((p) => {
+                          const expired = isDeadlineExpired(p.reclaimDeadlineUtc, nowMs);
+                          return (
+                            <SubtlePanel key={p.proposalId} className="space-y-1.5">
+                              <div className={row}>
+                                <span className="min-w-0 font-semibold line-clamp-2">
+                                  <bdi>{cleanDisplay(p.callerLabel) ?? "Connected Agent"}</bdi>
+                                  {" → "}
+                                  <bdi>{cleanDisplay(p.reference) ?? "Offer"}</bdi>
+                                </span>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                  {p.approvalBindingSha256 && <StatusPill tone="green">V3 Bound</StatusPill>}
+                                  {expired && <StatusPill tone="amber">Expired</StatusPill>}
+                                  <span className="whitespace-nowrap font-semibold tabular-nums">{usd(p.totalCents)}</span>
+                                </div>
+                              </div>
+                              <p className="text-[12px] text-sec tabular-nums line-clamp-2">
+                                {grouped(p.gpuCount)} × {p.gpu} · {plural(p.hours, "hour")}
+                                {cleanDisplay(p.rationale) ? ` · ${p.rationale}` : ""}
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {!expired && (
+                                  <button
+                                    className="cloak-btn-primary"
+                                    disabled={busy}
+                                    onClick={() => void runAction(
+                                      "resolve_proposal",
+                                      { proposalId: p.proposalId, approve: true },
+                                      () => {
+                                        setNotice("Proposal staged in simulation mode in Deals.");
+                                        show("My deals");
+                                      },
+                                      true,
+                                    )}
+                                  >
+                                    Review & Stage
+                                  </button>
+                                )}
+                                <button
+                                  className="cloak-btn-secondary"
+                                  disabled={busy}
+                                  onClick={() => void runAction(
+                                    "resolve_proposal",
+                                    { proposalId: p.proposalId, approve: false },
+                                    () => setNotice(expired ? "Expired proposal dismissed." : "Proposal declined."),
+                                    true,
+                                  )}
+                                >
+                                  {expired ? "Dismiss Expired" : "Decline"}
+                                </button>
+                              </div>
+                            </SubtlePanel>
+                          );
+                        })}
                       </div>
-                      <p className="text-[12px] text-sec tabular-nums line-clamp-2">{grouped(p.gpuCount)} × {p.gpu} · {plural(p.hours, "hour")}{cleanDisplay(p.rationale) ? ` · ${p.rationale}` : ""}</p>
-                      <div className="flex flex-wrap gap-2">
-                        {!expired && <button className="cloak-btn-primary" disabled={busy} onClick={() => void runAction("resolve_proposal", { proposalId: p.proposalId, approve: true }, () => { setNotice("Proposal staged in simulation mode in Deals."); show("My deals"); }, true)}>Review & Stage</button>}
-                        <button className="cloak-btn-secondary" disabled={busy} onClick={() => void runAction("resolve_proposal", { proposalId: p.proposalId, approve: false }, () => setNotice(expired ? "Expired proposal dismissed." : "Proposal declined."), true)}>{expired ? "Dismiss Expired" : "Decline"}</button>
-                      </div>
-                    </SubtlePanel>
-                  );
-                })}
-                <PagedFooter total={pendingProps.length} limit={proposalsLimit} setLimit={setProposalsLimit} singular="proposal" />
-              </>}
+                    )}
+                  </div>
+                );
+              })()}
           </SectionCard>
           <SectionCard title="Bounty Margin" subtitle="Keep compute costs under 60% of a bounty payout">
             <div className={fields}>
@@ -1024,6 +1527,200 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
           </SectionCard>
         </>}
       </>}
+      <Modal
+        open={Boolean(reviewModal && reviewDeal)}
+        title={reviewModal?.actionKind === "reclaim"
+          ? "Reclaim Alkahest Escrow · ERC-7730"
+          : (reviewDeal?.liveBroadcast ? "Lock Alkahest Escrow · ERC-7730" : "Simulate Alkahest Escrow · ERC-7730")}
+        subtitle={reviewDeal?.liveBroadcast
+          ? `${networkMeta(reviewDeal.network).label} · Direct HTTPS · ApprovalBindingV3`
+          : "Local simulation · No funds leave your wallet"}
+        busy={busy}
+        onClose={() => { if (!busy) closeClearSignModal(); }}
+        maxWidth="max-w-lg"
+      >
+        {reviewModal && reviewDeal && (() => {
+          const isReclaim = reviewModal.actionKind === "reclaim";
+          const isLive = Boolean(reviewDeal.liveBroadcast);
+          const stepADone = isReclaim || Boolean(reviewDeal.stepAApprovedAtUtc);
+          const blockHint = isLive ? livePreflightFor(reviewDeal, reviewModal.actionKind) : null;
+          const matchingPreview = clearSignPreview
+            && clearSignPreview.dealId === reviewDeal.dealId
+            && clearSignPreview.actionKind === reviewModal.actionKind
+            ? clearSignPreview
+            : null;
+          const previewReady = Boolean(matchingPreview && !clearSignLoading && !clearSignErr);
+          const walletReady = !isLive || Boolean(matchingPreview?.walletBound);
+          const canSign = stepADone && previewReady && walletReady && !busy && !blockHint;
+          return (
+            <div className="space-y-3 text-[12.5px]">
+              {blockHint && <AlertBanner tone="warn" title={blockHint} />}
+              {!isReclaim && (
+                <SubtlePanel className="space-y-2">
+                  <div className={row}>
+                    <span className="font-semibold">1. Compute Terms</span>
+                    {stepADone ? (
+                      <StatusPill tone="green">Confirmed</StatusPill>
+                    ) : (
+                      <button
+                        type="button"
+                        className="cloak-btn-primary inline-flex items-center gap-1.5 py-1 text-[11.5px]"
+                        disabled={busy}
+                        onClick={() => void runAction(
+                          "approve_step_a",
+                          { dealId: reviewDeal.dealId, expectedDigestA: reviewDeal.approvalDigestA },
+                          () => setDealNote(reviewDeal.dealId, { tone: "ok", text: "Compute terms confirmed." }),
+                          true,
+                          undefined,
+                          { tag: `step_a:${reviewDeal.dealId}`, onErr: (m) => setClearSignErr(m) },
+                        )}
+                      >
+                        {busyIcon(`step_a:${reviewDeal.dealId}`)}
+                        {isBusyTag(`step_a:${reviewDeal.dealId}`) ? "Confirming…" : "Confirm Terms"}
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[12px] text-sec tabular-nums">
+                    <bdi>{cleanDisplay(reviewDeal.reference) ?? reviewDeal.dealId}</bdi>
+                    {" · "}{grouped(reviewDeal.gpuCount)} × {reviewDeal.gpu} · {plural(reviewDeal.hours, "hour")}
+                    {" · "}Max {usd(reviewDeal.totalCents)}
+                  </p>
+                </SubtlePanel>
+              )}
+              <SubtlePanel className="space-y-2">
+                <div className={row}>
+                  <span className="font-semibold">
+                    {isReclaim ? "1. ERC-7730 Clear-Sign Calldata" : "2. ERC-7730 Clear-Sign Calldata"}
+                  </span>
+                  {matchingPreview && <StatusPill tone="green">ApprovalBindingV3</StatusPill>}
+                </div>
+                {clearSignLoading && (
+                  <p className="inline-flex items-center gap-1.5 text-sec">
+                    <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                    Decoding calldata and binding policy posture…
+                  </p>
+                )}
+                {clearSignErr && (
+                  <AlertBanner
+                    tone="err"
+                    title={clearSignErr}
+                    actions={(
+                      <button
+                        type="button"
+                        className="cloak-btn-secondary"
+                        onClick={() => loadClearSignPreviewFor(reviewDeal.dealId, reviewModal.actionKind)}
+                      >
+                        Retry Preview
+                      </button>
+                    )}
+                  />
+                )}
+                {matchingPreview && (
+                  <div className="space-y-2">
+                    {matchingPreview.steps.map((step) => (
+                      <div
+                        key={`${step.stepLabel}:${step.selectorHex}`}
+                        className="space-y-1 rounded-[7px] border border-subtle bg-surface p-2.5"
+                      >
+                        <div className={row}>
+                          <span className="font-medium">{step.stepLabel}</span>
+                          <code className="font-mono-cloak text-[11px] text-sec">{step.selectorHex}</code>
+                        </div>
+                        <p className="text-[11px] text-sec">
+                          {step.contractName} · <code className="font-mono-cloak">{step.methodSignature}</code>
+                          {step.estimatedGasLimit > 0 ? ` · est. ${grouped(step.estimatedGasLimit)} gas` : ""}
+                        </p>
+                        <div className="space-y-0.5 text-[11.5px]">
+                          {step.fields.map((f) => (
+                            <div key={f.label} className={row}>
+                              <span className="text-sec">{f.label}</span>
+                              <span className="font-mono-cloak text-[11px] [overflow-wrap:anywhere]" dir="ltr">{f.value}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {matchingPreview.warnings.map((w) => (
+                      <p key={w} className="text-[11.5px] text-amber-500">• {w}</p>
+                    ))}
+                    <details className="text-[11px] text-sec">
+                      <summary className="cursor-pointer">Exact-effect digests</summary>
+                      <div className="mt-1 space-y-0.5 font-mono-cloak" dir="ltr">
+                        <p>Clear-Sign: {matchingPreview.clearSigningDigestHex}</p>
+                        <p>Binding V3: {matchingPreview.approvalBindingSha256}</p>
+                      </div>
+                    </details>
+                  </div>
+                )}
+              </SubtlePanel>
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                <button type="button" className="cloak-btn-secondary" disabled={busy} onClick={closeClearSignModal}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="cloak-btn-primary inline-flex items-center gap-1.5"
+                  disabled={!canSign}
+                  onClick={() => {
+                    if (!matchingPreview) return;
+                    const bindParams = {
+                      expectedClearSigningDigest: matchingPreview.clearSigningDigestHex,
+                      approvalBindingV3: matchingPreview.approvalBindingV3,
+                    };
+                    if (isReclaim) {
+                      void runAction(
+                        "live_reclaim_escrow",
+                        { dealId: reviewDeal.dealId, ...bindParams },
+                        () => {
+                          setDealNote(reviewDeal.dealId, { tone: "ok", text: `Reclaim broadcast for ${reviewDeal.dealId}.` });
+                          closeClearSignModal();
+                        },
+                        true,
+                        undefined,
+                        { tag: `reclaim:${reviewDeal.dealId}`, onErr: (m) => setClearSignErr(m) },
+                      );
+                    } else if (isLive) {
+                      void runAction(
+                        "live_lock_escrow",
+                        { dealId: reviewDeal.dealId, expectedDigestB: reviewDeal.approvalDigestB, ...bindParams },
+                        () => {
+                          setDealNote(reviewDeal.dealId, { tone: "ok", text: `Escrow broadcast for ${reviewDeal.dealId}.` });
+                          closeClearSignModal();
+                        },
+                        true,
+                        undefined,
+                        { tag: `lock:${reviewDeal.dealId}`, onErr: (m) => setClearSignErr(m) },
+                      );
+                    } else {
+                      void runAction(
+                        "approve_step_b",
+                        { dealId: reviewDeal.dealId, expectedDigestB: reviewDeal.approvalDigestB, liveBroadcast: false, ...bindParams },
+                        () => {
+                          setDealNote(reviewDeal.dealId, {
+                            tone: "ok",
+                            text: `Simulated escrow locked (${reviewDeal.dealId}). No funds left your wallet.`,
+                          });
+                          closeClearSignModal();
+                        },
+                        true,
+                        undefined,
+                        { tag: `lock:${reviewDeal.dealId}`, onErr: (m) => setClearSignErr(m) },
+                      );
+                    }
+                  }}
+                >
+                  {busyIcon(isReclaim ? `reclaim:${reviewDeal.dealId}` : `lock:${reviewDeal.dealId}`)}
+                  {isReclaim
+                    ? (isBusyTag(`reclaim:${reviewDeal.dealId}`) ? "Reclaiming…" : `Approve & Reclaim ${usd(reviewDeal.totalCents)}`)
+                    : (isLive
+                      ? (isBusyTag(`lock:${reviewDeal.dealId}`) ? "Locking…" : `Approve & Lock ${usd(reviewDeal.totalCents)} USDC`)
+                      : (isBusyTag(`lock:${reviewDeal.dealId}`) ? "Locking…" : "Approve & Lock Simulation"))}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
     </div>
   );
 }

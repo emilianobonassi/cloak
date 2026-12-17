@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus, formatDealStage, getDealActionState, getNextArkhaiAction, grouped, guardedHardwareProbeCommand, initialDraft, isDeadlineExpired, mergeListingQuote, networkMeta, nextClientFlipMs, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
+import { arkhaiNetworks, brief, canDismissDeal, cents, cleanDisplay, compare, createArkhaiEpochGate, dealMatchesFilter, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus, formatDealStage, getDealActionState, getNextArkhaiAction, grouped, guardedHardwareProbeCommand, initialDraft, isDeadlineExpired, isInFlightBroadcast, matchesSearch, mergeListingQuote, networkMeta, nextClientFlipMs, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 
@@ -186,4 +186,26 @@ test("Arkhai deal action states, next-action graph, proposal/demand deadline sch
   assert.equal(merged.split("\n").length, 2);
   assert.ok(merged.includes("2.90"));
   assert.ok(!merged.includes("3.15"));
+
+  // 10x upgrade: (generation, revision) EpochToken & inline virtual list filter helpers
+  const g2 = createArkhaiEpochGate();
+  const csTok = g2.beginToken("clearSign");
+  assert.equal(g2.isCurrentToken("clearSign", csTok), true);
+  g2.invalidateNetworkBound();
+  assert.equal(g2.isCurrentToken("clearSign", csTok), false);
+  const sTok = g2.beginToken("snapshot");
+  assert.equal(g2.isCurrentToken("snapshot", sTok), true);
+  g2.invalidateAll();
+  assert.equal(g2.isCurrentToken("snapshot", sTok), false);
+  assert.ok(g2.generation() > sTok.generation);
+
+  assert.equal(isInFlightBroadcast({ liveBroadcast: true, broadcastStatus: "pendingReceipt" }), true);
+  assert.equal(isInFlightBroadcast({ liveBroadcast: false, broadcastStatus: "pendingReceipt" }), false);
+  assert.equal(dealMatchesFilter({ stage: "escrowLocked", liveBroadcast: true, broadcastStatus: "pendingReceipt" }, "pendingTx"), true);
+  assert.equal(dealMatchesFilter({ stage: "reclaimable", liveBroadcast: false, broadcastStatus: "simulated" }, "reclaimable"), true);
+  assert.equal(dealMatchesFilter({ stage: "reclaimed", liveBroadcast: true, broadcastStatus: "reclaimed" }, "done"), true);
+  assert.equal(dealMatchesFilter({ stage: "demand", liveBroadcast: false, broadcastStatus: "simulated" }, "done"), false);
+  assert.equal(matchesSearch("h200", ["rack-west", "H200", null]), true);
+  assert.equal(matchesSearch("b200", ["rack-west", "H200", null]), false);
+  assert.equal(matchesSearch("  ", [null]), true);
 });

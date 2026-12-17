@@ -2275,6 +2275,7 @@ final class BreakUIStore {
                 d["reclaimTxHash"] = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
             }
             d["broadcastStatus"] = liveStatus
+            d["lastReconciledAtUtc"] = "2026-12-14T12:10:00Z"
         }
         return d
     }
@@ -2292,6 +2293,7 @@ final class BreakUIStore {
             "approvalDigestA": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
             "approvalDigestB": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
             "rationale": rationale, "status": "pendingOwnerApproval", "createdAtUtc": "2026-12-13T12:00:00Z",
+            "approvalBindingSha256": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
         ]
     }
 

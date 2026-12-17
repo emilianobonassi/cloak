@@ -359,5 +359,26 @@ struct ArkhaiTests {
         #expect(gate.isCurrentEnv(env0))
         gate.invalidateAll()
         #expect(!gate.isCurrentEnv(env0))
+
+        // 10x upgrade: (generation, revision) EpochToken & inline virtual list filter helpers
+        let csTok = gate.beginToken(.clearSign)
+        #expect(gate.isCurrent(csTok, for: .clearSign))
+        gate.invalidateNetworkBound()
+        #expect(!gate.isCurrent(csTok, for: .clearSign))
+        let snapTok = gate.beginToken(.snapshot)
+        #expect(gate.isCurrent(snapTok, for: .snapshot))
+        gate.invalidateAll()
+        #expect(!gate.isCurrent(snapTok, for: .snapshot))
+
+        #expect(ArkhaiDraft.isInFlightBroadcast("approvePending", isLive: true))
+        #expect(!ArkhaiDraft.isInFlightBroadcast("approvePending", isLive: false))
+        #expect(!ArkhaiDraft.isInFlightBroadcast("confirmed", isLive: true))
+        #expect(ArkhaiDraft.dealMatchesFilter(stage: "escrowLocked", isLive: true, broadcastStatus: "pendingReceipt", filter: .pendingTx))
+        #expect(ArkhaiDraft.dealMatchesFilter(stage: "disputed", isLive: false, broadcastStatus: nil, filter: .reclaimable))
+        #expect(ArkhaiDraft.dealMatchesFilter(stage: "settled", isLive: false, broadcastStatus: nil, filter: .done))
+        #expect(!ArkhaiDraft.dealMatchesFilter(stage: "demand", isLive: false, broadcastStatus: nil, filter: .done))
+        #expect(ArkhaiDraft.matchesSearch("h200", fields: ["rack-west", "H200", nil]))
+        #expect(!ArkhaiDraft.matchesSearch("b200", fields: ["rack-west", "H200", nil]))
+        #expect(ArkhaiDraft.matchesSearch("   ", fields: [nil]))
     }
 }
