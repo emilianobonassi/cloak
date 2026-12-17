@@ -180,7 +180,7 @@ const SCREEN_ROUTES = {
   cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" }, malibu: { sphere: "cloud", cloudTab: "malibu" },
   blackthorn: { sphere: "cloud", cloudTab: "blackthorn" },
   apps: { sphere: "apps", appsTab: "apps" }, "agent-home": { sphere: "apps", appsTab: "agentHome" }, agentHome: { sphere: "apps", appsTab: "agentHome" }, proposals: { sphere: "apps", appsTab: "agentHome" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
-  privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
+  privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS, tacit: PRIVATE_FUNDS, starfish: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" },
   bio: { sphere: "localWork", localWorkTab: "bio" },
   molecule: { sphere: "localWork", localWorkTab: "bio" },

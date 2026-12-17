@@ -68,7 +68,7 @@ mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
 mod monerium;
 mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
-mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
+mod shielded_phase3; mod shielded_wallet; mod supertonic; mod tacit; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
 mod antseed;
@@ -284,6 +284,7 @@ pub struct CloakRuntime {
     pub(crate) venice_top_up_gate: Arc<tokio::sync::Mutex<()>>, pub(crate) cctp_mint_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) taskmarket_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) taskmarket_attestations: taskmarket_auth::TaskmarketOwnerAttestations,
+    pub(crate) tacit: tacit::TacitRuntime,
     app_handle: Arc<std::sync::OnceLock<AppHandle>>, vm_memory_reclaimed: AtomicBool,
     hyperv_ready_cache: Mutex<Option<(Instant, bool)>>,
 }
@@ -532,6 +533,7 @@ impl CloakRuntime {
         if let Ok(mut journal) = cloak_core::JobJournal::open(&data_dir) {
             let _ = journal.reconcile_abandoned_jobs(cloak_core::current_runtime_session_id(), Utc::now());
         }
+        let _ = cloak_core::starfish_journal::reconcile_interrupted_operations(&data_dir, Utc::now());
         Self {
             bridge_journal: Mutex::new(BridgeTransferJournal::in_data_dir(&data_dir)), arc_bridge_journal: Mutex::new(ArcBridgeJournal::in_data_dir(&data_dir)),
             hyperv_supervisor: Arc::new(HyperVGuestSupervisor::new(&data_dir)), kv_cache: Mutex::new(Arc::new(open_kv_cache_for_dir(&data_dir))),
@@ -548,7 +550,7 @@ impl CloakRuntime {
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
             venice_top_up_gate, cctp_mint_gate: Arc::new(tokio::sync::Mutex::new(())), taskmarket_gate,
-            taskmarket_attestations: Default::default(), app_handle, vm_memory_reclaimed: AtomicBool::new(false),
+            taskmarket_attestations: Default::default(), tacit: Default::default(), app_handle, vm_memory_reclaimed: AtomicBool::new(false),
             hyperv_ready_cache: Mutex::new(None),
         }
     }
@@ -698,6 +700,7 @@ impl CloakRuntime {
         self.reset_vm_clients();
         let _ = self.hyperv_supervisor.stop();
         let _ = self.tor_manager.stop();
+        self.tacit.shutdown();
         self.phone_companion.shutdown();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1764,6 +1767,9 @@ fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntim
 }
 
 fn teardown_if_cloud_restricted(app: &AppHandle, runtime: &CloakRuntime, cfg: &CloakConfig) {
+    runtime
+        .tacit
+        .on_policy_change(cfg.effective_security_profile(), cfg.offline_session_enforced);
     if !cfg.effective_security_profile().allows_cloud_integrations() || cfg.offline_session_enforced
     {
         teardown_restricted_cloud_integrations(app, runtime);
@@ -1777,6 +1783,7 @@ async fn teardown_offline_or_local(
 ) -> AppStateSnapshot {
     runtime.stop_cloud_chat_turns(false);
     crate::pearl::cancel_active_playground(&runtime.data_dir);
+    runtime.tacit.shutdown();
     shutdown_near_helper();
     monerium::abort_pending_oauth();
     if let Some(c) = app.try_state::<Arc<Control>>() {
@@ -1997,6 +2004,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             } else {
                 runtime.stop_cloud_chat_turns(false);
                 crate::pearl::cancel_active_playground(&runtime.data_dir);
+                runtime.tacit.shutdown();
                 shutdown_near_helper();
                 monerium::abort_pending_oauth();
                 teardown_restricted_cloud_integrations(&app, &runtime);
@@ -5904,8 +5912,8 @@ pub fn run() {
             orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             science::science_action, science::notebooks_action,
-            visa::visa_action, visa::visa_stop, visa::open_visa_url, blackthorn::blackthorn_action,
-            monerium::monerium_action,
+            tacit::tacit_action, visa::visa_action, visa::visa_stop, visa::open_visa_url,
+            blackthorn::blackthorn_action, monerium::monerium_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

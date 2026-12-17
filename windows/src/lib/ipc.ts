@@ -261,6 +261,7 @@ export const cloakIpc = {
   pearlAction: actionRpc("pearl_action"),
   scienceAction: actionRpc("science_action"),
   notebooksAction: actionRpc("notebooks_action"),
+  tacitAction: actionRpc("tacit_action"),
   visaAction: actionRpc("visa_action"),
   visaStop: (): Promise<void> => rpc("visa_stop"),
   openVisaUrl: (url: string, agentConnected: boolean): Promise<void> =>

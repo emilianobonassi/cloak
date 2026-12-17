@@ -2,6 +2,7 @@
 @testable import CloakControl
 @testable import CloakDoor
 @testable import CloakSupervisor
+import CloakFFI
 import CryptoKit
 import Foundation
 import FoundationModels
@@ -167,7 +168,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_swarm_search", "cloak_swarm_status", "cloak_swarm_inspect_sha256",
             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache", "cloak_swarm_dedupe_scan",
             "cloak_aztec_status",
-            "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
+            "cloak_tacit_review", "cloak_tacit_registry",
+            "cloak_starfish_verify_archive", "cloak_tacit_journal_status",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
             "cloak_visa_status", "cloak_visa_list_tasks", "cloak_visa_draft_save",
@@ -231,6 +233,18 @@ struct ContextAPIPermissionsAndFMTests {
         )
         #expect((tacitRegSC["contracts"] as? [[String: Any]])?.count == 14)
         #expect((tacitRegSC["actionGraph"] as? [[String: Any]])?.count == 5)
+        let tacitJournalBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": ["name": "cloak_tacit_journal_status", "arguments": [:]],
+        ])
+        let tacitJournalRes = try await sendHTTP(
+            method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: tacitJournalBody
+        )
+        let tacitJournalSC = try #require(
+            (((try JSONSerialization.jsonObject(with: tacitJournalRes.data) as? [String: Any])?["result"]
+                as? [String: Any])?["structuredContent"] as? [String: Any])
+        )
+        #expect((tacitJournalSC["activeOpCount"] as? Int) == 0)
         // Verify macOS Door exposes read-only Aztec Private & zk.money actionGraph + offline link/quote check under .readProjects.
         let sampleZkReq = try #require(ZkMoneyLinkCodec.encodeV3RequestLink(
             requesterTag: "alice.zk.money",
@@ -280,6 +294,58 @@ struct ContextAPIPermissionsAndFMTests {
         _ = await door.verifyConnection(using: apiKey)
         #expect(door.apps.first { $0.id == app.id }?.requests == reqsBeforeHealth)
         door.remove(app.id); #expect(permCenter.activeGrants(for: app.id).isEmpty)
+    }
+
+    @Test("LocalContextAPI rejects cloak_tacit_journal_status (-32003) on Remote MCP leases")
+    @MainActor
+    func remoteMCPLeaseRejectsTacitJournalStatus() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tacit-remote-mcp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pc = PermissionCenter(folder: dir.appendingPathComponent("perms"))
+        let snap = LocalContextSnapshot(
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
+        let lease = try CloakFFI.createHermesRemoteMCPLease(
+            dataDir: dir.path,
+            doorPort: 8742,
+            label: "Remote Tacit Scout",
+            ttlMinutes: 15,
+            allowMemory: false,
+            allowWriteDraft: false,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
+        let validated = try #require(try CloakFFI.validateHermesRemoteMCPToken(
+            dataDir: dir.path,
+            token: lease.oneTimeToken,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        ))
+        let body = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": ["name": "cloak_tacit_journal_status", "arguments": [:]],
+        ])
+        let rawHead = Array("POST /v1/context/mcp HTTP/1.1\r\nHost: 127.0.0.1".utf8)
+        let req = try HTTPRequest(head: rawHead[...])
+        let res = await LocalContextAPI.handleRemoteBridge(
+            req,
+            body: Array(body),
+            lease: validated,
+            dataDir: dir.path,
+            permissionCenter: pc,
+            snapshot: snap
+        )
+        #expect(res.status == 200)
+        let obj = try #require(try JSONSerialization.jsonObject(with: res.body) as? [String: Any])
+        let err = try #require(obj["error"] as? [String: Any])
+        #expect(err["code"] as? Int == -32003)
     }
     // MARK: - Apple FoundationModels Integration
     @Test("AppleFoundationEngine reports honest system availability, builds @Generable schemas, and fails closed when unready")

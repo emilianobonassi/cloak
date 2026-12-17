@@ -441,6 +441,28 @@ enum LocalContextAPI {
                     pc: pc,
                     snapshot: snapshot
                 )
+            case "cloak_tacit_journal_status" where remoteLease == nil && allowedTools == nil:
+                outcome = await runAuthorizedRead(
+                    app: app, pc: pc, endpoint: endpoint, purpose: purpose,
+                    defaultPurpose: "Read recovered STARFISH bookmarks, live yield advisory, and staged operation journal",
+                    auditDetail: "Returned read-only STARFISH recovery and operation journal status."
+                ) {
+                    struct DirReq: Encodable { let dataDir: String? }
+                    let reqData = try? JSONEncoder().encode(DirReq(dataDir: snapshot.taskmarketDataDir))
+                    let reqStr = reqData.map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+                    guard let data = try? CloakFFI.invokeRawJSONData(
+                        "starfish.journal_snapshot",
+                        rawParamsJSON: reqStr
+                    ),
+                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    else {
+                        return .failure(APIError(
+                            status: 500, code: "journal_unavailable",
+                            message: "Could not read STARFISH recovery journal."
+                        ))
+                    }
+                    return .success(obj)
+                }
             case let zamaTool where (
                 zamaTool == "cloak_zama_status"
                     || zamaTool == "cloak_zama_list_activity"
@@ -1039,6 +1061,12 @@ enum LocalContextAPI {
                     "type": "string",
                     "description": "Complete public STARFISH JSON archive from genesis (up to 1 MiB).",
                 ]]
+            ))
+            list.append(mcpTool(
+                "cloak_tacit_journal_status",
+                "Read recovered STARFISH V2 archive bookmarks, live share valuations, "
+                    + "exodus/successor recovery advisory, and staged operation journal status. "
+                    + "Read-only, zero private keys."
             ))
         }
         if let data = try? CloakFFI.invokeRawJSONData("app_platform.mcp_tools"),

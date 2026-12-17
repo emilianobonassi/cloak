@@ -4,7 +4,11 @@ import CloakControl
 import SwiftUI
 struct ShieldedWalletView: View {
     static var isAvailable: Bool { true }
-    var embeddedInSettings = true; var anonFundsTermsAccepted: Binding<Bool> = .constant(true); var anonFundsTermsAcceptedAt: Date? = nil; var onAcceptAnonFundsTerms: (() -> Void)? = nil
+    var embeddedInSettings = true
+    var isVisible = true
+    var anonFundsTermsAccepted: Binding<Bool> = .constant(true)
+    var anonFundsTermsAcceptedAt: Date? = nil
+    var onAcceptAnonFundsTerms: (() -> Void)? = nil
     @Binding var rail: PrivateFundsRail
     @Binding var requestedEVMTab: ShieldedWalletTab?
     @State private var sidebarOpen = true
@@ -94,7 +98,7 @@ struct ShieldedWalletView: View {
         case .aztec:
             AztecWalletView(isVisible: rail == .aztec, onOpenEvmWallet: { rail = .privacyPools })
         case .tacit:
-            TacitWorkspaceView()
+            TacitWorkspaceView(isVisible: isVisible && rail == .tacit)
         case .seal:
             SealWorkspaceView()
         case .zama:

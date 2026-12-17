@@ -381,7 +381,17 @@ struct MainWorkspaceView: View {
         case .connectedApps:
             ConnectedAppsWorkspaceView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showAdvancedSettings, showFunds: { AppDelegate.current?.showCloudAndFunds() }, selection: selection, settingsSelection: settingsSelection)
         case .privateFunds:
-            ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt, rail: $selection.privateRail, requestedEVMTab: $selection.requestedEVMTab)
+            ShieldedWalletView(
+                embeddedInSettings: true,
+                isVisible: selection.sphere == .privateFunds,
+                anonFundsTermsAccepted: Binding(
+                    get: { settings.anonFundsTermsAccepted },
+                    set: { if $0 { settings.acceptAnonFundsTerms() } }
+                ),
+                anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt,
+                rail: $selection.privateRail,
+                requestedEVMTab: $selection.requestedEVMTab
+            )
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .regents:
             RegentsWorkspaceView(settings: settings, selection: selection)

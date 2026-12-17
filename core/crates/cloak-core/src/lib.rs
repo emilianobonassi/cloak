@@ -101,6 +101,7 @@ pub mod sidecar_integrity;
 pub mod siwa_identity;
 pub mod spend_guard;
 pub mod starfish;
+pub mod starfish_journal;
 pub mod starfish_live;
 pub mod state;
 pub mod storage;
@@ -115,7 +116,9 @@ pub mod trust_bundle;
 pub mod vault;
 pub mod visa;
 pub(crate) mod work_http;
-pub use work_http::{build_https_download_client, build_strict_loopback_client};
+pub use work_http::{
+    BoundedReadError, build_https_download_client, build_strict_loopback_client, read_bounded_bytes,
+};
 pub mod yukon;
 pub mod yukon_ops;
 pub mod zama;

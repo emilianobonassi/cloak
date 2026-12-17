@@ -193,6 +193,7 @@ impl Control {
         let _ = self.runtime.shred_kv_cache_internal();
         self.runtime.phone_companion.lock_mesh_on_emergency();
         self.runtime.phone_companion.shutdown();
+        self.runtime.tacit.shutdown();
         if let Some(sb) = self.app.try_state::<Arc<crate::secrets_broker::SecretsBrokerManager>>() {
             sb.on_profile_changed(false);
         }

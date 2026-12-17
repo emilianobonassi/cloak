@@ -2,6 +2,7 @@ import CloakChat
 import SwiftUI
 
 struct TacitWorkspaceView: View {
+    var isVisible = true
     @State private var session = TacitPreviewSession.shared
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var breakUI = BreakUIStore.shared
@@ -33,7 +34,7 @@ struct TacitWorkspaceView: View {
     private var effectiveWorkerLogLines: [String] { session.workerLogRing.lines }
     #endif
     @State private var showContracts = false
-    @State private var visibleMoveLimit = 20
+    @State private var opTxDrafts: [String: String] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -57,19 +58,25 @@ struct TacitWorkspaceView: View {
         }
         .textSelection(.enabled)
         .applyBreakUILayoutDirection()
-        .task {
-            session.ensureRegistryLoaded()
-            session.refreshPreFlight()
+        .onAppear {
+            session.setPaneVisible(isVisible)
+        }
+        .onChange(of: isVisible) { _, next in
+            session.setPaneVisible(next)
+        }
+        .onDisappear {
+            session.setPaneVisible(false)
         }
         .onChange(of: session.selectedTab) { _, next in
             if next == .swarm { session.refreshPreFlight() }
+            if next == .payPQ { session.loadJournal(reconcile: false) }
         }
         .onChange(of: session.ceremonyTransportOptIn) { _, _ in
             session.refreshPreFlight()
         }
         .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
             showContracts = false
-            visibleMoveLimit = 20
+            opTxDrafts = [:]
         }
     }
 
@@ -225,10 +232,10 @@ struct TacitWorkspaceView: View {
             sectionHeaderWithPosture("Starfish V2 · Live On-Chain State (Tor-Only)")
         }
 
-        Section("Offline Successor Migration Archive Verifier") {
+        Section("Offline Archive Verifier & Bookmark Recovery Vault") {
             CaptionNote(
-                "Checks canonical SHA-256 `tacit-v2-list` commitments, state chain, "
-                    + "and `u128` totals completely offline. Does NOT verify SP1 or Ziren ZK proofs."
+                "Checks SHA-256 commitments, block chain continuity, and pool totals offline, "
+                    + "then saves verified bookmarks to your recovery vault. Does not verify SP1 or Ziren ZK proofs."
             )
 
             TextEditor(text: $session.archiveInput)
@@ -237,7 +244,6 @@ struct TacitWorkspaceView: View {
                 .privacySensitive()
                 .onChange(of: session.archiveInput) { _, _ in
                     session.didEditArchiveInput()
-                    visibleMoveLimit = 20
                 }
 
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
@@ -257,6 +263,8 @@ struct TacitWorkspaceView: View {
             case .failed(let error): ShieldedWalletProblemText(message: error)
             case .verified(let report): archiveReportView(report)
             }
+
+            recoveredBookmarkVaultSection
         }
 
         Section {
@@ -433,16 +441,14 @@ struct TacitWorkspaceView: View {
     private var archiveActionButtons: some View {
         TMFlowLayout(spacing: 8, lineSpacing: 6) {
             actionButton(
-                "Verify Offline",
+                "Verify & Save Offline",
                 prominent: true,
                 disabled: session.archiveInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || effectiveArchiveState.isVerifying
             ) {
-                visibleMoveLimit = 20
                 session.verifyArchive()
             }
             actionButton("Open File…", disabled: effectiveArchiveState.isVerifying) {
-                visibleMoveLimit = 20
                 session.openArchiveFromDisk()
             }
             if case .verified(let report) = effectiveArchiveState, !report.moves.isEmpty {
@@ -471,7 +477,6 @@ struct TacitWorkspaceView: View {
                 .fixedSize()
             }
             actionButton("Clear") {
-                visibleMoveLimit = 20
                 session.clearArchive()
             }
         }
@@ -516,53 +521,117 @@ struct TacitWorkspaceView: View {
             TextField("Filter bookmark, destination, or item…", text: $session.archiveFilter)
                 .textFieldStyle(.roundedBorder)
                 .privacySensitive()
-                .onChange(of: session.archiveFilter) { _, _ in visibleMoveLimit = 20 }
             if filtered.isEmpty {
                 Text(verbatim: "No moves match “\(session.archiveFilter)”.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(filtered.prefix(visibleMoveLimit)) { move in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Text("Block \(move.block.formatted()) · #\(move.position.formatted())")
-                                .font(.caption.weight(.semibold))
-                                .monospacedDigit()
-                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            ShieldedCopyButton(
-                                text: move.bookmark,
-                                sensitive: false,
-                                label: "Copy bookmark"
-                            )
-                            .fixedSize()
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(filtered) { move in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("Block \(move.block.formatted()) · #\(move.position.formatted())")
+                                        .font(.caption.weight(.semibold))
+                                        .monospacedDigit()
+                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                    ShieldedCopyButton(
+                                        text: move.bookmark,
+                                        sensitive: false,
+                                        label: "Copy bookmark"
+                                    )
+                                    .fixedSize()
+                                }
+                                ShieldedWalletAddress(address: move.destination, sensitive: false)
+                                let totalsLine = move.totals.map { "\($0.key): \($0.value) units" }
+                                    .sorted()
+                                    .joined(separator: " · ")
+                                Text(verbatim: totalsLine)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 2)
+                            Divider()
                         }
-                        ShieldedWalletAddress(address: move.destination, sensitive: false)
-                        let totalsLine = move.totals.map { "\($0.key): \($0.value) units" }
-                            .sorted()
-                            .joined(separator: " · ")
-                        Text(verbatim: totalsLine)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.vertical, 2)
                 }
-                if filtered.count > visibleMoveLimit {
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
-                        Text(
-                            "Showing \(visibleMoveLimit.formatted()) of "
-                                + "\(Self.plural(filtered.count, "move")) — filter to narrow"
-                        )
+                .frame(maxHeight: 300)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var recoveredBookmarkVaultSection: some View {
+        if let view = session.journalView,
+           view.recoveryAdvisory != nil || !view.journal.notes.isEmpty {
+            Divider()
+            if let adv = view.recoveryAdvisory {
+                let advColor: Color = adv.severity == "critical"
+                    ? .red
+                    : (adv.severity == "warn" ? .orange : .green)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: adv.headline)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(advColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                    CaptionNote(adv.nextStep, font: .caption2)
+                }
+            }
+            if !view.journal.notes.isEmpty {
+                let notes = session.filteredVaultNotes()
+                AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
+                    Text("Saved Recovery Bookmarks (\(view.journal.notes.count.formatted()))")
+                        .font(.caption.weight(.semibold))
+                } trailing: {
+                    TextField("Search saved bookmarks…", text: $session.vaultNoteFilter)
+                        .textFieldStyle(.roundedBorder)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    } trailing: {
-                        ShieldedShowMoreButton(remaining: filtered.count - visibleMoveLimit, step: 20) {
-                            visibleMoveLimit += 20
+                        .frame(maxWidth: 220)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(notes) { note in
+                            VStack(alignment: .leading, spacing: 3) {
+                                AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
+                                    Text("Block \(note.block.formatted()) · #\(note.position.formatted())")
+                                        .font(.caption.weight(.semibold))
+                                        .monospacedDigit()
+                                } trailing: {
+                                    HStack(spacing: 6) {
+                                        ShieldedCopyButton(
+                                            text: note.bookmark,
+                                            sensitive: false,
+                                            label: "Copy"
+                                        )
+                                        .fixedSize()
+                                        Button("Remove") {
+                                            session.removeRecoveredNote(note.bookmark)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let vals = view.valuationsByBookmark[note.bookmark], !vals.isEmpty {
+                                    let valText = vals
+                                        .map { "Est. \($0.estimatedAssetFormatted) (\($0.liveYieldFormatted))" }
+                                        .joined(separator: " · ")
+                                    CaptionNote(valText, font: .caption2.monospaced(), color: .green)
+                                } else {
+                                    let rawLine = note.totals
+                                        .map { "\($0.key): \($0.value) units" }
+                                        .sorted()
+                                        .joined(separator: " · ")
+                                    CaptionNote(rawLine, font: .caption2.monospaced())
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            Divider()
                         }
-                        .fixedSize()
                     }
                 }
+                .frame(maxHeight: 240)
             }
         }
     }
@@ -647,24 +716,26 @@ struct TacitWorkspaceView: View {
             sectionHeaderWithPosture("Local tacit-prover Health & Managed Sandbox")
         }
 
-        Section("Real Vanity Address Salt Miner (Keccak-256 · QoS-Governed)") {
-            Picker("Address Scheme", selection: $session.vanityScheme) {
+        Section("Gas-Saving Address Finder (Keccak-256 · QoS-Governed)") {
+            Picker("Address Mode", selection: $session.vanityScheme) {
                 ForEach(VanitySchemeKind.allCases) { Text($0.title).tag($0) }
             }
             .onChange(of: session.vanityScheme) { _, _ in session.didEditVanityConfig() }
             .disabled(vanity.isMining)
 
+            CaptionNote(session.vanityScheme.plainSummary, font: .caption2)
+
             monoField(
                 session.vanityScheme == .tacitCreate3
-                    ? "Deployer (optional; defaults to Tacit deployer)"
-                    : "Deployer address (0x… EIP-55)",
+                    ? "Deployer wallet (optional; defaults to Tacit)"
+                    : "Deployer wallet address (0x… checksummed)",
                 text: $session.vanityDeployerInput,
                 disabled: vanity.isMining
             ) { session.didEditVanityConfig() }
 
             if session.vanityScheme.requiresInitCodeHash {
                 monoField(
-                    "Required keccak256(initCode) (0x + 64 hex, non-zero)",
+                    "Contract code hash (32-byte hex: 0x + 64 hex)",
                     text: $session.vanityInitCodeHashInput,
                     disabled: vanity.isMining
                 ) { session.didEditVanityConfig() }
@@ -943,7 +1014,7 @@ struct TacitWorkspaceView: View {
                 sectionHeaderWithPosture("Local Pay Draft (Offline Format Check Only)")
             }
 
-        Section("ERC-8810 PQRecoveryRegistry · 4-Chain Tor Inspector") {
+        Section("Post-Quantum Wallet Backup Check (ERC-8810 · 4 Chains over Tor)") {
             LabeledContent("Registry Contract") {
                 ShieldedWalletAddress(
                     address: TacitCeremonyPreFlight.erc8810RegistryAddress,
@@ -951,11 +1022,11 @@ struct TacitWorkspaceView: View {
                 )
             }
             CaptionNote(
-                "Checks Ethereum, Base, Arbitrum One, and OP Mainnet in parallel over "
-                    + "separate isolated Tor circuits. Never asks for a 24-word seed phrase."
+                "Checks whether your wallet has a post-quantum ML-DSA-44 backup across "
+                    + "Ethereum, Base, Arbitrum One, and OP Mainnet over Tor. Never asks for a seed phrase."
             )
 
-            monoField("Ethereum address to audit (0x… EIP-55)", text: $session.pqAddressInput) {
+            monoField("Paste any 0x Ethereum wallet address…", text: $session.pqAddressInput) {
                 session.didEditPQAddress()
             }
 
@@ -993,6 +1064,136 @@ struct TacitWorkspaceView: View {
                 case .checked(let report): pqCoverageReportView(report)
                 }
             }
+
+        operationJournalSection
+    }
+
+    @ViewBuilder
+    private var operationJournalSection: some View {
+        Section {
+            if let view = session.journalView, view.needsReconcileCount > 0 {
+                ShieldedWalletProblemText(
+                    message: "\(Self.plural(view.needsReconcileCount, "interrupted operation")) "
+                        + "need reconciliation before retrying."
+                )
+            }
+            Picker("Operation", selection: $session.stageOpKind) {
+                ForEach(StarfishOpKindDTO.allCases) { Text($0.title).tag($0) }
+            }
+            Picker("Asset", selection: $session.stageOpAsset) {
+                ForEach(TacitAsset.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            monoField("Amount (e.g. 0.50)", text: $session.stageOpAmount) {}
+            monoField("Destination 0x address (required for exit/backup/pool)", text: $session.stageOpDestination) {}
+            monoField("Optional note (max 120 chars)", text: $session.stageOpMemo) {}
+
+            TMFlowLayout(spacing: 8, lineSpacing: 6) {
+                actionButton(
+                    "Stage Pre-Broadcast Plan",
+                    prominent: true,
+                    disabled: session.journalBusy || session.isNetworkBlocked
+                ) {
+                    session.stageOperation()
+                }
+                actionButton("Reconcile Posture", disabled: session.journalBusy) {
+                    session.loadJournal(reconcile: true)
+                }
+            }
+            if let jErr = session.journalError {
+                ShieldedWalletProblemText(message: jErr)
+            }
+            if let ops = session.journalView?.journal.operations, !ops.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(ops) { op in
+                            journalOpRow(op)
+                            Divider()
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        } header: {
+            AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 8) {
+                Text("Pre-Broadcast Operations & Interruption Recovery")
+            } trailing: {
+                if let epoch = session.journalView?.livePolicyEpoch {
+                    pill("Policy Epoch #\(epoch.formatted())", .secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func journalOpRow(_ op: StarfishOpRecordDTO) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            AdaptiveSplitRow(alignment: .center, verticalSpacing: 4, minSpacer: 6) {
+                Text(verbatim: "\(op.kind.title) · \(op.amountHuman.isEmpty ? "0" : op.amountHuman) \(op.asset)")
+                    .font(.caption.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                HStack(spacing: 4) {
+                    if op.needsReconcileOnReopen {
+                        pill("Interrupted", .orange)
+                    }
+                    pill(op.phase.rawValue, opPhaseColor(op.phase))
+                }
+            }
+            CaptionNote(
+                "Dest \(Self.shortHex(op.destination, lead: 8, tail: 6)) · Epoch #\(op.approvalBinding.policyEpoch) "
+                    + "· Binding \(Self.shortHex(op.approvalBindingDigest, lead: 12, tail: 6))",
+                font: .caption2.monospaced()
+            )
+            if let err = op.errorMessage {
+                CaptionNote(err, font: .caption2, color: .red)
+            }
+            if let hash = op.txHash {
+                CaptionNote("Tx: \(Self.shortHex(hash, lead: 12, tail: 8))", font: .caption2.monospaced(), color: .green)
+            }
+            if op.phase == .staged || op.phase == .awaitingExecution || op.phase == .submitted {
+                let txBinding = Binding<String>(
+                    get: { opTxDrafts[op.opId] ?? "" },
+                    set: { opTxDrafts[op.opId] = $0 }
+                )
+                let canConfirm = op.phase == .awaitingExecution || op.phase == .submitted
+                TMFlowLayout(spacing: 6, lineSpacing: 6) {
+                    if op.phase == .staged || op.phase == .awaitingExecution {
+                        actionButton("Verify Live Posture", prominent: true, disabled: session.journalBusy) {
+                            session.revalidateOperation(op.opId)
+                        }
+                    }
+                    if canConfirm {
+                        TextField("0x tx hash…", text: txBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption2.monospaced())
+                            .frame(minWidth: 140, maxWidth: 220)
+                        actionButton(
+                            "Mark Confirmed",
+                            disabled: session.journalBusy
+                                || (opTxDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            session.resolveOperation(op.opId, targetPhase: .confirmed, txHash: opTxDrafts[op.opId])
+                        }
+                    }
+                    if op.phase == .staged || op.phase == .awaitingExecution {
+                        actionButton("Cancel", disabled: session.journalBusy) {
+                            session.resolveOperation(op.opId, targetPhase: .cancelled)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func opPhaseColor(_ phase: StarfishOpPhaseDTO) -> Color {
+        switch phase {
+        case .confirmed, .executed: .green
+        case .stalePosture, .failed: .red
+        case .staged, .awaitingExecution, .submitted: .orange
+        case .cancelled: .secondary
+        }
     }
 
     @ViewBuilder

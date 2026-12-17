@@ -13,7 +13,13 @@ import { AnonFundsTermsGateCard, AnonFundsTermsModal } from "../components/Terms
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { cloakIpc } from "../lib/ipc";
 import { moveRovingFocus } from "../lib/navigation";
-import { formatMicroUsd, type AppStateSnapshot, type CloakBaseWalletDto, type SecretBackingDto } from "../types/cloak";
+import {
+  formatMicroUsd,
+  type AppStateSnapshot,
+  type CloakBaseWalletDto,
+  type SecretBackingDto,
+  type SecurityProfile,
+} from "../types/cloak";
 import type {
   ActivityHistoryResponseDto, Bn254AdvisoryDto, NotesAndUtxosResponseDto, PoolStatsResponseDto,
   ShieldedActionKind, ShieldedActivityEntryDto, ShieldedWalletNetwork, ShieldedWalletStatusDto,
@@ -40,6 +46,7 @@ const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerTool
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
 const AztecWalletView = lazy(() => import("./AztecWalletView").then((m) => ({ default: m.AztecWalletView })));
 const MoneriumView = lazy(() => import("./MoneriumView").then((m) => ({ default: m.MoneriumView })));
+const TacitView = lazy(() => import("./TacitView").then((m) => ({ default: m.TacitView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -56,6 +63,7 @@ const BASE_RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = [
   { value: "evm", label: "EVM Shielded" },
   { value: "zcash", label: "Zcash (ZEC)" },
   { value: "monerium", label: "Monerium (SEPA)" },
+  { value: "tacit", label: "Tacit · STARFISH" },
 ];
 const RAIL_OPTIONS: Array<{ value: FundsRail; label: string }> = import.meta.env.DEV
   ? [...BASE_RAIL_OPTIONS, { value: "aztec", label: "Aztec (Preview)" }]
@@ -102,6 +110,9 @@ function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onF
 
 type WalletProps = {
   platform: CloakPlatform;
+  securityProfile: SecurityProfile;
+  offlineSessionEnforced: boolean;
+  torRunning: boolean;
   secretBacking?: SecretBackingDto | null;
   termsAcceptedAt: string | null;
   onOpenPrivateCloud: () => void;
@@ -110,7 +121,7 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash" | "aztec" | "monerium";
+type FundsRail = "evm" | "zcash" | "aztec" | "monerium" | "tacit";
 
 export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
   rail: FundsRail | null;
@@ -138,7 +149,7 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
       {rail === null && (
         <div className="space-y-3">
           <p className="text-sm text-sec"><span dir="auto">Choose a wallet to view its status.</span></p>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <button type="button" onClick={() => onSelectRail("evm")} className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover">
               <div className="flex items-center gap-2"><IntegrationLogo id="railgun" className="h-5 w-5 shrink-0" /><IntegrationLogo id="privacyPools" className="h-5 w-5 shrink-0" /></div>
               <span className="text-[14px] font-semibold">EVM Shielded</span>
@@ -171,6 +182,15 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
                 Self-custody Euro IBAN bridge for Gnosis, Base, Ethereum &amp; Polygon
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectRail("tacit")}
+              className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+            >
+              <IntegrationLogo id="tacit" className="h-5 w-5 shrink-0" />
+              <span className="text-[14px] font-semibold">Tacit · STARFISH V2</span>
+              <span className="text-[12px] text-sec">Post-quantum privacy pool, offline recovery &amp; prover</span>
+            </button>
           </div>
         </div>
       )}
@@ -196,6 +216,18 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
             platform={platform}
             onOpenGeneral={onOpenGeneral}
             onSwitchRail={onSelectRail}
+            onAnnounce={onAnnounce}
+          />
+        </Suspense>
+      )}
+      {rail === "tacit" && (
+        <Suspense fallback={<p role="status">Loading Tacit · STARFISH V2…</p>}>
+          <TacitView
+            securityProfile={wallet.securityProfile}
+            offlineSessionEnforced={wallet.offlineSessionEnforced}
+            torRunning={wallet.torRunning}
+            onStartTor={onStartTor}
+            onOpenGeneral={onOpenGeneral}
             onAnnounce={onAnnounce}
           />
         </Suspense>
