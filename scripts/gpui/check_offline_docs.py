@@ -69,6 +69,9 @@ def search_entries(entries: list[dict], query: str) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate bundled offline Cloak Guide snapshot.")
     parser.add_argument("--all-platforms", action="store_true", help="Run cross-platform bundle validation checks")
+    parser.add_argument("--emit-evidence", type=Path, default=None, help="Write per-page JSONL parity evidence on pass")
+    parser.add_argument("--platform", default=None, help="Platform tag for --emit-evidence (macos|windows|linux)")
+    parser.add_argument("--commit", default=None, help="Commit SHA tag for --emit-evidence")
     args = parser.parse_args()
     _ = args.all_platforms
 
@@ -132,6 +135,26 @@ def main() -> int:
         for e in errors:
             print(f"OFFLINE_DOCS_ERROR: {e}", file=sys.stderr)
         return 1
+
+    if args.emit_evidence is not None:
+        if args.platform not in {"macos", "windows", "linux"}:
+            print("OFFLINE_DOCS_ERROR: --emit-evidence requires --platform macos|windows|linux", file=sys.stderr)
+            return 1
+        with args.emit_evidence.open("w", encoding="utf-8") as ef:
+            for p in sorted(pages, key=lambda x: x["key"]):
+                rec: dict[str, object] = {
+                    "rowId": f"docs.{p['key']}",
+                    "platform": args.platform,
+                    "status": "pass",
+                    "kind": "contract-test",
+                    "testIds": [
+                        "scripts/gpui/check_offline_docs.py",
+                        "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+                    ],
+                }
+                if args.commit:
+                    rec["commit"] = args.commit
+                ef.write(json.dumps(rec) + "\n")
 
     print(
         f"OFFLINE_DOCS_OK: pages={len(pages)} (canonical={len(seed_doc_keys)} + supplements={len(pages) - len(seed_doc_keys)}) "

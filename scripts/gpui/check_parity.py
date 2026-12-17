@@ -59,14 +59,29 @@ def validate_matrix() -> tuple[list[str], dict]:
                 continue
             ev = cell.get("evidence")
             if status == "pass":
-                if not isinstance(ev, dict) or not ev.get("testIds") or not ev.get("commit") or not ev.get("timestamp"):
+                tids = ev.get("testIds") if isinstance(ev, dict) else None
+                tids_ok = (
+                    isinstance(tids, list)
+                    and len(tids) > 0
+                    and all(isinstance(t, str) and t.strip() and "*" not in t for t in tids)
+                )
+                commit_ok = isinstance(ev, dict) and isinstance(ev.get("commit"), str) and bool(ev["commit"].strip())
+                ts_ok = isinstance(ev, dict) and isinstance(ev.get("timestamp"), str) and bool(ev["timestamp"].strip())
+                if not (tids_ok and commit_ok and ts_ok):
                     errors.append(
-                        f"{rid}.{os_name}: status 'pass' requires evidence with testIds, commit, and timestamp"
+                        f"{rid}.{os_name}: status 'pass' requires evidence with non-empty testIds list (no wildcards), commit, and timestamp"
                     )
             elif status == "inapplicable":
-                if not isinstance(ev, dict) or not ev.get("inapplicableReason") or not ev.get("unavailableStateTestId"):
+                reason_ok = isinstance(ev, dict) and isinstance(ev.get("inapplicableReason"), str) and bool(ev["inapplicableReason"].strip())
+                test_ok = (
+                    isinstance(ev, dict)
+                    and isinstance(ev.get("unavailableStateTestId"), str)
+                    and bool(ev["unavailableStateTestId"].strip())
+                    and "*" not in ev["unavailableStateTestId"]
+                )
+                if not (reason_ok and test_ok):
                     errors.append(
-                        f"{rid}.{os_name}: status 'inapplicable' requires evidence with inapplicableReason and unavailableStateTestId"
+                        f"{rid}.{os_name}: status 'inapplicable' requires non-empty inapplicableReason and unavailableStateTestId"
                     )
 
     seed_ids = {r["id"] for r in seed.get("rows", [])}
@@ -138,7 +153,8 @@ def main() -> int:
                 c = by_category[cat]
                 print(
                     f"    {cat:<18} cells={sum(c.values()):>4} "
-                    f"pass={c['pass']} unverified={c['unverified']} blocked={c['blocked']} failed={c['failed']}"
+                    f"pass={c['pass']} inapplicable={c['inapplicable']} "
+                    f"unverified={c['unverified']} blocked={c['blocked']} failed={c['failed']}"
                 )
 
     if args.release and unfinished_cells > 0:
