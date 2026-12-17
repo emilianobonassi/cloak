@@ -2130,14 +2130,25 @@ fn render_legacy_import_report(
                     format_bytes(rep.bytes_preserved),
                     "Legacy source untouched".to_owned(),
                 ),
-                (
-                    "Records Imported",
-                    rep.records_imported.to_string(),
-                    format!(
+                ("Records Imported", rep.records_imported.to_string(), {
+                    let mut detail = format!(
                         "{} new · {} already present",
                         rep.conversations_imported, rep.conversations_already_present
-                    ),
-                ),
+                    );
+                    if rep.conversations_drifted > 0 {
+                        detail.push_str(&format!(
+                            " ({} differ from source; local kept)",
+                            rep.conversations_drifted
+                        ));
+                    }
+                    if rep.conversations_skipped_tombstoned > 0 {
+                        detail.push_str(&format!(
+                            " · {} deleted locally",
+                            rep.conversations_skipped_tombstoned
+                        ));
+                    }
+                    detail
+                }),
                 (
                     "Visible After Relaunch",
                     rep.transcripts_visible_after_relaunch.to_string(),

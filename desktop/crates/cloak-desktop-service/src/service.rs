@@ -5,7 +5,7 @@
 
 use chrono::Utc;
 use cloak_core::agent_home::{CapabilityScope, PolicyDimensions, PolicySnapshot};
-use cloak_core::memory_governor::MemoryGovernor;
+use cloak_core::memory_governor::{MemoryGovernor, physical_usable_budget_bytes};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::{OwnerPresenceAuth, PlatformCapabilities};
 use cloak_preferences::{PendingSharePlan, PreferencesDocument};
@@ -81,6 +81,19 @@ pub struct DesktopService {
     pub(crate) device_id: String,
 }
 
+fn init_memory_governor() -> MemoryGovernor {
+    let governor = MemoryGovernor::default();
+    let budget = cloak_core::detect_system_memory_gib()
+        .filter(|&gib| gib > 0)
+        .map_or(2 * 1024 * 1024 * 1024, |gib| {
+            let total = gib.saturating_mul(1024 * 1024 * 1024);
+            let usable = physical_usable_budget_bytes(total, None);
+            if usable > 0 { usable } else { total / 2 }
+        });
+    governor.set_memory_budget(budget, 0, 0, 0);
+    governor
+}
+
 fn default_platform_owner_presence_auth() -> Arc<dyn OwnerPresenceAuth> {
     #[cfg(target_os = "macos")]
     {
@@ -154,8 +167,7 @@ impl DesktopService {
         let disposable_apps_home = dir.join("apps_home");
         let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
         let readonly_host_snapshot = inspect_readonly_host_dir(readonly_host_dir);
-        let governor = MemoryGovernor::default();
-        governor.set_memory_budget(8 * 1024 * 1024 * 1024, 0, 0, 0);
+        let governor = init_memory_governor();
 
         let inner = ServiceInner {
             ledger,
@@ -234,8 +246,7 @@ impl DesktopService {
         let disposable_apps_home = dir.join("disposable_apps_home");
         let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
         let readonly_host_snapshot = inspect_readonly_host_dir(None);
-        let governor = MemoryGovernor::default();
-        governor.set_memory_budget(8 * 1024 * 1024 * 1024, 0, 0, 0);
+        let governor = init_memory_governor();
 
         let mut initial_messages = Vec::with_capacity(64);
         for i in 0..48u64 {

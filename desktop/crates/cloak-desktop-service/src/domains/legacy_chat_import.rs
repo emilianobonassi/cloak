@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::domains::workspace_agent::gate_store::{
     GateRecordKind, HostGateStore, ImportedSessionOutcome,
 };
+use crate::domains::workspace_agent::saved_chat::{DRAFT_SIDECAR_SUFFIX, SavedChatThreadMeta};
 use crate::domains::workspace_agent::{
     ChatMode, RouteLock, TurnReceipt, UsageKind, WorkspaceMessage, reconstruct_thread_from_records,
 };
@@ -215,6 +216,10 @@ pub struct LegacyChatImportReport {
     pub transcripts_visible_after_relaunch: usize,
     pub conversations_imported: usize,
     pub conversations_already_present: usize,
+    #[serde(default)]
+    pub conversations_drifted: usize,
+    #[serde(default)]
+    pub conversations_skipped_tombstoned: usize,
     pub messages_imported: usize,
     pub drafts_preserved: usize,
     pub attachments_preserved: usize,
@@ -222,6 +227,8 @@ pub struct LegacyChatImportReport {
     pub chat_saving_preference: Option<bool>,
     pub unreadable_entries: Vec<UnreadableLegacyEntry>,
     pub imported_thread_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drifted_thread_ids: Vec<String>,
 }
 
 /// Lossless `GateRecordKind::Snapshot` payload wire-compatible with `workspace_agent.rs`'s
@@ -341,9 +348,13 @@ pub fn import_legacy_chat_into_gate_store(
 ) -> Result<LegacyChatImportReport, LegacyImportError> {
     let batch = read_legacy_batch_readonly(source)?;
     let workspace_root = store.workspace_root().to_path_buf();
-    let (mut report, _inserted_ids, _applied_saving) = commit_batch_to_gate_store(batch, store)?;
-    report.transcripts_visible_after_relaunch =
-        verify_relaunch_visibility(&workspace_root, &report.imported_thread_ids);
+    let (mut report, _inserted_ids, inserted_snapshots, _applied_saving) =
+        commit_batch_to_gate_store(batch, store)?;
+    report.transcripts_visible_after_relaunch = verify_relaunch_visibility(
+        &workspace_root,
+        &report.imported_thread_ids,
+        &inserted_snapshots,
+    );
     Ok(report)
 }
 
@@ -363,11 +374,11 @@ impl DesktopService {
     ) -> Result<LegacyChatImportReport, LegacyImportError> {
         let batch = read_legacy_batch_readonly(source)?;
 
-        let (workspace_root, mut report) = {
+        let (workspace_root, mut report, inserted_snapshots) = {
             let mut g = self.inner.lock().expect("service lock");
             let ws_root = g.workspace_agent.workspace_root.clone();
             let snapshot_ids: Vec<String> = batch.snapshots.iter().map(|s| s.id.clone()).collect();
-            let (report, inserted_ids, _applied_saving) =
+            let (report, inserted_ids, inserted_snapshots, _applied_saving) =
                 commit_batch_to_gate_store(batch, &mut g.workspace_agent.gate_store)?;
 
             let mut existing_thread_ids: BTreeSet<String> = g
@@ -407,19 +418,43 @@ impl DesktopService {
                     g.workspace_agent.search_revision.wrapping_add(1);
                 broadcast_workspace_update(&mut g, None);
             }
-            (ws_root, report)
+            (ws_root, report, inserted_snapshots)
         };
 
-        report.transcripts_visible_after_relaunch =
-            verify_relaunch_visibility(&workspace_root, &report.imported_thread_ids);
+        report.transcripts_visible_after_relaunch = verify_relaunch_visibility(
+            &workspace_root,
+            &report.imported_thread_ids,
+            &inserted_snapshots,
+        );
         Ok(report)
     }
 }
 
+fn snapshots_content_equal(a: &ImportedThreadSnapshot, b: &ImportedThreadSnapshot) -> bool {
+    a.id == b.id
+        && a.title == b.title
+        && a.mode == b.mode
+        && a.pinned == b.pinned
+        && a.parent_thread_id == b.parent_thread_id
+        && a.messages == b.messages
+        && a.compacted_summary == b.compacted_summary
+        && a.estimated_cost_micros == b.estimated_cost_micros
+        && a.draft == b.draft
+        && a.continued_from == b.continued_from
+        && a.attachments == b.attachments
+}
+
+type CommitBatchResult = (
+    LegacyChatImportReport,
+    BTreeSet<String>,
+    BTreeMap<String, ImportedThreadSnapshot>,
+    bool,
+);
+
 fn commit_batch_to_gate_store(
     batch: PreparedImportBatch,
     store: &mut HostGateStore,
-) -> Result<(LegacyChatImportReport, BTreeSet<String>, bool), LegacyImportError> {
+) -> Result<CommitBatchResult, LegacyImportError> {
     let applied_saving = match batch.chat_saving_preference {
         Some(saving) => store
             .import_legacy_chat_saving_once(saving)
@@ -430,12 +465,16 @@ fn commit_batch_to_gate_store(
     let mut records_imported = 0usize;
     let mut conversations_imported = 0usize;
     let mut conversations_already_present = 0usize;
+    let mut conversations_drifted = 0usize;
+    let mut conversations_skipped_tombstoned = 0usize;
     let mut messages_imported = 0usize;
     let mut drafts_preserved = 0usize;
     let mut attachments_preserved = 0usize;
     let mut continued_links_preserved = 0usize;
     let mut imported_thread_ids = Vec::with_capacity(batch.snapshots.len());
+    let mut drifted_thread_ids = Vec::new();
     let mut inserted_ids = BTreeSet::new();
+    let mut inserted_snapshots = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
 
     for snap in batch.snapshots {
@@ -478,19 +517,62 @@ fn commit_batch_to_gate_store(
                 if has_link {
                     continued_links_preserved += 1;
                 }
+                inserted_snapshots.insert(snap.id.clone(), snap);
             }
             ImportedSessionOutcome::AlreadyPresent => {
                 conversations_already_present += 1;
                 imported_thread_ids.push(snap.id.clone());
-                if has_draft {
+                let existing_snap = read_imported_thread_snapshot(store, &snap.id);
+                let existing_thread =
+                    store
+                        .loaded_session(&snap.id)
+                        .and_then(|(sid, seq, epoch, recs)| {
+                            reconstruct_thread_from_records(sid, seq, epoch, recs)
+                        });
+                let sidecar_meta = store
+                    .load_sealed_sidecar::<SavedChatThreadMeta>(&snap.id, DRAFT_SIDECAR_SUFFIX)
+                    .ok()
+                    .flatten();
+                let live_draft = sidecar_meta
+                    .as_ref()
+                    .map(|m| m.draft.as_str())
+                    .or_else(|| existing_thread.as_ref().map(|t| t.draft.as_str()))
+                    .unwrap_or("");
+                let incoming_draft = snap.draft.as_deref().unwrap_or("");
+                let has_post_import_events = store.session_records(&snap.id).is_some_and(|recs| {
+                    recs.iter().any(|r| {
+                        !matches!(
+                            r.kind,
+                            GateRecordKind::Snapshot | GateRecordKind::Attachment
+                        )
+                    })
+                });
+                let drifted = has_post_import_events
+                    || live_draft != incoming_draft
+                    || existing_snap
+                        .as_ref()
+                        .is_none_or(|prev| !snapshots_content_equal(prev, &snap));
+                if drifted {
+                    conversations_drifted += 1;
+                    drifted_thread_ids.push(snap.id.clone());
+                }
+                // Count only what actually exists in the winning destination (never un-imported
+                // additions from the incoming source snapshot).
+                if !live_draft.trim().is_empty() {
                     drafts_preserved += 1;
                 }
-                attachments_preserved += att_count;
-                if has_link {
-                    continued_links_preserved += 1;
+                if let Some(prev) = existing_snap.as_ref() {
+                    attachments_preserved += existing_thread
+                        .as_ref()
+                        .map_or(prev.attachments.len(), |t| t.attachments.len());
+                    if prev.continued_from.is_some() {
+                        continued_links_preserved += 1;
+                    }
                 }
             }
-            ImportedSessionOutcome::SkippedTombstoned => {}
+            ImportedSessionOutcome::SkippedTombstoned => {
+                conversations_skipped_tombstoned += 1;
+            }
         }
     }
 
@@ -504,6 +586,8 @@ fn commit_batch_to_gate_store(
             transcripts_visible_after_relaunch: 0,
             conversations_imported,
             conversations_already_present,
+            conversations_drifted,
+            conversations_skipped_tombstoned,
             messages_imported,
             drafts_preserved,
             attachments_preserved,
@@ -511,27 +595,36 @@ fn commit_batch_to_gate_store(
             chat_saving_preference: batch.chat_saving_preference,
             unreadable_entries: batch.unreadable_entries,
             imported_thread_ids,
+            drifted_thread_ids,
         },
         inserted_ids,
+        inserted_snapshots,
         applied_saving,
     ))
 }
 
 /// Reopens `HostGateStore` read-only and verifies that each imported session reconstructs
-/// cleanly across its full record log (`Snapshot`, `Attachment`, and any subsequent native GPUI
-/// `Event`/`Title`/`Summary`/`Record` entries) with openable transcript/draft/link/attachment state.
-fn verify_relaunch_visibility(workspace_root: &Path, expected_thread_ids: &[String]) -> usize {
+/// cleanly across its full record log, asserting exact field equality for newly inserted sessions.
+fn verify_relaunch_visibility(
+    workspace_root: &Path,
+    expected_thread_ids: &[String],
+    expected_inserted: &BTreeMap<String, ImportedThreadSnapshot>,
+) -> usize {
     if expected_thread_ids.is_empty() {
         return 0;
     }
     let reopened = HostGateStore::new(workspace_root);
     expected_thread_ids
         .iter()
-        .filter(|sid| verify_session_reconstructable(&reopened, sid))
+        .filter(|sid| verify_session_reconstructable(&reopened, sid, expected_inserted.get(*sid)))
         .count()
 }
 
-fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bool {
+fn verify_session_reconstructable(
+    store: &HostGateStore,
+    session_id: &str,
+    expected_inserted: Option<&ImportedThreadSnapshot>,
+) -> bool {
     let Some((_, last_seq, epoch, records)) = store.loaded_session(session_id) else {
         return false;
     };
@@ -548,6 +641,20 @@ fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bo
     let Some(t) = reconstruct_thread_from_records(session_id, last_seq, epoch, records) else {
         return false;
     };
+    if let Some(expected) = expected_inserted {
+        let Some(persisted) = read_imported_thread_snapshot(store, session_id) else {
+            return false;
+        };
+        let expected_draft = expected.draft.as_deref().unwrap_or("");
+        if !snapshots_content_equal(&persisted, expected)
+            || t.title != expected.title
+            || t.messages.len() != expected.messages.len()
+            || t.draft != expected_draft
+            || t.attachments.len() != expected.attachments.len()
+        {
+            return false;
+        }
+    }
     !t.title.trim().is_empty()
         && (!t.messages.is_empty()
             || !t.draft.trim().is_empty()
@@ -2113,5 +2220,130 @@ fn unix_i64_to_utc(raw: i64) -> DateTime<Utc> {
             .unwrap_or_else(Utc::now)
     } else {
         Utc.timestamp_opt(raw, 0).single().unwrap_or_else(Utc::now)
+    }
+}
+
+#[cfg(test)]
+mod legacy_import_drift_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_snapshot(
+        id: &str,
+        draft: Option<&str>,
+        attachments: Vec<LegacyAttachmentMeta>,
+    ) -> ImportedThreadSnapshot {
+        ImportedThreadSnapshot {
+            id: id.to_owned(),
+            title: "Imported chat".into(),
+            mode: ChatMode::Ask,
+            pinned: false,
+            parent_thread_id: None,
+            selected_route_id: "local".into(),
+            selected_model_id: None,
+            selected_model: "Local".into(),
+            locked_route: None,
+            exclude_personal_context: false,
+            return_destination: None,
+            work_task_id: None,
+            work_source_context: None,
+            updated_at: "2026-12-17T00:00:00Z".into(),
+            messages: vec![WorkspaceMessage::new(
+                1,
+                "user",
+                "hello".into(),
+                ChatMode::Ask,
+                vec![],
+                false,
+            )],
+            compacted_summary: None,
+            turn_receipts: vec![],
+            estimated_cost_micros: 0,
+            draft: draft.map(str::to_owned),
+            continued_from: None,
+            attachments,
+            legacy_profile: Some("macos-0115".into()),
+            legacy_conversation_id: Some("conv-1".into()),
+            legacy_created_at: Some("2026-12-17T00:00:00Z".into()),
+        }
+    }
+
+    fn batch_with(snap: ImportedThreadSnapshot, root: &Path) -> PreparedImportBatch {
+        PreparedImportBatch {
+            store_kind: LegacyStoreKind::MacOsConversations,
+            original_profile: "macos-0115".into(),
+            source_path: root.to_path_buf(),
+            bytes_preserved: 128,
+            chat_saving_preference: Some(true),
+            snapshots: vec![snap],
+            unreadable_entries: vec![],
+        }
+    }
+
+    #[test]
+    fn reimport_after_dest_edit_and_source_attachment_reports_drift_without_inflating_counts() {
+        let dir = TempDir::new().unwrap();
+        let mut store = HostGateStore::new(dir.path());
+        let id = deterministic_legacy_thread_id("macos-0115", "conv-1");
+
+        // 1. Initial import with a draft and zero attachments.
+        let s1 = sample_snapshot(&id, Some("orig draft"), vec![]);
+        let (r1, _, ins1, _) =
+            commit_batch_to_gate_store(batch_with(s1, dir.path()), &mut store).unwrap();
+        assert_eq!(r1.conversations_imported, 1);
+        assert_eq!(r1.conversations_drifted, 0);
+        assert_eq!(r1.drafts_preserved, 1);
+        assert_eq!(r1.attachments_preserved, 0);
+        assert_eq!(
+            verify_relaunch_visibility(dir.path(), &r1.imported_thread_ids, &ins1),
+            1
+        );
+
+        // 2. Edit destination draft to empty via M1 sidecar.
+        let cleared_meta = SavedChatThreadMeta {
+            thread_id: id.clone(),
+            title: "Imported chat".into(),
+            saved: true,
+            draft: String::new(),
+            draft_rev: 1,
+            content_rev: 1,
+            latest_snapshot_seq: 1,
+            acked_snapshot_seq: 1,
+            ..SavedChatThreadMeta::default()
+        };
+        store
+            .save_sealed_sidecar(&id, DRAFT_SIDECAR_SUFFIX, &cleared_meta)
+            .unwrap();
+
+        // 3. Add an attachment to the source and reimport twice.
+        let extra_att = LegacyAttachmentMeta {
+            id: "att-1".into(),
+            name: "extra.txt".into(),
+            kind: "text".into(),
+            truncated: false,
+            detail: None,
+        };
+        for _ in 0..2 {
+            let s2 = sample_snapshot(&id, Some("orig draft"), vec![extra_att.clone()]);
+            let (r2, _, ins2, _) =
+                commit_batch_to_gate_store(batch_with(s2, dir.path()), &mut store).unwrap();
+            assert_eq!(r2.conversations_imported, 0);
+            assert_eq!(r2.conversations_already_present, 1);
+            assert_eq!(r2.conversations_drifted, 1);
+            assert_eq!(r2.drifted_thread_ids, vec![id.clone()]);
+            assert_eq!(r2.drafts_preserved, 0, "must reflect cleared dest draft");
+            assert_eq!(
+                r2.attachments_preserved, 0,
+                "must not count un-imported source att"
+            );
+            assert!(ins2.is_empty());
+        }
+
+        // 4. Destination edit was preserved.
+        let sidecar = store
+            .load_sealed_sidecar::<SavedChatThreadMeta>(&id, DRAFT_SIDECAR_SUFFIX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sidecar.draft, "");
     }
 }

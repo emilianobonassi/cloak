@@ -446,7 +446,7 @@ pub struct WorkspaceMessage {
 }
 
 impl WorkspaceMessage {
-    fn new(
+    pub(super) fn new(
         id: u64,
         role: &str,
         content: String,
@@ -2232,15 +2232,12 @@ pub fn is_check_report_stale(
         let selected: Vec<&StagedFileEdit> = patch
             .edits
             .iter()
-            .filter(|e| e.selected && e.status != StagedFileStatus::Skipped)
+            .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
             .collect();
         let proposed_names: Vec<String> = selected.iter().map(|e| e.rel_path.clone()).collect();
         let original_names: Vec<String> = selected
             .iter()
-            .filter(|e| {
-                !e.original_text.is_empty()
-                    || grant.is_some_and(|g| g.root_path.join(&e.rel_path).exists())
-            })
+            .filter(|e| !e.original_text.is_empty())
             .map(|e| e.rel_path.clone())
             .collect();
         let expected_argv = thread
