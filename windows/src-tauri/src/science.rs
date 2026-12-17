@@ -214,6 +214,32 @@ fn notebook_owner_prompt(op: &str, params: &Value) -> Option<(&'static str, Stri
     }
 }
 
+fn should_emit_science_updated(op: &str) -> bool {
+    !matches!(
+        op,
+        "science.snapshot"
+            | "science.update_config"
+            | "science.local_env"
+            | "bio.preview_research"
+            | "molecule.list_files"
+            | "molecule.get_provenance"
+            | "molecule.get_tokenization"
+            | "science.mcp_tools"
+            | "science.verify_contract"
+    )
+}
+
+fn should_emit_notebooks_updated(op: &str) -> bool {
+    !matches!(
+        op,
+        "notebooks.snapshot"
+            | "notebooks.templates"
+            | "notebooks.safe_source_probe"
+            | "notebooks.check_wasm"
+            | "notebooks.mcp_tools"
+    )
+}
+
 #[tauri::command]
 pub async fn science_action(
     action: String,
@@ -251,16 +277,7 @@ pub async fn science_action(
     .await
     .map_err(|e| AppError::Runtime(format!("science worker join error: {e}")))?
     .map_err(map_science_err)?;
-    if !matches!(
-        op.as_str(),
-        "science.snapshot"
-            | "bio.preview_research"
-            | "molecule.list_files"
-            | "molecule.get_provenance"
-            | "molecule.get_tokenization"
-            | "science.mcp_tools"
-            | "science.verify_contract"
-    ) {
+    if should_emit_science_updated(&op) {
         let _ = app.emit("cloak://science-updated", ());
     }
     Ok(out)
@@ -302,15 +319,43 @@ pub async fn notebooks_action(
     .await
     .map_err(|e| AppError::Runtime(format!("notebooks worker join error: {e}")))?
     .map_err(map_science_err)?;
-    if !matches!(
-        op.as_str(),
-        "notebooks.snapshot"
-            | "notebooks.templates"
-            | "notebooks.safe_source_probe"
-            | "notebooks.check_wasm"
-            | "notebooks.mcp_tools"
-    ) {
+    if should_emit_notebooks_updated(&op) {
         let _ = app.emit("cloak://science-updated", ());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_emit_notebooks_updated, should_emit_science_updated};
+
+    #[test]
+    fn update_config_and_reads_never_emit_science_updated() {
+        for op in [
+            "science.snapshot",
+            "science.update_config",
+            "science.local_env",
+            "bio.preview_research",
+            "molecule.list_files",
+            "molecule.get_provenance",
+            "molecule.get_tokenization",
+            "science.mcp_tools",
+            "science.verify_contract",
+        ] {
+            assert!(!should_emit_science_updated(op), "unexpected emit for {op}");
+        }
+        for op in [
+            "science.approve_op",
+            "science.cancel_op",
+            "science.reconcile_op",
+            "molecule.create_local_lab",
+            "molecule.propose_upload",
+            "bio.save_research_note",
+            "bio.stage_openlabs_post",
+        ] {
+            assert!(should_emit_science_updated(op), "expected emit for {op}");
+        }
+        assert!(!should_emit_notebooks_updated("notebooks.snapshot"));
+        assert!(should_emit_notebooks_updated("notebooks.commit_all_edits"));
+    }
 }

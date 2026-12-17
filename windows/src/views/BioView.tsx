@@ -18,6 +18,7 @@ import { AlertBanner, CopyButton, MetricStrip, SectionCard, SubtlePanel } from "
 import { errText, formatBytes, humanizeToken, shortMiddle } from "../lib/format";
 import { useCopyText, useTauriEvent } from "../lib/hooks";
 import { cloakIpc, pickLocalFile, plural } from "../lib/ipc";
+import { isTauriRuntime } from "../lib/rpc";
 import { moveTabFocus } from "../lib/navigation";
 import {
   BIO_AGENT_WORKFLOWS,
@@ -73,6 +74,12 @@ interface StageUploadPayload {
   inlineContent?: string;
 }
 
+interface RefreshOptions {
+  preferredLab?: string;
+  syncConfig?: boolean;
+  includeEnv?: boolean;
+}
+
 function ActionBtn({
   primary,
   xs,
@@ -124,7 +131,8 @@ export function BioView({
   const [staged, setStaged] = useState<StagedSciencePayloadDto | null>(null);
   const [preview, setPreview] = useState<BioResearchPreviewDto | null>(null);
   const [selectedNbId, setSelectedNbId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [inFlightCount, setInFlightCount] = useState(0);
+  const busy = inFlightCount > 0;
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -158,62 +166,98 @@ export function BioView({
   const [expandedFileId, setExpandedFileId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  const gateRef = useRef(createScienceEpochGate());
+  const [gate] = useState(createScienceEpochGate);
+  const opSeqRef = useRef(0);
+  const selectedLabRef = useRef(selectedLabId);
+  selectedLabRef.current = selectedLabId;
+  const activeLabRef = useRef(selectedLabId);
+  const eventSubscribedRef = useRef(false);
   const { copy } = useCopyText(onAnnounce);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      gateRef.current.invalidateAll();
+      eventSubscribedRef.current = false;
+      gate.invalidateAll();
     };
-  }, []);
+  }, [gate]);
 
   const parseList = (raw: string) => raw.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
-  const loadLabBundle = useCallback(async (labId: string) => {
-    const tok = gateRef.current.begin("lab");
-    try {
-      const res = await cloakIpc.scienceAction<{
-        files: LabFileEntryDto[];
-        roles: LabRoleAssignmentDto[];
-        provenance: LabProvenanceRecordDto[];
-      }>("molecule.list_files", { labId });
-      if (!mountedRef.current || !gateRef.current.commit("lab", tok)) return;
-      setLabFiles(res.files ?? []);
-      setLabRoles(res.roles ?? []);
-      setLabProv(res.provenance ?? []);
-    } catch (e) {
-      if (mountedRef.current && gateRef.current.isCurrent("lab", tok)) setError(errText(e));
-    }
-  }, []);
+  const clearStaged = useCallback(() => {
+    gate.invalidate("stage");
+    setStaged(null);
+  }, [gate]);
+
+  const clearResearch = useCallback(() => {
+    gate.invalidate("research");
+    setPreview(null);
+  }, [gate]);
+
+  const loadLabBundle = useCallback(
+    async (labId: string) => {
+      const tok = gate.begin("lab");
+      try {
+        const res = await cloakIpc.scienceAction<{
+          files: LabFileEntryDto[];
+          roles: LabRoleAssignmentDto[];
+          provenance: LabProvenanceRecordDto[];
+        }>("molecule.list_files", { labId });
+        if (!mountedRef.current || !gate.commit("lab", tok)) return;
+        setLabFiles(res.files ?? []);
+        setLabRoles(res.roles ?? []);
+        setLabProv(res.provenance ?? []);
+      } catch (e) {
+        if (mountedRef.current && gate.isCurrent("lab", tok)) setError(errText(e));
+      }
+    },
+    [gate],
+  );
+
+  const selectLab = useCallback(
+    (nextId: string) => {
+      selectedLabRef.current = nextId;
+      activeLabRef.current = nextId;
+      setSelectedLabId(nextId);
+      clearStaged();
+      void loadLabBundle(nextId);
+    },
+    [clearStaged, loadLabBundle],
+  );
 
   const refreshAll = useCallback(
-    async (preferredLab?: string) => {
-      const snapTok = gateRef.current.begin("snapshot");
-      const nbTok = gateRef.current.begin("notebooks");
+    async ({ preferredLab, syncConfig = false, includeEnv = false }: RefreshOptions = {}) => {
+      const snapTok = gate.begin("snapshot");
+      const nbTok = gate.begin("notebooks");
+      const snapOp = syncConfig ? "science.update_config" : "science.snapshot";
       try {
         const [nextSnap, nextEnv, nextNb] = await Promise.all([
-          cloakIpc.scienceAction<ScienceWorkspaceSnapshotDto>("science.update_config", {}),
-          cloakIpc.scienceAction<ScienceLocalEnvDto>("science.local_env", {}).catch(() => null),
+          cloakIpc.scienceAction<ScienceWorkspaceSnapshotDto>(snapOp, {}),
+          includeEnv
+            ? cloakIpc.scienceAction<ScienceLocalEnvDto>("science.local_env", {}).catch(() => null)
+            : Promise.resolve(null),
           cloakIpc.notebooksAction<NotebookSnapshotDto>("notebooks.snapshot", {}).catch(() => null),
         ]);
         if (!mountedRef.current) return;
-        if (gateRef.current.commit("snapshot", snapTok)) {
+        if (gate.commit("snapshot", snapTok)) {
           setSnap(nextSnap);
           if (nextEnv) setEnvInfo(nextEnv);
-          if (!nextSnap.networkGate.allowed) {
-            gateRef.current.invalidate("research");
-            setPreview(null);
-          }
-          const target = preferredLab ?? selectedLabId;
+          if (!nextSnap.networkGate.allowed) clearResearch();
+          const currentLab = selectedLabRef.current;
+          const target = preferredLab ?? currentLab;
           const resolved = nextSnap.labs.find((l) => l.labId === target)?.labId
             ?? nextSnap.labs[0]?.labId
             ?? target;
-          if (resolved !== selectedLabId) setSelectedLabId(resolved);
+          if (resolved !== currentLab) {
+            selectedLabRef.current = resolved;
+            activeLabRef.current = resolved;
+            setSelectedLabId(resolved);
+            clearStaged();
+          }
           await loadLabBundle(resolved);
         }
-        if (nextNb && gateRef.current.commit("notebooks", nbTok)) {
+        if (nextNb && gate.commit("notebooks", nbTok)) {
           setNbSnap(nextNb);
           setSelectedNbId((cur) =>
             cur && nextNb.notebooks.some((n) => n.documentId === cur)
@@ -222,38 +266,70 @@ export function BioView({
           );
         }
       } catch (e) {
-        if (mountedRef.current && gateRef.current.isCurrent("snapshot", snapTok)) setError(errText(e));
+        if (mountedRef.current && gate.isCurrent("snapshot", snapTok)) setError(errText(e));
       }
     },
-    [selectedLabId, loadLabBundle],
+    [gate, clearResearch, clearStaged, loadLabBundle],
   );
 
-  useEffect(() => {
-    void refreshAll();
-  }, [state.securityProfile, state.offlineSessionEnforced, phase3Status?.torState, state.activeProjectId]);
+  const restrictedPosture =
+    state.offlineSessionEnforced || state.securityProfile === "localOnly";
 
-  useTauriEvent(cloakIpc.onScienceUpdated, () => {
-    void refreshAll();
-  });
+  useEffect(() => {
+    if (restrictedPosture) {
+      clearResearch();
+      clearStaged();
+      setEditingIdent(null);
+      setIdentSecret("");
+    }
+    void refreshAll({ syncConfig: true, includeEnv: true });
+  }, [
+    state.securityProfile,
+    state.offlineSessionEnforced,
+    state.firewallSnapshot.tokenTor,
+    phase3Status?.torState,
+    state.activeProjectId,
+    restrictedPosture,
+    clearResearch,
+    clearStaged,
+    refreshAll,
+  ]);
+
+  useTauriEvent(
+    cloakIpc.onScienceUpdated,
+    () => {
+      void refreshAll();
+    },
+    () => {
+      eventSubscribedRef.current = isTauriRuntime();
+    },
+  );
 
   const runOp = useCallback(
-    async <T,>(fn: () => Promise<T>, okMsg?: string | ((res: T) => string | null)): Promise<T | null> => {
-      setBusy(true);
+    async <T,>(
+      fn: () => Promise<T>,
+      okMsg?: string | ((res: T) => string | null),
+      stillCurrent?: () => boolean,
+    ): Promise<T | null> => {
+      const seq = ++opSeqRef.current;
+      const canNotify = () =>
+        mountedRef.current && seq === opSeqRef.current && (stillCurrent ? stillCurrent() : true);
+      setInFlightCount((n) => n + 1);
       setError(null);
       try {
         const res = await fn();
-        if (!mountedRef.current) return null;
+        if (!mountedRef.current || (stillCurrent && !stillCurrent())) return null;
         const msg = typeof okMsg === "function" ? okMsg(res) : okMsg;
-        if (msg) {
+        if (msg && seq === opSeqRef.current) {
           setNotice(msg);
           onAnnounce(msg);
         }
         return res;
       } catch (e) {
-        if (mountedRef.current) setError(errText(e));
+        if (canNotify()) setError(errText(e));
         return null;
       } finally {
-        if (mountedRef.current) setBusy(false);
+        if (mountedRef.current) setInFlightCount((n) => Math.max(0, n - 1));
       }
     },
     [onAnnounce],
@@ -267,7 +343,9 @@ export function BioView({
       preferredLab?: string,
     ): Promise<T | null> => {
       const res = await runOp(() => cloakIpc.scienceAction<T>(op, params), msg);
-      if (res) await refreshAll(preferredLab);
+      if (res && (!eventSubscribedRef.current || preferredLab)) {
+        await refreshAll({ preferredLab });
+      }
       return res;
     },
     [runOp, refreshAll],
@@ -283,7 +361,7 @@ export function BioView({
       const res = await runOp(() => cloakIpc.notebooksAction<T>(op, params), msg);
       if (res) {
         if (jumpToNotebooks) setSubTab("notebooks");
-        await refreshAll();
+        if (!eventSubscribedRef.current) await refreshAll();
       }
       return res;
     },
@@ -293,6 +371,7 @@ export function BioView({
   const labs = snap?.labs ?? [];
   const activeLab: MoleculeLabDto | undefined =
     labs.find((l) => l.labId === selectedLabId) ?? labs[0];
+  activeLabRef.current = activeLab?.labId ?? selectedLabId;
   const isLocalWritable = activeLab?.category === "localDraft";
   const firstLocalLab = labs.find((l) => l.category === "localDraft");
   const actionableOps = useMemo(
@@ -335,9 +414,11 @@ export function BioView({
         ? "Tor"
         : "Allow all";
 
-  const stageUpload = async (payload: StageUploadPayload) => {
-    const tok = gateRef.current.begin("stage");
-    const targetLab = activeLab?.labId ?? selectedLabId;
+  const stageUpload = async (payload: StageUploadPayload): Promise<boolean> => {
+    const tok = gate.begin("stage");
+    const targetLab = activeLabRef.current;
+    const isCurrentStage = () =>
+      gate.isCurrent("stage", tok) && activeLabRef.current === targetLab;
     const res = await runOp(
       () =>
         cloakIpc.scienceAction<StagedSciencePayloadDto>("molecule.stage_upload", {
@@ -352,8 +433,13 @@ export function BioView({
         r.readyForReview
           ? `${r.fileName} passed IP X-Ray and is ready for review.`
           : `Held back ${r.fileName}: review flagged items before sharing.`,
+      isCurrentStage,
     );
-    if (res && gateRef.current.commit("stage", tok)) setStaged(res);
+    if (res && activeLabRef.current === targetLab && gate.commit("stage", tok)) {
+      setStaged(res);
+      return true;
+    }
+    return false;
   };
 
   const renderOpRow = (op: ScienceOperationDto) => {
@@ -457,7 +543,7 @@ export function BioView({
         actions={
           <>
             <span className="text-[12px] text-sec">{postureLabel}</span>
-            <ActionBtn disabled={busy} onClick={() => void refreshAll()}>
+            <ActionBtn disabled={busy} onClick={() => void refreshAll({ includeEnv: true })}>
               <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
               Refresh
             </ActionBtn>
@@ -699,7 +785,7 @@ export function BioView({
               value={queryKind}
               onChange={(e) => {
                 setQueryKind(e.target.value);
-                setPreview(null);
+                clearResearch();
               }}
             >
               <option value="papers">Papers</option>
@@ -714,22 +800,25 @@ export function BioView({
               value={question}
               onChange={(e) => {
                 setQuestion(e.target.value);
-                setPreview(null);
+                clearResearch();
               }}
             />
             <ActionBtn
               primary
               disabled={busy || !question.trim() || !snap?.networkGate.allowed}
               onClick={() => {
-                const tok = gateRef.current.begin("research");
-                void runOp(() =>
-                  cloakIpc.scienceAction<BioResearchPreviewDto>("bio.preview_research", {
-                    question: question.trim(),
-                    queryKind,
-                    privateTerms: parseList(privateTerms),
-                  }),
+                const tok = gate.begin("research");
+                void runOp(
+                  () =>
+                    cloakIpc.scienceAction<BioResearchPreviewDto>("bio.preview_research", {
+                      question: question.trim(),
+                      queryKind,
+                      privateTerms: parseList(privateTerms),
+                    }),
+                  undefined,
+                  () => gate.isCurrent("research", tok),
                 ).then((res) => {
-                  if (res && gateRef.current.commit("research", tok)) setPreview(res);
+                  if (res && gate.commit("research", tok)) setPreview(res);
                 });
               }}
             >
@@ -746,7 +835,9 @@ export function BioView({
               title="Remote query preview paused"
               actions={
                 <>
-                  {state.securityProfile !== "localOnly" && phase3Status?.torState !== "running" && (
+                  {!state.offlineSessionEnforced
+                    && state.securityProfile !== "localOnly"
+                    && phase3Status?.torState !== "running" && (
                     <ActionBtn xs onClick={onStartTor}>Start Tor</ActionBtn>
                   )}
                   <ActionBtn xs onClick={onOpenGeneral}>Security Settings…</ActionBtn>
@@ -916,7 +1007,11 @@ export function BioView({
                 className="cloak-input w-full text-[12px]"
                 placeholder="Private terms / codenames (comma-separated, e.g. CMPD-409)"
                 value={privateTerms}
-                onChange={(e) => setPrivateTerms(e.target.value)}
+                onChange={(e) => {
+                  setPrivateTerms(e.target.value);
+                  clearStaged();
+                  clearResearch();
+                }}
               />
               {showInline && (
                 <SubtlePanel className="space-y-2">
@@ -924,7 +1019,10 @@ export function BioView({
                     <input
                       className="cloak-input min-w-0 flex-1 text-[12px]"
                       value={inlineName}
-                      onChange={(e) => setInlineName(e.target.value)}
+                      onChange={(e) => {
+                        setInlineName(e.target.value);
+                        clearStaged();
+                      }}
                     />
                     <ActionBtn
                       primary
@@ -939,7 +1037,10 @@ export function BioView({
                     className="cloak-input w-full font-mono-cloak text-[11.5px]"
                     placeholder="Paste draft report or bibliography to scan locally…"
                     value={inlineText}
-                    onChange={(e) => setInlineText(e.target.value)}
+                    onChange={(e) => {
+                      setInlineText(e.target.value);
+                      clearStaged();
+                    }}
                   />
                 </SubtlePanel>
               )}
@@ -997,10 +1098,7 @@ export function BioView({
                         airlockBlock.kind === "readOnlyLab" && firstLocalLab ? (
                           <ActionBtn
                             xs
-                            onClick={() => {
-                              setSelectedLabId(firstLocalLab.labId);
-                              void loadLabBundle(firstLocalLab.labId);
-                            }}
+                            onClick={() => selectLab(firstLocalLab.labId)}
                           >
                             Switch to Local Room
                           </ActionBtn>
@@ -1038,7 +1136,7 @@ export function BioView({
                           },
                           "Prepared upload — approve in Pending Approval above.",
                         ).then((r) => {
-                          if (r) setStaged(null);
+                          if (r) clearStaged();
                         })
                       }
                     >
@@ -1063,12 +1161,7 @@ export function BioView({
                 aria-label="Select Molecule Lab"
                 className="cloak-input w-full py-1 text-[12px]"
                 value={activeLab?.labId ?? selectedLabId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setSelectedLabId(nextId);
-                  setStaged(null);
-                  void loadLabBundle(nextId);
-                }}
+                onChange={(e) => selectLab(e.target.value)}
               >
                 {labs.map((l) => (
                   <option key={l.labId} value={l.labId}>{singleLine(l.name, l.labId)}</option>
@@ -1105,8 +1198,8 @@ export function BioView({
                             setNewLabName("");
                             setNewLabSummary("");
                             setShowNewLab(false);
-                            setSelectedLabId(c.labId);
-                            void refreshAll(c.labId);
+                            selectLab(c.labId);
+                            void refreshAll({ preferredLab: c.labId });
                           }
                         })
                       }
@@ -1334,7 +1427,9 @@ export function BioView({
                       void stageUpload({
                         fileName: activeNb.sourcePath!.split(/[\\/]/).pop() || `${activeNb.documentId}.py`,
                         sourcePath: activeNb.sourcePath!,
-                      }).then(() => setSubTab("labs"))
+                      }).then((ok) => {
+                        if (ok) setSubTab("labs");
+                      })
                     }
                   >
                     Check in Molecule Airlock

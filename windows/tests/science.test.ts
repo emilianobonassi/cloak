@@ -146,3 +146,37 @@ test("Tauri science backend and BioView enforce main-window, owner auth, non-ZK 
   assert.match(bioView, /not zero-knowledge/i);
   assert.match(bioView, /RIGHTS_NOT_COMPUTED/);
 });
+
+test("Watchdog r2 P1-1 & P1-2: no update_config event loop, tokenTor sync, invalidation, and inFlightCount", () => {
+  const winRoot = path.resolve(import.meta.dirname, "..");
+  const scienceRs = fs.readFileSync(path.join(winRoot, "src-tauri/src/science.rs"), "utf8");
+  const bioView = fs.readFileSync(path.join(winRoot, "src/views/BioView.tsx"), "utf8");
+
+  // P1-1: science.update_config must be excluded from cloak://science-updated emission.
+  const emitFn = scienceRs.match(/fn should_emit_science_updated[\s\S]*?^\}/m)?.[0] ?? "";
+  assert.ok(emitFn.length > 0, "should_emit_science_updated helper must exist");
+  assert.match(emitFn, /"science\.update_config"/);
+  assert.match(emitFn, /"science\.snapshot"/);
+  assert.match(emitFn, /"science\.local_env"/);
+  assert.match(scienceRs, /if should_emit_science_updated\(&op\)/);
+
+  // P1-1: onScienceUpdated calls side-effect-free refreshAll() (defaults to science.snapshot, no local_env).
+  assert.match(bioView, /syncConfig\s*=\s*false/);
+  assert.match(bioView, /includeEnv\s*=\s*false/);
+  assert.match(bioView, /syncConfig\s*\?\s*"science\.update_config"\s*:\s*"science\.snapshot"/);
+  const subBlock = bioView.match(/useTauriEvent\(\s*cloakIpc\.onScienceUpdated,[\s\S]*?\);\n/)?.[0] ?? "";
+  assert.ok(subBlock.length > 0, "onScienceUpdated subscription must exist");
+  assert.doesNotMatch(subBlock, /syncConfig|science\.update_config|includeEnv/);
+
+  // P1-2: posture effect tracks tokenTor, clears sensitive/stale drafts when restricted, tracks inFlightCount,
+  // verifies activeLabRef on stage commit, lazy-inits gate, hides Start Tor offline, and switches tabs only on ok.
+  assert.match(bioView, /state\.firewallSnapshot\.tokenTor/);
+  assert.match(bioView, /setEditingIdent\(null\)/);
+  assert.match(bioView, /setIdentSecret\(""\)/);
+  assert.match(bioView, /const \[inFlightCount, setInFlightCount\] = useState\(0\)/);
+  assert.match(bioView, /const \[gate\] = useState\(createScienceEpochGate\)/);
+  assert.match(bioView, /stillCurrent\?: \(\) => boolean/);
+  assert.match(bioView, /activeLabRef\.current === targetLab/);
+  assert.match(bioView, /!state\.offlineSessionEnforced\s*&&\s*state\.securityProfile !== "localOnly"/);
+  assert.match(bioView, /\.then\(\(ok\) => \{\s*if \(ok\) setSubTab\("labs"\);/);
+});
