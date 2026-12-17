@@ -434,7 +434,8 @@ impl WorkspaceWindow {
                                 cx.activate(true);
                                 window.activate_window();
                                 let _ = target_ent.update(cx, |this, cx| {
-                                    if !this.session.read(cx).locked {
+                                    if !this.session.read(cx).locked && !this.onboarding.modal_open
+                                    {
                                         let _ =
                                             this.dispatch_shortcut_action(&action_id, window, cx);
                                     }
@@ -609,8 +610,14 @@ impl WorkspaceWindow {
 
         let initial_reply_seq = service.workspace_completed_assistant_replies();
         let init_db_path = service.db_path();
-        Self::bind_settings_window_eviction(&window_id, &init_db_path, window, cx);
-        let (onboarding_completed, tour_dismissed, settings_break_ui) =
+        Self::bind_settings_window_eviction(
+            &window_id,
+            &init_db_path,
+            cx.weak_entity(),
+            window,
+            cx,
+        );
+        let (onboarding_completed, tour_dismissed, settings_break_ui, prefs_load_error) =
             Self::settings_onboarding_state_for(&window_id, &init_db_path, cx);
         let onboarding = OnboardingState::initial(OnboardingInit {
             completed: onboarding_completed,
@@ -620,6 +627,7 @@ impl WorkspaceWindow {
             headless_cli_probe: is_headless_cli_probe(),
             locked: snap.locked,
             break_ui_active: settings_break_ui,
+            prefs_load_error,
         });
         Self {
             service,
@@ -737,13 +745,13 @@ impl WorkspaceWindow {
             }
             TrayAction::OpenQuickBar => {
                 activate_window(window, cx);
-                if !self.session.read(cx).locked {
+                if !self.session.read(cx).locked && !self.onboarding.modal_open {
                     let _ = self.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
                 }
             }
             TrayAction::OpenCommandWheel => {
                 activate_window(window, cx);
-                if !self.session.read(cx).locked {
+                if !self.session.read(cx).locked && !self.onboarding.modal_open {
                     let _ =
                         self.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
                 }
@@ -1012,8 +1020,8 @@ impl WorkspaceWindow {
         }
     }
 
-    fn current_sphere_return_dest(&self) -> CloakDestination {
-        match self.active_sphere {
+    pub(crate) fn default_destination_for_sphere(sphere: CloakSphere) -> CloakDestination {
+        match sphere {
             CloakSphere::Chat => CloakDestination::Chat { item_id: None },
             CloakSphere::Local => CloakDestination::Local {
                 sub: cloak_platform::chrome::LocalSubRoute::Models,
@@ -1035,6 +1043,10 @@ impl WorkspaceWindow {
                 sub: SettingsSubRoute::General,
             },
         }
+    }
+
+    fn current_sphere_return_dest(&self) -> CloakDestination {
+        Self::default_destination_for_sphere(self.active_sphere)
     }
 
     fn sphere_rail_icon(sphere: CloakSphere, color: Hsla) -> AnyElement {
@@ -1516,6 +1528,7 @@ impl WorkspaceWindow {
     pub(crate) fn close_transient_popovers(&mut self) {
         self.traffic_inspector_open = false;
         self.agents_popover_open = false;
+        self.rail_peek_open = false;
     }
 
     pub(crate) fn is_any_break_ui_active(&self, cx: &mut App) -> bool {
@@ -1649,12 +1662,18 @@ impl WorkspaceWindow {
         prof: SecurityProfile,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.set_security_profile_from_ui_checked(prof, cx);
+    }
+
+    pub(crate) fn set_security_profile_from_ui_checked(
+        &mut self,
+        prof: SecurityProfile,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.is_any_break_ui_active(cx) {
-            self.sync_settings_door_banner(
-                "BreakUI preview active — Security Profile unchanged.".into(),
-                cx,
-            );
-            return;
+            let msg = "BreakUI preview active — Security Profile unchanged.".to_owned();
+            self.sync_settings_door_banner(msg.clone(), cx);
+            return Err(msg);
         }
         match self
             .service
@@ -1665,10 +1684,13 @@ impl WorkspaceWindow {
                 Self::notify_settings_posture_change(prof, offline, cx);
                 self.refresh_all_stores(cx);
                 cx.notify();
+                Ok(())
             }
             Err(err) => {
-                self.sync_settings_door_banner(err.to_string(), cx);
+                let msg = err.to_string();
+                self.sync_settings_door_banner(msg.clone(), cx);
                 cx.notify();
+                Err(msg)
             }
         }
     }
@@ -2678,6 +2700,11 @@ impl WorkspaceWindow {
                                 .ghost()
                                 .disabled(sess.locked)
                                 .label("Replay Onboarding & Tour")
+                                .tooltip(if sess.locked {
+                                    "Unlock Cloak to replay onboarding"
+                                } else {
+                                    "Reopen the Welcome to Cloak guide and Route Tour"
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.replay_onboarding_and_tour(window, cx);
                                 })),
@@ -2693,7 +2720,16 @@ impl WorkspaceWindow {
                     .child(quick_bar_btn)
                     .child(wheel_btn)
                     .child(agents_btn)
-                    .child(self.render_network_traffic_sigil(&sess, door, compact_bar, cx))
+                    .child(
+                        self.render_network_traffic_sigil(&sess, door, compact_bar, cx)
+                            .when(show_agent_tooltips, |b| {
+                                b.tooltip(agent_details_tooltip_text(
+                                    &CLOAKDOOR_AGENT_SPEC,
+                                    Some("cloak home status --json"),
+                                    Some(&door_mcp_endpoint),
+                                ))
+                            }),
+                    )
                     .when_some(
                         agent_details_badge(
                             "agent-badge-cloakdoor",

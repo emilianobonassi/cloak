@@ -582,8 +582,12 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
             let par_browse = parent.clone();
             let ui_browse = ui.clone();
             let inp_browse = import_inp.clone();
-            let pick_disabled =
-                view_ctx.sess.locked || ui.read(cx).break_ui_mode != BreakUiMode::Normal;
+            let pick_disabled = view_ctx.sess.locked
+                || ui.read(cx).break_ui_mode != BreakUiMode::Normal
+                || crate::workspace::WorkspaceWindow::is_settings_break_ui_active_readonly(
+                    &parent.read(cx).window_id,
+                    cx,
+                );
             el.child(
                 h_flex()
                     .w_full()
@@ -595,7 +599,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                         Input::new(&import_inp)
                             .id("chat-model-import-input")
                             .flex_1()
-                            .min_w_0(),
+                            .min_w(px(140.)),
                     )
                     .child(
                         Button::new("chat-model-import-browse-btn")
@@ -603,6 +607,14 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                             .ghost()
                             .disabled(pick_disabled)
                             .label("Browse…")
+                            .accessibility_label("Browse for a .gguf model file or MLX folder")
+                            .tooltip(if view_ctx.sess.locked {
+                                "Unlock Cloak to browse for a model"
+                            } else if pick_disabled {
+                                "Disabled while BreakUI preview is active"
+                            } else {
+                                "Choose a local .gguf file or MLX folder"
+                            })
                             .on_click(move |_, window, cx| {
                                 super::prompt_chat_path_into_input(
                                     PathPromptOptions {

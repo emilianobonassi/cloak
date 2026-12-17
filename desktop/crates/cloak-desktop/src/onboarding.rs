@@ -4,14 +4,11 @@
 //! probe launches, locked sessions, or non-Normal `BreakUiMode`. Persists completion only in
 //! `Normal` mode when not read-only and not locked.
 
-use crate::state::CloakSphere;
+use crate::state::{AppSession, CloakSphere};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::DoorGatewaySnapshot;
-use cloak_platform::chrome::{
-    AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
-    RegentsSubRoute, WorkSubRoute,
-};
+use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{LucideIcon, NoticeTone, clamped_sheet, lucide_icon, quiet_value};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -34,15 +31,19 @@ pub(crate) struct OnboardingInit {
     pub headless_cli_probe: bool,
     pub locked: bool,
     pub break_ui_active: bool,
+    pub prefs_load_error: bool,
 }
 
 /// Per-window UI state for the Welcome modal and non-blocking inline Route Tour strip.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct OnboardingState {
     pub modal_open: bool,
     pub step: usize,
     pub tour_open: bool,
     pub tour_index: usize,
+    pub selected_profile: Option<SecurityProfile>,
+    pub mode_error: Option<String>,
+    pub backdrop_press_started: bool,
 }
 
 impl OnboardingState {
@@ -52,14 +53,14 @@ impl OnboardingState {
             && !init.fixture_mode
             && !init.headless_cli_probe
             && !init.locked
-            && !init.break_ui_active;
+            && !init.break_ui_active
+            && !init.prefs_load_error;
         let modal_open = allow_auto && !init.completed;
         let tour_open = allow_auto && init.completed && !init.tour_dismissed;
         Self {
             modal_open,
-            step: 0,
             tour_open,
-            tour_index: 0,
+            ..Self::default()
         }
     }
 
@@ -67,11 +68,17 @@ impl OnboardingState {
         self.modal_open = true;
         self.step = 0;
         self.tour_open = false;
+        self.selected_profile = None;
+        self.mode_error = None;
+        self.backdrop_press_started = false;
     }
 
     pub(crate) fn close_for_lock(&mut self) {
         self.modal_open = false;
         self.tour_open = false;
+        self.selected_profile = None;
+        self.mode_error = None;
+        self.backdrop_press_started = false;
     }
 
     pub(crate) fn sync_active_sphere(&mut self, sphere: CloakSphere) {
@@ -80,7 +87,7 @@ impl OnboardingState {
         }
     }
 
-    pub(crate) fn active_index(self, sphere: CloakSphere) -> usize {
+    pub(crate) fn active_index(&self, sphere: CloakSphere) -> usize {
         tour_index_for_sphere(sphere).unwrap_or(self.tour_index.min(TOUR_ROUTES.len() - 1))
     }
 }
@@ -96,36 +103,12 @@ struct TourRouteSpec {
 
 impl TourRouteSpec {
     fn destination(&self) -> CloakDestination {
-        match self.sphere {
-            CloakSphere::Chat => CloakDestination::Chat { item_id: None },
-            CloakSphere::Local => CloakDestination::Local {
-                sub: LocalSubRoute::Models,
-            },
-            CloakSphere::Cloud => CloakDestination::Cloud {
-                sub: CloudSubRoute::Overview,
-            },
-            CloakSphere::Apps => CloakDestination::Apps {
-                sub: AppsSubRoute::AppsAndRules,
-            },
-            CloakSphere::PrivateFunds => CloakDestination::PrivateFunds {
-                sub: PrivateFundsSubRoute::Overview,
-            },
-            CloakSphere::Work => CloakDestination::work(WorkSubRoute::Overview),
-            CloakSphere::Regents => CloakDestination::regents(RegentsSubRoute::Gallery),
-            CloakSphere::Settings => CloakDestination::Chat { item_id: None },
-        }
+        WorkspaceWindow::default_destination_for_sphere(self.sphere)
     }
 
     fn example_for_port(&self, door_port: u16) -> String {
-        if self.sphere == CloakSphere::Apps {
-            format!(
-                concat!(
-                    "Route Claude Code, Codex, or other coding tools through CloakDoor on ",
-                    "127.0.0.1:{}. Secrets are blocked before sending, and agent ",
-                    "proposals wait in one inbox."
-                ),
-                door_port
-            )
+        if self.example.contains("{port}") {
+            self.example.replace("{port}", &door_port.to_string())
         } else {
             self.example.to_owned()
         }
@@ -149,7 +132,8 @@ const TOUR_ROUTES: &[TourRouteSpec] = &[
         headline: "Private Chat & Project Agent",
         example: concat!(
             "Ask a model to review a project folder — staged edits wait in a diff for your ",
-            "approval before writing to disk, and turn 1 locks the route so history stays isolated."
+            "approval before writing to disk, and your first message locks the route so history ",
+            "stays isolated."
         ),
     },
     TourRouteSpec {
@@ -181,8 +165,9 @@ const TOUR_ROUTES: &[TourRouteSpec] = &[
         shortcut_digit: "4",
         headline: "Connected Apps & Agent Home",
         example: concat!(
-            "Route Claude Code, Codex, or other coding tools through CloakDoor on 127.0.0.1:8742. ",
-            "Secrets are blocked before sending, and agent proposals wait in one inbox."
+            "Route Claude Code, Codex, or other coding tools through CloakDoor on ",
+            "127.0.0.1:{port}. Secrets are blocked before sending, and agent proposals wait in ",
+            "one inbox."
         ),
     },
     TourRouteSpec {
@@ -265,6 +250,13 @@ const MODE_CHOICES: &[ModeChoice] = &[
     },
 ];
 
+fn mode_title(profile: SecurityProfile) -> &'static str {
+    MODE_CHOICES
+        .iter()
+        .find(|c| c.profile == profile)
+        .map_or("Local only", |c| c.title)
+}
+
 fn step_eyebrow_and_title(step: usize) -> (&'static str, &'static str, &'static str) {
     match step {
         0 => (
@@ -314,6 +306,25 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn onboarding_mode_disabled_reason(
+        &self,
+        sess: &AppSession,
+        door: &DoorGatewaySnapshot,
+        cx: &mut App,
+    ) -> Option<&'static str> {
+        if self.service.has_external_readonly_host() {
+            Some("Read-only preview — connection mode cannot be changed here.")
+        } else if self.is_any_break_ui_active(cx) {
+            Some("BreakUI preview active — connection mode changes are paused.")
+        } else if door.paranoid.enabled {
+            Some("Paranoid Mode is currently on and locks this switch.")
+        } else if sess.offline_session_enforced {
+            Some("Offline Session is active — turn it off in Settings to change modes.")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn dismiss_onboarding_modal(
         &mut self,
         dismiss_tour: bool,
@@ -321,11 +332,73 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.onboarding.modal_open = false;
+        self.onboarding.selected_profile = None;
+        self.onboarding.mode_error = None;
+        self.onboarding.backdrop_press_started = false;
         if dismiss_tour {
             self.onboarding.tour_open = false;
         }
         self.persist_onboarding_flags(Some(true), dismiss_tour.then_some(true), cx);
         window.focus(&self.window_focus, cx);
+        cx.notify();
+    }
+
+    /// Commits any staged Step 1 security profile change once on finish (since switching
+    /// profiles triggers the service's intentional hard-lock teardown to refresh session epoch),
+    /// then persists onboarding flags and optionally launches the inline Route Tour.
+    fn finish_onboarding(
+        &mut self,
+        dismiss_tour: bool,
+        start_tour_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sess = self.session.read(cx).clone();
+        if sess.locked {
+            self.onboarding.close_for_lock();
+            cx.notify();
+            return;
+        }
+        let staged = self
+            .onboarding
+            .selected_profile
+            .filter(|&p| p != sess.security_profile);
+        if let Some(prof) = staged {
+            let door = self.service.door_gateway_snapshot();
+            if let Some(reason) = self.onboarding_mode_disabled_reason(&sess, &door, cx) {
+                self.onboarding.mode_error = Some(reason.to_owned());
+                self.onboarding.step = 0;
+                cx.notify();
+                return;
+            }
+            if let Err(err) = self.set_security_profile_from_ui_checked(prof, cx) {
+                self.onboarding.mode_error = Some(err);
+                self.onboarding.step = 0;
+                cx.notify();
+                return;
+            }
+        }
+        self.onboarding.modal_open = false;
+        self.onboarding.selected_profile = None;
+        self.onboarding.mode_error = None;
+        self.onboarding.backdrop_press_started = false;
+        let locked_now = self.session.read(cx).locked;
+        if let Some(idx) = start_tour_idx {
+            let clamped = idx.min(TOUR_ROUTES.len() - 1);
+            self.onboarding.tour_index = clamped;
+            self.onboarding.tour_open = !locked_now;
+            self.return_link = None;
+            self.close_transient_popovers();
+        } else if dismiss_tour {
+            self.onboarding.tour_open = false;
+        }
+        self.persist_onboarding_flags_inner(Some(true), Some(dismiss_tour), staged.is_some(), cx);
+        if let Some(idx) = start_tour_idx {
+            let clamped = idx.min(TOUR_ROUTES.len() - 1);
+            let _ = self.navigate_destination(TOUR_ROUTES[clamped].destination(), window, cx);
+        } else {
+            window.focus(&self.window_focus, cx);
+        }
         cx.notify();
     }
 
@@ -337,7 +410,6 @@ impl WorkspaceWindow {
         self.onboarding.tour_index = clamped;
         self.return_link = None;
         self.close_transient_popovers();
-        self.persist_onboarding_flags(Some(true), Some(false), cx);
         let _ = self.navigate_destination(dest, window, cx);
         cx.notify();
     }
@@ -535,6 +607,7 @@ impl WorkspaceWindow {
             .id("onboarding-modal-card")
             .w_full()
             .max_w(px(580.))
+            .max_h_full()
             .min_w_0()
             .rounded(px(14.))
             .bg(cx.theme().background)
@@ -542,8 +615,20 @@ impl WorkspaceWindow {
             .border_color(cx.theme().border)
             .shadow_lg()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.onboarding.backdrop_press_started = false;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.onboarding.backdrop_press_started = false;
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -590,6 +675,8 @@ impl WorkspaceWindow {
             )
             .child(
                 clamped_sheet("onboarding-modal-scroll", window)
+                    .flex_1()
+                    .min_h(px(80.))
                     .px_5()
                     .py_3p5()
                     .gap_3()
@@ -669,7 +756,7 @@ impl WorkspaceWindow {
                                     .ghost()
                                     .label("Start Tour")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_tour_at_index(0, window, cx);
+                                        this.finish_onboarding(false, Some(0), window, cx);
                                     })),
                             )
                             .child(
@@ -678,7 +765,7 @@ impl WorkspaceWindow {
                                     .primary()
                                     .label("Get Started")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_onboarding_modal(true, window, cx);
+                                        this.finish_onboarding(true, None, window, cx);
                                     })),
                             )
                     }),
@@ -696,12 +783,20 @@ impl WorkspaceWindow {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.onboarding.backdrop_press_started = true;
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.dismiss_onboarding_modal(true, window, cx);
+                        if std::mem::take(&mut this.onboarding.backdrop_press_started) {
+                            this.dismiss_onboarding_modal(true, window, cx);
+                        }
                     }),
                 )
                 .child(card)
@@ -715,37 +810,42 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let sess = self.session.read(cx).clone();
-        let read_only = self.service.has_external_readonly_host();
-        let in_break_ui = self.is_any_break_ui_active(cx);
-        let disabled =
-            read_only || in_break_ui || sess.offline_session_enforced || door.paranoid.enabled;
-        let disabled_note = if read_only {
-            Some("Read-only preview — connection mode cannot be changed here.")
-        } else if in_break_ui {
-            Some("BreakUI preview active — connection mode changes are paused.")
-        } else if door.paranoid.enabled {
-            Some("Paranoid Mode is currently on and locks this switch.")
-        } else if sess.offline_session_enforced {
-            Some("Offline Session is active — turn it off in Settings to change modes.")
-        } else {
-            None
-        };
-        let tor_note = if sess.security_profile == SecurityProfile::AnonCloud {
+        let disabled_note = self.onboarding_mode_disabled_reason(&sess, door, cx);
+        let disabled = disabled_note.is_some();
+        let chosen = self
+            .onboarding
+            .selected_profile
+            .filter(|_| !disabled)
+            .unwrap_or(sess.security_profile);
+        let pending_note = (chosen != sess.security_profile && !disabled).then(|| {
+            format!(
+                concat!(
+                    "Switching to {} applies when you finish setup and locks Cloak once ",
+                    "to refresh session security."
+                ),
+                mode_title(chosen)
+            )
+        });
+        let tor_note = if chosen == SecurityProfile::AnonCloud {
             if door.cover_traffic.tor_available {
                 Some("Tor status: SOCKS5 connected.")
             } else {
-                Some("Tor status: not running — Tor-routed requests will wait until Tor starts.")
+                Some(concat!(
+                    "Tor status: not running — Tor-routed cloud requests are blocked ",
+                    "until Tor is running."
+                ))
             }
         } else {
             None
         };
+        let mode_error = self.onboarding.mode_error.clone();
 
         v_flex()
             .w_full()
             .min_w_0()
             .gap_2()
             .children(MODE_CHOICES.iter().map(|choice| {
-                let selected = sess.security_profile == choice.profile;
+                let selected = chosen == choice.profile;
                 let prof = choice.profile;
                 let border = if selected {
                     cx.theme().primary
@@ -767,12 +867,14 @@ impl WorkspaceWindow {
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(160.))
+                            .max_w_full()
                             .gap_0p5()
                             .child(
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
+                                    .flex_wrap()
                                     .child(
                                         div()
                                             .text_xs()
@@ -790,7 +892,12 @@ impl WorkspaceWindow {
                             .disabled(disabled)
                             .label(if selected { "Selected" } else { "Use" })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_security_profile_from_ui(prof, cx);
+                                if disabled {
+                                    return;
+                                }
+                                this.onboarding.selected_profile = Some(prof);
+                                this.onboarding.mode_error = None;
+                                cx.notify();
                             }));
                         b = if selected { b.primary() } else { b.ghost() };
                         b
@@ -798,6 +905,10 @@ impl WorkspaceWindow {
             }))
             .when_some(disabled_note, |el, note| el.child(quiet_value(note, cx)))
             .when_some(tor_note, |el, note| el.child(quiet_value(note, cx)))
+            .when_some(pending_note, |el, note| el.child(quiet_value(note, cx)))
+            .when_some(mode_error, |el, err| {
+                el.child(div().text_xs().text_color(cx.theme().danger).child(err))
+            })
     }
 
     fn render_onboarding_step_routes(&self, door_port: u16, cx: &mut Context<Self>) -> Div {
@@ -823,7 +934,8 @@ impl WorkspaceWindow {
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(160.))
+                            .max_w_full()
                             .gap_0p5()
                             .child(
                                 h_flex()
@@ -847,7 +959,7 @@ impl WorkspaceWindow {
                             .ghost()
                             .label(format!("Go to {}", route.name))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_tour_at_index(idx, window, cx);
+                                this.finish_onboarding(false, Some(idx), window, cx);
                             })),
                     )
             }))
@@ -905,6 +1017,21 @@ impl WorkspaceWindow {
                 "Follow return links, open Settings, or close open popovers and modals.",
             ),
         ];
+        let live_profile = self.session.read(cx).security_profile;
+        let pending_note = self
+            .onboarding
+            .selected_profile
+            .filter(|&p| p != live_profile)
+            .map(|p| {
+                format!(
+                    concat!(
+                        "Finishing applies {} (locking Cloak once to refresh session security). ",
+                        "Skip keeps {}."
+                    ),
+                    mode_title(p),
+                    mode_title(live_profile)
+                )
+            });
         v_flex()
             .w_full()
             .min_w_0()
@@ -926,7 +1053,8 @@ impl WorkspaceWindow {
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(160.))
+                            .max_w_full()
                             .gap_0p5()
                             .child(div().text_xs().font_semibold().child(title))
                             .child(quiet_value(desc, cx)),
@@ -945,5 +1073,6 @@ impl WorkspaceWindow {
                             .child(keys),
                     )
             }))
+            .when_some(pending_note, |el, note| el.child(quiet_value(note, cx)))
     }
 }

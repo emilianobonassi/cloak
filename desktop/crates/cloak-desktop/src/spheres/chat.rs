@@ -37,9 +37,9 @@ use cloak_desktop_service::{
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
     AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, LucideIcon, NoticeTone,
-    PrivacyBadgeTone, agent_details_badge, brand_logo, end_truncate, format_bytes,
-    format_thousands, format_usd_micros, lucide_icon, middle_truncate, notice_banner, privacy_pill,
-    zk_api_circle_mark,
+    PrivacyBadgeTone, agent_details_badge, agent_details_tooltip_text, brand_logo, end_truncate,
+    format_bytes, format_thousands, format_usd_micros, lucide_icon, middle_truncate, notice_banner,
+    privacy_pill, zk_api_circle_mark,
 };
 use gpui_kit::base::{SelectableText, StyledExt as _};
 use gpui_kit::component::{
@@ -726,6 +726,7 @@ fn render_top_workspace_bar(
     let show_agent_tooltips =
         WorkspaceWindow::settings_show_agent_tooltips_for(&win_id, &db_path, cx);
     let door_port = door_snap.bound_port.unwrap_or(door_snap.configured_port);
+    let models_endpoint = format!("http://127.0.0.1:{door_port}/v1/models");
     let popout_hotkey =
         crate::spheres::settings::shortcut_display_for(&win_id, &db_path, "pop_out_chat", cx);
     let effective_route = thread
@@ -814,6 +815,13 @@ fn render_top_workspace_bar(
                         .xsmall()
                         .ghost()
                         .accessibility_label(picker_label.clone())
+                        .when(show_agent_tooltips, |b| {
+                            b.tooltip(agent_details_tooltip_text(
+                                &CHAT_MODEL_PICKER_AGENT_SPEC,
+                                Some("cloak mcp-bridge"),
+                                Some(&models_endpoint),
+                            ))
+                        })
                         .on_click(move |_, _, cx| {
                             let opening = !ui_c.read(cx).picker_open;
                             if opening {
@@ -837,7 +845,7 @@ fn render_top_workspace_bar(
                         "agent-badge-chat-model-picker",
                         &CHAT_MODEL_PICKER_AGENT_SPEC,
                         Some("cloak mcp-bridge"),
-                        Some(&format!("http://127.0.0.1:{door_port}/v1/models")),
+                        Some(&models_endpoint),
                         show_agent_tooltips,
                         cx,
                     ),
@@ -982,7 +990,8 @@ fn render_top_workspace_bar(
                 })
                 .child({
                     let par = parent.clone();
-                    let in_break = break_mode != BreakUiMode::Normal;
+                    let in_break = break_mode != BreakUiMode::Normal
+                        || WorkspaceWindow::is_settings_break_ui_active_readonly(&win_id, cx);
                     let is_locked = sess.locked;
                     let mut btn = Button::new("chat-paranoid-toggle")
                         .xsmall()

@@ -474,7 +474,7 @@ pub fn agent_details_tooltip_view(
     .build(window, cx)
 }
 
-/// Renders a compact opt-in hover/copy Agent Details badge when `enabled` is true.
+/// Renders a compact opt-in hover/copy Agent Details button when `enabled` is true.
 /// Returns `None` when disabled so zero extra elements are mounted.
 pub fn agent_details_badge(
     id: impl Into<ElementId>,
@@ -483,39 +483,24 @@ pub fn agent_details_badge(
     endpoint: Option<&str>,
     enabled: bool,
     cx: &App,
-) -> Option<Stateful<Div>> {
+) -> Option<Button> {
     if !enabled {
         return None;
     }
-    let tip_spec = spec.clone();
-    let tip_cli = cli.map(str::to_owned);
-    let tip_endpoint = endpoint.map(str::to_owned);
     let copy_md = agent_details_tooltip_text(spec, cli, endpoint);
+    let tip_text = format!("{copy_md}\nClick to copy for agent");
+    let a11y_label = format!("Agent Details: {} — click to copy", spec.element_id);
     Some(
-        h_flex()
-            .id(id)
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
+        Button::new(id)
+            .xsmall()
+            .outline()
+            .h_auto()
             .px(px(5.))
             .py(px(2.))
-            .gap_0p5()
             .rounded(px(6.))
-            .cursor_pointer()
-            .bg(cx.theme().secondary)
-            .border_1()
             .border_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
-            .text_color(cx.theme().foreground)
-            .tooltip(move |window, cx| {
-                agent_details_tooltip_view(
-                    &tip_spec,
-                    tip_cli.as_deref(),
-                    tip_endpoint.as_deref(),
-                    true,
-                    window,
-                    cx,
-                )
-            })
+            .accessibility_label(a11y_label)
+            .tooltip(tip_text)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));

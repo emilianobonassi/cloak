@@ -243,10 +243,16 @@ impl WorkspaceWindow {
     pub(crate) fn bind_settings_window_eviction(
         window_id: &str,
         db_path: &std::path::Path,
+        parent: WeakEntity<WorkspaceWindow>,
         window: &mut Window,
         cx: &mut App,
     ) {
         SettingsGlobal::bind_window_close_eviction(window_id, db_path, window, cx);
+        SettingsGlobal::attach_parent_if_missing(window_id, parent, cx);
+    }
+
+    pub(crate) fn is_settings_break_ui_active_readonly(window_id: &str, cx: &App) -> bool {
+        SettingsGlobal::is_break_ui_active_for(window_id, cx)
     }
 
     pub(crate) fn settings_show_agent_tooltips_for(
@@ -268,13 +274,13 @@ impl WorkspaceWindow {
         window_id: &str,
         db_path: &std::path::Path,
         cx: &mut App,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, bool, bool) {
         let (st, prefs) = SettingsGlobal::ensure(window_id, db_path, cx);
-        (
-            prefs.onboarding_completed,
-            prefs.tour_dismissed,
-            st.break_ui_mode != BreakUiMode::Normal,
-        )
+        let completed = prefs.onboarding_completed;
+        let dismissed = prefs.tour_dismissed;
+        let break_ui = st.break_ui_mode != BreakUiMode::Normal;
+        let load_err = SettingsGlobal::has_load_error(db_path, cx);
+        (completed, dismissed, break_ui, load_err)
     }
 
     pub(crate) fn persist_onboarding_flags(
@@ -283,13 +289,24 @@ impl WorkspaceWindow {
         tour_dismissed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        self.persist_onboarding_flags_inner(completed, tour_dismissed, false, cx);
+    }
+
+    pub(crate) fn persist_onboarding_flags_inner(
+        &self,
+        completed: Option<bool>,
+        tour_dismissed: Option<bool>,
+        allow_post_profile_lock: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let db_path = self.service.db_path();
         if self.service.has_external_readonly_host()
             || self.is_any_break_ui_active(cx)
-            || self.session.read(cx).locked
+            || (!allow_post_profile_lock && self.session.read(cx).locked)
+            || SettingsGlobal::has_load_error(&db_path, cx)
         {
             return;
         }
-        let db_path = self.service.db_path();
         let _ = SettingsGlobal::mutate_both_checked(&self.window_id, &db_path, cx, |_, prefs| {
             let mut dirty = false;
             if let Some(done) = completed
@@ -1247,7 +1264,12 @@ impl WorkspaceWindow {
                         sess.locked,
                         |this, window, cx| this.replay_onboarding_and_tour(window, cx),
                         cx,
-                    ),
+                    )
+                    .tooltip(if sess.locked {
+                        "Unlock Cloak to replay onboarding"
+                    } else {
+                        "Reopen the Welcome to Cloak guide and Route Tour"
+                    }),
                     cx,
                 )],
                 cx,

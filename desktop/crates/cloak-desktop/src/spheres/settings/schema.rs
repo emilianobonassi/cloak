@@ -1799,6 +1799,38 @@ impl SettingsGlobal {
         )
     }
 
+    pub fn has_load_error(db_path: &Path, cx: &App) -> bool {
+        let pkey = Self::prefs_key(db_path);
+        cx.try_global::<Self>()
+            .is_some_and(|g| g.load_error_by_path.contains_key(&pkey))
+    }
+
+    pub fn is_break_ui_active_for(window_id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .is_some_and(|st| st.break_ui_mode != BreakUiMode::Normal)
+    }
+
+    pub fn attach_parent_if_missing(
+        window_id: &str,
+        parent: WeakEntity<WorkspaceWindow>,
+        cx: &mut App,
+    ) {
+        if cx
+            .try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .is_some_and(|st| st.parent.is_none())
+        {
+            cx.update_global::<Self, _>(|g, _| {
+                if let Some(st) = g.windows.get_mut(window_id)
+                    && st.parent.is_none()
+                {
+                    st.parent = Some(parent);
+                }
+            });
+        }
+    }
+
     /// Binds `cx.on_window_closed` eviction for `window_id` even before Settings renders.
     pub fn bind_window_close_eviction(
         window_id: &str,
