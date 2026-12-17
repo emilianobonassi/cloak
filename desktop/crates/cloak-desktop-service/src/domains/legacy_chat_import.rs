@@ -1484,6 +1484,7 @@ fn convert_swift_conversation(
                     citations: Vec::new(),
                     streaming: false,
                     created_at: last_ts.clone(),
+                    completion_status: None,
                 });
                 next_id += 1;
             }
@@ -1497,6 +1498,7 @@ fn convert_swift_conversation(
                 citations: Vec::new(),
                 streaming: false,
                 created_at: turn_ts.clone(),
+                completion_status: None,
             });
             next_id += 1;
             last_ts = turn_ts.clone();
@@ -2164,6 +2166,7 @@ fn convert_winlinux_chat(
             citations,
             streaming: false,
             created_at: msg_ts,
+            completion_status: None,
         });
         next_msg_id = next_msg_id.saturating_add(1);
     }

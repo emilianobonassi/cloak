@@ -78,6 +78,7 @@ pub(crate) fn synth_huge_message(index: usize) -> WorkspaceMessage {
             (index / 60) % 60,
             index % 60
         ),
+        completion_status: None,
     }
 }
 
@@ -170,6 +171,7 @@ pub(crate) fn build_worst_case_data(
                 citations: vec!["index.md:1".into()],
                 streaming: false,
                 created_at: "09:00:01".into(),
+                completion_status: None,
             }]);
             base.staged_patch = None;
             base.run_state = AgentRunState::Ready;
@@ -220,6 +222,7 @@ pub(crate) fn build_worst_case_data(
                     citations: Vec::new(),
                     streaming: false,
                     created_at: "23:59:59".into(),
+                    completion_status: None,
                 },
                 WorkspaceMessage {
                     id: 2,
@@ -238,6 +241,7 @@ pub(crate) fn build_worst_case_data(
                     ],
                     streaming: false,
                     created_at: "23:59:59".into(),
+                    completion_status: None,
                 },
             ]);
             let mut patch = build_huge_multifile_patch();

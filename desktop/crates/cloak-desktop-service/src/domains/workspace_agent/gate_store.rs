@@ -448,7 +448,13 @@ impl HostGateStore {
                     return Err(GateStoreError::Storage(msg));
                 }
             }
-            self.remove_sealed_sidecar(session_id, "draft")?;
+            if let Err(err) = self.remove_sealed_sidecar(session_id, "draft") {
+                let msg = err.to_string();
+                if let Some(b) = self.sessions.get_mut(session_id) {
+                    b.last_error = Some(msg);
+                }
+                return Err(err);
+            }
             if let Some(b) = self.sessions.get_mut(session_id) {
                 b.retention = GateSessionRetention::UnsavedRamOnly;
                 b.disk_bytes = 0;

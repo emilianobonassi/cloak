@@ -70,10 +70,10 @@ use uuid::Uuid;
 use super::catalog::{LocalPickerModel, RouteCatalogDef, curated_catalog, route_by_id};
 use super::saved_chat;
 use super::{
-    AgentRunState, GuestCheckState, ProjectGrant, StagedFileEdit, StagedFileStatus, StagedPatch,
-    TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage, build_unified_diff,
-    build_workspace_approval_binding, compute_candidate_digest, refresh_local_models_from_weak,
-    restore_unsent_draft, sha256_hex, short_now,
+    AgentRunState, GuestCheckState, MessageCompletionStatus, ProjectGrant, StagedFileEdit,
+    StagedFileStatus, StagedPatch, TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage,
+    build_unified_diff, build_workspace_approval_binding, compute_candidate_digest,
+    refresh_local_models_from_weak, restore_unsent_draft, sha256_hex, short_now,
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
@@ -2121,10 +2121,11 @@ fn confirm_run_stopped(
         }) {
             t.remove_messages_from(target.asst_msg_id);
         }
-        match outcome {
+        let msg_status = match outcome {
             Ok(detail) => {
                 t.run_state = AgentRunState::Stopped;
                 t.log_event("stop", detail);
+                MessageCompletionStatus::Stopped
             }
             Err(err) => {
                 let reason = format!(
@@ -2134,8 +2135,10 @@ fn confirm_run_stopped(
                     reason: reason.clone(),
                 };
                 t.log_event("stop_unconfirmed", reason);
+                MessageCompletionStatus::Interrupted
             }
-        }
+        };
+        t.set_message_completion_status(target.asst_msg_id, msg_status);
         t.updated_at = short_now();
         saved_chat::on_run_terminal_locked(
             &mut g,
@@ -3411,6 +3414,10 @@ fn commit_ask_result(
                     target.asst_msg_id,
                     format!("{partial}\n\n_(Stream interrupted: {reason})_"),
                     Vec::new(),
+                );
+                t.set_message_completion_status(
+                    target.asst_msg_id,
+                    MessageCompletionStatus::Interrupted,
                 );
             }
             t.run_state = AgentRunState::NeedsReview {

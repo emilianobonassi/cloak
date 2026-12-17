@@ -433,6 +433,17 @@ pub struct TurnReceipt {
     pub verification_status: String,
 }
 
+/// Per-message terminal status for incomplete assistant replies.
+///
+/// Stored on [`WorkspaceMessage::completion_status`] so individual recovered turns keep their
+/// status across subsequent turns and restarts. `None` indicates a normal/complete or user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageCompletionStatus {
+    Stopped,
+    Interrupted,
+}
+
 /// Rich message inside a workspace conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMessage {
@@ -443,6 +454,8 @@ pub struct WorkspaceMessage {
     pub citations: Vec<String>,
     pub streaming: bool,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_status: Option<MessageCompletionStatus>,
 }
 
 impl WorkspaceMessage {
@@ -462,6 +475,7 @@ impl WorkspaceMessage {
             citations,
             streaming,
             created_at: short_now(),
+            completion_status: None,
         }
     }
 }
@@ -612,6 +626,18 @@ impl ConversationThread {
         self.messages = Arc::from(v);
         self.search_content_rev = self.search_content_rev.wrapping_add(1);
         out
+    }
+
+    pub(crate) fn set_message_completion_status(
+        &mut self,
+        msg_id: u64,
+        status: MessageCompletionStatus,
+    ) {
+        if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
+            let mut v = self.messages.to_vec();
+            v[pos].completion_status = Some(status);
+            self.messages = Arc::from(v);
+        }
     }
 
     pub(crate) fn remove_messages_from(&mut self, from_id: u64) {
@@ -2347,13 +2373,13 @@ fn resolve_turn_preferences(
     }
 }
 
-fn looks_like_edit_request(prompt: &str) -> bool {
-    let p = prompt.to_ascii_lowercase();
-    [
-        "update", "edit", "fix", "change", "rewrite", "patch", "modify", "workshop",
-    ]
-    .iter()
-    .any(|kw| p.contains(kw))
+pub(crate) fn looks_like_edit_request(prompt: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "update", "edit", "fix", "change", "rewrite", "patch", "modify",
+    ];
+    prompt
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw)))
 }
 
 fn make_staged_edit(
