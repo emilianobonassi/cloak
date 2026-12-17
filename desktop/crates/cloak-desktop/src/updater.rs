@@ -14,12 +14,15 @@ use cloak_core::TorSocksResolver;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::state::constant_time_eq;
+#[cfg(windows)]
+use cloak_core::storage::set_owner_only_file_permissions;
 use cloak_core::storage::{
-    make_owner_only_dir, reject_symlink_path, set_owner_only_file_permissions,
+    create_new_owner_only_file, make_owner_only_dir, open_regular_file_no_follow,
+    reject_symlink_path,
 };
 use cloak_core::trust_bundle::{
-    PINNED_TAURI_UPDATER_PUBKEY, read_capped, sha256_file_hex, sha256_hex,
-    verify_minisign_signature, verify_minisign_signature_with_trusted_comment,
+    PINNED_TAURI_UPDATER_PUBKEY, read_capped, sha256_hex, verify_minisign_signature,
+    verify_minisign_signature_with_trusted_comment,
 };
 use cloak_platform::evaluate_signed_updater_gate;
 use cloak_ui_kit::format_bytes;
@@ -27,7 +30,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -226,6 +229,7 @@ struct UpdaterGlobal {
     op_gen: u64,
     active_cancel: Option<Arc<AtomicBool>>,
     active_abort: Option<Box<dyn FnOnce()>>,
+    install_pending: bool,
     status_notice: Option<String>,
     last_notified_version: Option<String>,
 }
@@ -242,15 +246,25 @@ impl UpdaterGlobal {
                 op_gen: 1,
                 active_cancel: None,
                 active_abort: None,
+                install_pending: false,
                 status_notice: None,
                 last_notified_version: None,
             });
         }
     }
 
+    fn set_error(&mut self, message: String) {
+        self.state = UpdaterState::Error(message.clone());
+        self.status_notice = Some(message);
+    }
+
+    fn transfer_active(&self) -> bool {
+        self.state.is_busy() || self.active_cancel.is_some() || self.active_abort.is_some()
+    }
+
     fn cancel_active_locked(&mut self, notice: Option<String>) -> bool {
-        let was_busy =
-            self.state.is_busy() || self.active_cancel.is_some() || self.active_abort.is_some();
+        let was_busy = self.transfer_active() || self.install_pending;
+        self.install_pending = false;
         self.op_gen = self.op_gen.saturating_add(1);
         if let Some(flag) = self.active_cancel.take() {
             flag.store(true, Ordering::SeqCst);
@@ -261,8 +275,8 @@ impl UpdaterGlobal {
         if self.state.is_busy() {
             self.state = UpdaterState::Idle;
         }
-        if let Some(msg) = notice {
-            self.status_notice = Some(msg);
+        if was_busy || notice.is_some() {
+            self.status_notice = notice;
         }
         was_busy
     }
@@ -311,9 +325,8 @@ pub fn cancel_active_update(reason: Option<String>, cx: &mut App) -> bool {
     cx.update_global::<UpdaterGlobal, bool>(|g, _| g.cancel_active_locked(reason))
 }
 
-/// Cancels only when a check/download/verification is actively running; never clobbers idle
-/// notices or local verified-installer re-verification on routine `refresh_all_stores` calls.
-/// When `fence_pending_install` is true (e.g. session locked), bumps `op_gen` even while idle.
+/// Privacy changes stop transfers. A lock also cancels a pending installer launch.
+/// Routine store refreshes leave idle notices and local installer checks alone.
 pub fn cancel_active_update_if_busy(
     reason: String,
     fence_pending_install: bool,
@@ -323,8 +336,7 @@ pub fn cancel_active_update_if_busy(
         return false;
     }
     cx.update_global::<UpdaterGlobal, bool>(|g, _| {
-        let busy = g.state.is_busy() || g.active_cancel.is_some() || g.active_abort.is_some();
-        if busy {
+        if g.transfer_active() || (fence_pending_install && g.install_pending) {
             g.cancel_active_locked(Some(reason))
         } else {
             if fence_pending_install {
@@ -357,7 +369,9 @@ impl WorkspaceWindow {
         if self.is_any_break_ui_active(cx) {
             return Some("Signed updates are blocked while BreakUI preview is active.".into());
         }
-        let sess = self.session.read(cx);
+        let Ok(sess) = self.service.snapshot() else {
+            return Some("Updates are paused until Cloak can check your privacy settings.".into());
+        };
         if sess.locked {
             return Some("Unlock Regents Cloak before checking or installing updates.".into());
         }
@@ -378,23 +392,32 @@ impl WorkspaceWindow {
         if !cx.has_global::<UpdaterGlobal>() {
             return;
         }
-        let sess = self.session.read(cx).clone();
-        let gate = evaluate_signed_updater_gate(
-            profile_wire(sess.security_profile),
-            sess.offline_session_enforced,
-            false,
-        );
-        if sess.locked || !gate.check_allowed {
-            let reason = if sess.locked {
-                "Cancelled update operation because Cloak locked.".into()
-            } else {
-                gate.paused_reason
-                    .unwrap_or_else(|| "Cancelled update due to privacy profile change.".into())
-            };
-            if cancel_active_update_if_busy(reason, sess.locked, cx) {
-                self.sync_native_tray_state(cx);
-                cx.notify();
+        let (reason, fence_install) = match self.service.snapshot() {
+            Err(_) => (
+                "Update cancelled because Cloak could not check your privacy settings.".into(),
+                true,
+            ),
+            Ok(sess) if sess.locked => ("Update cancelled because Cloak locked.".into(), true),
+            Ok(sess) => {
+                let gate = evaluate_signed_updater_gate(
+                    profile_wire(sess.security_profile),
+                    sess.offline_session_enforced,
+                    false,
+                );
+                if gate.check_allowed {
+                    return;
+                }
+                (
+                    gate.paused_reason.unwrap_or_else(|| {
+                        "Update cancelled after a privacy profile change.".into()
+                    }),
+                    false,
+                )
             }
+        };
+        if cancel_active_update_if_busy(reason, fence_install, cx) {
+            self.sync_native_tray_state(cx);
+            cx.notify();
         }
     }
 
@@ -450,6 +473,7 @@ impl WorkspaceWindow {
                 let block_reason = host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
                 if let Some(reason) = block_reason {
                     cancel_active_update(Some(reason), cx);
+                    host.update(cx, |this, cx| this.sync_native_tray_state(cx));
                     cx.refresh_windows();
                     return;
                 }
@@ -479,11 +503,7 @@ impl WorkspaceWindow {
                             };
                             g.state = next_state;
                         }
-                        Err(err) => {
-                            let safe = redact_diagnostic_text(&err);
-                            g.state = UpdaterState::Error(safe.clone());
-                            g.status_notice = Some(safe);
-                        }
+                        Err(err) => g.set_error(redact_diagnostic_text(&err)),
                     }
                 });
                 host.update(cx, |this, cx| {
@@ -582,6 +602,7 @@ impl WorkspaceWindow {
                         host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
                     if let Some(reason) = block_reason {
                         cancel_active_update(Some(reason), cx);
+                        host.update(cx, |this, cx| this.sync_native_tray_state(cx));
                         cx.refresh_windows();
                         done = true;
                         finished = true;
@@ -634,11 +655,7 @@ impl WorkspaceWindow {
                                             sha256,
                                         };
                                     }
-                                    Err(err) => {
-                                        let safe = redact_diagnostic_text(&err);
-                                        g.state = UpdaterState::Error(safe.clone());
-                                        g.status_notice = Some(safe);
-                                    }
+                                    Err(err) => g.set_error(redact_diagnostic_text(&err)),
                                 }
                             });
                             host.update(cx, |this, cx| this.sync_native_tray_state(cx));
@@ -675,19 +692,21 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    pub(crate) fn install_verified_update(&mut self, cx: &mut Context<Self>) {
-        UpdaterGlobal::ensure(cx);
-        if cfg!(test)
+    fn installer_blocked(&self, cx: &mut App) -> bool {
+        cfg!(test)
             || self.service.is_fixture_mode()
             || is_headless_cli_probe()
             || self.is_any_break_ui_active(cx)
-            || self.session.read(cx).locked
-        {
-            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                g.status_notice = Some(
-                    "Installer launch is blocked while locked, previewing, or probing.".into(),
-                );
-            });
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+    }
+
+    pub(crate) fn install_verified_update(&mut self, cx: &mut Context<Self>) {
+        const BLOCKED: &str =
+            "Cloak needs an unlocked session outside preview or probe mode to open the installer.";
+        UpdaterGlobal::ensure(cx);
+        if self.installer_blocked(cx) {
+            cancel_active_update(Some(BLOCKED.into()), cx);
+            self.sync_native_tray_state(cx);
             cx.notify();
             return;
         }
@@ -703,16 +722,19 @@ impl WorkspaceWindow {
         let updates_dir = self.service.data_dir().join("updates");
         if !path.starts_with(&updates_dir) || reject_symlink_path(&path).is_err() {
             cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                g.state = UpdaterState::Error(
+                g.cancel_active_locked(None);
+                g.set_error(
                     "Refused to open staged update outside the verified updates folder.".into(),
                 );
             });
+            self.sync_native_tray_state(cx);
             cx.notify();
             return;
         }
         let identity = current_bundle_identity(cx);
         let op_gen = cx.update_global::<UpdaterGlobal, u64>(|g, _| {
             g.op_gen = g.op_gen.saturating_add(1);
+            g.install_pending = true;
             g.status_notice = Some("Re-verifying staged update digest before opening…".into());
             g.op_gen
         });
@@ -721,23 +743,7 @@ impl WorkspaceWindow {
             let check = cx
                 .background_executor()
                 .spawn(async move {
-                    reject_symlink_path(&path).map_err(|_| {
-                        "Refused to open staged update symlink — deleted nothing.".to_owned()
-                    })?;
-                    let meta = fs::symlink_metadata(&path).map_err(|_| {
-                        "Staged update file is missing; download again.".to_owned()
-                    })?;
-                    if !meta.is_file() || meta.len() > MAX_UPDATE_ARCHIVE_BYTES {
-                        return Err(
-                            "Refused to open non-regular or oversized staged update file."
-                                .to_owned(),
-                        );
-                    }
-                    let actual = sha256_file_hex(&path)
-                        .map(|h| h.to_ascii_lowercase())
-                        .map_err(|_| {
-                            "Staged update file could not be read; download again.".to_owned()
-                        })?;
+                    let actual = sha256_hex(&read_update_archive(&path, "staged update archive")?);
                     if !constant_time_eq(actual.as_bytes(), expected_sha.as_bytes()) {
                         let _ = fs::remove_file(&path);
                         return Err(
@@ -748,44 +754,81 @@ impl WorkspaceWindow {
                     Ok((path, identity, release))
                 })
                 .await;
-            let _ = weak.update(cx, |this, cx| {
-                let cur = cx
-                    .try_global::<UpdaterGlobal>()
-                    .map(|g| g.op_gen)
-                    .unwrap_or(0);
-                if cur != op_gen
-                    || this.session.read(cx).locked
-                    || this.is_any_break_ui_active(cx)
-                {
+            cx.update(|cx| {
+                if cx.try_global::<UpdaterGlobal>().is_none_or(|g| g.op_gen != op_gen) {
                     return;
                 }
-                match check {
-                    Err(err) => {
-                        cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                            g.state = UpdaterState::Error(err.clone());
-                            g.status_notice = Some(err);
-                        });
-                    }
-                    Ok((path, identity, release)) => {
-                        let msg = if identity.is_dev {
-                            format!(
+                let Some(host) = weak.upgrade() else {
+                    cancel_active_update(None, cx);
+                    cx.refresh_windows();
+                    return;
+                };
+                if host.update(cx, |this, cx| this.installer_blocked(cx)) {
+                    cancel_active_update(Some(BLOCKED.into()), cx);
+                } else {
+                    let g = cx.global_mut::<UpdaterGlobal>();
+                    g.install_pending = false;
+                    match check {
+                        Err(err) => g.set_error(err),
+                        Ok((path, identity, _)) if identity.is_dev => {
+                            g.status_notice = Some(format!(
                                 "Dev build ({}): open verified release manually at {} (production Cloak is untouched).",
                                 identity.display_name,
                                 path.display()
-                            )
-                        } else {
-                            launch_verified_installer(&path, &release)
-                        };
-                        cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                            g.status_notice = Some(msg);
-                        });
+                            ));
+                        }
+                        Ok((path, _, release)) => {
+                            g.status_notice = Some(launch_verified_installer(&path, &release));
+                        }
                     }
                 }
-                cx.notify();
+                host.update(cx, |this, cx| this.sync_native_tray_state(cx));
+                cx.refresh_windows();
             });
         })
         .detach();
     }
+}
+
+fn read_update_archive(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let (file, meta) = open_regular_file_no_follow(path, label)
+        .map_err(|e| format!("Could not open {label}: {e}"))?
+        .ok_or_else(|| format!("Missing {label}. Download the update again."))?;
+    if meta.len() > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err("Update archive exceeds the size limit.".into());
+    }
+    read_capped(file, MAX_UPDATE_ARCHIVE_BYTES)
+        .map_err(|e| format!("Could not read {label}: {e}"))?
+        .ok_or_else(|| "Update archive exceeds the size limit.".into())
+}
+
+#[cfg(windows)]
+fn windows_msiexec() -> std::io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buf = [0u16; 32768];
+    // SAFETY: buf is writable for the given number of UTF-16 code units.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        return Err(io::Error::other(
+            "The Windows system directory path is too long.",
+        ));
+    }
+    let sys_dir = PathBuf::from(OsString::from_wide(&buf[..len]));
+    reject_symlink_path(&sys_dir)?;
+    let msiexec = sys_dir.join("msiexec.exe");
+    reject_symlink_path(&msiexec)?;
+    Ok(msiexec)
 }
 
 fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
@@ -829,31 +872,15 @@ fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         let spawned = match ext.as_deref() {
-            Some("msi") => {
-                let sys_root = std::env::var_os("SystemRoot")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| {
-                        p.is_absolute()
-                            && matches!(
-                                p.components().next(),
-                                Some(std::path::Component::Prefix(pref))
-                                    if matches!(
-                                        pref.kind(),
-                                        std::path::Prefix::Disk(_)
-                                            | std::path::Prefix::VerbatimDisk(_)
-                                    )
-                            )
-                    })
-                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-                Command::new(sys_root.join("System32").join("msiexec.exe"))
+            Some("msi") => windows_msiexec().and_then(|msiexec| {
+                Command::new(msiexec)
                     .arg("/i")
                     .arg(path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-            }
+            }),
             Some("exe") => Command::new(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1113,18 +1140,12 @@ async fn download_and_verify_release(
         return Err("Update archive exceeds pinned size cap.".into());
     }
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&part_path)
+    let mut file = create_new_owner_only_file(&part_path)
         .map_err(|e| format!("Could not create temp update file: {e}"))?;
-    let _ = set_owner_only_file_permissions(&part_path);
     let mut guard = TempFileGuard::new(part_path.clone());
+    #[cfg(windows)]
+    set_owner_only_file_permissions(&part_path)
+        .map_err(|e| format!("Could not restrict access to the update file: {e}"))?;
 
     let mut written = 0u64;
     let mut last_reported = 0u64;
@@ -1187,23 +1208,7 @@ async fn download_and_verify_release(
                 if cancel_v.load(Ordering::SeqCst) {
                     return Err("Update verification cancelled.".into());
                 }
-                reject_symlink_path(&part_c)
-                    .map_err(|e| format!("Refused symlink during verification: {e}"))?;
-                let meta = fs::symlink_metadata(&part_c)
-                    .map_err(|e| format!("Could not stat downloaded archive: {e}"))?;
-                if !meta.is_file() {
-                    return Err("Refused non-regular file during verification.".into());
-                }
-                let f = File::open(&part_c)
-                    .map_err(|e| format!("Could not reopen downloaded archive: {e}"))?;
-                if !f.metadata().is_ok_and(|m| m.is_file()) {
-                    return Err("Refused non-regular file during verification.".into());
-                }
-                let Some(bytes) = read_capped(f, MAX_UPDATE_ARCHIVE_BYTES)
-                    .map_err(|e| format!("Could not read downloaded archive: {e}"))?
-                else {
-                    return Err("Downloaded archive exceeded safety cap — discarded.".into());
-                };
+                let bytes = read_update_archive(&part_c, "downloaded update archive")?;
                 if cancel_v.load(Ordering::SeqCst) {
                     return Err("Update verification cancelled.".into());
                 }
@@ -1250,30 +1255,9 @@ async fn download_and_verify_release(
     fs::rename(&part_path, &final_path)
         .map_err(|e| format!("Could not finalize verified update file: {e}"))?;
     guard.disarm();
+    #[cfg(windows)]
     let _ = set_owner_only_file_permissions(&final_path);
     Ok((final_path, actual_sha))
-}
-
-/// Verifies a release archive signature using `cloak_core::trust_bundle::verify_minisign_signature`.
-pub fn verify_release_signature(
-    kind: SignatureKind,
-    signature_b64: &str,
-    data: &[u8],
-) -> Result<(), String> {
-    if signature_b64.trim().is_empty() {
-        return Err("Release entry is missing a cryptographic signature.".into());
-    }
-    match kind {
-        SignatureKind::TauriMinisign => verify_minisign_signature_with_trusted_comment(
-            PINNED_TAURI_UPDATER_PUBKEY,
-            signature_b64,
-            data,
-        )
-        .map(drop),
-        SignatureKind::SparkleEd25519 => {
-            verify_sparkle_ed25519_with_key(PINNED_MACOS_SPARKLE_PUBKEY, signature_b64, data)
-        }
-    }
 }
 
 fn verify_release_signature_for_release(
@@ -1737,43 +1721,49 @@ fn strip_xml_block(xml: &str, tag: &str) -> String {
     let close = format!("</{tag}>");
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(idx) = rest.find(&open) {
+    while let Some(idx) = find_tag_start(rest, &open) {
         out.push_str(&rest[..idx]);
-        if let Some(end) = rest[idx..].find(&close) {
-            rest = &rest[idx + end + close.len()..];
-        } else {
+        let Some(opening) = opening_tag(&rest[idx..]) else {
             return out;
+        };
+        rest = &rest[idx + opening.len()..];
+        if !opening.ends_with("/>") {
+            let Some((_, after)) = rest.split_once(&close) else {
+                return out;
+            };
+            rest = after;
         }
     }
     out.push_str(rest);
     out
 }
 
-fn find_opening_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let needle = format!("<{tag}");
-    let mut rest = xml;
-    while let Some(idx) = rest.find(&needle) {
-        let after = &rest[idx + needle.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
-        {
-            let mut quote: Option<u8> = None;
-            for (pos, b) in after.bytes().enumerate() {
-                match quote {
-                    Some(q) if b == q => quote = None,
-                    Some(_) => {}
-                    None if b == b'"' || b == b'\'' => quote = Some(b),
-                    None if b == b'>' => return Some(&rest[idx..idx + needle.len() + pos + 1]),
-                    None => {}
-                }
-            }
-            return None;
+fn find_tag_start(xml: &str, needle: &str) -> Option<usize> {
+    xml.match_indices(needle).find_map(|(idx, _)| {
+        xml.as_bytes()
+            .get(idx + needle.len())
+            .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+            .then_some(idx)
+    })
+}
+
+fn opening_tag(xml: &str) -> Option<&str> {
+    let mut quote = None;
+    for (pos, b) in xml.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(&xml[..=pos]),
+            None => {}
         }
-        rest = after;
     }
     None
+}
+
+fn find_opening_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let idx = find_tag_start(xml, &format!("<{tag}"))?;
+    opening_tag(&xml[idx..])
 }
 
 fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
