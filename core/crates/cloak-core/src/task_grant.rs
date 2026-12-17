@@ -217,12 +217,58 @@ impl ShieldedGrantLedger {
     }
     pub fn scopes(&self) -> &[ShieldedAuthorityScope] { &self.data.scopes }
     pub fn reservations(&self) -> &[ShieldedReservation] { &self.data.reservations }
+    fn read_only_store(path: &std::path::Path) -> (ShieldedGrantStoreData, bool) {
+        match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw).map(|d| (d, false)).unwrap_or_else(|_| (Default::default(), true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Default::default(), false),
+            Err(_) => (Default::default(), true),
+        }
+    }
+    /// Side-effect-free summary for agent capability/action-graph discovery (never mutates disk state).
+    pub fn read_only_counts(path: &std::path::Path) -> (usize, usize, bool) {
+        let (d, corrupt) = Self::read_only_store(path);
+        let now = Utc::now();
+        let active = d
+            .scopes
+            .iter()
+            .filter(|s| {
+                s.revoked_at.is_none()
+                    && s.expires_at.is_none_or(|e| now < e)
+                    && s.remaining_budget_atomic > 0
+            })
+            .count();
+        let pending = d.reservations.iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).count();
+        (active, pending, corrupt)
+    }
+    /// Side-effect-free pending owner-approval rows for Personal Agent Home Proposals Inbox.
+    pub fn read_only_pending_proposals(path: &std::path::Path) -> Vec<ShieldedReservation> {
+        Self::read_only_store(path)
+            .0
+            .reservations
+            .into_iter()
+            .filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval)
+            .collect()
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn propose_or_reserve(&mut self, grant_id: Uuid, caller_label: &str, req: &ShieldedSpendRequest, plan_sha256: String, guard_input: Option<&crate::privacy_guardrails::GuardrailInput>, allow_high_risk_ack: bool, now: DateTime<Utc>) -> Result<ShieldedReservationReceipt, GrantDecision> {
         let deny = |c: &str, r: &str| GrantDecision::Denied { code: c.into(), reason: r.into() };
         if self.corrupt { return Err(deny("ledger_corrupt", "Shielded grant ledger is quarantined after corruption; recover before new spends.")); }
         if req.merchant_id.trim().is_empty() || req.merchant_id.len() > 128 || caller_label.len() > 128 || req.asset_symbol.trim().is_empty() || req.asset_symbol.len() > 24 { return Err(deny("invalid_request_bounds", "Merchant, caller, or asset field exceeds safe bounds.")); }
-        if !(16..=128).contains(&plan_sha256.trim().len()) { return Err(deny("invalid_plan_digest", "Canonical planSha256 digest (16-128 chars) is required.")); }
+        let trimmed_digest = plan_sha256.trim();
+        let hex_body = trimmed_digest
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed_digest.strip_prefix("0x"))
+            .unwrap_or(trimmed_digest);
+        if trimmed_digest != plan_sha256
+            || !(16..=128).contains(&trimmed_digest.len())
+            || hex_body.len() < 16
+            || !hex_body.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(deny(
+                "invalid_plan_digest",
+                "Canonical planSha256 hex digest (16-128 ASCII hex chars, optional 0x/sha256: prefix) is required.",
+            ));
+        }
         let idx = self.data.scopes.iter().position(|s| s.grant_id == grant_id).ok_or_else(|| deny("grant_not_found", "No shielded authority scope registered."))?;
         let propose_only = !req.host_owner_approved && self.data.scopes[idx].requires_host_owner_approval;
         if propose_only && self.data.reservations.iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).count() >= MAX_PENDING_PROPOSALS {
@@ -350,5 +396,96 @@ mod tests {
         assert!(matches!(scope.evaluate_spend(&witness_req, now), GrantDecision::Denied { code, .. } if code == "note_secret_egress_forbidden"));
         let mut unapproved = valid.clone(); unapproved.host_owner_approved = false;
         assert!(matches!(scope.evaluate_spend(&unapproved, now), GrantDecision::Denied { code, .. } if code == "owner_approval_required"));
+    }
+
+    #[test]
+    fn shielded_grant_read_only_helpers_report_counts_and_proposals_without_mutating_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shielded-grants.json");
+        assert_eq!(ShieldedGrantLedger::read_only_counts(&path), (0, 0, false));
+        let grant_id = Uuid::new_v4();
+        let scope = ShieldedAuthorityScope {
+            grant_id, rail_id: "privacy-pools-v2".into(), asset_symbol: "USDC".into(),
+            max_single_spend_atomic: 50_000_000, remaining_budget_atomic: 100_000_000,
+            allowed_merchants: vec!["venice".into()], requires_host_owner_approval: true,
+            receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly, expires_at: None, revoked_at: None,
+        };
+        let req = ShieldedSpendRequest {
+            merchant_id: "venice".into(), asset_symbol: "USDC".into(), amount_atomic: 10_000_000,
+            host_owner_approved: false, requests_note_secret_or_witness: false,
+            requested_receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+        };
+        ShieldedGrantLedger::with_locked(path.clone(), |l| {
+            l.upsert_scope(scope).unwrap();
+            l.propose_or_reserve(grant_id, "codex", &req, "a".repeat(64), None, false, Utc::now()).unwrap();
+        }).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(ShieldedGrantLedger::read_only_counts(&path), (1, 1, false));
+        assert_eq!(ShieldedGrantLedger::read_only_pending_proposals(&path).len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before, "read-only queries must never mutate ledger file");
+    }
+
+    #[test]
+    fn propose_or_reserve_rejects_non_hex_plan_digest_and_inbox_handles_utf8_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallet");
+        fs::create_dir_all(&wallet_dir).unwrap();
+        let path = wallet_dir.join("shielded-grants.json");
+        let grant_id = Uuid::new_v4();
+        let scope = ShieldedAuthorityScope {
+            grant_id,
+            rail_id: "privacy-pools-v2".into(),
+            asset_symbol: "USDC".into(),
+            max_single_spend_atomic: 50_000_000,
+            remaining_budget_atomic: 100_000_000,
+            allowed_merchants: vec!["venice".into()],
+            requires_host_owner_approval: true,
+            receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let req = ShieldedSpendRequest {
+            merchant_id: "venice".into(),
+            asset_symbol: "USDC".into(),
+            amount_atomic: 10_000_000,
+            host_owner_approved: false,
+            requests_note_secret_or_witness: false,
+            requested_receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+        };
+        let now = Utc::now();
+        let mut ledger = ShieldedGrantLedger::open(path.clone());
+        ledger.upsert_scope(scope).unwrap();
+        for bad in [
+            "aaaaaaaaaaaébbbb".to_string(),
+            "not-a-hex-digest!".to_string(),
+            "sha256:0123456789".to_string(),
+            format!("0x{}", "a".repeat(14)),
+            format!(" {} ", "a".repeat(16)),
+            "a".repeat(15),
+            "a".repeat(129),
+        ] {
+            assert!(matches!(
+                ledger.propose_or_reserve(grant_id, "codex", &req, bad, None, false, now),
+                Err(GrantDecision::Denied { code, .. }) if code == "invalid_plan_digest"
+            ));
+        }
+        let bare = "a".repeat(64);
+        for good in [
+            bare.clone(),
+            format!("0x{}", "b".repeat(64)),
+            format!("sha256:{}", "c".repeat(64)),
+        ] {
+            ledger.propose_or_reserve(grant_id, "codex", &req, good, None, false, now).unwrap();
+        }
+        // Simulate a legacy persisted UTF-8 plan_sha256 whose 12th byte splits a multi-byte char.
+        let raw = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, raw.replacen(&bare, "aaaaaaaaaaaébbbb", 1)).unwrap();
+        let snap = crate::app_platform::collect_pending_proposals(
+            dir.path(),
+            crate::SecurityProfile::PrivateCloud,
+            false,
+            1,
+        );
+        assert!(snap.items.iter().any(|i| i.exact_effect.contains("(plan aaaaaaaaaaaé…)")));
     }
 }

@@ -84,6 +84,9 @@ pub struct PrivacyPoolsLiveState {
     #[serde(default)] pub keystore_registered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub viewing_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub pool_stats: Option<PoolStatsSnapshot>,
+    #[serde(default)] pub trees_loaded_in_memory: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub max_spendable_note_by_asset: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub next_action: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -285,6 +288,7 @@ pub fn unsupported_chain_state(chain_id: u64, chain_name: &str) -> PrivacyPoolsL
         relayer_processor_verified: false, per_tx_tor_isolated: has_https_proxy(), routes: Vec::new(),
         notes: Vec::new(), in_flight_ops: Vec::new(), spendable_by_asset: BTreeMap::new(),
         pending_by_asset: BTreeMap::new(), asp_leaf_count: 0, keystore_registered: false, viewing_public_key: None, pool_stats: None,
+        trees_loaded_in_memory: false, max_spendable_note_by_asset: BTreeMap::new(), next_action: Some("switch_network".to_owned()),
     }
 }
 
@@ -404,6 +408,7 @@ impl PrivacyPoolsLiveSession {
             "Install the Privacy Pools v2 runtime pack in Cloak Private Funds to enable local proving and sync.".to_owned()
         };
         let mut spendable_raw: BTreeMap<String, (u128, u8)> = BTreeMap::new();
+        let mut max_note_raw: BTreeMap<String, (u128, u8)> = BTreeMap::new();
         let mut pending_raw: BTreeMap<String, (u128, u8)> = BTreeMap::new();
         let mut notes = Vec::with_capacity(self.state.notes.len());
         for n in &self.state.notes {
@@ -412,6 +417,8 @@ impl PrivacyPoolsLiveSession {
                 PrivacyPoolsNoteStatus::AspApprovedSpendable => {
                     let e = spendable_raw.entry(n.asset_symbol.clone()).or_insert((0, dec));
                     e.0 = e.0.saturating_add(n.amount_raw);
+                    let m = max_note_raw.entry(n.asset_symbol.clone()).or_insert((0, dec));
+                    if n.amount_raw > m.0 { *m = (n.amount_raw, dec); }
                 }
                 PrivacyPoolsNoteStatus::AspScreeningPending => {
                     let e = pending_raw.entry(n.asset_symbol.clone()).or_insert((0, dec));
@@ -433,13 +440,35 @@ impl PrivacyPoolsLiveSession {
                 created_at_unix: crate::phase2_views::clamp_unix_timestamp(n.created_at_unix),
             });
         }
-        let in_flight_ops = self.state.recovery_rows.values()
-            .filter(|r| matches!(r.status.as_str(), "in_flight" | "outcome_unknown" | "deposit_asp_screening_pending"))
+        let in_flight_ops: Vec<PrivacyPoolsRecoveryRowView> = self.state.recovery_rows.values()
+            .filter(|r| matches!(r.status.as_str(), "in_flight" | "outcome_unknown"))
             .map(|r| PrivacyPoolsRecoveryRowView {
                 op_id: r.op_id.clone(), kind: r.kind.clone(), status: r.status.clone(),
                 tx_hash: r.tx_hash.clone(), created_at_unix: crate::phase2_views::clamp_unix_timestamp(r.created_at_unix),
             })
             .collect();
+        let per_tx_tor_isolated = has_https_proxy();
+        let trees_loaded_in_memory = !self.cached_state_leaves.is_empty()
+            && !self.cached_keystore_leaves.is_empty()
+            && !self.cached_asp_leaves.is_empty();
+        let next_action = Some(match (
+            worker_available,
+            per_tx_tor_isolated,
+            missing.is_empty(),
+            self.state.verifier_codehash_verified && !self.state.last_verified_asp_root.is_empty() && trees_loaded_in_memory,
+            in_flight_ops.is_empty(),
+            spendable_raw.is_empty(),
+            pending_raw.is_empty(),
+        ) {
+            (false, ..) => "install_runtime",
+            (_, false, ..) => "connect_tor",
+            (_, _, false, ..) => "prewarm_circuits",
+            (_, _, _, false, ..) => "sync_asp",
+            (_, _, _, _, false, ..) => "reconcile_in_flight",
+            (_, _, _, _, _, true, false) => "wait_asp_or_ragequit",
+            (_, _, _, _, _, true, true) => "deposit_funds",
+            _ => "ready",
+        }.to_owned());
         PrivacyPoolsLiveState {
             supported_on_chain: true, chain_id: self.manifest.chain_id, chain_name: self.manifest.name.to_owned(),
             worker_available, worker_hint, artifacts_ready: missing.is_empty(), cached_circuits: cached,
@@ -447,12 +476,15 @@ impl PrivacyPoolsLiveSession {
             last_verified_asp_root: self.state.last_verified_asp_root.clone(),
             verifier_codehash_verified: self.state.verifier_codehash_verified,
             relayer_processor_verified: self.state.relayer_processor_verified,
-            per_tx_tor_isolated: has_https_proxy(), routes: self.manifest.asset_routes.clone(), notes, in_flight_ops,
+            per_tx_tor_isolated, routes: self.manifest.asset_routes.clone(), notes, in_flight_ops,
             spendable_by_asset: spendable_raw.into_iter().map(|(k, (v, d))| (k, format_units_decimal(v, d))).collect(),
             pending_by_asset: pending_raw.into_iter().map(|(k, (v, d))| (k, format_units_decimal(v, d))).collect(),
             asp_leaf_count: self.state.last_asp_leaf_count, keystore_registered: self.state.keystore_registered,
             viewing_public_key: (!self.state.viewing_public_key.is_empty()).then(|| self.state.viewing_public_key.clone()),
             pool_stats: self.cached_pool_stats.clone(),
+            trees_loaded_in_memory,
+            max_spendable_note_by_asset: max_note_raw.into_iter().map(|(k, (v, d))| (k, format_units_decimal(v, d))).collect(),
+            next_action,
         }
     }
 
@@ -498,7 +530,6 @@ impl PrivacyPoolsLiveSession {
             let _ = self.vault_store.save(&self.state);
             return Err(Failure::rejected("Relayer /v1/details contracts do not match the frozen manifest.", "pp relayer mismatch"));
         }
-        self.state.relayer_processor_verified = true;
 
         let fin = self.call_worker("broker_rpc_finalized_block", json!({ "rpcUrl": self.rpc_url, "opId": op_id })).await?;
         let latest_block = self.latest_block_number(&op_id).await?;
@@ -506,16 +537,18 @@ impl PrivacyPoolsLiveSession {
 
         let owner_checksum = signer.address().to_checksum(None);
         let ks = self.query_keystore_registration(&op_id, &owner_checksum).await?;
-        self.state.keystore_registered = ["authPolicyRegistered", "authPolicyMatchesLocal", "viewingKeyRegistered", "viewingKeyMatchesLocal"]
+        let ks_registered = ["authPolicyRegistered", "authPolicyMatchesLocal", "viewingKeyRegistered", "viewingKeyMatchesLocal"]
             .iter()
             .all(|k| ks_bool(&ks, k));
-        self.update_viewing_key(&ks);
 
         let asp = self.call_worker(
             "sync_bulk_asp",
             sync_bulk_asp_params(&self.asp_base_url, &self.rpc_url, &self.manifest, self.state.pending_asp_labels(), true, &op_id),
         ).await?;
         let on_chain_root = extract_verified_asp_root(&asp)?;
+        self.state.relayer_processor_verified = true;
+        self.state.keystore_registered = ks_registered;
+        self.update_viewing_key(&ks);
         if let Some(lh_map) = asp["trackedLabelHashes"].as_object() {
             for note in &self.state.notes {
                 if let Some(lh) = lh_map.get(&note.label).and_then(Value::as_str) {
@@ -537,7 +570,7 @@ impl PrivacyPoolsLiveSession {
             "aspBaseUrl": self.asp_base_url, "rpcUrl": self.rpc_url, "chainId": self.manifest.chain_id,
             "entrypoint": self.manifest.entrypoint, "poolVault": self.manifest.pool_vault,
             "ownerAddress": owner_checksum, "fromBlock": scan_from, "snapshotBlock": snapshot_block,
-            "toBlock": latest_block, "knownCommitments": known_comms, "opId": op_id,
+            "toBlock": synced_block, "knownCommitments": known_comms, "opId": op_id,
         })).await {
             for item in scan["discoveredNotes"].as_array().into_iter().flatten() {
                 if let (Some(c), Some(nf), Some(lbl), Some(sec), Some(tok), Some(val)) = (
@@ -573,6 +606,8 @@ impl PrivacyPoolsLiveSession {
         for note in &mut self.state.notes {
             if note.status == PrivacyPoolsNoteStatus::AspScreeningPending && approved.contains(&note.label) {
                 note.status = transition_note_status(note.status, PrivacyPoolsNoteStatus::AspApprovedSpendable)?;
+            }
+            if note.status != PrivacyPoolsNoteStatus::AspScreeningPending {
                 for row in self.state.recovery_rows.values_mut() {
                     if row.status == "deposit_asp_screening_pending" && row.output_commitments.contains(&note.commitment) {
                         row.status = "confirmed_on_chain".to_owned();
@@ -967,7 +1002,8 @@ impl PrivacyPoolsLiveSession {
         let owner_checksum = owner_addr.to_checksum(None);
 
         report(Progress::Step { step: Step::Proving });
-        let (tx_hash, status) = match prep.plan.kind {
+        let exec_res: Result<(String, String), Failure> = async {
+            let pair = match prep.plan.kind {
             PrivacyPoolsOpKind::Deposit => {
                 let files = self.require_exec_circuit(tier, "deposit")?;
                 self.execute_deposit_core(&exec_op_id, &prep, &files, &owner_checksum, signer, true, report).await?
@@ -1155,9 +1191,11 @@ impl PrivacyPoolsLiveSession {
                 self.vault_store.save(&self.state)?;
                 (hash, self.reply_status_for_row(&row_key, &prep.plan.kind).to_owned())
             }
-        };
-
+            };
+            Ok(pair)
+        }.await;
         self.evict_worker();
+        let (tx_hash, status) = exec_res?;
         Ok(PrivacyPoolsExecutedReply {
             op_id: exec_op_id.clone(),
             tx_hash,
@@ -1310,11 +1348,16 @@ impl PrivacyPoolsLiveSession {
             (PrivacyPoolsOpKind::Deposit, Some("deposit_asp_screening_pending")) => "asp_screening_pending",
             (PrivacyPoolsOpKind::Deposit, Some("confirmed_on_chain")) => "confirmed_on_chain",
             (PrivacyPoolsOpKind::Deposit, Some("deposit_reverted")) => "deposit_reverted",
+            (PrivacyPoolsOpKind::Deposit, Some("deposit_dropped")) => "deposit_dropped",
             (PrivacyPoolsOpKind::RagequitPublicExit, Some("confirmed_on_chain")) => "ragequit_confirmed",
             (PrivacyPoolsOpKind::RagequitPublicExit, Some("reverted_on_chain")) => "ragequit_reverted",
+            (PrivacyPoolsOpKind::RagequitPublicExit, Some("dropped_on_chain")) => "dropped_on_chain",
             (PrivacyPoolsOpKind::RagequitPublicExit, _) => "ragequit_in_flight",
             (_, Some("confirmed_on_chain")) => "confirmed_on_chain",
             (_, Some("reverted_on_chain")) => "reverted_on_chain",
+            (_, Some("dropped_on_chain")) => "dropped_on_chain",
+            (_, Some("expired_not_spent")) => "expired_not_spent",
+            (_, Some("outcome_unknown")) => "outcome_unknown",
             _ => "in_flight_submitted",
         }
     }
@@ -1375,7 +1418,7 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn confirm_spent_row(&mut self, row_key: &str, row: &PrivacyPoolsRecoveryRow) -> Result<(), Failure> {
-        self.apply_spend_reconcile_outcome(row_key, row, true, false)?;
+        self.apply_spend_reconcile_outcome(row_key, row, true, false, false)?;
         // Fetch real on-chain commitment timestamp for every confirmed change note.
         for comm in &row.output_commitments {
             let ts_op = format!("reconcile-ts-{}", random_hex_tag());
@@ -1405,52 +1448,87 @@ impl PrivacyPoolsLiveSession {
             }
 
             // Nullifier is NOT spent yet. Determine whether tx reverted, dropped/expired, or is still live!
-            let revert_or_drop_status: Option<&'static str> = if let Some(txh) = row.tx_hash.as_deref() {
-                let rec_op = format!("reconcile-tx-{}", random_hex_tag());
-                match self.broker_tx_receipt(&rec_op, txh).await? {
-                    Some(r) if is_receipt_success(&r) => continue,
-                    Some(_) => Some("reverted_on_chain"),
-                    None => {
-                        if is_rq {
-                            let nonce_consumed = self.is_row_nonce_consumed(&rec_op, &row).await;
-                            let vanished_after_grace = self.is_tx_vanished_after_grace(&rec_op, &row, txh).await;
-                            if nonce_consumed || vanished_after_grace {
-                                // TOCTOU guard: our own tx may have mined between the receipt check and nonce check!
-                                // Re-verify spentNullifiers AND receipt AFTER observing confirmed_nonce > tx_nonce.
-                                let recheck_nf = self.check_nullifiers_spent_worker(&format!("reconcile-recheck-{}", random_hex_tag()), &row.input_nullifiers).await?;
-                                if recheck_nf["anySpent"] == Value::Bool(true) {
+            let revert_or_drop_status: Option<(&'static str, bool)> =
+                if let Some(txh) = row.tx_hash.as_deref() {
+                    let rec_op = format!("reconcile-tx-{}", random_hex_tag());
+                    match self.broker_tx_receipt(&rec_op, txh).await? {
+                        Some(r) if is_receipt_success(&r) => {
+                            if is_rq || !is_relayer_row_expired(&row) {
+                                continue;
+                            }
+                            match self.verify_succeeded_receipt_state(&row, &r).await? {
+                                ReceiptExpiryCheck::KeepInFlight => continue,
+                                ReceiptExpiryCheck::ConfirmedSpent => {
                                     self.confirm_spent_row(&row_key, &row).await?;
                                     continue;
                                 }
-                                match self.broker_tx_receipt(&format!("reconcile-recheck-{}", random_hex_tag()), txh).await? {
-                                    Some(r) if is_receipt_success(&r) => continue,
-                                    Some(_) => Some("reverted_on_chain"),
-                                    None => Some("dropped_on_chain"),
+                                ReceiptExpiryCheck::ExpiredUnspent => {
+                                    let recheck_op = format!("reconcile-recheck-{}", random_hex_tag());
+                                    let recheck_nf = self
+                                        .check_nullifiers_spent_worker(&recheck_op, &row.input_nullifiers)
+                                        .await?;
+                                    if recheck_nf["anySpent"] == Value::Bool(true) {
+                                        self.confirm_spent_row(&row_key, &row).await?;
+                                        continue;
+                                    }
+                                    // Preserve note_secrets on expired_not_spent as defense in depth.
+                                    Some(("expired_not_spent", false))
                                 }
+                            }
+                        }
+                        Some(_) => Some(("reverted_on_chain", true)),
+                        None => {
+                            if is_rq {
+                                let nonce_consumed = self.is_row_nonce_consumed(&rec_op, &row).await;
+                                let vanished_after_grace =
+                                    self.is_tx_vanished_after_grace(&rec_op, &row, txh).await;
+                                if nonce_consumed || vanished_after_grace {
+                                    // TOCTOU guard: our tx may have mined between receipt and nonce checks.
+                                    // Re-verify spentNullifiers AND receipt after observing nonce/vanish.
+                                    let nf_op = format!("reconcile-recheck-{}", random_hex_tag());
+                                    let recheck_nf = self
+                                        .check_nullifiers_spent_worker(&nf_op, &row.input_nullifiers)
+                                        .await?;
+                                    if recheck_nf["anySpent"] == Value::Bool(true) {
+                                        self.confirm_spent_row(&row_key, &row).await?;
+                                        continue;
+                                    }
+                                    let rc_op = format!("reconcile-recheck-{}", random_hex_tag());
+                                    match self.broker_tx_receipt(&rc_op, txh).await? {
+                                        Some(r) if is_receipt_success(&r) => continue,
+                                        Some(_) => Some(("reverted_on_chain", true)),
+                                        None => Some(("dropped_on_chain", nonce_consumed)),
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            } else if is_relayer_row_expired(&row)
+                                && matches!(self.broker_tx_by_hash(&rec_op, txh).await, Ok(None))
+                            {
+                                Some(("expired_not_spent", false))
                             } else {
                                 continue;
                             }
-                        } else if is_relayer_row_expired(&row)
-                            && self.broker_tx_by_hash(&rec_op, txh).await.ok().flatten().is_none()
-                        {
-                            Some("expired_not_spent")
-                        } else {
-                            continue;
                         }
                     }
-                }
-            } else {
-                // Ambiguous relayer timeout (`tx_hash == None`): NEVER release input note or drop
-                // pending change note until the relayer's signed fee commitment has expired + grace!
-                if !is_relayer_row_expired(&row) {
-                    self.apply_spend_reconcile_outcome(&row_key, &row, false, false)?;
-                    continue;
-                }
-                Some("expired_not_spent")
-            };
+                } else {
+                    // Ambiguous relayer timeout (`tx_hash == None`): NEVER release input note or drop
+                    // pending change note until the relayer's signed fee commitment has expired + grace!
+                    if !is_relayer_row_expired(&row) {
+                        self.apply_spend_reconcile_outcome(&row_key, &row, false, false, false)?;
+                        continue;
+                    }
+                    Some(("expired_not_spent", false))
+                };
 
-            if let Some(final_status) = revert_or_drop_status {
-                self.apply_spend_reconcile_outcome(&row_key, &row, false, true)?;
+            if let Some((final_status, remove_secrets)) = revert_or_drop_status {
+                self.apply_spend_reconcile_outcome(
+                    &row_key,
+                    &row,
+                    false,
+                    true,
+                    remove_secrets,
+                )?;
                 self.set_row_status(&row_key, final_status, false);
             }
         }
@@ -1466,9 +1544,50 @@ impl PrivacyPoolsLiveSession {
         }
     }
 
-    async fn is_tx_vanished_after_grace(&mut self, rec_op: &str, row: &PrivacyPoolsRecoveryRow, txh: &str) -> bool {
+    async fn verify_succeeded_receipt_state(
+        &mut self,
+        row: &PrivacyPoolsRecoveryRow,
+        receipt: &Value,
+    ) -> Result<ReceiptExpiryCheck, Failure> {
+        let Some(rcpt_block) = parse_hex_u64_strict(receipt["blockNumber"].as_str()) else {
+            return Ok(ReceiptExpiryCheck::KeepInFlight);
+        };
+        let recheck_op = format!("reconcile-recheck-{}", random_hex_tag());
+        let latest_blk = self
+            .broker_rpc(&recheck_op, "eth_getBlockByNumber", json!(["latest", false]))
+            .await?;
+        let Some(latest_block) = parse_hex_u64_strict(latest_blk["number"].as_str()) else {
+            return Ok(ReceiptExpiryCheck::KeepInFlight);
+        };
+        if latest_block < rcpt_block {
+            return Ok(ReceiptExpiryCheck::KeepInFlight);
+        }
+        let block_tag = format!("0x{latest_block:x}");
+        if self
+            .are_any_nullifiers_spent_at_block(&recheck_op, &row.input_nullifiers, &block_tag)
+            .await?
+        {
+            return Ok(ReceiptExpiryCheck::ConfirmedSpent);
+        }
+        let Some(latest_ts) = parse_hex_u64_strict(latest_blk["timestamp"].as_str())
+            .and_then(|t| i64::try_from(t).ok())
+        else {
+            return Ok(ReceiptExpiryCheck::KeepInFlight);
+        };
+        if !is_relayer_row_expired_at(row, latest_ts) {
+            return Ok(ReceiptExpiryCheck::KeepInFlight);
+        }
+        Ok(ReceiptExpiryCheck::ExpiredUnspent)
+    }
+
+    async fn is_tx_vanished_after_grace(
+        &mut self,
+        rec_op: &str,
+        row: &PrivacyPoolsRecoveryRow,
+        txh: &str,
+    ) -> bool {
         unix_now().saturating_sub(row.created_at_unix) >= DROPPED_TX_GRACE_SECS
-            && self.broker_tx_by_hash(rec_op, txh).await.ok().flatten().is_none()
+            && matches!(self.broker_tx_by_hash(rec_op, txh).await, Ok(None))
     }
 
     fn apply_spend_reconcile_outcome(
@@ -1477,6 +1596,7 @@ impl PrivacyPoolsLiveSession {
         row: &PrivacyPoolsRecoveryRow,
         spent: bool,
         receipt_reverted: bool,
+        remove_secrets: bool,
     ) -> Result<(), Failure> {
         let is_rq = row.kind == PrivacyPoolsOpKind::RagequitPublicExit;
         let default_restore_status = if is_rq {
@@ -1500,20 +1620,29 @@ impl PrivacyPoolsLiveSession {
                 }
             }
             if !row.output_commitments.is_empty() {
-                self.cleanup_reverted_in_flight_outputs(&row.output_commitments);
+                self.cleanup_in_flight_outputs(&row.output_commitments, remove_secrets);
             }
-            self.set_row_status(row_key, "reverted_on_chain", true);
+            self.set_row_status(row_key, "reverted_on_chain", remove_secrets);
             return Ok(());
         }
 
         let target_in_status = if is_rq { PrivacyPoolsNoteStatus::RagequitExited } else { PrivacyPoolsNoteStatus::Spent };
+        let mut cleared_deposit_commitments = Vec::new();
         for n in &mut self.state.notes {
             if row.input_nullifiers.contains(&n.nullifier) && n.status != target_in_status {
                 n.status = transition_note_status(n.status, target_in_status)?;
+                cleared_deposit_commitments.push(n.commitment.clone());
             }
             if row.output_commitments.contains(&n.commitment) && n.status != PrivacyPoolsNoteStatus::AspApprovedSpendable {
                 n.status = transition_note_status(n.status, PrivacyPoolsNoteStatus::AspApprovedSpendable)?;
                 if n.deposit_tx_hash.is_none() { n.deposit_tx_hash = row.tx_hash.clone(); }
+            }
+        }
+        for comm in &cleared_deposit_commitments {
+            for r in self.state.recovery_rows.values_mut() {
+                if r.status == "deposit_asp_screening_pending" && r.output_commitments.contains(comm) {
+                    r.status = "confirmed_on_chain".to_owned();
+                }
             }
         }
         if let Some(mut change_note) = row.pending_output_note.clone() {
@@ -1528,6 +1657,10 @@ impl PrivacyPoolsLiveSession {
     }
 
     async fn broadcast_and_reconcile_signed(&mut self, exec_op_id: &str, row_key: &str, expected_hash: &str, raw_tx_hex: &str, report: &Report) -> Result<String, Failure> {
+        // Leave the persisted preflight row `in_flight` and preserve `note_secrets` on any
+        // broadcast error: a raw RPC error string cannot prove non-inclusion under the
+        // hostile-RPC threat model below. Reconcile clears it only after verified nonce
+        // consumption or grace-window + TOCTOU re-checks.
         let hash = self.broadcast_raw_tx(exec_op_id, raw_tx_hex).await?;
         if !hash.eq_ignore_ascii_case(expected_hash) {
             // Fail closed: NEVER overwrite `expected_hash` with an RPC-supplied hash (a hostile RPC
@@ -1767,6 +1900,7 @@ impl PrivacyPoolsLiveSession {
         }
         self.state.keystore_registered = true;
         self.update_viewing_key(&ks);
+        let _ = self.vault_store.save(&self.state);
         Ok(KeystoreCheckOutcome { keystore_leaf, sent_tx })
     }
 
@@ -1780,6 +1914,42 @@ impl PrivacyPoolsLiveSession {
     async fn check_nullifiers_spent_worker(&mut self, op_id: &str, nullifiers: &[String]) -> Result<Value, Failure> {
         let params = nullifiers_spent_params(&self.rpc_url, self.manifest.pool_vault, nullifiers, op_id);
         self.call_worker("check_nullifiers_spent", params).await
+    }
+
+    async fn are_any_nullifiers_spent_at_block(
+        &mut self,
+        op_id: &str,
+        nullifiers: &[String],
+        block_tag: &str,
+    ) -> Result<bool, Failure> {
+        let selector = &keccak256(b"spentNullifiers(uint256)")[..4];
+        for nf in nullifiers {
+            let nf_u256 = parse_u256_dec_or_hex(nf)
+                .ok_or_else(|| Failure::network("pp spent_nullifier parse"))?;
+            let mut calldata = Vec::with_capacity(36);
+            calldata.extend_from_slice(selector);
+            calldata.extend_from_slice(&nf_u256.to_be_bytes::<32>());
+            let call_obj = json!({
+                "to": self.manifest.pool_vault,
+                "data": format!("0x{}", hex::encode(calldata)),
+            });
+            let res = self
+                .broker_rpc(op_id, "eth_call", json!([call_obj, block_tag]))
+                .await?;
+            let hex_str = res
+                .as_str()
+                .and_then(|s| s.trim().strip_prefix("0x"))
+                .ok_or_else(|| Failure::network("pp spent_nullifier decode"))?;
+            let bytes = hex::decode(hex_str)
+                .map_err(|_| Failure::network("pp spent_nullifier decode"))?;
+            if bytes.len() != 32 {
+                return Err(Failure::network("pp spent_nullifier len"));
+            }
+            if U256::from_be_slice(&bytes) > U256::ZERO {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn quote_yield_deposit_raw(&mut self, op_id: &str, share_token: &str, router: &str, budget_raw: u128) -> Result<(u128, u128), Failure> {
@@ -2047,9 +2217,22 @@ fn note_tx_hash(note: &PrivacyPoolsNoteRecord) -> String {
     note.deposit_tx_hash.clone().unwrap_or_else(|| format!("0x{}", "11".repeat(32)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptExpiryCheck {
+    KeepInFlight,
+    ConfirmedSpent,
+    ExpiredUnspent,
+}
+
+fn is_relayer_row_expired_at(row: &PrivacyPoolsRecoveryRow, now_unix: i64) -> bool {
+    let exp_at = row
+        .fee_commitment_expires_at_unix
+        .unwrap_or(row.created_at_unix.saturating_add(DEFAULT_QUOTE_TTL_SECS));
+    now_unix > exp_at.saturating_add(RELAY_EXPIRY_GRACE_SECS)
+}
+
 fn is_relayer_row_expired(row: &PrivacyPoolsRecoveryRow) -> bool {
-    let exp_at = row.fee_commitment_expires_at_unix.unwrap_or(row.created_at_unix.saturating_add(DEFAULT_QUOTE_TTL_SECS));
-    unix_now() > exp_at.saturating_add(RELAY_EXPIRY_GRACE_SECS)
+    is_relayer_row_expired_at(row, unix_now())
 }
 
 fn sign_pp_secret_derivation(signer: &PrivateKeySigner) -> Result<(String, String, String), Failure> {
@@ -2119,7 +2302,7 @@ fn parse_bn254_label_hex(raw: &str) -> Result<String, Failure> {
 
 fn random_hex_tag() -> String { let mut b = [0u8; 6]; let _ = SysRng.try_fill_bytes(&mut b); hex::encode(b) }
 fn short_prefix(s: &str) -> String { if s.len() > 14 { format!("{}…{}", &s[..6], &s[s.len() - 6..]) } else { s.to_owned() } }
-fn has_https_proxy() -> bool { std::env::var("HTTPS_PROXY").is_ok_and(|v| !v.trim().is_empty()) }
+fn has_https_proxy() -> bool { crate::http::has_active_proxy() }
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -2264,11 +2447,11 @@ mod tests {
         let row = mk_row("exec-ambig-1", PrivacyPoolsOpKind::RelayedWithdraw, &relay, "e".repeat(64), "root1", vec![input_note.nullifier.clone()], vec![change_note.commitment.clone()], None, unix_now(), BTreeMap::from([(input_note.nullifier.clone(), AspApprovedSpendable)]), Some(change_note.clone()), None);
         sess.state.recovery_rows.insert("ambig-row".into(), row.clone());
 
-        sess.apply_spend_reconcile_outcome("ambig-row", &row, false, false).unwrap();
+        sess.apply_spend_reconcile_outcome("ambig-row", &row, false, false, false).unwrap();
         assert_eq!((sess.state.recovery_rows["ambig-row"].status.as_str(), sess.state.recovery_rows["ambig-row"].pending_output_note.is_some(), sess.state.notes[0].status, sess.state.notes[1].status, sess.state.note_secrets.contains_key(&change_note.commitment), sess.live_state().in_flight_ops.len()), ("outcome_unknown", true, InFlight, InFlight, true, 1));
 
         let updated_row = sess.state.recovery_rows["ambig-row"].clone();
-        sess.apply_spend_reconcile_outcome("ambig-row", &updated_row, true, false).unwrap();
+        sess.apply_spend_reconcile_outcome("ambig-row", &updated_row, true, false, false).unwrap();
         assert_eq!((sess.state.recovery_rows["ambig-row"].status.as_str(), sess.state.notes[0].status, sess.state.notes[1].status, sess.state.note_secrets.contains_key(&change_note.commitment)), ("confirmed_on_chain", Spent, AspApprovedSpendable, true));
 
         let mut stale_clone = input_note;
@@ -2301,15 +2484,277 @@ mod tests {
         sess.state.note_label_hashes.insert("c-chg".into(), format!("0x{}", "33".repeat(32)));
         let row = mk_row("op-rev", PrivacyPoolsOpKind::RelayedWithdraw, &relay, "a".repeat(64), "r1", vec!["nf-in".into()], vec!["c-chg".into()], Some(format!("0x{}", "aa".repeat(32))), unix_now(), BTreeMap::from([("nf-in".into(), AspApprovedSpendable)]), Some(chg_note), None);
         sess.state.recovery_rows.insert("r1".into(), row.clone());
-        sess.apply_spend_reconcile_outcome("r1", &row, false, false).unwrap();
+        sess.apply_spend_reconcile_outcome("r1", &row, false, false, false).unwrap();
         assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.live_state().in_flight_ops.len()), ("outcome_unknown", 1));
-        sess.apply_spend_reconcile_outcome("r1", &row, false, true).unwrap();
+        sess.apply_spend_reconcile_outcome("r1", &row, false, true, true).unwrap();
         assert_eq!((sess.state.recovery_rows["r1"].status.as_str(), sess.state.notes.len(), sess.state.notes[0].status), ("reverted_on_chain", 1, AspApprovedSpendable));
         assert!(sess.live_state().in_flight_ops.is_empty() && !sess.state.note_secrets.contains_key("c-chg") && !sess.state.note_label_hashes.contains_key("c-chg"));
         sess.state.notes.push(mk_note("c-dep", "nf-dep", "8", "USDC", PP_USDC, 1_239_999, InFlight, Some(format!("0x{}", "bb".repeat(32))), unix_now()));
         sess.state.note_secrets.insert("c-dep".into(), format!("0x{}", "44".repeat(32)));
         sess.cleanup_reverted_in_flight_outputs(&["c-dep".into()]);
         assert!(!sess.state.notes.iter().any(|n| n.commitment == "c-dep") && !sess.state.note_secrets.contains_key("c-dep"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_state_exposes_ram_trees_max_note_next_action_and_excludes_asp_pending_from_in_flight() {
+        use PrivacyPoolsNoteStatus::*;
+        let (dir, mut sess) = open_test_sess("cloak-pp-readiness", 0x55);
+        sess.state.verifier_codehash_verified = true;
+        sess.state.last_verified_asp_root = "0x1234".into();
+        sess.state.notes.push(mk_note("c1", "nf1", "11", "USDC", PP_USDC, 25_000_000_000_000_000_000, AspApprovedSpendable, None, unix_now()));
+        sess.state.notes.push(mk_note("c2", "nf2", "12", "USDC", PP_USDC, 75_000_000_000_000_000_000, AspApprovedSpendable, None, unix_now()));
+        sess.state.notes.push(mk_note("c3", "nf3", "13", "ETH", "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE", 50_000_000_000_000_000, AspScreeningPending, None, unix_now()));
+        let dep_row = mk_row("dep-1", PrivacyPoolsOpKind::Deposit, sess.manifest.entrypoint, "d".repeat(64), "0x1234", vec![], vec!["c3".into()], Some(format!("0x{}", "cc".repeat(32))), unix_now(), BTreeMap::new(), None, None);
+        sess.state.recovery_rows.insert("dep-row".into(), PrivacyPoolsRecoveryRow { status: "deposit_asp_screening_pending".into(), ..dep_row });
+
+        let st_cold = sess.live_state();
+        assert!(!st_cold.trees_loaded_in_memory);
+        assert!(st_cold.in_flight_ops.is_empty(), "confirmed deposit_asp_screening_pending must not appear in in_flight_ops");
+        assert_eq!(st_cold.max_spendable_note_by_asset.get("USDC").map(String::as_str), Some("75"));
+        assert_eq!(st_cold.spendable_by_asset.get("USDC").map(String::as_str), Some("100"));
+
+        sess.cached_asp_leaves.push("0x1".into());
+        sess.cached_state_leaves.push("0x2".into());
+        sess.cached_keystore_leaves.push("0x3".into());
+        assert!(sess.live_state().trees_loaded_in_memory);
+
+        sess.state.recovery_rows.insert("rq-1".into(), PrivacyPoolsRecoveryRow { status: "dropped_on_chain".into(), ..mk_row("rq-1", PrivacyPoolsOpKind::RagequitPublicExit, sess.manifest.pool_vault, "b".repeat(64), "0x1234", vec!["nf3".into()], vec![], None, unix_now(), BTreeMap::new(), None, None) });
+        assert_eq!(sess.reply_status_for_row("rq-1", &PrivacyPoolsOpKind::RagequitPublicExit), "dropped_on_chain");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_mock_rpc<F>(max_requests: usize, handler: F) -> String
+    where
+        F: Fn(&Value) -> Value + Send + Sync + 'static,
+    {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(max_requests) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(end) = header_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let clen: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < end + clen {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req: Value = serde_json::from_slice(&buf[end..buf.len().min(end + clen)])
+                    .unwrap_or(Value::Null);
+                let body = handler(&req).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body,
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/rpc")
+    }
+
+    #[tokio::test]
+    async fn broadcast_error_and_rpc_lookup_failure_never_delete_note_secrets() {
+        use PrivacyPoolsNoteStatus::*;
+        let rpc_url = spawn_mock_rpc(2, |req| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": { "code": -32000, "message": "insufficient funds for gas * price + value" },
+            })
+        });
+        let dir = std::env::temp_dir().join(format!("cloak-pp-bcast-err-{}", random_hex_tag()));
+        let mut sess = PrivacyPoolsLiveSession::open_if_supported(
+            8453,
+            rpc_url.clone(),
+            &dir,
+            &[0x61; 32],
+        )
+        .unwrap()
+        .unwrap();
+        sess.configure_loopback_test_harness(rpc_url.clone(), rpc_url, None, false).unwrap();
+
+        let dep_tx = format!("0x{}", "ab".repeat(32));
+        let dep_note = mk_note("c-dep", "1001", "7", "USDC", PP_USDC, 500, InFlight, Some(dep_tx.clone()), unix_now());
+        sess.state.notes.push(dep_note.clone());
+        sess.state.note_secrets.insert("c-dep".into(), format!("0x{}", "11".repeat(32)));
+        sess.state.note_label_hashes.insert("c-dep".into(), format!("0x{}", "22".repeat(32)));
+        let dep_row = mk_row(
+            "dep-1",
+            PrivacyPoolsOpKind::Deposit,
+            sess.manifest.entrypoint,
+            "a".repeat(64),
+            "r1",
+            vec![],
+            vec!["c-dep".into()],
+            Some(dep_tx.clone()),
+            unix_now(),
+            BTreeMap::new(),
+            Some(dep_note),
+            None,
+        );
+        sess.state.recovery_rows.insert("dep-key".into(), dep_row);
+
+        let rq_tx = format!("0x{}", "cd".repeat(32));
+        let rq_note = mk_note("c-rq", "1002", "8", "USDC", PP_USDC, 500, InFlight, Some(rq_tx.clone()), unix_now());
+        sess.state.notes.push(rq_note);
+        let rq_row = mk_row(
+            "rq-1",
+            PrivacyPoolsOpKind::RagequitPublicExit,
+            sess.manifest.pool_vault,
+            "b".repeat(64),
+            "r1",
+            vec!["1002".into()],
+            vec![],
+            Some(rq_tx.clone()),
+            unix_now(),
+            BTreeMap::from([("1002".into(), AspScreeningPending)]),
+            None,
+            None,
+        );
+        sess.state.recovery_rows.insert("rq-key".into(), rq_row.clone());
+
+        let noop: Report = Arc::new(|_| {});
+        assert!(sess.broadcast_and_reconcile_signed("dep-1", "dep-key", &dep_tx, "0x02", &noop).await.is_err());
+        assert_eq!(sess.state.recovery_rows["dep-key"].status, "in_flight");
+        assert!(sess.state.recovery_rows["dep-key"].pending_output_note.is_some());
+        assert!(sess.state.notes.iter().any(|n| n.commitment == "c-dep" && n.status == InFlight));
+        assert!(sess.state.note_secrets.contains_key("c-dep"));
+        assert!(sess.state.note_label_hashes.contains_key("c-dep"));
+
+        assert!(sess.broadcast_and_reconcile_signed("rq-1", "rq-key", &rq_tx, "0x02", &noop).await.is_err());
+        assert_eq!(sess.state.recovery_rows["rq-key"].status, "in_flight");
+        assert!(sess.state.notes.iter().any(|n| n.commitment == "c-rq" && n.status == InFlight));
+
+        // RPC lookup error on unreachable endpoint must NOT count as vanished after grace.
+        let (closed_dir, mut closed_sess) = open_test_sess("cloak-pp-closed", 0x62);
+        let old_row = PrivacyPoolsRecoveryRow {
+            created_at_unix: unix_now() - DROPPED_TX_GRACE_SECS - 10,
+            ..rq_row
+        };
+        assert!(!closed_sess.is_tx_vanished_after_grace("op-err", &old_row, &rq_tx).await);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&closed_dir);
+    }
+
+    #[tokio::test]
+    async fn succeeded_receipt_expiry_requires_block_pinned_unspent_and_onchain_timestamp() {
+        use PrivacyPoolsNoteStatus::*;
+        use std::sync::Mutex;
+        struct RpcState {
+            latest_num: u64,
+            latest_ts: u64,
+            spent_val: u64,
+            last_call_tag: Option<String>,
+        }
+        let shared = Arc::new(Mutex::new(RpcState { latest_num: 99, latest_ts: 5000, spent_val: 0, last_call_tag: None }));
+        let shared_srv = Arc::clone(&shared);
+        let rpc_url = spawn_mock_rpc(7, move |req| {
+            let mut g = shared_srv.lock().unwrap();
+            let res = match req["method"].as_str().unwrap_or("") {
+                "eth_getBlockByNumber" => json!({
+                    "number": format!("0x{:x}", g.latest_num),
+                    "timestamp": format!("0x{:x}", g.latest_ts),
+                }),
+                "eth_call" => {
+                    g.last_call_tag = req["params"][1].as_str().map(str::to_owned);
+                    json!(format!("0x{:064x}", g.spent_val))
+                }
+                _ => Value::Null,
+            };
+            json!({ "jsonrpc": "2.0", "id": req["id"], "result": res })
+        });
+        let dir = std::env::temp_dir().join(format!("cloak-pp-rcpt-toctou-{}", random_hex_tag()));
+        let mut sess = PrivacyPoolsLiveSession::open_if_supported(8453, rpc_url.clone(), &dir, &[0x63; 32])
+            .unwrap()
+            .unwrap();
+        sess.configure_loopback_test_harness(rpc_url.clone(), rpc_url, None, false).unwrap();
+
+        let in_note = mk_note("c-in", "4242", "9", "USDC", PP_USDC, 1000, InFlight, None, 100);
+        let chg_note = mk_note("c-chg", "4343", "9", "USDC", PP_USDC, 400, InFlight, None, 100);
+        sess.state.notes.extend([in_note, chg_note.clone()]);
+        sess.state.note_secrets.insert("c-chg".into(), format!("0x{}", "33".repeat(32)));
+        sess.state.note_label_hashes.insert("c-chg".into(), format!("0x{}", "44".repeat(32)));
+        let row = mk_row(
+            "rel-1",
+            PrivacyPoolsOpKind::RelayedWithdraw,
+            sess.manifest.privacy_pool_relay,
+            "c".repeat(64),
+            "r1",
+            vec!["4242".into()],
+            vec!["c-chg".into()],
+            Some(format!("0x{}", "ee".repeat(32))),
+            100,
+            BTreeMap::from([("4242".into(), AspApprovedSpendable)]),
+            Some(chg_note),
+            Some(1000),
+        );
+        sess.state.recovery_rows.insert("rel-key".into(), row.clone());
+        let receipt = json!({ "status": "0x1", "blockNumber": "0x64" }); // block 100
+
+        // 1. Lagging node (latest 99 < receipt 100) keeps in_flight without issuing eth_call.
+        assert_eq!(sess.verify_succeeded_receipt_state(&row, &receipt).await.unwrap(), ReceiptExpiryCheck::KeepInFlight);
+        assert_eq!(shared.lock().unwrap().last_call_tag, None);
+
+        // 2. Synced node (block 100) reports nullifier spent -> ConfirmedSpent.
+        {
+            let mut g = shared.lock().unwrap();
+            g.latest_num = 100;
+            g.spent_val = 1;
+        }
+        assert_eq!(sess.verify_succeeded_receipt_state(&row, &receipt).await.unwrap(), ReceiptExpiryCheck::ConfirmedSpent);
+        assert_eq!(shared.lock().unwrap().last_call_tag.as_deref(), Some("0x64"));
+
+        // 3. Unspent at block 101, but on-chain timestamp (1060) is not past 1000 + 60 grace -> KeepInFlight.
+        {
+            let mut g = shared.lock().unwrap();
+            g.latest_num = 101;
+            g.latest_ts = 1060;
+            g.spent_val = 0;
+        }
+        assert_eq!(sess.verify_succeeded_receipt_state(&row, &receipt).await.unwrap(), ReceiptExpiryCheck::KeepInFlight);
+
+        // 4. Unspent at block 102 with on-chain timestamp (1061 > 1060) -> ExpiredUnspent (pinned to 0x66).
+        {
+            let mut g = shared.lock().unwrap();
+            g.latest_num = 102;
+            g.latest_ts = 1061;
+        }
+        assert_eq!(sess.verify_succeeded_receipt_state(&row, &receipt).await.unwrap(), ReceiptExpiryCheck::ExpiredUnspent);
+        assert_eq!(shared.lock().unwrap().last_call_tag.as_deref(), Some("0x66"));
+
+        // 5. Applying expired_not_spent with remove_secrets = false restores input and keeps change secret.
+        sess.apply_spend_reconcile_outcome("rel-key", &row, false, true, false).unwrap();
+        sess.set_row_status("rel-key", "expired_not_spent", false);
+        assert_eq!(sess.state.recovery_rows["rel-key"].status, "expired_not_spent");
+        assert!(sess.state.recovery_rows["rel-key"].pending_output_note.is_some());
+        assert_eq!(sess.state.notes.len(), 1);
+        assert_eq!(sess.state.notes[0].status, AspApprovedSpendable);
+        assert!(sess.state.note_secrets.contains_key("c-chg"));
+        assert!(sess.state.note_label_hashes.contains_key("c-chg"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

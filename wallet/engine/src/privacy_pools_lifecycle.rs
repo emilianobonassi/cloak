@@ -714,7 +714,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
                     .map_err(|err| match err.code {
                         Code::Network => Failure::new(
                             Code::Network,
-                            "Relayer is unavailable; failing closed with zero silent fallback to self-relay or public Ragequit.",
+                            "Relayer is unavailable; stopping without falling back to self-relay or public Ragequit.",
                             "pp relayer unavailable",
                         ),
                         _ => err,

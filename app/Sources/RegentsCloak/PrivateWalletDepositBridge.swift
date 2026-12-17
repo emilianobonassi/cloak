@@ -190,19 +190,64 @@ struct SendToPrivateWalletSheet: View {
                             }
                         }
                         guardRow("Tor isolation", ok: torReady, detail: torReady ? "Tor active · isolated circuits" : (!settings.tokenTor || shielded.allowDirectWithoutTor ? "Tor must be ON (clearnet blocked)" : "Cloak Tor not running")) { Button("Turn On Tor & Start") { settings.tokenTor = true; shielded.allowDirectWithoutTor = false; _ = supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!profileAllowed) }
-                        guardRow("Private Funds vault", ok: settings.anonFundsTermsAccepted && privateDest != nil, detail: privateDest.map { "Ready (\(ShieldedWalletAddress.short($0)))" } ?? (!settings.anonFundsTermsAccepted ? "Accept Private Funds Beta Terms first" : "Open & unlock Private Funds first")) { Button("Open Private Funds") { closeAndOpenPrivate(prefill: nil) }.controlSize(.small) }
+                        let vaultDetail = !settings.anonFundsTermsAccepted ? "Accept Private Funds Beta Terms first"
+                            : privateDest.map { "Ready (\(ShieldedWalletAddress.short($0)))" } ?? {
+                                switch shielded.phase {
+                                case .noWallet: "No Private Funds wallet yet — create or import one first"
+                                case .locked: "Private Funds wallet is locked — unlock with Touch ID"
+                                case .opening: "Opening Private Funds vault…"
+                                case .ready(let o) where !o.canSend: "View-only wallet cannot receive staging deposits"
+                                case .failed(let m): m
+                                default: "Open & unlock Private Funds first"
+                                }
+                            }()
+                        guardRow("Private Funds vault", ok: settings.anonFundsTermsAccepted && privateDest != nil, detail: vaultDetail) {
+                            if case .locked = shielded.phase {
+                                Button(shielded.unlocking ? "Unlocking…" : "Unlock…") { shielded.unlock() }
+                                    .buttonStyle(.cloakProminent)
+                                    .controlSize(.small)
+                                    .disabled(shielded.unlocking)
+                            } else {
+                                Button("Open Private Funds") { closeAndOpenPrivate(prefill: nil) }.controlSize(.small)
+                            }
+                        }
                     }
                 }
                 Section("Private Destination Rail") {
                     ViewThatFits(in: .horizontal) {
                         Picker("Private Rail", selection: $rail) { ForEach(PrivateDepositRailChoice.allCases) { Text($0.title).tag($0) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
                         Picker("Private Rail", selection: $rail) { ForEach(PrivateDepositRailChoice.allCases) { Text($0.shortTitle).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-                    }
+                    }.disabled(isBusyAction)
                     Text(rail.subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     if let dest = privateDest { LabeledContent("Staging 0x address (Step 1 · public)") { ShieldedWalletAddress(address: dest, sensitive: false, copyLabel: "Copy staging address") } }
                 }
                 Section("Source Wallet & Amount") {
-                    if !selectableSources.isEmpty { LabeledContent("From") { HStack(spacing: 8) { Picker("From", selection: $selectedSourceID) { ForEach(selectableSources) { w in Text(verbatim: "\(w.label) (\(w.balanceSummary))").tag(w.id) } }.pickerStyle(.menu).labelsHidden(); if fundedStore.isScanning { ProgressView().controlSize(.small) } else { Button { Task { await fundedStore.refresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).fixedSize().help("Refresh balances over Tor").accessibilityLabel("Refresh balances over Tor") } } } }
+                    if !selectableSources.isEmpty {
+                        LabeledContent("From") {
+                            HStack(spacing: 8) {
+                                Picker("From", selection: $selectedSourceID) {
+                                    ForEach(selectableSources) { w in
+                                        Text(verbatim: "\(w.label) (\(w.balanceSummary))").tag(w.id)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .disabled(isBusyAction)
+                                if fundedStore.isScanning {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button { Task { await fundedStore.refresh() } } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .fixedSize()
+                                    .disabled(isBusyAction)
+                                    .help("Refresh balances over Tor")
+                                    .accessibilityLabel("Refresh balances over Tor")
+                                }
+                            }
+                        }
+                    }
                     if activeSource?.kind == .darkbloom { darkbloomGuideRow }
                     else if let src = activeSource {
                         if let addr = src.address { LabeledContent("Source address") { ShieldedWalletAddress(address: addr, sensitive: false) } }
@@ -212,11 +257,27 @@ struct SendToPrivateWalletSheet: View {
                                 AdaptiveSegmentedPicker(title: "Asset", selection: $asset) {
                                     Text("Base USDC").tag("USDC")
                                     Text("Base ETH").tag("ETH")
-                                }
+                                }.disabled(isBusyAction)
                             }
                         }
                         else { LabeledContent("Bridge route") { Text("Base USDC → Ethereum ETH (gasless EIP-3009 over Tor)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }
-                        if needsGaslessFallback { Toggle(isOn: $useGaslessEthPPv2) { VStack(alignment: .leading, spacing: 2) { Text("Gasless Tor Permit ($0 Base ETH needed)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true); Text("\(src.label) has 0 Base ETH for L2 gas. Cross-wallet gas sponsoring is disabled to keep Work and Cloud addresses unlinkable — bridge gaslessly via EIP-3009 over Tor instead.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) } }.toggleStyle(.switch) }
+                        if needsGaslessFallback {
+                            let gaslessCopy = "\(src.label) has 0 Base ETH for L2 gas. Cross-wallet gas sponsoring is "
+                                + "disabled to keep Work and Cloud addresses unlinkable — bridge gaslessly via EIP-3009 over Tor instead."
+                            Toggle(isOn: $useGaslessEthPPv2) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Gasless Tor Permit ($0 Base ETH needed)")
+                                        .font(.callout.weight(.medium))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(gaslessCopy)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .disabled(isBusyAction)
+                        }
                         let hasSelectedBalance = (rail == .privacyPoolsV2 && asset == "ETH") ? src.hasNonZeroNativeWei : (src.stableMicroUsd > 0)
                         let amountField = TextField("Amount", text: $amountText, prompt: Text(asset == "ETH" && rail == .privacyPoolsV2 ? "0.05" : "10.00")).labelsHidden().textFieldStyle(.roundedBorder).monospacedDigit().disabled(busy)
                         let presetButtons = HStack(spacing: 6) {
@@ -505,17 +566,28 @@ struct FundedWorkCloudWalletsSection: View {
     var body: some View {
         Section {
             if store.fundedSources.isEmpty {
+                let torPaused = !offlineOrLocalOnly
+                    && (!settings.tokenTor || Launch.supervisor.phase != .running || Launch.supervisor.torSocket == nil)
                 HStack(spacing: 8) {
                     Text(offlineOrLocalOnly
                         ? pausedStatusText
-                        : (store.isScanning
-                            ? (settings.tokenTor ? "Checking Work & Cloud wallets over Tor…" : "Checking Work & Cloud wallets…")
-                            : (store.allSources.isEmpty
-                                ? "No Work or Cloud Base wallets created yet."
-                                : "No non-zero Work or Cloud balances detected right now.")))
+                        : (torPaused
+                            ? "Start Cloak Tor to check Work & Cloud balances."
+                            : (store.isScanning
+                                ? "Checking Work & Cloud wallets over Tor…"
+                                : (store.allSources.isEmpty
+                                    ? "No Work or Cloud Base wallets created yet."
+                                    : "No non-zero Work or Cloud balances detected right now."))))
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if !offlineOrLocalOnly && store.isScanning { ProgressView().controlSize(.small) }
+                    if torPaused {
+                        Button("Start Tor") {
+                            settings.tokenTor = true
+                            _ = Launch.supervisor.send(.start)
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    } else if !offlineOrLocalOnly && store.isScanning { ProgressView().controlSize(.small) }
                     else if !offlineOrLocalOnly { Button("Refresh") { Task { await store.refresh() } }.controlSize(.small) }
                 }
             } else {

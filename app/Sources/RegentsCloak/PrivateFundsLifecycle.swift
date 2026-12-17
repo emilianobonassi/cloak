@@ -57,12 +57,12 @@ enum PrivateFundsLifecycle {
             id: "evm",
             deactivate: { reason in
                 guard let wallet = ShieldedWallet.ifInitialized else { return }
-                wallet.setPaneVisible(false)
                 let locked = reason.locksWalletsHard
                     || AppSettings.standard.effectiveSecurityProfile == .localOnly
                 if locked {
                     wallet.forceTeardown(reason: reason.lockMessage)
                 }
+                wallet.setPaneVisible(false)
             },
             profileChanged: { reason in
                 guard let wallet = ShieldedWallet.ifInitialized else { return }

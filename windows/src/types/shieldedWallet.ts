@@ -113,7 +113,16 @@ export interface PrivacyPoolsLiveStateDto {
   notes?: Array<{ commitmentPrefix: string; commitment: string; label: string; assetSymbol: string; amountDecimal: string; status: "asp_screening_pending" | "asp_approved_spendable" | "in_flight" | "spent" | "ragequit_exited" | string; spendable: boolean; ragequitEligible: boolean; depositTxHash?: string | null }>;
   inFlightOps?: Array<{ opId: string; kind: PrivacyPoolsOpKind; status: string; txHash?: string | null }>;
   spendableByAsset?: Record<string, string>; pendingByAsset?: Record<string, string>;
-  aspLeafCount?: number; poolStats?: PoolStatsResponseDto | null; status?: string; reason?: string | null;
+  aspLeafCount?: number;
+  lastVerifiedAspRoot?: string;
+  keystoreRegistered?: boolean;
+  viewingPublicKey?: string | null;
+  treesLoadedInMemory?: boolean;
+  maxSpendableNoteByAsset?: Record<string, string>;
+  nextAction?: string | null;
+  poolStats?: PoolStatsResponseDto | null;
+  status?: string;
+  reason?: string | null;
 }
 export interface PrivacyPoolsPrepareRequestDto { kind: PrivacyPoolsOpKind; assetSymbol: string; amountDecimal: string; recipient?: string | null; noteCommitment?: string | null; preferYieldRoute?: boolean; }
 export interface PrivacyPoolsPreparedPlanDto { opId: string; chainId: number; kind: PrivacyPoolsOpKind; assetSymbol: string; routeLabel: string; amountDecimal: string; recipient?: string | null; feeDecimal: string; feeSymbol: string; expiresAtUnix: number; planSha256: string; privacyImpactSummary: string; torCircuitScope: string; requiresRagequitAck: boolean; }

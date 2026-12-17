@@ -3,7 +3,9 @@ import SwiftUI
 
 struct ShieldedWalletActionSheet: View {
     let wallet: ShieldedWallet; let opened: ShieldedWalletOpened; let kind: ShieldedWalletAction.Kind
-    var initialTokenSymbol: String? = nil; var initialAmount: String? = nil
+    var initialTokenSymbol: String? = nil
+    var initialAmount: String? = nil
+    var onConfigureNodes: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var tokenID: String?; @State private var amount = ""; @State private var recipient = ""
     @State private var broadcastMode: ShieldedWalletBroadcastMode = .selfEoa
@@ -96,18 +98,45 @@ struct ShieldedWalletActionSheet: View {
             Form {
                 Section {
                     if tokens.isEmpty {
-                        HStack(spacing: 8) {
-                            Text(wallet.syncs > 0 ? "Syncing wallet balances…" : "Sync first to choose a token.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            Spacer()
-                            if wallet.syncs > 0 { ProgressView().controlSize(.small) }
-                            else { Button("Sync now") { wallet.sync() }.buttonStyle(.cloakProminent).controlSize(.small).disabled(!wallet.online).fixedSize() }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                let emptyText = wallet.syncs > 0 ? "Syncing wallet balances…"
+                                    : (wallet.snapshot == nil ? "Sync first to choose a token."
+                                        : (kind == .deposit
+                                            ? "No public tokens on \(wallet.network.title) yet. Fund your staging 0x address and sync."
+                                            : "No spendable private balance on \(wallet.network.title) yet. Deposit funds first."))
+                                Text(emptyText).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                if wallet.syncs > 0 { ProgressView().controlSize(.small) }
+                                else {
+                                    Button(wallet.snapshot == nil ? "Sync now" : "Refresh") { wallet.sync() }
+                                        .buttonStyle(.cloakProminent)
+                                        .controlSize(.small)
+                                        .disabled(!wallet.online)
+                                        .fixedSize()
+                                }
+                            }
+                            if kind == .deposit, wallet.snapshot != nil, let staging = opened.publicAddress {
+                                LabeledContent("Staging 0x address") {
+                                    ShieldedWalletAddress(address: staging, sensitive: false, copyLabel: "Copy staging address")
+                                }.font(.caption)
+                            }
+                            if let p = wallet.problem, p.place == .sync { ShieldedWalletProblemText(message: p.message) }
                         }
-                    } else { Picker("Token", selection: $tokenID) { ForEach(tokens) { Text(name(of: $0, among: tokens)).tag(Optional($0.id)) } } }
+                    } else {
+                        Picker("Token", selection: $tokenID) {
+                            ForEach(tokens) { Text(name(of: $0, among: tokens)).tag(Optional($0.id)) }
+                        }.disabled(quotes > 0)
+                    }
                     LabeledContent("Amount") {
                         HStack(spacing: 8) {
-                            TextField("", text: $amount, prompt: Text("0")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder)
+                            TextField("", text: $amount, prompt: Text("0"))
+                                .labelsHidden()
+                                .monospacedDigit()
+                                .textFieldStyle(.roundedBorder)
+                                .disabled(quotes > 0)
                             Button("Max") { if let s = selected { amount = ShieldedAmount(units: s.balance, decimals: s.decimals, symbol: s.symbol).entry } }
-                                .controlSize(.small).disabled(selected == nil).fixedSize()
+                                .controlSize(.small).disabled(selected == nil || quotes > 0).fixedSize()
                                 .tip(selected == nil ? "Sync wallet first to load token balance." : "Fill your full available balance.")
                         }
                     }
@@ -145,16 +174,39 @@ struct ShieldedWalletActionSheet: View {
                     }
                 }
                 if kind != .deposit { broadcastSection(selected: selected) }
-                if let problem, problem.field == .action { Section { ShieldedWalletProblemText(message: problem.message) } }
+                if let problem, problem.field == .action {
+                    Section {
+                        ShieldedWalletProblemText(message: problem.message)
+                        if problem.message.contains("check Activity") {
+                            Button("Sync now") {
+                                wallet.sync()
+                                dismiss()
+                            }.controlSize(.small)
+                        }
+                    }
+                }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
             VStack(alignment: .leading, spacing: 10) {
                 ShieldedWalletOfflineNote(wallet: wallet).font(.callout).foregroundStyle(.secondary)
                 HStack {
                     if quotes > 0 { ProgressView().controlSize(.small) }
                     Spacer()
-                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(quotes > 0 || allocatingFresh || resolvingEns).fixedSize()
+                    Button("Cancel") {
+                        quoteSeq += 1
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(allocatingFresh || resolvingEns)
+                    .fixedSize()
                     let needsAck = selected.map { adviceReport(for: $0).requiresExplicitAck } ?? false
-                    Button("Review") { requestQuote(for: selected) }.buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!wallet.online || quotes > 0 || allocatingFresh || resolvingEns || selected == nil || (needsAck && !privacyRiskAck)).fixedSize()
+                    Button("Review") { requestQuote(for: selected) }
+                        .buttonStyle(.cloakProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(
+                            !wallet.online || wallet.isTransportOffline || quotes > 0
+                                || allocatingFresh || resolvingEns || selected == nil || (needsAck && !privacyRiskAck)
+                        )
+                        .fixedSize()
                 }
             }.padding(20)
         }
@@ -175,12 +227,33 @@ struct ShieldedWalletActionSheet: View {
                 Text("Gasless broadcaster").tag(ShieldedWalletBroadcastMode.publicBroadcaster)
                 Text("Sponsored EIP-7702").tag(ShieldedWalletBroadcastMode.relayAdapt7702)
                 Text("Self-broadcast").tag(ShieldedWalletBroadcastMode.selfEoa)
-            }
+            }.disabled(quotes > 0)
             switch broadcastMode {
             case .publicBroadcaster:
                 LabeledContent("Broadcaster") {
-                    if wallet.configuredBroadcasterURL.isEmpty { Text("Not configured").foregroundStyle(.orange) }
-                    else { Text(verbatim: wallet.configuredBroadcasterURL).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(wallet.configuredBroadcasterURL) }
+                    if wallet.configuredBroadcasterURL.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("Not configured").foregroundStyle(.orange)
+                            if let onConfigureNodes {
+                                Button("Configure…") {
+                                    dismiss()
+                                    onConfigureNodes()
+                                }.controlSize(.mini).fixedSize()
+                            }
+                        }
+                    } else {
+                        Text(verbatim: wallet.configuredBroadcasterURL)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(wallet.configuredBroadcasterURL)
+                    }
+                }
+                if wallet.network == .sepolia, selected?.symbol.uppercased() == "USDC" {
+                    let sepoliaNote = "Sepolia has no Chainlink USDC/USD feed, so USDC broadcaster fees "
+                        + "are blocked automatically. Use WETH or Self-broadcast on Sepolia."
+                    Label(sepoliaNote, systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
                 LabeledContent("Broadcaster fee (\(selected?.symbol ?? "token"))") {
                     TextField("", text: $broadcasterFee, prompt: Text("0.5")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).frame(minWidth: 100, idealWidth: 120, maxWidth: 160)
@@ -441,6 +514,6 @@ private extension ShieldedWalletAction.Kind {
     }
 }
 
-private extension ShieldedWalletSendStep {
+extension ShieldedWalletSendStep {
     var words: String { switch self { case .proving: "Proving…"; case .sending: "Sending…"; case .confirming: "Confirming…" } }
 }

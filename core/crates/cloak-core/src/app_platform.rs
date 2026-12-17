@@ -1940,6 +1940,27 @@ pub fn collect_pending_proposals(
         now,
     ));
 
+    let pp_blocked = offline_enforced || profile == SecurityProfile::LocalOnly;
+    let pp_stale = pp_blocked.then(|| "Private Funds execution requires Anon only (Tor) or All modes with Offline Session off.".into());
+    for prop in crate::task_grant::ShieldedGrantLedger::read_only_pending_proposals(&data_dir.join("wallet").join("shielded-grants.json")) {
+        items.push(PendingProposalItem {
+            id: prop.reservation_id.to_string(), domain_id: "private_funds".into(),
+            domain_title: "Private Funds · Privacy Pools v2".into(), sphere: "privateFunds".into(),
+            tab_id: "privacyPools".into(), target_id: Some(prop.merchant_id.clone()),
+            title: format!("Private payment proposal: {} ({})", prop.asset_symbol, prop.merchant_id),
+            exact_effect: format!(
+                "Spend {} atomic {} for {} (plan {}…)",
+                prop.amount_atomic,
+                prop.asset_symbol,
+                prop.merchant_id,
+                prop.plan_sha256.chars().take(12).collect::<String>(),
+            ),
+            proposed_by: prop.caller_label,
+            status: if pp_blocked { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
+            created_at: prop.created_at.to_rfc3339(), cost_micro_usd: None, stale_reason: pp_stale.clone(),
+        });
+    }
+
     let mut counts_by_domain: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_count = 0usize;
     let mut stale_count = 0usize;

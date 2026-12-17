@@ -50,6 +50,7 @@ public enum PrivacyPoolsStatusLabel {
         case "ragequit_reverted", "deposit_reverted", "reverted_on_chain": "Reverted on-chain"
         case "deposit_dropped", "dropped_on_chain": "Dropped (not mined)"
         case "expired_not_spent": "Quote expired (restored)"
+        case "outcome_unknown": "Status unclear — verify on-chain"
         default: raw.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
@@ -174,6 +175,9 @@ public struct PrivacyPoolsLiveState: ShieldedRPCModel, Equatable, Sendable {
     public let keystoreRegistered: Bool?
     public let viewingPublicKey: String?
     public let poolStats: PoolAnonymitySnapshot?
+    public let treesLoadedInMemory: Bool?
+    public let maxSpendableNoteByAsset: [String: String]?
+    public let nextAction: String?
 
     public init(
         supportedOnChain: Bool, chainId: UInt64, chainName: String, workerAvailable: Bool, workerHint: String,
@@ -181,7 +185,9 @@ public struct PrivacyPoolsLiveState: ShieldedRPCModel, Equatable, Sendable {
         lastVerifiedAspRoot: String, verifierCodehashVerified: Bool, relayerProcessorVerified: Bool, perTxTorIsolated: Bool,
         routes: [PrivacyPoolsAssetRoute], notes: [PrivacyPoolsNoteView], inFlightOps: [PrivacyPoolsRecoveryRowView],
         spendableByAsset: [String: String], pendingByAsset: [String: String],
-        aspLeafCount: UInt64? = nil, keystoreRegistered: Bool? = nil, viewingPublicKey: String? = nil, poolStats: PoolAnonymitySnapshot? = nil
+        aspLeafCount: UInt64? = nil, keystoreRegistered: Bool? = nil,
+        viewingPublicKey: String? = nil, poolStats: PoolAnonymitySnapshot? = nil,
+        treesLoadedInMemory: Bool? = nil, maxSpendableNoteByAsset: [String: String]? = nil, nextAction: String? = nil
     ) {
         self.supportedOnChain = supportedOnChain; self.chainId = chainId; self.chainName = chainName
         self.workerAvailable = workerAvailable; self.workerHint = workerHint; self.artifactsReady = artifactsReady
@@ -192,6 +198,9 @@ public struct PrivacyPoolsLiveState: ShieldedRPCModel, Equatable, Sendable {
         self.spendableByAsset = spendableByAsset; self.pendingByAsset = pendingByAsset
         self.aspLeafCount = aspLeafCount; self.keystoreRegistered = keystoreRegistered
         self.viewingPublicKey = viewingPublicKey; self.poolStats = poolStats
+        self.treesLoadedInMemory = treesLoadedInMemory
+        self.maxSpendableNoteByAsset = maxSpendableNoteByAsset
+        self.nextAction = nextAction
     }
 }
 
