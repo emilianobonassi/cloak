@@ -295,14 +295,18 @@ pub struct UpstreamWhirProofTelemetry {
 }
 
 #[cfg(feature = "leanpcs-whir")]
-pub fn run_upstream_whir_pcs_roundtrip(
+pub(crate) fn commit_open_verify_whir(
     spec: &SpecFingerprint,
     classification: WitnessClassification,
     num_variables: u8,
-    seed_tag: u64,
+    non_zk_reason: &str,
+    evidence_summary: String,
+    build_inputs: impl FnOnce(
+        usize,
+    ) -> Result<(Vec<primitives::field::F64>, Vec<primitives::field::F192>), InteropError>,
 ) -> Result<UpstreamWhirProofTelemetry, InteropError> {
     let compiled = HidingMode::NonZkPrototypeGf192;
-    enforce_non_zk_guard(spec, compiled, classification, "upstream leanPCS WHIR is not zero-knowledge")?;
+    enforce_non_zk_guard(spec, compiled, classification, non_zk_reason)?;
     let n = usize::from(num_variables);
     if !(pcs_claim::MIN_VARIABLES..=pcs_claim::MAX_VARIABLES).contains(&n) {
         return Err(InteropError::InvalidEnvelope(format!(
@@ -311,22 +315,22 @@ pub fn run_upstream_whir_pcs_roundtrip(
             pcs_claim::MAX_VARIABLES
         )));
     }
-    let words = synthetic_whir_words(n, seed_tag);
-    let total_words = words.len();
+    let (words, point) = build_inputs(n)?;
+    let committed_words = words.len();
+    if committed_words != (1usize << n) || point.len() != n {
+        return Err(InteropError::InvalidEnvelope(format!(
+            "WHIR input dimensions mismatch: expected 2^{n} words and {n} coords, got {committed_words} and {}",
+            point.len()
+        )));
+    }
 
     let commit_start = Instant::now();
     let committed = pcs_claim::commit(words, true);
     let commit_time_us = commit_start.elapsed().as_micros() as u64;
 
-    let point: Vec<primitives::field::F192> = (0..n)
-        .map(|j| {
-            let base = seed_tag.wrapping_add(j as u64 + 1);
-            primitives::field::F192::new(base, base.rotate_left(17), base.rotate_left(41))
-        })
-        .collect();
     let claim = committed.claim_at(point);
     let claim_bytes = claim.encode();
-    let claim_hash = claim.hash();
+    let claim_hash_hex = hex0x(claim.hash());
 
     let open_start = Instant::now();
     let proof = pcs_claim::open(
@@ -350,7 +354,6 @@ pub fn run_upstream_whir_pcs_roundtrip(
         ));
     }
 
-    let claim_hash_hex = hex0x(claim_hash);
     let hiding_attestation = HidingAttestation::new(
         compiled,
         UPSTREAM_WHIR_BACKEND_ID,
@@ -362,14 +365,12 @@ pub fn run_upstream_whir_pcs_roundtrip(
         hex0x(spec.canonical_digest()),
         claim_hash_hex.clone(),
         hiding_attestation.clone(),
-        format!(
-            "Upstream leanPCS pcs_claim::verify succeeded over synthetic 2^{num_variables} GF(2^64) words (plain WHIR, NOT zero-knowledge, NOT an application-relation proof)"
-        ),
+        evidence_summary,
     );
 
     Ok(UpstreamWhirProofTelemetry {
         num_variables,
-        committed_words: total_words,
+        committed_words,
         hiding_mode: compiled,
         is_zero_knowledge: compiled.is_zero_knowledge(),
         evidence_level: EvidenceLevel::PcsOpeningVerified,
@@ -385,6 +386,35 @@ pub fn run_upstream_whir_pcs_roundtrip(
         verified_by_upstream_whir: true,
         peak_rss_bytes: current_peak_rss_bytes(),
     })
+}
+
+#[cfg(feature = "leanpcs-whir")]
+pub fn run_upstream_whir_pcs_roundtrip(
+    spec: &SpecFingerprint,
+    classification: WitnessClassification,
+    num_variables: u8,
+    seed_tag: u64,
+) -> Result<UpstreamWhirProofTelemetry, InteropError> {
+    commit_open_verify_whir(
+        spec,
+        classification,
+        num_variables,
+        "upstream leanPCS WHIR is not zero-knowledge",
+        format!(
+            "Upstream leanPCS pcs_claim::verify succeeded over synthetic 2^{num_variables} \
+             GF(2^64) words (plain WHIR, NOT zero-knowledge, NOT an application-relation proof)"
+        ),
+        |n| {
+            let words = synthetic_whir_words(n, seed_tag);
+            let point = (0..n)
+                .map(|j| {
+                    let base = seed_tag.wrapping_add(j as u64 + 1);
+                    primitives::field::F192::new(base, base.rotate_left(17), base.rotate_left(41))
+                })
+                .collect();
+            Ok((words, point))
+        },
+    )
 }
 
 /// Reads process peak resident set size (RSS) in bytes on Unix targets (macOS / Linux).

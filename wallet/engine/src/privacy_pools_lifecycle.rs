@@ -22,7 +22,8 @@ use crate::{
         PrivacyPoolsChainManifest, PrivacyPoolsOpKind, ReconciliationState,
         SandboxedPrivacyPoolsWorker, SubmittedOperation, VaultBackupRequest, VaultBackupResult,
         VerifiedArtifactCache, VerifiedCircuitFiles, base64_decode, base64_encode, codehash_params,
-        nullifiers_spent_params, parse_hex_u64_strict, parse_string_array, sync_bulk_asp_params,
+        extract_verified_asp_root, nullifiers_spent_params, parse_hex_u64_strict,
+        parse_nonzero_tx_hash, parse_string_array, resolve_finalized_block, sync_bulk_asp_params,
         unix_now_i64, verify_relayer_details_params,
     },
     protocol::{Code, Failure},
@@ -570,18 +571,14 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         let finalized = self
             .call_worker("broker_rpc_finalized_block", json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }))
             .await?;
-        let synced_block = if finalized["status"] == "finalized" {
-            parse_hex_u64_strict(finalized["blockNumber"].as_str()).unwrap_or(0)
-        } else if self.config.require_finalized_block {
-            return Err(Failure::rejected(
-                "RPC finality tag is unavailable; refusing unsafe unfinalized Privacy Pools sync.",
-                "pp rpc finality_unavailable",
-            ));
-        } else {
-            let latest = self
-                .call_worker("broker_rpc_block_number", json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }))
-                .await?;
-            parse_hex_u64_strict(latest["blockNumber"].as_str()).unwrap_or(0)
+        let synced_block = match resolve_finalized_block(&finalized, self.config.require_finalized_block)? {
+            Some(block) => block,
+            None => {
+                let latest = self
+                    .call_worker("broker_rpc_block_number", json!({ "rpcUrl": self.config.rpc_url, "opId": req.op_id }))
+                    .await?;
+                parse_hex_u64_strict(latest["blockNumber"].as_str()).unwrap_or(0)
+            }
         };
 
         let relayer_check = self
@@ -600,18 +597,7 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
         self.state.relayer_processor_verified = true;
 
         let asp_sync = self.sync_bulk_asp(&req.op_id, self.state.pending_asp_labels()).await?;
-        Failure::reject_if(
-            asp_sync["rootMatchesOnChain"] != Value::Bool(true),
-            "ASP association-set leaves failed Poseidon LeanIMT verification against on-chain ASPRegistry.latestASPRoot().",
-            "pp asp root_mismatch",
-        )?;
-
-        let on_chain_asp_root = asp_sync["onChainRoot"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))?
-            .to_owned();
+        let on_chain_asp_root = extract_verified_asp_root(&asp_sync)?;
         let approved_set: BTreeSet<String> = parse_string_array(&asp_sync["approvedLabels"]).into_iter().collect();
         for note in &mut self.state.notes {
             if note.status == PrivacyPoolsNoteStatus::AspScreeningPending
@@ -1208,28 +1194,4 @@ impl PrivacyPoolsBackend for SandboxedPrivacyPoolsBackend {
             )),
         }
     }
-}
-
-fn parse_nonzero_tx_hash(raw: Option<&str>, place: &'static str) -> Result<String, Failure> {
-    let s = raw.map(str::trim).ok_or_else(|| {
-        Failure::new(
-            Code::Network,
-            "Submission endpoint returned no transaction hash; reconcile against on-chain nullifiers before retrying.",
-            place,
-        )
-    })?;
-    let hex_body = s.strip_prefix("0x").ok_or_else(|| {
-        Failure::new(Code::Network, "Submission endpoint returned a malformed transaction hash.", place)
-    })?;
-    if hex_body.len() != 64
-        || !hex_body.bytes().all(|b| b.is_ascii_hexdigit())
-        || hex_body.bytes().all(|b| b == b'0')
-    {
-        return Err(Failure::new(
-            Code::Network,
-            "Submission endpoint returned an invalid or all-zero transaction hash.",
-            place,
-        ));
-    }
-    Ok(s.to_owned())
 }

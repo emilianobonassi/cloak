@@ -366,6 +366,7 @@ public struct ShieldedResolvedEnsRecord: ShieldedRPCModel, Hashable, Sendable {
     public let schemaVersion, name, namehash, resolver: String
     public let address, stealthMetaAddress: String?
     public let routedViaIsolatedTor, ccipUsed: Bool
+    public let wildcardUsed: Bool?
 }
 
 public struct ShieldedDecodedCallPreview: Codable, Hashable, Sendable, Identifiable {

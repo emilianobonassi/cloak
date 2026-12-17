@@ -12,10 +12,10 @@ This package contains reproducible engineering artifacts, scoped Lean 4.36 model
 | --- | --- | --- |
 | **A. Compatibility RFC** | [`RFC-ppv2-1x2-compatibility.md`](./RFC-ppv2-1x2-compatibility.md) | Frozen `1x2` native ETH scope (`61fac03`), baseline-alignment questions (`1.1.0` vs. `1.2.0`), preserved objects, Poseidon vs. Keccak-256 tracks, `PoolVault` entry-point inventory, state vs. observable-privacy separation, Outcomes A–E, and Milestone 1 proposal. |
 | **B. Reference Vectors** | [`vectors/ppv2-1x2-eth-vectors.json`](./vectors/ppv2-1x2-eth-vectors.json) · [`scripts/generate_ppv2_compat_vectors.mjs`](../../scripts/generate_ppv2_compat_vectors.mjs) | SDK-generated reference fixtures (`@0xbow/privacy-pools-v2-sdk@1.1.0`) and Rust-to-worker consistency tests (`ppv2_compat_vectors.rs`): 2 positive cases, 9 executed adapter rejection cases (`adapter_witness_validation`), and 4 linked lifecycle scenarios. Does **not** execute Groth16 proving or independent Rust cryptography. |
-| **C. Scoped Lean 4.36 Models** | [`PROOFS-correspondence.md`](./PROOFS-correspondence.md) · [`formal/lean/`](../../formal/lean/) · [`.github/workflows/formal-lean.yml`](../../.github/workflows/formal-lean.yml) | Zero-dependency Lean 4.36 models (`0` `sorry`, axioms `⊆ {propext, Quot.sound}`) for bounded `1x2` integer accounting + AW-L-01 label inheritance + widened 130-bit `BitVec` specification correspondence, and replay prevention in a hand-written transition model under explicitly stated upgrade invariants. Not a binary-field carry gate circuit or Solidity refinement proof. |
+| **C. Scoped Lean 4.36 Models & `GF(2)` Carry Gadget** | [`PROOFS-correspondence.md`](./PROOFS-correspondence.md) · [`formal/lean/`](../../formal/lean/) · [`wallet/lean-interop/src/ppv2_binary_gadget.rs`](../../wallet/lean-interop/src/ppv2_binary_gadget.rs) · [`.github/workflows/formal-lean.yml`](../../.github/workflows/formal-lean.yml) | Zero-dependency Lean 4.36 models (21 theorems, `0` `sorry`, axioms `⊆ {propext, Quot.sound}`): bounded `1x2` integer accounting + AW-L-01 label inheritance, implementation-boundary degree-2 `GF(2)` ripple-carry addition gadget (`BinaryCarryGadget.lean`: forward completeness AND backward soundness over every arbitrary/malformed witness, mirrored bit-for-bit in executable Rust `ppv2_binary_gadget.rs`), and replay prevention in a hand-written transition model under explicitly stated upgrade invariants. Not yet a full `Transact(1,2)` Poseidon/Merkle circuit or Solidity refinement proof. |
 | **D. Component Benchmark Harness** | [`benchmarks/ppv2_compat_benchmark.ipynb`](./benchmarks/ppv2_compat_benchmark.ipynb) · [`scripts/bench_ppv2_compat.py`](../../scripts/bench_ppv2_compat.py) · [`benchmarks/macos-apple-silicon-ppv2-compat.json`](./benchmarks/macos-apple-silicon-ppv2-compat.json) | Reproducible component baselines (SDK witness/note-encryption without Groth16, synthetic `leanPCS` WHIR `n=15` opening with `442 B` claim wire bytes, and upstream `leanSPHINCS` signing) plus a profiling-first Colab GPU gate. Does **not** yet benchmark full PPv2 proving under Track A vs. Track B. |
-| **E. Privacy-Boundary & Follow-On Policy** | [`PRIVACY-BOUNDARY.md`](./PRIVACY-BOUNDARY.md) · [`core/crates/cloak-core/src/task_grant.rs`](../../core/crates/cloak-core/src/task_grant.rs) | Observer visibility matrix, 11-class Tor isolation inventory, Cloak's stateless `ReceiptVisibilityPolicy` / `ShieldedAuthorityScope` policy definitions, and companion open PR `regents-ai/regents#23` (default-deny public-stream boundary for Regents' public feed). |
-| **F. Lost-Response Recovery Integration Test** | [`wallet/engine/tests/ppv2_recovery_demo_e2e.rs`](../../wallet/engine/tests/ppv2_recovery_demo_e2e.rs) · [`formal/conformance/ppv2-lost-response-recovery-valid.jsonl`](../../formal/conformance/ppv2-lost-response-recovery-valid.jsonl) | Local relay/chain-emulator integration test over one 1×2 ETH payment: deposit → ASP approve → build SDK `noteData` → persist `0o600` `CSW2` → submit & drop HTTP response → drop/recreate backend from disk → block duplicate spend → reconcile emulator `spentNullifiers` → restore that same payment's recipient `noteData` → assert runtime Everystate JSONL trace. |
+| **E. Privacy-Boundary & Shielded Grant Ledger** | [`PRIVACY-BOUNDARY.md`](./PRIVACY-BOUNDARY.md) · [`core/crates/cloak-core/src/task_grant.rs`](../../core/crates/cloak-core/src/task_grant.rs) | Observer visibility matrix, 11-class Tor isolation inventory, Cloak's `ReceiptVisibilityPolicy` / `ShieldedAuthorityScope` + persistent atomic `ShieldedGrantLedger` (`ShieldedGrantLedger.tla`, 5 configs), and companion open PR `regents-ai/regents#23` (default-deny public-stream boundary for Regents' public feed). |
+| **F. Lost-Response & OS `SIGKILL` Recovery Tests** | [`wallet/engine/tests/ppv2_milestone1_process_crash.rs`](../../wallet/engine/tests/ppv2_milestone1_process_crash.rs) · [`wallet/engine/tests/ppv2_recovery_demo_e2e.rs`](../../wallet/engine/tests/ppv2_recovery_demo_e2e.rs) · [`formal/conformance/ppv2-lost-response-recovery-valid.jsonl`](../../formal/conformance/ppv2-lost-response-recovery-valid.jsonl) | Local relay/chain-emulator integration tests over one 1×2 ETH payment — including real OS **`SIGKILL` (signal 9)** mid-flight termination + brand-new cold OS process restart from `0o600` `CSW2` disk (`ppv2_milestone1_process_crash.rs`) — blocking duplicate spend, reconciling emulator `spentNullifiers` with zero extra relay attempts, restoring that same payment's recipient `noteData`, and checking the runtime Everystate JSONL trace via live `everystate conform`. |
 | **G. Orthogonal Verification Evidence** | [`wallet/lean-interop/`](../../wallet/lean-interop/) (`regents-ai/cloak-lean-interop`) | Unforgeable `VerificationEvidence` & `HidingAttestation` (private fields, `Serialize`-only; separate untrusted `*Report` DTOs) with orthogonal `VerifiedProperties` (no scalar rank), strict PQ auth that rejects invalid proofs, and metadata-bound WHIR opening test (`LWHIR1` → `PcsOpeningVerified`, never `ApplicationRelationVerified` or `AggregateVerified`). |
 
 ---
@@ -25,21 +25,21 @@ This package contains reproducible engineering artifacts, scoped Lean 4.36 model
 Every command below uses an independent subshell so commands can be run in any order from the repository root:
 
 ```bash
-# 1. Machine-check all 13 Lean 4.36 theorems + zero custom axioms (< 2s)
+# 1. Machine-check all 21 Lean 4.36 theorems + zero custom axioms (< 2s)
 (cd formal/lean && lake build && lake env lean CloakPPv2/AxiomsCheck.lean)
 
-# 2. Verify all 33 Everystate TLA+ models (158 configs), 6 Z3 policies, and strict Lean 4 gate
+# 2. Verify all 50 Everystate TLA+ models (233 configs), 6 Z3 policies, and strict Lean 4 gate
 ./formal/check.sh --require-prover --require-lean
 
 # 3. Verify SDK-generated 1x2 native ETH reference fixtures deterministically
 (cd wallet/privacy-pools-worker && node --test tests/transact_protocol.test.mjs)
 node scripts/generate_ppv2_compat_vectors.mjs --verify
 
-# 4. Run lean-interop orthogonal evidence tests, Rust-to-worker vector checks, and local-emulator recovery test
+# 4. Run lean-interop orthogonal evidence + GF(2) carry-gadget tests, Rust-to-worker vectors, and OS SIGKILL / emulator recovery tests
 (cd wallet && cargo test -p cloak-lean-interop --no-default-features)
 (cd wallet && cargo test -p cloak-lean-interop --release --all-features)
 (cd wallet && cargo test -p cloak-wallet --release --features lean-pcs-experimental \
-  --test ppv2_compat_vectors --test ppv2_recovery_demo_e2e --test lean_pcs_engine -- --test-threads=1)
+  --test ppv2_compat_vectors --test ppv2_recovery_demo_e2e --test ppv2_milestone1_process_crash --test lean_pcs_engine -- --test-threads=1)
 
 # 5. Verify cloak-core stateless receipt-visibility & shielded-scope policy tests
 (cd core && cargo test -p cloak-core task_grant)

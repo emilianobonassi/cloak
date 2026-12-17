@@ -24,7 +24,7 @@ use cloak_wallet::{
         PrivacyPoolsLiveSession, PrivacyPoolsSyncRequest, transition_note_status,
     },
     stealth::{
-        MAX_CCIP_RESPONSE_BYTES, read_bounded_ccip_body, resolve_ens_over_tor,
+        MAX_CCIP_RESPONSE_BYTES, dns_encode_ens_name, read_bounded_ccip_body, resolve_ens_over_tor,
         validate_ccip_gateway_url, validate_resolvable_ens_name,
     },
 };
@@ -75,6 +75,12 @@ fn ens_name_validation_and_ccip_ssrf_cgnat_ipv4_mapped_guards() {
     }
     let too_long = format!("{}.eth", "a".repeat(250));
     assert!(validate_resolvable_ens_name(&too_long).is_err());
+
+    assert_eq!(
+        dns_encode_ens_name("Alice.Base.ETH.").unwrap(),
+        b"\x05alice\x04base\x03eth\x00".to_vec()
+    );
+    assert!(dns_encode_ens_name("-bad.base.eth").is_err());
 
     assert!(validate_ccip_gateway_url("https://ccip.ens.xyz/v1/{sender}/{data}.json").is_ok());
     assert!(validate_ccip_gateway_url("https://[2606:4700:4700::1111]/v1/a").is_ok());
@@ -179,16 +185,55 @@ async fn ccip_body_reader_rejects_oversized_content_length_and_chunked_streams()
 #[tokio::test]
 async fn ens_resolution_handles_wildcard_propagates_rpc_errors_and_reports_honest_tor_flag() {
     let zero_word = format!("0x{}", "00".repeat(32));
+    let true_word = format!("0x{}01", "00".repeat(31));
     let resolver_word = "0x000000000000000000000000231b0ee14048e9dccd1d247744d114a4eb5e8e63";
     let target_word = "0x000000000000000000000000d8da6bf26964af9d7eed9e03e53415d37aa96045";
     let empty_abi_str = format!("0x{:064x}{:064x}", 32u64, 0u64);
+    // ABI-encoded `bytes` wrapping ABI-encoded `address` (`target_word`): offset=32, len=32, data=target_word.
+    let wrapped_target = format!("0x{:064x}{:064x}{}", 32u64, 32u64, &target_word[2..]);
+    // ABI-encoded `bytes` wrapping ABI-encoded empty `string`: offset=32, len=64, data=empty_abi_str.
+    let wrapped_empty_str = format!("0x{:064x}{:064x}{}", 32u64, 64u64, &empty_abi_str[2..]);
 
-    // 1. Subdomain / Basenames zero resolver returns ENSIP-10 guidance.
-    let (p1, _) = spawn_mock_ens_rpc(vec![Some(zero_word)]);
+    // 1. ENSIP-10 wildcard resolution for Basename (`alice.base.eth`):
+    //    resolver(alice.base.eth)=0 -> resolver(base.eth)=resolver -> supportsInterface(0x9061b923)=true
+    //    -> IExtendedResolver.resolve(dns, addr) -> IExtendedResolver.resolve(dns, text).
+    let (p1, _) = spawn_mock_ens_rpc(vec![
+        Some(zero_word.clone()),
+        Some(resolver_word.into()),
+        Some(true_word),
+        Some(wrapped_target),
+        Some(wrapped_empty_str),
+    ]);
     let rpc1 = QuorumRpc::new(&[format!("http://127.0.0.1:{p1}").parse().unwrap()]).unwrap();
-    let err1 = resolve_ens_over_tor(&rpc1, "alice.base.eth", None).await.unwrap_err();
-    assert_eq!(err1.place, "ens no_resolver");
-    assert!(err1.message.contains("ENSIP-10"), "got: {}", err1.message);
+    let wrec = resolve_ens_over_tor(&rpc1, "Alice.Base.ETH.", None).await.unwrap();
+    assert_eq!(wrec.name, "alice.base.eth");
+    assert_eq!(wrec.address.as_deref(), Some("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"));
+    assert!(wrec.wildcard_used);
+    assert_eq!(wrec.routed_via_isolated_tor, has_active_proxy());
+
+    // 1b. Parent resolver that does NOT support ENSIP-10 (supportsInterface=false) fails closed.
+    let (p1b, _) = spawn_mock_ens_rpc(vec![
+        Some(zero_word.clone()),
+        Some(resolver_word.into()),
+        Some(zero_word.clone()),
+    ]);
+    let rpc1b = QuorumRpc::new(&[format!("http://127.0.0.1:{p1b}").parse().unwrap()]).unwrap();
+    let err1b = resolve_ens_over_tor(&rpc1b, "alice.base.eth", None).await.unwrap_err();
+    assert_eq!(err1b.place, "ens wildcard_unsupported");
+
+    // 1c. All ancestors returning zero resolver fails closed with `ens no_resolver`.
+    let (p1c, _) = spawn_mock_ens_rpc(vec![
+        Some(zero_word.clone()),
+        Some(zero_word.clone()),
+        Some(zero_word),
+    ]);
+    let rpc1c = QuorumRpc::new(&[format!("http://127.0.0.1:{p1c}").parse().unwrap()]).unwrap();
+    let err1c = resolve_ens_over_tor(&rpc1c, "nobody.base.eth", None).await.unwrap_err();
+    assert_eq!(err1c.place, "ens no_resolver");
+
+    // 1d. Subdomain nesting beyond MAX_ENS_WILDCARD_DEPTH (8) fails closed before RPC.
+    let err1d = resolve_ens_over_tor(&rpc1c, "a.b.c.d.e.f.g.h.eth", None).await.unwrap_err();
+    assert_eq!(err1d.place, "ens wildcard_depth");
 
     // 2. Dropped socket on addr(node) propagates `ens rpc` error instead of silent Ok(None).
     let (p2, _) = spawn_mock_ens_rpc(vec![Some(resolver_word.into()), None]);
@@ -196,7 +241,7 @@ async fn ens_resolution_handles_wildcard_propagates_rpc_errors_and_reports_hones
     let err2 = resolve_ens_over_tor(&rpc2, "vitalik.eth", None).await.unwrap_err();
     assert_eq!(err2.place, "ens rpc");
 
-    // 3. Valid resolution reports honest `routed_via_isolated_tor == has_active_proxy()`.
+    // 3. Valid direct resolution reports `wildcard_used == false` and honest Tor flag.
     let (p3, _) = spawn_mock_ens_rpc(vec![
         Some(resolver_word.into()),
         Some(target_word.into()),
@@ -206,6 +251,7 @@ async fn ens_resolution_handles_wildcard_propagates_rpc_errors_and_reports_hones
     let rec = resolve_ens_over_tor(&rpc3, "Vitalik.ETH.", None).await.unwrap();
     assert_eq!(rec.name, "vitalik.eth");
     assert_eq!(rec.address.as_deref(), Some("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"));
+    assert!(!rec.wildcard_used);
     assert_eq!(rec.routed_via_isolated_tor, has_active_proxy());
 }
 

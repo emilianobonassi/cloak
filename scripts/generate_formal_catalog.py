@@ -729,8 +729,9 @@ def build_catalog() -> dict[str, Any]:
     ]
 
     vc_theorems = [t.rsplit(".", 1)[-1] for t in lean_theorems if ".ValueConservation." in t]
+    bc_theorems = [t.rsplit(".", 1)[-1] for t in lean_theorems if ".BinaryCarryGadget." in t]
     nf_theorems = [t.rsplit(".", 1)[-1] for t in lean_theorems if ".SpentNullifierMonotonicity." in t]
-    if len(vc_theorems) + len(nf_theorems) != len(lean_theorems):
+    if len(vc_theorems) + len(bc_theorems) + len(nf_theorems) != len(lean_theorems):
         raise RuntimeError("unexpected Lean 4 theorem module prefix in formal/check.py")
 
     lean4_toolchain = str(summary["lean4Toolchain"])
@@ -751,6 +752,21 @@ def build_catalog() -> dict[str, Any]:
             "invariants": vc_theorems,
         },
         {
+            "id": "CloakPPv2BinaryCarryGadget",
+            "title": "Privacy Pools v2 GF(2) carry-witness gadget (Lean 4)",
+            "name": "formal/lean/CloakPPv2/BinaryCarryGadget.lean",
+            "engine": f"Lean 4 ({lean4_toolchain})",
+            "scope": "Implementation-boundary gadget (Shared engine)",
+            "platforms": ALL_PLATFORMS,
+            "configCount": len(bc_theorems),
+            "evidenceStatus": "machine_checked_abstract_model",
+            "traceConformanceChecked": False,
+            "devOnly": False,
+            "mappedCode": "wallet/lean-interop/src/ppv2_binary_gadget.rs · wallet/lean-interop/tests/ppv2_binary_gadget.rs",
+            "summary": "Unbounded completeness, soundness, carry-tamper rejection, and 128-bit overflow rejection for the degree-2 GF(2) ripple-carry 1x2 addition gadget mirrored bit-for-bit in Rust (0 sorryAx; does not cover Poseidon, Merkle paths, or ZK-WHIR hiding).",
+            "invariants": bc_theorems,
+        },
+        {
             "id": "CloakPPv2SpentNullifierMonotonicity",
             "title": "Privacy Pools v2 nullifier monotonicity (Lean 4)",
             "name": "formal/lean/CloakPPv2/SpentNullifierMonotonicity.lean",
@@ -761,7 +777,7 @@ def build_catalog() -> dict[str, Any]:
             "evidenceStatus": "machine_checked_abstract_model",
             "traceConformanceChecked": False,
             "devOnly": False,
-            "mappedCode": "wallet/engine/src/privacy_pools_live.rs · wallet/engine/tests/ppv2_recovery_demo_e2e.rs",
+            "mappedCode": "wallet/engine/src/privacy_pools_live.rs · wallet/engine/tests/ppv2_recovery_demo_e2e.rs · wallet/engine/tests/ppv2_milestone1_process_crash.rs",
             "summary": "Hand-written abstract transition proofs that spent nullifier sets grow monotonically and verifier upgrades cannot revive spent notes (0 sorryAx; does not extract from Solidity bytecode).",
             "invariants": nf_theorems,
         },
