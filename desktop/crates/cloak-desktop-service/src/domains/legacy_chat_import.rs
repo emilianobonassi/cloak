@@ -430,18 +430,59 @@ impl DesktopService {
     }
 }
 
+/// Exhaustively compares all 24 deterministic fields of `ImportedThreadSnapshot` for drift
+/// detection. Destructuring without `..` ensures any future field is explicitly classified.
 fn snapshots_content_equal(a: &ImportedThreadSnapshot, b: &ImportedThreadSnapshot) -> bool {
-    a.id == b.id
-        && a.title == b.title
-        && a.mode == b.mode
-        && a.pinned == b.pinned
-        && a.parent_thread_id == b.parent_thread_id
-        && a.messages == b.messages
-        && a.compacted_summary == b.compacted_summary
-        && a.estimated_cost_micros == b.estimated_cost_micros
-        && a.draft == b.draft
-        && a.continued_from == b.continued_from
-        && a.attachments == b.attachments
+    let ImportedThreadSnapshot {
+        id,
+        title,
+        mode,
+        pinned,
+        parent_thread_id,
+        selected_route_id,
+        selected_model_id,
+        selected_model,
+        locked_route,
+        exclude_personal_context,
+        return_destination,
+        work_task_id,
+        work_source_context,
+        updated_at,
+        messages,
+        compacted_summary,
+        turn_receipts,
+        estimated_cost_micros,
+        draft,
+        continued_from,
+        attachments,
+        legacy_profile,
+        legacy_conversation_id,
+        legacy_created_at,
+    } = a;
+    id == &b.id
+        && title == &b.title
+        && mode == &b.mode
+        && pinned == &b.pinned
+        && parent_thread_id == &b.parent_thread_id
+        && selected_route_id == &b.selected_route_id
+        && selected_model_id == &b.selected_model_id
+        && selected_model == &b.selected_model
+        && locked_route == &b.locked_route
+        && exclude_personal_context == &b.exclude_personal_context
+        && return_destination == &b.return_destination
+        && work_task_id == &b.work_task_id
+        && work_source_context == &b.work_source_context
+        && updated_at == &b.updated_at
+        && messages == &b.messages
+        && compacted_summary == &b.compacted_summary
+        && turn_receipts == &b.turn_receipts
+        && estimated_cost_micros == &b.estimated_cost_micros
+        && draft == &b.draft
+        && continued_from == &b.continued_from
+        && attachments == &b.attachments
+        && legacy_profile == &b.legacy_profile
+        && legacy_conversation_id == &b.legacy_conversation_id
+        && legacy_created_at == &b.legacy_created_at
 }
 
 type CommitBatchResult = (
@@ -646,7 +687,7 @@ fn verify_session_reconstructable(
             return false;
         };
         let expected_draft = expected.draft.as_deref().unwrap_or("");
-        if !snapshots_content_equal(&persisted, expected)
+        if &persisted != expected
             || t.title != expected.title
             || t.messages.len() != expected.messages.len()
             || t.draft != expected_draft
@@ -2345,5 +2386,38 @@ mod legacy_import_drift_tests {
             .unwrap()
             .unwrap();
         assert_eq!(sidecar.draft, "");
+
+        // 5. Changing only `selected_model` or `exclude_personal_context` on an unchanged thread
+        //    must also report drift while preserving the local winning snapshot.
+        let id2 = deterministic_legacy_thread_id("macos-0115", "conv-2");
+        let base = sample_snapshot(&id2, None, vec![]);
+        let (rb1, _, _, _) =
+            commit_batch_to_gate_store(batch_with(base.clone(), dir.path()), &mut store).unwrap();
+        assert_eq!(rb1.conversations_imported, 1);
+
+        let mut model_changed = base.clone();
+        model_changed.selected_model = "Other-Model".into();
+        let (rb2, _, _, _) =
+            commit_batch_to_gate_store(batch_with(model_changed, dir.path()), &mut store).unwrap();
+        assert_eq!(rb2.conversations_imported, 0);
+        assert_eq!(rb2.conversations_drifted, 1);
+        assert_eq!(
+            read_imported_thread_snapshot(&store, &id2)
+                .unwrap()
+                .selected_model,
+            "Local"
+        );
+
+        let mut ctx_changed = base;
+        ctx_changed.exclude_personal_context = true;
+        let (rb3, _, _, _) =
+            commit_batch_to_gate_store(batch_with(ctx_changed, dir.path()), &mut store).unwrap();
+        assert_eq!(rb3.conversations_imported, 0);
+        assert_eq!(rb3.conversations_drifted, 1);
+        assert!(
+            !read_imported_thread_snapshot(&store, &id2)
+                .unwrap()
+                .exclude_personal_context
+        );
     }
 }

@@ -1097,11 +1097,11 @@ impl CommitIntentStore {
             ],
         )
         .map_err(|e| format!("Could not write commit intent: {e}"))?;
-        if let Some(map) = self.lock_cache().as_mut() {
-            map.entry(commit.thread_id.clone())
-                .or_default()
-                .insert(commit.operation.clone());
-        }
+        self.lock_cache()
+            .get_or_insert_with(BTreeMap::new)
+            .entry(commit.thread_id.clone())
+            .or_default()
+            .insert(commit.operation.clone());
         Ok(())
     }
 
