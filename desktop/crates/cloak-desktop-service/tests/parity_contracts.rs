@@ -1507,14 +1507,16 @@ fn tauri_command_wave2_service_a1_contracts() {
     }
 
     // 2. Chat history CRUD (5)
-    let ws1 = svc.workspace_new_thread(ChatMode::Ask, Some("Wave2".into()));
-    let th_id = ws1.active_thread_id.clone();
+    let (th_id, _ws1) = svc
+        .workspace_new_thread(ChatMode::Ask, Some("Wave2".into()))
+        .expect("unlocked new thread");
     assert!(!th_id.is_empty());
     let _ = svc.append_chat_user_message("hello");
     svc.workspace_save_thread_draft(&th_id, "draft text");
     let _ = svc.workspace_set_thread_saved(&th_id, true);
     let _ = svc.chat_get_thread(&th_id).expect("saved thread");
-    let _ = svc.workspace_delete_thread(&th_id);
+    svc.chat_delete_thread(&th_id, cloak_desktop_service::DeleteThreadPolicy::default())
+        .expect("delete wave2 thread");
     assert!(svc.chat_get_thread(&th_id).is_none());
     for r in [
         "tauri.command.chat_history::read_chats",
@@ -1528,8 +1530,10 @@ fn tauri_command_wave2_service_a1_contracts() {
 
     // 3. Stop / new / draft / paranoid / profile (5)
     let _ = svc.workspace_stop_active_run();
-    let ws2 = svc.workspace_new_thread(ChatMode::Ask, None);
-    svc.workspace_save_thread_draft(&ws2.active_thread_id, "queued");
+    let (ws2_id, _) = svc
+        .workspace_new_thread(ChatMode::Ask, None)
+        .expect("unlocked new thread");
+    svc.workspace_save_thread_draft(&ws2_id, "queued");
     let _ = svc.door_gateway_set_paranoid_mode(false);
     svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
         SecurityProfile::LocalOnly,

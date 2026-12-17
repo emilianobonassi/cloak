@@ -8,7 +8,7 @@ use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, TurnSubmissionOutcome, build_redacted_notification,
+    AgentRunState, ChatMode, DeleteThreadPolicy, TurnSubmissionOutcome, build_redacted_notification,
 };
 use cloak_platform::chrome::{
     CloakDestination, CommandWheelContext, QuickBarModel, RadialCommandWheelGeometry,
@@ -648,10 +648,9 @@ impl WorkspaceWindow {
         if !QuickBarModel::route_allowed(route_id, from_core_profile(profile), offline) {
             return None;
         }
-        let created = self
+        let (new_id, _) = self
             .service
-            .workspace_new_thread(ChatMode::Ask, Some(title.to_owned()));
-        let new_id = created.active_thread_id;
+            .workspace_new_thread(ChatMode::Ask, Some(title.to_owned()))?;
         if route_id != "local" {
             let model_name = self.resolve_cloud_model_name(route_id);
             let _ = self
@@ -662,14 +661,18 @@ impl WorkspaceWindow {
                 .workspace_thread_by_id(&new_id)
                 .is_some_and(|t| t.selected_route_id == route_id);
             if !applied {
-                let _ = self.service.workspace_delete_thread(&new_id);
+                let _ = self
+                    .service
+                    .chat_delete_thread(&new_id, DeleteThreadPolicy::default());
                 return None;
             }
         }
         if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty())
             && self.service.chat_edit_draft(&new_id, 0, ex).is_err()
         {
-            let _ = self.service.workspace_delete_thread(&new_id);
+            let _ = self
+                .service
+                .chat_delete_thread(&new_id, DeleteThreadPolicy::default());
             return None;
         }
         Some(new_id)
@@ -684,13 +687,16 @@ impl WorkspaceWindow {
         self.dismiss_command_wheel(window, cx);
         self.dismiss_quick_bar(window, cx);
         let _ = self.save_active_chat_draft(window, cx);
-        let next = self
+        let Some((next_id, _)) = self
             .service
-            .workspace_new_thread(ChatMode::Ask, title.map(str::to_owned));
-        self.bind_chat_thread(&next.active_thread_id, window, cx);
+            .workspace_new_thread(ChatMode::Ask, title.map(str::to_owned))
+        else {
+            return false;
+        };
+        self.bind_chat_thread(&next_id, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
-                item_id: Some(next.active_thread_id),
+                item_id: Some(next_id),
             },
             window,
             cx,
@@ -1223,7 +1229,9 @@ impl WorkspaceWindow {
         let (run_gen, is_in_flight) = match submit_outcome {
             Ok(v) => v,
             Err(block_reason) => {
-                let _ = self.service.workspace_delete_thread(&new_id);
+                let _ = self
+                    .service
+                    .chat_delete_thread(&new_id, DeleteThreadPolicy::default());
                 if !prev_id.is_empty() {
                     let _ = self.service.workspace_select_thread(&prev_id);
                 }

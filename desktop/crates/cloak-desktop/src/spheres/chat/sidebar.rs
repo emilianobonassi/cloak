@@ -105,8 +105,10 @@ pub(crate) fn render_thread_sidebar(
                         .label("+ New")
                         .on_click(move |_, window, cx| {
                             sw.update(cx, |e, cx| e.sync(window, cx));
-                            let next = svc.workspace_new_thread(ChatMode::Ask, None);
-                            let next_id = next.active_thread_id.clone();
+                            let Some((next_id, _)) = svc.workspace_new_thread(ChatMode::Ask, None)
+                            else {
+                                return;
+                            };
                             ui_c.update(cx, |u, cx| {
                                 u.on_thread_changed(next_id.clone(), &svc, window, cx);
                                 if full_width {

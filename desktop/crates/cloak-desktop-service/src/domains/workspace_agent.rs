@@ -2440,20 +2440,26 @@ fn resolve_turn_preferences(
     mode: ChatMode,
     is_cloud: bool,
     exclude_personal_context: bool,
-) -> TurnPreferenceAudit {
+) -> (TurnPreferenceAudit, bool) {
     let (rev, count) = (g.preferences.revision_counter, g.preferences.items.len());
     if exclude_personal_context {
-        return TurnPreferenceAudit::excluded(
-            rev,
-            count,
-            "Personal AI Profile & local memory excluded for isolated work thread",
+        return (
+            TurnPreferenceAudit::excluded(
+                rev,
+                count,
+                "Personal AI Profile & local memory excluded for isolated work thread",
+            ),
+            true,
         );
     }
     if is_cloud {
-        return TurnPreferenceAudit::excluded(
-            rev,
-            count,
-            "On-device preferences excluded automatically on cloud routes",
+        return (
+            TurnPreferenceAudit::excluded(
+                rev,
+                count,
+                "On-device preferences excluded automatically on cloud routes",
+            ),
+            true,
         );
     }
     let req = match mode {
@@ -2463,21 +2469,52 @@ fn resolve_turn_preferences(
         }
     };
     match cloak_preferences::preview_preferences(&g.preferences, &req) {
-        Ok(preview) => TurnPreferenceAudit {
-            preference_revision: rev,
-            included_items: preview.eligible.iter().map(|i| i.text.clone()).collect(),
-            excluded_items: preview
-                .omitted
-                .iter()
-                .map(|e| format!("{} ({:?})", e.label, e.reason))
-                .collect(),
-            available_count: count,
-            truncated: preview.estimated_bytes > preview.budget_bytes,
-        },
-        Err(_) => {
-            TurnPreferenceAudit::excluded(rev, count, "Preferences unavailable in current posture")
-        }
+        Ok(preview) => (
+            TurnPreferenceAudit {
+                preference_revision: rev,
+                included_items: preview.eligible.iter().map(|i| i.text.clone()).collect(),
+                excluded_items: preview
+                    .omitted
+                    .iter()
+                    .map(|e| format!("{} ({:?})", e.label, e.reason))
+                    .collect(),
+                available_count: count,
+                truncated: preview.estimated_bytes > preview.budget_bytes,
+            },
+            false,
+        ),
+        Err(_) => (
+            TurnPreferenceAudit::excluded(rev, count, "Preferences unavailable in current posture"),
+            true,
+        ),
     }
+}
+
+fn resolve_turn_preferences_for_thread(
+    g: &ServiceInner,
+    thread_id: &str,
+    mode: ChatMode,
+    is_cloud: bool,
+    exclude_personal_context: bool,
+) -> (TurnPreferenceAudit, Vec<String>) {
+    let (audit, excluded) = resolve_turn_preferences(g, mode, is_cloud, exclude_personal_context);
+    let mut prompt = audit.included_items.clone();
+    if excluded
+        || exclude_personal_context
+        || is_cloud
+        || mode != ChatMode::Ask
+        || !g.preferences.chat_personalization_enabled
+    {
+        return (audit, prompt);
+    }
+    let notes = crate::domains::preferences::chat_notes_for_thread(g, thread_id);
+    if !notes.is_empty() {
+        let budget = ResolveRequest::for_local_chat().budget_bytes;
+        let (fit, _) =
+            crate::domains::preferences::partition_chat_notes_for_budget(&prompt, &notes, budget);
+        prompt.extend(fit.into_iter().map(|n| n.text));
+    }
+    (audit, prompt)
 }
 
 pub(crate) fn looks_like_edit_request(prompt: &str) -> bool {
@@ -2772,38 +2809,70 @@ fn finish_ws_update(g: &mut ServiceInner, tid: Option<String>) -> WorkspaceAgent
     snap
 }
 
-fn dispatch_async_turn_locked(
-    g: &mut ServiceInner,
-    thread_id: &str,
+type DispatchedAsyncTurn = (
+    u64,
+    WorkspaceMessage,
+    u64,
+    ActiveRunCancel,
+    Vec<ChatAttachment>,
+    WorkspaceAgentSnapshot,
+);
+
+struct AsyncTurnSpec<'a> {
+    thread_id: &'a str,
     mode: ChatMode,
-    trimmed: &str,
-    route_and_model: (&str, Option<&str>, &str),
+    trimmed: &'a str,
+    route_and_model: (&'a str, Option<&'a str>, &'a str),
     pref_audit: TurnPreferenceAudit,
     upgrade_prompt: Option<String>,
-) -> Result<
-    (
-        u64,
-        WorkspaceMessage,
-        u64,
-        ActiveRunCancel,
-        WorkspaceAgentSnapshot,
-    ),
-    ServiceError,
-> {
+    consume_attachments: bool,
+    restore_draft_on_fail: bool,
+    policy_epoch: u64,
+}
+
+fn dispatch_async_turn_locked(
+    g: &mut ServiceInner,
+    spec: AsyncTurnSpec<'_>,
+) -> Result<DispatchedAsyncTurn, ServiceError> {
     let (run_gen, user_msg, asst_msg_id) = g.workspace_agent.begin_async_turn(
-        thread_id,
-        mode,
-        trimmed,
-        route_and_model,
-        pref_audit,
-        upgrade_prompt,
+        spec.thread_id,
+        spec.mode,
+        spec.trimmed,
+        spec.route_and_model,
+        spec.pref_audit,
+        spec.upgrade_prompt,
     )?;
     let cancel = ActiveRunCancel::new(run_gen);
     g.workspace_agent
         .active_cancels
-        .insert(thread_id.to_owned(), cancel.clone());
-    let snap = finish_ws_update(g, Some(thread_id.to_owned()));
-    Ok((run_gen, user_msg, asst_msg_id, cancel, snap))
+        .insert(spec.thread_id.to_owned(), cancel.clone());
+    let mut snap = finish_ws_update(g, Some(spec.thread_id.to_owned()));
+    let dispatched_attachments = if spec.consume_attachments {
+        let taken = g
+            .workspace_agent
+            .thread_mut_by_id(spec.thread_id)
+            .map(|t| std::mem::take(&mut t.attachments))
+            .unwrap_or_default();
+        if !taken.is_empty() {
+            g.workspace_agent.persist_thread_snapshot(spec.thread_id);
+            snap = g.workspace_agent.snapshot(spec.policy_epoch);
+        }
+        if spec.restore_draft_on_fail {
+            taken
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok((
+        run_gen,
+        user_msg,
+        asst_msg_id,
+        cancel,
+        dispatched_attachments,
+        snap,
+    ))
 }
 
 fn active_patch_and_grant_locked(
@@ -3076,11 +3145,11 @@ impl DesktopService {
         &self,
         mode: ChatMode,
         title: Option<String>,
-    ) -> WorkspaceAgentSnapshot {
+    ) -> Option<(String, WorkspaceAgentSnapshot)> {
         let _ = self.refresh_local_models_off_lock();
         let mut g = self.lock_inner();
         if g.meta.locked {
-            return g.workspace_agent.snapshot(g.meta.policy_epoch);
+            return None;
         }
         let saved = g.workspace_agent.default_saved();
         let choice = g.workspace_agent.resolve_default_local_model_choice();
@@ -3093,7 +3162,8 @@ impl DesktopService {
         );
         let id = g.workspace_agent.insert_and_activate_thread(t, 0);
         g.workspace_agent.sync_worker_contract_for_active();
-        finish_ws_update(&mut g, Some(id))
+        let snap = finish_ws_update(&mut g, Some(id.clone()));
+        Some((id, snap))
     }
 
     /// Opens a fresh, isolated **Local-only** thread for a Work sphere handoff (POIDH /
@@ -3455,64 +3525,6 @@ impl DesktopService {
             broadcast_workspace_update(&mut g, changed_tid);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
-    }
-
-    /// Deletes a conversation: stops active runs & owned guest immediately, then removes sealed
-    /// ciphertext from disk BEFORE dropping the thread from memory.
-    pub fn workspace_delete_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
-        let _ = g
-            .workspace_agent
-            .halt_thread_run(thread_id, "thread_deleted", true);
-        if let Err(err) = g
-            .workspace_agent
-            .gate_store
-            .tombstone_delete_session(thread_id)
-        {
-            let msg = err.to_string();
-            if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
-                t.persistence_error = Some(msg.clone());
-                t.log_event(
-                    "storage_error",
-                    format!("Delete failed (file still on disk — retry Delete): {msg}"),
-                );
-                t.updated_at = short_now();
-            }
-            return g.workspace_agent.snapshot(g.meta.policy_epoch);
-        }
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
-            t.thread_generation = t.thread_generation.saturating_add(1);
-            t.clear_staged_review();
-            t.draft.clear();
-        }
-        g.workspace_agent.clear_thread_commit_intents(thread_id);
-        g.workspace_agent.saved_chat_meta.remove(thread_id);
-        g.workspace_agent
-            .deleted_thread_ids
-            .insert(thread_id.to_owned());
-        let removed_rev: u64 = g
-            .workspace_agent
-            .threads
-            .iter()
-            .filter(|t| t.id == thread_id)
-            .map(|t| t.search_content_rev)
-            .fold(0u64, u64::wrapping_add);
-        g.workspace_agent.threads.retain(|t| t.id != thread_id);
-        g.workspace_agent.search_revision = g
-            .workspace_agent
-            .search_revision
-            .wrapping_add(removed_rev)
-            .wrapping_add(1);
-        if g.workspace_agent.threads.is_empty() {
-            let saved = g.workspace_agent.default_saved();
-            let choice = g.workspace_agent.resolve_default_local_model_choice();
-            let fresh = new_empty_thread("New conversation", ChatMode::Ask, saved, None, choice);
-            let _ = g.workspace_agent.insert_and_activate_thread(fresh, 0);
-        } else if g.workspace_agent.active_thread_id == thread_id {
-            g.workspace_agent.active_thread_id = g.workspace_agent.threads[0].id.clone();
-        }
-        g.workspace_agent.sync_worker_contract_for_active();
-        finish_ws_update(&mut g, None)
     }
 
     /// Updates ONLY the default `save_history_enabled` preference for future chats without
@@ -4861,7 +4873,13 @@ impl DesktopService {
             g.workspace_agent.worker_contract = launch_contract;
         }
 
-        let pref_audit = resolve_turn_preferences(&g, mode, route_def.is_cloud, exclude_personal);
+        let (pref_audit, transient_included_prefs) = resolve_turn_preferences_for_thread(
+            &g,
+            thread_id,
+            mode,
+            route_def.is_cloud,
+            exclude_personal,
+        );
 
         // Ask mode: dispatch through real `cloak-door` (zero fake echo or fabricated receipt!).
         if mode == ChatMode::Ask {
@@ -4879,7 +4897,7 @@ impl DesktopService {
                 attachments: &turn_attachments,
                 history: &history,
                 compacted_summary: compacted_context_summary.as_deref(),
-                included_prefs: &pref_audit.included_items,
+                included_prefs: &transient_included_prefs,
                 profile,
                 offline,
                 tor_available,
@@ -4910,33 +4928,21 @@ impl DesktopService {
                 model_id.clone().unwrap_or_else(|| "local".into())
             };
             let data_dir = active_data_dir(&g);
-            let (run_gen, user_msg, asst_msg_id, cancel, mut snap) = dispatch_async_turn_locked(
-                &mut g,
-                thread_id,
-                mode,
-                trimmed,
-                (&route_id, model_id.as_deref(), &task_model_label),
-                pref_audit,
-                upgrade_note,
-            )?;
-            let dispatched_attachments = if explicit_attachments.is_none() {
-                let taken = g
-                    .workspace_agent
-                    .thread_mut_by_id(thread_id)
-                    .map(|t| std::mem::take(&mut t.attachments))
-                    .unwrap_or_default();
-                if !taken.is_empty() {
-                    g.workspace_agent.persist_thread_snapshot(thread_id);
-                    snap = g.workspace_agent.snapshot(policy_epoch);
-                }
-                if restore_draft_on_fail {
-                    taken
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
+            let (run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
+                dispatch_async_turn_locked(
+                    &mut g,
+                    AsyncTurnSpec {
+                        thread_id,
+                        mode,
+                        trimmed,
+                        route_and_model: (&route_id, model_id.as_deref(), &task_model_label),
+                        pref_audit,
+                        upgrade_prompt: upgrade_note,
+                        consume_attachments: explicit_attachments.is_none(),
+                        restore_draft_on_fail,
+                        policy_epoch,
+                    },
+                )?;
             drop(g);
             spawn_ask_turn(
                 self.runtime_bridge(),
@@ -5029,34 +5035,21 @@ impl DesktopService {
         match agent_prepared {
             Ok(prepared) => {
                 let pref_rev = pref_audit.preference_revision;
-                let (run_gen, user_msg, asst_msg_id, cancel, mut snap) =
+                let (run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
                     dispatch_async_turn_locked(
                         &mut g,
-                        thread_id,
-                        mode,
-                        trimmed,
-                        (&route_id, model_id.as_deref(), &model_name),
-                        pref_audit,
-                        None,
+                        AsyncTurnSpec {
+                            thread_id,
+                            mode,
+                            trimmed,
+                            route_and_model: (&route_id, model_id.as_deref(), &model_name),
+                            pref_audit,
+                            upgrade_prompt: None,
+                            consume_attachments: explicit_attachments.is_none(),
+                            restore_draft_on_fail,
+                            policy_epoch,
+                        },
                     )?;
-                let dispatched_attachments = if explicit_attachments.is_none() {
-                    let taken = g
-                        .workspace_agent
-                        .thread_mut_by_id(thread_id)
-                        .map(|t| std::mem::take(&mut t.attachments))
-                        .unwrap_or_default();
-                    if !taken.is_empty() {
-                        g.workspace_agent.persist_thread_snapshot(thread_id);
-                        snap = g.workspace_agent.snapshot(policy_epoch);
-                    }
-                    if restore_draft_on_fail {
-                        taken
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
                 drop(g);
                 spawn_agent_turn(
                     self.runtime_bridge(),

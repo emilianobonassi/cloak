@@ -1386,12 +1386,12 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
         emit_pass(id, tid);
     }
 
-    let seed_tid = svc
+    let (seed_tid, _) = svc
         .workspace_new_thread(
             cloak_desktop_service::domains::workspace_agent::ChatMode::Ask,
             Some("Wave 6C Seed".into()),
         )
-        .active_thread_id;
+        .expect("unlocked new thread");
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| v.select_sphere(CloakSphere::Local, window, cx));
         window.render_frame(cx);

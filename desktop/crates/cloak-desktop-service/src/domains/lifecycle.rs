@@ -490,6 +490,7 @@ impl DesktopService {
                 g.meta.locked = true;
                 g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
                 g.pending_presence_nonces.clear();
+                crate::domains::preferences::clear_all_chat_notes(&mut g);
                 g.meta.lock_reason = Some(match event {
                     LifecycleEvent::LeavePrivateFunds => "Locked when leaving Private Funds".into(),
                     LifecycleEvent::RailChanged { ref new_rail } => {
@@ -599,6 +600,7 @@ impl DesktopService {
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
                 g.pending_presence_nonces.clear();
+                crate::domains::preferences::clear_all_chat_notes(&mut g);
                 g.ledger.save_meta(&g.meta)?;
                 g.ledger_was_fresh = false;
                 #[cfg(any(test, feature = "fixture-pilot"))]

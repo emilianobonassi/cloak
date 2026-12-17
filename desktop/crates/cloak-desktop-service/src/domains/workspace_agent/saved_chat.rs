@@ -733,6 +733,28 @@ pub(crate) fn scope_for_thread(g: &ServiceInner, t: &ConversationThread) -> Save
     }
 }
 
+fn pending_save_targets_locked(g: &ServiceInner) -> Vec<FlushSaveTarget> {
+    g.workspace_agent
+        .threads
+        .iter()
+        .filter_map(|t| {
+            let meta = g.workspace_agent.saved_chat_meta.get(&t.id);
+            let latest = meta.map_or(0, |m| m.latest_snapshot_seq);
+            let acked = meta.map_or(0, |m| m.acked_snapshot_seq);
+            let pending_unsaved = meta.is_some_and(|m| m.pending_retention_unsaved);
+            let has_err =
+                meta.is_some_and(|m| m.last_save_error.is_some()) || t.persistence_error.is_some();
+            let active_disk = t.saved && !g.workspace_agent.paranoid_mode;
+            (pending_unsaved || (active_disk && (latest > acked || has_err))).then(|| {
+                FlushSaveTarget {
+                    thread_id: t.id.clone(),
+                    target_snapshot_seq: latest,
+                }
+            })
+        })
+        .collect()
+}
+
 fn unresolved_op_ids_for_thread_locked(
     wa: &WorkspaceAgentState,
     thread_id: &str,
@@ -1999,31 +2021,20 @@ impl DesktopService {
         build_thread_view_locked(&g, thread_id)
     }
 
+    /// Returns all threads currently holding pending/errored durable saves (including
+    /// `pending_retention_unsaved` even when `!saved`). Strictly read-only.
+    pub fn chat_pending_save_targets(&self) -> Vec<FlushSaveTarget> {
+        let g = self.lock_inner();
+        pending_save_targets_locked(&g)
+    }
+
     /// Flushes all requested `(thread_id, target_snapshot_seq)` entries (or every thread with
     /// pending/errored saves when `targets` is empty) and reports per-thread outcomes without
     /// hiding failures.
     pub fn chat_flush_pending_saves(&self, targets: &[FlushSaveTarget]) -> Vec<FlushSaveResult> {
         let mut g = self.lock_inner();
         let effective_targets: Vec<FlushSaveTarget> = if targets.is_empty() {
-            g.workspace_agent
-                .threads
-                .iter()
-                .filter_map(|t| {
-                    let meta = g.workspace_agent.saved_chat_meta.get(&t.id);
-                    let latest = meta.map_or(0, |m| m.latest_snapshot_seq);
-                    let acked = meta.map_or(0, |m| m.acked_snapshot_seq);
-                    let pending_unsaved = meta.is_some_and(|m| m.pending_retention_unsaved);
-                    let has_err = meta.is_some_and(|m| m.last_save_error.is_some())
-                        || t.persistence_error.is_some();
-                    let active_disk = t.saved && !g.workspace_agent.paranoid_mode;
-                    (pending_unsaved || (active_disk && (latest > acked || has_err))).then(|| {
-                        FlushSaveTarget {
-                            thread_id: t.id.clone(),
-                            target_snapshot_seq: latest,
-                        }
-                    })
-                })
-                .collect()
+            pending_save_targets_locked(&g)
         } else {
             targets.to_vec()
         };
@@ -2112,6 +2123,11 @@ impl DesktopService {
         policy: DeleteThreadPolicy,
     ) -> Result<WorkspaceAgentSnapshot, DeleteThreadError> {
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return Err(DeleteThreadError::Storage(
+                "Cloak is locked; unlock before deleting a conversation.".into(),
+            ));
+        }
         if g.workspace_agent.thread_by_id(thread_id).is_none() {
             return Err(DeleteThreadError::NotFound);
         }
@@ -2174,6 +2190,7 @@ impl DesktopService {
             }
         }
 
+        crate::domains::preferences::clear_chat_notes_for_thread(&mut g, thread_id);
         g.workspace_agent.saved_chat_meta.remove(thread_id);
         g.workspace_agent
             .deleted_thread_ids
@@ -2416,7 +2433,8 @@ mod saved_chat_rev1_1_tests {
         let _ = svc.chat_edit_draft(&tid, 0, "work in progress").unwrap();
         let other_tid = svc
             .workspace_new_thread(ChatMode::Ask, None)
-            .active_thread_id;
+            .expect("unlocked new thread")
+            .0;
         let _ = svc.chat_set_saved(&other_tid, true).unwrap();
 
         let proj_dir = dir.path().join("sample_proj");
@@ -3671,5 +3689,95 @@ mod saved_chat_rev1_1_tests {
                 .iter()
                 .any(|w| w.id == wi_j.id)
         );
+    }
+
+    #[test]
+    fn locked_new_thread_and_delete_preserve_original_and_pending_targets() {
+        let (_dir, svc, tid) = open_test_service();
+        let _ = svc.chat_set_saved(&tid, true).unwrap();
+        let _ = svc.chat_edit_draft(&tid, 0, "keep original draft").unwrap();
+        {
+            let mut g = svc.lock_inner();
+            g.meta.locked = true;
+        }
+        assert!(
+            svc.workspace_new_thread(ChatMode::Ask, Some("Blocked".into()))
+                .is_none()
+        );
+        assert!(
+            svc.chat_delete_thread(&tid, DeleteThreadPolicy::default())
+                .is_err()
+        );
+        let preserved = svc
+            .chat_get_thread(&tid)
+            .expect("original thread survives lock");
+        assert_eq!(preserved.draft, "keep original draft");
+        {
+            let mut g = svc.lock_inner();
+            g.meta.locked = false;
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(&tid) {
+                t.saved = false;
+            }
+            if let Some(m) = g.workspace_agent.saved_chat_meta.get_mut(&tid) {
+                m.pending_retention_unsaved = true;
+            }
+        }
+        assert!(
+            svc.chat_pending_save_targets()
+                .iter()
+                .any(|t| t.thread_id == tid)
+        );
+    }
+
+    #[test]
+    fn chat_only_notes_match_preview_and_ask_and_stay_scoped_to_thread() {
+        let (_dir, svc, tid_a) = open_test_service();
+        let (tid_b, _) = svc
+            .workspace_new_thread(ChatMode::Ask, Some("Thread B".into()))
+            .expect("thread b");
+        {
+            let mut g = svc.lock_inner();
+            g.preferences.chat_personalization_enabled = true;
+        }
+        let phrase = "always reply in haiku format";
+        let _ = svc
+            .save_just_this_chat_preference_for_thread(&tid_a, phrase, None)
+            .expect("save chat note");
+        let req = cloak_preferences::ResolveRequest::for_local_chat();
+        let rep_a = svc.provenance_breakdown_for_thread(&tid_a, &req).unwrap();
+        let rep_b = svc.provenance_breakdown_for_thread(&tid_b, &req).unwrap();
+        assert!(rep_a.included.iter().any(|r| r.text_preview == phrase));
+        assert!(!rep_b.included.iter().any(|r| r.text_preview == phrase));
+        {
+            let g = svc.lock_inner();
+            let (audit_a, prompt_a) = super::super::resolve_turn_preferences_for_thread(
+                &g,
+                &tid_a,
+                ChatMode::Ask,
+                false,
+                false,
+            );
+            let (_, prompt_b) = super::super::resolve_turn_preferences_for_thread(
+                &g,
+                &tid_b,
+                ChatMode::Ask,
+                false,
+                false,
+            );
+            let (_, prompt_cloud) = super::super::resolve_turn_preferences_for_thread(
+                &g,
+                &tid_a,
+                ChatMode::Ask,
+                true,
+                false,
+            );
+            assert!(prompt_a.iter().any(|p| p == phrase));
+            assert!(!audit_a.included_items.iter().any(|p| p == phrase));
+            assert!(!prompt_b.iter().any(|p| p == phrase));
+            assert!(!prompt_cloud.iter().any(|p| p == phrase));
+        }
+        svc.chat_delete_thread(&tid_a, DeleteThreadPolicy::default())
+            .expect("delete tid_a");
+        assert!(svc.ephemeral_chat_preferences_for_thread(&tid_a).is_empty());
     }
 }

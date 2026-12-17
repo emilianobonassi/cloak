@@ -15,9 +15,9 @@ use cloak_preferences::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 use uuid::Uuid;
 
 use crate::domains::types::ServiceError;
@@ -130,38 +130,64 @@ pub struct PreferenceProvenanceReport {
     pub warnings: Vec<String>,
 }
 
-type ChatNotes = BTreeMap<(PathBuf, String), Vec<EphemeralChatPreference>>;
+const CHAT_PREFS_HEADER: &str = "Follow these user preferences when answering:\n";
 
-// Lock the service first so a save cannot put a note back after revocation.
-fn ephemeral_store() -> MutexGuard<'static, ChatNotes> {
-    static STORE: Mutex<ChatNotes> = Mutex::new(BTreeMap::new());
-    STORE.lock().unwrap_or_else(|e| e.into_inner())
+fn chat_note_key_for_thread(g: &ServiceInner, thread_id: &str) -> Option<(String, u64)> {
+    g.workspace_agent
+        .thread_by_id(thread_id)
+        .map(|t| (t.id.clone(), t.thread_generation))
 }
 
-fn chat_key(g: &ServiceInner) -> (PathBuf, String) {
-    (
-        g.db_path.clone(),
-        g.workspace_agent.active_thread_id.clone(),
-    )
-}
-
-fn chat_notes(g: &ServiceInner) -> Vec<EphemeralChatPreference> {
-    ephemeral_store()
-        .get(&chat_key(g))
+pub(crate) fn chat_notes_for_thread(
+    g: &ServiceInner,
+    thread_id: &str,
+) -> Vec<EphemeralChatPreference> {
+    let Some(key) = chat_note_key_for_thread(g, thread_id) else {
+        return Vec::new();
+    };
+    g.ephemeral_chat_notes
+        .get(&key)
         .cloned()
         .unwrap_or_default()
 }
 
-fn clear_chat_notes(g: &ServiceInner) -> usize {
-    let mut cleared = 0;
-    ephemeral_store().retain(|(path, _), notes| {
-        if path == &g.db_path {
-            cleared += notes.len();
-            return false;
-        }
-        true
-    });
+pub(crate) fn clear_chat_notes_for_thread(g: &mut ServiceInner, thread_id: &str) {
+    g.ephemeral_chat_notes
+        .retain(|(tid, _), _| tid != thread_id);
+}
+
+pub(crate) fn clear_all_chat_notes(g: &mut ServiceInner) -> usize {
+    let cleared: usize = g.ephemeral_chat_notes.values().map(Vec::len).sum();
+    g.ephemeral_chat_notes.clear();
     cleared
+}
+
+fn formatted_chat_prefs_bytes(items: &[String]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let body: usize = items.iter().map(|p| 2 + p.len()).sum();
+    CHAT_PREFS_HEADER.len() + body + items.len().saturating_sub(1)
+}
+
+pub(crate) fn partition_chat_notes_for_budget(
+    base_items: &[String],
+    notes: &[EphemeralChatPreference],
+    budget_bytes: usize,
+) -> (Vec<EphemeralChatPreference>, Vec<EphemeralChatPreference>) {
+    let mut prompt = base_items.to_vec();
+    let mut included = Vec::new();
+    let mut omitted = Vec::new();
+    for note in notes {
+        prompt.push(note.text.clone());
+        if formatted_chat_prefs_bytes(&prompt) <= budget_bytes {
+            included.push(note.clone());
+        } else {
+            prompt.pop();
+            omitted.push(note.clone());
+        }
+    }
+    (included, omitted)
 }
 
 fn strip_capture_prefix(raw: &str) -> String {
@@ -493,24 +519,39 @@ impl DesktopService {
         text: &str,
         dismiss_candidate_id: Option<Uuid>,
     ) -> Result<EphemeralChatPreference, ServiceError> {
+        let tid = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .active_thread_id
+            .clone();
+        self.save_just_this_chat_preference_for_thread(&tid, text, dismiss_candidate_id)
+    }
+
+    /// Saves a session-only preference scoped strictly to `(thread_id, thread_generation)` in RAM.
+    pub fn save_just_this_chat_preference_for_thread(
+        &self,
+        thread_id: &str,
+        text: &str,
+        dismiss_candidate_id: Option<Uuid>,
+    ) -> Result<EphemeralChatPreference, ServiceError> {
         let scrubbed = scrub_and_validate_text(text, "session note")?;
         let mut g = self.unlocked_preference_session("saving a preference for this chat")?;
+        let key = chat_note_key_for_thread(&g, thread_id)
+            .ok_or_else(|| ServiceError::NotFound(thread_id.to_owned()))?;
         let entry = EphemeralChatPreference {
             id: Uuid::new_v4(),
             text: scrubbed,
             created_at: Utc::now().format("%H:%M:%S").to_string(),
         };
-        {
-            let mut map = ephemeral_store();
-            let notes = map.entry(chat_key(&g)).or_default();
-            if notes.len() >= 64 {
-                return Err(ServiceError::ExecutionBlocked(
-                    "This chat has 64 temporary preferences. Remove one before adding another."
-                        .into(),
-                ));
-            }
-            notes.push(entry.clone());
+        let notes = g.ephemeral_chat_notes.entry(key).or_default();
+        if notes.len() >= 64 {
+            return Err(ServiceError::ExecutionBlocked(
+                "This chat has 64 temporary preferences. Remove one before adding another.".into(),
+            ));
         }
+        notes.push(entry.clone());
         if let Some(cand_id) = dismiss_candidate_id {
             let mut proposed = g.preferences.clone();
             if proposed.dismiss_item(cand_id).is_ok()
@@ -535,22 +576,44 @@ impl DesktopService {
         Ok(entry)
     }
 
-    /// Strictly read-only listing of ephemeral "Just this chat" preferences.
+    /// Strictly read-only listing of ephemeral "Just this chat" preferences for the active chat.
     pub fn ephemeral_chat_preferences(&self) -> Vec<EphemeralChatPreference> {
-        chat_notes(&self.inner.lock().expect("service lock"))
+        let g = self.inner.lock().expect("service lock");
+        chat_notes_for_thread(&g, &g.workspace_agent.active_thread_id)
+    }
+
+    /// Strictly read-only listing of ephemeral "Just this chat" preferences for `thread_id`.
+    pub fn ephemeral_chat_preferences_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Vec<EphemeralChatPreference> {
+        let g = self.inner.lock().expect("service lock");
+        chat_notes_for_thread(&g, thread_id)
     }
 
     pub fn remove_ephemeral_chat_preference(&self, id: Uuid) {
-        let g = self.inner.lock().expect("service lock");
+        let tid = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .active_thread_id
+            .clone();
+        self.remove_ephemeral_chat_preference_for_thread(&tid, id);
+    }
+
+    pub fn remove_ephemeral_chat_preference_for_thread(&self, thread_id: &str, id: Uuid) {
+        let mut g = self.inner.lock().expect("service lock");
         if g.meta.locked {
             return;
         }
-        let key = chat_key(&g);
-        let mut map = ephemeral_store();
-        if let Some(notes) = map.get_mut(&key) {
+        let Some(key) = chat_note_key_for_thread(&g, thread_id) else {
+            return;
+        };
+        if let Some(notes) = g.ephemeral_chat_notes.get_mut(&key) {
             notes.retain(|note| note.id != id);
             if notes.is_empty() {
-                map.remove(&key);
+                g.ephemeral_chat_notes.remove(&key);
             }
         }
     }
@@ -777,9 +840,33 @@ impl DesktopService {
         &self,
         req: &ResolveRequest,
     ) -> Result<PreferenceProvenanceReport, ServiceError> {
-        let (doc, notes) = {
+        let tid = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .active_thread_id
+            .clone();
+        self.provenance_breakdown_for_thread(&tid, req)
+    }
+
+    /// Thread-scoped plain-English provenance report using the same note-budget rule as Local Ask.
+    pub fn provenance_breakdown_for_thread(
+        &self,
+        thread_id: &str,
+        req: &ResolveRequest,
+    ) -> Result<PreferenceProvenanceReport, ServiceError> {
+        let (doc, notes, isolated) = {
             let g = self.inner.lock().expect("service lock");
-            (g.preferences.clone(), chat_notes(&g))
+            let iso = g
+                .workspace_agent
+                .thread_by_id(thread_id)
+                .is_some_and(|t| t.exclude_personal_context);
+            (
+                g.preferences.clone(),
+                chat_notes_for_thread(&g, thread_id),
+                iso,
+            )
         };
         let resolved = resolve_preferences(&doc, req)?;
         let mut included: Vec<ProvenanceRow> = resolved
@@ -803,39 +890,57 @@ impl DesktopService {
         let mut excluded = Vec::new();
         let mut estimated_bytes = resolved.estimated_bytes;
 
-        for ep in notes {
-            let text_bytes = ep.text.len();
-            let row = ProvenanceRow {
+        let base_items: Vec<String> = resolved
+            .selected_items
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
+        let make_note_row =
+            |ep: EphemeralChatPreference, detail: &str, bytes: usize| ProvenanceRow {
                 id: format!("chat-only:{}", ep.id),
                 label: "Just this chat".into(),
                 text_preview: ep.text,
                 source_label: format!("Session only · {} (not saved to disk)", ep.created_at),
-                reason_detail: match (req.destination, resolved.personalization_active) {
-                    (ResolutionDestination::LocalChat, true) => {
-                        "Included for this chat session only.".into()
-                    }
-                    (ResolutionDestination::LocalChat, false) => {
-                        "Excluded because Chat personalization is turned off.".into()
-                    }
-                    (ResolutionDestination::LocalCloakAgent, _) => {
-                        "Session-only note for Local Chat (not sent to Local Agent).".into()
-                    }
-                },
-                bytes: if req.destination == ResolutionDestination::LocalChat
-                    && resolved.personalization_active
-                {
-                    text_bytes
-                } else {
-                    0
-                },
+                reason_detail: detail.into(),
+                bytes,
             };
-            match (req.destination, resolved.personalization_active) {
-                (ResolutionDestination::LocalChat, true) => {
-                    estimated_bytes = estimated_bytes.saturating_add(row.bytes);
-                    included.push(row);
+        if req.destination == ResolutionDestination::LocalChat
+            && resolved.personalization_active
+            && !isolated
+        {
+            let (fit, omitted) =
+                partition_chat_notes_for_budget(&base_items, &notes, req.budget_bytes);
+            if !fit.is_empty() {
+                let mut combined = base_items.clone();
+                for ep in fit {
+                    let b = 2 + ep.text.len();
+                    combined.push(ep.text.clone());
+                    included.push(make_note_row(ep, "Included for this chat session only.", b));
                 }
-                (ResolutionDestination::LocalChat, false) => excluded.push(row),
-                (ResolutionDestination::LocalCloakAgent, _) => available.push(row),
+                estimated_bytes = estimated_bytes.max(formatted_chat_prefs_bytes(&combined));
+            }
+            for ep in omitted {
+                excluded.push(make_note_row(
+                    ep,
+                    "Excluded because it exceeds the local chat preference budget.",
+                    0,
+                ));
+            }
+        } else {
+            let detail = if req.destination == ResolutionDestination::LocalCloakAgent {
+                "Session-only note for Local Chat (not sent to Local Agent)."
+            } else if isolated {
+                "Excluded for isolated work thread."
+            } else {
+                "Excluded because Chat personalization is turned off."
+            };
+            for ep in notes {
+                let row = make_note_row(ep, detail, 0);
+                if req.destination == ResolutionDestination::LocalCloakAgent {
+                    available.push(row);
+                } else {
+                    excluded.push(row);
+                }
             }
         }
         let estimated_tokens = estimated_bytes.div_ceil(4);
@@ -940,7 +1045,7 @@ impl DesktopService {
         g.preferences = proposed;
         g.pending_share_plan = None;
         g.workspace_agent.enforce_preference_revocation(new_rev);
-        clear_chat_notes(&g);
+        clear_all_chat_notes(&mut g);
         run.patch_invalidated = true;
         run.revoked = true;
         run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
@@ -989,7 +1094,7 @@ impl DesktopService {
         }
         let invalidated_share_plan = g.pending_share_plan.take().is_some();
         g.workspace_agent.enforce_preference_revocation(new_rev);
-        let cleared_ephemeral_count = clear_chat_notes(&g);
+        let cleared_ephemeral_count = clear_all_chat_notes(&mut g);
         broadcast_workspace_update(&mut g, None);
         drop(g);
 
