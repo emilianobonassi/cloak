@@ -772,9 +772,6 @@ impl SiwaIdentityManager {
         })
     }
 
-    /// Issues a bounded [`SiwaActionGrant`] allowing `caller` to execute ONLY
-    /// `allowed_actions` on `allowed_origins` for `agent_id`.
-    #[allow(clippy::too_many_arguments)]
     fn resolve_grant_origins(
         &self,
         allowed_origins: Vec<String>,
@@ -819,6 +816,9 @@ impl SiwaIdentityManager {
         }
     }
 
+    /// Issues a bounded [`SiwaActionGrant`] allowing `caller` to execute ONLY
+    /// `allowed_actions` on `allowed_origins` for `agent_id`.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_action_grant(
         &self,
         agent_id: Uuid,
