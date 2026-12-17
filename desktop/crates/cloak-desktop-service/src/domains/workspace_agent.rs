@@ -2875,23 +2875,28 @@ impl DesktopService {
         run_gen: u64,
         intent_store: &CommitIntentStore,
     ) -> Result<ReviewState, String> {
-        if !verify_mutation_fence(
-            &self.lock_inner(),
-            &commit.thread_id,
-            policy_epoch,
-            grant,
-            &commit.patch_id,
-            candidate_digest,
-            run_gen,
-        ) {
-            return Err(if commit.undo {
-                "Folder grant or security posture changed before reverting files."
+        let fence_ok = || -> Result<(), String> {
+            if verify_mutation_fence(
+                &self.lock_inner(),
+                &commit.thread_id,
+                policy_epoch,
+                grant,
+                &commit.patch_id,
+                candidate_digest,
+                run_gen,
+            ) {
+                Ok(())
             } else {
-                "Folder grant or security posture changed before writing."
+                Err(if commit.undo {
+                    "Folder grant or security posture changed before reverting files."
+                } else {
+                    "Folder grant or security posture changed before writing."
+                }
+                .into())
             }
-            .into());
-        }
-        Ok(commit.commit(intent_store))
+        };
+        fence_ok()?;
+        Ok(commit.commit_with_gate(intent_store, fence_ok))
     }
     /// Recomputes the local-model catalog & free disk guidance strictly off-lock, swaps the
     /// cached `Arc<[LocalPickerModel]>` atomically if generation still matches, and notifies
@@ -2975,6 +2980,9 @@ impl DesktopService {
     ) -> WorkspaceAgentSnapshot {
         let _ = self.refresh_local_models_off_lock();
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return g.workspace_agent.snapshot(g.meta.policy_epoch);
+        }
         let saved = g.workspace_agent.default_saved();
         let choice = g.workspace_agent.resolve_default_local_model_choice();
         let t = new_empty_thread(
@@ -3059,6 +3067,9 @@ impl DesktopService {
 
     pub fn workspace_select_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return g.workspace_agent.snapshot(g.meta.policy_epoch);
+        }
         if g.workspace_agent.threads.iter().any(|t| t.id == thread_id)
             && g.workspace_agent.active_thread_id != thread_id
         {
@@ -3409,6 +3420,9 @@ impl DesktopService {
     /// altering or deleting any existing saved chat (including the currently active chat).
     pub fn workspace_set_default_save_history(&self, enabled: bool) -> WorkspaceAgentSnapshot {
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return g.workspace_agent.snapshot(g.meta.policy_epoch);
+        }
         g.workspace_agent.save_history_enabled = enabled;
         g.workspace_agent.sync_worker_contract_for_active();
         finish_ws_update(&mut g, None)

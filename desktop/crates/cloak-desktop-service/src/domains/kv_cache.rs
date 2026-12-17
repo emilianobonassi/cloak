@@ -1777,6 +1777,9 @@ impl DesktopService {
         &self,
         persist: bool,
     ) -> Result<KvCacheRuntimeSnapshot, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before changing KV cache persistence.".into());
+        }
         let slot = kv_slot_for_service(self);
         let _op_guard = slot.kv_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data_dir = self.data_dir();
@@ -1907,6 +1910,9 @@ impl DesktopService {
     /// `Ephemeral` handle), records honest partial failures, rotates the live session key, and
     /// re-reads real remaining disk entries/bytes.
     pub fn kv_cache_shred_all(&self) -> Result<KvCacheShredOutcome, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before shredding the encrypted KV cache.".into());
+        }
         let slot = kv_slot_for_service(self);
         if slot
             .shred_in_flight
@@ -2026,6 +2032,9 @@ impl DesktopService {
         &self,
         mutate: impl FnOnce(&mut LocalInferencePolicy),
     ) -> Result<LocalInferencePolicy, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before updating local inference settings.".into());
+        }
         let slot = kv_slot_for_service(self);
         let _lock = slot
             .inference_policy_lock

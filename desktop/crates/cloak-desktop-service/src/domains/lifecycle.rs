@@ -509,13 +509,30 @@ impl DesktopService {
             | LifecycleEvent::EmergencyLockdown
             | LifecycleEvent::OfflineEnforced(true)
             | LifecycleEvent::SecurityProfileChanged(_) => {
-                if let LifecycleEvent::SecurityProfileChanged(prof) = event
-                    && g.door_gateway.is_paranoid_locked_against(prof)
-                {
-                    return Err(ServiceError::ExecutionBlocked(
-                        "Connections are locked to Anonymous cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first."
-                            .into(),
-                    ));
+                if let LifecycleEvent::SecurityProfileChanged(prof) = event {
+                    let rank = |p: SecurityProfile| match p {
+                        SecurityProfile::LocalOnly => 0u8,
+                        SecurityProfile::AnonCloud => 1u8,
+                        SecurityProfile::PrivateCloud => 2u8,
+                    };
+                    let cur = wire_to_profile(&g.meta.security_profile);
+                    if g.meta.locked && rank(prof) > rank(cur) {
+                        return Err(ServiceError::ExecutionBlocked(
+                            "Unlock Cloak before widening Security Profile.".into(),
+                        ));
+                    }
+                    if g.meta.offline_session_enforced && prof != SecurityProfile::LocalOnly {
+                        return Err(ServiceError::ExecutionBlocked(
+                            "Disable Offline Session before selecting a cloud Security Profile."
+                                .into(),
+                        ));
+                    }
+                    if g.door_gateway.is_paranoid_locked_against(prof) {
+                        return Err(ServiceError::ExecutionBlocked(
+                            "Connections are locked to Anonymous cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first."
+                                .into(),
+                        ));
+                    }
                 }
                 hard_locked = true;
                 g.pending_oauth_callbacks.clear();
@@ -609,6 +626,11 @@ impl DesktopService {
                 message = reason;
             }
             LifecycleEvent::OfflineEnforced(false) => {
+                if g.meta.locked {
+                    return Err(ServiceError::ExecutionBlocked(
+                        "Unlock Cloak before disabling Offline Session.".into(),
+                    ));
+                }
                 g.meta.offline_session_enforced = false;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
@@ -649,6 +671,10 @@ impl DesktopService {
             if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
                 let _ =
                     self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);
+            }
+            if locked || cur_profile != SecurityProfile::PrivateCloud || cur_offline {
+                let _ = self.voice_enforce_policy_teardown();
+                self.model_share_enforce_policy_teardown_async(cur_profile, cur_offline);
             }
             if let Some(action) = door_action {
                 self.door_gateway_handle_lifecycle(action);

@@ -455,7 +455,17 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn require_local_downloads_allowed(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_any_break_ui_active(cx) {
+            return false;
+        }
         let live = self.session.read(cx).clone();
+        if live.locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            self.set_local_status_notice(
+                "Unlock Cloak before starting local downloads.".into(),
+                cx,
+            );
+            return false;
+        }
         if direct_downloads_allowed(live.security_profile, live.offline_session_enforced) {
             return true;
         }
@@ -601,6 +611,9 @@ pub(crate) fn render_inline_mode_switch_bar(
                     switch_label,
                     Btn::Primary,
                     cx.listener(move |this, _, _, cx| {
+                        if this.session.read(cx).locked || this.is_any_break_ui_active(cx) {
+                            return;
+                        }
                         if offline_enforced {
                             let _ = this
                                 .service

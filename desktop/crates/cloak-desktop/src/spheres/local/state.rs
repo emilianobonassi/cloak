@@ -795,6 +795,7 @@ impl LocalUiState {
         self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
         self.kv_cache_busy = false;
         self.pqc_audit_gen = self.pqc_audit_gen.saturating_add(1);
+        self.pqc_audit_running = false;
         self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
         self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
         self.website_open_gen = self.website_open_gen.saturating_add(1);
@@ -851,6 +852,7 @@ impl LocalUiState {
         self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
         self.kv_cache_busy = false;
         self.pqc_audit_gen = self.pqc_audit_gen.saturating_add(1);
+        self.pqc_audit_running = false;
         self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
         self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
         self.studio_import_gen = self.studio_import_gen.saturating_add(1);

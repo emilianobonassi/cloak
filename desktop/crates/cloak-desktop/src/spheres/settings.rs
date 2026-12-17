@@ -4,10 +4,9 @@ mod schema;
 mod tabs_primary;
 mod tabs_system;
 
-pub(crate) use self::schema::{ExternalConfirmOrigin, mirror_matches_any_shortcut};
+pub(crate) use self::schema::{ExternalConfirmOrigin, SettingsGlobal, mirror_matches_any_shortcut};
 use self::schema::{
-    PersistedSettings, SettingsGlobal, SettingsInputField, SettingsTab, SettingsUiState,
-    search_settings,
+    PersistedSettings, SettingsInputField, SettingsTab, SettingsUiState, search_settings,
 };
 use self::tabs_primary::CROSS_SPHERE_SEARCH_TARGETS;
 use crate::state::AppSession;
@@ -213,8 +212,13 @@ impl WorkspaceWindow {
                         format!("{prefix}-ext-copy"),
                         "Copy Link",
                         BtnStyle::Default,
-                        false,
+                        self.session.read(cx).locked || self.is_any_break_ui_active(cx),
                         move |this, _, cx| {
+                            if this.is_any_break_ui_active(cx)
+                                || !this.service.snapshot().is_ok_and(|s| !s.locked)
+                            {
+                                return;
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
                             this.clear_shared_external_browser_confirm(origin, cx);
                             fb_copy(
@@ -230,12 +234,13 @@ impl WorkspaceWindow {
                             format!("{prefix}-ext-open"),
                             "Confirm Open",
                             BtnStyle::Primary,
-                            false,
+                            self.session.read(cx).locked || self.is_any_break_ui_active(cx),
                             move |this, _, cx| {
-                                let live_ok = this
-                                    .service
-                                    .snapshot()
-                                    .is_ok_and(|s| !s.offline_session_enforced);
+                                let live_ok = !this.is_any_break_ui_active(cx)
+                                    && this
+                                        .service
+                                        .snapshot()
+                                        .is_ok_and(|s| !s.locked && !s.offline_session_enforced);
                                 this.clear_shared_external_browser_confirm(origin, cx);
                                 if !live_ok {
                                     fb_open(
@@ -790,8 +795,16 @@ impl WorkspaceWindow {
                         "shortcut-reset-defaults",
                         "Reset Defaults",
                         BtnStyle::Ghost,
-                        false,
+                        self.session.read(cx).locked
+                            || self.service.has_external_readonly_host()
+                            || self.is_any_break_ui_active(cx),
                         |this, _, cx| {
+                            if this.session.read(cx).locked
+                                || this.service.has_external_readonly_host()
+                                || this.is_any_break_ui_active(cx)
+                            {
+                                return;
+                            }
                             let db = this.service.db_path();
                             let _ = SettingsGlobal::reset_shortcuts_to_defaults(
                                 &this.window_id,
@@ -824,6 +837,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut PersistedSettings),
     ) -> bool {
+        if self.session.read(cx).locked
+            || self.service.has_external_readonly_host()
+            || self.is_any_break_ui_active(cx)
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return false;
+        }
         let db = self.service.db_path();
         let prev_save = SettingsGlobal::ensure(&self.window_id, &db, cx)
             .1

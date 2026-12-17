@@ -547,7 +547,6 @@ impl RuntimePacksGlobal {
                 .collect();
             if !to_cancel.is_empty() {
                 cancelled_any = true;
-                st.policy_gen = st.policy_gen.saturating_add(1);
                 let fresh = scan_all_packs_and_datasets_readonly(data_dir);
                 for id in to_cancel {
                     st.active_jobs.remove(id);
@@ -1590,6 +1589,7 @@ async fn run_pack_verify_or_install(
     data_dir: PathBuf,
     policy: PackPolicy,
     force_reinstall: bool,
+    allow_download: bool,
     cancel: Arc<AtomicBool>,
     tx: smol::channel::Sender<PackWorkerEvent>,
 ) -> (RuntimePackStatus, String) {
@@ -1599,6 +1599,12 @@ async fn run_pack_verify_or_install(
         if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
             return verify_installed_parts_offline(pack, scan, cancel).await;
         }
+    }
+    if !allow_download {
+        return (
+            RuntimePackStatus::NotInstalled,
+            format!("'{}' is not installed on disk.", pack.title),
+        );
     }
     match download_and_install_pack(
         pack,
@@ -1775,7 +1781,8 @@ async fn stream_pack_archive(
             format!("Cancelled download for '{title}'."),
         )
     };
-    let client = TorSocksResolver::new(tor_proxy)
+    let tor_resolver = TorSocksResolver::new(tor_proxy);
+    let client = tor_resolver
         .build_http_client(
             must_use_tor,
             Duration::from_secs(300),
@@ -2242,6 +2249,7 @@ impl WorkspaceWindow {
                 data_dir_worker,
                 policy,
                 force_reinstall,
+                is_network_download,
                 cancel_worker,
                 tx,
             )

@@ -352,6 +352,7 @@ pub struct WorkspaceWindow {
     pub(crate) chat_input: Entity<TextareaState>,
     pub(crate) saved_work: Entity<SavedWork>,
     last_locked_title_cleared: bool,
+    lock_teardown_applied: bool,
     pub(crate) amount_input: Entity<InputState>,
     pub(crate) candidate_input: Entity<InputState>,
     pub(crate) help_search_input: Entity<InputState>,
@@ -660,6 +661,7 @@ impl WorkspaceWindow {
         }
         let weak_close = cx.weak_entity();
         let close_win_key = window_id.clone();
+        let close_svc = service.clone();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id == my_win_id {
                 let mut no_windows_left = false;
@@ -672,14 +674,19 @@ impl WorkspaceWindow {
                 }
                 if no_windows_left {
                     crate::updater::cancel_active_update(None, cx);
+                    let _ = close_svc.handle_lifecycle_event(LifecycleEvent::WindowClosed);
+                    close_svc.teardown_custody_sidecars("Last workspace window closed");
+                    crate::spheres::settings::SettingsGlobal::on_hard_lock(cx);
                 }
                 crate::spheres::settings::evict_kv_toggle_state(&close_win_key, cx);
                 let weak = weak_close.clone();
                 cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, _| {
+                    let _ = weak.update(cx, |this, cx| {
                         this._stream_task = None;
                         this.resync_retry_task = None;
                         this.cancel_pending_presence_task(None);
+                        this.teardown_private_funds_on_leave(cx);
+                        this.purge_shell_overlays_on_lock_event(cx);
                     });
                 });
             }
@@ -758,6 +765,7 @@ impl WorkspaceWindow {
             chat_input,
             saved_work,
             last_locked_title_cleared: false,
+            lock_teardown_applied: false,
             amount_input,
             candidate_input,
             help_search_input,
@@ -1307,6 +1315,28 @@ impl WorkspaceWindow {
         self.drain_service_events(cx);
     }
 
+    fn apply_lock_teardown_if_needed(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if !locked {
+            self.lock_teardown_applied = false;
+            return;
+        }
+        self.onboarding.close_for_lock();
+        self.close_transient_popovers();
+        self.active_review = None;
+        self.evict_private_funds_qr_slot(cx);
+        self.purge_shell_overlays_on_lock_event(cx);
+        if !self.lock_teardown_applied {
+            self.lock_teardown_applied = true;
+            self.last_locked_title_cleared = true;
+            self.bump_all_door_field_gens();
+            let _ = self.service.voice_stop_dictation();
+            self.teardown_private_funds_on_leave(cx);
+            self.on_voice_ui_session_locked(cx);
+            self.on_settings_hard_lock(cx);
+            crate::spheres::chat::popout::flush_all_locked_windows(self.service.clone(), cx);
+        }
+    }
+
     pub(crate) fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
         if let Ok(snap) = self.service.snapshot() {
             let (prev_gen, prev_locked) = {
@@ -1328,6 +1358,7 @@ impl WorkspaceWindow {
                 f.apply_snapshot(&snap);
                 cx.notify();
             });
+            self.apply_lock_teardown_if_needed(snap.locked, cx);
         }
         self.refresh_host_readonly_store(cx);
         self.sync_updater_posture(cx);
@@ -1429,22 +1460,7 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
                 self.reconcile_active_review_on_resync(&snapshot, cx);
-                if snapshot.locked {
-                    self.onboarding.close_for_lock();
-                    self.close_transient_popovers();
-                    self.evict_private_funds_qr_slot(cx);
-                    self.purge_shell_overlays_on_lock_event(cx);
-                    if !prev_locked {
-                        self.last_locked_title_cleared = true;
-                        let _ = self.service.voice_stop_dictation();
-                        self.teardown_private_funds_on_leave(cx);
-                        self.on_settings_hard_lock(cx);
-                        crate::spheres::chat::popout::flush_all_locked_windows(
-                            self.service.clone(),
-                            cx,
-                        );
-                    }
-                }
+                self.apply_lock_teardown_if_needed(snapshot.locked, cx);
                 self.clamp_overlays_for_posture(cx);
                 self.refresh_host_readonly_store(cx);
                 self.sync_chat_unread_state(None, cx);
@@ -1530,34 +1546,19 @@ impl WorkspaceWindow {
                         cx.notify();
                     });
                     self.refresh_host_readonly_store(cx);
-                    if snap.locked || (locked && live_gen >= snap.service_generation) {
-                        self.onboarding.close_for_lock();
-                        self.close_transient_popovers();
-                        self.active_review = None;
-                        self.teardown_private_funds_on_leave(cx);
-                        self.on_voice_ui_session_locked(cx);
-                        self.purge_shell_overlays_on_lock_event(cx);
-                        if !prev_locked {
-                            self.last_locked_title_cleared = true;
-                            let _ = self.service.voice_stop_dictation();
-                            self.on_settings_hard_lock(cx);
-                            crate::spheres::chat::popout::flush_all_locked_windows(
-                                self.service.clone(),
-                                cx,
-                            );
-                        }
-                    }
+                    self.apply_lock_teardown_if_needed(
+                        snap.locked || (locked && live_gen >= snap.service_generation),
+                        cx,
+                    );
                 } else {
                     if locked {
-                        self.onboarding.close_for_lock();
-                        self.active_review = None;
-                        self.teardown_private_funds_on_leave(cx);
-                        self.on_voice_ui_session_locked(cx);
-                        self.purge_shell_overlays_on_lock_event(cx);
+                        self.apply_lock_teardown_if_needed(true, cx);
                     }
                     self.session.update(cx, |s, cx| {
-                        s.locked = locked;
-                        s.lock_reason = reason;
+                        s.locked = s.locked || locked;
+                        if locked {
+                            s.lock_reason = reason;
+                        }
                         s.os_auth_in_progress = os_auth_in_progress;
                         cx.notify();
                     });
@@ -1824,6 +1825,19 @@ impl WorkspaceWindow {
         success_notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.session.read(cx).locked {
+            self.sync_settings_door_banner("Unlock Cloak to change CloakDoor settings.".into(), cx);
+            return;
+        }
+        let Ok(live_snap) = self.service.snapshot() else {
+            return;
+        };
+        if live_snap.locked {
+            self.apply_lock_teardown_if_needed(true, cx);
+            self.sync_settings_door_banner("Unlock Cloak to change CloakDoor settings.".into(), cx);
+            return;
+        }
+        let expected_svc_gen = live_snap.service_generation;
         if self.is_any_break_ui_active(cx) {
             self.sync_settings_door_banner(
                 "BreakUI preview active — real CloakDoor state unchanged.".into(),
@@ -1851,6 +1865,13 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.door_gateway_apply_config(cfg) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let still_live = this
+                    .service
+                    .snapshot()
+                    .is_ok_and(|s| !s.locked && s.service_generation == expected_svc_gen);
+                if !still_live || this.door_action_gen != my_gen {
+                    return;
+                }
                 if snap.last_error.is_none() && snap.policy_error.is_none() {
                     let cover = sync_cover.filter(|_| cover_gen == Some(this.door_cover_gen));
                     let rewrite =
@@ -1876,7 +1897,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn toggle_paranoid_mode_from_ui(&mut self, enable: bool, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             self.sync_settings_door_banner("Unlock Cloak to change Paranoid Mode.".into(), cx);
             return;
         }
@@ -1887,7 +1908,7 @@ impl WorkspaceWindow {
             );
             return;
         }
-        let my_gen = self.bump_door_action_gen();
+        let my_gen = self.bump_all_door_field_gens();
         let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let snap = cx
@@ -1928,6 +1949,11 @@ impl WorkspaceWindow {
         prof: SecurityProfile,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            let msg = "Unlock Cloak before changing Security Profile.".to_owned();
+            self.sync_settings_door_banner(msg.clone(), cx);
+            return Err(msg);
+        }
         if self.is_any_break_ui_active(cx) {
             let msg = "BreakUI preview active — Security Profile unchanged.".to_owned();
             self.sync_settings_door_banner(msg.clone(), cx);
@@ -2362,11 +2388,16 @@ impl WorkspaceWindow {
         } else {
             cx.theme().muted_foreground
         };
+        let sigil_locked = self.session.read(cx).locked;
         let b = Button::new("topbar-network-traffic-sigil")
             .xsmall()
+            .disabled(sigil_locked)
             .rounded(px(999.))
             .accessibility_label(format!("Network posture: {label}, {port_text}"))
             .on_click(cx.listener(|this, _, _, cx| {
+                if this.session.read(cx).locked {
+                    return;
+                }
                 this.traffic_inspector_open = !this.traffic_inspector_open;
                 this.agents_popover_open = false;
                 cx.notify();
@@ -2482,8 +2513,10 @@ impl WorkspaceWindow {
             } else {
                 "not running"
             };
-            let profile_locked =
-                door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
+            let profile_locked = door.paranoid.enabled
+                || sess.offline_session_enforced
+                || sess.locked
+                || in_break_ui;
             let paranoid_on = door.paranoid.enabled;
             let door_btn_label = if door.running {
                 "Pause Door"
@@ -2884,10 +2917,15 @@ impl WorkspaceWindow {
             cx.theme().foreground
         };
         let agents_btn = {
+            let agents_locked = self.session.read(cx).locked;
             let b = Button::new("topbar-regents-agents")
                 .xsmall()
+                .disabled(agents_locked)
                 .accessibility_label("Regents Agents")
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if this.session.read(cx).locked {
+                        return;
+                    }
                     this.agents_popover_open = !this.agents_popover_open;
                     this.traffic_inspector_open = false;
                     cx.notify();
@@ -3216,6 +3254,9 @@ impl Render for WorkspaceWindow {
                     && this.handle_shell_shortcut(&ev.keystroke, window, cx)
                 {
                     cx.stop_propagation();
+                    return;
+                }
+                if this.session.read(cx).locked {
                     return;
                 }
                 if ev.keystroke.key == "f1" {

@@ -674,6 +674,20 @@ fn change_d_deeplinks_models_packs_tray_actions_and_offline_update_gate(cx: &mut
         cloak_desktop_service::SingleInstanceLock::acquire(lock_dir.path()),
         Err(cloak_desktop_service::HostReadOnlyError::AlreadyRunning { .. })
     ));
+    // Locked window consumes the activation signal to focus without routing a deep link.
+    cloak_desktop_service::SingleInstanceLock::post_activation_signal(
+        lock_dir.path(),
+        Some("cloak://local-models".into()),
+        None,
+    )
+    .unwrap();
+    vcx_lock.update(|window, cx| {
+        assert!(view_lock.update(cx, |v, cx| v.poll_activation_signal(window, cx)));
+        window.render_frame(cx);
+        assert_ne!(view_lock.read(cx).active_sphere(), CloakSphere::Local);
+        window.click("wallet-unlock-btn", cx);
+        window.render_frame(cx);
+    });
     cloak_desktop_service::SingleInstanceLock::post_activation_signal(
         lock_dir.path(),
         Some("cloak://local-models".into()),

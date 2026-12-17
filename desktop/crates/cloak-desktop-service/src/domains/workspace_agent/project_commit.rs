@@ -930,6 +930,14 @@ impl ProjectCommit {
     /// 4. Rolls back earlier files in reverse on any failure, surfacing `ReviewState::Uncertain`
     ///    if disk state cannot be verified clean.
     pub fn commit(&self, store: &CommitIntentStore) -> ReviewState {
+        self.commit_with_gate(store, || Ok(()))
+    }
+
+    pub fn commit_with_gate(
+        &self,
+        store: &CommitIntentStore,
+        still_valid: impl Fn() -> Result<(), String>,
+    ) -> ReviewState {
         if self.changes.is_empty() {
             return ReviewState::Conflict("No file changes were selected.".into());
         }
@@ -942,6 +950,10 @@ impl ProjectCommit {
             return ReviewState::Conflict(format!(
                 "Could not persist pre-write recovery log ({err}). No files were written."
             ));
+        }
+        if let Err(reason) = still_valid() {
+            let _ = store.clear_intent(&self.operation);
+            return ReviewState::Conflict(reason);
         }
         for (ix, change) in self.changes.iter().enumerate() {
             if let Err(err) = self.project.apply_one(change) {

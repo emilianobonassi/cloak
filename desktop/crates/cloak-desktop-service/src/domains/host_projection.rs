@@ -64,6 +64,12 @@ impl DesktopService {
         let (action, oauth_params) = parse_deep_link_with_oauth_params(raw_url)?;
         let mut g = self.inner.lock().expect("service lock");
         if let Some(params) = oauth_params {
+            if g.meta.locked || g.meta.offline_session_enforced {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Unlock Cloak and disable Offline Session before handling OAuth callbacks."
+                        .into(),
+                ));
+            }
             g.pending_oauth_callbacks
                 .insert(params.provider().to_owned(), params);
         }

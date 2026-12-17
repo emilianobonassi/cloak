@@ -513,12 +513,18 @@ impl HostGateStore {
             }
             return Ok(());
         }
-        let should_flush = self.sessions.get_mut(session_id).is_some_and(|b| {
-            b.retention = GateSessionRetention::SavedEncrypted;
-            !b.records.is_empty()
+        let prev = self.sessions.get_mut(session_id).map(|b| {
+            let prev_ret =
+                std::mem::replace(&mut b.retention, GateSessionRetention::SavedEncrypted);
+            (prev_ret, !b.records.is_empty())
         });
-        if should_flush {
-            self.flush_encrypted_session(session_id)?;
+        if let Some((prev_ret, true)) = prev
+            && let Err(err) = self.flush_encrypted_session(session_id)
+        {
+            if let Some(b) = self.sessions.get_mut(session_id) {
+                b.retention = prev_ret;
+            }
+            return Err(err);
         }
         Ok(())
     }

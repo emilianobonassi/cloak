@@ -1965,7 +1965,8 @@ impl WorkspaceWindow {
             Some(live),
             true,
             async move {
-                let client = TorSocksResolver::new(tor_proxy).build_http_client(
+                let tor_resolver = TorSocksResolver::new(tor_proxy);
+                let client = tor_resolver.build_http_client(
                     via_tor,
                     Duration::from_secs(12),
                     Some("Regents-Cloak-Desktop/1.0"),

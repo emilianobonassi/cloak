@@ -861,12 +861,13 @@ impl DesktopService {
         )
     }
 
-    fn model_share_live_policy_with_epoch(&self) -> (u64, SecurityProfile, bool) {
+    fn model_share_live_policy_with_epoch(&self) -> (u64, SecurityProfile, bool, bool) {
         let g = self.inner.lock().expect("service lock");
         (
             g.meta.policy_epoch,
             wire_to_profile(&g.meta.security_profile),
             g.meta.offline_session_enforced,
+            g.meta.locked,
         )
     }
 
@@ -896,13 +897,22 @@ impl DesktopService {
         let mut total_stopped = 0usize;
         let mut last_outcome = None;
         for _ in 0..8 {
-            let (epoch, profile, offline) = self.model_share_live_policy_with_epoch();
+            let (epoch, profile, offline, locked) = self.model_share_live_policy_with_epoch();
             let mut outcome = share.enforce_policy_teardown(profile, offline).await?;
+            if locked && direct_model_transfers_allowed(profile, offline) {
+                let extra = share.manager.stop_transfers(&self.data_dir(), None).await?;
+                outcome.stopped_live = outcome.stopped_live.saturating_add(extra);
+            }
             total_stopped = total_stopped.saturating_add(outcome.stopped_live);
             outcome.stopped_live = total_stopped;
             last_outcome = Some(outcome);
-            let (cur_epoch, cur_profile, cur_offline) = self.model_share_live_policy_with_epoch();
-            if cur_epoch == epoch && cur_profile == profile && cur_offline == offline {
+            let (cur_epoch, cur_profile, cur_offline, cur_locked) =
+                self.model_share_live_policy_with_epoch();
+            if cur_epoch == epoch
+                && cur_profile == profile
+                && cur_offline == offline
+                && cur_locked == locked
+            {
                 break;
             }
         }

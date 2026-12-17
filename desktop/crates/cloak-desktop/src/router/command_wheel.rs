@@ -114,19 +114,15 @@ struct ShellOverlayWindowState {
     hud_notice: Option<String>,
     has_explicit_visibility: bool,
     quick_bar_poll_task: Option<Task<()>>,
-    native_hotkey_started: bool,
     pending_quick_bar_input_clear: bool,
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
-    window_handle: Option<AnyWindowHandle>,
-    workspace_entity: Option<WeakEntity<WorkspaceWindow>>,
     _subs: Vec<Subscription>,
 }
 
 #[derive(Default)]
 struct ShellOverlayGlobal {
     windows: BTreeMap<String, ShellOverlayWindowState>,
-    native_hotkey_task: Option<Task<()>>,
 }
 
 impl Global for ShellOverlayGlobal {}
@@ -153,12 +149,9 @@ impl ShellOverlayGlobal {
                         hud_notice: None,
                         has_explicit_visibility: false,
                         quick_bar_poll_task: None,
-                        native_hotkey_started: false,
                         pending_quick_bar_input_clear: false,
                         wheel_canvas_bounds: Rc::new(Cell::new(None)),
                         bound_window_id: None,
-                        window_handle: None,
-                        workspace_entity: None,
                         _subs: Vec::new(),
                     });
             });
@@ -244,9 +237,6 @@ pub fn render_overlays(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<AnyElement> {
-    if !cfg!(test) && !win.service.is_fixture_mode() {
-        win.ensure_native_global_hotkeys_mounted(window, cx);
-    }
     let (wheel_visible, qb_visible, pending_clear_input) = cx
         .try_global::<ShellOverlayGlobal>()
         .and_then(|g| g.windows.get(&win.window_id))
@@ -346,91 +336,6 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
-    }
-
-    fn ensure_native_global_hotkeys_mounted(&self, window: &mut Window, cx: &mut Context<Self>) {
-        ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
-        let live_handle = window.window_handle();
-        let weak_ent = cx.weak_entity();
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.window_handle = Some(live_handle);
-            st.workspace_entity = Some(weak_ent);
-        });
-        let already_started = cx
-            .global::<ShellOverlayGlobal>()
-            .windows
-            .get(&self.window_id)
-            .is_some_and(|st| st.native_hotkey_started);
-        if already_started {
-            return;
-        }
-        let db_path = self.service.db_path();
-        let rx_opt = crate::spheres::settings::init_native_hotkeys(&self.window_id, &db_path, cx);
-        let task = rx_opt.map(|rx| {
-            cx.spawn(async move |_weak_self, cx| {
-                while let Ok(ev) = rx.recv().await {
-                    let action_id = ev.action_id;
-                    let keep_going = cx.update(|cx| {
-                        if crate::spheres::settings::handle_native_hotkey_while_recording(
-                            &action_id, cx,
-                        ) {
-                            return true;
-                        }
-                        if action_id == "pop_out_chat"
-                            && crate::spheres::chat::popout::dock_focused_popout_if_active(cx)
-                        {
-                            return true;
-                        }
-                        if !cx.has_global::<ShellOverlayGlobal>() {
-                            return false;
-                        }
-                        let targets: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = cx
-                            .global::<ShellOverlayGlobal>()
-                            .windows
-                            .values()
-                            .filter_map(|st| {
-                                Some((st.window_handle?, st.workspace_entity.clone()?))
-                            })
-                            .collect();
-                        if targets.is_empty() {
-                            return false;
-                        }
-                        let chosen = targets
-                            .iter()
-                            .find(|(h, _)| {
-                                cx.update_window(*h, |_, w, _| w.is_window_active())
-                                    .unwrap_or(false)
-                            })
-                            .or_else(|| targets.first())
-                            .cloned();
-                        let Some((target_handle, target_ent)) = chosen else {
-                            return false;
-                        };
-                        let _ = cx.update_window(target_handle, |_, window, cx| {
-                            cx.activate(true);
-                            window.activate_window();
-                            let _ = target_ent.update(cx, |this, cx| {
-                                if !this.session.read(cx).locked {
-                                    let _ = this.dispatch_shortcut_action(&action_id, window, cx);
-                                }
-                            });
-                        });
-                        true
-                    });
-                    if !keep_going {
-                        break;
-                    }
-                }
-            })
-        });
-        cx.update_global::<ShellOverlayGlobal, _>(|g, _| {
-            if let Some(st) = g.windows.get_mut(&self.window_id) {
-                st.native_hotkey_started = true;
-            }
-            if task.is_some() {
-                g.native_hotkey_task = task;
-            }
-        });
     }
 
     /// Unconditionally dismisses Command Wheel and purges Quick Bar model/run state when a
@@ -761,9 +666,11 @@ impl WorkspaceWindow {
                 return None;
             }
         }
-        if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty()) {
-            let clipped: String = ex.chars().take(1200).collect();
-            let _ = self.service.chat_edit_draft(&new_id, 0, &clipped);
+        if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty())
+            && self.service.chat_edit_draft(&new_id, 0, ex).is_err()
+        {
+            let _ = self.service.workspace_delete_thread(&new_id);
+            return None;
         }
         Some(new_id)
     }
@@ -1367,8 +1274,13 @@ impl WorkspaceWindow {
                     if !prev_id.is_empty() {
                         let _ = self.service.workspace_select_thread(&prev_id);
                     }
-                    handoff_active_run = last_sent.is_some();
-                    last_sent
+                    let msg = "Could not open prompt in Chat — draft kept in Quick Bar.".to_owned();
+                    ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                        st.quick_bar.last_status = Some(msg.clone());
+                        st.hud_notice = Some(msg);
+                    });
+                    cx.notify();
+                    return false;
                 }
             }
         } else {

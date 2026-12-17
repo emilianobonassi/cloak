@@ -594,7 +594,8 @@ impl WorkspaceWindow {
         );
         let door = self.service.door_gateway_snapshot();
         let in_break_ui = break_mode != BreakUiMode::Normal;
-        let profile_locked = door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
+        let profile_locked =
+            door.paranoid.enabled || sess.offline_session_enforced || sess.locked || in_break_ui;
         let profile_btns = h_flex().gap_1().flex_wrap().children(
             [
                 (
@@ -1249,9 +1250,9 @@ impl WorkspaceWindow {
                         "Enforce Offline Session",
                     ),
                     BtnStyle::Default,
-                    in_break_ui,
+                    in_break_ui || sess.locked,
                     |this, _, cx| {
-                        if this.is_any_break_ui_active(cx) {
+                        if this.is_any_break_ui_active(cx) || this.session.read(cx).locked {
                             return;
                         }
                         let cur = this.session.read(cx).clone();

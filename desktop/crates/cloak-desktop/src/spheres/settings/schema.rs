@@ -34,7 +34,6 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
@@ -2255,6 +2254,18 @@ impl SettingsGlobal {
                     ui.d.recording_shortcut_id = None;
                     ui.d.restore_confirm_open = false;
                     ui.d.test_notif_seq = ui.d.test_notif_seq.saturating_add(1);
+                    ui.d.drafts = Default::default();
+                    ui.d.sync_inputs_mask = 0;
+                    ui.inputs = None;
+                    ui.d.feedback_scrubbed = None;
+                    ui.d.diagnostics_snapshot = None;
+                    ui.d.verified_bundle = None;
+                    ui.d.migration_report = None;
+                    ui.d.status_banner = None;
+                    ui.d.save_error = None;
+                    ui.d.last_notification_test = None;
+                    ui.d.chrome_preview_notice = None;
+                    ui.d.pack_notice = None;
                 }
             });
         }
@@ -2455,8 +2466,12 @@ fn format_shortcut_display(mods: &[String], key: &str) -> String {
 }
 
 fn load_persisted_settings(path: &Path) -> Result<PersistedSettings, String> {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<PersistedSettings>(&bytes) {
+    match cloak_core::storage::read_bounded_regular_file_if_present(
+        path,
+        4 * 1024 * 1024,
+        "settings-prefs.json",
+    ) {
+        Ok(Some(bytes)) => match serde_json::from_slice::<PersistedSettings>(&bytes) {
             Ok(prefs) => Ok(prefs),
             Err(err) => {
                 if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes)
@@ -2473,7 +2488,7 @@ fn load_persisted_settings(path: &Path) -> Result<PersistedSettings, String> {
                 ))
             }
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PersistedSettings::default()),
+        Ok(None) => Ok(PersistedSettings::default()),
         Err(err) => Err(format!(
             "Saved settings file could not be read ({err}); showing safe defaults."
         )),
@@ -2485,6 +2500,7 @@ fn save_persisted_settings(path: &Path, prefs: &PersistedSettings) -> std::io::R
     let bytes = serde_json::to_vec_pretty(prefs)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     cloak_core::storage::with_file_lock(path, || {
+        cloak_core::storage::reject_symlink_path(path)?;
         cloak_core::storage::write_owner_only_atomically(path, &bytes)
     })
 }

@@ -472,16 +472,16 @@ impl WorkspaceWindow {
     ) {
         let prev_sphere = self.active_sphere;
         self.close_transient_popovers();
-        if self.active_sphere == CloakSphere::PrivateFunds
-            && target != CloakSphere::PrivateFunds
-            && let Ok(ack) = self
+        if self.active_sphere == CloakSphere::PrivateFunds && target != CloakSphere::PrivateFunds {
+            if let Ok(ack) = self
                 .service
                 .handle_lifecycle_event(LifecycleEvent::LeavePrivateFunds)
-        {
-            self.funds.update(cx, |f, cx| {
-                f.deactivated_message = Some(ack.message);
-                cx.notify();
-            });
+            {
+                self.funds.update(cx, |f, cx| {
+                    f.deactivated_message = Some(ack.message);
+                    cx.notify();
+                });
+            }
             self.active_review = None;
             self.teardown_private_funds_on_leave(cx);
             self.refresh_all_stores(cx);
@@ -552,6 +552,11 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let locked =
+            self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked);
+        if locked || self.onboarding.modal_open || self.is_any_break_ui_active(cx) {
+            return false;
+        }
         let parsed = match ShellCommand::parse_cloak_url(raw_url) {
             Ok(cmd) => cmd,
             Err(err) => {
@@ -575,12 +580,16 @@ impl WorkspaceWindow {
         let mut dest = match parsed {
             ShellCommand::Navigate(d) => d,
             cmd => {
-                let _ = self.service.handle_deep_link(raw_url);
-                self.host_readonly.update(cx, |h, cx| {
-                    h.last_deep_link = Some(format!("Deep link executed shell command ({cmd:?})"));
-                    cx.notify();
-                });
-                return self.dispatch_shell_command(cmd, window, cx);
+                let ok = self.dispatch_shell_command(cmd.clone(), window, cx);
+                if ok {
+                    let _ = self.service.handle_deep_link(raw_url);
+                    self.host_readonly.update(cx, |h, cx| {
+                        h.last_deep_link =
+                            Some(format!("Deep link executed shell command ({cmd:?})"));
+                        cx.notify();
+                    });
+                }
+                return ok;
             }
         };
         if let CloakDestination::Work { item_id, .. } | CloakDestination::Regents { item_id, .. } =
@@ -761,6 +770,15 @@ impl WorkspaceWindow {
                     window,
                     cx,
                 );
+                if self.active_sphere == CloakSphere::PrivateFunds {
+                    let _ = self
+                        .service
+                        .handle_lifecycle_event(LifecycleEvent::LeavePrivateFunds);
+                    self.active_review = None;
+                    self.teardown_private_funds_on_leave(cx);
+                    self.refresh_all_stores(cx);
+                    return false;
+                }
                 self.open_help_guide_at(resolved_key.as_deref(), anchor_copy, window, cx);
                 true
             }
@@ -797,7 +815,7 @@ impl WorkspaceWindow {
         self.bind_shell_overlay_window_close(window, cx);
         let locked =
             self.session.read(cx).locked || self.service.snapshot().map_or(true, |s| s.locked);
-        if locked && !matches!(cmd, ShellCommand::LockNow | ShellCommand::Navigate(_)) {
+        if locked && !matches!(cmd, ShellCommand::LockNow) {
             self.dismiss_command_wheel(window, cx);
             self.dismiss_quick_bar(window, cx);
             return false;
@@ -816,6 +834,9 @@ impl WorkspaceWindow {
             ShellCommand::NewCloudChat => self.exec_new_cloud_chat(window, cx),
             ShellCommand::SetSecurityProfile(profile) => {
                 self.dismiss_command_wheel(window, cx);
+                if self.is_any_break_ui_active(cx) {
+                    return false;
+                }
                 let offline = self
                     .service
                     .snapshot()

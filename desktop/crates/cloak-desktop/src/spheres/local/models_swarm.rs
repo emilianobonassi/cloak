@@ -159,8 +159,9 @@ impl SwarmUiState {
         policy_epoch: u64,
         profile: SecurityProfile,
         offline_enforced: bool,
+        locked: bool,
     ) -> SwarmTeardownEffect {
-        let online_ok = direct_downloads_allowed(profile, offline_enforced);
+        let online_ok = !locked && direct_downloads_allowed(profile, offline_enforced);
         let has_ui_online =
             self.pending_p2p_target.is_some() || self.syncing_snapshot || self.fetching_pirateface;
         let has_runtime_active = self.runtime_snapshot.as_ref().is_some_and(|s| {
@@ -631,7 +632,8 @@ impl WorkspaceWindow {
                         "kv-cache-shred-all",
                         pick(shredding, "Shredding…", "Shred KV Cache"),
                         Btn::Danger,
-                        shredding
+                        sess.locked
+                            || shredding
                             || (live_entries == 0
                                 && live_bytes == 0
                                 && active_mode == KvCacheMode::Ephemeral
@@ -800,6 +802,7 @@ impl WorkspaceWindow {
                 sess.policy_epoch,
                 sess.security_profile,
                 sess.offline_session_enforced,
+                sess.locked,
             );
             (need_refresh, effect)
         });
@@ -1321,6 +1324,7 @@ impl WorkspaceWindow {
                         live.policy_epoch,
                         live.security_profile,
                         live.offline_session_enforced,
+                        live.locked,
                     );
                     cx.notify();
                     effect
@@ -1330,16 +1334,16 @@ impl WorkspaceWindow {
             };
             if existing_swarm.is_some()
                 && (swarm_effect.sync_backend
+                    || live.locked
                     || !direct_downloads_allowed(
                         live.security_profile,
                         live.offline_session_enforced,
                     ))
             {
                 this.sync_swarm_policy_and_refresh_async(swarm_effect.downgraded_active, cx);
-            } else if !direct_downloads_allowed(
-                live.security_profile,
-                live.offline_session_enforced,
-            ) {
+            } else if live.locked
+                || !direct_downloads_allowed(live.security_profile, live.offline_session_enforced)
+            {
                 this.service.model_share_enforce_policy_teardown_async(
                     live.security_profile,
                     live.offline_session_enforced,
@@ -2557,7 +2561,8 @@ impl WorkspaceWindow {
                 if let Ok(st) = res {
                     let _ = weak_self.update(cx, |this, cx| {
                         let (live_p, live_off) = this.service.model_share_live_policy();
-                        if !direct_downloads_allowed(live_p, live_off) {
+                        let live_locked = !this.service.snapshot().is_ok_and(|s| !s.locked);
+                        if live_locked || !direct_downloads_allowed(live_p, live_off) {
                             this.sync_swarm_policy_and_refresh_async(true, cx);
                         } else if !seed_still_on {
                             this.stop_swarm_transfers_async(Some(st.id), cx);

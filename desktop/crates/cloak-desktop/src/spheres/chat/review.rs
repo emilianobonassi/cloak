@@ -12,6 +12,7 @@ use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     current_host_has_execution_backend, current_host_supports_isolated_checks,
 };
+use cloak_desktop_service::domains::workspace_agent::project_commit::ReviewState;
 use cloak_desktop_service::{
     AgentRunState, ConversationThread, DesktopService, GuestCheckState, ProjectGrant,
     StagedFileEdit, StagedFileStatus, StagedPatch, is_check_report_stale,
@@ -54,6 +55,21 @@ fn review_status_banner(
             "Review needed before saving",
             Some(reason.clone()),
         ),
+        _ if matches!(thread.review_state, Some(ReviewState::Conflict(_))) => {
+            let reason = match &thread.review_state {
+                Some(ReviewState::Conflict(r)) => r.clone(),
+                _ => String::new(),
+            };
+            (
+                NoticeTone::SecurityOrange,
+                if can_undo {
+                    "Change interrupted — earlier saved files still have Undo"
+                } else {
+                    "Change interrupted — review before retrying"
+                },
+                Some(reason),
+            )
+        }
         _ if has_conflict => (
             NoticeTone::SecurityOrange,
             if can_undo {
@@ -136,6 +152,7 @@ pub(crate) fn render_review_card(
     let is_sample = grant.is_some_and(|g| g.disposable_sample);
     let needs_review_again = has_conflict
         || matches!(thread.run_state, AgentRunState::NeedsReview { .. })
+        || matches!(thread.review_state, Some(ReviewState::Conflict(_)))
         || (has_any_pending && patch.approval_binding.is_none());
 
     let (status_tone, status_title, status_detail) = review_status_banner(

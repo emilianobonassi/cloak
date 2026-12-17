@@ -1268,6 +1268,8 @@ impl DoorGatewayRuntime {
             // Ignore our own possibly stale socket file when our TorManager is stopped/failed.
             return UnixStream::connect(&found).is_ok();
         }
+        #[cfg(not(unix))]
+        let _ = found;
         true
     }
 
@@ -2289,12 +2291,22 @@ impl DesktopService {
             return self.door_gateway_snapshot();
         }
         let session_locked = self.inner.lock().expect("service lock").meta.locked;
-        if session_locked
-            && (cfg.enabled == Some(true) || cfg.paused == Some(false) || cfg.restart)
-            && lock_unpoison(&rt.state).suspended_by_lock
-        {
+        let only_pause_or_stop = (cfg.enabled.is_none() || cfg.enabled == Some(false))
+            && (cfg.paused.is_none() || cfg.paused == Some(true))
+            && !cfg.restart
+            && cfg.port.is_none()
+            && cfg.block_secrets.is_none()
+            && cfg.mask_entities.is_none()
+            && cfg.neural_pii_enabled.is_none()
+            && cfg.cover_traffic.is_none()
+            && cfg.rewrite_enabled.is_none()
+            && cfg.rewrite_mode.is_none()
+            && cfg.spend_guard_enabled.is_none()
+            && cfg.daily_cap_micro_usd.is_none();
+        if session_locked && !only_pause_or_stop {
             lock_unpoison(&rt.state).action_error = Some(
-                "CloakDoor is suspended while the session is locked. Unlock first.".to_owned(),
+                "CloakDoor cannot be modified or started while the session is locked. Unlock first."
+                    .to_owned(),
             );
             rt.notify_ui();
             return self.door_gateway_snapshot();
@@ -2501,8 +2513,15 @@ impl DesktopService {
     /// Reopens `credentials.enc` off-lock and swaps it into `CloakDoor`'s shared
     /// `CompositeUpstreamAdapter` credential handle without restarting the active port bind.
     pub fn door_gateway_reload_credentials(&self) {
-        let Some(rt) = self.inner.lock().expect("service lock").door_gateway.get() else {
-            return;
+        let rt = {
+            let g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return;
+            }
+            let Some(rt) = g.door_gateway.get() else {
+                return;
+            };
+            rt
         };
         if rt.closed.load(Ordering::Acquire) {
             return;

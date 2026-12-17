@@ -1170,6 +1170,21 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     assert!(!ro_offline.update_channel.check_allowed);
     assert_eq!(ro_offline.effective_profile, SecurityProfile::LocalOnly);
 
+    // Locked/offline sessions reject OAuth callback deep links until unlocked and back online.
+    assert!(
+        svc.handle_deep_link(
+            "cloak-dev://oauth/orbio/callback?code=BLOCKED_WHILE_OFFLINE&state=BLOCKED"
+        )
+        .is_err()
+    );
+    assert!(svc.take_pending_oauth_callback("orbio").is_none());
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+        .unwrap();
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false))
+        .unwrap();
+
     // 3. Deep-link parsing: accepts cloak:// & cloak-dev://, redacts audit/Debug logs,
     //    passes live PKCE code/state in-memory only for Orbio/Monerium/OpenRouter, rejects unsafe schemes.
     assert_eq!(

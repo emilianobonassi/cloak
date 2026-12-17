@@ -1607,9 +1607,12 @@ impl WorkspaceWindow {
                                 "Enable Strict Offline",
                             ),
                             Btn::Primary,
-                            false,
+                            sess.locked,
                         ),
                         cx.listener(|this, _, _, cx| {
+                            if this.session.read(cx).locked || this.is_any_break_ui_active(cx) {
+                                return;
+                            }
                             let next = !this.session.read(cx).offline_session_enforced;
                             let _ = this
                                 .service
@@ -1735,6 +1738,12 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn trigger_offline_pqc_audit(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked
+            || self.is_any_break_ui_active(cx)
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return;
+        }
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
             s.pqc_audit_gen = s.pqc_audit_gen.saturating_add(1);

@@ -975,17 +975,15 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
-    }
+    let is_reg = !meta.file_type().is_symlink() && meta.file_type().is_file();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        is_reg && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        is_reg
     }
 }
 
