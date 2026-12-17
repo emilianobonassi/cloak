@@ -2260,6 +2260,11 @@ impl DesktopService {
         rt.build_snapshot(local_ready, label)
     }
 
+    /// Returns a cloned snapshot of the active `CloakDoor` spend policy.
+    pub fn door_gateway_spend_policy(&self) -> cloak_core::spend_guard::SpendPolicy {
+        self.door_rt().door_state.config().spend_policy.clone()
+    }
+
     /// One-time production startup bootstrap called by the desktop shell when not in
     /// `fixture-pilot`, headless smoke/bench, unit test, or external `read-only-host` mode.
     pub fn door_gateway_bootstrap(

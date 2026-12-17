@@ -39,7 +39,7 @@ pub enum ServiceError {
     NotFound(String),
     #[error("idempotency key conflict against existing proposal {0}")]
     IdempotencyConflict(String),
-    #[error("wallet surface is locked ({0}); re-authenticate to continue")]
+    #[error("session is locked ({0}); unlock to continue")]
     Locked(String),
     #[error(
         "stale revision or generation (expected rev {expected_rev}, got {got_rev}; expected gen {expected_gen}, got {got_gen})"

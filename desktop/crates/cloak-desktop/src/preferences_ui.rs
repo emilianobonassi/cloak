@@ -194,6 +194,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+            return;
+        }
         let edited = self.candidate_input.read(cx).value().to_string();
         let res = self
             .service
@@ -215,6 +218,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+            return;
+        }
         let edited = self.candidate_input.read(cx).value().to_string();
         let res = self
             .service
@@ -230,6 +236,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+            return;
+        }
         let res = self
             .service
             .approve_pending_guide_for_agent(guide_id, edited.as_deref())
@@ -244,6 +253,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+            return;
+        }
         let res = self
             .service
             .save_just_this_chat_from_guide(guide_id, edited)
@@ -257,6 +269,9 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || self.session.read(cx).locked {
+            return;
+        }
         let res = self
             .service
             .dismiss_candidate_preference(id)
@@ -491,6 +506,9 @@ impl WorkspaceWindow {
                         this.save_pending_guide_just_this_chat(&id_c, &edited, w, cx);
                     },
                     move |this, w, cx| {
+                        if this.is_any_break_ui_active(cx) || this.session.read(cx).locked {
+                            return;
+                        }
                         let res = this
                             .service
                             .dismiss_guide(&id_d)
@@ -515,11 +533,17 @@ impl WorkspaceWindow {
                     adaptive_row(
                         note.text,
                         Some(format!("Added at {} · Cleared on exit or Revoke", note.created_at).into()),
-                        act_btn(
+                        btn(
                             format!("pref-ephemeral-rm-{nid}"),
                             "Remove",
                             Btn::Ghost,
+                            self.is_any_break_ui_active(cx) || self.session.read(cx).locked,
                             cx.listener(move |this, _, _, cx| {
+                                if this.is_any_break_ui_active(cx)
+                                    || this.session.read(cx).locked
+                                {
+                                    return;
+                                }
                                 this.service.remove_ephemeral_chat_preference(nid);
                                 cx.notify();
                             }),
@@ -707,6 +731,7 @@ impl WorkspaceWindow {
         on_dismiss: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let blocked = self.is_any_break_ui_active(cx) || self.session.read(cx).locked;
         card_box(spec.card_id, cx)
             .child(
                 wrap_bar()
@@ -722,28 +747,31 @@ impl WorkspaceWindow {
                 row_wrap()
                     .gap_2()
                     .child(
-                        act_btn(
+                        btn(
                             spec.save_id,
                             spec.save_label,
                             Btn::Primary,
+                            blocked,
                             cx.listener(move |this, _, w, cx| on_save(this, w, cx)),
                         )
                         .small(),
                     )
                     .child(
-                        act_btn(
+                        btn(
                             spec.chat_id,
                             "Just this chat",
                             Btn::Ghost,
+                            blocked,
                             cx.listener(move |this, _, w, cx| on_chat(this, w, cx)),
                         )
                         .small(),
                     )
                     .child(
-                        act_btn(
+                        btn(
                             spec.dismiss_id,
                             "Dismiss",
                             Btn::Ghost,
+                            blocked,
                             cx.listener(move |this, _, w, cx| on_dismiss(this, w, cx)),
                         )
                         .small(),
