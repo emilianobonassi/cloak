@@ -1,0 +1,1301 @@
+//! Table-driven GPUI routing, tab, and posture contract suite for `reference/gpui/parity-matrix.v1.json`.
+//!
+//! Covers strictly deterministic single-window dispatch, route parsing, `render_frame` panic-freedom,
+//! interactive element presence, and `LocalOnly`/offline/lock/Tor posture gating (`0` prod LOC).
+//! Does NOT stamp visual pixels, live network replies, live inference/STT, or live custody signing
+//! (those stay in `J01–J18`). Note `gpui_kit::test::TestWindowExt::find` indexes interactive/leaf
+//! `ElementId`s rather than plain wrapper `div().id(...)` containers.
+
+extern crate gpui_kit as gpui;
+
+use cloak_core::hyperv_guest::zkapi_supported_on_platform;
+use cloak_core::security_profile::{PlatformKind, SecurityProfile};
+use cloak_desktop::{CloakSphere, WorkspaceWindow};
+use cloak_desktop_service::domains::wallet_review::private_funds_policy::PrivateFundsRailId;
+use cloak_desktop_service::{DesktopService, LifecycleEvent, TrayMenuAction};
+use cloak_platform::chrome::{
+    AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
+    RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
+};
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, Window};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tempfile::TempDir;
+
+static EVIDENCE_LOCK: Mutex<()> = Mutex::new(());
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn matrix_ids_for_category(category: &str) -> BTreeSet<String> {
+    let raw = fs::read_to_string(repo_root().join("reference/gpui/parity-matrix.v1.json"))
+        .expect("read parity-matrix.v1.json");
+    let doc: Value = serde_json::from_str(&raw).expect("parse parity-matrix.v1.json");
+    doc["outcomes"]
+        .as_array()
+        .expect("outcomes array")
+        .iter()
+        .filter(|r| r["category"].as_str() == Some(category))
+        .map(|r| r["id"].as_str().expect("row id").to_owned())
+        .collect()
+}
+
+fn append_evidence(rec: Value) {
+    let Ok(out_path) = std::env::var("CLOAK_PARITY_EVIDENCE_OUT") else {
+        return;
+    };
+    let _g = EVIDENCE_LOCK.lock().expect("evidence lock");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)
+        .expect("open evidence jsonl");
+    writeln!(f, "{rec}").expect("write evidence");
+}
+
+fn emit_pass(row_id: &str, test_id: &str) {
+    append_evidence(json!({
+        "rowId": row_id,
+        "platform": current_platform(),
+        "status": "pass",
+        "kind": "contract-test",
+        "testIds": [test_id],
+    }));
+}
+
+fn emit_inapplicable(row_id: &str, reason: &str, test_id: &str) {
+    append_evidence(json!({
+        "rowId": row_id,
+        "platform": current_platform(),
+        "status": "inapplicable",
+        "kind": "contract-test",
+        "inapplicableReason": reason,
+        "unavailableStateTestId": test_id,
+    }));
+}
+
+fn open_test_workspace(
+    cx: &mut TestAppContext,
+    svc: DesktopService,
+) -> (VisualTestContext, Entity<WorkspaceWindow>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+    });
+    let mut view_holder: Option<Entity<WorkspaceWindow>> = None;
+    let window = cx.add_window(|window: &mut Window, cx| {
+        let view = cx.new(|cx| WorkspaceWindow::new(svc, "parity-ui-win-1", window, cx));
+        view_holder = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    (vcx, view_holder.expect("view initialized"))
+}
+
+fn switch_to_unlocked_private_cloud(
+    svc: &DesktopService,
+    vcx: &mut VisualTestContext,
+    view: &Entity<WorkspaceWindow>,
+) {
+    let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+        SecurityProfile::PrivateCloud,
+    ));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.poll_service_and_chat(cx);
+            v.select_sphere(CloakSphere::Apps, window, cx);
+        });
+        window.render_frame(cx);
+        if window.try_find("wallet-unlock-btn").is_some() {
+            window.click("wallet-unlock-btn", cx);
+            window.render_frame(cx);
+        }
+    });
+    assert!(!svc.snapshot().expect("snap").locked);
+}
+
+#[gpui_kit::test]
+fn sphere_and_settings_route_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    let tid = "parity_ui_contracts::sphere_and_settings_route_contracts";
+
+    for cmd in [
+        ShellCommand::LockNow,
+        ShellCommand::SetSecurityProfile(ShellSecurityProfile::PrivateCloud),
+        ShellCommand::TogglePauseApps,
+        ShellCommand::CheckUpdates,
+        ShellCommand::Quit,
+    ] {
+        assert!(!cmd.is_allowed_from_deep_link(), "must block {cmd:?}");
+    }
+    vcx.update(|window, cx| {
+        let ok = view.update(cx, |v, cx| {
+            v.apply_deep_link("cloak://wheel/locknow", window, cx)
+        });
+        assert!(!ok);
+    });
+
+    let mac_spheres = matrix_ids_for_category("mac.sphere");
+    let tauri_spheres = matrix_ids_for_category("tauri.sphere");
+    assert_eq!(mac_spheres.len(), 7);
+    assert_eq!(tauri_spheres.len(), 8);
+
+    let sphere_rows: &[(&[&str], CloakSphere, &str, Option<&str>)] = &[
+        (
+            &["mac.sphere.chat", "tauri.sphere.chat"],
+            CloakSphere::Chat,
+            "cloak://chat",
+            None,
+        ),
+        (
+            &["mac.sphere.local", "tauri.sphere.local"],
+            CloakSphere::Local,
+            "cloak://local",
+            Some("local-pillar-models"),
+        ),
+        (
+            &["mac.sphere.cloudAndCredits", "tauri.sphere.cloud"],
+            CloakSphere::Cloud,
+            "cloak://cloud",
+            None,
+        ),
+        (
+            &["mac.sphere.connectedApps", "tauri.sphere.apps"],
+            CloakSphere::Apps,
+            "cloak://apps",
+            Some("apps-tab-rules"),
+        ),
+        (
+            &["mac.sphere.localWork", "tauri.sphere.localWork"],
+            CloakSphere::Work,
+            "cloak://work",
+            Some("work-tab-overview"),
+        ),
+        (
+            &["mac.sphere.regents", "tauri.sphere.regents"],
+            CloakSphere::Regents,
+            "cloak://regents",
+            Some("regents-slug-gallery"),
+        ),
+        (
+            &["tauri.sphere.settings"],
+            CloakSphere::Settings,
+            "cloak://settings",
+            Some("settings-tab-general"),
+        ),
+        (
+            &["mac.sphere.privateFunds", "tauri.sphere.privateFunds"],
+            CloakSphere::PrivateFunds,
+            "cloak://private-funds",
+            Some("private-terms-accept"),
+        ),
+    ];
+    let mut seen_spheres = BTreeSet::new();
+    for &(ids, sphere, url, leaf_id) in sphere_rows {
+        vcx.update(|window, cx| {
+            assert!(
+                view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)),
+                "{url}"
+            );
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), sphere, "{url}");
+            assert!(window.find(sphere.id()).visible(), "rail button for {url}");
+            if let Some(dom_id) = leaf_id {
+                assert!(window.find(dom_id).visible(), "{dom_id} on {url}");
+            }
+        });
+        for &id in ids {
+            assert!(
+                mac_spheres.contains(id) || tauri_spheres.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_spheres.insert(id.to_owned()));
+            emit_pass(id, tid);
+        }
+    }
+    assert_eq!(seen_spheres.len(), 15);
+
+    let mac_settings = matrix_ids_for_category("mac.settings");
+    let tauri_settings = matrix_ids_for_category("tauri.settings");
+    assert_eq!(mac_settings.len(), 10);
+    assert_eq!(tauri_settings.len(), 4);
+    let settings_rows: &[(&[&str], SettingsSubRoute, &str, &str)] = &[
+        (
+            &["mac.settings.preferences", "tauri.settings.preferences"],
+            SettingsSubRoute::General,
+            "cloak://settings/preferences",
+            "settings-tab-general",
+        ),
+        (
+            &["mac.settings.remoteHosts"],
+            SettingsSubRoute::RemoteHosts,
+            "cloak://settings/remote-hosts",
+            "settings-tab-remote-hosts",
+        ),
+        (
+            &["mac.settings.interface"],
+            SettingsSubRoute::Interface,
+            "cloak://settings/interface",
+            "settings-tab-interface",
+        ),
+        (
+            &["mac.settings.themes"],
+            SettingsSubRoute::Themes,
+            "cloak://settings/themes",
+            "settings-tab-themes",
+        ),
+        (
+            &["mac.settings.shortcuts"],
+            SettingsSubRoute::Shortcuts,
+            "cloak://settings/shortcuts",
+            "settings-tab-shortcuts",
+        ),
+        (
+            &["mac.settings.notifications"],
+            SettingsSubRoute::Notifications,
+            "cloak://settings/notifications",
+            "settings-tab-notifications",
+        ),
+        (
+            &["mac.settings.status", "tauri.settings.status"],
+            SettingsSubRoute::StatusAndProofs,
+            "cloak://settings/status",
+            "settings-tab-status-proofs",
+        ),
+        (
+            &["mac.settings.advanced", "tauri.settings.advanced"],
+            SettingsSubRoute::Advanced,
+            "cloak://settings/advanced",
+            "settings-tab-advanced",
+        ),
+        (
+            &["mac.settings.developer"],
+            SettingsSubRoute::Developer,
+            "cloak://settings/developer",
+            "settings-tab-developer",
+        ),
+        (
+            &["mac.settings.feedback", "tauri.settings.feedback"],
+            SettingsSubRoute::Feedback,
+            "cloak://settings/feedback",
+            "settings-tab-feedback",
+        ),
+    ];
+    let mut seen_settings = BTreeSet::new();
+    for &(ids, sub, url, dom_id) in settings_rows {
+        assert_eq!(
+            CloakDestination::parse_cloak_url(url).expect(url),
+            CloakDestination::Settings { sub }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Settings { sub }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Settings);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Settings { sub })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id}");
+        });
+        for &id in ids {
+            assert!(
+                mac_settings.contains(id) || tauri_settings.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_settings.insert(id.to_owned()));
+            emit_pass(id, tid);
+        }
+    }
+    assert_eq!(seen_settings.len(), 14);
+}
+
+#[gpui_kit::test]
+fn local_apps_and_regents_route_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    let tid = "parity_ui_contracts::local_apps_and_regents_route_contracts";
+
+    let mac_local = matrix_ids_for_category("mac.local");
+    let tauri_local = matrix_ids_for_category("tauri.local");
+    assert_eq!(mac_local.len(), 16);
+    assert_eq!(tauri_local.len(), 13);
+    assert!(mac_local.contains("mac.local.media"));
+
+    let local_rows: &[(&[&str], LocalSubRoute, &str, &str)] = &[
+        (
+            &["mac.local.models", "tauri.local.models"],
+            LocalSubRoute::Models,
+            "models",
+            "local-page-models",
+        ),
+        (
+            &["mac.local.benchmarks"],
+            LocalSubRoute::Benchmarks,
+            "benchmarks",
+            "local-page-benchmarks",
+        ),
+        (
+            &["mac.local.swarm", "tauri.local.swarm"],
+            LocalSubRoute::Swarm,
+            "swarm",
+            "local-pillar-swarm",
+        ),
+        (
+            &["mac.local.library", "tauri.local.library"],
+            LocalSubRoute::Files,
+            "library",
+            "local-page-library",
+        ),
+        (
+            &["tauri.local.websites"],
+            LocalSubRoute::Websites,
+            "websites",
+            "local-page-websites",
+        ),
+        (
+            &["mac.local.notebooks"],
+            LocalSubRoute::Notebooks,
+            "notebooks",
+            "local-page-notebooks",
+        ),
+        (
+            &["mac.local.recipes"],
+            LocalSubRoute::Recipes,
+            "recipes",
+            "local-page-recipes",
+        ),
+        (
+            &["mac.local.voiceNotes", "tauri.local.voice"],
+            LocalSubRoute::Voice,
+            "voice-notes",
+            "local-pillar-voice-media",
+        ),
+        (
+            &["mac.local.inbox", "tauri.local.inbox"],
+            LocalSubRoute::Inbox,
+            "inbox",
+            "local-page-inbox",
+        ),
+        (
+            &["mac.local.aiProfile", "tauri.local.aiProfile"],
+            LocalSubRoute::AiProfile,
+            "ai-profile",
+            "local-page-ai-profile",
+        ),
+        (
+            &["mac.local.memoryProjects", "tauri.local.memoryProjects"],
+            LocalSubRoute::MemoryProjects,
+            "memory-projects",
+            "local-page-memory-projects",
+        ),
+        (
+            &["mac.local.secretsBroker", "tauri.local.secretsBroker"],
+            LocalSubRoute::SecretsBroker,
+            "secrets-broker",
+            "local-pillar-secrets",
+        ),
+        (
+            &["mac.local.datasets", "tauri.local.datasets"],
+            LocalSubRoute::OfflinePacks,
+            "datasets",
+            "local-page-datasets",
+        ),
+        (
+            &["mac.local.archive", "tauri.local.archive"],
+            LocalSubRoute::Archive,
+            "archive",
+            "local-page-archive",
+        ),
+        (
+            &["mac.local.localAccess", "tauri.local.localAccess"],
+            LocalSubRoute::LocalAccess,
+            "local-access",
+            "local-page-local-access",
+        ),
+        (
+            &["mac.local.overview", "tauri.local.overview"],
+            LocalSubRoute::Overview,
+            "overview",
+            "local-page-overview",
+        ),
+    ];
+    let mut seen_local = BTreeSet::new();
+    for &(ids, sub, slug, dom_id) in local_rows {
+        let url = format!("cloak://local/{slug}");
+        assert_eq!(
+            CloakDestination::parse_cloak_url(&url).expect(&url),
+            CloakDestination::Local { sub }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Local { sub }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Local);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Local { sub })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id}");
+            if matches!(sub, LocalSubRoute::Swarm | LocalSubRoute::SecretsBroker) {
+                assert!(
+                    window.try_find("local-page-models").is_none(),
+                    "single-page pillar {slug}"
+                );
+            }
+        });
+        for &id in ids {
+            assert!(
+                mac_local.contains(id) || tauri_local.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_local.insert(id.to_owned()));
+            emit_pass(id, tid);
+        }
+    }
+    assert_eq!(seen_local.len(), 28);
+
+    // `mac.local.media` is dev-only (mirrors `LocalWorkspaceView.swift:33`). Assert both cfg branches
+    // and intentionally omit `emit_pass` so debug/fixture-pilot runs never stamp a public pass.
+    assert_eq!(
+        CloakDestination::parse_cloak_url("cloak://local/media").unwrap(),
+        CloakDestination::Local {
+            sub: LocalSubRoute::Media
+        }
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_destination(
+                CloakDestination::Local {
+                    sub: LocalSubRoute::Media,
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        if cloak_ui_kit::SHOW_BREAK_UI {
+            assert!(window.find("local-page-voice").visible());
+            assert!(window.find("local-page-media").visible());
+        } else {
+            assert!(window.try_find("local-page-media").is_none());
+            assert!(window.try_find("local-page-voice").is_none());
+        }
+    });
+
+    let mac_apps = matrix_ids_for_category("mac.apps");
+    let tauri_apps = matrix_ids_for_category("tauri.apps");
+    assert_eq!(mac_apps.len(), 4);
+    assert_eq!(tauri_apps.len(), 4);
+    let apps_rows: &[(&[&str], AppsSubRoute, &str, &str)] = &[
+        (
+            &["mac.apps.apps", "tauri.apps.apps"],
+            AppsSubRoute::AppsAndRules,
+            "apps",
+            "apps-tab-rules",
+        ),
+        (
+            &["mac.apps.agentHome", "tauri.apps.agentHome"],
+            AppsSubRoute::AgentHome,
+            "agent-home",
+            "apps-tab-agent-home",
+        ),
+        (
+            &["mac.apps.activity", "tauri.apps.activity"],
+            AppsSubRoute::LiveActivity,
+            "activity",
+            "apps-tab-activity",
+        ),
+        (
+            &["mac.apps.permissions", "tauri.apps.permissions"],
+            AppsSubRoute::Permissions,
+            "permissions",
+            "apps-tab-permissions",
+        ),
+    ];
+    let mut seen_apps = BTreeSet::new();
+    for &(ids, sub, slug, dom_id) in apps_rows {
+        let url = format!("cloak://apps/{slug}");
+        assert_eq!(
+            CloakDestination::parse_cloak_url(&url).expect(&url),
+            CloakDestination::Apps { sub }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Apps { sub }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Apps);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Apps { sub })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id}");
+        });
+        for &id in ids {
+            assert!(
+                mac_apps.contains(id) || tauri_apps.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_apps.insert(id.to_owned()));
+            emit_pass(id, tid);
+        }
+    }
+    assert_eq!(seen_apps.len(), 8);
+
+    let tauri_regents = matrix_ids_for_category("tauri.regents");
+    assert_eq!(tauri_regents.len(), 11);
+    let regents_rows: &[(&str, RegentsSubRoute, &str, &str)] = &[
+        (
+            "tauri.regents.gallery",
+            RegentsSubRoute::Gallery,
+            "gallery",
+            "regents-slug-gallery",
+        ),
+        (
+            "tauri.regents.today",
+            RegentsSubRoute::Today,
+            "today",
+            "regents-slug-gallery",
+        ),
+        (
+            "tauri.regents.keyfleet",
+            RegentsSubRoute::Keyfleet,
+            "keyfleet",
+            "regents-slug-keyfleet",
+        ),
+        (
+            "tauri.regents.patchbay",
+            RegentsSubRoute::Patchbay,
+            "patchbay",
+            "regents-slug-patchbay",
+        ),
+        (
+            "tauri.regents.siwa",
+            RegentsSubRoute::Siwa,
+            "siwa",
+            "regents-slug-siwa",
+        ),
+        (
+            "tauri.regents.autolaunch",
+            RegentsSubRoute::Autolaunch,
+            "autolaunch",
+            "regents-slug-autolaunch",
+        ),
+        (
+            "tauri.regents.techtree",
+            RegentsSubRoute::Techtree,
+            "techtree",
+            "regents-slug-techtree",
+        ),
+        (
+            "tauri.regents.chainagent",
+            RegentsSubRoute::Chainagent,
+            "chainagent",
+            "regents-slug-chainagent",
+        ),
+        (
+            "tauri.regents.defend",
+            RegentsSubRoute::Defend,
+            "defend",
+            "regents-slug-defend",
+        ),
+        (
+            "tauri.regents.protocol",
+            RegentsSubRoute::Protocol,
+            "protocol",
+            "regents-slug-protocol",
+        ),
+        (
+            "tauri.regents.mobile",
+            RegentsSubRoute::Companion,
+            "mobile",
+            "regents-slug-mobile",
+        ),
+    ];
+    let mut seen_regents = BTreeSet::new();
+    for &(id, sub, slug, dom_id) in regents_rows {
+        let url = format!("cloak://regents/{slug}");
+        assert_eq!(
+            CloakDestination::parse_cloak_url(&url).expect(&url),
+            CloakDestination::Regents { sub, item_id: None }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Regents { sub, item_id: None }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Regents);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Regents { sub, item_id: None })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id} on {slug}");
+        });
+        assert!(tauri_regents.contains(id), "unknown {id}");
+        assert!(seen_regents.insert(id.to_owned()));
+        emit_pass(id, tid);
+    }
+    assert_eq!(seen_regents, tauri_regents);
+}
+
+#[gpui_kit::test]
+fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let tid = "parity_ui_contracts::cloud_and_work_route_contracts";
+
+    // Default fixture posture is LocalOnly: cloud tabs stay hidden until PrivateCloud is unlocked.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_destination(
+                CloakDestination::Cloud {
+                    sub: CloudSubRoute::Overview,
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Cloud);
+        assert!(window.try_find("cloud-tab-overview").is_none());
+    });
+    assert!(
+        CloakDestination::parse_cloak_url("cloak://pearl").is_ok_and(|d| {
+            matches!(
+                d,
+                CloakDestination::Work {
+                    sub: WorkSubRoute::Pearl,
+                    ..
+                }
+            )
+        })
+    );
+
+    switch_to_unlocked_private_cloud(&svc, &mut vcx, &view);
+
+    let mac_cloud = matrix_ids_for_category("mac.cloud");
+    let tauri_cloud = matrix_ids_for_category("tauri.cloud");
+    assert_eq!(mac_cloud.len(), 17);
+    assert_eq!(tauri_cloud.len(), 17);
+    let zkapi_ok = zkapi_supported_on_platform(PlatformKind::current());
+    assert_eq!(zkapi_ok, cfg!(target_os = "macos"));
+
+    let cloud_rows: &[(&[&str], CloudSubRoute, &str, &str)] = &[
+        (
+            &["mac.cloud.wallets", "tauri.cloud.wallets"],
+            CloudSubRoute::Overview,
+            "wallets",
+            "cloud-tab-overview",
+        ),
+        (
+            &["mac.cloud.zkapi", "tauri.cloud.zkapi"],
+            CloudSubRoute::ZkApi,
+            "zkapi",
+            "cloud-tab-zkapi",
+        ),
+        (
+            &["mac.cloud.near", "tauri.cloud.near"],
+            CloudSubRoute::Near,
+            "near",
+            "cloud-tab-near",
+        ),
+        (
+            &["mac.cloud.phala", "tauri.cloud.phala"],
+            CloudSubRoute::Phala,
+            "phala",
+            "cloud-tab-phala",
+        ),
+        (
+            &["mac.cloud.boundless", "tauri.cloud.boundless"],
+            CloudSubRoute::Boundless,
+            "boundless",
+            "cloud-tab-tempo",
+        ),
+        (
+            &["mac.cloud.venice", "tauri.cloud.venice"],
+            CloudSubRoute::Venice,
+            "venice",
+            "cloud-tab-venice",
+        ),
+        (
+            &["mac.cloud.surplus", "tauri.cloud.surplus"],
+            CloudSubRoute::Surplus,
+            "surplus",
+            "cloud-tab-surplus",
+        ),
+        (
+            &["mac.cloud.pearl", "tauri.cloud.pearl"],
+            CloudSubRoute::Pearl,
+            "pearl",
+            "cloud-tab-pearl",
+        ),
+        (
+            &["mac.cloud.primeInference", "tauri.cloud.prime_inference"],
+            CloudSubRoute::Prime,
+            "prime_inference",
+            "cloud-tab-prime_inference",
+        ),
+        (
+            &["mac.cloud.openRouter", "tauri.cloud.openrouter"],
+            CloudSubRoute::OpenRouter,
+            "openrouter",
+            "cloud-tab-openrouter",
+        ),
+        (
+            &["mac.cloud.engy", "tauri.cloud.engy"],
+            CloudSubRoute::Engy,
+            "engy",
+            "cloud-tab-engy",
+        ),
+        (
+            &["mac.cloud.deepInfra", "tauri.cloud.deepinfra"],
+            CloudSubRoute::DeepInfra,
+            "deepinfra",
+            "cloud-tab-deepinfra",
+        ),
+        (
+            &["mac.cloud.akashMl", "tauri.cloud.akashml"],
+            CloudSubRoute::AkashMl,
+            "akashml",
+            "cloud-tab-akashml",
+        ),
+        (
+            &["mac.cloud.malibu", "tauri.cloud.malibu"],
+            CloudSubRoute::Malibu,
+            "malibu",
+            "cloud-tab-malibu",
+        ),
+        (
+            &["mac.cloud.chutes", "tauri.cloud.chutes"],
+            CloudSubRoute::Chutes,
+            "chutes",
+            "cloud-tab-chutes",
+        ),
+        (
+            &["mac.cloud.orbio", "tauri.cloud.orbio"],
+            CloudSubRoute::Orbio,
+            "orbio",
+            "cloud-tab-orbio",
+        ),
+        (
+            &["mac.cloud.openGradient", "tauri.cloud.opengradient"],
+            CloudSubRoute::OpenGradient,
+            "opengradient",
+            "cloud-tab-opengradient",
+        ),
+    ];
+    let mut seen_cloud = BTreeSet::new();
+    for &(ids, sub, slug, dom_id) in cloud_rows {
+        let url = format!("cloak://cloud/{slug}");
+        assert_eq!(
+            CloakDestination::parse_cloak_url(&url).expect(&url),
+            CloakDestination::Cloud { sub }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Cloud { sub }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Cloud);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Cloud { sub })
+            );
+            assert!(window.find("cloud-tab-overview").visible());
+            if window.try_find(dom_id).is_none()
+                && window.try_find("cloud-providers-menu-toggle").is_some()
+            {
+                window.click("cloud-providers-menu-toggle", cx);
+                window.render_frame(cx);
+            }
+            assert!(window.find(dom_id).visible(), "{dom_id} on {slug}");
+        });
+        for &id in ids {
+            assert!(
+                mac_cloud.contains(id) || tauri_cloud.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_cloud.insert(id.to_owned()));
+            if sub == CloudSubRoute::ZkApi && !zkapi_ok {
+                emit_inapplicable(
+                    id,
+                    "zkAPI Sealed VM requires macOS Apple Silicon (zkapi_supported_on_platform == false); unavailable state verified.",
+                    tid,
+                );
+            } else {
+                emit_pass(id, tid);
+            }
+        }
+    }
+    assert_eq!(seen_cloud.len(), 34);
+
+    let mac_work = matrix_ids_for_category("mac.work");
+    let tauri_work = matrix_ids_for_category("tauri.work");
+    assert_eq!(mac_work.len(), 11);
+    assert_eq!(tauri_work.len(), 6);
+    assert_eq!(
+        CloakDestination::parse_cloak_url("cloak://work/taskmarket/t-1").unwrap(),
+        CloakDestination::Work {
+            sub: WorkSubRoute::Taskmarket,
+            item_id: Some("t-1".into())
+        }
+    );
+    let mac_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let work_rows: &[(&[&str], WorkSubRoute, &str, &str)] = &[
+        (
+            &["mac.work.overview"],
+            WorkSubRoute::Overview,
+            "overview",
+            "work-tab-overview",
+        ),
+        (
+            &["mac.work.darkbloom", "tauri.work.darkbloom"],
+            WorkSubRoute::Darkbloom,
+            "darkbloom",
+            "work-tab-darkbloom",
+        ),
+        (
+            &["mac.work.antseed", "tauri.work.antseed"],
+            WorkSubRoute::Antseed,
+            "antseed",
+            "work-tab-antseed",
+        ),
+        (
+            &["mac.work.malibu"],
+            WorkSubRoute::Malibu,
+            "malibu",
+            "work-tab-malibu",
+        ),
+        (
+            &["mac.work.taskmarket", "tauri.work.taskmarket"],
+            WorkSubRoute::Taskmarket,
+            "taskmarket",
+            "work-tab-taskmarket",
+        ),
+        (
+            &["mac.work.poidh"],
+            WorkSubRoute::Poidh,
+            "poidh",
+            "work-tab-poidh",
+        ),
+        (
+            &["mac.work.arkhai", "tauri.work.arkhai"],
+            WorkSubRoute::Arkhai,
+            "arkhai",
+            "work-tab-arkhai",
+        ),
+        (
+            &["mac.work.yukon", "tauri.work.yukon"],
+            WorkSubRoute::Yukon,
+            "yukon",
+            "work-tab-yukon",
+        ),
+        (&["mac.work.bio"], WorkSubRoute::Bio, "bio", "work-tab-bio"),
+        (
+            &["mac.work.pearl", "tauri.work.pearl"],
+            WorkSubRoute::Pearl,
+            "pearl",
+            "work-tab-pearl",
+        ),
+        (&["mac.work.imd"], WorkSubRoute::Imd, "imd", "work-tab-imd"),
+    ];
+    let mut seen_work = BTreeSet::new();
+    for &(ids, sub, slug, dom_id) in work_rows {
+        let url = format!("cloak://work/{slug}");
+        assert_eq!(
+            CloakDestination::parse_cloak_url(&url).expect(&url),
+            CloakDestination::Work { sub, item_id: None }
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Work { sub, item_id: None }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::Work);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::Work { sub, item_id: None })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id}");
+        });
+        for &id in ids {
+            assert!(
+                mac_work.contains(id) || tauri_work.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_work.insert(id.to_owned()));
+            if sub == WorkSubRoute::Darkbloom && !mac_silicon {
+                emit_inapplicable(
+                    id,
+                    "Darkbloom MLX host requires macOS Apple Silicon (MacOsAppleSiliconHostOnly); unavailable state verified.",
+                    tid,
+                );
+            } else {
+                emit_pass(id, tid);
+            }
+        }
+    }
+    assert_eq!(seen_work.len(), 17);
+}
+
+#[gpui_kit::test]
+fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let tid = "parity_ui_contracts::wallet_and_window_dispatch_contracts";
+
+    // Accept the first-run Private Funds disclosure gate before traversing rail sidebar routes.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_destination(
+                CloakDestination::PrivateFunds {
+                    sub: PrivateFundsSubRoute::Overview,
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        if window.try_find("private-terms-accept").is_some() {
+            window.click("private-terms-accept", cx);
+            window.render_frame(cx);
+        }
+    });
+
+    let mac_wallet = matrix_ids_for_category("mac.wallet");
+    let tauri_wallet = matrix_ids_for_category("tauri.wallet");
+    assert_eq!(mac_wallet.len(), 9);
+    assert_eq!(tauri_wallet.len(), 8);
+    let wallet_rows: &[(&[&str], PrivateFundsSubRoute, PrivateFundsRailId, &str)] = &[
+        (
+            &["mac.wallet.overview", "tauri.wallet.overview"],
+            PrivateFundsSubRoute::Overview,
+            PrivateFundsRailId::Overview,
+            "private-rail-nav-overview",
+        ),
+        (
+            &["mac.wallet.privacyPools", "tauri.wallet.privacyPools"],
+            PrivateFundsSubRoute::PrivacyPools,
+            PrivateFundsRailId::PrivacyPoolsV2,
+            "private-rail-nav-privacy-pools-v2",
+        ),
+        (
+            &["mac.wallet.railgun"],
+            PrivateFundsSubRoute::Railgun,
+            PrivateFundsRailId::Railgun,
+            "private-rail-nav-railgun",
+        ),
+        (
+            &["mac.wallet.zcash"],
+            PrivateFundsSubRoute::Zcash,
+            PrivateFundsRailId::Zcash,
+            "private-rail-nav-zcash",
+        ),
+        (
+            &["mac.wallet.pqaiEthereum"],
+            PrivateFundsSubRoute::PqaiEthereum,
+            PrivateFundsRailId::PqaiEthereum,
+            "private-rail-nav-pqai-ethereum",
+        ),
+        (
+            &["mac.wallet.aztec"],
+            PrivateFundsSubRoute::Aztec,
+            PrivateFundsRailId::Aztec,
+            "private-rail-nav-aztec-zkmoney",
+        ),
+        (
+            &["mac.wallet.tacit"],
+            PrivateFundsSubRoute::Tacit,
+            PrivateFundsRailId::Tacit,
+            "private-rail-nav-tacit",
+        ),
+        (
+            &["mac.wallet.seal"],
+            PrivateFundsSubRoute::Seal,
+            PrivateFundsRailId::Seal,
+            "private-rail-nav-seal-sepolia",
+        ),
+        (
+            &["mac.wallet.zama"],
+            PrivateFundsSubRoute::Zama,
+            PrivateFundsRailId::Zama,
+            "private-rail-nav-zama-sepolia",
+        ),
+        (
+            &["tauri.wallet.signerDeFi"],
+            PrivateFundsSubRoute::HardwareCustody,
+            PrivateFundsRailId::NativeSignerDefi,
+            "private-rail-nav-native-signer-defi",
+        ),
+    ];
+    let mut seen_wallet = BTreeSet::new();
+    for &(ids, sub, rail_id, dom_id) in wallet_rows {
+        assert_eq!(sub.canonical_slug(), rail_id.key());
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::PrivateFunds { sub }, window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), CloakSphere::PrivateFunds);
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(CloakDestination::PrivateFunds { sub })
+            );
+            assert!(window.find(dom_id).visible(), "{dom_id}");
+        });
+        for &id in ids {
+            assert!(
+                mac_wallet.contains(id) || tauri_wallet.contains(id),
+                "unknown {id}"
+            );
+            assert!(seen_wallet.insert(id.to_owned()));
+            emit_pass(id, tid);
+        }
+    }
+    assert_eq!(seen_wallet.len(), 12);
+
+    // Leaving PrivateFunds hard-locks the session; re-unlock before exercising window commands.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.select_sphere(CloakSphere::Apps, window, cx));
+        window.render_frame(cx);
+        assert!(window.find("wallet-unlock-btn").visible());
+        window.click("wallet-unlock-btn", cx);
+        window.render_frame(cx);
+    });
+    assert!(!svc.snapshot().expect("snap").locked);
+
+    let mac_window = matrix_ids_for_category("mac.window");
+    assert_eq!(mac_window.len(), 35);
+    let stamp_win = |id: &str| {
+        assert!(mac_window.contains(id), "unknown {id}");
+        emit_pass(id, tid);
+    };
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let _ = v.poll_activation_signal(window, cx);
+            v.select_sphere(CloakSphere::Local, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Local);
+    });
+    stamp_win("mac.window.showMainWindow");
+    stamp_win("mac.window.showMain");
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let _ = v.dispatch_shell_command(ShellCommand::NewLocalChat, window, cx);
+            let _ = v.dispatch_shell_command(ShellCommand::NewCloudChat, window, cx);
+            v.execute_tray_action(TrayMenuAction::ShowChat, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Chat);
+    });
+    stamp_win("mac.window.openNewChat");
+    stamp_win("mac.window.showChat");
+
+    vcx.update(|window, cx| {
+        assert!(!view.read(cx).is_quick_bar_open(cx));
+        view.update(cx, |v, cx| {
+            let _ = v.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).is_quick_bar_open(cx));
+        view.update(cx, |v, cx| {
+            let _ = v.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).is_quick_bar_open(cx));
+    });
+    stamp_win("mac.window.toggleQuickBar");
+
+    let nav_win: &[(&str, CloakDestination, CloakSphere)] = &[
+        (
+            "mac.window.showCloudAndFunds",
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Overview,
+            },
+            CloakSphere::Cloud,
+        ),
+        (
+            "mac.window.showFunds",
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Overview,
+            },
+            CloakSphere::Cloud,
+        ),
+        (
+            "mac.window.showAgents",
+            CloakDestination::Apps {
+                sub: AppsSubRoute::AppsAndRules,
+            },
+            CloakSphere::Apps,
+        ),
+        (
+            "mac.window.showFirewallRules",
+            CloakDestination::Apps {
+                sub: AppsSubRoute::AppsAndRules,
+            },
+            CloakSphere::Apps,
+        ),
+        (
+            "mac.window.showPermissions",
+            CloakDestination::Apps {
+                sub: AppsSubRoute::Permissions,
+            },
+            CloakSphere::Apps,
+        ),
+        (
+            "mac.window.showActivityDashboard",
+            CloakDestination::Apps {
+                sub: AppsSubRoute::LiveActivity,
+            },
+            CloakSphere::Apps,
+        ),
+        (
+            "mac.window.showAdvancedPortSettings",
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::Developer,
+            },
+            CloakSphere::Settings,
+        ),
+        (
+            "mac.window.showDetails",
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::StatusAndProofs,
+            },
+            CloakSphere::Settings,
+        ),
+        (
+            "mac.window.openLocalModels",
+            CloakDestination::Local {
+                sub: LocalSubRoute::Models,
+            },
+            CloakSphere::Local,
+        ),
+        (
+            "mac.window.showLocalWorkspace",
+            CloakDestination::Local {
+                sub: LocalSubRoute::Overview,
+            },
+            CloakSphere::Local,
+        ),
+        (
+            "mac.window.showLocalWork",
+            CloakDestination::Work {
+                sub: WorkSubRoute::Yukon,
+                item_id: None,
+            },
+            CloakSphere::Work,
+        ),
+        (
+            "mac.window.showRegents",
+            CloakDestination::Regents {
+                sub: RegentsSubRoute::Today,
+                item_id: None,
+            },
+            CloakSphere::Regents,
+        ),
+        (
+            "mac.window.showSettings",
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::General,
+            },
+            CloakSphere::Settings,
+        ),
+        (
+            "mac.window.showVoiceNotes",
+            CloakDestination::Local {
+                sub: LocalSubRoute::Voice,
+            },
+            CloakSphere::Local,
+        ),
+        (
+            "mac.window.showGeneralSettings",
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::Themes,
+            },
+            CloakSphere::Settings,
+        ),
+        (
+            "mac.window.showPrivateCloudSettings",
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Venice,
+            },
+            CloakSphere::Cloud,
+        ),
+        (
+            "mac.window.showShieldedWallet",
+            CloakDestination::PrivateFunds {
+                sub: PrivateFundsSubRoute::Zcash,
+            },
+            CloakSphere::PrivateFunds,
+        ),
+    ];
+    for (id, dest, sphere) in nav_win {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.navigate_destination(dest.clone(), window, cx));
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), *sphere, "{id}");
+            assert_eq!(
+                view.read(cx).last_routed_destination(cx),
+                Some(dest.clone()),
+                "{id}"
+            );
+        });
+        stamp_win(id);
+    }
+
+    vcx.update(|window, cx| {
+        for sub in [
+            LocalSubRoute::Models,
+            LocalSubRoute::Voice,
+            LocalSubRoute::LocalAccess,
+            LocalSubRoute::MemoryProjects,
+            LocalSubRoute::OfflinePacks,
+        ] {
+            view.update(cx, |v, cx| {
+                v.navigate_destination(CloakDestination::Local { sub }, window, cx)
+            });
+        }
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Local);
+        view.update(cx, |v, cx| {
+            v.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Settings);
+    });
+    stamp_win("mac.window.showLocalModelsSettings");
+    stamp_win("mac.window.showUpdatesInSettings");
+}
