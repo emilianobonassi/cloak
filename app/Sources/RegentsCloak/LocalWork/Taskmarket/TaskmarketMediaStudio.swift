@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreText
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -114,31 +115,40 @@ enum TMVideoToGifConverter {
         let tol = CMTime(seconds: delay * 0.4, preferredTimescale: 600)
         gen.requestedTimeToleranceBefore = tol
         gen.requestedTimeToleranceAfter = tol
-        var frames: [CGImage] = []
-        frames.reserveCapacity(count)
-        for i in 0..<count {
-            if Task.isCancelled { throw CancellationError() }
-            if let (img, _) = try? await gen.image(at: CMTime(seconds: start + Double(i) * delay, preferredTimescale: 600)) {
-                frames.append(renderCaptionIfNeeded(img, top: top, bottom: bottom))
-            }
-            onProgress(Double(i + 1) / Double(count) * 0.85)
-        }
-        guard let first = frames.first else { throw TMVideoToGifError.noFramesExtracted }
-        guard let dest = CGImageDestinationCreateWithURL(
-            outURL as CFURL, UTType.gif.identifier as CFString, frames.count, nil
-        ) else { throw TMVideoToGifError.encoderFailed }
-        CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         let frameProps = [
             kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay],
         ] as CFDictionary
-        for frame in frames { CGImageDestinationAddImage(dest, frame, frameProps) }
-        guard CGImageDestinationFinalize(dest) else { throw TMVideoToGifError.encoderFailed }
+        var dest: CGImageDestination?
+        var added = 0
+        var outW = 0
+        var outH = 0
+        for i in 0..<count {
+            if Task.isCancelled { throw CancellationError() }
+            if let (img, _) = try? await gen.image(at: CMTime(seconds: start + Double(i) * delay, preferredTimescale: 600)) {
+                autoreleasepool {
+                    let frame = renderCaptionIfNeeded(img, top: top, bottom: bottom)
+                    if dest == nil {
+                        dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.gif.identifier as CFString, count, nil)
+                        if let d = dest {
+                            let loopProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
+                            CGImageDestinationSetProperties(d, loopProps)
+                        }
+                        outW = frame.width
+                        outH = frame.height
+                    }
+                    if let d = dest {
+                        CGImageDestinationAddImage(d, frame, frameProps)
+                        added += 1
+                    }
+                }
+            }
+            onProgress(Double(i + 1) / Double(count) * 0.9)
+        }
+        guard added > 0, let d = dest else { throw TMVideoToGifError.noFramesExtracted }
+        guard CGImageDestinationFinalize(d) else { throw TMVideoToGifError.encoderFailed }
         onProgress(1.0)
         let size = (try FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? NSNumber)?.intValue ?? 0
-        return Output(
-            fileURL: outURL, fileName: outName, byteCount: size,
-            frameCount: frames.count, width: first.width, height: first.height
-        )
+        return Output(fileURL: outURL, fileName: outName, byteCount: size, frameCount: added, width: outW, height: outH)
     }
 
     private static func renderCaptionIfNeeded(_ image: CGImage, top: String, bottom: String) -> CGImage {
@@ -149,25 +159,40 @@ enum TMVideoToGifConverter {
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        ctx.textMatrix = .identity
         let fontSize = max(16.0, min(36.0, CGFloat(w) * 0.068))
-        let font = NSFont(name: "Impact", size: fontSize) ?? .systemFont(ofSize: fontSize, weight: .black)
-        let para = NSMutableParagraphStyle()
-        para.alignment = .center
-        para.lineBreakMode = .byWordWrapping
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: NSColor.white, .strokeColor: NSColor.black,
-            .strokeWidth: -4.5, .paragraphStyle: para,
-        ]
-        let (padX, boxW) = (CGFloat(w) * 0.05, CGFloat(w) * 0.9)
-        for (text, isTop) in [(top, true), (bottom, false)] where !text.isEmpty {
-            let str = NSAttributedString(string: text.uppercased(), attributes: attrs)
-            let rect = str.boundingRect(with: CGSize(width: boxW, height: CGFloat(h) * 0.35), options: [.usesLineFragmentOrigin])
-            let y = isTop ? CGFloat(h) - rect.height - 10 : 10
-            str.draw(in: CGRect(x: padX, y: y, width: boxW, height: rect.height + 6))
+        let font = CTFontCreateWithName("Impact" as CFString, fontSize, nil)
+        var align = CTTextAlignment.center
+        var lineBreak = CTLineBreakMode.byWordWrapping
+        let para = withUnsafeBytes(of: &align) { aBuf in
+            withUnsafeBytes(of: &lineBreak) { lBuf in
+                let settings = [
+                    CTParagraphStyleSetting(spec: .alignment, valueSize: 1, value: aBuf.baseAddress!),
+                    CTParagraphStyleSetting(spec: .lineBreakMode, valueSize: 1, value: lBuf.baseAddress!),
+                ]
+                return CTParagraphStyleCreate(settings, settings.count)
+            }
         }
-        NSGraphicsContext.restoreGraphicsState()
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: CGColor.white,
+            kCTStrokeColorAttributeName: CGColor.black,
+            kCTStrokeWidthAttributeName: -4.5 as CFNumber,
+            kCTParagraphStyleAttributeName: para,
+        ]
+        let padX = CGFloat(w) * 0.05
+        let boxW = CGFloat(w) * 0.9
+        let maxH = CGFloat(h) * 0.35
+        for (text, isTop) in [(top, true), (bottom, false)] where !text.isEmpty {
+            let cfStr = CFAttributedStringCreate(nil, text.uppercased() as CFString, attrs as CFDictionary)!
+            let setter = CTFramesetterCreateWithAttributedString(cfStr)
+            let fit = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil, CGSize(width: boxW, height: maxH), nil)
+            let boxH = min(maxH, fit.height + 6)
+            let y = isTop ? CGFloat(h) - boxH - 10 : 10
+            let path = CGPath(rect: CGRect(x: padX, y: y, width: boxW, height: boxH), transform: nil)
+            let frame = CTFramesetterCreateFrame(setter, CFRange(), path, nil)
+            CTFrameDraw(frame, ctx)
+        }
         return ctx.makeImage() ?? image
     }
 }
@@ -534,8 +559,13 @@ struct TMBountyEntryComposerSheet: View {
     }
 
     private func attachRasterFile(_ url: URL) {
-        guard let data = try? Data(contentsOf: url) else {
-            localError = "Could not read \(url.lastPathComponent)."
+        let maxRasterBytes = 15 * 1024 * 1024
+        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxRasterBytes {
+            localError = "Image exceeds the 15 MB attachment limit (\(CloakByteFormat.string(UInt64(fileSize))))."
+            return
+        }
+        guard let data = try? Data(contentsOf: url), data.count <= maxRasterBytes else {
+            localError = "Could not read \(url.lastPathComponent) (or file exceeds 15 MB)."
             return
         }
         mediaURL = url

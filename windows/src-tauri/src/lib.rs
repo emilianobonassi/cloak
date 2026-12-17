@@ -4754,7 +4754,10 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
     if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
         taskmarket_auth::authorize_shared_action(rt, app, &c, action, &params, &expected_binding, &live_policy).await?;
         let cancel_op_id = (action == "cancel_op").then(|| taskmarket_auth::parse_op_id(&params).ok()).flatten();
-        let corpus = matches!(action, "stage_and_check_artifact" | "abstract_task" | "draft_task_request")
+        let corpus = matches!(
+            action,
+            "stage_and_check_artifact" | "stage_inline_artifact" | "abstract_task" | "draft_task_request"
+        )
             .then(|| build_taskmarket_local_corpus(rt, &cfg))
             .unwrap_or_default();
         let ctx = cloak_core::taskmarket::TaskmarketDispatchCtx {

@@ -348,7 +348,8 @@ pub const FINANCIAL_STATE_REL_PATHS: &[&str] = &[
     "spend-ledger.json",
     "bridge-journal.json",
     "arc-bridge-journal.json",
-    "taskmarket/wallet.seal", "taskmarket/journal.json", "taskmarket/config.json", "taskmarket/legal-receipts.seal",
+    "taskmarket/wallet.seal", "taskmarket/tap-keys.seal", "taskmarket/journal.json",
+    "taskmarket/config.json", "taskmarket/legal-receipts.seal",
     "poidh/wallet.seal", "poidh/ops.json", "imd/wallet.seal", "imd/journal.json", "imd/proposals.json",
     "wallet/spend-receipts.json", "wallet/shielded-grants.json",];
 /// Relative paths inside `default_data_dir()` holding non-financial settings/caches safe to reset.

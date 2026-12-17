@@ -16,7 +16,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     CallerAuth, DirectApiAdapter, PaymentSigner, TASKMARKET_TEMPO_CHAIN_ID,
@@ -30,6 +30,7 @@ pub const TAP_ALGORITHM: &str = "ecdsa-p256-sha256";
 pub const TAP_SIGNATURE_TAG: &str = "agent-browser-auth";
 const TAP_KEYS_SEAL_FILE: &str = "tap-keys.seal";
 const TAP_KEYS_SEAL_AAD: &[u8] = b"cloak-taskmarket-tap-keys-v1";
+const MAX_TAP_VAULT_BYTES: u64 = 1024 * 1024;
 const TAP_ENROL_EXPIRY_SECS: u64 = 300;
 pub const TAP_SIG_LIFETIME_SECS: u64 = 300;
 
@@ -79,7 +80,7 @@ pub struct TapEnrolmentSession {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TapKeyRecord {
     wallet_address: String,
@@ -98,6 +99,24 @@ struct TapKeyRecord {
     #[serde(default)]
     pending_session: Option<TapEnrolmentSession>,
     updated_at: String,
+}
+
+impl std::fmt::Debug for TapKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapKeyRecord")
+            .field("wallet_address", &self.wallet_address)
+            .field("chain_id", &self.chain_id)
+            .field("pkcs8_der_b64", &"<redacted>")
+            .field("key_id", &self.key_id)
+            .field("verified", &self.verified)
+            .finish()
+    }
+}
+
+impl Drop for TapKeyRecord {
+    fn drop(&mut self) {
+        self.pkcs8_der_b64.zeroize();
+    }
 }
 
 fn default_tap_alg() -> String {
@@ -391,13 +410,20 @@ pub fn sign_tap_http_request(
         _ => "?".to_string(),
     };
     let content_digest = format!("sha-256=:{}:", B64_STD.encode(Sha256::digest(input.body)));
-    let quote = |s: &str| s.trim().replace('\\', "\\\\").replace('"', "\\\"");
-    let sig_agent_header = material
+    let valid_key_id = validate_taskmarket_path_id("keyId", &material.key_id)?;
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let sig_agent_header = match material
         .signature_agent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("\"{}\"", quote(s)));
+    {
+        Some(s) => Some(format!(
+            "\"{}\"",
+            quote(&validate_tap_header_token("signatureAgent", s)?)
+        )),
+        None => None,
+    };
 
     let mut components: Vec<(&str, String)> = vec![
         ("@method", input.method.trim().to_ascii_uppercase()),
@@ -427,17 +453,16 @@ pub fn sign_tap_http_request(
         .map(|(n, _)| format!("\"{n}\""))
         .collect::<Vec<_>>()
         .join(" ");
-    let nonce = input
-        .nonce_b64url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| B64_URL.encode(fresh_random_bytes::<16>()));
+    let nonce = match input.nonce_b64url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => validate_tap_header_token("nonce", s)?,
+        None => B64_URL.encode(fresh_random_bytes::<16>()),
+    };
     let sig_params = format!(
-        "({covered});created={};expires={};keyid=\"{}\";alg=\"{TAP_ALGORITHM}\";nonce=\"{nonce}\";tag=\"{TAP_SIGNATURE_TAG}\"",
+        "({covered});created={};expires={};keyid=\"{}\";alg=\"{TAP_ALGORITHM}\";nonce=\"{}\";tag=\"{TAP_SIGNATURE_TAG}\"",
         input.created,
         input.expires,
-        quote(&material.key_id),
+        quote(valid_key_id),
+        quote(&nonce),
     );
     let mut sig_base = String::with_capacity(512);
     for (name, val) in &components {
@@ -495,12 +520,42 @@ pub fn is_tap_signable_write_path(path: &str) -> bool {
     )
 }
 
+fn validate_tap_header_token(field: &str, raw: &str) -> Result<String, TaskmarketError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return Err(TaskmarketError::InvalidState(format!(
+            "invalid TAP {field}: must be printable ASCII (0x20..=0x7e) without control chars"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn validate_tap_verification_url(raw: &str) -> Result<String, TaskmarketError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| TaskmarketError::Http(format!("invalid TAP verificationUrl: {e}")))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+    let blocked_host = match parsed.host() {
+        None => true,
+        Some(url::Host::Domain(d)) => {
+            let low = d.to_ascii_lowercase();
+            low == "localhost" || low.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
+        }
+    };
+    if parsed.scheme() != "https"
+        || blocked_host
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
         return Err(TaskmarketError::Http(
-            "TAP verificationUrl must use https:// with a valid host".into(),
+            "TAP verificationUrl must use https:// on a public host without credentials or custom port"
+                .into(),
         ));
     }
     Ok(parsed.to_string())
@@ -525,10 +580,23 @@ impl TaskmarketController {
         self.dir.join(TAP_KEYS_SEAL_FILE)
     }
 
-    fn load_tap_vault_file(&self) -> Result<TapKeyVaultFile, TaskmarketError> {
+    fn load_tap_vault_file_unlocked(&self) -> Result<TapKeyVaultFile, TaskmarketError> {
         let p = self.tap_seal_path();
-        if !p.exists() {
-            return Ok(TapKeyVaultFile::default());
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                storage::reject_symlink_path(&p)
+                    .map_err(|e| tap_seal_err("reject tap key symlink", e))?;
+                if meta.len() > MAX_TAP_VAULT_BYTES {
+                    return Err(tap_seal_err(
+                        "read tap key seal",
+                        format!("file exceeds {MAX_TAP_VAULT_BYTES} bytes"),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TapKeyVaultFile::default());
+            }
+            Err(e) => return Err(tap_seal_err("stat tap key seal", e)),
         }
         let ct = std::fs::read(&p).map_err(|e| tap_seal_err("read tap key seal", e))?;
         let pt = Zeroizing::new(
@@ -539,23 +607,58 @@ impl TaskmarketController {
         serde_json::from_slice(&pt).map_err(|e| tap_seal_err("parse tap key vault", e))
     }
 
-    fn save_tap_vault_file(&self, vault: &TapKeyVaultFile) -> Result<(), TaskmarketError> {
+    fn save_tap_vault_file_unlocked(&self, vault: &TapKeyVaultFile) -> Result<(), TaskmarketError> {
         let pt = Zeroizing::new(
             serde_json::to_vec(vault).map_err(|e| tap_seal_err("encode tap key vault", e))?,
         );
         let ct = storage::SecretStore::new(&self.dir)
             .protect(&pt, TAP_KEYS_SEAL_AAD)
             .map_err(|e| tap_seal_err("seal tap key vault", e))?;
-        with_taskmarket_lock(&self.dir, || {
-            storage::write_owner_only_atomically(&self.tap_seal_path(), &ct)
-                .map_err(|e| tap_seal_err("write tap key seal", e))
-        })
+        storage::write_owner_only_atomically(&self.tap_seal_path(), &ct)
+            .map_err(|e| tap_seal_err("write tap key seal", e))
+    }
+
+    fn load_tap_vault_file(&self) -> Result<TapKeyVaultFile, TaskmarketError> {
+        with_taskmarket_lock(&self.dir, || self.load_tap_vault_file_unlocked())
     }
 
     fn upsert_tap_record(&self, key: String, rec: &TapKeyRecord) -> Result<(), TaskmarketError> {
-        let mut vault = self.load_tap_vault_file()?;
-        vault.records.insert(key, rec.clone());
-        self.save_tap_vault_file(&vault)
+        with_taskmarket_lock(&self.dir, || {
+            let mut vault = self.load_tap_vault_file_unlocked()?;
+            vault.records.insert(key, rec.clone());
+            self.save_tap_vault_file_unlocked(&vault)
+        })
+    }
+
+    fn update_tap_record_if(
+        &self,
+        key: &str,
+        expected_spki: &str,
+        expected_session_id: Option<&str>,
+        f: impl FnOnce(&mut TapKeyRecord) -> Result<(), TaskmarketError>,
+    ) -> Result<Option<TapKeyRecord>, TaskmarketError> {
+        with_taskmarket_lock(&self.dir, || {
+            let mut vault = self.load_tap_vault_file_unlocked()?;
+            let Some(entry) = vault.records.get_mut(key) else {
+                return Ok(None);
+            };
+            if entry.public_key_spki_b64url != expected_spki {
+                return Ok(None);
+            }
+            if let Some(sid) = expected_session_id
+                && entry
+                    .pending_session
+                    .as_ref()
+                    .is_none_or(|s| s.session_id != sid)
+            {
+                return Ok(None);
+            }
+            f(entry)?;
+            entry.updated_at = Utc::now().to_rfc3339();
+            let updated = entry.clone();
+            self.save_tap_vault_file_unlocked(&vault)?;
+            Ok(Some(updated))
+        })
     }
 
     fn current_tap_record(&self) -> Option<TapKeyRecord> {
@@ -598,7 +701,7 @@ impl TaskmarketController {
             && rec.pending_session.as_ref().is_some_and(|s| {
                 matches!(
                     s.status.as_str(),
-                    "pending" | "pending_bank_check" | "card_verification_required" | "refused"
+                    "pending" | "pending_bank_check" | "card_verification_required"
                 ) && s.expires_at > now
             });
         (verified, pending)
@@ -711,10 +814,22 @@ impl TaskmarketController {
                     let remote_ok = resolves == Some(true)
                         && j_str(&ks, &["trust"]).as_deref() == Some("verified")
                         && matches != Some(false);
+                    let vkey = tap_vault_key(self.config.chain_id, &wallet);
+                    let expected_spki = r.public_key_spki_b64url.clone();
                     if remote_ok != r.verified {
-                        r.verified = remote_ok;
-                        r.updated_at = Utc::now().to_rfc3339();
-                        self.upsert_tap_record(tap_vault_key(self.config.chain_id, &wallet), r)?;
+                        let applied =
+                            self.update_tap_record_if(&vkey, &expected_spki, None, |cur| {
+                                cur.verified = remote_ok;
+                                Ok(())
+                            })?;
+                        if applied.is_none() {
+                            return Ok(self.tap_local_summary());
+                        }
+                    } else if self
+                        .current_tap_record()
+                        .is_none_or(|cur| cur.public_key_spki_b64url != expected_spki)
+                    {
+                        return Ok(self.tap_local_summary());
                     }
                     summary.local_key_verified = remote_ok;
                     summary.ready_to_sign = remote_ok && !summary.reverification_required;
@@ -738,15 +853,25 @@ impl TaskmarketController {
         Ok((cid, wallet))
     }
 
-    fn apply_verified_enrolment(rec: &mut TapKeyRecord, resp: &Value, preserve_existing: bool) {
-        let kid = j_str(resp, &["keyId"]);
+    fn apply_verified_enrolment(
+        rec: &mut TapKeyRecord,
+        resp: &Value,
+        preserve_existing: bool,
+    ) -> Result<(), TaskmarketError> {
+        let kid = match j_str(resp, &["keyId"]) {
+            Some(k) => Some(validate_taskmarket_path_id("keyId", &k)?.to_string()),
+            None => None,
+        };
+        let agent = match j_str(resp, &["signatureAgent"]) {
+            Some(a) => Some(validate_tap_header_token("signatureAgent", &a)?),
+            None => None,
+        };
         rec.key_id = if preserve_existing {
             kid.or(rec.key_id.take())
         } else {
             kid
         };
         rec.algorithm = j_str(resp, &["algorithm"]).unwrap_or_else(default_tap_alg);
-        let agent = j_str(resp, &["signatureAgent"]);
         rec.signature_agent = if preserve_existing {
             agent.or(rec.signature_agent.take())
         } else {
@@ -754,6 +879,7 @@ impl TaskmarketController {
         };
         rec.verified = rec.key_id.is_some();
         rec.pending_session = None;
+        Ok(())
     }
 
     fn finalize_tap_summary(&self, rec: &TapKeyRecord) -> TapStatusSummary {
@@ -785,14 +911,19 @@ impl TaskmarketController {
         }
         let wallet = signer.payer_address().trim().to_string();
         let vkey = tap_vault_key(cid, &wallet);
-        let mut rec = match self.load_tap_vault_file()?.records.remove(&vkey) {
-            Some(existing) => existing,
-            None => {
-                let (pkcs8_der, pub_pem, spki_b64url) = generate_tap_p256_keypair()?;
-                new_tap_record(&wallet, cid, &pkcs8_der, pub_pem, spki_b64url, None, None)
+        let rec = with_taskmarket_lock(&self.dir, || {
+            let mut vault = self.load_tap_vault_file_unlocked()?;
+            if let Some(existing) = vault.records.get(&vkey).cloned() {
+                return Ok(existing);
             }
-        };
-        self.upsert_tap_record(vkey.clone(), &rec)?;
+            let (pkcs8_der, pub_pem, spki_b64url) = generate_tap_p256_keypair()?;
+            let created =
+                new_tap_record(&wallet, cid, &pkcs8_der, pub_pem, spki_b64url, None, None);
+            vault.records.insert(vkey.clone(), created.clone());
+            self.save_tap_vault_file_unlocked(&vault)?;
+            Ok(created)
+        })?;
+        let expected_spki = rec.public_key_spki_b64url.clone();
 
         let nonce = format!("0x{}", hex::encode(fresh_random_bytes::<32>()));
         let expires_at =
@@ -819,35 +950,40 @@ impl TaskmarketController {
             .build_direct_adapter()?
             .post_raw_json("/tap/keys", &body, read_auth.as_ref())
             .await?;
-        match j_str(&resp, &["status"]).unwrap_or_default().as_str() {
-            "enrolled" => Self::apply_verified_enrolment(&mut rec, &resp, false),
-            "card_verification_required" => {
-                let sid = j_str(&resp, &["sessionId"]).ok_or_else(|| {
-                    TaskmarketError::Http("TAP response missing sessionId".into())
-                })?;
-                let raw_url = j_str(&resp, &["verificationUrl"]).ok_or_else(|| {
-                    TaskmarketError::Http("TAP response missing verificationUrl".into())
-                })?;
-                rec.pending_session = Some(TapEnrolmentSession {
-                    session_id: sid,
-                    verification_url: validate_tap_verification_url(&raw_url)?,
-                    expires_at: j_u64(&resp, &["expiresAt"]).unwrap_or(expires_at + 900),
-                    chain_id: cid,
-                    status: "pending".into(),
-                    reusable_card: parse_reusable_card(&resp),
-                    code: None,
-                    message: None,
-                });
+        let updated = self.update_tap_record_if(&vkey, &expected_spki, None, |cur| {
+            match j_str(&resp, &["status"]).unwrap_or_default().as_str() {
+                "enrolled" => Self::apply_verified_enrolment(cur, &resp, false)?,
+                "card_verification_required" => {
+                    let sid = j_str(&resp, &["sessionId"]).ok_or_else(|| {
+                        TaskmarketError::Http("TAP response missing sessionId".into())
+                    })?;
+                    let safe_sid = validate_taskmarket_path_id("sessionId", &sid)?.to_string();
+                    let raw_url = j_str(&resp, &["verificationUrl"]).ok_or_else(|| {
+                        TaskmarketError::Http("TAP response missing verificationUrl".into())
+                    })?;
+                    cur.pending_session = Some(TapEnrolmentSession {
+                        session_id: safe_sid,
+                        verification_url: validate_tap_verification_url(&raw_url)?,
+                        expires_at: j_u64(&resp, &["expiresAt"]).unwrap_or(expires_at + 900),
+                        chain_id: cid,
+                        status: "pending".into(),
+                        reusable_card: parse_reusable_card(&resp),
+                        code: None,
+                        message: None,
+                    });
+                }
+                other => {
+                    return Err(TaskmarketError::Http(format!(
+                        "Unexpected TAP status '{other}'"
+                    )));
+                }
             }
-            other => {
-                return Err(TaskmarketError::Http(format!(
-                    "Unexpected TAP status '{other}'"
-                )));
-            }
+            Ok(())
+        })?;
+        match updated {
+            Some(ref saved) => Ok(self.finalize_tap_summary(saved)),
+            None => Ok(self.tap_local_summary()),
         }
-        rec.updated_at = Utc::now().to_rfc3339();
-        self.upsert_tap_record(vkey, &rec)?;
-        Ok(self.finalize_tap_summary(&rec))
     }
 
     /// Polls `GET /api/tap/enrolments/{sessionId}` and persists `keyId` / `signatureAgent`.
@@ -859,7 +995,7 @@ impl TaskmarketController {
         self.check_network_gate()?;
         let (cid, wallet) = self.require_tap_wallet()?;
         let vkey = tap_vault_key(cid, &wallet);
-        let mut rec = self
+        let rec = self
             .load_tap_vault_file()?
             .records
             .remove(&vkey)
@@ -869,11 +1005,18 @@ impl TaskmarketController {
                         .into(),
                 )
             })?;
-        let sid = session_id_override
+        let expected_spki = rec.public_key_spki_b64url.clone();
+        let override_sid = session_id_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| rec.pending_session.as_ref().map(|s| s.session_id.clone()))
+            .map(str::to_string);
+        let expected_sid = if override_sid.is_some() {
+            None
+        } else {
+            rec.pending_session.as_ref().map(|s| s.session_id.clone())
+        };
+        let sid = override_sid
+            .or_else(|| expected_sid.clone())
             .ok_or_else(|| {
                 TaskmarketError::InvalidState("No pending TAP enrolment sessionId.".into())
             })?;
@@ -884,29 +1027,34 @@ impl TaskmarketController {
             .get_raw_json(&format!("/tap/enrolments/{safe_sid}"), vec![], eff.as_ref())
             .await?;
         let status = j_str(&resp, &["status"]).unwrap_or_else(|| "pending".into());
-        match status.as_str() {
-            "completed" => Self::apply_verified_enrolment(&mut rec, &resp, true),
-            "expired" => rec.pending_session = None,
-            other => {
-                if let Some(ref mut sess) = rec.pending_session {
-                    sess.status = other.to_string();
-                    sess.code = j_str(&resp, &["code"]);
-                    sess.message = j_str(&resp, &["message"]);
-                    if let Some(exp) = j_u64(&resp, &["expiresAt"]) {
-                        sess.expires_at = exp;
+        let updated =
+            self.update_tap_record_if(&vkey, &expected_spki, expected_sid.as_deref(), |cur| {
+                match status.as_str() {
+                    "completed" => Self::apply_verified_enrolment(cur, &resp, true)?,
+                    "expired" => cur.pending_session = None,
+                    other => {
+                        if let Some(ref mut sess) = cur.pending_session {
+                            sess.status = other.to_string();
+                            sess.code = j_str(&resp, &["code"]);
+                            sess.message = j_str(&resp, &["message"]);
+                            if let Some(exp) = j_u64(&resp, &["expiresAt"]) {
+                                sess.expires_at = exp;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        rec.updated_at = Utc::now().to_rfc3339();
-        self.upsert_tap_record(vkey, &rec)?;
-        let mut summary = self.finalize_tap_summary(&rec);
-        if !rec.verified && status == "expired" {
+                Ok(())
+            })?;
+        let Some(saved) = updated else {
+            return Ok(self.tap_local_summary());
+        };
+        let mut summary = self.finalize_tap_summary(&saved);
+        if !saved.verified && status == "expired" {
             summary.error = Some(
                 "Visa TAP verification session expired. Start a fresh enrolment to continue."
                     .into(),
             );
-        } else if !rec.verified
+        } else if !saved.verified
             && let Some(msg) = j_str(&resp, &["message"])
         {
             summary.error = Some(msg);
@@ -925,10 +1073,10 @@ impl TaskmarketController {
         let (cid, wallet) = self.require_tap_wallet()?;
         let kid = validate_taskmarket_path_id("keyId", key_id)?.to_string();
         let (pkcs8_der, pub_pem, spki_b64url) = import_tap_p256_private_pem(private_key_pem)?;
-        let agent = signature_agent
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let agent = match signature_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(a) => Some(validate_tap_header_token("signatureAgent", a)?),
+            None => None,
+        };
         let rec = new_tap_record(
             &wallet,
             cid,
@@ -945,14 +1093,14 @@ impl TaskmarketController {
     /// Removes the locally sealed TAP key for the active `(chain_id, wallet)`.
     pub fn tap_remove_key(&mut self) -> Result<TapStatusSummary, TaskmarketError> {
         if let Some(wallet) = self.config.wallet.wallet_address.clone() {
-            let mut vault = self.load_tap_vault_file()?;
-            if vault
-                .records
-                .remove(&tap_vault_key(self.config.chain_id, &wallet))
-                .is_some()
-            {
-                self.save_tap_vault_file(&vault)?;
-            }
+            let vkey = tap_vault_key(self.config.chain_id, &wallet);
+            with_taskmarket_lock(&self.dir, || {
+                let mut vault = self.load_tap_vault_file_unlocked()?;
+                if vault.records.remove(&vkey).is_some() {
+                    self.save_tap_vault_file_unlocked(&vault)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(self.build_tap_status_summary(None))
     }
@@ -1132,5 +1280,103 @@ mod tests {
         assert!(validate_tap_verification_url("https://taskmarket.dev/tap/verify/abc").is_ok());
         assert!(validate_tap_verification_url("http://taskmarket.dev/tap/verify/abc").is_err());
         assert!(validate_tap_verification_url("javascript:alert(1)").is_err());
+        assert!(validate_tap_verification_url("https://user:pass@taskmarket.dev/x").is_err());
+        assert!(validate_tap_verification_url("https://taskmarket.dev:8443/x").is_err());
+        assert!(validate_tap_verification_url("https://127.0.0.1/x").is_err());
+        assert!(validate_tap_verification_url("https://localhost/x").is_err());
+    }
+
+    #[test]
+    fn rfc9421_and_record_reject_control_chars_and_redact_debug() {
+        let (pkcs8, pem, spki) = generate_tap_p256_keypair().expect("keygen");
+        let rec = new_tap_record("0x01", 4217, &pkcs8, pem, spki, Some("k1".into()), None);
+        assert!(!format!("{rec:?}").contains(&rec.pkcs8_der_b64));
+        assert!(format!("{rec:?}").contains("<redacted>"));
+        let bad_agent = TapSigningMaterial {
+            key_id: "key_1".into(),
+            signature_agent: Some("https://ok.dev\r\nX-Evil: 1".into()),
+            pkcs8_der: pkcs8.clone(),
+        };
+        let input = TapHttpSignInput {
+            method: "POST",
+            url: "https://api.taskmarket.dev/api/tasks/t1/claim",
+            content_type: "application/json",
+            body: b"{}",
+            idempotency_key: None,
+            authorization: None,
+            created: 1_760_000_000,
+            expires: 1_760_000_300,
+            nonce_b64url: None,
+        };
+        assert!(sign_tap_http_request(&bad_agent, &input).is_err());
+        let bad_nonce = TapHttpSignInput {
+            nonce_b64url: Some("abc\ndef"),
+            ..input
+        };
+        let good_mat = TapSigningMaterial {
+            key_id: "key_1".into(),
+            signature_agent: Some("https://taskmarket.dev".into()),
+            pkcs8_der: pkcs8,
+        };
+        assert!(sign_tap_http_request(&good_mat, &bad_nonce).is_err());
+        let mut r2 = rec.clone();
+        assert!(
+            TaskmarketController::apply_verified_enrolment(
+                &mut r2,
+                &json!({"keyId": "../evil", "signatureAgent": "https://ok.dev"}),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            TaskmarketController::apply_verified_enrolment(
+                &mut r2,
+                &json!({"keyId": "key_ok", "signatureAgent": "https://ok.dev\r\nInject: 1"}),
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn tap_vault_rejects_symlink_and_oversized_and_prevents_resurrection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctrl = TaskmarketController::open(dir.path().to_path_buf()).expect("open");
+        let seal = ctrl.tap_seal_path();
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real");
+            std::fs::write(&target, b"x").unwrap();
+            std::os::unix::fs::symlink(&target, &seal).unwrap();
+            assert!(ctrl.load_tap_vault_file().is_err());
+            std::fs::remove_file(&seal).unwrap();
+        }
+        let oversized = vec![0u8; (MAX_TAP_VAULT_BYTES as usize) + 1];
+        std::fs::write(&seal, &oversized).unwrap();
+        assert!(ctrl.load_tap_vault_file().is_err());
+        std::fs::remove_file(&seal).unwrap();
+
+        let (pkcs8, pem, spki) = generate_tap_p256_keypair().expect("keygen");
+        let rec = new_tap_record("0x01", 4217, &pkcs8, pem, spki.clone(), None, None);
+        ctrl.upsert_tap_record("4217:0x01".into(), &rec)
+            .expect("upsert");
+        assert!(
+            ctrl.update_tap_record_if("4217:0x01", "other-spki", None, |r| {
+                r.verified = true;
+                Ok(())
+            })
+            .expect("cas")
+            .is_none()
+        );
+        std::fs::remove_file(&seal).unwrap();
+        assert!(
+            ctrl.update_tap_record_if("4217:0x01", &spki, None, |r| {
+                r.verified = true;
+                Ok(())
+            })
+            .expect("cas missing")
+            .is_none()
+        );
+        assert!(!seal.exists());
     }
 }

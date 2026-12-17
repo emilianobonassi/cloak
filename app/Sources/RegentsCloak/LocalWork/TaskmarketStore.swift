@@ -635,8 +635,10 @@ final class TaskmarketStore {
         isWorkbenchVisible = visible
         if visible {
             startWatcherIfNeeded()
+            startTapPollingIfPending()
         } else {
             stopWatcher()
+            stopTapPolling()
             invalidateEarnReads()
             privateAccessPassword = ""
         }
@@ -1016,7 +1018,8 @@ final class TaskmarketStore {
             for _ in 0..<60 {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self else { return }
-                guard self.isWorkbenchVisible, self.activeChainID == expectedChain,
+                guard self.isWorkbenchVisible, self.networkPolicyAllowsWatcher,
+                      self.activeChainID == expectedChain,
                       self.tapStatus?.pendingSession != nil else { return }
                 await self.pollTapEnrolment(background: true)
                 if self.tapStatus?.readyToSign == true || self.tapStatus?.pendingSession == nil { return }
@@ -1030,17 +1033,23 @@ final class TaskmarketStore {
         authReason: String? = nil,
         background: Bool = false
     ) async -> (TMTapStatus, TMRequestToken)? {
+        let token = nextToken()
+        let cid = activeChainID
         if requireWriteGate, !(await ensureReadyForWriteAction()) { return nil }
+        guard isCurrentGeneration(token), activeChainID == cid,
+              !requireWriteGate || networkPolicyAllowsWatcher else { return nil }
         if let reason = authReason {
             do {
                 try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
             } catch {
-                errorText = "Touch ID / password verification cancelled."
+                if !background, isCurrentGeneration(token), activeChainID == cid {
+                    setError("Touch ID / password verification cancelled.", token: token)
+                }
                 return nil
             }
         }
-        let token = nextToken()
-        let cid = activeChainID
+        guard isCurrentGeneration(token), activeChainID == cid,
+              !requireWriteGate || networkPolicyAllowsWatcher else { return nil }
         let raw = Self.jsonBody(dataDir, extra)
         if !background { tapLoading = true }
         defer { if !background { tapLoading = false } }

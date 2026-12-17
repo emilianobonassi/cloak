@@ -159,7 +159,8 @@ export async function convertVideoFileToMemeGif(file: File, opts: VideoToGifOpti
     const start = Math.max(0, Math.min(opts.startSeconds, Math.max(0, total - 0.5)));
     const dur = Math.max(0.5, Math.min(29, Math.min(opts.durationSeconds, total - start)));
     const fps = Math.max(4, Math.min(12, opts.fps));
-    const scale = Math.min(1, Math.max(240, Math.min(640, opts.maxWidth)) / (video.videoWidth || 480));
+    const maxDim = Math.max(240, Math.min(640, opts.maxWidth));
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth || 480, video.videoHeight || 360));
     const w = Math.max(64, Math.round(((video.videoWidth || 480) * scale) / 2) * 2);
     const h = Math.max(64, Math.round(((video.videoHeight || 360) * scale) / 2) * 2);
     const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
@@ -168,14 +169,31 @@ export async function convertVideoFileToMemeGif(file: File, opts: VideoToGifOpti
     const frameCount = Math.max(2, Math.min(180, Math.round(dur * fps)));
     const frames: Uint8Array[] = [];
     for (let i = 0; i < frameCount; i += 1) {
-      await new Promise<void>((res) => {
-        const done = () => {
-          video.removeEventListener("seeked", done);
-          res();
-        };
-        video.addEventListener("seeked", done);
-        video.currentTime = Math.max(0, Math.min(total - 0.02, start + i / fps));
-      });
+      const target = Math.max(0, Math.min(total - 0.02, start + i / fps));
+      if (Math.abs(video.currentTime - target) >= 0.001 || video.readyState < 2) {
+        await new Promise<void>((res, rej) => {
+          const cleanup = () => {
+            window.clearTimeout(timer);
+            video.removeEventListener("seeked", onDone);
+            video.removeEventListener("error", onErr);
+          };
+          const onDone = () => {
+            cleanup();
+            res();
+          };
+          const onErr = () => {
+            cleanup();
+            rej(new Error("Video seek failed while extracting GIF frame."));
+          };
+          const timer = window.setTimeout(() => {
+            cleanup();
+            rej(new Error("Timed out waiting for video frame seek."));
+          }, 5000);
+          video.addEventListener("seeked", onDone);
+          video.addEventListener("error", onErr);
+          video.currentTime = target;
+        });
+      }
       ctx.drawImage(video, 0, 0, w, h);
       if (opts.topCaption) drawCaption(ctx, opts.topCaption, w, 10, "top");
       if (opts.bottomCaption) drawCaption(ctx, opts.bottomCaption, w, h - 10, "bottom");

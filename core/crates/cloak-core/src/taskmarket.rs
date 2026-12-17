@@ -1321,6 +1321,26 @@ impl TaskmarketAdapter for DirectApiAdapter {
                 .filter(|p| p.header_name.eq_ignore_ascii_case("authorization"))
                 .map(|p| p.header_value.as_str());
             let should_tap_sign = self.tap_signer.is_some() && is_tap_signable_write_path(path);
+            let tap_headers = match (should_tap_sign, self.tap_signer.as_ref()) {
+                (true, Some(tap)) => {
+                    let created = Utc::now().timestamp().max(0) as u64;
+                    Some(sign_tap_http_request(
+                        tap,
+                        &TapHttpSignInput {
+                            method: "POST",
+                            url: &url,
+                            content_type: "application/json",
+                            body: body_json.as_bytes(),
+                            idempotency_key: Some(idem),
+                            authorization: auth_header_val,
+                            created,
+                            expires: created.saturating_add(TAP_SIG_LIFETIME_SECS),
+                            nonce_b64url: None,
+                        },
+                    )?)
+                }
+                _ => None,
+            };
             let resp = self
                 .send_with_backoff(paid_dispatched, || {
                     let mut rb = self
@@ -1335,31 +1355,13 @@ impl TaskmarketAdapter for DirectApiAdapter {
                     if let Some(rec) = legal_receipt {
                         rb = rb.header(HEADER_LEGAL_RECEIPT, rec);
                     }
-                    if should_tap_sign
-                        && let Some(ref tap) = self.tap_signer
-                    {
-                        let created = Utc::now().timestamp().max(0) as u64;
-                        if let Ok(signed) = sign_tap_http_request(
-                            tap,
-                            &TapHttpSignInput {
-                                method: "POST",
-                                url: &url,
-                                content_type: "application/json",
-                                body: body_json.as_bytes(),
-                                idempotency_key: Some(idem),
-                                authorization: auth_header_val,
-                                created,
-                                expires: created.saturating_add(TAP_SIG_LIFETIME_SECS),
-                                nonce_b64url: None,
-                            },
-                        ) {
-                            rb = rb
-                                .header("Content-Digest", signed.content_digest)
-                                .header("Signature-Input", signed.signature_input)
-                                .header("Signature", signed.signature);
-                            if let Some(sa) = signed.signature_agent {
-                                rb = rb.header("Signature-Agent", sa);
-                            }
+                    if let Some(ref signed) = tap_headers {
+                        rb = rb
+                            .header("Content-Digest", signed.content_digest.as_str())
+                            .header("Signature-Input", signed.signature_input.as_str())
+                            .header("Signature", signed.signature.as_str());
+                        if let Some(ref sa) = signed.signature_agent {
+                            rb = rb.header("Signature-Agent", sa.as_str());
                         }
                     }
                     Self::with_auth(rb, auth)
@@ -4997,8 +4999,11 @@ pub async fn dispatch_taskmarket_mcp_tool_with_context(
                 )
                 .map_err(err)?;
             let failing: Vec<_> = art.check_report.results.iter().filter(|r| r.status != CheckStatus::Passed).cloned().collect();
-            let ready = art.check_report.passed && art.leak_scan.secret_count == 0
-                && art.leak_scan.private_term_hits.is_empty() && (art.leak_scan.passed || raster_ok);
+            let ready = art.check_report.passed
+                && art.leak_scan.secret_count == 0
+                && art.leak_scan.pii_count == 0
+                && art.leak_scan.private_term_hits.is_empty()
+                && (art.leak_scan.passed || raster_ok);
             Ok(json!({
                 "artifact": art, "passedChecks": art.check_report.passed, "failingChecks": failing,
                 "leakScan": art.leak_scan, "metadataScrubbed": art.metadata_scrubbed,
