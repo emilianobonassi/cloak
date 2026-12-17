@@ -35,10 +35,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# 0.11.5 owner-authorized split budget during the GPUI Kit desktop rebuild:
-#   - MAX_LEGACY_PROD_LOC freezes legacy production code (app/core/windows/wallet/
-#     guest/handoff/workers) at the 0.11.5 baseline + ~450 LOC headroom so zero
-#     legacy creep occurs.
+# 0.11.6 split budget during the GPUI Kit desktop rebuild:
+#   - MAX_LEGACY_PROD_LOC includes the approved Visa integration allowance for
+#     app/core/windows/wallet/guest/handoff/workers.
 #   - MAX_DESKTOP_PROD_LOC provides a dedicated 65,000 LOC runway for `desktop/`
 #     and `desktop-gpui/` during the GPUI rebuild before legacy deletion ratchets
 #     total production LOC <= 200,000.
@@ -46,7 +45,7 @@ BASELINE_PROD_LOC = 324_016
 # Discipline remains strict: zero LOC gaming / line compression is enforced by
 # scripts/check_cloak_guards.py. Tests, formal specs, and Dev harnesses remain
 # uncapped; MIN_TLA_MODELS and MIN_TLA_CONFIGS remain strict.
-MAX_LEGACY_PROD_LOC = 433_000
+MAX_LEGACY_PROD_LOC = 440_000
 MAX_DESKTOP_PROD_LOC = 65_000
 MAX_PROD_LOC = 498_000
 
