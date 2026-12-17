@@ -764,6 +764,24 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "siwa",
+        display_name: "SIWA Agent Identity",
+        sphere: "connectedApps",
+        tab_id: "agentHome",
+        posture_support: "localAndCloud",
+        prefixes: &["cloak_siwa_"],
+        read_tools: &[
+            "cloak_siwa_list_identities",
+            "cloak_siwa_list_proposals",
+            "cloak_siwa_audit_summary",
+        ],
+        propose_tools: &["cloak_siwa_propose_grant"],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: false,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -810,6 +828,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::antseed_mcp::antseed_mcp_tool_definitions());
     out.extend(crate::visa::visa_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
+    out.extend(crate::siwa_identity::siwa_mcp_tool_definitions());
     out.extend(swarm_mcp_tool_definitions());
     out
 }
@@ -1236,6 +1255,7 @@ pub fn dispatch_domain_mcp_tool_sync(
             crate::agent_home::dispatch_agent_home_mcp_tool(data_dir, name, args, &actx)
                 .map_err(|e| (e.http_status(), e.code(), e.to_string()))
         }
+        "siwa" => crate::siwa_identity::dispatch_siwa_mcp_tool(data_dir, name, args),
         other => Err((
             400,
             "async_domain_required",
