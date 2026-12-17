@@ -1015,7 +1015,8 @@ mod tests {
 
     #[test]
     fn empty_keys_never_prefix_match_and_tor_proxy_requires_socks5h() {
-        let status = br#"{"status":"ok","models":[{"id":"org/alpha-7b","slots_free":2}]}"#;
+        let status =
+            br#"{"status":"ok","models":[{"id":"org/alpha-7b","total_slots":4,"slots_free":2}]}"#;
         let stats = br#"{"models":{"":{"ttft_p50_ms":999}}}"#;
         let models = br#"{"data":[{"id":""},{"id":"org/alpha-7b"}]}"#;
         let snap = parse_malibu_pool_snapshot(
