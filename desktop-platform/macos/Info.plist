@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>sh.regents.cloak.dev.t.platform</string>
+    <key>CFBundleName</key><string>Cloak Dev T</string>
+    <key>NSMicrophoneUsageDescription</key><string>Cloak turns your speech into a note or draft on this Mac. Your recording is not saved.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Cloak transcribes audio on this Mac.</string>
+</dict>
+</plist>

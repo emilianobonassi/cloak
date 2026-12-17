@@ -186,6 +186,9 @@ impl TorManager {
     pub fn with_bootstrap_timeout(mut self, timeout: Duration) -> Self { self.bootstrap_timeout = timeout; self }
     pub fn resolve_binary(&self) -> Option<PathBuf> { self.binary_override.clone().filter(|p| p.is_file()).or_else(locate_tor_binary) }
     pub fn start(&self, check: impl FnOnce(&Path) -> Result<(), (Reason, String)>) -> Result<TorStatus, TorError> {
+        self.start_cancellable(check, || false)
+    }
+    pub fn start_cancellable(&self, check: impl FnOnce(&Path) -> Result<(), (Reason, String)>, cancelled: impl Fn() -> bool) -> Result<TorStatus, TorError> {
         let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.status();
         if current.state == TorState::Bootstrapped { return Ok(current); }
@@ -198,7 +201,8 @@ impl TorManager {
             g.failure = reason;
             return Err(TorError::Refused(reason, detail));
         }
-        self.launch(binary).inspect_err(|err| {
+        if cancelled() { return Ok(self.status()); }
+        self.launch(binary, cancelled).inspect_err(|err| {
             self.terminate_child_locked();
             let mut g = self.lock_inner();
             g.state = TorState::Failed;
@@ -207,7 +211,7 @@ impl TorManager {
             g.failure = Reason::TorUnavailable;
         })
     }
-    fn launch(&self, binary: PathBuf) -> Result<TorStatus, TorError> {
+    fn launch(&self, binary: PathBuf, cancelled: impl Fn() -> bool) -> Result<TorStatus, TorError> {
         crate::sidecar_integrity::verify_sidecar_before_spawn(&binary)
             .map_err(|e| TorError::Refused(Reason::PartChanged, e.to_string()))?;
         let tor_data_dir = self.data_dir.join("tor");
@@ -285,14 +289,13 @@ impl TorManager {
         let deadline = Instant::now() + self.bootstrap_timeout;
         let (lock, cv) = &*bootstrap;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.bootstrapped && !st.eof && Instant::now() < deadline {
+        while !st.bootstrapped && !st.eof && !cancelled() && Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
-            let (next_st, timeout_res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
-            st = next_st;
-            if timeout_res.timed_out() { break; }
+            st = cv.wait_timeout(st, rem.min(Duration::from_millis(120))).unwrap_or_else(|e| e.into_inner()).0;
         }
         let (succeeded, eof, last_notice) = (st.bootstrapped, st.eof, st.last_notice.clone());
         drop(st);
+        if cancelled() { return Ok(self.reset()); }
         if succeeded {
             let mut g = self.lock_inner();
             g.state = TorState::Bootstrapped;

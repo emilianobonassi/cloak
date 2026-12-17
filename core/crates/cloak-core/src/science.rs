@@ -2838,24 +2838,12 @@ pub struct ScienceMcpContext {
     pub private_corpus: Vec<(String, String)>,
 }
 
-pub(crate) fn mcp_tool_def(name: &str, desc: &str, props: Value, req: &[&str]) -> Value {
-    crate::app_platform::mcp_tool_def(name, desc, props, req, false)
-}
-
 pub(crate) fn mcp_req_str<'a>(args: &'a Value, k: &str) -> Result<&'a str, (u16, &'static str, String)> {
     args.get(k)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (400, "invalid_request", format!("missing required string '{k}'")))
-}
-
-pub(crate) fn build_string_props(keys: &[&str]) -> Value {
-    Value::Object(
-        keys.iter()
-            .map(|k| ((*k).into(), json!({"type": "string"})))
-            .collect(),
-    )
 }
 
 pub(crate) fn extend_unique_terms<S: AsRef<str>>(dst: &mut Vec<String>, src: impl IntoIterator<Item = S>) {
@@ -2874,35 +2862,7 @@ fn merge_arg_private_terms(cfg: &mut ScienceRuntimeConfig, args: &Value) {
 }
 
 pub fn science_mcp_tool_definitions() -> Vec<Value> {
-    let simple: &[(&str, &str, &[&str], &[&str])] = &[
-        ("cloak_bio_search_research", "Search OpenLabs & local literature.", &["query"], &["query"]),
-        ("cloak_bio_get_project", "Inspect an OpenLabs project.", &["projectId"], &["projectId"]),
-        ("cloak_bio_get_research_result", "Fetch cached literature synthesis.", &["researchId"], &["researchId"]),
-        ("cloak_bio_list_launches", "List Bio Launchpad studies (science thesis first; read-only).", &[], &[]),
-        ("cloak_bio_propose_openlabs_post", "Queue staged OpenLabs draft for human review & browser handoff.", &["draftId"], &["draftId"]),
-        ("cloak_mol_list_labs", "List Molecule Labs.", &[], &[]),
-        ("cloak_mol_get_lab", "Inspect Molecule Lab, roles & contract evidence.", &["labId"], &["labId"]),
-        ("cloak_mol_list_files", "List Molecule Lab files with honest non-ZK labels.", &["labId"], &["labId"]),
-        ("cloak_mol_get_provenance", "Inspect human vs agent contributor provenance, citations & version hashes.", &["labId", "fileId"], &["labId"]),
-        ("cloak_mol_get_tokenization", "Inspect Base Labs & Legacy IPNFT onchain state separately from legal rights.", &["targetId"], &[]),
-        ("cloak_science_list_ops", "List durable Bio/Molecule operations.", &[], &[]),
-        ("cloak_science_get_op", "Inspect one durable Bio/Molecule operation without secrets.", &["opId"], &["opId"]),
-        ("cloak_science_reconcile_op", "Reconcile in-flight op without duplicate retry.", &["opId"], &["opId"]),
-    ];
-    let mut out: Vec<Value> = simple
-        .iter()
-        .map(|(n, d, p, r)| mcp_tool_def(n, d, build_string_props(p), r))
-        .collect();
-    out.extend([
-        mcp_tool_def("cloak_bio_research", "Literature/evidence ONLY (never design or wet-lab).", json!({"question":{"type":"string"},"queryKind":{"type":"string","enum":["papers","patents","clinicalTrials","publicDatabase","evidenceSynthesis"]}}), &["question"]),
-        mcp_tool_def("cloak_bio_stage_openlabs_post", "Stage OpenLabs post draft with Two-Way Disclosure scan & frozen SHA-256.", json!({"title":{"type":"string"},"body":{"type":"string"},"citations":{"type":"array","items":{"type":"string"}},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["title", "body"]),
-        mcp_tool_def("cloak_bio_propose_launch_action", "Prepare Launchpad intent (blocks unverified contracts automatically; never signs).", json!({"launchId":{"type":"string"},"action":{"type":"string"},"contractAddress":{"type":"string"},"chainId":{"type":"integer"}}), &["launchId", "action"]),
-        mcp_tool_def("cloak_mol_stage_upload", "Stage upload: reject symlinks, scan secrets/privateTerms, freeze SHA-256.", json!({"labId":{"type":"string"},"fileName":{"type":"string"},"mimeType":{"type":"string"},"sourcePath":{"type":"string"},"inlineContent":{"type":"string"},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["labId", "fileName"]),
-        mcp_tool_def("cloak_mol_propose_upload", "Queue staged Molecule upload for human review.", json!({"labId":{"type":"string"},"stageId":{"type":"string"},"visibility":{"type":"string","enum":["localConfidential","public","privateEncryptedLocally"]}}), &["labId", "stageId"]),
-        mcp_tool_def("cloak_mol_propose_role_change", "Propose Contributor/Viewer/AgentContributor role (Owner non-delegable).", json!({"labId":{"type":"string"},"memberId":{"type":"string"},"role":{"type":"string","enum":["contributor","viewer","agentContributor"]}}), &["labId", "memberId", "role"]),
-        mcp_tool_def("cloak_mol_propose_tokenization", "Queue human browser-handoff tokenization proposal (cannot accept legal terms).", json!({"labId":{"type":"string"},"summary":{"type":"string"},"acceptLegalTerms":{"type":"boolean"}}), &["labId"]),
-    ]);
-    out
+    crate::app_platform::declared_tools("science")
 }
 
 pub fn sanitize_mcp_json(val: Value) -> Value {

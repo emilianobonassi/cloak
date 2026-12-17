@@ -27,7 +27,7 @@ const FORMAT: &str = "sh.regents.cloak.library";
 const AAD: &[u8] = b"sh.regents.cloak.library/1";
 const AAD_V2: &[u8] = b"sh.regents.cloak.library/2";
 const BYTE_LIMIT: usize = 64 * 1024 * 1024;
-const ARCHIVE_LIMIT: usize = BYTE_LIMIT * 2;
+pub const ARCHIVE_LIMIT: usize = BYTE_LIMIT * 2;
 const CONFLICT: &str = "The collection contains conflicting source paths.";
 const DAMAGED_ERR: &str = "Unsupported or damaged Library archive.";
 const APPLE_REFERENCE_DATE_OFFSET_SECS: f64 = 978_307_200.0;
@@ -421,6 +421,8 @@ fn open_envelope(bytes: &[u8], password: &str, allowed_versions: &[u8]) -> Resul
 }
 
 impl Collection {
+    pub fn file_count(&self) -> usize { self.files.len() }
+
     fn validated(files: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
         if !(1..=4000).contains(&files.len()) {
             return Err("Select a collection with 1 to 4,000 indexed source files.".into());
@@ -514,24 +516,34 @@ pub fn seal_intelligence_archive(
     collection: Option<Collection>,
     password: &str,
 ) -> Result<Vec<u8>, String> {
-    let stored = collection.map(|c| encode_stored_files(c.files)).unwrap_or_default();
-    let payload = encode_portable_v2_payload(bundle, stored);
+    let payload = portable_archive_payload(bundle, collection);
     seal_envelope(2, AAD_V2, password, &payload, "Could not encrypt archive.")
+}
+
+/// Portable v2 fields. Callers may add app-specific fields before sealing the whole payload.
+pub fn portable_archive_payload(bundle: &IntelligenceBundle, collection: Option<Collection>) -> Value {
+    let stored = collection.map(|c| encode_stored_files(c.files)).unwrap_or_default();
+    encode_portable_v2_payload(bundle, stored)
 }
 
 /// Opens either a v1 (collection files) or v2 (collection + intelligence) `.cloaklibrary` archive
 /// from raw bytes with version-bound AAD authentication.
 pub fn open_archive_bytes(bytes: &[u8], password: &str) -> Result<OpenedArchive, String> {
-    let (version, plaintext) = open_envelope(bytes, password, &[1, 2])?;
+    let (version, plaintext) = open_raw_envelope(bytes, password)?;
+    parse_opened_archive(version, &plaintext)
+}
+
+/// Decodes the authenticated plaintext returned by open_raw_envelope.
+pub fn parse_opened_archive(version: u8, plaintext: &[u8]) -> Result<OpenedArchive, String> {
     if version == 1 {
-        let payload: Payload = serde_json::from_slice(&plaintext).map_err(|_| DAMAGED_ERR)?;
+        let payload: Payload = serde_json::from_slice(plaintext).map_err(|_| DAMAGED_ERR)?;
         return Ok(OpenedArchive {
             version: 1,
             collection: Some(Collection::validated(decode_stored_files(payload.files)?)?),
             intelligence: None,
         });
     }
-    let (stored, intelligence) = decode_flexible_v2_payload(&plaintext)?;
+    let (stored, intelligence) = decode_flexible_v2_payload(plaintext)?;
     let collection = (!stored.is_empty()).then(|| Collection::validated(decode_stored_files(stored)?)).transpose()?;
     Ok(OpenedArchive { version: 2, collection, intelligence: Some(intelligence) })
 }

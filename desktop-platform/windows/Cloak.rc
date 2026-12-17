@@ -1,0 +1,25 @@
+1 ICON "Cloak.ico"
+
+1 VERSIONINFO
+FILEVERSION @numbers@
+PRODUCTVERSION @numbers@
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Regents\0"
+      VALUE "FileDescription", "Cloak Dev T\0"
+      VALUE "FileVersion", "@version@\0"
+      VALUE "InternalName", "cloak-desktop\0"
+      VALUE "OriginalFilename", "cloak-desktop.exe\0"
+      VALUE "ProductName", "Cloak Dev T\0"
+      VALUE "ProductVersion", "@version@\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

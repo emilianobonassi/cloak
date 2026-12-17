@@ -34,24 +34,8 @@ fn map_err(err: ArkhaiError) -> (u16, &'static str, String) {
     (st, code, err.to_string())
 }
 
-fn tool_def(name: &str, desc: &str, fields: &[(&str, &str)], required: &[&str]) -> Value {
-    crate::app_platform::mcp_typed_tool_def(name, desc, fields, required, false)
-}
-
 pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        tool_def("cloak_arkhai_compare_quotes", "Extract, disclosure-scrub, and rank up to 3 Arkhai SCM GPU quotes locally.", &[("rawQuotes", "string"), ("gpu", "string"), ("count", "integer"), ("hours", "integer")], &["rawQuotes"]),
-        tool_def("cloak_arkhai_route_intent", "Score Local Apple Silicon ($0) vs Private Cloud vs Antseed vs Arkhai SCM.", &[("workloadLabel", "string"), ("requiredVramGb", "integer"), ("hours", "integer"), ("maxBudgetCents", "integer"), ("preferPrivateWeights", "boolean"), ("needsDedicatedVm", "boolean")], &["requiredVramGb", "hours"]),
-        tool_def("cloak_arkhai_propose_deal", "Queue an Alkahest escrow proposal with JCS digests for Touch ID review (zero spend).", &[("reference", "string"), ("gpu", "string"), ("gpuCount", "integer"), ("hours", "integer"), ("hourlyVmCents", "integer"), ("feesCents", "integer"), ("rationale", "string")], &["reference", "gpu", "gpuCount", "hours", "hourlyVmCents"]),
-        tool_def("cloak_arkhai_verify_hardware", "Verify an nvidia-smi or JSON hardware probe against a staged deal (read-only).", &[("dealId", "string"), ("rawText", "string"), ("gpuModel", "string"), ("gpuCount", "integer"), ("vramGbPerGpu", "integer"), ("eccEnabled", "boolean")], &["dealId"]),
-        tool_def(
-            "cloak_arkhai_deal_status",
-            "Read active Arkhai deals, proposals, posture, and actionGraph (next human step; zero wallet balance access).",
-            &[],
-            &[],
-        ),
-        tool_def("cloak_arkhai_fetch_live_listings", "Fetch and scrub open GPU listings from the owner-configured SCM registry over direct HTTPS (Private Cloud only; updates live router pricing).", &[("defaultHours", "integer"), ("forceRefresh", "boolean")], &[]),
-    ]
+    crate::app_platform::declared_tools("arkhai")
 }
 
 fn to_json<T: serde::Serialize>(v: T) -> Result<Value, (u16, &'static str, String)> {

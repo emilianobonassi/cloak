@@ -87,10 +87,10 @@ impl<F: RangeFetcher> Read for BoundedRemoteRangeReader<F> {
 impl<F: RangeFetcher> Seek for BoundedRemoteRangeReader<F> {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> { let next = match style { SeekFrom::Start(n) => Some(n), SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => self.total_size.and_then(|t| t.checked_add_signed(d)), }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset"))?;
-        self.pos = next; Ok(self.pos) } } struct HttpRangeFetcher { handle: tokio::runtime::Handle, client: reqwest::Client, url: String, bearer_token: Option<String>, }
+        self.pos = next; Ok(self.pos) } } struct HttpRangeFetcher { cancel: tokio::sync::watch::Receiver<()>, handle: tokio::runtime::Handle, client: reqwest::Client, url: String, bearer_token: Option<String>, }
 impl RangeFetcher for HttpRangeFetcher {
     fn fetch_range(&mut self, start: u64, end_inclusive: u64, max_body_bytes: usize) -> Result<RangeResponse, RemoteRangeError> { let client = self.client.clone();
-        let url = self.url.clone(); let token = self.bearer_token.clone(); self.handle.block_on(async move {
+        let url = self.url.clone(); let token = self.bearer_token.clone(); let read=async move {
             let mut req = client.get(&url).header(RANGE, format!("bytes={start}-{end_inclusive}")); if let Some(t) = token.as_deref().filter(|s| !s.trim().is_empty()) {
                 req = req.header(AUTHORIZATION, format!("Bearer {}", t.trim())); } let mut resp = req.send().await.map_err(|e| RemoteRangeError::Transport(e.to_string()))?;
             let status = resp.status().as_u16(); if status == 200 { return Err(RemoteRangeError::RangeIgnoredStatus200); }
@@ -98,10 +98,26 @@ impl RangeFetcher for HttpRangeFetcher {
             let (cr_start, cr_end, total_size) = parse_content_range_header(cr_raw).ok_or_else(|| RemoteRangeError::InvalidContentRange(cr_raw.to_string()))?;
             let etag = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()).map(str::to_string); let mut body = Vec::with_capacity(max_body_bytes.min(64 * 1024));
             while let Some(chunk) = resp.chunk().await.map_err(|e| RemoteRangeError::Transport(e.to_string()))? { if body.len().saturating_add(chunk.len()) > max_body_bytes {
-                    return Err(RemoteRangeError::InvalidContentRange(format!("response exceeded bounded cap {max_body_bytes} bytes"))); } body.extend_from_slice(&chunk); }
-            Ok(RangeResponse { status, body, content_range_start: Some(cr_start), content_range_end: Some(cr_end), total_size, etag }) }) } }
+                    return Err(RemoteRangeError::InvalidContentRange(format!("response exceeded bounded cap {max_body_bytes} bytes"))); } crate::models::record_model_bytes(chunk.len()); body.extend_from_slice(&chunk); }
+            Ok(RangeResponse { status, body, content_range_start: Some(cr_start), content_range_end: Some(cr_end), total_size, etag })
+        };
+        self.handle.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.cancel.changed() => Err(RemoteRangeError::Transport("Inspection stopped.".into())),
+                result = read => result,
+            }
+        })
+    }
+}
 pub fn inspect_remote_gguf_with_fetcher<F: RangeFetcher>(fetcher: F,) -> (Result<GgufMetadata, CompatibilityVerdict>, RangeInspectStats) {
-    let mut reader = BoundedRemoteRangeReader::new(fetcher); let parsed = parse_gguf_header_reader(&mut reader); let stats = reader.stats(); match parsed {
+    let (result,stats) = inspect_gguf(fetcher,false);
+    (result.map(|(meta,_)|meta),stats)
+}
+fn inspect_gguf(fetcher:impl RangeFetcher,preview:bool) -> (Result<(GgufMetadata,bool),CompatibilityVerdict>,RangeInspectStats) {
+    let mut reader = BoundedRemoteRangeReader::new(fetcher);
+    let parsed = if preview {crate::gguf::read_header(&mut reader,true)}else{parse_gguf_header_reader(&mut reader).map(|m|(m,false))};
+    let stats = reader.stats(); match parsed {
         Ok(meta) => (Ok(meta), stats), Err(err) => { let verdict = match reader.last_range_error() {
                 Some(RemoteRangeError::BudgetExceeded { requests, bytes }) => CompatibilityVerdict::MetadataIncomplete {
                     reason: format!("GGUF metadata exceeded bounded inspection budget ({requests} requests, {} KiB). Inspect locally after download or choose a smaller header.", bytes / 1024),
@@ -362,7 +378,7 @@ impl EvaluationRun {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PinnedArtifactStoreData {
     #[serde(default)] pub artifacts: Vec<ModelArtifact>, #[serde(default)] pub profiles: Vec<ExecutionProfile>, #[serde(default)] pub evaluations: Vec<EvaluationRun>,
     #[serde(default)] pub active_artifact_id: Option<String>, }
-pub struct PinnedArtifactStore { path: PathBuf, pub data: PinnedArtifactStoreData, }
+pub struct PinnedArtifactStore { path: PathBuf, pub data: PinnedArtifactStoreData, auto_select:bool }
 impl PinnedArtifactStore {
     pub fn default_path(data_dir: &Path) -> PathBuf { data_dir.join("local-model-pins.json") }
     fn read(path: &Path) -> Result<PinnedArtifactStoreData, StudioError> {
@@ -372,9 +388,14 @@ impl PinnedArtifactStore {
             Err(e) => Err(e.into()),
         }
     }
+    /// Selecting a connected-app default is a separate, explicit action on the GPUI desktop.
+    pub fn open_for_desktop(data_dir: &Path) -> Result<Self, StudioError> {
+        let path = Self::default_path(data_dir);
+        Ok(Self { data: Self::read(&path)?, path, auto_select:false })
+    }
     pub fn open(data_dir: &Path) -> Self {
         let path = Self::default_path(data_dir);
-        Self { data: Self::read(&path).unwrap_or_default(), path }
+        Self { data: Self::read(&path).unwrap_or_default(), path, auto_select:true }
     }
     pub fn evaluation_profile(&self, artifact_id: &str) -> ExecutionProfile {
         if let Some(profile) = self.data.profiles.iter().find(|p| p.artifact_id == artifact_id) {
@@ -386,7 +407,7 @@ impl PinnedArtifactStore {
     // Keep inference outside the lock. Only the final edit may write the latest on-disk state.
     fn with_latest<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T, StudioError>) -> Result<T, StudioError> {
         storage::with_file_lock(&self.path, || {
-            let mut latest = Self { path: self.path.clone(), data: Self::read(&self.path)? };
+            let mut latest = Self { path: self.path.clone(), data: Self::read(&self.path)?, auto_select:self.auto_select };
             let result = edit(&mut latest)?;
             self.data = latest.data;
             Ok(result)
@@ -433,13 +454,15 @@ impl PinnedArtifactStore {
                 if data.artifacts.len() >= 200 { return Err(StudioError::InvalidRef("maximum of 200 pinned models reached".into())); }
                 data.artifacts.push(artifact); true
             };
-            if data.active_artifact_id.is_none() { data.active_artifact_id = Some(profile.artifact_id.clone()); }
-            if let Some(slot) = data.profiles.iter_mut().find(|p| {
-                p.artifact_id == profile.artifact_id && p.profile_id == profile.profile_id
-            }) {
-                *slot = profile;
+            if !store.auto_select {
+                if data.active_artifact_id.as_ref()==Some(&profile.artifact_id){data.active_artifact_id=None;}
+                data.profiles.retain(|p|p.artifact_id!=profile.artifact_id||p.profile_id!=profile.profile_id);
+                data.profiles.insert(0,profile);
             } else {
-                data.profiles.push(profile);
+                if data.active_artifact_id.is_none() { data.active_artifact_id = Some(profile.artifact_id.clone()); }
+                if let Some(slot) = data.profiles.iter_mut().find(|p| {
+                    p.artifact_id == profile.artifact_id && p.profile_id == profile.profile_id
+                }) { *slot = profile; } else { data.profiles.push(profile); }
             }
             store.save()?;
             Ok(added)
@@ -471,7 +494,7 @@ impl PinnedArtifactStore {
             data.profiles.retain(|p| p.artifact_id != artifact_id);
             data.evaluations.retain(|e| e.artifact_id != artifact_id);
             if data.active_artifact_id.as_deref() == Some(artifact_id) {
-                data.active_artifact_id = data.artifacts.first().map(|a| a.artifact_id.clone());
+                data.active_artifact_id = data.artifacts.first().filter(|_|store.auto_select).map(|a| a.artifact_id.clone());
             }
             store.save()?;
             Ok(true)
@@ -655,9 +678,20 @@ impl Default for HfInspectConfig {
 #[derive(Debug, Deserialize)] struct HfApiModelResponse { #[serde(default)] sha: Option<String>, #[serde(default)] gated: serde_json::Value, #[serde(default)] tags: Vec<String>,
     #[serde(default, rename = "cardData")] card_data: Option<serde_json::Value>, #[serde(default)] siblings: Vec<HfApiSibling>, }
 #[derive(Debug, Deserialize)] struct HfApiSibling { rfilename: String, #[serde(default)] size: Option<u64>, #[serde(default)] lfs: Option<HfApiLfs>, }
-#[derive(Debug, Deserialize)] struct HfApiLfs { #[serde(default)] oid: Option<String>, #[serde(default)] size: Option<u64>, }
+#[derive(Debug, Deserialize)] struct HfApiLfs { #[serde(default, alias = "sha256")] oid: Option<String>, #[serde(default)] size: Option<u64>, }
+impl HfApiSibling {
+    fn describe(&self, role: &str, repo: &str, revision: &str) -> (ArtifactFileEntry, Option<ModelFileSpec>) {
+        let size_bytes = self.lfs.as_ref().and_then(|l|l.size).or(self.size);
+        let sha256 = self.lfs.as_ref().and_then(|l|l.oid.clone());
+        let file = ArtifactFileEntry { path:self.rfilename.clone(), size_bytes, sha256:sha256.clone(), role:role.into() };
+        let spec = size_bytes.zip(sha256).map(|(size,sha256)|ModelFileSpec {
+            path:self.rfilename.clone(), remote_path:self.rfilename.clone(), source_repo:repo.into(), source_revision:revision.into(), size, sha256,
+        });
+        (file,spec)
+    }
+}
 fn infer_quant_label(filename: &str) -> String { let upper = filename.to_ascii_uppercase();
-    for tag in ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "IQ4_XS", "IQ4_NL", "Q3_K_M", "Q2_K", "F16", "BF16"] { if upper.contains(tag) { return tag.into(); } }
+    for tag in ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "IQ4_XS", "IQ4_NL", "Q3_K_M", "Q2_K", "BF16", "F16"] { if upper.contains(tag) { return tag.into(); } }
     "GGUF".into() }
 fn build_hf_client() -> Result<reqwest::Client, StudioError> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -682,22 +716,42 @@ struct HfRepoMeta { repo_id: String, base: String, browser_url: String, client: 
 enum HfMetaFetch { Ready(Box<HfRepoMeta>), Gated { repo_id: String, browser_url: String } }
 async fn fetch_hf_model_metadata(repo_ref: &str, config: &HfInspectConfig, label: &str) -> Result<HfMetaFetch, StudioError> {
     check_provisioning_allowed(config.security_profile, config.offline_session_enforced, label).map_err(StudioError::PolicyBlocked)?;
-    let repo_id = normalize_hf_repo_id(repo_ref)?; let base = config.base_url.trim_end_matches('/').to_string(); let browser_url = format!("https://huggingface.co/{repo_id}");
-    let client = build_hf_client()?; let mut req = client.get(format!("{base}/api/models/{repo_id}?blobs=true")).header(ACCEPT, "application/json");
+    let source = repo_ref.trim().split(['?', '#']).next().unwrap_or("");
+    let (repo, revision) = source.rsplit_once('@').or_else(||source.split_once("/tree/")).map_or((source,None),|(s,r)|(s,Some(r)));
+    let repo_id = normalize_hf_repo_id(repo)?;
+    let base = config.base_url.trim_end_matches('/').to_string();
+    let browser_url = format!("https://huggingface.co/{repo_id}");
+    let mut url = reqwest::Url::parse(&format!("{base}/api/models/{repo_id}")).map_err(|_| StudioError::InvalidRef("Invalid repository URL.".into()))?;
+    if let Some(rev) = revision {
+        if rev.split('/').any(|s|s.is_empty()||s=="."||s==".."||s.chars().any(char::is_control)) {
+            return Err(StudioError::InvalidRef("Enter a branch, tag or commit after @.".into()));
+        }
+        url.path_segments_mut().map_err(|_| StudioError::InvalidRef("Invalid revision.".into()))?.push("revision").push(rev);
+    }
+    let client = build_hf_client()?; let mut req = client.get(url).query(&[("blobs","true")]).header(ACCEPT, "application/json");
     if let Some(tok) = config.bearer_token.as_deref().filter(|s| !s.trim().is_empty()) { req = req.header(AUTHORIZATION, format!("Bearer {}", tok.trim())); }
     let resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; let status = resp.status().as_u16();
     if status == 401 || status == 403 { return Ok(HfMetaFetch::Gated { repo_id, browser_url }); }
     if status != 200 { return Err(StudioError::Network(format!("Hugging Face API returned HTTP {status} for {repo_id}"))); }
     let body = read_bounded_bytes_strict(resp, MAX_HF_API_JSON_BYTES).await.map_err(StudioError::Network)?;
+    crate::models::record_model_bytes(body.len());
     let api: HfApiModelResponse = serde_json::from_slice(&body)?;
     let commit_sha = api.sha.clone().unwrap_or_default().trim().to_string();
-    if commit_sha.is_empty() { return Err(StudioError::Network("Hugging Face API response omitted immutable commit SHA".into())); }
+    if commit_sha.is_empty() || !commit_sha.bytes().all(|b|b.is_ascii_hexdigit()) || revision.is_some_and(|r|r.len()==40&&r.bytes().all(|b|b.is_ascii_hexdigit())&&!r.eq_ignore_ascii_case(&commit_sha)) {
+        return Err(StudioError::Network("The repository didn’t confirm the requested revision.".into()));
+    }
     let gated = match &api.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
     let license = api.card_data.as_ref().and_then(|c| c.get("license")).and_then(|v| v.as_str()).map(str::to_string)
         .or_else(|| api.tags.iter().find_map(|t| t.strip_prefix("license:").map(str::to_string)));
     Ok(HfMetaFetch::Ready(Box::new(HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license })))
 }
 pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig,) -> Result<HfRepoInspection, StudioError> {
+    hf_gguf(repo_ref,preferred_file,config,false).await
+}
+pub async fn preview_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig) -> Result<HfRepoInspection, StudioError> {
+    hf_gguf(repo_ref,preferred_file,config,true).await
+}
+async fn hf_gguf(repo_ref: &str, preferred_file: Option<&str>, config: &HfInspectConfig,preview:bool) -> Result<HfRepoInspection, StudioError> {
     let HfRepoMeta { repo_id, base, browser_url, client, api, commit_sha, gated, license } = match fetch_hf_model_metadata(repo_ref, config, "Hugging Face repository inspection").await? {
         HfMetaFetch::Ready(m) => *m,
         HfMetaFetch::Gated { repo_id, browser_url } => return Ok(HfRepoInspection {
@@ -708,22 +762,21 @@ pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, 
         }),
     };
     let mmproj_entry: Option<(ArtifactFileEntry, Option<ModelFileSpec>)> = api.siblings.iter().find(|s| { let l = s.rfilename.to_ascii_lowercase();
-        l.ends_with(".gguf") && l.contains("mmproj") }).map(|s| { let sz = s.lfs.as_ref().and_then(|l| l.size).or(s.size); let sha = s.lfs.as_ref().and_then(|l| l.oid.clone());
-        let entry = ArtifactFileEntry { path: s.rfilename.clone(), size_bytes: sz, sha256: sha.clone(), role: "mmproj".into() };
-        let spec = sz.zip(sha).map(|(size, sha256)| ModelFileSpec { path: s.rfilename.clone(), remote_path: s.rfilename.clone(),
-            source_repo: repo_id.clone(), source_revision: commit_sha.clone(), size, sha256, }); (entry, spec) });
+        l.ends_with(".gguf") && l.contains("mmproj") }).map(|s|s.describe("mmproj", &repo_id, &commit_sha));
     // Group weights GGUFs (single files + split-shard sets)
     let mut split_groups: BTreeMap<String, Vec<&HfApiSibling>> = BTreeMap::new(); let mut singles: Vec<&HfApiSibling> = Vec::new(); for s in &api.siblings {
         let lower = s.rfilename.to_ascii_lowercase(); if !lower.ends_with(".gguf") || lower.contains("mmproj") || lower.contains("lora") { continue; }
         if let Some((prefix, _, _)) = detect_split_gguf_shard(&s.rfilename) { split_groups.entry(prefix).or_default().push(s); } else { singles.push(s); } }
     let mut candidates: Vec<HfGgufCandidate> = Vec::new();
     let push_candidate = |list: &mut Vec<HfGgufCandidate>, primary_name: String, members: &[&HfApiSibling], shard_count: u32| { let mut files = Vec::new();
-        let mut specs = Vec::new(); for m in members { let sz = m.lfs.as_ref().and_then(|l| l.size).or(m.size); let sha = m.lfs.as_ref().and_then(|l| l.oid.clone());
-            files.push(ArtifactFileEntry { path: m.rfilename.clone(), size_bytes: sz, sha256: sha.clone(), role: if shard_count > 1 { "shard".into() } else { "weights".into() },
-            }); if let (Some(size), Some(sha256)) = (sz, sha) { specs.push(ModelFileSpec { path: m.rfilename.clone(), remote_path: m.rfilename.clone(),
-                    source_repo: repo_id.clone(), source_revision: commit_sha.clone(), size, sha256, }); } }
+        let mut specs = Vec::new();
+        for m in members {
+            let (file,spec) = m.describe(if shard_count > 1 {"shard"} else {"weights"}, &repo_id, &commit_sha);
+            files.push(file);
+            specs.extend(spec);
+        }
         if let Some((mm_entry, mm_spec)) = &mmproj_entry { files.push(mm_entry.clone()); if let Some(sp) = mm_spec { specs.push(sp.clone()); } }
-        let has_missing_sizes = files.iter().any(|f| f.size_bytes.is_none()); let sum: u64 = files.iter().filter_map(|f| f.size_bytes).sum(); list.push(HfGgufCandidate {
+        let has_missing_sizes = files.iter().any(|f| f.size_bytes.is_none()); let sum = files.iter().filter_map(|f| f.size_bytes).fold(0u64,u64::saturating_add); list.push(HfGgufCandidate {
             id: primary_name.clone(), quant_label: infer_quant_label(&primary_name), filename: primary_name, files, total_bytes_known: (sum > 0).then_some(sum), has_missing_sizes,
             split_shard_count: shard_count, has_mmproj_sibling: mmproj_entry.is_some(), download_specs: specs, }); };
     for s in singles { push_candidate(&mut candidates, s.rfilename.clone(), &[s], 1); } for (_prefix, mut shards) in split_groups {
@@ -738,10 +791,12 @@ pub async fn inspect_hf_gguf_repo(repo_ref: &str, preferred_file: Option<&str>, 
     let selected = preferred_file.and_then(|pf| candidates.iter().find(|c| c.filename == pf || c.id == pf)).or_else(|| candidates.iter().find(|c| c.quant_label == "Q4_K_M"))
         .or_else(|| candidates.iter().find(|c| c.quant_label == "Q8_0")).unwrap_or(&candidates[0]).clone();
     let inspect_url = format!("{base}/{repo_id}/resolve/{commit_sha}/{}", selected.filename); let handle = tokio::runtime::Handle::current();
+    let (_interest, cancel) = tokio::sync::watch::channel(());
     let token = config.bearer_token.clone(); let range_client = client.clone(); let (parsed_res, stats) = tokio::task::spawn_blocking(move || {
-        let fetcher = HttpRangeFetcher { handle, client: range_client, url: inspect_url, bearer_token: token }; inspect_remote_gguf_with_fetcher(fetcher)
+        let fetcher = HttpRangeFetcher { cancel, handle, client: range_client, url: inspect_url, bearer_token: token }; inspect_gguf(fetcher,preview)
     }).await.map_err(|e| StudioError::Network(format!("range inspection task failed: {e}")))?; let (gguf_meta, compatibility) = match parsed_res {
-        Ok(m) => { let v = classify_gguf_compatibility(&m); (Some(m), v) } Err(v) => (None, v), };
+        Ok((m,true)) => (Some(m),CompatibilityVerdict::MetadataIncomplete{reason:"Preview stops before the vocabulary. Inspect local files to check compatibility.".into()}),
+        Ok((m,false)) => { let v = classify_gguf_compatibility(&m); (Some(m), v) } Err(v) => (None, v), };
     let default_ctx = gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(8_192).clamp(2_048, 32_768);
     let backend = format!("{:?}", detect_gpu_backend()).to_ascii_lowercase(); let resource_estimate = estimate_gguf_memory_range(
         &selected.files, gguf_meta.as_ref(), default_ctx, "q8_0", &backend, 1, config.host_ram_bytes, config.host_free_disk_bytes,);
@@ -779,6 +834,7 @@ async fn search_hf_repos(query: &str, limit: usize, config: &HfInspectConfig, fi
         .header(ACCEPT, "application/json").send().await.map_err(|e| StudioError::Network(e.to_string()))?;
     if !resp.status().is_success() { return Err(StudioError::Network(format!("{err_label} returned HTTP {}", resp.status().as_u16()))); }
     let body = read_bounded_bytes_strict(resp, MAX_HF_API_JSON_BYTES).await.map_err(StudioError::Network)?;
+    crate::models::record_model_bytes(body.len());
     let rows: Vec<HfApiSearchRow> = serde_json::from_slice(&body)?;
     let hits = rows.into_iter().map(|r| {
         let gated = match &r.gated { serde_json::Value::Bool(b) => *b, serde_json::Value::String(s) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"), _ => false };
@@ -801,16 +857,23 @@ fn finalize_mlx_inspection(
     index_bytes: Option<&[u8]>,
     files: &[ArtifactFileEntry],
     host: MlxHostCaps,
-) -> (Vec<String>, CompatibilityVerdict, EstimatedMemoryRange) {
+) -> Result<(Vec<String>, CompatibilityVerdict, EstimatedMemoryRange),StudioError> {
     meta.shard_count = shard_count;
     meta.has_tokenizer = present_names.contains("tokenizer.json") || present_names.contains("tokenizer_config.json");
     meta.has_chat_template = present_names.contains("chat_template.jinja") || present_names.contains("chat_template.json") || present_names.contains("tokenizer_config.json");
     meta.has_vision_processor = present_names.contains("preprocessor_config.json") || present_names.contains("processor_config.json");
-    let missing_shards: Vec<String> = index_bytes.map(|b| parse_safetensors_index_shards(b).into_iter().filter(|s| !present_names.contains(s)).collect()).unwrap_or_default();
+    let missing_shards: Vec<String> = if present_names.contains("model.safetensors.index.json") {
+        #[derive(Deserialize)] struct Index { weight_map: BTreeMap<String,String> }
+        let invalid = || StudioError::InvalidRef("Couldn’t read the MLX file index. Check this version’s model.safetensors.index.json.".into());
+        let index: Index = serde_json::from_slice(index_bytes.ok_or_else(invalid)?).map_err(|_|invalid())?;
+        if index.weight_map.is_empty(){return Err(invalid());}
+        let required = index.weight_map.into_values().collect::<BTreeSet<_>>();
+        required.difference(present_names).cloned().collect()
+    } else { Vec::new() };
     let compatibility = classify_mlx_compatibility(meta, host.is_apple_silicon, &missing_shards);
     let ctx = meta.max_position_embeddings.unwrap_or(8_192).clamp(2_048, 32_768);
     let resource_estimate = estimate_mlx_memory_range(files, Some(meta), ctx, 1, host.host_ram_bytes, host.host_free_disk_bytes);
-    (missing_shards, compatibility, resource_estimate)
+    Ok((missing_shards, compatibility, resource_estimate))
 }
 pub async fn search_hf_gguf_repos(query: &str, limit: usize, config: &HfInspectConfig,) -> Result<HfSearchResponse, StudioError> {
     search_hf_repos(query, limit, config, "gguf", "Hugging Face model search", "Hugging Face search").await
@@ -1201,9 +1264,6 @@ pub fn estimate_mlx_memory_range(files: &[ArtifactFileEntry], meta: Option<&MlxS
     host_free_disk_bytes: Option<u64>,) -> EstimatedMemoryRange { let synth_gguf = meta.map(|m| GgufMetadata { context_length: m.max_position_embeddings,
         block_count: m.num_hidden_layers, embedding_length: m.hidden_size, head_count_kv: m.num_key_value_heads,..Default::default() });
     estimate_gguf_memory_range(files, synth_gguf.as_ref(), context_tokens, "f16", "metal-mlx", concurrency, host_ram_bytes, host_free_disk_bytes) }
-fn parse_safetensors_index_shards(raw: &[u8]) -> Vec<String> { let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else { return Vec::new(); };
-    let Some(map) = v.get("weight_map").and_then(|w| w.as_object()) else { return Vec::new(); }; let mut set = BTreeSet::new(); for val in map.values() {
-        if let Some(s) = val.as_str() { set.insert(s.to_string()); } } set.into_iter().collect() }
 fn detect_mlx_tensor_encoding(
     cfg_raw: &[u8],
     meta: &MlxSnapshotMetadata,
@@ -1316,7 +1376,7 @@ pub fn inspect_local_mlx_dir(dir: &Path, is_apple_silicon: bool, host_ram_bytes:
         idx_bytes.as_deref(),
         &files,
         MlxHostCaps { is_apple_silicon, host_ram_bytes, host_free_disk_bytes },
-    );
+    )?;
     let folder_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("mlx-snapshot").to_string(); let mut id_h = Sha256::new();
     id_h.update(format!("{}|{}|{}", dir.display(), cfg_sha, shard_count).as_bytes()); let artifact_id = format!("local-mlx-{}", &hex::encode(id_h.finalize())[..16]);
     // Local MLX inspection hashes config.json only; do NOT claim files_verified until every shard is hashed.
@@ -1335,7 +1395,7 @@ async fn fetch_bounded_small_file(client: &reqwest::Client, url: &str, bearer_to
     let mut resp = req.send().await.map_err(|e| StudioError::Network(e.to_string()))?; if !resp.status().is_success() {
         return Err(StudioError::Network(format!("HTTP {} fetching {}", resp.status().as_u16(), url))); } let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| StudioError::Network(e.to_string()))? { if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(StudioError::Network(format!("file exceeded bounded metadata limit ({max_bytes} bytes)"))); } out.extend_from_slice(&chunk); } Ok(out) }
+            return Err(StudioError::Network(format!("file exceeded bounded metadata limit ({max_bytes} bytes)"))); } crate::models::record_model_bytes(chunk.len()); out.extend_from_slice(&chunk); } Ok(out) }
 /// Inspects an Apple Silicon MLX snapshot repository on Hugging Face (e.g. `mlx-community/...`),
 /// fetching ONLY bounded JSON metadata (`config.json` and optional `model.safetensors.index.json`),
 /// never downloading safetensors weights during inspection.
@@ -1351,10 +1411,12 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
     };
     let mut files = Vec::new(); let mut download_specs = Vec::new();
     let mut present_names = BTreeSet::new(); let mut shard_count = 0u32; for s in &api.siblings { let Some(role) = is_mlx_support_file(&s.rfilename) else { continue; };
-        present_names.insert(s.rfilename.clone()); if role == "weights" { shard_count += 1; } let sz = s.lfs.as_ref().and_then(|l| l.size).or(s.size);
-        let sha = s.lfs.as_ref().and_then(|l| l.oid.clone()); files.push(ArtifactFileEntry { path: s.rfilename.clone(), size_bytes: sz, sha256: sha.clone(), role: role.into() });
-        if let (Some(size), Some(sha256)) = (sz, sha) { download_specs.push(ModelFileSpec { path: s.rfilename.clone(), remote_path: s.rfilename.clone(),
-                source_repo: repo_id.clone(), source_revision: commit_sha.clone(), size, sha256, }); } }
+        present_names.insert(s.rfilename.clone());
+        if role == "weights" { shard_count += 1; }
+        let (file,spec) = s.describe(role, &repo_id, &commit_sha);
+        files.push(file);
+        download_specs.extend(spec);
+    }
     if !present_names.contains("config.json") || shard_count == 0 { let has_gguf = api.siblings.iter().any(|s| s.rfilename.to_ascii_lowercase().ends_with(".gguf"));
         let reason = if has_gguf { "Repository contains GGUF weights rather than an MLX safetensors snapshot; use the GGUF inspector.".into() } else {
             "Repository is missing config.json or .safetensors weight shards required for an MLX snapshot.".into() }; return Ok(HfMlxInspection {
@@ -1365,7 +1427,7 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
     let cfg_bytes = fetch_bounded_small_file(&client, &cfg_url, config.bearer_token.as_deref(), MAX_MLX_CONFIG_BYTES).await?; let mut meta = parse_mlx_config_json(&cfg_bytes)?;
     let idx_bytes = if present_names.contains("model.safetensors.index.json") {
         let idx_url = format!("{base}/{repo_id}/resolve/{commit_sha}/model.safetensors.index.json");
-        fetch_bounded_small_file(&client, &idx_url, config.bearer_token.as_deref(), MAX_MLX_INDEX_BYTES).await.ok()
+        Some(fetch_bounded_small_file(&client, &idx_url, config.bearer_token.as_deref(), MAX_MLX_INDEX_BYTES).await?)
     } else { None };
     let (missing_indexed_shards, compatibility, resource_estimate) = finalize_mlx_inspection(
         &mut meta,
@@ -1378,7 +1440,7 @@ pub async fn inspect_hf_mlx_repo(repo_ref: &str, config: &HfInspectConfig,) -> R
             host_ram_bytes: config.host_ram_bytes,
             host_free_disk_bytes: config.host_free_disk_bytes,
         },
-    );
+    )?;
     let artifact_id = make_hf_artifact_id("mlx", &repo_id, &format!("mlx:{repo_id}@{commit_sha}"));
     let quant_note = meta.quantization_bits.map(|b| format!(" ({b}-bit MLX)")).unwrap_or_else(|| " (MLX)".into());
     let tensor_encoding = detect_mlx_tensor_encoding(&cfg_bytes, &meta, &present_names, None, None);

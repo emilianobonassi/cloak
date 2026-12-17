@@ -13,10 +13,10 @@ use std::{path::Path, sync::LazyLock, time::Duration};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    op: Operation,
-    input: String,
+    pub op: Operation,
+    pub input: String,
     #[serde(default, alias = "request_id")]
-    request_id: Option<String>,
+    pub request_id: Option<String>,
 }
 
 impl Request {
@@ -30,16 +30,26 @@ impl Request {
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-enum Operation {
+pub enum Operation {
     Catalog, Cancel, Identities, Defend, Fixes, Fix, Threads, Thread, Experiments,
     Publications, Publication, Fleets, Pulse, Auctions, Stocks, Chains, Staking,
 }
 
-#[derive(Serialize)]
-pub struct Reply { items: Vec<Item>, updated: String }
+#[derive(Clone, Serialize)]
+pub struct Reply {
+    pub items: Vec<Item>,
+    pub updated: String,
+}
 
-#[derive(Default, Serialize)]
-struct Item { kind: &'static str, title: String, detail: String, url: String, op: &'static str, input: String }
+#[derive(Clone, Default, Serialize)]
+pub struct Item {
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub url: String,
+    pub op: &'static str,
+    pub input: String,
+}
 
 fn reply(items: Vec<Item>) -> Reply {
     Reply { items, updated: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true) }
@@ -58,7 +68,7 @@ const PRODUCTS: &[(&str, &str, &str, &str, &str)] = &[
     ("defend", "Defend", "Read a repair record on this device without running a check.", "defend", "https://regents.sh/docs/cli"),
 ];
 
-fn catalog() -> Vec<Item> {
+pub fn catalog() -> Vec<Item> {
     PRODUCTS.iter().map(|&(kind, title, detail, op, url)| Item { kind, title: title.into(), detail: detail.into(), url: url.into(), op, input: String::new() }).collect()
 }
 

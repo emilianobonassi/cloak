@@ -1,0 +1,87 @@
+#!/bin/sh
+set -eu
+root=$(dirname -- "$(readlink -f -- "$0")")
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+entry="$apps/sh.regents.cloak.dev.t.desktop"
+
+# Desktop values unescape once before the Exec argument parser runs.
+value() {
+    sed -z 's/\\/\\\\/g;s/\n/\\n/g;s/\t/\\t/g;s/\r/\\r/g'
+}
+icon=$(printf '%s' "$root/Cloak.png" | value)
+launcher=$(printf '%s' "$root/AppRun" | sed 's/[\\"`$]/\\&/g;s/%/%%/g' | value)
+case "${1-}" in
+    --remove)
+        login="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sh.regents.cloak.dev.t.desktop"
+        if [ -f "$login" ] && [ ! -L "$login" ] && cmp -s "$login" - <<EOF
+[Desktop Entry]
+Type=Application
+Name=Cloak Dev T
+Exec=/bin/sh "$launcher"
+Terminal=false
+EOF
+        then
+            rm -- "$login"
+            echo "Removed this copy from startup."
+        fi
+        if ! grep -Fqx "Icon=$icon" "$entry" 2>/dev/null; then
+            echo "This copy of Cloak Dev T has no menu entry."
+            exit 0
+        fi
+        rm -- "$entry"
+        result="Removed this copy from the app menu."
+        ;;
+    ''|--files)
+        types='x-scheme-handler/cloak-dev-t;'
+        if [ "${1-}" = --files ]; then
+            types="${types}text/plain;text/markdown;text/csv;text/tab-separated-values;text/x-python;application/json;application/x-ipynb+json;"
+            types="${types}application/pdf;application/rtf;application/vnd.oasis.opendocument.text;application/vnd.openxmlformats-officedocument.wordprocessingml.document;"
+            types="${types}application/x-subrip;text/vtt;"
+            if [ -x "$root/bin/cloak-transcribe" ] && [ -f "$root/bin/cloak-voice-base.bin" ]; then
+                types="${types}audio/x-wav;audio/flac;audio/mpeg;"
+            fi
+        fi
+        mkdir -p -- "$apps"
+        temp=$(mktemp "$apps/.cloak-dev-t.XXXXXX")
+        trap 'rm -f -- "$temp"' EXIT
+        cat > "$temp" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Cloak Dev T
+Comment=Chat, work with files and manage local models
+Exec=/bin/sh "$launcher" %U
+Icon=$icon
+Terminal=false
+StartupWMClass=sh.regents.cloak.dev.t
+Categories=Utility;
+Keywords=Chat;Models;Files;AI;
+MimeType=$types
+Actions=Models;Work;Guide;
+
+[Desktop Action Models]
+Name=Local models
+Exec=/bin/sh "$launcher" cloak-dev-t://local/models
+
+[Desktop Action Work]
+Name=Work
+Exec=/bin/sh "$launcher" cloak-dev-t://work
+
+[Desktop Action Guide]
+Name=Cloak Guide
+Exec=/bin/sh "$launcher" cloak-dev-t://help
+EOF
+        chmod 644 "$temp"
+        mv -f -- "$temp" "$entry"
+        result="Added Cloak Dev T to the app menu and registered cloak-dev-t links."
+        if [ "${1-}" = --files ]; then
+            result="$result Added supported files to Open With."
+        fi
+        ;;
+    *) echo "Usage: ./register [--files | --remove]" >&2; exit 2 ;;
+esac
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$apps"
+else
+    echo "Your desktop may need a new session to refresh its list of link handlers."
+fi
+printf '%s\n' "$result"

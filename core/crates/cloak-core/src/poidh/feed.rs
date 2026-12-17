@@ -234,6 +234,13 @@ fn parse_optional_unix(val: Option<&Value>) -> Option<i64> {
     (1_577_836_800..=4_102_444_800).contains(&n).then_some(n)
 }
 
+impl PoidhFeedItem {
+    /// Decode an active bounty from a feed row or the detail endpoint under the same identity rules.
+    pub fn from_active_data(row: &Value) -> Option<Self> {
+        parse_feed_item(row)
+    }
+}
+
 fn parse_feed_item(row: &Value) -> Option<PoidhFeedItem> {
     let url = row.get("url")?.as_str()?;
     let canon = PoidhCanonicalId::parse_link(url).ok()?;
@@ -359,12 +366,12 @@ pub async fn fetch_poidh_bounties_feed(
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| PoidhError::RpcDecode("POIDH feed response missing items array.".into()))?;
-    let next_cursor = root
-        .get("nextCursor")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    // The live feed also uses an integer sequence number for the next page.
+    let next_cursor = root.get("nextCursor").and_then(|value| {
+        value.as_u64().map(|n| n.to_string()).or_else(|| {
+            value.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        })
+    });
 
     let total_scanned = raw_items.len();
     let mut skipped_legacy_or_invalid = 0usize;

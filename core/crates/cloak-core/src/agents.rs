@@ -63,7 +63,7 @@ impl LocalToolDetector { pub const KNOWN_SPECS: &'static [ToolSpec] = &[cli_tool
             { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
             if let Ok(out) = cmd.output() && out.status.success() { return Self::parse_wsl_probe_output(&String::from_utf8_lossy(&out.stdout)); } Vec::new() }
         #[cfg(not(windows))] Vec::new() }
-    fn first_match(spec: &ToolSpec, dirs: &[PathBuf], home: &Path, check_app_bundles: bool) -> Option<String> { for dir in dirs { for bin in spec.binaries {
+    pub fn first_match(spec: &ToolSpec, dirs: &[PathBuf], home: &Path, check_app_bundles: bool) -> Option<String> { for dir in dirs { for bin in spec.binaries {
                 if let Some(found) = find_executable_in_dir(dir, bin) { return Some(found.to_string_lossy().into_owned()); } } }
         if check_app_bundles {
             #[cfg(target_os = "macos")] for bundle in spec.mac_app_bundles { if Path::new(bundle).exists() { return Some((*bundle).to_string()); } }

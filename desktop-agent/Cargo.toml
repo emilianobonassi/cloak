@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "cloak-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[dependencies]
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "217e037f7f57de4a8bcc052fb97a5f1bec06b101", default-features = false, features = ["pi", "code-mode"] }
+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "217e037f7f57de4a8bcc052fb97a5f1bec06b101" }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "217e037f7f57de4a8bcc052fb97a5f1bec06b101" }
+nanocode-tool-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "217e037f7f57de4a8bcc052fb97a5f1bec06b101" }
+nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode", rev = "217e037f7f57de4a8bcc052fb97a5f1bec06b101" }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = { version = "1.0.149", features = ["float_roundtrip", "raw_value"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "debuginfo"

@@ -10,7 +10,7 @@ use crate::security_profile::SecurityProfile; use crate::state::{constant_time_e
 pub const CLOAK_SESSION_AFFINITY_HEADER: &str = "X-Cloak-Session-Id";
 pub const CLOAK_TASK_ID_HEADER: &str = "X-Cloak-Task-Id";
 pub const REMOTE_MCP_TOKEN_PREFIX: &str = "cloak-rmcp-";
-const MAX_ACTIVE_REMOTE_MCP_LEASES: usize = 32;
+pub const MAX_ACTIVE_REMOTE_MCP_LEASES: usize = 32;
 const MAX_MCP_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &[
     "cloak_get_profile",

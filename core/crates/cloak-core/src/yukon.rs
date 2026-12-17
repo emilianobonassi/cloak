@@ -147,6 +147,8 @@ pub struct YukonReceipt {
     #[serde(default, skip_serializing)] pub claimed_score_exact: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "deserialize_opt_raw_number")] pub claimed_score: Option<String>,
     #[serde(default, skip_serializing, alias = "officialObjectives")] pub objective_scores: Option<serde_json::Value>,
+    #[serde(default, skip_serializing, rename = "evaluation", deserialize_with = "read_evaluation_scores")]
+    pub evaluation_values: Vec<f64>,
     #[serde(default)] pub solver: String,
     #[serde(default)] pub decision: String,
     #[serde(default)] pub score: Option<String>,
@@ -268,6 +270,19 @@ fn prefer(exact: Option<&str>, fallback: Option<&str>) -> Option<String> {
 
 fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
     raw.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
+// The public feed also carries ordered scores under evaluation.scores.values.
+fn read_evaluation_scores<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<f64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Evaluation { scores: Option<Scores> }
+    #[derive(Deserialize)]
+    struct Scores { values: Option<serde_json::Value> }
+    let scores = Option::<Evaluation>::deserialize(decoder)?.and_then(|e| e.scores).and_then(|s| s.values);
+    let Some(serde_json::Value::Array(values)) = scores else { return Ok(Vec::new()) };
+    // Missing values invalidate the pair. Never shift a later axis into an earlier slot.
+    Ok(values.iter().take(8).map(|v| v.as_f64().filter(|n| n.is_finite()))
+        .collect::<Option<Vec<_>>>().unwrap_or_default())
 }
 
 fn extract_objective_values(val: Option<&serde_json::Value>) -> Vec<f64> {
@@ -397,7 +412,11 @@ fn enrich_receipt(r: &mut YukonReceipt) {
     r.score = prefer(r.official_score_exact.as_deref(), r.official_score.as_deref());
     r.score_value = parse_finite_f64(r.score.as_deref());
     r.claimed_score_text = prefer(r.claimed_score_exact.as_deref(), r.claimed_score.as_deref());
-    r.objective_values = extract_objective_values(r.objective_scores.as_ref());
+    r.objective_values = if r.evaluation_values.len() >= 2 {
+        std::mem::take(&mut r.evaluation_values)
+    } else {
+        extract_objective_values(r.objective_scores.as_ref())
+    };
     r.submitted_rev = r.submission_commit_sha.clone();
     r.evaluated_rev = r.evaluated_commit_sha.clone();
     r.promoted_rev = r.promoted_source_ref.clone();
@@ -1301,44 +1320,7 @@ pub const YUKON_MCP_PROPOSE_TOOLS: &[&str] = &[
 ];
 
 pub fn yukon_mcp_tool_definitions() -> Vec<Value> {
-    use crate::app_platform::mcp_tool_def as td;
-    vec![
-        td("cloak_yukon_describe", "Describe Cloak Yukon research posture, egress rules, supported checkout inspection modes, and explicit Unknown telemetry disclosures (read-only; never runs the yukon CLI).", json!({}), &[], true),
-        td("cloak_yukon_preflight_scan", "Run offline Cloak Privacy Shield secret detection on candidate text files and scrub submission/discussion drafts (zero network, zero raw secrets returned).", json!({
-            "files": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } },
-            "notes": { "type": "string" },
-            "privateTerms": { "type": "array", "items": { "type": "string" } }
-        }), &[], true),
-        td("cloak_yukon_inspect_checkout", "Read-only hardened local checkout inventory (SHA-256, byte budget, offline Privacy Shield leak scan) for pinned labinius.fast or explicit safe editablePaths. Never executes code or returns raw file contents.", json!({
-            "rootDir": { "type": "string" },
-            "arm": { "type": "boolean" },
-            "editablePaths": { "type": "array", "items": { "type": "string" } }
-        }), &["rootDir"], true),
-        td("cloak_yukon_ledger", "Read or update Cloak's local owner-only Yukon Research Ledger (hypotheses, unverified local 5-trial p50 timings, and falsified dead ends). Secrets and prompt injections are blocked.", json!({
-            "action": { "type": "string", "enum": ["list", "add_hypothesis", "record_trial", "set_status"] },
-            "trackId": { "type": "string" }, "entryId": { "type": "string" },
-            "lens": { "type": "string", "enum": ["profiler", "transfer", "systems", "contrarian"] },
-            "hypothesis": { "type": "string" }, "targetFile": { "type": "string" },
-            "baselineMs": { "type": "number" }, "trialMs": { "type": "number" },
-            "status": { "type": "string", "enum": ["planned", "running", "deadEnd", "win", "promoted"] },
-            "notes": { "type": "string" }
-        }), &["action"], true),
-        td("cloak_yukon_stage_candidate", "Freeze a verified, secret-free local checkout inside a user workspace as a staged Yukon candidate (SHA-256 JCS digest; never executes code or publishes).", json!({
-            "rootDir": { "type": "string" },
-            "trackId": { "type": "string" }, "trackName": { "type": "string" }, "trackTitle": { "type": "string" },
-            "evaluationId": { "type": "string" }, "closesAt": { "type": "string" }, "baseRev": { "type": "string" },
-            "maxSubmissionBytes": { "type": "integer", "minimum": 1 },
-            "arm": { "type": "boolean" },
-            "editablePaths": { "type": "array", "items": { "type": "string" } }
-        }), &["rootDir", "trackId", "trackName"], true),
-        td("cloak_yukon_propose_submission", "Attach explicit model/harness attribution and a Privacy Shield-checked public note to a staged Yukon candidate for explicit human review (never approves or submits).", json!({
-            "opId": { "type": "string" }, "model": { "type": "string" }, "harness": { "type": "string" },
-            "publicNote": { "type": "string" },
-            "reusedSubmissionIds": { "type": "array", "items": { "type": "string" } },
-            "coauthors": { "type": "array", "items": { "type": "string" } },
-            "disclosures": { "type": "array", "items": { "type": "string" } }
-        }), &["opId", "model", "harness"], true),
-    ]
+    crate::app_platform::declared_tools("yukon")
 }
 
 fn guard_ledger_text(

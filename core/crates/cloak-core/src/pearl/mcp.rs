@@ -162,62 +162,8 @@ pub fn evaluate_pearl_readiness(
     })
 }
 
-fn tool_def(name: &str, desc: &str, required: &[&str], props: Value) -> Value {
-    crate::app_platform::mcp_tool_def(name, desc, props, required, true)
-}
-
 pub fn pearl_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        tool_def(
-            "cloak_pearl_status",
-            "Inspect Pearl connection posture, residency, Store prompts declaration, spend caps, and action graph.",
-            &[], json!({}),
-        ),
-        tool_def(
-            "cloak_pearl_list_models",
-            "List dynamic Pearl models from the cached live GET /models catalog with search and capability filter.",
-            &[],
-            json!({
-                "query": {"type": "string", "description": "Optional case-insensitive substring filter on model ID."},
-                "capability": {"type": "string", "description": "Filter: chat, completions, vision, tools, reasoning, structuredJson."}
-            }),
-        ),
-        tool_def(
-            "cloak_pearl_validate_json",
-            "Locally validate a JSON payload against a bounded JSON Schema (returns 'validated by Cloak').",
-            &["candidate", "schema"],
-            json!({
-                "candidate": {"description": "JSON value (or JSON-encoded string) to validate."},
-                "schema": {"type": "object", "description": "JSON Schema object (max depth 32, bounded regex patterns)."}
-            }),
-        ),
-        tool_def(
-            "cloak_pearl_check_tool_call",
-            "Canonicalize, schema-check, secret-scan, and risk-gate a proposed Pearl tool call before execution.",
-            &["name", "arguments"],
-            json!({
-                "name": {"type": "string"},
-                "arguments": {"type": "string", "description": "JSON-encoded tool call arguments."},
-                "schema": {"type": "object", "description": "Optional JSON Schema for tool arguments."}
-            }),
-        ),
-        tool_def(
-            "cloak_pearl_propose_run",
-            "Validate a proposed Pearl run against catalog, residency, profile, Tor, Privacy Shield, and spend caps.",
-            &["model", "prompt"],
-            json!({
-                "model": {"type": "string"},
-                "prompt": {"type": "string"},
-                "estimated_micro_usd": {"type": "integer"}
-            }),
-        ),
-        tool_def(
-            "cloak_pearl_audit_receipts",
-            "Return recent redacted Pearl usage receipts and today's estimated spend.",
-            &[],
-            json!({ "limit": {"type": "integer", "description": "Max receipts to return (1..100, default 20)."} }),
-        ),
-    ]
+    crate::app_platform::declared_tools("pearl")
 }
 
 pub fn dispatch_pearl_mcp_tool(

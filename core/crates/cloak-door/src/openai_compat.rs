@@ -48,8 +48,17 @@ pub fn default_http_error(provider: &str, status: u16, body: &[u8]) -> DoorFailu
 }
 
 pub fn build_pinned_direct_client(timeout: Duration) -> Result<Client, DoorFailure> {
-    Client::builder().no_proxy().referer(false).redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20)).timeout(timeout).build()
+    build_pinned_client(timeout, None)
+}
+
+fn build_pinned_client(timeout: Duration, tor: Option<std::net::SocketAddr>) -> Result<Client, DoorFailure> {
+    let mut builder = Client::builder().no_proxy().referer(false).redirect(redirect::Policy::none());
+    if let Some(addr) = tor {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{}:cloak@{addr}", crate::fresh_64_hex_identity()))
+            .map_err(|_| DoorFailure::invalid("Couldn’t configure the Tor connection."))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.connect_timeout(Duration::from_secs(20)).timeout(timeout).build()
         .map_err(|e| DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "http_client_init_failed", e.to_string()))
 }
 
@@ -59,6 +68,14 @@ pub enum CompatTransport {
 }
 impl CompatTransport {
     pub fn direct() -> Result<Self, DoorFailure> { Ok(Self::Direct { client: build_pinned_direct_client(Duration::from_secs(180))?, allow_test_loopback: false }) }
+    pub fn for_connection(via: crate::NearRoute) -> Result<Self, DoorFailure> {
+        match via {
+            crate::NearRoute::Direct => Self::direct(),
+            crate::NearRoute::Tor(addr) => Ok(Self::Direct {
+                client: build_pinned_client(Duration::from_secs(180), Some(addr))?, allow_test_loopback: false,
+            }),
+        }
+    }
     #[cfg(test)] pub fn direct_for_tests() -> Self { Self::Direct { client: build_pinned_direct_client(Duration::from_secs(15)).unwrap(), allow_test_loopback: true } }
     pub fn via_sender(sender: Arc<SenderSidecarClient>, identity: impl Into<String>, via_tor: bool) -> Self { Self::Sender { sender, identity: identity.into(), via_tor } }
 }
@@ -104,12 +121,15 @@ impl<H: OpenAiCompatHooks> OpenAiCompatAdapter<H> {
         self.hooks.normalize_models(body).map_err(|f| DispatchOutcome::new(true, f))
     }
     pub async fn complete_once(&self, api_key: &str, raw_openai_body: &[u8]) -> Result<Vec<u8>, DispatchOutcome> {
+        self.complete_with_headers(api_key, raw_openai_body).await.map(|(_, body)| body)
+    }
+    pub(crate) async fn complete_with_headers(&self, api_key: &str, raw_openai_body: &[u8]) -> Result<(BTreeMap<String, String>, Vec<u8>), DispatchOutcome> {
         let url = format!("{}/chat/completions", self.hooks.base_url().trim_end_matches('/'));
         self.validate_url(&url)?;
         let encoded = self.prepare_encoded(raw_openai_body, false)?;
         let (st, rh, body) = self.execute_whole("POST", &url, self.build_headers(Some(api_key), "application/json"), Some(&encoded)).await?;
         self.check_status(st, &body)?;
-        self.hooks.inspect_completion(st, &rh, body).map_err(|f| DispatchOutcome::new(true, f))
+        self.hooks.inspect_completion(st, &rh, body).map(|out| (rh, out)).map_err(|f| DispatchOutcome::new(true, f))
     }
     pub async fn stream_completion(
         &self, api_key: &str, raw_openai_body: &[u8], expected_model: Option<String>,

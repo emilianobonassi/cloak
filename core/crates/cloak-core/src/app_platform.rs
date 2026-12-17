@@ -775,6 +775,16 @@ pub fn domain_needs_private_corpus(name: &str) -> bool {
     DOMAIN_REGISTRY.iter().any(|d| d.corpus_tools.contains(&name))
 }
 
+// Descriptions and input schemas are data. A catalog entry never authorizes a call.
+// Keep the read and proposal classifications in the independently reviewed registry.
+pub(crate) fn declared_tools(group: &str) -> Vec<Value> {
+    static TOOLS: std::sync::LazyLock<BTreeMap<String, Vec<Value>>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../reference/mcp-tools.v1.json"))
+            .expect("Bundled MCP tool descriptions")
+    });
+    TOOLS[group].clone()
+}
+
 /// Returns every domain MCP tool definition once so `capabilities` and `tools/list` stay in 1:1 parity.
 pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     let mut out = taskmarket_mcp_tool_definitions();
@@ -796,90 +806,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
 }
 
 pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        mcp_tool_def(
-            "cloak_swarm_search",
-            "Search the locally cached, Ed25519-witness-verified OpenFace model catalog using SQLite FTS5 (zero network egress).",
-            json!({
-                "query": { "type": "string", "description": "Search keywords (model family, org, quant, task)." },
-                "category": { "type": "string", "enum": ["all", "chat", "coding", "vision", "audio", "embeddings", "image", "dataset"] },
-                "sortBy": { "type": "string", "enum": ["recommended", "most_seeded", "endangered", "smallest", "newest"] },
-                "maxSizeBytes": { "type": "integer", "minimum": 1 },
-                "safeOnly": { "type": "boolean" },
-                "officialOnly": { "type": "boolean" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_swarm_status",
-            concat!(
-                "Read-only status of Cloak OpenFace & ModelTorrent Swarm: ",
-                "verified local bundles, active transfers, seeding policy preset, and sandbox posture."
-            ),
-            json!({}),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_swarm_inspect_sha256",
-            "Offline reverse SHA-256 provenance lookup against the verified OpenFace catalog snapshot (zero network egress).",
-            json!({
-                "sha256": { "type": "string", "description": "64-character lowercase hex SHA-256 digest of a local weight file." }
-            }),
-            &["sha256"],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_swarm_propose_download",
-            concat!(
-                "Create a pending owner-review proposal in Cloak's Proposals inbox to download ",
-                "a verified OpenFace model or quant (never downloads without owner approval)."
-            ),
-            json!({
-                "repoId": { "type": "string", "description": "OpenFace repository org/name (e.g. Qwen/Qwen3-8B-GGUF)." },
-                "infohashV2": { "type": "string", "description": "Optional 64-hex BEP-52 infohash_v2 pin." },
-                "includePatterns": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional selective quant patterns (e.g. [\"*Q4_K_M*.gguf\"])."
-                },
-                "rationale": { "type": "string", "description": "Short reason shown to the owner in Cloak's Proposals inbox." }
-            }),
-            &["repoId"],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_swarm_export_hf_cache",
-            concat!(
-                "Export an already-committed, SHA-256-verified Cloak Swarm bundle ",
-                "into the standard Hugging Face Hub cache using Copy-on-Write clones."
-            ),
-            json!({
-                "installId": { "type": "string", "description": "Committed installId from cloak_swarm_status." },
-                "preserveExistingRef": { "type": "boolean" }
-            }),
-            &["installId"],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_swarm_dedupe_scan",
-            concat!(
-                "Dry-run scan of opt-in local AI model caches (Hugging Face, Ollama, LM Studio, ",
-                "llama.cpp, ComfyUI) to report byte-identical duplicate weights and reclaimable GB (never mutates files)."
-            ),
-            json!({
-                "dirs": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional directory overrides; omits to scan standard AI cache roots."
-                }
-            }),
-            &[],
-            true,
-        ),
-    ]
+    declared_tools("model_swarm")
 }
 
 /// Shared JSON-Schema builder for domain MCP tool definitions.
@@ -910,22 +837,7 @@ pub fn mcp_typed_tool_def(
 }
 
 pub fn malibu_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        mcp_tool_def(
-            "cloak_malibu_describe",
-            "Describe Malibu Apple Silicon host/client posture, honest weight-hash vs compute-integrity disclosures, and live egress allowance (read-only; cannot alter Security Profile).",
-            json!({ "note": { "type": "string", "description": "Optional caller note checked through Cloak's untrusted-text & secret guard." } }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_malibu_host_status",
-            "Read-only local Malibu host inspection (CLI/LaunchAgent presence and owner-only journal summary; never returns secrets or executes shell commands).",
-            json!({}),
-            &[],
-            true,
-        ),
-    ]
+    declared_tools("malibu")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -301,7 +301,7 @@ pub(crate) async fn read_reply(
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ChatStream {
+pub struct ChatStream {
     model: Option<String>,
     observed_model: Option<String>,
     upstream_id: Option<String>,

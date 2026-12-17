@@ -175,15 +175,34 @@ pub async fn compat_complete(route: DoorRoute, s: &CloudRouteSettings, api_key: 
     OpenAiCompatAdapter::new(hooks, transport).complete_once(api_key, body).await.map_err(DoorFailure::from)
 }
 
+/// Keep per-reply proof metadata and distinguish a pre-dispatch rejection from an unknown charge.
+pub async fn complete_with_evidence(
+    route: DoorRoute, settings: &CloudRouteSettings, key: &str, body: &[u8], transport: CompatTransport,
+) -> Result<(Vec<u8>, cloak_core::EvidenceStatus), crate::DispatchOutcome> {
+    let hooks = CompatProviderHooks::for_route(route, settings, true)
+        .map_err(|failure| crate::DispatchOutcome::new(false, failure))?;
+    let (headers, answer) = OpenAiCompatAdapter::new(hooks, transport).complete_with_headers(key, body).await?;
+    let evidence = if route == DoorRoute::Engy {
+        extract_toploc_evidence(&headers, &answer)
+    } else {
+        cloak_core::EvidenceStatus::None
+    };
+    Ok((answer, evidence))
+}
+
 pub async fn compat_stream(
     route: DoorRoute, s: &CloudRouteSettings, api_key: &str, body: Vec<u8>, redaction_map: Option<RedactionMap>, transport: CompatTransport,
 ) -> Result<mpsc::Receiver<StreamEvent>, DoorFailure> {
     let hooks = CompatProviderHooks::for_route(route, s, true)?;
     let (tx, rx) = mpsc::channel(32);
-    let key = api_key.to_string();
+    let key = zeroize::Zeroizing::new(api_key.to_string());
     tokio::spawn(async move {
         let adapter = OpenAiCompatAdapter::new(hooks, transport);
-        let _ = adapter.stream_completion(&key, &body, None, redaction_map, tx).await;
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {}
+            _ = adapter.stream_completion(&key, &body, None, redaction_map, tx.clone()) => {}
+        }
     });
     Ok(rx)
 }

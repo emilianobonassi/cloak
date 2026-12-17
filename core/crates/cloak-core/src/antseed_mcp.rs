@@ -21,7 +21,7 @@ use crate::agent_home::PolicyEpochStore;
 use crate::app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DEFAULT_JOURNAL_MAX_BYTES, DomainMcpCallContext, EgressTransport,
     OwnerOnlyJournal, PendingProposalItem, PendingProposalStatus, compute_posture_hash,
-    evaluate_egress_policy, guard_untrusted_text, mcp_tool_def, read_bounded_json,
+    evaluate_egress_policy, guard_untrusted_text, read_bounded_json,
 };
 use crate::approval_contract::{APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalStage};
 use crate::jcs::sha256_prefixed_jcs;
@@ -187,84 +187,7 @@ pub struct AntseedAgentJournal {
 }
 
 pub fn antseed_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        mcp_tool_def(
-            "cloak_antseed_health",
-            concat!(
-                "Read-only Plane A operational health for Antseed buyer, seller, and native Colony worker ",
-                "(never exposes owner wallet addresses, balances, stakes, or earnings; cannot alter Security Profile)."
-            ),
-            json!({}),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_antseed_market_search",
-            concat!(
-                "Search cached Antseed market offers with explicit plaintext-peer disclosure ",
-                "and live Security Profile / Tor posture checks (read-only)."
-            ),
-            json!({
-                "query": {
-                    "type": "string",
-                    "description": "Optional case-insensitive filter across service name, model ID, or provider label."
-                },
-                "maxResults": { "type": "integer", "minimum": 1, "maximum": 50 }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_antseed_job_status",
-            concat!(
-                "Read-only Plane B status of caller-scoped Antseed task allowances and pending ",
-                "human-approval proposals (never exposes owner wallet balances or ETH gas)."
-            ),
-            json!({
-                "jobId": { "type": "string", "description": "Optional job identifier filter." },
-                "grantId": { "type": "string", "description": "Optional grant identifier filter." }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_antseed_propose_action",
-            concat!(
-                "Stage a human-reviewable Antseed or Colony action proposal bound to an exact ",
-                "ApprovalBindingV3 digest. Never executes funds, signing, or serving changes ",
-                "and cannot alter Security Profile, Offline Session, or Tor settings."
-            ),
-            json!({
-                "action": {
-                    "type": "string",
-                    "description": concat!(
-                        "Allowed Antseed action (e.g. authorize_self, buyer_withdraw, seller_register, ",
-                        "stake, claim_rewards, withdraw, colony_link_payout, colony_start_paid, ",
-                        "colony_pause, colony_resume, buyer_start, seller_start)."
-                    )
-                },
-                "destination": {
-                    "type": "string",
-                    "description": "Exact target pool URL, service ID, contract, or local buyer/seller endpoint."
-                },
-                "summary": {
-                    "type": "string",
-                    "description": "Plain-English summary of why the action is proposed."
-                },
-                "maxCostMicroUsd": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Maximum micro-USD ceiling for this proposal (0 for non-spend lifecycle proposals)."
-                },
-                "arguments": {
-                    "type": "object",
-                    "description": "Exact structured parameters hashed into the ApprovalBindingV3 digest."
-                }
-            }),
-            &["action", "destination", "summary"],
-            true,
-        ),
-    ]
+    crate::app_platform::declared_tools("antseed")
 }
 
 fn contains_sensitive_antseed_secret(raw: &str) -> bool {

@@ -13,7 +13,7 @@ use cloak_core::storage::{make_owner_only_dir, set_owner_only_file_permissions, 
 use flate2::read::GzDecoder;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use ring::digest;
 use url::Url;
 use uuid::Uuid;
 
@@ -128,12 +128,12 @@ fn sqlite_index_path(data_dir: &Path) -> PathBuf {
 /// Computes a deterministic content fingerprint tying the SQLite FTS5 index to the exact
 /// verified snapshot bytes + mirror origin + Tor transport posture.
 fn snapshot_fingerprint(raw_jsonl: &[u8], source_url: &str, via_tor: bool) -> String {
-    let mut h = Sha256::new();
+    let mut h = digest::Context::new(&digest::SHA256);
     h.update(b"cloak-openface-sqlite-fts5/v1\0");
     h.update(source_url.as_bytes());
-    h.update([u8::from(via_tor)]);
+    h.update(&[u8::from(via_tor)]);
     h.update(raw_jsonl);
-    hex::encode(h.finalize())
+    hex::encode(h.finish().as_ref())
 }
 
 /// Materializes an atomic `0600` SQLite FTS5 + SHA-256 index alongside `catalog-snapshot.jsonl`
@@ -792,13 +792,16 @@ pub fn search_local_snapshot(
         None
     };
 
-    let run_query = |use_fts: bool| -> Result<Vec<OpenFaceBrowseRow>, OpenFaceError> {
+    let offset = query.offset.unwrap_or(0) as usize;
+    let limit = query.limit.unwrap_or(25).clamp(1, 100) as usize;
+    // Keep full file inventories out of memory until the caller requests their page.
+    let run_query = |use_fts: bool| -> Result<(u64, Vec<OpenFaceBrowseRow>), OpenFaceError> {
         let mut sql = if use_fts {
             String::from(
-                "SELECT e.row_json FROM entries e JOIN entries_fts f ON f.rowid = e.row_id WHERE entries_fts MATCH ?1",
+                "FROM entries e JOIN entries_fts f ON f.rowid = e.row_id WHERE entries_fts MATCH ?1",
             )
         } else {
-            String::from("SELECT e.row_json FROM entries e WHERE 1=1")
+            String::from("FROM entries e WHERE 1=1")
         };
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
         if use_fts {
@@ -837,103 +840,41 @@ pub fn search_local_snapshot(
             sql.push_str(" AND e.is_official_org = 1");
         }
 
-        let mut stmt = conn.prepare(&sql).map_err(|e| OpenFaceError::Io(e.to_string()))?;
-        let rows_iter = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals), |r| r.get::<_, String>(0))
-            .map_err(|e| OpenFaceError::Io(e.to_string()))?;
-        let mut out = Vec::new();
-        for json_res in rows_iter {
-            let raw_row = json_res.map_err(|e| OpenFaceError::Io(e.to_string()))?;
-            if let Ok(row) = serde_json::from_str::<OpenFaceBrowseRow>(&raw_row) {
-                out.push(row);
-            }
+        let io = |e: rusqlite::Error| OpenFaceError::Io(e.to_string());
+        let total = conn.query_row(&format!("SELECT count(*) {sql}"),
+            rusqlite::params_from_iter(&bind_vals), |row| row.get::<_, u64>(0)).map_err(io)?;
+        if offset as u64 >= total {
+            return Ok((total, Vec::new()));
         }
-        Ok(out)
+        let order = match query.sort_by.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "smallest" | "size_asc" => "e.total_size_bytes, e.seeder_count DESC".to_string(),
+            "newest" | "created_desc" => "e.created_at_ts DESC, e.seeder_count DESC".to_string(),
+            "endangered" => "(e.health = 'endangered') DESC, e.seeder_count".to_string(),
+            "most_seeded" | "seeders_desc" => "e.seeder_count DESC".to_string(),
+            _ if q_lower.is_empty() => "e.seeder_count DESC".to_string(),
+            _ => {
+                bind_vals.push(rusqlite::types::Value::Text(q_lower.clone()));
+                format!("(substr(e.repo_id_lower, 1, instr(e.repo_id_lower, '/') - 1) = ?{}) DESC, \
+                    e.is_official_org DESC, e.is_safe DESC, e.seeder_count DESC", bind_vals.len())
+            }
+        };
+        let select = format!("SELECT e.row_json {sql} ORDER BY {order}, e.repo_id, e.row_id LIMIT {limit} OFFSET {offset}");
+        let mut stmt = conn.prepare(&select).map_err(io)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(&bind_vals), |r| r.get::<_, String>(0)).map_err(io)?;
+        let mut out = Vec::with_capacity(limit);
+        for row in rows {
+            out.push(serde_json::from_str(&row.map_err(io)?)
+                .map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?);
+        }
+        Ok((total, out))
     };
 
-    let mut filtered = if fts_expr.is_some() {
-        let fts_hits = run_query(true)?;
-        if fts_hits.is_empty() {
-            run_query(false)?
-        } else {
-            fts_hits
-        }
+    let (total, items) = if fts_expr.is_some() {
+        let hits = run_query(true)?;
+        if hits.0 == 0 { run_query(false)? } else { hits }
     } else {
         run_query(false)?
     };
-
-    let sort_mode = query
-        .sort_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("recommended")
-        .to_ascii_lowercase();
-
-    match sort_mode.as_str() {
-        "smallest" | "size_asc" => {
-            filtered.sort_by(|a, b| {
-                a.item
-                    .total_size_bytes
-                    .cmp(&b.item.total_size_bytes)
-                    .then_with(|| b.item.seeder_count.cmp(&a.item.seeder_count))
-                    .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-            });
-        }
-        "newest" | "created_desc" => {
-            filtered.sort_by(|a, b| {
-                b.item
-                    .created_at
-                    .cmp(&a.item.created_at)
-                    .then_with(|| b.item.seeder_count.cmp(&a.item.seeder_count))
-                    .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-            });
-        }
-        "endangered" => {
-            filtered.sort_by(|a, b| {
-                let ea = u8::from(a.item.health.eq_ignore_ascii_case("endangered"));
-                let eb = u8::from(b.item.health.eq_ignore_ascii_case("endangered"));
-                eb.cmp(&ea)
-                    .then_with(|| a.item.seeder_count.cmp(&b.item.seeder_count))
-                    .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-            });
-        }
-        "most_seeded" | "seeders_desc" => {
-            filtered.sort_by(|a, b| {
-                b.item
-                    .seeder_count
-                    .cmp(&a.item.seeder_count)
-                    .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-            });
-        }
-        _ => {
-            if q_lower.is_empty() {
-                filtered.sort_by(|a, b| {
-                    b.item
-                        .seeder_count
-                        .cmp(&a.item.seeder_count)
-                        .then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-                });
-            } else {
-                filtered.sort_by(|a, b| {
-                    let score = |row: &OpenFaceBrowseRow| -> (u8, u8, u8, u64) {
-                        let exact_org = u8::from(
-                            crate::orgs::repo_org_prefix(&row.item.repo_id).eq_ignore_ascii_case(&q_lower),
-                        );
-                        let official = u8::from(row.item.is_official_org);
-                        let clean = u8::from(row.item.pickle_warning_files.is_empty() && !row.item.has_python_code);
-                        (exact_org, official, clean, row.item.seeder_count)
-                    };
-                    score(b).cmp(&score(a)).then_with(|| a.item.repo_id.cmp(&b.item.repo_id))
-                });
-            }
-        }
-    }
-
-    let total = filtered.len() as u64;
-    let offset = query.offset.unwrap_or(0) as usize;
-    let limit = query.limit.unwrap_or(25).clamp(1, 100) as usize;
-    let items: Vec<OpenFaceBrowseRow> = filtered.into_iter().skip(offset).take(limit).collect();
     let next_offset = (offset as u64).saturating_add(items.len() as u64);
     let has_more = !items.is_empty() && next_offset < total;
 

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::app_platform::{
-    DomainMcpCallContext, EgressTransport, evaluate_egress_policy, mcp_tool_def,
+    DomainMcpCallContext, EgressTransport, evaluate_egress_policy,
 };
 use crate::security_profile::SecurityProfile;
 
@@ -52,68 +52,7 @@ struct ConnectionFile {
 }
 
 pub fn darkbloom_mcp_tool_definitions() -> Vec<Value> {
-    vec![
-        mcp_tool_def(
-            "cloak_darkbloom_status",
-            concat!(
-                "Read local Darkbloom serving status, active models, Autopilot state, ",
-                "Cloak security posture, and a structured actionGraph of blockers, ",
-                "available/blocked actions, and next steps (loopback-only; never exposes auth tokens)."
-            ),
-            json!({}),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_darkbloom_models",
-            "List Darkbloom models on this Mac with RAM fit, download state, and optional per-chip daily earnings (network earnings require All modes with Offline Session off).",
-            json!({
-                "onlyDownloaded": { "type": "boolean", "description": "When true, return only models downloaded on this Mac." },
-                "includeNetworkEarnings": { "type": "boolean", "description": "Include per-chip 24h median earnings when network serving is allowed (default true)." }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_darkbloom_hardware",
-            "Read live local Apple Silicon GPU, power, clock, DRAM bandwidth, CPU/ANE, thermal, and fan telemetry from Darkbloom's loopback API.",
-            json!({
-                "includeCooling": { "type": "boolean", "description": "Also query local fan RPM and temperature sensors (default true)." }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_darkbloom_earnings",
-            "Read Darkbloom payout balance, settled earnings, multi-Mac fleet summary, 7d/30d insights, and optional local request history (requires All modes with Offline Session off).",
-            json!({
-                "window": { "type": "string", "enum": ["7d", "30d"], "description": "Insights aggregation window (default 7d)." },
-                "includeHistory": { "type": "boolean", "description": "Also include recent local request metadata (default false)." }
-            }),
-            &[],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_darkbloom_switch_model",
-            "Hot-swap the active downloaded Darkbloom model over the local loopback control API without restarting the daemon.",
-            json!({
-                "model": { "type": "string", "description": "Exact Darkbloom model ID to serve (must be downloaded on this Mac)." },
-                "dryRun": { "type": "boolean", "description": "Validate inputs and report planned action without mutating Darkbloom." }
-            }),
-            &["model"],
-            true,
-        ),
-        mcp_tool_def(
-            "cloak_darkbloom_autopilot",
-            "Control Darkbloom Model Autopilot (pause, resume, disable, sync pool, pin, or unpin models). Network-triggering resume/sync actions require All modes with Offline Session off.",
-            json!({
-                "action": { "type": "string", "enum": ["pause", "resume", "disable", "sync", "pin", "unpin"], "description": "Autopilot action to perform." },
-                "models": { "type": "array", "items": { "type": "string" }, "description": "Model IDs required for pin/unpin actions." }
-            }),
-            &["action"],
-            true,
-        ),
-    ]
+    crate::app_platform::declared_tools("darkbloom")
 }
 
 fn connection_file_path(home_dir: &Path) -> PathBuf {

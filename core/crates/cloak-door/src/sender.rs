@@ -231,6 +231,9 @@ impl SenderSidecarClient {
     pub fn connect_tcp(addr: SocketAddr) -> Result<Self, DoorFailure> { if !addr.ip().is_loopback() { return Err(DoorFailure::invalid(HELPER_START_WORDS)
                 .with_detail(format!("refused a cloak-sender address off this device: {addr}"))); } Ok(Self::with_opener(tcp_opener(addr))) }
     pub fn spawn(sidecar_path: &Path, data_dir: &Path) -> Result<Self, DoorFailure> {
+        Self::spawn_with_tor(sidecar_path, data_dir, None)
+    }
+    pub fn spawn_with_tor(sidecar_path: &Path, data_dir: &Path, port: Option<u16>) -> Result<Self, DoorFailure> {
         cloak_core::verify_sidecar_before_spawn(sidecar_path).map_err(|e| {
             DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "sender_integrity_failed", HELPER_START_WORDS)
                 .with_detail(e.to_string())
@@ -239,6 +242,7 @@ impl SenderSidecarClient {
         let mut cmd = Command::new(sidecar_path);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         cmd.env("CLOAK_SENDER_AUTH_TOKEN", auth_token.as_str());
+        if let Some(port) = port { cmd.arg("--tor-port").arg(port.to_string()); }
         #[cfg(windows)] { let _ = data_dir; cmd.args(["--tcp", "127.0.0.1:0"]); use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
         #[cfg(unix)] let sock_path = { let run_dir = data_dir.join("run"); make_owner_only_dir(&run_dir).map_err(|e| {
                 DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "sender_io_error", HELPER_START_WORDS)

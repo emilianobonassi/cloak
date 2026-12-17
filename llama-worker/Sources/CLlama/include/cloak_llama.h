@@ -106,8 +106,9 @@ cloak_result cloak_engine_rewrite(cloak_engine * engine, const char * system, co
 cloak_result cloak_engine_answer(cloak_engine * engine, const char * const * roles, const char * const * contents,
                                  const char * const * reasonings, const size_t * image_counts,
                                  const cloak_image_buffer * images, size_t total_images, size_t count,
-                                 const char * reasoning_effort, int32_t max_answer_tokens,
+                                 const char * reasoning_effort, const char * response_schema, int32_t max_answer_tokens,
                                  int32_t max_thinking_tokens, uint32_t max_context,
+                                 float temperature, float top_p, uint32_t seed,
                                  cloak_partial_callback on_partial, void * user_data);
 
 void cloak_result_free(cloak_result * result);

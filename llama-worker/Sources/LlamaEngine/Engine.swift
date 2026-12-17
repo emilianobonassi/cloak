@@ -88,6 +88,11 @@ public final class Engine: @unchecked Sendable {
             let contents = conversation.messages.map { strdup($0.content) }
             let reasonings: [UnsafeMutablePointer<CChar>?] = conversation.messages.map { $0.reasoningContent.flatMap { strdup($0) } }
             let effort = conversation.reasoningEffort.flatMap { strdup($0) }
+            let schema = conversation.responseSchema.flatMap { strdup($0) }
+            let tuning = conversation.tuning
+            let context = min(maxContext, tuning?.contextTokens ?? maxContext)
+            let answer = tuning == nil ? maxAnswerTokens : min(maxAnswerTokens, Int32(context / 4))
+            defer { free(schema) }
             defer { (roles + contents + reasonings).forEach { free($0) }; free(effort) }
 
             let perMsg = decodedImages ?? Array(repeating: [], count: conversation.messages.count)
@@ -117,7 +122,8 @@ public final class Engine: @unchecked Sendable {
                             self.engine, roles.map { UnsafePointer($0) }, contents.map { UnsafePointer($0) },
                             reasonings.map { $0.map { UnsafePointer<CChar>($0) } },
                             countsPtr.baseAddress, imagesPtr.baseAddress, totalImages, roles.count,
-                            effort.map { UnsafePointer($0) }, maxAnswerTokens, maxThinkingTokens, maxContext,
+                            effort.map { UnsafePointer($0) }, schema.map { UnsafePointer($0) }, answer, maxThinkingTokens, context,
+                            tuning?.temperature ?? -1, tuning?.topP ?? -1, tuning?.seed ?? UInt32.max,
                             callback, box.map { Unmanaged.passUnretained($0).toOpaque() })
                     }
                 }

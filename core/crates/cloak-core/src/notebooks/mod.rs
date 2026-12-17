@@ -35,7 +35,7 @@ pub use templates::{
 
 use crate::app_platform::OwnerOnlyJournal;
 use crate::science::{
-    ScienceError, build_string_props, extend_unique_terms, mcp_req_str, mcp_tool_def,
+    ScienceError, extend_unique_terms, mcp_req_str,
     reject_any_symlink_in_path, sanitize_mcp_json,
 };
 use crate::security_profile::SecurityProfile;
@@ -506,10 +506,16 @@ pub fn render_marimo_source(
             param_list.join(", ")
         ));
         match cell.cell_type {
-            NotebookCellType::Markdown => out.push_str(&format!(
-                "    mo.md({})\n    return\n\n",
-                py_string_literal(&cell.code)
-            )),
+            NotebookCellType::Markdown => {
+                out.push_str("    mo.md(\"\"\"\n");
+                for line in cell.code.split('\n') {
+                    let literal = py_string_literal(line);
+                    out.push_str("    ");
+                    out.push_str(&literal[1..literal.len() - 1]);
+                    out.push('\n');
+                }
+                out.push_str("    \"\"\")\n    return\n\n");
+            }
             NotebookCellType::Sql => out.push_str(&format!(
                 "    _df = mo.sql({})\n    _df\n    return\n\n",
                 py_string_literal(&cell.code)
@@ -1985,68 +1991,7 @@ fn render_export_bytes(
 }
 
 pub fn notebook_mcp_tool_definitions() -> Vec<Value> {
-    let simple: &[(&str, &str, &[&str], &[&str])] = &[
-        (
-            "cloak_notebook_list",
-            "List Cloak marimo notebooks.",
-            &[],
-            &[],
-        ),
-        (
-            "cloak_notebook_get",
-            "Inspect one notebook document.",
-            &["documentId"],
-            &["documentId"],
-        ),
-        (
-            "cloak_notebook_get_cells",
-            "Inspect cells of a notebook.",
-            &["documentId"],
-            &["documentId"],
-        ),
-        (
-            "cloak_notebook_propose_cell_edit",
-            "Propose a cell diff (requires proposeEdits).",
-            &["documentId", "cellId", "code", "rationale"],
-            &["documentId", "cellId", "code"],
-        ),
-        (
-            "cloak_notebook_commit_cell_edits",
-            "Commit proposed cell edit (requires commitEdits).",
-            &["documentId", "proposalId"],
-            &["documentId", "proposalId"],
-        ),
-        (
-            "cloak_notebook_interrupt",
-            "Interrupt active notebook run.",
-            &["documentId"],
-            &["documentId"],
-        ),
-        (
-            "cloak_notebook_get_outputs",
-            "Inspect execution records and outputs.",
-            &["documentId"],
-            &["documentId"],
-        ),
-        (
-            "cloak_notebook_add_dependency",
-            "Add PEP 723 dependency (requires installPackages).",
-            &["documentId", "packageSpec"],
-            &["documentId", "packageSpec"],
-        ),
-    ];
-    let mut out: Vec<Value> = simple
-        .iter()
-        .map(|(n, d, p, r)| mcp_tool_def(n, d, build_string_props(p), r))
-        .collect();
-    out.extend([
-        mcp_tool_def("cloak_notebook_create", "Create a new SourceOnly marimo .py notebook.", json!({"title":{"type":"string"},"origin":{"type":"string"},"dependencies":{"type":"array","items":{"type":"string"}}}), &["title"]),
-        mcp_tool_def("cloak_notebook_run_cells", "Execute approved cells (requires runCells).", json!({"documentId":{"type":"string"},"cellIds":{"type":"array","items":{"type":"string"}}}), &["documentId"]),
-        mcp_tool_def("cloak_notebook_attach_file", "Grant read-only file mount (rejects symlinks & remote paths).", json!({"documentId":{"type":"string"},"sourcePath":{"type":"string"},"label":{"type":"string"},"readOnly":{"type":"boolean"}}), &["documentId", "sourcePath"]),
-        mcp_tool_def("cloak_notebook_export", "Export notebook with provenance.", json!({"documentId":{"type":"string"},"format":{"type":"string","enum":["html","pdf","ipynb","script","markdown","wasmHtml","sessionSnapshot"]}}), &["documentId", "format"]),
-        mcp_tool_def("cloak_notebook_publish_proposal", "Stage self-hosted marimoHub publish proposal with disclosure preview (requires publish permission; human approval required).", json!({"documentId":{"type":"string"},"hubUrl":{"type":"string"},"remoteProject":{"type":"string"},"privateTerms":{"type":"array","items":{"type":"string"}}}), &["documentId"]),
-    ]);
-    out
+    crate::app_platform::declared_tools("notebooks")
 }
 
 pub fn dispatch_notebook_mcp_tool_with_context(

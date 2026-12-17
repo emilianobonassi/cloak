@@ -639,8 +639,9 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
 extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * const * roles, const char * const * contents,
                                             const char * const * reasonings, const size_t * image_counts,
                                             const cloak_image_buffer * images, size_t total_images, size_t count,
-                                            const char * reasoning_effort, int32_t max_answer_tokens,
+                                            const char * reasoning_effort, const char * response_schema, int32_t max_answer_tokens,
                                             int32_t max_thinking_tokens, uint32_t max_context,
+                                            float temperature, float top_p, uint32_t seed,
                                             cloak_partial_callback on_partial, void * user_data) {
     cloak_result result = {};
 
@@ -744,9 +745,11 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
     uint32_t                 eval_batch      = prompt_chunk;
 
     try {
-        chat = common_chat_session(
-            engine->templates.get(), engine->vocab,
-            template_inputs(*engine, std::move(messages), COMMON_REASONING_FORMAT_DEEPSEEK, reasoning_effort));
+        auto inputs = template_inputs(*engine, std::move(messages), COMMON_REASONING_FORMAT_DEEPSEEK, reasoning_effort);
+        if (response_schema) {
+            inputs.json_schema = response_schema;
+        }
+        chat = common_chat_session(engine->templates.get(), engine->vocab, inputs);
         if (total_images == 0) {
             prompt          = tokenize(*engine, chat.prompt().str());
             prompt_n_tokens = prompt.size();
@@ -827,6 +830,12 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
     result.context_tokens = llama_n_ctx(context.get());
     common_params_sampling sampling;
     chat.apply_sampling(sampling);
+    if (temperature >= 0.0f) sampling.temp = temperature;
+    if (top_p > 0.0f) sampling.top_p = top_p;
+    if (seed != UINT32_MAX) sampling.seed = seed;
+    if (response_schema) {
+        sampling.temp = 0.0f;
+    }
     common_sampler_ptr     sampler;
     try {
         sampler.reset(common_sampler_init(engine->model.get(), sampling));

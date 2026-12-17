@@ -2,6 +2,11 @@ use std::collections::{BTreeSet, HashMap, HashSet}; use std::ffi::OsStr; use std
 use std::path::{Component, Path, PathBuf}; use std::sync::{Arc, Mutex, OnceLock}; use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}; use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize}; use sha2::{Digest, Sha256}; use thiserror::Error; use crate::security_profile::SecurityProfile;
 use crate::storage::{ make_owner_only_dir, set_owner_only_file_permissions, user_home_dir, write_owner_only_atomically };
+// Process totals exclude local import, verification and existing partial files.
+static MODEL_BODY_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn record_model_bytes(n: usize) { MODEL_BODY_BYTES.fetch_add(n as u64, Ordering::Relaxed); }
+pub fn received_model_bytes() -> u64 { MODEL_BODY_BYTES.load(Ordering::Relaxed) }
+
 const EMBEDDED_MODELS_JSON: &str = include_str!("../../../../reference/models.json"); const WINDOWS_MODELS_JSON: &str = include_str!("../../../../reference/windows-models.json");
 pub const TESTED_LOCAL_MODELS_JSON: &str = include_str!("../../../../reference/tested-local-models.json");
 pub const OFFLINE_DATASETS_JSON: &str = include_str!("../../../../reference/offline-datasets.json"); pub const DEFAULT_HUGGINGFACE_BASE_URL: &str = "https://huggingface.co";
@@ -240,40 +245,23 @@ const CURATED_WINDOWS_CATALOG: &[CuratedMapping] = &[
 ];
 pub fn load_curated_catalog(override_path: Option<&Path>) -> Result<Vec<CatalogModelSpec>, ModelError> { let raw_str = match override_path {
         Some(path) if path.is_file() => fs::read_to_string(path)?, _ => EMBEDDED_MODELS_JSON.to_string(), }; parse_curated_catalog_json(&raw_str) }
-pub fn parse_curated_catalog_json(json_str: &str) -> Result<Vec<CatalogModelSpec>, ModelError> { let mut manifest: RawManifest =
-        serde_json::from_str(json_str).map_err(|e| ModelError::Manifest(e.to_string()))?; let windows: RawManifest =
-        serde_json::from_str(WINDOWS_MODELS_JSON).map_err(|e| ModelError::Manifest(e.to_string()))?; manifest.models.extend(windows.models);
-    let by_name: HashMap<&str, &RawManifestModel> = manifest.models.iter().map(|m| (m.name.as_str(), m)).collect(); CURATED_WINDOWS_CATALOG.iter().map(|curated| {
-            let entry = by_name.get(curated.manifest_name).ok_or_else(|| { ModelError::Manifest(format!("missing curated manifest entry '{}'", curated.manifest_name)) })?;
-            let files = resolve_manifest_files(entry, &by_name)?; let is_gguf = files.iter().any(ModelFileSpec::is_weights_gguf);
-            let has_mmproj = files.iter().any(ModelFileSpec::is_mmproj);
-            let total_bytes = if entry.total_bytes > 0 { entry.total_bytes } else { files.iter().map(|f| f.size).sum() }; let answers = entry.answers.as_ref();
-            let unfiltered_lora = entry.unfiltered_lora.as_deref().map(|name| resolve_adapter(name, &by_name)).transpose()?;
-            let declared_license = raw_declared_license(entry.license.as_deref());
-            Ok(CatalogModelSpec {
-                id: curated.id.into(),
-                manifest_name: entry.name.clone(),
-                display_name: answers
-                    .and_then(|a| a.label.clone())
-                    .unwrap_or_else(|| curated.display_name.into()),
-                role: curated.role,
-                role_title: curated.role.title().into(),
-                catalog_category: curated.catalog_category,
-                summary: if curated.summary.is_empty() {
-                    entry.role.clone()
-                } else {
-                    curated.summary.into()
-                },
-                repo: entry.repo.clone(),
-                revision: entry.revision.clone(), license: declared_license.clone().unwrap_or_else(|| "unspecified".into()), declared_license,
-                engine: entry.engine.clone().unwrap_or_else(|| if is_gguf { "llama.cpp" } else { "mlx" }.into()), is_gguf, has_mmproj, total_bytes,
-                memory_gib: answers.and_then(|a| a.memory_gib).unwrap_or(curated.default_memory_gib),
-                context_tokens: answers.and_then(|a| a.context_tokens).unwrap_or(curated.default_context), files, unfiltered_lora, min_engine_build: entry.min_engine_build,
-                drafters: entry.drafters.clone(), }) }).collect() }
+pub fn parse_curated_catalog_json(json_str: &str) -> Result<Vec<CatalogModelSpec>, ModelError> {
+    let manifest = read_manifest(json_str)?;
+    let windows = read_manifest(WINDOWS_MODELS_JSON)?;
+    let by_name = manifest.models.iter().chain(&windows.models).map(|m| (m.name.as_str(),m)).collect::<HashMap<_,_>>();
+    CURATED_WINDOWS_CATALOG.iter().map(|curated| {
+        let entry = by_name.get(curated.manifest_name)
+            .ok_or_else(|| ModelError::Manifest(format!("missing curated manifest entry '{}'", curated.manifest_name)))?;
+        answer_spec(entry, &by_name, Some(curated))
+    }).collect()
+}
+fn read_manifest(json: &str) -> Result<RawManifest, ModelError> {
+    serde_json::from_str(json).map_err(|e| ModelError::Manifest(e.to_string()))
+}
 /// Lowercase SHA-256 of every `.gguf` file in both embedded model lists: weights, adapters, projectors and drafters.
 /// A file taken `from` another entry is counted with that entry.
 pub fn pinned_gguf_fingerprints() -> Result<BTreeSet<String>, ModelError> { let mut models = Vec::new();
-    for raw in [EMBEDDED_MODELS_JSON, WINDOWS_MODELS_JSON] { models.extend(serde_json::from_str::<RawManifest>(raw).map_err(|e| ModelError::Manifest(e.to_string()))?.models); }
+    for raw in [EMBEDDED_MODELS_JSON, WINDOWS_MODELS_JSON] { models.extend(read_manifest(raw)?.models); }
     let gguf = |p: &str| p.to_ascii_lowercase().ends_with(".gguf");
     Ok(models.iter().flat_map(|m| m.files.iter().filter(|f| f.from.is_none() && gguf(&f.path)).map(|f| f.sha256.as_str())
         .chain(m.drafters.iter().filter(|d| gguf(&d.path)).map(|d| d.sha256.as_str()))).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect()) }
@@ -299,21 +287,51 @@ pub fn scan_all_installed_models(models_dir: &Path, override_manifest: Option<&P
     let seen: HashSet<String> = out.iter().map(|s| s.spec.manifest_name.clone()).collect();
     let raw = match override_manifest { Some(p) if p.is_file() => fs::read_to_string(p)?, _ => EMBEDDED_MODELS_JSON.to_string() };
     if let Ok(manifest) = serde_json::from_str::<RawManifest>(&raw) {
-        let by_name: HashMap<&str, &RawManifestModel> = manifest.models.iter().map(|m| (m.name.as_str(), m)).collect();
-        for e in manifest.models.iter().filter(|m| m.answers.is_some() && !seen.contains(&m.name) && models_dir.join(&m.name).is_dir()) {
-            if let Ok(files) = resolve_manifest_files(e, &by_name) {
-                let is_gguf = files.iter().any(ModelFileSpec::is_weights_gguf); let has_mmproj = files.iter().any(ModelFileSpec::is_mmproj);
-                let total_bytes = if e.total_bytes > 0 { e.total_bytes } else { files.iter().map(|f| f.size).sum() };
-                let a = e.answers.as_ref(); let declared_license = raw_declared_license(e.license.as_deref());
-                let spec = CatalogModelSpec { id: e.name.clone(), manifest_name: e.name.clone(),
-                    display_name: a.and_then(|x| x.label.clone()).unwrap_or_else(|| e.name.clone()), role: ModelRole::Everyday, role_title: "Everyday".into(),
-                    catalog_category: CatalogCategory::EverydayAgentic,
-                    summary: e.role.clone(), repo: e.repo.clone(), revision: e.revision.clone(), license: declared_license.clone().unwrap_or_else(|| "unspecified".into()), declared_license,
-                    engine: e.engine.clone().unwrap_or_else(|| if is_gguf { "llama.cpp" } else { "mlx" }.into()), is_gguf, has_mmproj, total_bytes,
-                    memory_gib: a.and_then(|x| x.memory_gib).unwrap_or(10.0), context_tokens: a.and_then(|x| x.context_tokens).unwrap_or(19_456),
-                    files, unfiltered_lora: None, min_engine_build: e.min_engine_build, drafters: e.drafters.clone() };
+        let by_name = manifest.models.iter().map(|m| (m.name.as_str(), m)).collect();
+        for entry in &manifest.models {
+            if entry.answers.is_some() && !seen.contains(&entry.name) && models_dir.join(&entry.name).is_dir()
+                && let Ok(spec) = answer_spec(entry, &by_name, None)
+            {
                 out.push(inspect_model_on_disk(models_dir, spec));
-            } } } Ok(out) }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The full set of answer models pinned in the local worker, including models not installed yet.
+pub fn bundled_answer_catalog() -> Result<Vec<CatalogModelSpec>, ModelError> {
+    let manifest = read_manifest(EMBEDDED_MODELS_JSON)?;
+    let by_name = manifest.models.iter().map(|m| (m.name.as_str(), m)).collect();
+    manifest.models.iter().filter(|entry| entry.answers.is_some()).map(|entry| {
+        let curated = CURATED_WINDOWS_CATALOG.iter().find(|spec| spec.manifest_name == entry.name);
+        answer_spec(entry, &by_name, curated)
+    }).collect()
+}
+
+fn answer_spec(entry: &RawManifestModel, by_name: &HashMap<&str, &RawManifestModel>, curated: Option<&CuratedMapping>) -> Result<CatalogModelSpec, ModelError> {
+    let files = resolve_manifest_files(entry, by_name)?;
+    let is_gguf = files.iter().any(ModelFileSpec::is_weights_gguf);
+    let has_mmproj = files.iter().any(ModelFileSpec::is_mmproj);
+    let total_bytes = if entry.total_bytes > 0 { entry.total_bytes } else { files.iter().map(|f| f.size).sum() };
+    let answers = entry.answers.as_ref();
+    let role = curated.map_or(ModelRole::Everyday, |m|m.role);
+    let declared_license = raw_declared_license(entry.license.as_deref());
+    Ok(CatalogModelSpec {
+        id: curated.map_or(entry.name.as_str(), |m|m.id).to_owned(), manifest_name: entry.name.clone(),
+        display_name: answers.and_then(|a| a.label.clone()).unwrap_or_else(||curated.map_or(entry.name.as_str(),|m|m.display_name).into()),
+        role, role_title: role.title().into(), catalog_category: curated.map_or(CatalogCategory::EverydayAgentic,|m|m.catalog_category),
+        summary: curated.map(|m|m.summary).filter(|s|!s.is_empty()).unwrap_or(&entry.role).into(),
+        repo: entry.repo.clone(), revision: entry.revision.clone(),
+        license: declared_license.clone().unwrap_or_else(|| "unspecified".into()), declared_license,
+        engine: entry.engine.clone().unwrap_or_else(|| if is_gguf { "llama.cpp" } else { "mlx" }.into()),
+        is_gguf, has_mmproj, total_bytes, files,
+        memory_gib: answers.and_then(|a| a.memory_gib).unwrap_or_else(||curated.map_or(10.,|m|m.default_memory_gib)),
+        context_tokens: answers.and_then(|a| a.context_tokens).unwrap_or_else(||curated.map_or(19_456,|m|m.default_context)),
+        unfiltered_lora: entry.unfiltered_lora.as_deref().map(|name|resolve_adapter(name,by_name)).transpose()?,
+        min_engine_build: entry.min_engine_build, drafters: entry.drafters.clone(),
+    })
+}
 pub fn installed_model_dir(models_dir: &Path, spec: &CatalogModelSpec) -> PathBuf { let primary = models_dir.join(&spec.id); let fallback = models_dir.join(&spec.manifest_name);
     if !primary.is_dir() && fallback.is_dir() { fallback } else { primary } }
 fn verify_all_files(dir: &Path, files: &[ModelFileSpec]) -> Result<(), ModelError> { for file in files { if !verify_file_sha256(&dir.join(&file.path), &file.sha256, file.size)? {
@@ -321,6 +339,13 @@ fn verify_all_files(dir: &Path, files: &[ModelFileSpec]) -> Result<(), ModelErro
 /// Verifies every required file (rejecting empty lists, unsafe paths, symlinks, size mismatches,
 /// and SHA-256 mismatches) and mints an authoritative `VerifiedInstallReceipt`.
 pub fn verify_and_mint_install_receipt(target_id: &str, target_dir: &Path, files: &[ModelFileSpec]) -> Result<VerifiedInstallReceipt, ModelError> {
+    verify_and_mint_install_receipt_with_progress(target_id, target_dir, files, |_, _| true)
+}
+
+/// Reports the current file and the cumulative bytes checked. Returning false cancels without a receipt.
+pub fn verify_and_mint_install_receipt_with_progress(
+    target_id: &str, target_dir: &Path, files: &[ModelFileSpec], mut progress: impl FnMut(&str, u64) -> bool,
+) -> Result<VerifiedInstallReceipt, ModelError> {
     if !is_safe_model_id(target_id) { return Err(ModelError::UnsafePath(target_id.into())); }
     if files.is_empty() { return Err(ModelError::Manifest(format!("no required files for '{target_id}'"))); }
     let (mut verified_files, mut total_bytes) = (Vec::with_capacity(files.len()), 0u64);
@@ -329,7 +354,9 @@ pub fn verify_and_mint_install_receipt(target_id: &str, target_dir: &Path, files
         let full = target_dir.join(&file.path);
         let sym = fs::symlink_metadata(&full).map_err(|_| ModelError::ModifiedModel(file.path.clone()))?;
         if !sym.file_type().is_file() { return Err(ModelError::UnsafePath(file.path.clone())); }
-        if !verify_file_sha256(&full, &file.sha256, file.size)? { return Err(ModelError::ModifiedModel(file.path.clone())); }
+        if !verify_file_sha256_with_progress(&full, &file.sha256, file.size, |n| progress(&file.path, total_bytes.saturating_add(n)))? {
+            return Err(ModelError::ModifiedModel(file.path.clone()));
+        }
         let actual_size = sym.len();
         total_bytes = total_bytes.checked_add(actual_size).ok_or_else(|| ModelError::Manifest("verified byte count overflow".into()))?;
         verified_files.push(VerifiedFileRecord { path: file.path.clone(), size_bytes: actual_size, sha256: file.sha256.trim().to_ascii_lowercase() });
@@ -492,6 +519,7 @@ fn load_or_init_checkpoint(part_path: &Path, ckpt_path: &Path, file: &ModelFileS
                 return Err(dl_err(format!("mismatched Content-Range for {req_start}-{seg_end}/{total}"))); } let mut out = OpenOptions::new().write(true).open(&part_p)?;
             out.seek(SeekFrom::Start(req_start))?; let (mut written, expected_rem) = (0u64, seg_end - req_start + 1);
             while let Some(chunk) = resp.chunk().await.map_err(|e| dl_err(e.to_string()))? {
+                record_model_bytes(chunk.len());
                 if cf.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) { out.flush()?; return Err(ModelError::Cancelled); }
                 if written.saturating_add(chunk.len() as u64) > expected_rem { return Err(dl_err("segment overflow".into())); } out.write_all(&chunk)?; let n = chunk.len() as u64;
                 written += n; sa.fetch_add(n, Ordering::Relaxed); ga.fetch_add(n, Ordering::Relaxed); } out.flush()?;
@@ -507,7 +535,7 @@ fn load_or_init_checkpoint(part_path: &Path, ckpt_path: &Path, file: &ModelFileS
     let mut first_err = None; for h in std::mem::take(&mut handles_guard.0) { match h.await { Ok(Ok(())) => {} Ok(Err(e)) => { first_err.get_or_insert(e); }
             Err(e) => { first_err.get_or_insert(ModelError::Download { path: file.path.clone(), detail: e.to_string() }); } } } save_ckpt(&ckpt, &seg_progress);
     if let Some(err) = first_err { return Err(err); } emit(progress_cb, total_counter.load(Ordering::Relaxed));
-    OpenOptions::new().read(true).write(true).open(part_path)?.sync_all()?; let (actual, expected) = (sha256_file_hex_inner(part_path)?, file.sha256.trim().to_ascii_lowercase());
+    OpenOptions::new().read(true).write(true).open(part_path)?.sync_all()?; let (actual, expected) = (fingerprint_model_file(File::open(part_path)?, |_| true)?.0, file.sha256.trim().to_ascii_lowercase());
     if expected.len() != 64 || actual != expected { let _ = fs::remove_file(part_path); let _ = fs::remove_file(ckpt_path);
         return Err(ModelError::ChecksumMismatch { path: file.path.clone(), expected, actual }); } Ok(file.size) }
 #[allow(clippy::too_many_arguments)] async fn stream_verified_file<F: FnMut(ModelDownloadProgress)>(client: &reqwest::Client, url: &str, part_path: &Path, file: &ModelFileSpec,
@@ -522,6 +550,7 @@ fn load_or_init_checkpoint(part_path: &Path, ckpt_path: &Path, file: &ModelFileS
         let mut out = if downloaded > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT { fs::OpenOptions::new().append(true).open(part_path)? } else {
             hasher = Sha256::new(); downloaded = 0; File::create(part_path)? };
         while let Some(chunk) = resp.chunk().await.map_err(|e| ModelError::Download { path: file.path.clone(), detail: e.to_string() })? {
+            record_model_bytes(chunk.len());
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { out.flush()?; return Err(ModelError::Cancelled); } out.write_all(&chunk)?; hasher.update(&chunk);
             downloaded = downloaded.saturating_add(chunk.len() as u64); progress_cb(progress(downloaded)); } out.flush()?; out.sync_all()?; }
     let digest_hex = hex::encode(hasher.finalize()); let expected = file.sha256.trim().to_ascii_lowercase(); if expected.len() != 64 || digest_hex != expected {
@@ -583,11 +612,29 @@ fn find_reuse_candidates(file: &ModelFileSpec, roots: &[PathBuf], dest: &Path) -
                     if name == Some(OsStr::new(&blob_name)) || name == Some(OsStr::new(&hash_name)) || name == own_name { found.insert(0, path); } else { found.push(path); } } } }
     } found }
 fn part_file_path(dest: &Path) -> PathBuf { let mut name = dest.as_os_str().to_os_string(); name.push(".part"); PathBuf::from(name) }
-fn sha256_file_hex_inner(path: &Path) -> io::Result<String> { let mut file = File::open(path)?; let mut hasher = Sha256::new(); let mut buf = [0u8; 64 * 1024]; loop {
-        let n = file.read(&mut buf)?; if n == 0 { break; } hasher.update(&buf[..n]); } Ok(hex::encode(hasher.finalize())) }
-fn verify_file_sha256(path: &Path, expected_hex: &str, expected_size: u64) -> io::Result<bool> { let meta = fs::metadata(path)?;
+/// Hash an already opened model. The owner chooses and validates the source file.
+pub fn fingerprint_model_file(mut file: File, mut progress: impl FnMut(u64) -> bool) -> Result<(String,u64), ModelError> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        if !progress(bytes) { return Err(ModelError::Cancelled); }
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+        bytes += n as u64;
+    }
+    Ok((hex::encode(hasher.finish().as_ref()), bytes))
+}
+fn verify_file_sha256(path: &Path, expected_hex: &str, expected_size: u64) -> Result<bool, ModelError> {
+    verify_file_sha256_with_progress(path, expected_hex, expected_size, |_| true)
+}
+fn verify_file_sha256_with_progress(path: &Path, expected_hex: &str, expected_size: u64, progress: impl FnMut(u64) -> bool) -> Result<bool, ModelError> {
+    let meta = fs::metadata(path)?;
     let expected = expected_hex.trim().to_ascii_lowercase(); if !meta.is_file() || (expected_size > 0 && meta.len() != expected_size) || expected.len() != 64 { return Ok(false); }
-    Ok(sha256_file_hex_inner(path)? == expected) }
+    let (hash,size) = fingerprint_model_file(File::open(path)?, progress)?;
+    Ok(hash == expected && size == meta.len())
+}
 pub fn delete_model_files(models_dir: &Path, model_id: &str) -> Result<bool, ModelError> { if !is_safe_model_id(model_id) { return Err(ModelError::UnsafePath(model_id.into())); }
     let dir = models_dir.join(model_id); if !dir.exists() { return Ok(false); } fs::remove_dir_all(&dir)?; Ok(true) }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]

@@ -108,6 +108,7 @@ pub trait ContextBackend: Send + Sync {
     fn offline_session_enforced(&self) -> bool { false }
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
+    fn on_agent_home_proposal(&self) {}
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
     fn private_terms(&self) -> Vec<String> { Vec::new() }
     fn route_via_tor(&self) -> bool { false }
@@ -266,7 +267,8 @@ async fn write_inbox_only_draft(
         .map(|r| serde_json::to_value(r).unwrap_or(json!({})))
 }
 
-fn context_mcp_tools(include_local_only: bool) -> Vec<Value> {
+/// Tool descriptions before per-client filtering. Does not start the API or grant access.
+pub fn context_mcp_tools(include_local_only: bool) -> Vec<Value> {
     let mut tools = vec![
         mcp_tool_def(
             "cloak_get_profile",
@@ -746,11 +748,13 @@ async fn dispatch_mcp_tool_call(
                 principal_id: Some(app_id), caller_label: app_name.to_string(), harness_id: None, is_remote,
                 security_profile: rt.map(|(sp, _, _)| sp), offline_session_enforced: offline,
             };
-            spawn_mcp_blocking("agent_home_mcp_join", move || {
+            let response=spawn_mcp_blocking("agent_home_mcp_join", move || {
                 cloak_core::dispatch_agent_home_mcp_tool(&data_dir, &tool_name, &args_owned, &ctx)
                     .map_err(|e| (e.http_status(), e.code(), e.to_string()))
             })
-            .await
+            .await;
+            if response.is_ok() && n == "cloak_pack_rehearse_handoff" { backend.on_agent_home_proposal(); }
+            response
         }
         n if n.starts_with("cloak_pearl_") => {
             let scope = if n == "cloak_pearl_propose_run" {

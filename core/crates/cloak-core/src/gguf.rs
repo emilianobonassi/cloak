@@ -81,7 +81,11 @@ pub fn parse_gguf_header_path(path: &Path) -> Result<GgufMetadata, GgufError> {
     parse_gguf_header_reader(BufReader::with_capacity(64 * 1024, File::open(path)?))
 }
 
-pub fn parse_gguf_header_reader<R: Read + Seek>(mut r: R) -> Result<GgufMetadata, GgufError> {
+pub fn parse_gguf_header_reader<R: Read + Seek>(r: R) -> Result<GgufMetadata, GgufError> {
+    read_header(r, false).map(|(meta,_)|meta)
+}
+/// A browser preview can stop at the vocabulary. Only a complete parse evaluates capabilities.
+pub(crate) fn read_header<R: Read + Seek>(mut r: R, preview: bool) -> Result<(GgufMetadata,bool), GgufError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != b"GGUF" { return Err(GgufError::InvalidMagic); }
@@ -94,11 +98,14 @@ pub fn parse_gguf_header_reader<R: Read + Seek>(mut r: R) -> Result<GgufMetadata
     for _ in 0..kv_count {
         let key = read_bounded_string(&mut r, 512)?;
         let vtype = read_u32(&mut r)?;
+        if preview && key == "tokenizer.ggml.tokens" && vtype == 9 && meta.architecture.is_some() {
+            return Ok((meta,true));
+        }
         if is_interesting_key(&key) { apply_scalar_kv(&mut meta, &key, vtype, &mut r, &mut skip_budget)?; }
         else { skip_value_budgeted(&mut r, vtype, 0, &mut skip_budget)?; }
     }
     meta.finalize_capabilities();
-    Ok(meta)
+    Ok((meta,false))
 }
 
 fn is_interesting_key(k: &str) -> bool {

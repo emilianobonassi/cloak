@@ -186,8 +186,24 @@ fn bind_owner_only_unix_listener(path: &std::path::Path) -> std::io::Result<std:
     Ok(listener)
 }
 
+// Host launches select a fresh loopback port. Older helpers reject the new
+// switch before binding, so a mixed installation cannot silently go direct.
+fn host_args() -> (cloak_sender::Network, impl Iterator<Item = String>) {
+    let mut args = std::env::args().skip(1).peekable();
+    let mut network = cloak_sender::Network::direct();
+    if args.peek().is_some_and(|a| a == "--tor-port") {
+        args.next();
+        let Some(port) = args.next().and_then(|a| a.parse::<u16>().ok()).filter(|p| *p != 0) else {
+            eprintln!("cloak-sender: expected a Tor port");
+            std::process::exit(2);
+        };
+        network.tor = Some(([127, 0, 0, 1], port).into());
+    }
+    (network, args)
+}
+
 #[cfg(unix)]
-fn run_unix_host_listener(path: PathBuf) -> ExitCode {
+fn run_unix_host_listener(path: PathBuf, network: cloak_sender::Network) -> ExitCode {
     let auth_digest = match load_required_auth_token_digest() {
         Ok(d) => d,
         Err(msg) => {
@@ -203,7 +219,7 @@ fn run_unix_host_listener(path: PathBuf) -> ExitCode {
         }
     };
     spawn_stdin_watchdog(Some(path));
-    run_loop(cloak_sender::Network::direct(), "ready", Some(auth_digest), || {
+    run_loop(network, "ready", Some(auth_digest), || {
         let (stream, _) = listener.accept()?;
         if !verify_unix_peer_same_uid(&stream) {
             eprintln!("cloak-sender: refused unix connection from mismatched peer UID");
@@ -215,8 +231,9 @@ fn run_unix_host_listener(path: PathBuf) -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    match parse_unix_args(std::env::args().skip(1), true) {
-        Ok(UnixListenArgs::Unix(path)) => run_unix_host_listener(path),
+    let (network, args) = host_args();
+    match parse_unix_args(args, true) {
+        Ok(UnixListenArgs::Unix(path)) => run_unix_host_listener(path, network),
         Ok(UnixListenArgs::Vsock) => {
             use vsock::{VsockAddr, VsockListener, VMADDR_CID_ANY, VMADDR_CID_HOST};
             let listener = match VsockListener::bind(&VsockAddr::new(VMADDR_CID_ANY, cloak_sender::PORT)) {
@@ -234,8 +251,9 @@ fn main() -> ExitCode {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn main() -> ExitCode {
-    match parse_unix_args(std::env::args().skip(1), false) {
-        Ok(UnixListenArgs::Unix(path)) => run_unix_host_listener(path),
+    let (network, args) = host_args();
+    match parse_unix_args(args, false) {
+        Ok(UnixListenArgs::Unix(path)) => run_unix_host_listener(path, network),
         _ => { eprintln!("usage: cloak-sender --unix <socket-path>"); ExitCode::from(2) }
     }
 }
@@ -250,7 +268,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut args = std::env::args().skip(1);
+    let (network, mut args) = host_args();
     let mut port = 0u16;
     while let Some(arg) = args.next() {
         if arg != "--tcp" {
@@ -280,7 +298,7 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("cloak-sender: could not read local address: {e}"); return ExitCode::FAILURE; }
     };
     spawn_stdin_watchdog(None);
-    run_loop(cloak_sender::Network::direct(), &format!("ready 127.0.0.1:{bound}"), Some(auth_digest), || {
+    run_loop(network, &format!("ready 127.0.0.1:{bound}"), Some(auth_digest), || {
         let (s, peer) = listener.accept()?;
         Ok(peer.ip().is_loopback().then_some(s))
     })

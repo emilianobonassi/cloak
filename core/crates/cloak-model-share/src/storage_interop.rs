@@ -807,7 +807,7 @@ fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
                     continue;
                 }
                 stack.push((path, depth + 1));
-            } else if ft.is_file() {
+            } else if ft.is_file() && name_str != ".envrc" && !cloak_core::private_inbox::is_refused_secret_file(&path) {
                 out.push(path);
             }
         }
