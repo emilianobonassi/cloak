@@ -9,7 +9,7 @@
     "tlaConfigCount": 233,
     "z3PolicyCheckCount": 6,
     "z3UnsupportedCount": 0,
-    "lean4TheoremCount": 13,
+    "lean4TheoremCount": 21,
     "lean4Toolchain": "leanprover/lean4:v4.36.0",
     "lean4AllowedAxioms": [
       "propext",
@@ -334,10 +334,24 @@
       "codeMapped": [
         "0xbow-io/privacy-pools-v2-monorepo@61fac03:packages/contracts/src/contracts/PoolVault.sol",
         "wallet/engine/src/privacy_pools_live.rs",
-        "wallet/engine/tests/ppv2_recovery_demo_e2e.rs"
+        "wallet/engine/tests/ppv2_recovery_demo_e2e.rs",
+        "wallet/engine/tests/ppv2_milestone1_process_crash.rs"
       ],
       "bounds": "Unbounded over arbitrary histories in a hand-written abstract transition model assuming canonical version-invariant NF(n) and shared spentNullifiers; 0 sorryAx, axioms subset {propext}",
       "notClaimed": "Does not prove deployed PoolVault Solidity contracts preserve upgrade invariants, extract Lean from Solidity bytecode, verify ERC-7201 storage slots, or prove Poseidon preimage/collision security"
+    },
+    {
+      "id": "CLOAK-PP-LEAN-03",
+      "model": "formal/lean/CloakPPv2/BinaryCarryGadget.lean",
+      "layer": "lean4_machine_checked_implementation_boundary",
+      "property": "fullAdder_nat_eq, rippleCarry_sound, rippleCarry_complete, binary_carry_1x2_complete, binary_carry_1x2_sound, decode_encode_carry_roundtrip, carry_tamper_rejected, overflow_128_rejected",
+      "codeMapped": [
+        "wallet/lean-interop/src/ppv2_binary_gadget.rs",
+        "wallet/lean-interop/tests/ppv2_binary_gadget.rs",
+        "docs/0xbow-compatibility-study/vectors/ppv2-1x2-eth-vectors.json"
+      ],
+      "bounds": "Unbounded over arbitrary 128-bit amount bit-vectors and 129-bit carry-witness vectors for degree-2 GF(2) full-adder polynomial equations (256 scalar equations + 4 boundary carries + AW-L-01 labels); proves forward completeness AND backward soundness over every arbitrary/malformed witness; 0 sorryAx, axioms subset {propext, Quot.sound}",
+      "notClaimed": "Does not implement or prove Poseidon, LeanIMT Merkle membership, keystore authorization, context binding, or ZK-WHIR hiding; packed-witness WHIR opening remains NonZkPrototypeGf192 at EvidenceLevel::PcsOpeningVerified"
     }
   ]
 }

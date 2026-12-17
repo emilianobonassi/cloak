@@ -742,7 +742,11 @@ def check_lean_theorems(require_lean: bool, failures: list[str]) -> None:
         "CloakPPv2.ValueConservation.three_bound_lt_bn254", "CloakPPv2.ValueConservation.integer_value_conservation",
         "CloakPPv2.ValueConservation.output_label_inheritance", "CloakPPv2.ValueConservation.zero_value_output_cannot_forge_label",
         "CloakPPv2.ValueConservation.per_label_out_le_in", "CloakPPv2.ValueConservation.binary_field_xor_breaks_integer_addition",
-        "CloakPPv2.ValueConservation.arithmetic_relation_correspondence", "CloakPPv2.SpentNullifierMonotonicity.step_spent_monotone",
+        "CloakPPv2.ValueConservation.arithmetic_relation_correspondence", "CloakPPv2.BinaryCarryGadget.fullAdder_nat_eq",
+        "CloakPPv2.BinaryCarryGadget.rippleCarry_sound", "CloakPPv2.BinaryCarryGadget.rippleCarry_complete",
+        "CloakPPv2.BinaryCarryGadget.binary_carry_1x2_complete", "CloakPPv2.BinaryCarryGadget.binary_carry_1x2_sound",
+        "CloakPPv2.BinaryCarryGadget.decode_encode_carry_roundtrip", "CloakPPv2.BinaryCarryGadget.carry_tamper_rejected",
+        "CloakPPv2.BinaryCarryGadget.overflow_128_rejected", "CloakPPv2.SpentNullifierMonotonicity.step_spent_monotone",
         "CloakPPv2.SpentNullifierMonotonicity.spent_set_monotone", "CloakPPv2.SpentNullifierMonotonicity.cannot_accept_spent_note",
         "CloakPPv2.SpentNullifierMonotonicity.verifier_upgrade_cannot_revive_spent_note", "CloakPPv2.SpentNullifierMonotonicity.spend_then_upgrade_rejects_replay",
         "CloakPPv2.SpentNullifierMonotonicity.domain_changing_nullifier_allows_double_spend",
@@ -754,7 +758,7 @@ def check_lean_theorems(require_lean: bool, failures: list[str]) -> None:
         elif "depends on axioms:" in line:
             used = {tok.strip() for tok in line.split("[", 1)[1].rsplit("]", 1)[0].split(",") if tok.strip()}
             if used - allowed: failures.append(f"Lean 4 theorem {name} uses disallowed axioms {sorted(used - allowed)}")
-    print(f"  CloakPPv2 (13 theorems, 0 sorry, axioms <= {{propext, Quot.sound}}) {dt:.3f}s")
+    print(f"  CloakPPv2 ({len(theorems)} theorems, 0 sorry, axioms <= {{propext, Quot.sound}}) {dt:.3f}s")
 
 
 def main() -> int:

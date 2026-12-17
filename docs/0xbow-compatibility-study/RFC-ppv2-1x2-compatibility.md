@@ -39,10 +39,11 @@ Before investing in a full alternative proof backend, we propose one concrete sh
 > **Milestone 1:** One real local-devnet `1x2` native ETH transaction using the agreed PPv2 circuit artifacts and deployed contracts, with a deliberately dropped relay response, an actual OS wallet-process termination/restart, unresolved-input reservation until chain-evidence reconciliation, independent recovery of the recipient's output from that same transaction's on-chain `noteData`, and a runtime-emitted trace consumed by the lifecycle checker.
 
 Today, Cloak splits these pieces across:
-- `wallet/engine/tests/ppv2_recovery_demo_e2e.rs` (local relay/chain emulator, in-process backend recreation from `0o600` `CSW2` disk state, unified 1×2 ETH lost-response recovery + recipient `noteData` restore + runtime Everystate trace match, no Groth16 proving), and
+- `wallet/engine/tests/ppv2_milestone1_process_crash.rs` (local relay/chain emulator, **real OS `SIGKILL` (signal 9)** child crash mid-flight while relay response hangs, brand-new cold OS child restart reading ONLY `0o600` `CSW2` disk state, duplicate-spend blocking, emulator `spentNullifiers` reconciliation with zero extra relay attempts, independent recipient `noteData` restore from that exact payment, and live `everystate conform` trace check; no Groth16 proving yet),
+- `wallet/engine/tests/ppv2_recovery_demo_e2e.rs` (fast in-process local relay/chain emulator twin of the same unified 1×2 ETH flow), and
 - `wallet/engine/tests/privacy_pools_v2_e2e_fork.rs` (real Anvil Base fork execution against deployed `PoolVault` contracts with real Groth16 proving on `main`).
 
-Combining both into one shared, reproducible Milestone 1 harness gives both teams an artifact connecting application rules, circuit proving, contract execution, encrypted storage, transport failure, OS process crash, and recipient recovery.
+Combining the real Groth16 + deployed-contract fork harness with the OS `SIGKILL` crash harness into one shared Milestone 1 run gives both teams a single artifact connecting application rules, circuit proving, contract execution, encrypted storage, transport failure, OS process crash, and recipient recovery.
 
 ---
 
@@ -122,7 +123,7 @@ State continuity does **not** prove anonymity-set continuity. This RFC explicitl
 | Stage | Appropriate External Review Scope |
 | --- | --- |
 | **1. Pre-prototype (Now)** | Baseline alignment, RFC scope, privacy-boundary matrix (`PRIVACY-BOUNDARY.md`), and scoped Lean 4 model statements (`PROOFS-correspondence.md`). |
-| **2. Working synthetic prototype** | Implemented binary-field integer-addition/carry gadget (both completeness and soundness over arbitrary/malformed witnesses), replacement constraint completeness, transcript binding, and orthogonal `VerificationEvidence` checks. |
+| **2. Working synthetic prototype (In Progress)** | Implemented binary-field integer-addition/carry gadget (`BinaryCarryGadget.lean` + `ppv2_binary_gadget.rs`: both forward completeness and backward soundness over arbitrary/malformed witnesses), orthogonal `VerificationEvidence` checks, and remaining `Transact(1,2)` sub-gadgets (Poseidon, LeanIMT Merkle path, keystore auth, transcript binding). |
 | **3. Pre-upgrade selection** | Complete `PoolVault` entry-point inventory (including `ragequit` and legacy verifier removal), historical-state assumptions, ERC-7201 storage continuity, and rollback behavior. |
 | **4. Pre-real-value deployment** | Full independent cryptographic, smart-contract, wallet-custody, recovery, and operational security audits (plus audited upstream hiding ZK-WHIR over `GF(2^128)`). |
 

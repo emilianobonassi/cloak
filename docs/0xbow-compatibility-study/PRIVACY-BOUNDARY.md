@@ -32,15 +32,16 @@ For future private rails, **address truncation alone is insufficient**: publishi
 
 ---
 
-## 3. Follow-On `TaskGrant` → Shielded Authority Policy (`ShieldedAuthorityScope`)
+## 3. Follow-On `TaskGrant` → Shielded Authority Ledger (`ShieldedAuthorityScope` & `ShieldedGrantLedger`)
 
-In `core/crates/cloak-core/src/task_grant.rs`, `ShieldedAuthorityScope` models bounded policy rules connecting an AI `TaskGrant` to a private payment request:
+In `core/crates/cloak-core/src/task_grant.rs`, Cloak combines the stateless policy evaluator (`ShieldedAuthorityScope::evaluate_spend`) with the persistent, file-locked **`ShieldedGrantLedger`** (modeled in `formal/models/ShieldedGrantLedger.tla`, 5 configs):
 
 - Rejects `requests_note_secret_or_witness = true` (`note_secret_egress_forbidden`).
 - Rejects `ReceiptVisibilityPolicy::PublicStreamAllowed` on private rails (`private_receipt_public_stream_forbidden`).
 - Checks caller-supplied `revoked_at`, `expires_at`, `asset_symbol`, `allowed_merchants`, `max_single_spend_atomic`, `remaining_budget_atomic`, and `host_owner_approved`.
+- Enforces atomic cross-process reservation locking (`ShieldedGrantLedger::with_locked` + `propose_or_reserve`), host-derived privacy guardrail checks (`GuardrailInput`), exact `expected_plan_sha256` binding on host approval (`approve_pending`), explicit `settle_reservation` / `release_reservation`, stale-hold crash recovery into `OutcomeUnknown` (`recover_stale_reserved`), and strict corrupt-ledger quarantine (`is_corrupt`).
 
-> **Explicit Implementation Boundary:** `ShieldedAuthorityScope::evaluate_spend` is currently a **stateless policy evaluator**. Atomic budget reservation/decrement and cryptographic authentication of host-owner approval against a canonical `planSha256` belong in the planned payment-execution ledger integration rather than in `evaluate_spend` itself.
+> **Explicit Implementation Boundary:** `ShieldedGrantLedger` enforces local atomic reservation, host-approval `plan_sha256` binding, and crash preservation inside `cloak-core`. Cryptographic hardware-signed attestation of the host approval onto on-chain `PoolVault` calldata remains outside `cloak-core`'s ledger scope.
 
 ---
 

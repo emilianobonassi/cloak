@@ -1,4 +1,5 @@
 import CloakPPv2.ValueConservation
+import CloakPPv2.BinaryCarryGadget
 import CloakPPv2.SpentNullifierMonotonicity
 
 /-
@@ -13,6 +14,15 @@ import CloakPPv2.SpentNullifierMonotonicity
 #print axioms CloakPPv2.ValueConservation.per_label_out_le_in
 #print axioms CloakPPv2.ValueConservation.binary_field_xor_breaks_integer_addition
 #print axioms CloakPPv2.ValueConservation.arithmetic_relation_correspondence
+
+#print axioms CloakPPv2.BinaryCarryGadget.fullAdder_nat_eq
+#print axioms CloakPPv2.BinaryCarryGadget.rippleCarry_sound
+#print axioms CloakPPv2.BinaryCarryGadget.rippleCarry_complete
+#print axioms CloakPPv2.BinaryCarryGadget.binary_carry_1x2_complete
+#print axioms CloakPPv2.BinaryCarryGadget.binary_carry_1x2_sound
+#print axioms CloakPPv2.BinaryCarryGadget.decode_encode_carry_roundtrip
+#print axioms CloakPPv2.BinaryCarryGadget.carry_tamper_rejected
+#print axioms CloakPPv2.BinaryCarryGadget.overflow_128_rejected
 
 #print axioms CloakPPv2.SpentNullifierMonotonicity.step_spent_monotone
 #print axioms CloakPPv2.SpentNullifierMonotonicity.spent_set_monotone
