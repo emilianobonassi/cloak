@@ -680,96 +680,6 @@ pub fn probe_private_funds_tor_socks(data_dir: &Path) -> Option<String> {
     None
 }
 
-#[derive(Clone, Debug)]
-enum TorUpstream {
-    Tcp(SocketAddr),
-    #[cfg(unix)]
-    Unix(PathBuf),
-}
-
-enum TorUpstreamStream {
-    Tcp(TcpStream),
-    #[cfg(unix)]
-    Unix(UnixStream),
-}
-
-impl TorUpstream {
-    fn connect(&self) -> std::io::Result<TorUpstreamStream> {
-        match self {
-            Self::Tcp(addr) => TcpStream::connect_timeout(addr, CONNECT_HANDSHAKE_TIMEOUT)
-                .map(TorUpstreamStream::Tcp),
-            #[cfg(unix)]
-            Self::Unix(path) => {
-                validate_managed_tor_unix_socket(path)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-                UnixStream::connect(path).map(TorUpstreamStream::Unix)
-            }
-        }
-    }
-}
-
-impl TorUpstreamStream {
-    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
-        match self {
-            Self::Tcp(s) => s.set_read_timeout(dur),
-            #[cfg(unix)]
-            Self::Unix(s) => s.set_read_timeout(dur),
-        }
-    }
-
-    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
-        match self {
-            Self::Tcp(s) => s.set_write_timeout(dur),
-            #[cfg(unix)]
-            Self::Unix(s) => s.set_write_timeout(dur),
-        }
-    }
-
-    fn try_clone(&self) -> std::io::Result<Self> {
-        match self {
-            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
-            #[cfg(unix)]
-            Self::Unix(s) => s.try_clone().map(Self::Unix),
-        }
-    }
-
-    fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
-        match self {
-            Self::Tcp(s) => s.shutdown(how),
-            #[cfg(unix)]
-            Self::Unix(s) => s.shutdown(how),
-        }
-    }
-}
-
-impl Read for TorUpstreamStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
-            Self::Unix(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for TorUpstreamStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
-            Self::Unix(s) => s.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Tcp(s) => s.flush(),
-            #[cfg(unix)]
-            Self::Unix(s) => s.flush(),
-        }
-    }
-}
-
 #[cfg(unix)]
 fn validate_managed_tor_unix_socket(path: &Path) -> Result<(), CustodyBridgeError> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -796,23 +706,8 @@ fn validate_managed_tor_unix_socket(path: &Path) -> Result<(), CustodyBridgeErro
     Ok(())
 }
 
-fn parse_loopback_socks5(raw: &str) -> Result<(String, TorUpstream), CustodyBridgeError> {
+fn parse_loopback_socks5(raw: &str) -> Result<SocketAddr, CustodyBridgeError> {
     let trimmed = raw.trim();
-    #[cfg(unix)]
-    if let Some(rest) = trimmed.strip_prefix("unix:") {
-        let sock_str = rest.strip_prefix("//").unwrap_or(rest);
-        if sock_str.is_empty()
-            || !sock_str.starts_with('/')
-            || sock_str.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return Err(CustodyBridgeError::TorRequired(
-                "Tor Unix socket proxy must be an absolute path.".into(),
-            ));
-        }
-        let path = PathBuf::from(sock_str);
-        validate_managed_tor_unix_socket(&path)?;
-        return Ok((format!("unix:{sock_str}"), TorUpstream::Unix(path)));
-    }
     let rest = trimmed
         .strip_prefix("socks5h://")
         .ok_or_else(|| CustodyBridgeError::TorRequired("Tor proxy must use socks5h://".into()))?;
@@ -832,31 +727,16 @@ fn parse_loopback_socks5(raw: &str) -> Result<(String, TorUpstream), CustodyBrid
         .ok()
         .filter(|&p| p > 0)
         .ok_or_else(|| CustodyBridgeError::TorRequired("Invalid Tor proxy port.".into()))?;
-    let (canonical_url, ip) = if host == "127.0.0.1" {
-        (
-            format!("socks5h://127.0.0.1:{port}"),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )
+    let ip = if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else if host == "::1" {
-        (
-            format!("socks5h://[::1]:{port}"),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-        )
-    } else if host.eq_ignore_ascii_case("localhost") {
-        (
-            format!("socks5h://127.0.0.1:{port}"),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
     } else {
         return Err(CustodyBridgeError::TorRequired(
             "Tor SOCKS5 proxy must be loopback-only.".into(),
         ));
     };
-    Ok((canonical_url, TorUpstream::Tcp(SocketAddr::new(ip, port))))
-}
-
-fn validate_loopback_socks5h(raw: &str) -> Result<String, CustodyBridgeError> {
-    parse_loopback_socks5(raw).map(|(url, _)| url)
+    Ok(SocketAddr::new(ip, port))
 }
 
 // ============================================================================
@@ -884,7 +764,7 @@ struct TorConnectBridge {
 
 impl TorConnectBridge {
     fn start(kind: CustodySidecarKind, upstream_socks: &str) -> Result<Self, CustodyBridgeError> {
-        let (_, upstream_target) = parse_loopback_socks5(upstream_socks)?;
+        let upstream_target = parse_loopback_socks5(upstream_socks)?;
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .map_err(|e| CustodyBridgeError::Io(format!("bind Tor CONNECT bridge: {e}")))?;
         let listen_addr = listener
@@ -913,12 +793,11 @@ impl TorConnectBridge {
                         continue;
                     }
                     let guard = ActiveConnGuard(Arc::clone(&active));
-                    let upstream_conn = upstream_target.clone();
                     let _ = std::thread::Builder::new()
                         .name("cloak-tor-bridge-conn".into())
                         .spawn(move || {
                             let _g = guard;
-                            handle_connect_client(stream, kind, &upstream_conn, &nonce);
+                            handle_connect_client(stream, kind, &upstream_target, &nonce);
                         });
                 }
             })
@@ -1015,7 +894,7 @@ fn send_http_err(stream: &mut TcpStream, code: u16) {
 fn handle_connect_client(
     mut client: TcpStream,
     kind: CustodySidecarKind,
-    upstream_target: &TorUpstream,
+    upstream_target: &SocketAddr,
     nonce: &[u8; 16],
 ) {
     let _ = client.set_read_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
@@ -1087,7 +966,8 @@ fn handle_connect_client(
         rand::rngs::OsRng.fill_bytes(&mut r);
         hex::encode(r)
     };
-    let Ok(mut upstream) = upstream_target.connect() else {
+    let Ok(mut upstream) = TcpStream::connect_timeout(upstream_target, CONNECT_HANDSHAKE_TIMEOUT)
+    else {
         send_http_err(&mut client, 502);
         return;
     };
@@ -1392,75 +1272,69 @@ fn read_bounded_line(
     max_bytes: usize,
 ) -> Result<usize, CustodyBridgeError> {
     out.clear();
-    let mut total = 0usize;
     loop {
         let buf = reader
             .fill_buf()
             .map_err(|e| CustodyBridgeError::Io(format!("sidecar stdout read: {e}")))?;
         if buf.is_empty() {
-            return Ok(total);
+            return Ok(out.len());
         }
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if total.saturating_add(take) > max_bytes {
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(buf.len(), |pos| pos + 1);
+        if out.len().saturating_add(take) > max_bytes {
+            if newline.is_some() {
                 reader.consume(take);
-                return Err(CustodyBridgeError::Protocol(format!(
-                    "sidecar line exceeded {max_bytes}-byte safety cap"
-                )));
             }
-            out.extend_from_slice(&buf[..take]);
-            reader.consume(take);
-            total = total.saturating_add(take);
-            return Ok(total);
-        }
-        let len = buf.len();
-        if total.saturating_add(len) > max_bytes {
             return Err(CustodyBridgeError::Protocol(format!(
                 "sidecar line exceeded {max_bytes}-byte safety cap"
             )));
         }
-        out.extend_from_slice(buf);
-        reader.consume(len);
-        total = total.saturating_add(len);
+        out.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(out.len());
+        }
     }
 }
 
-enum ParsedFrame {
-    Progress,
-    Response(Result<Value, CustodyBridgeError>),
+fn finish_waiter(slot: &Mutex<Option<InFlightWaiter>>, result: Result<Value, CustodyBridgeError>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(waiter) = guard.take()
+    {
+        let _ = waiter.tx.try_send(result);
+    }
 }
 
+// None denotes progress, which leaves the current request pending.
 fn parse_sidecar_frame(
     kind: CustodySidecarKind,
     raw: &[u8],
     expected_op_id: Option<&str>,
-) -> ParsedFrame {
-    let trimmed = std::str::from_utf8(raw).map(str::trim);
-    let Ok(text) = trimmed else {
-        return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-            "sidecar emitted non-UTF-8 stdout frame".into(),
-        )));
-    };
+) -> Result<Option<Value>, CustodyBridgeError> {
+    use CustodyBridgeError::{Protocol, SidecarRejected};
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| Protocol("sidecar emitted non-UTF-8 stdout frame".into()))?
+        .trim();
     if text.is_empty() {
-        return ParsedFrame::Progress;
+        return Ok(None);
     }
-    let parsed: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(e) => {
-            return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(format!(
-                "malformed sidecar JSON frame: {e}"
-            ))));
-        }
+    let Value::Object(mut obj) = serde_json::from_str(text)
+        .map_err(|e| Protocol(format!("malformed sidecar JSON frame: {e}")))?
+    else {
+        return Err(Protocol("sidecar JSON frame must be an object".into()));
     };
-    let Some(obj) = parsed.as_object() else {
-        return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-            "sidecar JSON frame must be an object".into(),
-        )));
+    let rejected = |err: &Value, code: String, fallback: &str| SidecarRejected {
+        code,
+        message: err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_owned(),
     };
 
     // Intermediate progress frame (`cloak-wallet` emits `{"progress": ...}`).
     if obj.contains_key("progress") && obj.len() == 1 {
-        return ParsedFrame::Progress;
+        return Ok(None);
     }
 
     // Standard JSON-RPC 2.0 response envelope (`{"jsonrpc":"2.0","id":...,"result"| "error":...}`).
@@ -1470,83 +1344,52 @@ fn parse_sidecar_frame(
                 .get("code")
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "rpc-error".into());
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("sidecar RPC error")
-                .to_owned();
-            return ParsedFrame::Response(Err(CustodyBridgeError::SidecarRejected {
-                code,
-                message,
-            }));
+            return Err(rejected(err, code, "sidecar RPC error"));
         }
-        if let Some(res) = obj.get("result") {
-            return ParsedFrame::Response(Ok(res.clone()));
+        if let Some(res) = obj.remove("result") {
+            return Ok(Some(res));
         }
     }
 
     // `cloak-zcash-wallet` response envelope (`schemaVersion: 1`, `opId`, `ok`, `result` | `error`).
-    if kind == CustodySidecarKind::CloakZcashWallet
-        || (obj.contains_key("schemaVersion") && obj.contains_key("opId"))
-    {
+    let zcash = kind == CustodySidecarKind::CloakZcashWallet
+        || (obj.contains_key("schemaVersion") && obj.contains_key("opId"));
+    let (default_code, default_message, missing) = if zcash {
         if obj.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
-            return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-                "Zcash sidecar schemaVersion must equal 1".into(),
-            )));
+            return Err(Protocol("Zcash sidecar schemaVersion must equal 1".into()));
         }
         if let Some(exp) = expected_op_id
             && obj.get("opId").and_then(Value::as_str) != Some(exp)
         {
-            return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-                "Zcash sidecar opId mismatch".into(),
-            )));
+            return Err(Protocol("Zcash sidecar opId mismatch".into()));
         }
         if obj.get("ok").and_then(Value::as_bool) == Some(true) {
-            let res = obj.get("result").cloned().unwrap_or(Value::Null);
-            return ParsedFrame::Response(Ok(res));
+            return Ok(Some(obj.remove("result").unwrap_or(Value::Null)));
         }
-        if let Some(err) = obj.get("error") {
-            let code = err
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("zcash-error")
-                .to_owned();
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Zcash sidecar rejected request")
-                .to_owned();
-            return ParsedFrame::Response(Err(CustodyBridgeError::SidecarRejected {
-                code,
-                message,
-            }));
+        (
+            "zcash-error",
+            "Zcash sidecar rejected request",
+            "Zcash sidecar response missing result/error",
+        )
+    } else {
+        // `cloak-wallet` native wire format (`{"ok": ...}` or `{"error": {"code":..., "message":...}}`).
+        if let Some(ok) = obj.remove("ok") {
+            return Ok(Some(ok));
         }
-        return ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-            "Zcash sidecar response missing result/error".into(),
-        )));
-    }
-
-    // `cloak-wallet` native wire format (`{"ok": ...}` or `{"error": {"code":..., "message":...}}`).
-    if let Some(ok_val) = obj.get("ok") {
-        return ParsedFrame::Response(Ok(ok_val.clone()));
-    }
-    if let Some(err_val) = obj.get("error") {
-        let code = err_val
+        (
+            "wallet-error",
+            "Wallet sidecar rejected request",
+            "Unrecognized custody sidecar response envelope",
+        )
+    };
+    if let Some(err) = obj.get("error") {
+        let code = err
             .get("code")
             .and_then(Value::as_str)
-            .unwrap_or("wallet-error")
-            .to_owned();
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Wallet sidecar rejected request")
-            .to_owned();
-        return ParsedFrame::Response(Err(CustodyBridgeError::SidecarRejected { code, message }));
+            .unwrap_or(default_code);
+        return Err(rejected(err, code.to_owned(), default_message));
     }
-
-    ParsedFrame::Response(Err(CustodyBridgeError::Protocol(
-        "Unrecognized custody sidecar response envelope".into(),
-    )))
+    Err(Protocol(missing.into()))
 }
 
 impl SupervisedSidecar {
@@ -1558,7 +1401,7 @@ impl SupervisedSidecar {
         tor_online: bool,
     ) -> Result<Arc<Self>, CustodyBridgeError> {
         let (verified_proxy, bridge, http_proxy_url) = if tor_online {
-            let canonical = validate_loopback_socks5h(&tor_proxy_url)?;
+            let canonical = format!("socks5h://{}", parse_loopback_socks5(&tor_proxy_url)?);
             let b = TorConnectBridge::start(kind, &canonical)?;
             let url = b.http_proxy_url();
             (canonical, Some(b), url)
@@ -1713,13 +1556,10 @@ impl SupervisedSidecar {
                                     format!("{} closed stdout unexpectedly", kind.binary_stem())
                                 }
                             };
-                            if let Ok(mut g) = in_flight.lock()
-                                && let Some(waiter) = g.take()
-                            {
-                                let _ = waiter
-                                    .tx
-                                    .try_send(Err(CustodyBridgeError::ExitedUnexpectedly(msg)));
-                            }
+                            finish_waiter(
+                                &in_flight,
+                                Err(CustodyBridgeError::ExitedUnexpectedly(msg)),
+                            );
                             break;
                         }
                         Ok(_) => {
@@ -1729,25 +1569,14 @@ impl SupervisedSidecar {
                                 .and_then(|g| g.as_ref().and_then(|w| w.expected_op_id.clone()));
                             let parsed = parse_sidecar_frame(kind, &line_buf, expected.as_deref());
                             wipe_bytes(&mut line_buf);
-                            match parsed {
-                                ParsedFrame::Progress => continue,
-                                ParsedFrame::Response(res) => {
-                                    if let Ok(mut g) = in_flight.lock()
-                                        && let Some(waiter) = g.take()
-                                    {
-                                        let _ = waiter.tx.try_send(res);
-                                    }
-                                }
+                            if let Some(result) = parsed.transpose() {
+                                finish_waiter(&in_flight, result);
                             }
                         }
                         Err(err) => {
                             wipe_bytes(&mut line_buf);
                             alive.store(false, Ordering::Release);
-                            if let Ok(mut g) = in_flight.lock()
-                                && let Some(waiter) = g.take()
-                            {
-                                let _ = waiter.tx.try_send(Err(err));
-                            }
+                            finish_waiter(&in_flight, Err(err));
                             if let Some(strong) = weak_sup.upgrade() {
                                 strong.teardown_hard("stdout framing violation");
                             }
@@ -1784,6 +1613,27 @@ impl SupervisedSidecar {
             }
             Ok(None) => true,
         }
+    }
+
+    fn call_request(
+        &self,
+        op: &str,
+        mut request: Value,
+        expected_op_id: Option<String>,
+        timeout: Duration,
+    ) -> Result<(Value, u64), CustodyBridgeError> {
+        let bytes = serde_json::to_vec(&request);
+        wipe_json_strings(&mut request);
+        let bytes = bytes.map_err(|e| {
+            let prefix = if expected_op_id.is_some() {
+                "zcash "
+            } else {
+                ""
+            };
+            CustodyBridgeError::Protocol(format!("serialize {prefix}{op}: {e}"))
+        })?;
+        let reply = self.call_line(bytes, expected_op_id, timeout)?;
+        Ok((reply, self.instance_id))
     }
 
     fn call_line(
@@ -1855,13 +1705,10 @@ impl SupervisedSidecar {
         if self.counted_active.swap(false, Ordering::AcqRel) {
             ACTIVE_SIDECAR_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
-        if let Ok(mut g) = self.in_flight.lock()
-            && let Some(waiter) = g.take()
-        {
-            let _ = waiter
-                .tx
-                .try_send(Err(CustodyBridgeError::TornDown(reason.to_owned())));
-        }
+        finish_waiter(
+            &self.in_flight,
+            Err(CustodyBridgeError::TornDown(reason.to_owned())),
+        );
         if let Ok(mut bridge_g) = self.connect_bridge.lock() {
             *bridge_g = None;
         }
@@ -1921,48 +1768,35 @@ impl ServiceCustodySlot {
         }
     }
 
-    fn has_running_sidecars(&self) -> bool {
-        let w = self
-            .wallet
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.is_running()))
-            .unwrap_or(false);
-        let z = self
-            .zcash
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.is_running()))
-            .unwrap_or(false);
-        w || z
+    fn holder(&self, kind: CustodySidecarKind) -> &Mutex<Option<Arc<SupervisedSidecar>>> {
+        match kind {
+            CustodySidecarKind::CloakWallet => &self.wallet,
+            CustodySidecarKind::CloakZcashWallet => &self.zcash,
+        }
     }
 
-    fn any_online_sidecar(&self) -> bool {
-        let w = self
-            .wallet
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.is_running() && s.tor_online))
-            .unwrap_or(false);
-        let z = self
-            .zcash
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.is_running() && s.tor_online))
-            .unwrap_or(false);
-        w || z
+    fn running(&self, kind: CustodySidecarKind) -> Option<Arc<SupervisedSidecar>> {
+        let guard = self.holder(kind).lock().ok()?;
+        guard.as_ref().filter(|s| s.is_running()).cloned()
+    }
+
+    fn has_running_sidecars(&self, online_only: bool) -> bool {
+        let running = |kind| {
+            self.running(kind)
+                .is_some_and(|s| !online_only || s.tor_online)
+        };
+        let wallet = running(CustodySidecarKind::CloakWallet);
+        let zcash = running(CustodySidecarKind::CloakZcashWallet);
+        wallet || zcash
     }
 
     fn teardown_hard(&self, reason: &str) {
-        if let Ok(mut g) = self.wallet.lock()
-            && let Some(sup) = g.take()
-        {
-            sup.teardown_hard(reason);
-        }
-        if let Ok(mut g) = self.zcash.lock()
-            && let Some(sup) = g.take()
-        {
-            sup.teardown_hard(reason);
+        for holder in [&self.wallet, &self.zcash] {
+            if let Ok(mut g) = holder.lock()
+                && let Some(sup) = g.take()
+            {
+                sup.teardown_hard(reason);
+            }
         }
         #[cfg(unix)]
         if let Ok(mut g) = self.tor_resolver.lock() {
@@ -2025,21 +1859,30 @@ impl ServiceCustodySlot {
             return Ok((BLACKHOLE_SOCKS5_PROXY.to_owned(), false));
         };
 
+        // Only the shared resolver bridges Unix sockets. Both it and a supplied TCP
+        // endpoint must yield a numeric loopback address before reaching the sidecar.
         #[cfg(unix)]
-        if raw.trim().starts_with("unix:") {
-            let canonical = validate_loopback_socks5h(&raw)?;
-            let sock_path = canonical.strip_prefix("unix:").unwrap_or("");
+        let raw = if let Some(rest) = raw.trim().strip_prefix("unix:") {
+            let sock_path = rest.strip_prefix("//").unwrap_or(rest);
+            if sock_path.is_empty()
+                || !sock_path.starts_with('/')
+                || sock_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(CustodyBridgeError::TorRequired(
+                    "Tor Unix socket proxy must be an absolute path.".into(),
+                ));
+            }
+            validate_managed_tor_unix_socket(Path::new(sock_path))?;
             let mut g = self.tor_resolver.lock().unwrap_or_else(|e| e.into_inner());
             let resolver = g.get_or_insert_with(|| TorSocksResolver::new(None));
             resolver.set(Some(format!("unix://{sock_path}")));
-            let proxy = resolver
+            resolver
                 .resolve_proxy_url("Private Funds Tor Unix socket unavailable")
-                .map_err(CustodyBridgeError::TorRequired)?;
-            return Ok((validate_loopback_socks5h(&proxy)?, true));
-        }
-
-        let validated = validate_loopback_socks5h(&raw)?;
-        Ok((validated, true))
+                .map_err(CustodyBridgeError::TorRequired)?
+        } else {
+            raw
+        };
+        Ok((format!("socks5h://{}", parse_loopback_socks5(&raw)?), true))
     }
 }
 
@@ -2095,9 +1938,9 @@ fn ensure_custody_watchdog(svc: &DesktopService, slot: &Arc<ServiceCustodySlot>)
                 let Some(slot_strong) = slot_weak.upgrade() else {
                     break;
                 };
-                if !slot_strong.has_running_sidecars() {
+                if !slot_strong.has_running_sidecars(false) {
                     slot_strong.watchdog_running.store(false, Ordering::Release);
-                    if slot_strong.has_running_sidecars()
+                    if slot_strong.has_running_sidecars(false)
                         && slot_strong
                             .watchdog_running
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2133,7 +1976,7 @@ fn ensure_custody_watchdog(svc: &DesktopService, slot: &Arc<ServiceCustodySlot>)
                             (Some("Service generation changed"), false)
                         } else if attached_ep != 0 && epoch != attached_ep {
                             (Some("Security policy epoch changed"), false)
-                        } else if !tor_avail && slot_strong.any_online_sidecar() {
+                        } else if !tor_avail && slot_strong.has_running_sidecars(true) {
                             (Some("Private Funds Tor circuit dropped"), true)
                         } else {
                             (None, false)
@@ -2150,7 +1993,7 @@ fn ensure_custody_watchdog(svc: &DesktopService, slot: &Arc<ServiceCustodySlot>)
                         prune_dead_custody_slots();
                         break;
                     }
-                    if slot_strong.has_running_sidecars()
+                    if slot_strong.has_running_sidecars(false)
                         && slot_strong
                             .watchdog_running
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2316,19 +2159,8 @@ impl DesktopService {
     /// Side-effect-free readiness status for a custody sidecar binary.
     pub fn custody_sidecar_status(&self, kind: CustodySidecarKind) -> CustodySidecarStatus {
         let slot = custody_slot_for_service(self);
-        let running_path = match kind {
-            CustodySidecarKind::CloakWallet => slot.wallet.lock().ok().and_then(|g| {
-                g.as_ref()
-                    .filter(|s| s.is_running())
-                    .map(|s| s.binary_path.clone())
-            }),
-            CustodySidecarKind::CloakZcashWallet => slot.zcash.lock().ok().and_then(|g| {
-                g.as_ref()
-                    .filter(|s| s.is_running())
-                    .map(|s| s.binary_path.clone())
-            }),
-        };
-        if let Some(p) = running_path {
+        if let Some(sidecar) = slot.running(kind) {
+            let p = &sidecar.binary_path;
             return CustodySidecarStatus {
                 kind,
                 staged: true,
@@ -2454,7 +2286,7 @@ impl DesktopService {
         kind: CustodySidecarKind,
         require_live_tor: bool,
     ) -> Result<Arc<SupervisedSidecar>, CustodyBridgeError> {
-        let (locked, offline, profile, tor_available, sgen, epoch) = {
+        let posture = || {
             let g = self.inner.lock().expect("service lock");
             (
                 g.meta.locked,
@@ -2465,6 +2297,7 @@ impl DesktopService {
                 g.meta.policy_epoch,
             )
         };
+        let (locked, offline, profile, tor_available, sgen, epoch) = posture();
         if locked {
             return Err(CustodyBridgeError::PostureBlocked(
                 "Private Funds is locked.".into(),
@@ -2487,10 +2320,7 @@ impl DesktopService {
             slot.resolve_tor_proxy_url(require_live_tor, tor_available)?;
         let bin_path = resolve_verified_sidecar(kind, &slot.data_dir)?;
 
-        let holder = match kind {
-            CustodySidecarKind::CloakWallet => &slot.wallet,
-            CustodySidecarKind::CloakZcashWallet => &slot.zcash,
-        };
+        let holder = slot.holder(kind);
         let mut guard = holder.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
             let same_gen = slot.attached_session_gen.load(Ordering::Acquire) == sgen
@@ -2523,17 +2353,7 @@ impl DesktopService {
         *guard = Some(Arc::clone(&spawned));
         drop(guard);
 
-        let (locked_now, offline_now, prof_now, tor_now, sgen_now, epoch_now) = {
-            let g = self.inner.lock().expect("service lock");
-            (
-                g.meta.locked,
-                g.meta.offline_session_enforced,
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.tor_available,
-                g.meta.service_generation,
-                g.meta.policy_epoch,
-            )
-        };
+        let (locked_now, offline_now, prof_now, tor_now, sgen_now, epoch_now) = posture();
         if locked_now
             || offline_now
             || prof_now == SecurityProfile::LocalOnly
@@ -2560,27 +2380,16 @@ impl DesktopService {
     fn call_wallet_op_with_id(
         &self,
         op: &str,
-        mut fields: Map<String, Value>,
+        fields: Map<String, Value>,
         require_live_tor: bool,
         timeout: Duration,
     ) -> Result<(Value, u64), CustodyBridgeError> {
-        let sidecar = match self.acquire_sidecar(CustodySidecarKind::CloakWallet, require_live_tor)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                for (_, v) in fields.iter_mut() {
-                    wipe_json_strings(v);
-                }
-                return Err(err);
-            }
-        };
-        fields.insert("op".into(), Value::String(op.to_owned()));
-        let mut req_val = Value::Object(fields);
-        let bytes_res = serde_json::to_vec(&req_val)
-            .map_err(|e| CustodyBridgeError::Protocol(format!("serialize {op}: {e}")));
-        wipe_json_strings(&mut req_val);
-        let val = sidecar.call_line(bytes_res?, None, timeout)?;
-        Ok((val, sidecar.instance_id))
+        let mut request = Value::Object(fields);
+        let sidecar = self
+            .acquire_sidecar(CustodySidecarKind::CloakWallet, require_live_tor)
+            .inspect_err(|_| wipe_json_strings(&mut request))?;
+        request["op"] = Value::String(op.to_owned());
+        sidecar.call_request(op, request, None, timeout)
     }
 
     fn call_wallet_op(
@@ -2601,14 +2410,9 @@ impl DesktopService {
         require_live_tor: bool,
         timeout: Duration,
     ) -> Result<(Value, u64), CustodyBridgeError> {
-        let sidecar =
-            match self.acquire_sidecar(CustodySidecarKind::CloakZcashWallet, require_live_tor) {
-                Ok(s) => s,
-                Err(err) => {
-                    wipe_json_strings(&mut params);
-                    return Err(err);
-                }
-            };
+        let sidecar = self
+            .acquire_sidecar(CustodySidecarKind::CloakZcashWallet, require_live_tor)
+            .inspect_err(|_| wipe_json_strings(&mut params))?;
         let slot = custody_slot_for_service(self);
         let wallet_id = slot
             .zcash_opened
@@ -2630,13 +2434,9 @@ impl DesktopService {
             "network": "testnet",
             "sessionGeneration": sgen,
             "op": op,
-            "params": params,
         });
-        let bytes_res = serde_json::to_vec(&req)
-            .map_err(|e| CustodyBridgeError::Protocol(format!("serialize zcash {op}: {e}")));
-        wipe_json_strings(&mut req);
-        let val = sidecar.call_line(bytes_res?, Some(op_id), timeout)?;
-        Ok((val, sidecar.instance_id))
+        req["params"] = params;
+        sidecar.call_request(op, req, Some(op_id), timeout)
     }
 
     fn call_zcash_op(
@@ -3410,15 +3210,11 @@ impl DesktopService {
         };
 
         let wallet_run_id = slot
-            .wallet
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|s| s.is_running()).map(|s| s.instance_id));
+            .running(CustodySidecarKind::CloakWallet)
+            .map(|s| s.instance_id);
         let zcash_run_id = slot
-            .zcash
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|s| s.is_running()).map(|s| s.instance_id));
+            .running(CustodySidecarKind::CloakZcashWallet)
+            .map(|s| s.instance_id);
         let wallet_opened = wallet_run_id.and_then(|rid| {
             slot.wallet_opened
                 .lock()
