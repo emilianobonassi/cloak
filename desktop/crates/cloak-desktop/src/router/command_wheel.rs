@@ -703,13 +703,10 @@ impl WorkspaceWindow {
                 return None;
             }
         }
-        if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty())
-            && self.service.chat_edit_draft(&new_id, 0, ex).is_err()
-        {
-            let _ = self
-                .service
-                .chat_delete_thread(&new_id, DeleteThreadPolicy::default());
-            return None;
+        if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty()) {
+            // A competing edit owns the new chat. Never delete it on a revision conflict.
+            let scope = self.service.chat_get_thread(&new_id)?.scope;
+            self.service.chat_edit_draft_scoped(&scope, 0, ex).ok()?;
         }
         Some(new_id)
     }

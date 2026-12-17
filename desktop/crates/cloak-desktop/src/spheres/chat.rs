@@ -45,9 +45,9 @@ use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, Reg
 use cloak_ui_kit::{
     AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, INPUT_MAX_NAME, LucideIcon, NoticeTone,
     PrivacyBadgeTone, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text, brand_logo,
-    break_ui_mode_for, capped_input, end_truncate, format_bytes, format_thousands,
-    format_usd_micros, human_plural, input_bar, lucide_icon, middle_truncate, notice_banner,
-    privacy_pill, zk_api_circle_mark,
+    break_ui_mode_for, capped_input, end_truncate, format_thousands, format_usd_micros,
+    human_plural, input_bar, lucide_icon, middle_truncate, notice_banner, privacy_pill,
+    zk_api_circle_mark,
 };
 use gpui_kit::base::{SelectableText, StyledExt as _};
 use gpui_kit::component::{
@@ -2142,7 +2142,10 @@ fn render_unified_composer(
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let mode = thread.map(|t| t.mode).unwrap_or(ChatMode::Ask);
-    let attachments = thread.map(|t| t.attachments.clone()).unwrap_or_default();
+    let file_target = thread.and_then(|t| saved_work.read(cx).attachment_target(t, cx));
+    let files_disabled = parent.read(cx).session.read(cx).locked
+        || parent.read(cx).is_any_break_ui_active(cx)
+        || file_target.is_none();
     let folder_inp = ui.read(cx).folder_input.clone();
     let dict_cap = &view_ctx.voice.dictation_capability;
     let owned_dict_gen = ui.read(cx).dictation_generation;
@@ -2233,26 +2236,22 @@ fn render_unified_composer(
                             let svc = service.clone();
                             let par = parent.clone();
                             let ui_a = ui.clone();
-                            let origin_tid = thread.map(|t| t.id.clone());
-                            let attach_disabled = parent.read(cx).session.read(cx).locked
-                                || parent.read(cx).is_any_break_ui_active(cx)
-                                || origin_tid.is_none();
+                            let target = file_target;
                             Button::new("chat-composer-attach-btn")
                                 .xsmall()
                                 .ghost()
                                 .label("Attach")
-                                .disabled(attach_disabled)
+                                .disabled(files_disabled)
                                 .on_click(move |_, window, cx| {
-                                    let Some(tid) = origin_tid.clone() else {
+                                    let Some((scope, rev)) = target.clone() else {
                                         return;
                                     };
                                     let Ok(snap) = svc.snapshot() else {
                                         return;
                                     };
-                                    if snap.locked {
+                                    if snap.locked || snap.service_generation != scope.service_gen {
                                         return;
                                     }
-                                    let exp_gen = snap.service_generation;
                                     let svc_p = svc.clone();
                                     let par_p = par.clone();
                                     let ui_p = ui_a.clone();
@@ -2286,15 +2285,15 @@ fn render_unified_composer(
                                                 let _ = cx.update_window(win_handle, |_, _, cx| {
                                                     let still_ok = !par_p.read(cx).is_any_break_ui_active(cx)
                                                         && svc_p.snapshot().is_ok_and(|s| {
-                                                            !s.locked && s.service_generation == exp_gen
+                                                            !s.locked && s.service_generation == scope.service_gen
                                                         });
                                                     if !still_ok {
                                                         return;
                                                     }
                                                     let res = match outcome {
                                                         Ok(Some(bytes)) => svc_p
-                                                            .workspace_attach_bytes_to_thread(
-                                                                &tid, &filename, &bytes,
+                                                            .workspace_attach_bytes_to_thread_scoped(
+                                                                &scope, rev, &filename, &bytes,
                                                             )
                                                             .map(|_| ()),
                                                         Ok(None) => Err("Selected file is no longer present.".into()),
@@ -2456,108 +2455,6 @@ fn render_unified_composer(
                             }),
                     ),
             )
-        })
-        // Attached file chips (showing unsupported-format, truncation & image limits BEFORE send!)
-        .when(!attachments.is_empty(), |el| {
-            let mut totals: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            for att in &attachments {
-                *totals.entry(att.filename.to_ascii_lowercase()).or_insert(0) += 1;
-            }
-            let mut seen: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            let mut warnings: Vec<String> = attachments
-                .iter()
-                .filter_map(|att| {
-                    att.supported
-                        .then_some(att.warning.as_ref())
-                        .flatten()
-                        .map(|w| format!("{}: {w}", middle_truncate(&att.filename, 24)))
-                })
-                .collect();
-            let agent = mode == ChatMode::Agent;
-            if agent {
-                // Count the same escaped JSON as dispatch, including the fixed-width SHA-256.
-                const LIMIT: usize = 32 * 1024;
-                let mut bytes = 2;
-                for att in attachments.iter().filter(|a| a.supported) {
-                    let name = att.filename.rsplit(['/', '\\']).next().unwrap_or_default();
-                    let text = att.text_content.as_deref().unwrap_or_default();
-                    if text.is_empty() {
-                        if att.warning.is_none() {
-                            warnings.push(format!("{} · no readable text", middle_truncate(name, 20)));
-                        }
-                    } else if att.warning.is_some() || text.len() as u64 != att.byte_len
-                        || name.to_ascii_lowercase().ends_with(".pdf") || text.starts_with("%PDF-")
-                        || text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
-                        warnings.push(format!("{} · needs complete UTF-8 text", middle_truncate(name, 20)));
-                    }
-                    if att.byte_len > LIMIT as u64 {
-                        bytes = LIMIT + 1;
-                    } else if bytes <= LIMIT {
-                        bytes += usize::from(bytes > 2) + serde_json::json!({
-                            "basename": name, "sha256": "0".repeat(64), "bytes": att.byte_len, "text": text
-                        }).to_string().len();
-                    }
-                }
-                if bytes > LIMIT {
-                    warnings.push("Over Agent’s 32 KiB limit with file details. Remove files or shorten the text.".into());
-                }
-            }
-            let chips = h_flex()
-                .w_full()
-                .gap_1()
-                .flex_wrap()
-                .children(attachments.into_iter().map(|att| {
-                    let aid = att.id.clone();
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    let key = att.filename.to_ascii_lowercase();
-                    let ord = {
-                        let c = seen.entry(key.clone()).or_insert(0);
-                        *c += 1;
-                        *c
-                    };
-                    let base = middle_truncate(&att.filename, if agent { 14 } else if att.supported { 24 } else { 20 });
-                    let name = if totals.get(&key).copied().unwrap_or(0) > 1 {
-                        format!("{base} #{ord}")
-                    } else {
-                        base
-                    };
-                    let label = if att.supported {
-                        let limit = match (att.text_content.is_none(), att.warning.as_deref()) {
-                            (true, Some(w)) if w.contains("cannot read pixels") => {
-                                " · image not sent"
-                            }
-                            (_, Some(w)) if w.contains("Truncated") => " · truncated",
-                            (_, Some(_)) => " · limited",
-                            _ => "",
-                        };
-                        format!("{name} ({}){limit} ×", format_bytes(att.byte_len))
-                    } else {
-                        format!("Unsupported: {name} ×")
-                    };
-                    let mut b = Button::new(format!("chat-att-{}", att.id))
-                        .xsmall()
-                        .label(label)
-                        .on_click(move |_, _, cx| {
-                            let _ = svc.workspace_remove_attachment(&aid);
-                            par.update(cx, |_, cx| cx.notify());
-                        });
-                    b = if att.supported { b.ghost() } else { b.danger() };
-                    b
-                }));
-            el.child(chips).when(agent, |el| {
-                el.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only copy · for this turn"))
-            }).when(!warnings.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(warnings.join(" · ")),
-                )
-            })
         })
         // Active on-device dictation bar (only restores Chat draft when Chat owns the session!)
         .when(is_any_dictating, |el| {

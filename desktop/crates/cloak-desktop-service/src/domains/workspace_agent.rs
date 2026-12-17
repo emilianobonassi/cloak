@@ -574,7 +574,14 @@ impl ConversationThread {
             saved: self.saved,
             pinned: self.pinned,
             selected_model: self.selected_model.clone(),
-            run_state_label: self.run_state.label().to_owned(),
+            run_state_label: if self.run_state == AgentRunState::Stopped
+                && self.messages.last().and_then(|m| m.completion_status)
+                    == Some(MessageCompletionStatus::Interrupted)
+            {
+                "Interrupted".to_owned()
+            } else {
+                self.run_state.label().to_owned()
+            },
             persistence_error: self.persistence_error.clone(),
             updated_at: self.updated_at.clone(),
             message_count: self.messages.len(),

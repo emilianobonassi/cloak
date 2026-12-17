@@ -21,7 +21,7 @@ use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_p
 use cloak_desktop_service::domains::workspace_agent::{
     MAX_CHAT_ATTACHMENT_BYTES, project_commit::ProjectRoot,
 };
-use cloak_desktop_service::{DesktopService, ProjectGrant};
+use cloak_desktop_service::{DesktopService, ProjectGrant, SaveAckScope};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, banner, btn, capped_input, compact_label,
     end_truncate, ensure_global_window_eviction_with, format_bytes, human_plural, metrics_rows,
@@ -943,7 +943,7 @@ impl WorkspaceWindow {
         &mut self,
         ex: &VerifiedExcerpt,
         action: CitationAction,
-        origin_thread_id: &str,
+        origin: Option<(SaveAckScope, u64)>,
         media_bytes: Option<&[u8]>,
         cx: &mut Context<Self>,
     ) -> String {
@@ -963,11 +963,11 @@ impl WorkspaceWindow {
             }
             CitationAction::Attach => {
                 let filename = ex.title.clone();
-                if origin_thread_id.is_empty() {
+                let Some((scope, rev)) = origin else {
                     return format!(
                         "Verified fresh, but could not attach {filename} (open or create a Chat thread first)."
                     );
-                }
+                };
                 let text_bytes;
                 let bytes: &[u8] = if ex.is_media {
                     let Some(b) = media_bytes else {
@@ -984,11 +984,10 @@ impl WorkspaceWindow {
                     .into_bytes();
                     &text_bytes
                 };
-                match self.service.workspace_attach_bytes_to_thread(
-                    origin_thread_id,
-                    &filename,
-                    bytes,
-                ) {
+                match self
+                    .service
+                    .workspace_attach_bytes_to_thread_scoped(&scope, rev, &filename, bytes)
+                {
                     Ok(_) => format!("Verified fresh and attached {filename} to Chat."),
                     Err(e) => format!("Verified fresh, but could not attach {filename}: {e}"),
                 }
@@ -1013,7 +1012,14 @@ impl WorkspaceWindow {
             return;
         }
         let exp_svc_gen = snap.service_generation;
-        let origin_tid = self.service.workspace_agent_snapshot().active_thread_id;
+        let origin = if action == CitationAction::Attach {
+            let tid = self.service.workspace_agent_snapshot().active_thread_id;
+            self.service
+                .chat_get_thread(&tid)
+                .map(|v| (v.scope, v.draft_rev))
+        } else {
+            None
+        };
         let root = target.folder_root().to_owned();
         let rag = library_rag_entity(&self.window_id, cx);
         if !self.grant_still_active_for_root(&root) {
@@ -1057,7 +1063,7 @@ impl WorkspaceWindow {
                         let msg = this.apply_verified_citation_action(
                             &excerpt,
                             action,
-                            &origin_tid,
+                            origin,
                             media_bytes.as_deref(),
                             cx,
                         );

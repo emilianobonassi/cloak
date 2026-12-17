@@ -2,14 +2,15 @@
 //! Both windows share the service, never the input, selection or scroll handle.
 use cloak_desktop_service::{
     AgentRunState, DeleteThreadAction, DeleteThreadError, DeleteThreadPolicy, DesktopService,
-    EditDraftError, FlushSaveResult, MessageCompletionStatus, QueueDraftError, SaveAckScope,
-    SavedThreadView, ServiceEventKind, StartTurnError, WaitingItem, WaitingItemError,
+    FlushSaveResult, MessageCompletionStatus, SaveAckScope, SavedThreadView, ServiceEventKind,
+    StartTurnError, WaitingItem, WaitingItemError,
 };
-use cloak_ui_kit::{INPUT_MAX_LONG, end_truncate};
+use cloak_ui_kit::{INPUT_MAX_LONG, end_truncate, format_bytes, middle_truncate};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        dialog::Dialog,
         h_flex,
         input::{InputEvent, Textarea, TextareaState},
         live_region::LiveRegion,
@@ -52,16 +53,76 @@ struct Submit {
     scope: SaveAckScope,
     text: String,
     queue: bool,
+    // A dirty draft gets its send revision only from its own successful write.
     rev: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Review {
+    Quit,
+    Draft(String),
+    Waiting(String),
+    Removal(String),
 }
 
 #[derive(Default)]
 struct Windows {
     editors: Vec<WeakEntity<SavedWork>>,
     quitting: bool,
-    review: Option<AnyWindowHandle>,
+    review: BTreeMap<Review, AnyWindowHandle>,
 }
 impl Global for Windows {}
+
+fn open_review(
+    key: Review,
+    w: &mut Window,
+    cx: &mut App,
+    build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+) {
+    let handle = w.window_handle();
+    if cx.global::<Windows>().quitting {
+        return;
+    }
+    if let Some(owner) = cx.global::<Windows>().review.get(&key).copied() {
+        let open = if owner == handle {
+            w.has_active_dialog(cx)
+        } else {
+            owner
+                .update(cx, |_, w, cx| {
+                    let open = w.has_active_dialog(cx);
+                    if open {
+                        w.activate_window();
+                    }
+                    open
+                })
+                .unwrap_or(false)
+        };
+        if open {
+            return;
+        }
+    }
+    cx.global_mut::<Windows>()
+        .review
+        .insert(key.clone(), handle);
+    w.open_dialog(cx, move |dialog, w, cx| {
+        let key = key.clone();
+        build(dialog, w, cx).on_close(move |_, _, cx| {
+            cx.global_mut::<Windows>().review.remove(&key);
+        })
+    });
+}
+
+fn close_review(w: &mut Window, cx: &mut App) {
+    let handle = w.window_handle();
+    let owners = &mut cx.global_mut::<Windows>().review;
+    // A Quit prompt can sit above the editor's own dialog.
+    if owners.get(&Review::Quit) == Some(&handle) {
+        owners.remove(&Review::Quit);
+    } else {
+        owners.retain(|_, owner| *owner != handle);
+    }
+    w.close_dialog(cx);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CloseIntent {
@@ -90,6 +151,8 @@ pub(crate) struct SavedWork {
     last_event: Option<u64>,
     window_key: Uuid,
     locked: bool,
+    refresh_after_ime: bool,
+    _composition: Subscription,
     _watch: Task<()>,
     _input: Subscription,
 }
@@ -98,7 +161,7 @@ impl SavedWork {
     pub(crate) fn composer(w: &mut Window, cx: &mut App) -> Entity<TextareaState> {
         cx.new(|cx| {
             TextareaState::new(w, cx)
-                .placeholder("Message · Shift+Enter for a new line")
+                .placeholder("Message")
                 .soft_wrap(true)
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
@@ -113,6 +176,15 @@ impl SavedWork {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        if !cx.has_global::<Windows>() {
+            cx.set_global(Windows::default());
+            cx.on_window_closed(|cx, id| {
+                cx.global_mut::<Windows>()
+                    .review
+                    .retain(|_, owner| owner.window_id() != id);
+            })
+            .detach();
+        }
         let editor = cx.new(|cx: &mut Context<Self>| {
             // Subscribe before reading the first snapshot. A missed event always
             // causes a fresh projection of this window's own thread.
@@ -157,17 +229,35 @@ impl SavedWork {
                                     _ => {}
                                 }
                             }
+                            let mut resume = false;
                             if lifecycle {
-                                let locked = !editor.service.snapshot().is_ok_and(|s| !s.locked);
-                                if locked && !editor.locked {
+                                let snapshot = editor.service.snapshot();
+                                let locked = !snapshot.as_ref().is_ok_and(|s| !s.locked);
+                                // A lock and unlock can share one event batch.
+                                let rotated = snapshot.is_ok_and(|s| {
+                                    editor.view.as_ref().is_some_and(|v| {
+                                        v.scope.service_gen != s.service_generation
+                                    })
+                                });
+                                resume = !locked && (editor.locked || rotated);
+                                if (locked || rotated) && !editor.locked {
                                     editor.finish_composition(w, cx);
                                     editor.capture(w, cx);
+                                    editor.view = None;
+                                    editor.debounce = None;
                                     editor.submits.clear();
                                     editor.closing = None;
-                                    editor.message = None;
-                                    if cx.global::<Windows>().review == Some(editor.window) {
-                                        cx.global_mut::<Windows>().review = None;
+                                    if editor.secondary {
+                                        super::popout::set_pending_dock(
+                                            &editor.thread_id,
+                                            false,
+                                            cx,
+                                        );
                                     }
+                                    editor.message = None;
+                                    cx.global_mut::<Windows>()
+                                        .review
+                                        .retain(|_, owner| *owner != editor.window);
                                     w.close_all_dialogs(cx);
                                 }
                                 editor.locked = locked;
@@ -177,11 +267,20 @@ impl SavedWork {
                             if refresh {
                                 editor.refresh(w, cx);
                             }
+                            if resume {
+                                editor.write_next(w, cx);
+                            }
                         })
                         .is_err()
                     {
                         break;
                     }
+                }
+            });
+            // Cancelling marked text can end composition without a Change event.
+            let composition = cx.observe_in(&input, window, |editor, input, w, cx| {
+                if editor.refresh_after_ime && !input.read(cx).is_composing() {
+                    editor.refresh(w, cx);
                 }
             });
             let input_sub = cx.subscribe_in(
@@ -214,15 +313,14 @@ impl SavedWork {
                 last_event: None,
                 window_key: Uuid::new_v4(),
                 locked,
+                refresh_after_ime: false,
+                _composition: composition,
                 _watch: watch,
                 _input: input_sub,
             };
             editor.bind(thread_id, window, cx);
             editor
         });
-        if !cx.has_global::<Windows>() {
-            cx.set_global(Windows::default());
-        }
         let windows = cx.global_mut::<Windows>();
         windows.editors.retain(|weak| weak.upgrade().is_some());
         windows.editors.push(editor.downgrade());
@@ -271,6 +369,7 @@ impl SavedWork {
     fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // An input event can be queued behind the service wakeup in the same frame.
         self.capture(w, cx);
+        self.refresh_after_ime = false;
         if self.locked {
             self.view = None;
             self.show_text(w, cx);
@@ -280,10 +379,23 @@ impl SavedWork {
         // Until the IME commits we must keep the revision of the text the user saw.
         // A new draft in another window will then trigger comparison on commit.
         if self.input.read(cx).is_composing() {
+            self.refresh_after_ime = true;
             return;
         }
         let previous = self.view.take();
-        self.view = self.service.chat_get_thread(&self.thread_id);
+        let current = self.service.chat_get_thread(&self.thread_id);
+        let prior_scope = previous
+            .as_ref()
+            .map(|v| &v.scope)
+            .or_else(|| self.edits.get(&self.thread_id).map(|edit| &edit.scope))
+            .or_else(|| self.editing.get(&self.thread_id).map(|edit| &edit.scope));
+        if let Some(old) = prior_scope
+            && current.as_ref().is_none_or(|v| !same_thread(old, &v.scope))
+        {
+            // A deleted conversation can never own a new draft or dock.
+            self.forget(&old.thread_id.clone());
+        }
+        self.view = current;
         if previous.is_none()
             && let Some(view) = &self.view
         {
@@ -303,12 +415,14 @@ impl SavedWork {
         if let Some(edit) = self.edits.get_mut(&self.thread_id)
             && self.writing.as_deref() != Some(&self.thread_id)
         {
-            match &self.view {
-                Some(v) if v.scope == edit.scope && v.draft == edit.text => {
-                    self.edits.remove(&self.thread_id);
-                }
-                Some(v) if v.scope == edit.scope && v.draft_rev == edit.expected => {}
-                _ => edit.conflict = true,
+            // The same text can have a different set of attachments. Only our
+            // own completion can acknowledge the captured edit.
+            if self
+                .view
+                .as_ref()
+                .is_none_or(|v| v.scope != edit.scope || v.draft_rev != edit.expected)
+            {
+                edit.conflict = true;
             }
         }
         // Only the foreground conversation may read a newly completed answer.
@@ -358,6 +472,18 @@ impl SavedWork {
         cx.notify();
     }
 
+    fn forget(&mut self, id: &str) {
+        self.edits.remove(id);
+        self.carets.remove(id);
+        self.editing.remove(id);
+        self.submits.remove(id);
+        if self.thread_id == id {
+            self.view = None;
+            self.closing = None;
+            self.message = None;
+        }
+    }
+
     fn show_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let text = (!self.locked)
             .then(|| self.edits.get(&self.thread_id))
@@ -376,7 +502,11 @@ impl SavedWork {
     fn capture(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &self.view else { return };
         let text = self.input.read(cx).value();
-        if text == self.displayed || self.input.read(cx).is_composing() {
+        if self.input.read(cx).is_composing() {
+            self.submits.remove(&self.thread_id);
+            return;
+        }
+        if text == self.displayed {
             return;
         }
         if text.len() > INPUT_MAX_LONG
@@ -419,6 +549,10 @@ impl SavedWork {
         if self.writing.is_some() || self.locked {
             return;
         }
+        if cx.global::<Windows>().quitting {
+            self.submits.clear();
+            self.closing = None;
+        }
         let Some(edit) = self.edits.values().find(|e| !e.conflict).cloned() else {
             while let Some((_, submit)) = self.submits.pop_first() {
                 self.dispatch(submit, w, cx);
@@ -439,42 +573,70 @@ impl SavedWork {
         self.writing = Some(id.clone());
         let service = self.service.clone();
         let task = cx.background_spawn(async move {
-            let result = match service.chat_get_thread(&edit.scope.thread_id) {
-                Some(v) if v.scope == edit.scope => {
-                    service.chat_edit_draft(&edit.scope.thread_id, edit.expected, &edit.text)
-                }
-                _ => Err(EditDraftError::NotFound),
-            };
+            let result = service.chat_edit_draft_scoped(&edit.scope, edit.expected, &edit.text);
             (edit, result)
         });
         cx.spawn_in(w, async move |weak, cx| {
             let (sent, result) = task.await;
             let _ = weak.update_in(cx, |editor, w, cx| {
+                // Input can arrive before its Change event. Preserve it before
+                // retiring the revision it was based on.
+                editor.capture(w, cx);
                 editor.writing = None;
                 if let Some(edit) = editor.edits.get_mut(&id)
                     && sent.scope == edit.scope
+                    && sent.expected == edit.expected
                 {
                     match result {
-                        Ok(view) if view.scope == sent.scope => {
-                            if edit.text == view.draft {
+                        Ok(view) if view.scope == sent.scope && view.draft == sent.text => {
+                            if edit.text == sent.text {
+                                if let Some(pending) = editor.submits.get_mut(&id)
+                                    && pending.scope == sent.scope
+                                    && pending.text == sent.text
+                                {
+                                    pending.rev = Some(view.draft_rev);
+                                }
                                 editor.edits.remove(&id);
+                                if editor.thread_id == id
+                                    && editor.input.read(cx).is_composing()
+                                    && editor.view.as_ref().is_some_and(|v| {
+                                        v.scope == sent.scope && v.draft_rev == sent.expected
+                                    })
+                                {
+                                    editor.view = Some(view);
+                                }
                             } else {
                                 edit.expected = view.draft_rev;
                             }
                         }
-                        Err(EditDraftError::DraftConflict(current))
-                            if current.current_text == edit.text =>
-                        {
-                            editor.edits.remove(&id);
-                        }
+                        _ if editor.locked => {}
                         _ => edit.conflict = true,
                     }
                 }
-                editor.refresh(w, cx);
+                if editor.thread_id == id {
+                    editor.refresh(w, cx);
+                }
                 editor.write_next(w, cx);
             });
         })
         .detach();
+    }
+
+    /// File controls and the composer must agree on the displayed draft.
+    pub(super) fn attachment_target(
+        &self,
+        thread: &cloak_desktop_service::ConversationThread,
+        cx: &App,
+    ) -> Option<(SaveAckScope, u64)> {
+        let view = self.view.as_ref()?;
+        (view.scope.thread_id == thread.id
+            && view.scope.thread_gen == thread.thread_generation
+            && !self.edits.contains_key(&thread.id)
+            && !self.submits.contains_key(&thread.id)
+            && !self.input.read(cx).is_composing()
+            && self.input.read(cx).value() == self.displayed
+            && !cx.global::<Windows>().quitting)
+            .then(|| (view.scope.clone(), view.draft_rev))
     }
 
     pub(crate) fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -482,7 +644,10 @@ impl SavedWork {
         let Some(v) = &self.view else {
             return;
         };
-        if self.displayed.trim().is_empty() || self.input.read(cx).is_composing() {
+        if cx.global::<Windows>().quitting
+            || self.displayed.trim().is_empty()
+            || self.input.read(cx).is_composing()
+        {
             return;
         }
         let dirty = self.edits.get(&self.thread_id);
@@ -505,40 +670,25 @@ impl SavedWork {
     fn dispatch(&mut self, submit: Submit, w: &mut Window, cx: &mut Context<Self>) {
         // A draft write can finish after this window has switched conversations.
         let id = &submit.scope.thread_id;
-        let Some(v) = self.service.chat_get_thread(id) else {
-            return;
-        };
-        let visible = self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.scope == submit.scope);
-        if v.scope != submit.scope
-            || self.edits.contains_key(id)
-            || submit.rev.is_some_and(|rev| rev != v.draft_rev)
-            || submit.text != v.draft
-        {
+        let visible = self.view.as_ref().is_some_and(|v| v.scope == submit.scope);
+        let Some(rev) = submit.rev.filter(|_| !self.edits.contains_key(id)) else {
             if visible {
                 self.message = Some("Draft changed. Review it before sending.".into());
                 cx.notify();
             }
             return;
-        }
+        };
         let outcome = if submit.queue {
             self.service
-                .chat_queue_draft(id, v.draft_rev)
+                .chat_queue_draft_scoped(&submit.scope, rev)
                 .map(|_| ())
-                .map_err(|e| match e {
-                    QueueDraftError::NotFound => StartTurnError::NotFound,
-                    QueueDraftError::DraftConflict(c) => StartTurnError::DraftConflict(c),
-                    QueueDraftError::EmptyDraft => StartTurnError::EmptyPrompt,
-                })
         } else {
             let request = format!(
                 "{}-{}-{}-{}-{}",
-                self.window_key, v.scope.service_gen, id, v.scope.thread_gen, v.draft_rev
+                self.window_key, submit.scope.service_gen, id, submit.scope.thread_gen, rev
             );
             self.service
-                .chat_start_turn(id, v.draft_rev, &request, &submit.text)
+                .chat_start_turn_scoped(&submit.scope, rev, &request, &submit.text)
                 .map(|_| ())
         };
         let message = match outcome {
@@ -548,7 +698,7 @@ impl SavedWork {
                     id.clone(),
                     Edit {
                         scope: submit.scope,
-                        expected: v.draft_rev,
+                        expected: rev,
                         text: submit.text,
                         conflict: true,
                     },
@@ -591,7 +741,7 @@ impl SavedWork {
     }
 
     pub(crate) fn set_draft(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.locked {
+        if !self.locked && !cx.global::<Windows>().quitting {
             self.input.update(cx, |i, cx| i.set_value(text, w, cx));
             self.capture(w, cx);
         }
@@ -601,20 +751,33 @@ impl SavedWork {
         let Some(mine) = self.edits.get(&self.thread_id).cloned() else {
             return;
         };
-        let Some(view) = self.view.as_ref() else {
+        let Some(view) = self.view.as_ref().filter(|v| v.scope == mine.scope) else {
             return;
         };
         let rev = view.draft_rev;
         let other = view.draft.clone();
         let scope = view.scope.clone();
+        let files = view
+            .thread
+            .attachments
+            .iter()
+            .map(|file| end_truncate(&file.filename, 52))
+            .collect::<Vec<_>>();
+        let same_text = mine.text == other;
+        let attachments = match (files.is_empty(), same_text) {
+            (true, _) => "No files are attached.".to_owned(),
+            (false, true) => format!("Current attachments: {}", files.join(", ")),
+            (false, false) => format!("Both choices keep these attachments: {}", files.join(", ")),
+        };
         let owner = cx.weak_entity();
-        w.open_dialog(cx, move |d, w, cx| {
+        let key = Review::Draft(scope.thread_id.clone());
+        open_review(key, w, cx, move |d, w, cx| {
             let choose = |keep_mine: bool| {
                 let owner = owner.clone();
                 let mine = mine.clone();
                 let scope = scope.clone();
                 move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
-                    w.close_dialog(cx);
+                    close_review(w, cx);
                     let _ = owner.update(cx, |this, cx| {
                         this.refresh(w, cx);
                         if this
@@ -667,41 +830,57 @@ impl SavedWork {
                         text.to_owned()
                     })
             };
-            d.title("Choose a draft")
-                .w(dialog_width(w))
-                .centered()
-                .overlay_closable(false)
-                .child(
-                    v_flex()
-                        .id("draft-versions")
-                        .max_h(dialog_height(w))
-                        .overflow_y_scroll()
-                        .gap_3()
-                        .child(version("This window", &mine.text))
-                        .child(version("Other window", &other)),
-                )
-                .footer(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("draft-cancel")
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("draft-other")
-                                .label("Use other")
-                                .on_click(choose(false)),
-                        )
-                        .child(
+            d.title(if same_text {
+                "Review draft changes"
+            } else {
+                "Choose a draft"
+            })
+            .w(dialog_width(w))
+            .centered()
+            .overlay_closable(false)
+            .child(
+                v_flex()
+                    .id("draft-versions")
+                    .max_h(dialog_height(w))
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .when(same_text, |el| {
+                        el.child(version("Both windows have the same text", &other))
+                    })
+                    .when(!same_text, |el| {
+                        el.child(version("This window", &mine.text))
+                            .child(version("Other window", &other))
+                    })
+                    .child(div().text_sm().child(attachments.clone())),
+            )
+            .footer(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("draft-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(|_, w, cx| close_review(w, cx)),
+                    )
+                    .child(
+                        Button::new("draft-other")
+                            .label(if same_text {
+                                "Use current draft"
+                            } else {
+                                "Use other"
+                            })
+                            .on_click(choose(false)),
+                    )
+                    .when(!same_text, |el| {
+                        el.child(
                             Button::new("draft-mine")
                                 .label("Keep mine")
                                 .on_click(choose(true)),
-                        ),
-                )
-                .on_ok(|_, _, _| false)
+                        )
+                    }),
+            )
+            .on_ok(|_, _, _| false)
         });
     }
 
@@ -709,7 +888,8 @@ impl SavedWork {
         let Some(view) = &self.view else { return };
         let scope = view.scope.clone();
         let editor = cx.entity();
-        w.open_dialog(cx, move |d, w, cx| {
+        let key = Review::Waiting(scope.thread_id.clone());
+        open_review(key, w, cx, move |d, w, cx| {
             let this = editor.read(cx);
             let Some(current) = this.view.as_ref().filter(|v| v.scope == scope) else {
                 return d
@@ -745,6 +925,7 @@ impl SavedWork {
                 }
                 list = list.child(
                     Textarea::new(&edit.input)
+                        .readonly(cx.global::<Windows>().quitting)
                         .accessibility_id("waiting-text")
                         .aria_label("Edit waiting question")
                         .w_full()
@@ -786,7 +967,7 @@ impl SavedWork {
                 footer = footer.child(
                     Button::new("waiting-done")
                         .label("Done")
-                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                        .on_click(|_, w, cx| close_review(w, cx)),
                 );
             }
             if let Some(msg) = &this.message {
@@ -814,7 +995,7 @@ impl SavedWork {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.showing(owner) {
+        if !self.showing(owner, cx) {
             return;
         }
         let Some(edit) = self
@@ -834,9 +1015,9 @@ impl SavedWork {
             cx.notify();
             return;
         }
-        let result =
-            self.service
-                .chat_edit_waiting_item(&owner.thread_id, &item.id, item.rev, &text);
+        let result = self
+            .service
+            .chat_edit_waiting_item_scoped(owner, &item.id, item.rev, &text);
         if result.is_ok() {
             self.editing.remove(&owner.thread_id);
         }
@@ -844,8 +1025,9 @@ impl SavedWork {
         self.refresh(w, cx);
     }
 
-    fn showing(&self, scope: &SaveAckScope) -> bool {
+    fn showing(&self, scope: &SaveAckScope, cx: &App) -> bool {
         !self.locked
+            && !cx.global::<Windows>().quitting
             && self.view.as_ref().is_some_and(|v| v.scope == *scope)
             && self
                 .service
@@ -872,18 +1054,15 @@ fn question_row(
         .label("Send now")
         .disabled(current.thread.run_state.is_active())
         .on_click(w.listener_for(editor, move |this, _, w, cx| {
-            if !this.showing(&for_send) {
+            if !this.showing(&for_send, cx) {
                 return;
             }
             let request = format!("waiting-{}-{}", send.id, send.rev);
-            let outcome = this.service.chat_send_waiting_item(
-                &for_send.thread_id,
-                &send.id,
-                send.rev,
-                &request,
-            );
+            let outcome = this
+                .service
+                .chat_send_waiting_item_scoped(&for_send, &send.id, send.rev, &request);
             if outcome.is_ok() {
-                w.close_dialog(cx);
+                close_review(w, cx);
             }
             this.message = outcome.err().map(start_error);
             this.refresh(w, cx);
@@ -893,7 +1072,7 @@ fn question_row(
         .ghost()
         .label("Edit")
         .on_click(w.listener_for(editor, move |this, _, w, cx| {
-            if !this.showing(&for_edit) {
+            if !this.showing(&for_edit, cx) {
                 return;
             }
             let input = cx.new(|cx| TextareaState::new(w, cx).soft_wrap(true).rows(4));
@@ -915,12 +1094,12 @@ fn question_row(
         .ghost()
         .label("Remove")
         .on_click(w.listener_for(editor, move |this, _, w, cx| {
-            if !this.showing(&for_remove) {
+            if !this.showing(&for_remove, cx) {
                 return;
             }
             this.message = this
                 .service
-                .chat_remove_waiting_item(&for_remove.thread_id, &remove.id, remove.rev)
+                .chat_remove_waiting_item_scoped(&for_remove, &remove.id, remove.rev)
                 .err()
                 .map(question_error);
             this.refresh(w, cx);
@@ -980,8 +1159,156 @@ fn question_error(e: WaitingItemError) -> String {
     .into()
 }
 
+// Use the same attachment list and warnings in the main window and pop-out.
+fn attachment_list(
+    view: &SavedThreadView,
+    files_disabled: bool,
+    w: &Window,
+    cx: &mut Context<SavedWork>,
+) -> impl IntoElement {
+    let attachments = &view.thread.attachments;
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for att in attachments {
+        *totals.entry(att.filename.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut warnings: Vec<String> = attachments
+        .iter()
+        .filter_map(|att| {
+            att.supported
+                .then_some(att.warning.as_ref())
+                .flatten()
+                .map(|w| format!("{}: {w}", middle_truncate(&att.filename, 24)))
+        })
+        .collect();
+    let agent = view.thread.mode == cloak_desktop_service::ChatMode::Agent;
+    if agent {
+        // Count the same escaped JSON as dispatch, including the fixed-width SHA-256.
+        const LIMIT: usize = 32 * 1024;
+        let mut bytes = 2;
+        for att in attachments.iter().filter(|a| a.supported) {
+            let name = att.filename.rsplit(['/', '\\']).next().unwrap_or_default();
+            let text = att.text_content.as_deref().unwrap_or_default();
+            if text.is_empty() {
+                if att.warning.is_none() {
+                    warnings.push(format!("{} · no readable text", middle_truncate(name, 20)));
+                }
+            } else if att.warning.is_some()
+                || text.len() as u64 != att.byte_len
+                || name.to_ascii_lowercase().ends_with(".pdf")
+                || text.starts_with("%PDF-")
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            {
+                warnings.push(format!(
+                    "{} · needs complete UTF-8 text",
+                    middle_truncate(name, 20)
+                ));
+            }
+            if att.byte_len > LIMIT as u64 {
+                bytes = LIMIT + 1;
+            } else if bytes <= LIMIT {
+                bytes += usize::from(bytes > 2) + serde_json::json!({
+                    "basename": name, "sha256": "0".repeat(64), "bytes": att.byte_len, "text": text
+                })
+                .to_string()
+                .len();
+            }
+        }
+        if bytes > LIMIT {
+            warnings.push(
+                "Over Agent’s 32 KiB limit with file details. Remove files or shorten the text."
+                    .into(),
+            );
+        }
+    }
+    let chips = h_flex()
+        .w_full()
+        .gap_1()
+        .flex_wrap()
+        .children(attachments.iter().map(|att| {
+            let aid = att.id.clone();
+            let scope = view.scope.clone();
+            let rev = view.draft_rev;
+            let key = att.filename.to_ascii_lowercase();
+            let ord = {
+                let c = seen.entry(key.clone()).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let base = middle_truncate(
+                &att.filename,
+                if agent {
+                    14
+                } else if att.supported {
+                    24
+                } else {
+                    20
+                },
+            );
+            let name = if totals.get(&key).copied().unwrap_or(0) > 1 {
+                format!("{base} #{ord}")
+            } else {
+                base
+            };
+            let label = if att.supported {
+                let limit = match (att.text_content.is_none(), att.warning.as_deref()) {
+                    (true, Some(w)) if w.contains("cannot read pixels") => " · image not sent",
+                    (_, Some(w)) if w.contains("Truncated") => " · truncated",
+                    (_, Some(_)) => " · limited",
+                    _ => "",
+                };
+                format!("{name} ({}){limit} ×", format_bytes(att.byte_len))
+            } else {
+                format!("Unsupported: {name} ×")
+            };
+            let mut b = Button::new(format!("chat-att-{}", att.id))
+                .xsmall()
+                .label(label)
+                .tooltip(format!("Remove {}", att.filename))
+                .disabled(files_disabled)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if !this.showing(&scope, cx) {
+                        return;
+                    }
+                    this.message = this
+                        .service
+                        .workspace_remove_attachment_scoped(&scope, rev, &aid)
+                        .err();
+                    this.refresh(w, cx);
+                }));
+            b = if att.supported { b.ghost() } else { b.danger() };
+            b
+        }));
+    v_flex()
+        .id("chat-attachment-list")
+        .w_full()
+        .gap_1()
+        .max_h((w.viewport_size().height * 0.2).min(px(132.)))
+        .overflow_y_scroll()
+        .child(chips)
+        .when(agent, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Read-only copy · for this turn"),
+            )
+        })
+        .when(!warnings.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(warnings.join(" · ")),
+            )
+        })
+}
+
 impl Render for SavedWork {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = h_flex()
             .id("chat-saved-work")
             .min_w_0()
@@ -1006,16 +1333,19 @@ impl Render for SavedWork {
         } else {
             ("chat-draft-input", "chat-send-btn")
         };
+        let quitting = cx.global::<Windows>().quitting;
         let conflict = self.edits.get(&self.thread_id).is_some_and(|e| e.conflict);
         let for_send = v.scope.clone();
         let text = self.displayed.clone();
         let rev = v.draft_rev;
-        let local = self.edits.contains_key(&self.thread_id);
         let for_waiting = v.scope.clone();
         let for_stop = v.scope.clone();
         let failed = save_failed(v);
         let last = v.thread.messages.last().and_then(|m| m.completion_status);
-        let status = if conflict {
+        let same_text = conflict && self.displayed.as_ref() == v.draft;
+        let status = if same_text {
+            "Draft changed"
+        } else if conflict {
             "Two drafts"
         } else if failed {
             "Save failed"
@@ -1051,7 +1381,7 @@ impl Render for SavedWork {
             bar = bar.child(
                 Button::new("draft-compare")
                     .xsmall()
-                    .label("Compare")
+                    .label(if same_text { "Review" } else { "Compare" })
                     .on_click(cx.listener(|this, _, w, cx| this.compare(w, cx))),
             );
         }
@@ -1059,7 +1389,7 @@ impl Render for SavedWork {
             let owner = v.scope.clone();
             bar = bar.child(Button::new("draft-retry").xsmall().label("Retry").on_click(
                 cx.listener(move |this, _, w, cx| {
-                    if !this.showing(&owner) {
+                    if !this.showing(&owner, cx) {
                         return;
                     }
                     if this
@@ -1081,10 +1411,10 @@ impl Render for SavedWork {
                     .label(if active_edit {
                         "Resume edit".into()
                     } else {
-                        format!("{count} waiting")
+                        format!("{} waiting", cloak_ui_kit::format_thousands(count as u64))
                     })
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        if this.showing(&for_waiting) {
+                        if this.showing(&for_waiting, cx) {
                             this.waiting(w, cx);
                         }
                     })),
@@ -1101,15 +1431,19 @@ impl Render for SavedWork {
                     .small()
                     .primary()
                     .label(if running { "Queue" } else { "Send" })
-                    .disabled(self.displayed.trim().is_empty() || self.submits.contains_key(&tid))
+                    .tooltip("Enter to submit · Shift+Enter for a new line")
+                    .disabled(
+                        quitting
+                            || self.displayed.trim().is_empty()
+                            || self.submits.contains_key(&tid),
+                    )
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        if !this.showing(&for_send) {
+                        if !this.showing(&for_send, cx) {
                             return;
                         }
                         let changed = this.input.read(cx).value() != text
                             || this.view.as_ref().is_none_or(|v| {
-                                (!local && v.draft_rev != rev)
-                                    || running != v.thread.run_state.is_active()
+                                v.draft_rev != rev || running != v.thread.run_state.is_active()
                             });
                         if changed {
                             this.message = Some(
@@ -1128,7 +1462,7 @@ impl Render for SavedWork {
                         .danger()
                         .label("Stop")
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            if this.showing(&for_stop) {
+                            if this.showing(&for_stop, cx) {
                                 this.stop(&tid, run.as_deref(), generation, w, cx)
                             }
                         })),
@@ -1138,6 +1472,10 @@ impl Render for SavedWork {
             .w_full()
             .min_w_0()
             .gap_1()
+            .when(!v.thread.attachments.is_empty(), |el| {
+                let disabled = self.attachment_target(&v.thread, cx).is_none();
+                el.child(attachment_list(v, disabled, w, cx))
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -1146,6 +1484,7 @@ impl Render for SavedWork {
                     .gap_2()
                     .child(
                         Textarea::new(&self.input)
+                            .readonly(quitting)
                             .accessibility_id(field)
                             .aria_label(if running {
                                 "Queue a question"
@@ -1192,7 +1531,7 @@ impl SavedWork {
         if cx.global::<Windows>().quitting {
             return false;
         }
-        if let Some(handle) = cx.global::<Windows>().review {
+        if let Some(&handle) = cx.global::<Windows>().review.get(&Review::Quit) {
             let open = if handle == self.window {
                 w.has_active_dialog(cx)
             } else {
@@ -1203,7 +1542,7 @@ impl SavedWork {
             if open {
                 return false;
             }
-            cx.global_mut::<Windows>().review = None;
+            cx.global_mut::<Windows>().review.remove(&Review::Quit);
         }
         if intent == CloseIntent::Close && !cfg!(target_os = "macos") && cx.windows().len() == 1 {
             request_quit(self.service.clone(), cx);
@@ -1248,7 +1587,11 @@ impl SavedWork {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked || self.temporary_only || self.thread_id != tid {
+        if self.locked
+            || self.temporary_only
+            || self.thread_id != tid
+            || cx.global::<Windows>().quitting
+        {
             return;
         }
         if saved {
@@ -1279,7 +1622,8 @@ impl SavedWork {
         let removal = cx.new(|_| (initial, false));
         let error = cx.new(|_| None::<String>);
         self.message = None;
-        w.open_dialog(cx, move |d, w, cx| {
+        let key = Review::Removal(tid.to_owned());
+        open_review(key, w, cx, move |d, w, cx| {
             let (review, files_checked) = removal.read(cx);
             let uncertain = delete && !review.unresolved_op_ids.is_empty();
             let apply = |action| {
@@ -1303,7 +1647,7 @@ impl SavedWork {
                     Button::new("chat-remove-cancel")
                         .ghost()
                         .label("Cancel")
-                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                        .on_click(|_, w, cx| close_review(w, cx)),
                 )
                 .child(
                     Button::new("chat-remove-confirm")
@@ -1421,7 +1765,10 @@ impl SavedWork {
     ) -> Result<(), &'static str> {
         let tid = &review.scope.thread_id;
         let current = self.service.chat_get_thread(tid);
-        if self.locked || current.as_ref().is_none_or(|v| !same_version(v, review)) {
+        if self.locked
+            || cx.global::<Windows>().quitting
+            || current.as_ref().is_none_or(|v| !same_version(v, review))
+        {
             return Err("This chat changed. Close this dialog and review it again.");
         }
         let unsent = live_editors(cx).iter().any(|editor| {
@@ -1431,6 +1778,7 @@ impl SavedWork {
                 editor.read(cx)
             };
             e.edits.contains_key(tid)
+                || e.submits.contains_key(tid)
                 || e.editing.get(tid).is_some_and(|edit| edit.changed(cx))
                 || (&e.thread_id == tid
                     && (e.input.read(cx).is_composing() || e.input.read(cx).value() != e.displayed))
@@ -1447,7 +1795,7 @@ impl SavedWork {
                 Ok(_) => None,
             };
             self.refresh(w, cx);
-            w.close_dialog(cx);
+            close_review(w, cx);
             return Ok(());
         }
         let policy = DeleteThreadPolicy {
@@ -1466,11 +1814,10 @@ impl SavedWork {
                     "File recovery changed. Review the latest details."
                 }
             })?;
-        self.carets.remove(tid);
-        self.editing.remove(tid);
+        self.forget(tid);
         super::popout::close_popout_for_thread(tid, cx);
         self.bind(&next.active_thread_id, w, cx);
-        w.close_dialog(cx);
+        close_review(w, cx);
         Ok(())
     }
 }
@@ -1530,18 +1877,13 @@ impl Unwritten {
     // Recheck without writing. Another thread may have started failing while
     // the user reviewed the previous list.
     fn add_pending(&mut self, service: &DesktopService) {
-        for row in service.workspace_agent_snapshot().thread_summaries {
-            if (row.saved || row.persistence_error.is_some())
-                && let Some(view) = service.chat_get_thread(&row.id)
-                && (view.has_pending_save || save_failed(&view))
-            {
-                self.conversations.insert(row.id, view);
-            }
+        for target in service.chat_pending_save_targets() {
+            self.include(service, &target.thread_id);
         }
     }
 
     fn include(&mut self, service: &DesktopService, id: &str) {
-        if self.conversations.contains_key(id) {
+        if self.conversations.contains_key(id) || self.missing.iter().any(|key| key == id) {
             return;
         }
         if let Some(view) = service.chat_get_thread(id) {
@@ -1600,20 +1942,22 @@ fn live_editors(cx: &App) -> Vec<Entity<SavedWork>> {
         .unwrap_or_default()
 }
 
-fn collect_editors(cx: &mut App) -> (bool, Unwritten) {
+fn collect_editors(cx: &mut App, drain: bool) -> (bool, Unwritten) {
     let mut waiting = false;
     let mut issues = Unwritten::default();
     for editor in live_editors(cx) {
         let handle = editor.read(cx).window;
         let _ = handle.update(cx, |_, w, cx| {
             editor.update(cx, |e, cx| {
-                e.closing = None;
-                e.submits.clear();
-                if !e.locked {
-                    e.sync(w, cx);
+                if drain {
+                    e.closing = None;
+                    e.submits.clear();
+                    if !e.locked {
+                        e.sync(w, cx);
+                    }
                 }
                 waiting |= e.writing.is_some();
-                if e.input.read(cx).is_composing() {
+                if e.input.read(cx).is_composing() || e.input.read(cx).value() != e.displayed {
                     issues.local.push((
                         e.thread_id.clone(),
                         "Unfinished text",
@@ -1621,7 +1965,7 @@ fn collect_editors(cx: &mut App) -> (bool, Unwritten) {
                     ));
                 }
                 for (id, edit) in &e.edits {
-                    if edit.conflict || e.locked {
+                    if !drain || edit.conflict || e.locked {
                         issues
                             .local
                             .push((id.clone(), "Window draft", edit.text.clone()));
@@ -1646,17 +1990,20 @@ pub fn request_quit(service: DesktopService, cx: &mut App) {
         if state.quitting {
             return;
         }
-        if let Some(handle) = state.review {
+        if let Some(&handle) = state.review.get(&Review::Quit) {
             let visible = handle
                 .update(cx, |_, w, cx| {
-                    w.activate_window();
-                    w.has_active_dialog(cx)
+                    let open = w.has_active_dialog(cx);
+                    if open {
+                        w.activate_window();
+                    }
+                    open
                 })
                 .unwrap_or(false);
             if visible {
                 return;
             }
-            cx.global_mut::<Windows>().review = None;
+            cx.global_mut::<Windows>().review.remove(&Review::Quit);
         }
         settle(service, None, cx);
     });
@@ -1666,44 +2013,33 @@ fn settle(service: DesktopService, discard: Option<Rc<Unwritten>>, cx: &mut App)
     cx.global_mut::<Windows>().quitting = true;
     cx.refresh_windows();
     cx.spawn(async move |cx| {
+        let mut attempts = BTreeMap::<String, FlushSaveResult>::new();
         loop {
-            // The editors own asynchronous draft writes. Let the UI process
-            // their completions before the service takes its save snapshot.
-            let busy = cx.update(|cx| collect_editors(cx).0);
-            if busy {
-                smol::Timer::after(Duration::from_millis(20)).await;
-                continue;
-            }
-            let results = if discard.is_some() {
-                Vec::new()
-            } else {
-                let svc = service.clone();
-                cx.background_executor()
-                    .spawn(async move { svc.chat_flush_pending_saves(&[]) })
-                    .await
-            };
+            let mut targets = Vec::new();
             let done = cx.update(|cx| {
-                let (writing, mut issues) = collect_editors(cx);
+                let (writing, mut issues) = collect_editors(cx, discard.is_none());
                 if writing {
                     return false;
                 }
-                let failed = |r: &FlushSaveResult| {
-                    !r.ok || r.acked_snapshot_seq < r.target_snapshot_seq.max(r.latest_snapshot_seq)
-                };
-                for entry in results.iter().filter(|r| failed(r)) {
-                    issues.include(&service, &entry.thread_id);
-                }
-                // Re-scan before either kind of exit. Do not write a conversation
-                // after the user has explicitly chosen to discard its changes.
-                if discard.is_some() {
-                    issues.add_pending(&service);
-                } else if issues.is_empty() {
-                    for entry in service
-                        .chat_flush_pending_saves(&[])
-                        .iter()
-                        .filter(|r| failed(r))
+                // Drain each pending revision once. An unrelated new edit must
+                // not restart a failed write or turn discard into another save.
+                for target in service.chat_pending_save_targets() {
+                    if discard.is_none()
+                        && attempts
+                            .get(&target.thread_id)
+                            .is_none_or(|r| r.target_snapshot_seq < target.target_snapshot_seq)
                     {
-                        issues.include(&service, &entry.thread_id);
+                        targets.push(target);
+                    } else {
+                        issues.include(&service, &target.thread_id);
+                    }
+                }
+                if !targets.is_empty() {
+                    return false;
+                }
+                for r in attempts.values() {
+                    if !r.ok || r.acked_snapshot_seq < r.target_snapshot_seq {
+                        issues.include(&service, &r.thread_id);
                     }
                 }
                 for (id, _, _) in issues.local.clone() {
@@ -1716,15 +2052,18 @@ fn settle(service: DesktopService, discard: Option<Rc<Unwritten>>, cx: &mut App)
                     return true;
                 }
                 cx.global_mut::<Windows>().quitting = false;
+                cx.refresh_windows();
                 let active = cx.active_window();
                 let mut windows = live_editors(cx);
-                windows.sort_by_key(|editor| Some(editor.read(cx).window) != active);
+                windows.sort_by_key(|editor| {
+                    let e = editor.read(cx);
+                    (e.secondary && e.locked, Some(e.window) != active)
+                });
                 let review = Rc::new(issues);
                 for editor in windows {
                     let handle = editor.read(cx).window;
                     if handle
                         .update(cx, |_, w, cx| {
-                            cx.global_mut::<Windows>().review = Some(handle);
                             w.activate_window();
                             quit_dialog(service.clone(), review.clone(), discard.is_some(), w, cx);
                         })
@@ -1740,6 +2079,19 @@ fn settle(service: DesktopService, discard: Option<Rc<Unwritten>>, cx: &mut App)
             });
             if done {
                 break;
+            }
+            if targets.is_empty() {
+                // Let the editors finish their asynchronous writes.
+                smol::Timer::after(Duration::from_millis(20)).await;
+            } else {
+                let svc = service.clone();
+                let results = cx
+                    .background_executor()
+                    .spawn(async move { svc.chat_flush_pending_saves(&targets) })
+                    .await;
+                for result in results {
+                    attempts.insert(result.thread_id.clone(), result);
+                }
             }
         }
     })
@@ -1764,7 +2116,7 @@ fn quit_dialog(
     let choice = cx.new(|_| Choice::Review);
     let status = cx.new(|_| String::new());
     let who = w.window_handle();
-    w.open_dialog(cx, move |dialog, w, cx| {
+    open_review(Review::Quit, w, cx, move |dialog, w, cx| {
         let locked = !service.snapshot().is_ok_and(|s| !s.locked);
         let stage = *choice.read(cx);
         let choose = |next| {
@@ -1782,8 +2134,7 @@ fn quit_dialog(
             let items = items.clone();
             let service = service.clone();
             move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
-                w.close_dialog(cx);
-                cx.global_mut::<Windows>().review = None;
+                close_review(w, cx);
                 let service = service.clone();
                 let previous = discard.then(|| items.clone());
                 cx.defer(move |cx| settle(service, previous, cx));
@@ -1830,8 +2181,7 @@ fn quit_dialog(
                     actions
                         .child(Button::new("quit-cancel").label("Cancel quit").on_click(
                             |_, w, cx| {
-                                cx.global_mut::<Windows>().review = None;
-                                w.close_dialog(cx);
+                                close_review(w, cx);
                             },
                         ))
                         .when(!locked, |row| {
@@ -1949,12 +2299,6 @@ fn quit_dialog(
             .w(dialog_width(w))
             .overlay_closable(false)
             .on_ok(|_, _, _| false)
-            .on_close(move |_, _, cx| {
-                let windows = cx.global_mut::<Windows>();
-                if windows.review == Some(who) {
-                    windows.review = None;
-                }
-            })
             .child(body)
             .footer(actions)
     });
@@ -1969,12 +2313,12 @@ async fn copy_reviewed(
 ) -> &'static str {
     // The other window can still be edited while a system file picker is open.
     let current = cx.update(|cx| {
-        if cx.global::<Windows>().review != Some(window)
+        if cx.global::<Windows>().review.get(&Review::Quit) != Some(&window)
             || !service.snapshot().is_ok_and(|s| !s.locked)
         {
             return false;
         }
-        let (writing, mut latest) = collect_editors(cx);
+        let (writing, mut latest) = collect_editors(cx, false);
         if writing {
             return false;
         }
