@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 use crate::domains::types::ServiceError;
@@ -25,7 +25,7 @@ use crate::preferences::{
     JUNIPER_REVOKED_NOTICE, JuniperAgentRun, JuniperProjectFixture, apply_juniper_run_patch,
     execute_juniper_pottery_check,
 };
-use crate::service::{DesktopService, broadcast_workspace_update};
+use crate::service::{DesktopService, ServiceInner, broadcast_workspace_update};
 
 /// Maximum characters preserved in Rust `AiProfileStore` records without truncation.
 pub const MAX_RUST_PROFILE_ENTRY_CHARS: usize = 1_200;
@@ -130,10 +130,38 @@ pub struct PreferenceProvenanceReport {
     pub warnings: Vec<String>,
 }
 
-fn ephemeral_store() -> &'static Mutex<BTreeMap<PathBuf, Vec<EphemeralChatPreference>>> {
-    static STORE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<EphemeralChatPreference>>>> =
-        OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+type ChatNotes = BTreeMap<(PathBuf, String), Vec<EphemeralChatPreference>>;
+
+// Lock the service first so a save cannot put a note back after revocation.
+fn ephemeral_store() -> MutexGuard<'static, ChatNotes> {
+    static STORE: Mutex<ChatNotes> = Mutex::new(BTreeMap::new());
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn chat_key(g: &ServiceInner) -> (PathBuf, String) {
+    (
+        g.db_path.clone(),
+        g.workspace_agent.active_thread_id.clone(),
+    )
+}
+
+fn chat_notes(g: &ServiceInner) -> Vec<EphemeralChatPreference> {
+    ephemeral_store()
+        .get(&chat_key(g))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn clear_chat_notes(g: &ServiceInner) -> usize {
+    let mut cleared = 0;
+    ephemeral_store().retain(|(path, _), notes| {
+        if path == &g.db_path {
+            cleared += notes.len();
+            return false;
+        }
+        true
+    });
+    cleared
 }
 
 fn strip_capture_prefix(raw: &str) -> String {
@@ -316,17 +344,24 @@ impl DesktopService {
             .clone()
     }
 
-    fn commit_preferences_checked<T>(
+    fn unlocked_preference_session(
         &self,
-        require_unlocked: bool,
+        action: &str,
+    ) -> Result<MutexGuard<'_, ServiceInner>, ServiceError> {
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked {
+            return Err(ServiceError::Locked(format!(
+                "Unlock Cloak before {action}."
+            )));
+        }
+        Ok(g)
+    }
+
+    fn commit_preferences<T>(
+        &self,
         mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        if require_unlocked && g.meta.locked {
-            return Err(ServiceError::Locked(
-                "Unlock Cloak before importing preferences.".into(),
-            ));
-        }
+        let mut g = self.unlocked_preference_session("updating preferences")?;
         let mut proposed = g.preferences.clone();
         let out = mutate(&mut proposed)?;
         g.ledger.save_preferences(&proposed)?;
@@ -334,13 +369,6 @@ impl DesktopService {
         g.pending_share_plan = None;
         broadcast_workspace_update(&mut g, None);
         Ok(out)
-    }
-
-    fn commit_preferences<T>(
-        &self,
-        mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
-    ) -> Result<T, ServiceError> {
-        self.commit_preferences_checked(false, mutate)
     }
 
     fn commit_rev(
@@ -466,27 +494,33 @@ impl DesktopService {
         dismiss_candidate_id: Option<Uuid>,
     ) -> Result<EphemeralChatPreference, ServiceError> {
         let scrubbed = scrub_and_validate_text(text, "session note")?;
-        let db_path = {
-            let mut g = self.inner.lock().expect("service lock");
-            if let Some(cand_id) = dismiss_candidate_id {
-                let mut proposed = g.preferences.clone();
-                if proposed.dismiss_item(cand_id).is_ok()
-                    && g.ledger.save_preferences(&proposed).is_ok()
-                {
-                    g.preferences = proposed;
-                    g.pending_share_plan = None;
-                    broadcast_workspace_update(&mut g, None);
-                }
-            }
-            g.db_path.clone()
-        };
+        let mut g = self.unlocked_preference_session("saving a preference for this chat")?;
         let entry = EphemeralChatPreference {
             id: Uuid::new_v4(),
             text: scrubbed,
             created_at: Utc::now().format("%H:%M:%S").to_string(),
         };
-        let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db_path).or_default().push(entry.clone());
+        {
+            let mut map = ephemeral_store();
+            let notes = map.entry(chat_key(&g)).or_default();
+            if notes.len() >= 64 {
+                return Err(ServiceError::ExecutionBlocked(
+                    "This chat has 64 temporary preferences. Remove one before adding another."
+                        .into(),
+                ));
+            }
+            notes.push(entry.clone());
+        }
+        if let Some(cand_id) = dismiss_candidate_id {
+            let mut proposed = g.preferences.clone();
+            if proposed.dismiss_item(cand_id).is_ok()
+                && g.ledger.save_preferences(&proposed).is_ok()
+            {
+                g.preferences = proposed;
+                g.pending_share_plan = None;
+                broadcast_workspace_update(&mut g, None);
+            }
+        }
         Ok(entry)
     }
 
@@ -503,16 +537,21 @@ impl DesktopService {
 
     /// Strictly read-only listing of ephemeral "Just this chat" preferences.
     pub fn ephemeral_chat_preferences(&self) -> Vec<EphemeralChatPreference> {
-        let db_path = self.inner.lock().expect("service lock").db_path.clone();
-        let map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&db_path).cloned().unwrap_or_default()
+        chat_notes(&self.inner.lock().expect("service lock"))
     }
 
     pub fn remove_ephemeral_chat_preference(&self, id: Uuid) {
-        let db_path = self.inner.lock().expect("service lock").db_path.clone();
-        let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(items) = map.get_mut(&db_path) {
-            items.retain(|e| e.id != id);
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked {
+            return;
+        }
+        let key = chat_key(&g);
+        let mut map = ephemeral_store();
+        if let Some(notes) = map.get_mut(&key) {
+            notes.retain(|note| note.id != id);
+            if notes.is_empty() {
+                map.remove(&key);
+            }
         }
     }
 
@@ -738,9 +777,9 @@ impl DesktopService {
         &self,
         req: &ResolveRequest,
     ) -> Result<PreferenceProvenanceReport, ServiceError> {
-        let (doc, db_path) = {
+        let (doc, notes) = {
             let g = self.inner.lock().expect("service lock");
-            (g.preferences.clone(), g.db_path.clone())
+            (g.preferences.clone(), chat_notes(&g))
         };
         let resolved = resolve_preferences(&doc, req)?;
         let mut included: Vec<ProvenanceRow> = resolved
@@ -764,46 +803,39 @@ impl DesktopService {
         let mut excluded = Vec::new();
         let mut estimated_bytes = resolved.estimated_bytes;
 
-        {
-            let map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ephemerals) = map.get(&db_path) {
-                for ep in ephemerals {
-                    let row = ProvenanceRow {
-                        id: format!("chat-only:{}", ep.id),
-                        label: "Just this chat".into(),
-                        text_preview: ep.text.clone(),
-                        source_label: format!(
-                            "Session only · {} (not saved to disk)",
-                            ep.created_at
-                        ),
-                        reason_detail: match (req.destination, resolved.personalization_active) {
-                            (ResolutionDestination::LocalChat, true) => {
-                                "Included for this chat session only.".into()
-                            }
-                            (ResolutionDestination::LocalChat, false) => {
-                                "Excluded because Chat personalization is turned off.".into()
-                            }
-                            (ResolutionDestination::LocalCloakAgent, _) => {
-                                "Session-only note for Local Chat (not sent to Local Agent).".into()
-                            }
-                        },
-                        bytes: if req.destination == ResolutionDestination::LocalChat
-                            && resolved.personalization_active
-                        {
-                            ep.text.len()
-                        } else {
-                            0
-                        },
-                    };
-                    match (req.destination, resolved.personalization_active) {
-                        (ResolutionDestination::LocalChat, true) => {
-                            estimated_bytes = estimated_bytes.saturating_add(ep.text.len());
-                            included.push(row);
-                        }
-                        (ResolutionDestination::LocalChat, false) => excluded.push(row),
-                        (ResolutionDestination::LocalCloakAgent, _) => available.push(row),
+        for ep in notes {
+            let text_bytes = ep.text.len();
+            let row = ProvenanceRow {
+                id: format!("chat-only:{}", ep.id),
+                label: "Just this chat".into(),
+                text_preview: ep.text,
+                source_label: format!("Session only · {} (not saved to disk)", ep.created_at),
+                reason_detail: match (req.destination, resolved.personalization_active) {
+                    (ResolutionDestination::LocalChat, true) => {
+                        "Included for this chat session only.".into()
                     }
+                    (ResolutionDestination::LocalChat, false) => {
+                        "Excluded because Chat personalization is turned off.".into()
+                    }
+                    (ResolutionDestination::LocalCloakAgent, _) => {
+                        "Session-only note for Local Chat (not sent to Local Agent).".into()
+                    }
+                },
+                bytes: if req.destination == ResolutionDestination::LocalChat
+                    && resolved.personalization_active
+                {
+                    text_bytes
+                } else {
+                    0
+                },
+            };
+            match (req.destination, resolved.personalization_active) {
+                (ResolutionDestination::LocalChat, true) => {
+                    estimated_bytes = estimated_bytes.saturating_add(row.bytes);
+                    included.push(row);
                 }
+                (ResolutionDestination::LocalChat, false) => excluded.push(row),
+                (ResolutionDestination::LocalCloakAgent, _) => available.push(row),
             }
         }
         let estimated_tokens = estimated_bytes.div_ceil(4);
@@ -859,7 +891,7 @@ impl DesktopService {
         &self,
         req_override: Option<ResolveRequest>,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
+        let mut g = self.unlocked_preference_session("running the Juniper check")?;
         let req = req_override.unwrap_or_else(|| {
             ResolveRequest::for_local_agent(g.preferences.active_agent_guide_id.clone())
         });
@@ -874,7 +906,7 @@ impl DesktopService {
         run_id: &str,
         expected_revision: &str,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
+        let mut g = self.unlocked_preference_session("applying Juniper changes")?;
         let Some(mut run) = g.last_juniper_run.clone() else {
             return Err(ServiceError::NotFound(run_id.to_owned()));
         };
@@ -908,15 +940,12 @@ impl DesktopService {
         g.preferences = proposed;
         g.pending_share_plan = None;
         g.workspace_agent.enforce_preference_revocation(new_rev);
-        let db_path = g.db_path.clone();
+        clear_chat_notes(&g);
         run.patch_invalidated = true;
         run.revoked = true;
         run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
         g.last_juniper_run = Some(run.clone());
         broadcast_workspace_update(&mut g, None);
-        drop(g);
-        let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&db_path);
         Ok(run)
     }
 
@@ -950,6 +979,7 @@ impl DesktopService {
         for rev in revs_to_revoke {
             proposed.revoke_revision(rev);
         }
+        proposed.chat_personalization_enabled = false;
         proposed.agent_personalization_enabled = false;
         let new_rev = proposed.revision_counter;
         g.ledger.save_preferences(&proposed)?;
@@ -959,14 +989,9 @@ impl DesktopService {
         }
         let invalidated_share_plan = g.pending_share_plan.take().is_some();
         g.workspace_agent.enforce_preference_revocation(new_rev);
+        let cleared_ephemeral_count = clear_chat_notes(&g);
         broadcast_workspace_update(&mut g, None);
-        let db_path = g.db_path.clone();
         drop(g);
-
-        let cleared_ephemeral_count = {
-            let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&db_path).map_or(0, |v| v.len())
-        };
 
         let why = if reason.trim().is_empty() {
             "Revoked active preferences."
@@ -1147,24 +1172,7 @@ impl DesktopService {
         selected_guide_ids: &BTreeSet<String>,
         auto_approve: bool,
     ) -> Result<(usize, usize), ServiceError> {
-        self.accept_onefold_import_inner(
-            preview,
-            selected_core_indices,
-            selected_guide_ids,
-            auto_approve,
-            false,
-        )
-    }
-
-    fn accept_onefold_import_inner(
-        &self,
-        preview: &OnefoldImportPreview,
-        selected_core_indices: &BTreeSet<usize>,
-        selected_guide_ids: &BTreeSet<String>,
-        auto_approve: bool,
-        require_unlocked: bool,
-    ) -> Result<(usize, usize), ServiceError> {
-        self.commit_preferences_checked(require_unlocked, |proposed| {
+        self.commit_preferences(|proposed| {
             // Separate >500-char core lines so they are preserved losslessly as full-length guides
             // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
             let mut short_preview = preview.clone();
@@ -1256,12 +1264,11 @@ impl DesktopService {
                 refreshed: Box::new(fresh),
             });
         }
-        let (items, guides) = self.accept_onefold_import_inner(
-            preview,
+        let (items, guides) = self.accept_onefold_import(
+            &fresh.preview,
             selected_core_indices,
             selected_guide_ids,
             auto_approve,
-            true,
         )?;
         Ok(OnefoldAcceptOutcome::Imported { items, guides })
     }
@@ -1289,7 +1296,7 @@ impl DesktopService {
         expected_digest: &str,
         owner_approved: bool,
     ) -> Result<ShareApplyResult, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
+        let mut g = self.unlocked_preference_session("sharing preferences")?;
         let Some(pending) = g.pending_share_plan.take() else {
             return Err(PreferencesError::SharePlanNotFound(plan_id.to_owned()).into());
         };
@@ -1300,6 +1307,7 @@ impl DesktopService {
         if pending.preview.source_revision_counter != g.preferences.revision_counter {
             return Err(PreferencesError::SharePlanDigestMismatch.into());
         }
+        drop(g);
         Ok(apply_share_plan(pending, expected_digest, owner_approved)?)
     }
 
@@ -1323,12 +1331,14 @@ impl DesktopService {
         &self,
         owner_approved: bool,
     ) -> Result<RemoveResult, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        Ok(apply_remove_plan(
-            &g.disposable_apps_home,
-            &g.cloak_onefold_data_dir,
-            owner_approved,
-        )?)
+        let (home, data_dir) = {
+            let g = self.unlocked_preference_session("removing shared preferences")?;
+            (
+                g.disposable_apps_home.clone(),
+                g.cloak_onefold_data_dir.clone(),
+            )
+        };
+        Ok(apply_remove_plan(&home, &data_dir, owner_approved)?)
     }
 }
 
@@ -1390,12 +1400,6 @@ fn build_lossless_guide(
     status: PreferenceStatus,
 ) -> PreferenceGuide {
     let body_sha256 = sha256_prefixed(body);
-    let short_id: String = body_sha256
-        .strip_prefix("sha256:")
-        .unwrap_or(&body_sha256)
-        .chars()
-        .take(8)
-        .collect();
     let title_preview: String = body
         .lines()
         .next()
@@ -1406,7 +1410,7 @@ fn build_lossless_guide(
     let mut scopes = BTreeSet::new();
     scopes.insert(scope);
     PreferenceGuide {
-        id: format!("profile-long-{short_id}"),
+        id: format!("profile-long-{}", Uuid::new_v4().simple()),
         title: format!("{} · {}", category.title(), title_preview),
         when: format!(
             "Saved {} entry ({} chars, preserved losslessly without truncation)",
