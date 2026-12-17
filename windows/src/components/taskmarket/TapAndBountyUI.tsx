@@ -136,7 +136,13 @@ export function BountyEntryComposerModal({ tm }: { tm: TmContextValue }) {
   const [punchline, setPunchline] = useState("");
   const [toolsUsed, setToolsUsed] = useState("Cloak Local AI + Video-to-GIF Studio");
   const [rawMd, setRawMd] = useState("");
-  const [media, setMedia] = useState<{ name: string; b64: string; dataUrl: string; mime: string; bytes: number } | null>(null);
+  const [media, setMedia] = useState<{
+    name: string;
+    b64: string;
+    dataUrl: string;
+    mime: string;
+    bytes: number;
+  } | null>(null);
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [gifOpts, setGifOpts] = useState({ start: "0", dur: "8", fps: "10", maxW: "480", top: "", bot: "" });
   const [converting, setConverting] = useState(false);
@@ -238,7 +244,10 @@ export function BountyEntryComposerModal({ tm }: { tm: TmContextValue }) {
                 <Field label="News source URL" placeholder="https://..." value={newsUrl} onChange={setNewsUrl} />
               </div>
               <Field label="One-sentence joke / caption" placeholder="Punchline" value={punchline} onChange={setPunchline} />
-              <Field label="Tools & models used" placeholder="Seedance / Veo + Cloak GIF Studio" value={toolsUsed} onChange={setToolsUsed} />
+              <Field
+                label="Tools & models used" placeholder="Seedance / Veo + Cloak GIF Studio"
+                value={toolsUsed} onChange={setToolsUsed}
+              />
             </div>
           ))}
         </SubtlePanel>
@@ -262,7 +271,10 @@ export function BountyEntryComposerModal({ tm }: { tm: TmContextValue }) {
               <p className="text-[11.5px] font-medium text-sec">Convert video to captioned animated GIF (&lt;30s): {videoFile.name}</p>
               <div className="grid gap-2 sm:grid-cols-4">
                 <Field label="Start (s)" placeholder="0" value={gifOpts.start} onChange={(start) => setGifOpts((p) => ({ ...p, start }))} />
-                <Field label="Duration (<=29s)" placeholder="8" value={gifOpts.dur} onChange={(dur) => setGifOpts((p) => ({ ...p, dur }))} />
+                <Field
+                  label="Duration (<=29s)" placeholder="8"
+                  value={gifOpts.dur} onChange={(dur) => setGifOpts((p) => ({ ...p, dur }))}
+                />
                 <SelectField label="FPS" value={gifOpts.fps} onChange={(fps) => setGifOpts((p) => ({ ...p, fps }))}>
                   <option value="8">8 fps</option>
                   <option value="10">10 fps</option>
@@ -275,8 +287,14 @@ export function BountyEntryComposerModal({ tm }: { tm: TmContextValue }) {
                 </SelectField>
               </div>
               <div className="grid gap-2 sm:grid-cols-2">
-                <Field label="Top meme caption" placeholder="WHEN THE AGENT..." value={gifOpts.top} onChange={(top) => setGifOpts((p) => ({ ...p, top }))} />
-                <Field label="Bottom meme caption" placeholder="STILL WINS $100 OUSD" value={gifOpts.bot} onChange={(bot) => setGifOpts((p) => ({ ...p, bot }))} />
+                <Field
+                  label="Top meme caption" placeholder="WHEN THE AGENT..."
+                  value={gifOpts.top} onChange={(top) => setGifOpts((p) => ({ ...p, top }))}
+                />
+                <Field
+                  label="Bottom meme caption" placeholder="STILL WINS $100 OUSD"
+                  value={gifOpts.bot} onChange={(bot) => setGifOpts((p) => ({ ...p, bot }))}
+                />
               </div>
               <Btn primary sm disabled={converting} onClick={() => void runConvert()}>
                 <Sparkles className="mr-1 inline h-3.5 w-3.5" />

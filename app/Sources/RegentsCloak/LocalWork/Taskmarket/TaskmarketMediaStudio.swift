@@ -231,8 +231,11 @@ struct TMTapVerificationCard: View {
                         .tmPushButton(size: .mini).disabled(store.tapLoading)
                 } else if let sess = tap?.pendingSession {
                     let cardHint = sess.reusableCard?.last4.map { " (\(sess.reusableCard?.brand ?? "Card") •••• \($0))" } ?? ""
-                    Text(verbatim: "Hosted Visa card & bank check pending\(cardHint). Complete it in your browser (no charge), then return here.")
-                        .font(.caption).foregroundStyle(.orange).tmWrapText()
+                    Text(
+                        verbatim: "Hosted Visa card & bank check pending\(cardHint). "
+                            + "Complete it in your browser (no charge), then return here."
+                    )
+                    .font(.caption).foregroundStyle(.orange).tmWrapText()
                     if let msg = TMH.nonEmpty(sess.message) {
                         Text(verbatim: msg).font(.caption2).foregroundStyle(.secondary).tmWrapText()
                     }
@@ -276,7 +279,9 @@ struct TMTapVerificationCard: View {
                         HStack {
                             Spacer()
                             Button("Seal & Verify Key") {
-                                let (pem, kid, agent) = (importPem, importKeyID, importAgent)
+                                let pem = importPem
+                                let kid = importKeyID
+                                let agent = importAgent
                                 Task {
                                     if await store.importTapKey(pem: pem, keyID: kid, signatureAgent: agent) {
                                         importPem = ""
@@ -386,8 +391,14 @@ struct TMBountyEntryComposerSheet: View {
                                     TMEditorBox(text: $freeformMarkdown, minHeight: 130)
                                 } else {
                                     TMFlowLayout(spacing: 10) {
-                                        TMLabeledInput("Current Event & Date", text: $eventTopic, placeholder: "Last 7 days", width: 280, maxWidth: 340)
-                                        TMLabeledInput("News Source URL", text: $newsSourceURL, placeholder: "https://...", width: 280, maxWidth: 340)
+                                        TMLabeledInput(
+                                            "Current Event & Date", text: $eventTopic, placeholder: "Last 7 days",
+                                            width: 280, maxWidth: 340
+                                        )
+                                        TMLabeledInput(
+                                            "News Source URL", text: $newsSourceURL, placeholder: "https://...",
+                                            width: 280, maxWidth: 340
+                                        )
                                     }
                                     TMLabeledInput(
                                         "One-Sentence Joke / Caption", text: $punchline,
@@ -431,8 +442,14 @@ struct TMBountyEntryComposerSheet: View {
                                         }
                                     }
                                     TMFlowLayout(spacing: 10) {
-                                        TMLabeledInput("Top Meme Caption", text: $topCaption, placeholder: "WHEN THE AGENT...", width: 280, maxWidth: 330)
-                                        TMLabeledInput("Bottom Meme Caption", text: $bottomCaption, placeholder: "STILL WINS $100 OUSD", width: 280, maxWidth: 330)
+                                        TMLabeledInput(
+                                            "Top Meme Caption", text: $topCaption, placeholder: "WHEN THE AGENT...",
+                                            width: 280, maxWidth: 330
+                                        )
+                                        TMLabeledInput(
+                                            "Bottom Meme Caption", text: $bottomCaption, placeholder: "STILL WINS $100 OUSD",
+                                            width: 280, maxWidth: 330
+                                        )
                                     }
                                     if let cerr = convertError { InlineNoticeBanner(cerr, tone: .blocked) }
                                     HStack(spacing: 10) {
@@ -458,7 +475,8 @@ struct TMBountyEntryComposerSheet: View {
                             if let mURL = mediaURL {
                                 VStack(alignment: .leading, spacing: 6) {
                                     AdaptiveSplitRow(spacing: 8, trailingWrap: .trailing) {
-                                        Text(verbatim: "Attached: \(mURL.lastPathComponent) · \(CloakByteFormat.string(UInt64(max(0, mediaByteCount)))) · \(mediaMimeType)")
+                                        let sizeLabel = CloakByteFormat.string(UInt64(max(0, mediaByteCount)))
+                                        Text(verbatim: "Attached: \(mURL.lastPathComponent) · \(sizeLabel) · \(mediaMimeType)")
                                             .font(.caption.weight(.medium).monospacedDigit())
                                     } trailing: {
                                         Button("Remove", role: .destructive) {
@@ -468,9 +486,10 @@ struct TMBountyEntryComposerSheet: View {
                                         }.tmPushButton(size: .mini)
                                     }
                                     if let data = mediaPreviewData {
+                                        let previewBg = RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         TMAnimatedRasterView(data: data)
                                             .frame(maxWidth: .infinity, minHeight: 160, maxHeight: 260)
-                                            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .background(Color.black.opacity(0.06), in: previewBg)
                                     }
                                 }
                             } else {
