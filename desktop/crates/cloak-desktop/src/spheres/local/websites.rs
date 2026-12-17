@@ -134,7 +134,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
     }
     let (scheme_raw, rest) = trimmed
         .split_once("://")
-        .ok_or_else(|| "Enter a full http:// or https:// website address.".to_owned())?;
+        .ok_or("Enter a full http:// or https:// website address.")?;
     let scheme = scheme_raw.to_ascii_lowercase();
     let default_port = match scheme.as_str() {
         "http" => 80u16,
@@ -171,7 +171,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
             .parse::<u16>()
             .ok()
             .filter(|&n| n > 0)
-            .ok_or_else(|| "Website URL contains an invalid port number.".to_owned())?,
+            .ok_or("Website URL contains an invalid port number.")?,
     };
     let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
@@ -180,7 +180,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
     let is_ip_literal = if bracketed {
         let v6 = host
             .parse::<Ipv6Addr>()
-            .map_err(|_| "Website URL contains an invalid IPv6 address.".to_owned())?;
+            .map_err(|_| "Website URL contains an invalid IPv6 address.")?;
         if is_blocked_ipv6(v6) {
             return Err(SSRF_BLOCKED_MSG.into());
         }
@@ -300,7 +300,7 @@ fn verify_bundled_web_tools(helper: &Path) -> Result<(), String> {
     let fc = helper
         .parent()
         .map(|d| d.join(fc_name))
-        .ok_or_else(|| "Website capture helper has no parent directory.".to_owned())?;
+        .ok_or("Website capture helper has no parent directory.")?;
     if !is_regular_non_symlink(&fc) {
         return Err("Bundled firecrawl-local helper is missing or not a regular file.".to_owned());
     }
@@ -407,7 +407,7 @@ pub(crate) fn run_cloak_web_import(
     if cancel.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let helper = find_cloak_web_helper(data_dir).ok_or_else(|| HELPER_MISSING_MSG.to_owned())?;
+    let helper = find_cloak_web_helper(data_dir).ok_or(HELPER_MISSING_MSG)?;
     if !is_regular_non_symlink(&helper) {
         return Err("Website capture helper must be a regular, non-symlink file.".to_owned());
     }
@@ -440,11 +440,11 @@ pub(crate) fn run_cloak_web_import(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Could not attach cloak-web stdout.".to_owned())?;
+        .ok_or("Could not attach cloak-web stdout.")?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "Could not attach cloak-web stderr.".to_owned())?;
+        .ok_or("Could not attach cloak-web stderr.")?;
     let out_t = std::thread::spawn(move || -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
         stdout
@@ -490,7 +490,7 @@ pub(crate) fn run_cloak_web_import(
     }
     let stdout_bytes = out_t
         .join()
-        .map_err(|_| "Website capture reader panicked.".to_owned())??;
+        .map_err(|_| "Website capture reader panicked.")??;
     let stderr_text = err_t.join().unwrap_or_default();
     if !status.success() {
         let msg = stderr_text
@@ -501,7 +501,7 @@ pub(crate) fn run_cloak_web_import(
         return Err(msg.to_owned());
     }
     let mut preview: WebsitePreview = serde_json::from_slice(&stdout_bytes)
-        .map_err(|_| "The website helper returned an unreadable preview.".to_owned())?;
+        .map_err(|_| "The website helper returned an unreadable preview.")?;
     preview.pages.retain(|p| !p.text.trim().is_empty());
     if preview.pages.is_empty() {
         let w = preview.warnings.join(" ");
@@ -553,6 +553,13 @@ impl WebsitePaths {
             rag_db: root.join("index.sqlite3"),
             root,
         }
+    }
+
+    fn snapshot_dir(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_safe_website_id(id) {
+            return Err("Invalid website snapshot identifier.".into());
+        }
+        Ok(self.pages.join(id))
     }
 }
 
@@ -636,10 +643,7 @@ pub(crate) fn save_website_snapshot(
     source_url: &str,
     preview: &WebsitePreview,
 ) -> Result<(SavedWebsiteRecord, Vec<SavedWebsiteRecord>), String> {
-    let first = preview
-        .pages
-        .first()
-        .ok_or_else(|| "There are no pages to save.".to_owned())?;
+    let first = preview.pages.first().ok_or("There are no pages to save.")?;
     let paths = WebsitePaths::from(data_dir);
     let id = Uuid::new_v4().to_string();
     let site_dir = paths.pages.join(&id);
@@ -709,17 +713,13 @@ pub(crate) fn read_saved_website_pages(
     data_dir: &Path,
     id: &str,
 ) -> Result<Vec<WebsitePage>, String> {
-    if !is_safe_website_id(id) {
-        return Err("Invalid website snapshot identifier.".into());
-    }
     let path = WebsitePaths::from(data_dir)
-        .pages
-        .join(id)
+        .snapshot_dir(id)?
         .join("pages.json");
     let bytes =
         read_bounded_regular_file_if_present(&path, MAX_WEBSITE_PAGES_BYTES, "website pages")
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Saved website snapshot pages were not found on disk.".to_owned())?;
+            .ok_or("Saved website snapshot pages were not found on disk.")?;
     let pages: Vec<WebsitePage> =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid saved pages JSON: {e}"))?;
     if pages.is_empty() {
@@ -780,11 +780,8 @@ pub(crate) fn remove_saved_website(
     data_dir: &Path,
     id: &str,
 ) -> Result<Vec<SavedWebsiteRecord>, String> {
-    if !is_safe_website_id(id) {
-        return Err("Invalid website snapshot identifier.".into());
-    }
     let paths = WebsitePaths::from(data_dir);
-    let site_dir = paths.pages.join(id);
+    let site_dir = paths.snapshot_dir(id)?;
     for p in [&paths.library, &site_dir, &paths.rag_db] {
         reject_symlink_path(p).map_err(|e| e.to_string())?;
     }
@@ -827,7 +824,19 @@ impl WebsiteImportPhase {
     }
 }
 
+fn advance_generation(counter: &mut u64) -> u64 {
+    *counter = counter.saturating_add(1);
+    *counter
+}
+
 impl LocalUiState {
+    fn set_website_library(&mut self, records: Vec<SavedWebsiteRecord>, notice: Option<String>) {
+        self.website_library_loading = false;
+        self.website_library_loaded = true;
+        self.website_records = records;
+        self.website_store_notice = notice;
+    }
+
     fn fail_website_import(&mut self, url: String, scope: WebsiteImportScope, message: String) {
         self.status_notice = Some(message.clone());
         self.website_import_phase = WebsiteImportPhase::Failed {
@@ -839,7 +848,7 @@ impl LocalUiState {
 
     fn discard_website_preview(&mut self) {
         if let WebsiteImportPhase::Preview { saving: false, .. } = self.website_import_phase {
-            self.website_save_gen = self.website_save_gen.saturating_add(1);
+            advance_generation(&mut self.website_save_gen);
             self.website_import_phase = WebsiteImportPhase::Idle;
             self.status_notice = Some("Discarded website preview without saving.".into());
         }
@@ -851,11 +860,8 @@ impl LocalUiState {
         removed: Option<&str>,
         notice: String,
     ) -> Option<String> {
-        self.website_load_gen = self.website_load_gen.saturating_add(1);
-        self.website_library_loading = false;
-        self.website_library_loaded = true;
-        self.website_store_notice = None;
-        self.website_records = records;
+        advance_generation(&mut self.website_load_gen);
+        self.set_website_library(records, None);
         let close_reader = if let Some(id) = removed {
             self.website_search_hits.retain(|h| h.record_id != id);
             self.website_opened
@@ -866,7 +872,7 @@ impl LocalUiState {
             true
         };
         if close_reader {
-            self.website_open_gen = self.website_open_gen.saturating_add(1);
+            advance_generation(&mut self.website_open_gen);
             self.website_opened = None;
         }
         self.status_notice = Some(notice);
@@ -891,12 +897,7 @@ impl WorkspaceWindow {
             |s| &mut s.website_load_gen,
             |s| s.website_library_loading = true,
             |dir| load_saved_websites_readonly(&dir),
-            |s, (recs, note), _| {
-                s.website_library_loading = false;
-                s.website_library_loaded = true;
-                s.website_records = recs;
-                s.website_store_notice = note;
-            },
+            |s, (records, notice), _| s.set_website_library(records, notice),
             cx,
         );
     }
@@ -919,8 +920,8 @@ impl WorkspaceWindow {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let exp_gen = ui.update(cx, |s, _| {
-            s.website_import_gen = s.website_import_gen.saturating_add(1);
-            s.website_save_gen = s.website_save_gen.saturating_add(1);
+            let generation = advance_generation(&mut s.website_import_gen);
+            advance_generation(&mut s.website_save_gen);
             s.website_import_phase = WebsiteImportPhase::InProgress {
                 handle: ActiveWebsiteImportHandle {
                     url: trimmed.clone(),
@@ -932,7 +933,7 @@ impl WorkspaceWindow {
                 "Capturing {} preview via cloak-web…",
                 middle_truncate(&trimmed, 52)
             ));
-            s.website_import_gen
+            generation
         });
         cx.notify();
         let url_bg = trimmed.clone();
@@ -972,7 +973,7 @@ impl WorkspaceWindow {
 
     fn cancel_website_import(&self, cx: &mut Context<Self>) {
         self.update_local_ui(cx, |s| {
-            s.website_import_gen = s.website_import_gen.saturating_add(1);
+            advance_generation(&mut s.website_import_gen);
             s.website_import_phase = WebsiteImportPhase::Idle;
             s.status_notice = Some("Cancelled website capture.".into());
         });
@@ -984,13 +985,18 @@ impl WorkspaceWindow {
         }
     }
 
+    fn website_edit_blocked(&self, action: &str, cx: &mut Context<Self>) -> bool {
+        let blocked = self.websites_locked(cx) || self.is_any_break_ui_active(cx);
+        if blocked {
+            let notice = format!("Unlock Cloak and exit preview mode before {action}.");
+            self.update_local_ui(cx, |s| s.status_notice = Some(notice));
+        }
+        blocked
+    }
+
     fn commit_website_preview(&self, cx: &mut Context<Self>) {
-        if self.websites_locked(cx) || self.is_any_break_ui_active(cx) {
-            return self.update_local_ui(cx, |s| {
-                s.status_notice = Some(
-                    "Unlock Cloak and exit preview mode before saving a website snapshot.".into(),
-                )
-            });
+        if self.website_edit_blocked("saving a website snapshot", cx) {
+            return;
         }
         let pending = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
             let WebsiteImportPhase::Preview {
@@ -1006,8 +1012,8 @@ impl WorkspaceWindow {
                 return None;
             }
             *saving = true;
-            s.website_save_gen = s.website_save_gen.saturating_add(1);
-            Some((s.website_save_gen, url.clone(), preview.clone()))
+            let generation = advance_generation(&mut s.website_save_gen);
+            Some((generation, url.clone(), preview.clone()))
         });
         let Some((exp_gen, url, preview)) = pending else {
             return;
@@ -1025,11 +1031,8 @@ impl WorkspaceWindow {
                         "stored offline (search indexing failed)",
                     );
                     let pages = page_count_label(rec.page_count);
-                    s.apply_website_change(
-                        all,
-                        None,
-                        format!("Saved '{}' ({pages}, {lbl}).", rec.title),
-                    )
+                    let notice = format!("Saved '{}' ({pages}, {lbl}).", rec.title);
+                    s.apply_website_change(all, None, notice)
                 }
                 Err(e) => {
                     if let WebsiteImportPhase::Preview { saving, .. } = &mut s.website_import_phase
@@ -1072,17 +1075,11 @@ impl WorkspaceWindow {
     }
 
     fn delete_saved_website(&self, id: String, cx: &mut Context<Self>) {
-        if self.websites_locked(cx) || self.is_any_break_ui_active(cx) {
-            return self.update_local_ui(cx, |s| {
-                s.status_notice = Some(
-                    "Unlock Cloak and exit preview mode before removing a saved website.".into(),
-                )
-            });
+        if self.website_edit_blocked("removing a saved website", cx) {
+            return;
         }
-        let exp_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
-            s.website_delete_gen = s.website_delete_gen.saturating_add(1);
-            s.website_delete_gen
-        });
+        let exp_gen = local_ui_entity(&self.window_id, cx)
+            .update(cx, |s, _| advance_generation(&mut s.website_delete_gen));
         let id_bg = id.clone();
         self.spawn_local_bg_guarded(
             (|s| &mut s.website_delete_gen, exp_gen),
@@ -1113,13 +1110,13 @@ impl WorkspaceWindow {
         let trimmed = query.trim().to_owned();
         let search = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
             s.website_search_query = query;
-            s.website_search_gen = s.website_search_gen.saturating_add(1);
+            let generation = advance_generation(&mut s.website_search_gen);
             s.website_searching = !trimmed.is_empty();
             if !s.website_searching {
                 s.website_search_hits.clear();
                 return None;
             }
-            Some((s.website_search_gen, s.website_records.clone()))
+            Some((generation, s.website_records.clone()))
         });
         let Some((exp_gen, records)) = search else {
             return;
@@ -1198,8 +1195,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use WebsiteImportPhase as Phase;
-        let ui = local_ui_entity(&self.window_id, cx);
-        let card = match &ui.read(cx).website_import_phase {
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
+        let card = match &ui.website_import_phase {
             Phase::Idle => return None,
             Phase::InProgress { handle } => {
                 let msg = format!(
@@ -1230,11 +1227,7 @@ impl WorkspaceWindow {
                     v_ghost(
                         "website-failed-dismiss-btn",
                         "Dismiss",
-                        |t, cx| {
-                            t.update_local_ui(cx, |s| {
-                                s.website_import_phase = WebsiteImportPhase::Idle
-                            })
-                        },
+                        |t, cx| t.update_local_ui(cx, |s| s.website_import_phase = Phase::Idle),
                         cx,
                     ),
                 );
@@ -1256,10 +1249,8 @@ impl WorkspaceWindow {
             } => {
                 let first = preview.pages.first();
                 let title = first
-                    .map(|p| p.title.as_str())
-                    .filter(|t| !t.trim().is_empty())
-                    .map(|t| end_truncate(t, 48))
-                    .unwrap_or_else(|| middle_truncate(url, 48));
+                    .filter(|p| !p.title.trim().is_empty())
+                    .map_or_else(|| middle_truncate(url, 48), |p| end_truncate(&p.title, 48));
                 let excerpt = first
                     .map(|p| end_truncate(p.text.trim(), 1_400))
                     .unwrap_or_default();
@@ -1480,21 +1471,21 @@ impl WorkspaceWindow {
         );
         let locked = sess.locked || !live;
         let records = &ui.website_records;
-        let search_card = if live {
-            Self::render_website_search_results(ui, &raw_q, cx)
-        } else {
-            None
-        };
-        let items: Vec<_> = if live {
-            records.iter().cloned().map(SiteRowItem::Live).collect()
+        let (search_card, items): (_, Vec<_>) = if live {
+            let search = Self::render_website_search_results(ui, &raw_q, cx);
+            (
+                search,
+                records.iter().cloned().map(SiteRowItem::Live).collect(),
+            )
         } else {
             let first = records
                 .first()
                 .map(|r| (r.url.clone(), r.title.clone(), website_record_meta(r)));
-            websites_for_mode(first.as_slice(), mode)
+            let previews = websites_for_mode(first.as_slice(), mode)
                 .into_iter()
                 .map(SiteRowItem::Preview)
-                .collect()
+                .collect();
+            (None, previews)
         };
         let phase_card = self.render_website_phase_card(online_ok, locked, cx);
         let reader_card = self.render_website_reader(locked, cx);
@@ -1568,6 +1559,11 @@ impl WorkspaceWindow {
                 cx,
             )
         };
+        let (status, tone) = if online_ok {
+            ("Import ready", PrivacyBadgeTone::PrivateCloud)
+        } else {
+            ("Offline read-only", PrivacyBadgeTone::LocalOnly)
+        };
         let hdr_right = row_wrap()
             .child(v_ghost(
                 "websites-reload-btn",
@@ -1575,15 +1571,7 @@ impl WorkspaceWindow {
                 |t, cx| t.sync_websites_readonly(true, cx),
                 cx,
             ))
-            .child(local_boundary_pill(
-                pick(online_ok, "Import ready", "Offline read-only"),
-                if online_ok {
-                    PrivacyBadgeTone::PrivateCloud
-                } else {
-                    PrivacyBadgeTone::LocalOnly
-                },
-                cx,
-            ))
+            .child(local_boundary_pill(status, tone, cx))
             .into_any_element();
 
         local_page_shell("local-websites-page")

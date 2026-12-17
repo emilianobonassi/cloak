@@ -24,7 +24,9 @@ use cloak_core::state::{ConnectedAppRecord, DEFAULT_DOOR_PORT};
 use cloak_core::storage;
 use cloak_desktop_service::DesktopService;
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::{NoticeTone, ensure_global_window_eviction, format_usd_micros};
+use cloak_ui_kit::{
+    NoticeTone, ensure_global_window_eviction, format_usd_micros, human_plural, pick,
+};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, BackgroundExecutor, ClipboardItem, Context, Entity, Window, WindowId};
 use serde::{Deserialize, Serialize};
@@ -356,45 +358,85 @@ pub struct ToolScanSnapshot {
     pub apps_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AppsUiState {
-    pub active_tab: AppsSubTab,
+fn unscanned_tools() -> Vec<CodingToolUiRow> {
+    LocalToolDetector::KNOWN_SPECS
+        .iter()
+        .map(|s| CodingToolUiRow {
+            id: s.id,
+            name: s.name,
+            path: "Not scanned yet".into(),
+            ..CodingToolUiRow::default()
+        })
+        .collect()
+}
+
+// Like LocalUiState, declare custom defaults beside their fields. Each generation
+// counter also names the method that advances it, keeping the two in sync.
+macro_rules! apps_ui_state {
+    ($(pub $field:ident: $ty:ty $(= $initial:expr)? $(=> $next:ident)?,)*) => {
+        #[derive(Debug, Clone)]
+        pub struct AppsUiState {
+            $(pub $field: $ty,)*
+        }
+
+        impl Default for AppsUiState {
+            fn default() -> Self {
+                Self {
+                    $($field: apps_ui_state!(@init $($initial)?),)*
+                }
+            }
+        }
+
+        impl AppsUiState {
+            $($(
+                pub fn $next(&mut self) -> u64 {
+                    advance_generation(&mut self.$field)
+                }
+            )?)*
+        }
+    };
+    (@init $initial:expr) => { $initial };
+    (@init) => { Default::default() };
+}
+
+apps_ui_state! {
+    pub active_tab: AppsSubTab = AppsSubTab::AppsAndRules,
     pub inbox_rail_collapsed: bool,
     pub initial_disk_load_started: bool,
     pub lifecycle_bound_window: Option<WindowId>,
     pub last_door_port: u16,
     pub last_stamp: Option<AppsPostureStamp>,
-    pub scan_gen: u64,
+    pub scan_gen: u64 => next_scan_gen,
     pub scan_in_flight: bool,
-    pub audit_gen: u64,
-    pub wire_gen: u64,
+    pub audit_gen: u64 => next_audit_gen,
+    pub wire_gen: u64 => next_wire_gen,
     pub wire_in_flight: Option<String>,
-    pub lease_gen: u64,
+    pub lease_gen: u64 => next_lease_gen,
     pub lease_busy: bool,
-    pub firewall_gen: u64,
+    pub firewall_gen: u64 => next_firewall_gen,
     pub firewall_busy: bool,
-    pub neural_pii_gen: u64,
+    pub neural_pii_gen: u64 => next_neural_pii_gen,
     pub neural_pii_busy: bool,
     pub neural_pii_abort: Option<CancelHandle>,
-    pub perm_gen: u64,
+    pub perm_gen: u64 => next_perm_gen,
     pub perm_busy: bool,
-    pub agent_home_gen: u64,
-    pub agent_home_inspect_gen: u64,
-    pub agent_home_action_gen: u64,
+    pub agent_home_gen: u64 => next_agent_home_gen,
+    pub agent_home_inspect_gen: u64 => next_agent_home_inspect_gen,
+    pub agent_home_action_gen: u64 => next_agent_home_action_gen,
     pub agent_home_busy: Option<String>,
     pub agent_home_presence_gen: Option<u64>,
     pub tools_scanned: bool,
-    pub tools: Vec<CodingToolUiRow>,
+    pub tools: Vec<CodingToolUiRow> = unscanned_tools(),
     pub expanded_tool_preflight: Option<&'static str>,
     pub apps_store_error: Option<String>,
-    pub hermes_profile: String,
+    pub hermes_profile: String = "default".into(),
     pub hermes_provider_wired: bool,
     pub hermes_active_model_routed: bool,
     pub hermes_local_aux: bool,
     pub hermes_context_mcp: bool,
     pub hermes_context_mcp_on_disk: bool,
     pub hermes_cloud_audit: Option<HermesAuditUiSummary>,
-    pub lease_ttl_minutes: u32,
+    pub lease_ttl_minutes: u32 = 60,
     pub lease_allow_memory: bool,
     pub lease_allow_write_draft: bool,
     pub remote_leases: Vec<RemoteLeaseUiRow>,
@@ -402,11 +444,11 @@ pub struct AppsUiState {
     pub remote_leases_error: Option<String>,
     pub one_time_lease: Option<OneTimeLeaseBanner>,
     pub one_time_lease_copied: bool,
-    pub block_secrets: bool,
-    pub mask_entities: bool,
+    pub block_secrets: bool = true,
+    pub mask_entities: bool = true,
     pub neural_pii_enabled: bool,
     pub neural_pii_installed: bool,
-    pub neural_pii_size_label: String,
+    pub neural_pii_size_label: String = "12.1 MB".into(),
     pub neural_pii_version: String,
     pub firewall_policy_error: Option<String>,
     pub firewall_demo: Option<SecretFirewallDemoResult>,
@@ -414,7 +456,7 @@ pub struct AppsUiState {
     pub draft_preview: Option<StagedDraftPreviewUi>,
     pub selected_domain_filter: Option<String>,
     pub approval_binding_drawer_open: bool,
-    pub activity_category_filter: &'static str,
+    pub activity_category_filter: &'static str = "All",
     pub activity_search_query: String,
     pub activity_search_input: Option<Entity<InputState>>,
     pub pending_inspect_request_id: Option<Uuid>,
@@ -427,93 +469,7 @@ pub struct AppsUiState {
     pub dismissed_preview_ids: BTreeSet<String>,
     pub selected_item_id: Option<String>,
     pub status_notice: Option<String>,
-    pub status_notice_tone: NoticeTone,
-}
-
-impl Default for AppsUiState {
-    fn default() -> Self {
-        let tools = LocalToolDetector::KNOWN_SPECS
-            .iter()
-            .map(|s| CodingToolUiRow {
-                id: s.id,
-                name: s.name,
-                path: "Not scanned yet".into(),
-                ..CodingToolUiRow::default()
-            })
-            .collect();
-        Self {
-            active_tab: AppsSubTab::AppsAndRules,
-            inbox_rail_collapsed: false,
-            initial_disk_load_started: false,
-            lifecycle_bound_window: None,
-            last_door_port: 0,
-            last_stamp: None,
-            scan_gen: 0,
-            scan_in_flight: false,
-            audit_gen: 0,
-            wire_gen: 0,
-            wire_in_flight: None,
-            lease_gen: 0,
-            lease_busy: false,
-            firewall_gen: 0,
-            firewall_busy: false,
-            neural_pii_gen: 0,
-            neural_pii_busy: false,
-            neural_pii_abort: None,
-            perm_gen: 0,
-            perm_busy: false,
-            agent_home_gen: 0,
-            agent_home_inspect_gen: 0,
-            agent_home_action_gen: 0,
-            agent_home_busy: None,
-            agent_home_presence_gen: None,
-            tools_scanned: false,
-            tools,
-            expanded_tool_preflight: None,
-            apps_store_error: None,
-            hermes_profile: "default".into(),
-            hermes_provider_wired: false,
-            hermes_active_model_routed: false,
-            hermes_local_aux: false,
-            hermes_context_mcp: false,
-            hermes_context_mcp_on_disk: false,
-            hermes_cloud_audit: None,
-            lease_ttl_minutes: 60,
-            lease_allow_memory: false,
-            lease_allow_write_draft: false,
-            remote_leases: Vec::new(),
-            lease_meta: BTreeMap::new(),
-            remote_leases_error: None,
-            one_time_lease: None,
-            one_time_lease_copied: false,
-            block_secrets: true,
-            mask_entities: true,
-            neural_pii_enabled: false,
-            neural_pii_installed: false,
-            neural_pii_size_label: "12.1 MB".into(),
-            neural_pii_version: String::new(),
-            firewall_policy_error: None,
-            firewall_demo: None,
-            agent_home: AgentHomeDiskSnapshot::default(),
-            draft_preview: None,
-            selected_domain_filter: None,
-            approval_binding_drawer_open: false,
-            activity_category_filter: "All",
-            activity_search_query: String::new(),
-            activity_search_input: None,
-            pending_inspect_request_id: None,
-            inspected_request: None,
-            cached_audit_seq: None,
-            cached_audit_rows: Vec::new(),
-            perm_grants: Vec::new(),
-            perm_grants_error: None,
-            expanded_mcp_domain: None,
-            dismissed_preview_ids: BTreeSet::new(),
-            selected_item_id: None,
-            status_notice: None,
-            status_notice_tone: NoticeTone::InfoBlue,
-        }
-    }
+    pub status_notice_tone: NoticeTone = NoticeTone::InfoBlue,
 }
 
 fn advance_generation(counter: &mut u64) -> u64 {
@@ -529,46 +485,6 @@ impl AppsUiState {
 
     pub fn clear_notice(&mut self) {
         self.status_notice = None;
-    }
-
-    pub fn next_scan_gen(&mut self) -> u64 {
-        advance_generation(&mut self.scan_gen)
-    }
-
-    pub fn next_audit_gen(&mut self) -> u64 {
-        advance_generation(&mut self.audit_gen)
-    }
-
-    pub fn next_wire_gen(&mut self) -> u64 {
-        advance_generation(&mut self.wire_gen)
-    }
-
-    pub fn next_lease_gen(&mut self) -> u64 {
-        advance_generation(&mut self.lease_gen)
-    }
-
-    pub fn next_firewall_gen(&mut self) -> u64 {
-        advance_generation(&mut self.firewall_gen)
-    }
-
-    pub fn next_neural_pii_gen(&mut self) -> u64 {
-        advance_generation(&mut self.neural_pii_gen)
-    }
-
-    pub fn next_perm_gen(&mut self) -> u64 {
-        advance_generation(&mut self.perm_gen)
-    }
-
-    pub fn next_agent_home_gen(&mut self) -> u64 {
-        advance_generation(&mut self.agent_home_gen)
-    }
-
-    pub fn next_agent_home_inspect_gen(&mut self) -> u64 {
-        advance_generation(&mut self.agent_home_inspect_gen)
-    }
-
-    pub fn next_agent_home_action_gen(&mut self) -> u64 {
-        advance_generation(&mut self.agent_home_action_gen)
     }
 
     pub fn cancel_neural_pii_download(&mut self) -> bool {
@@ -785,10 +701,9 @@ impl AppsUiState {
             ("Model not routed", NoticeTone::SecurityOrange)
         } else if !self.block_secrets && !self.mask_entities {
             ("Mask off", NoticeTone::SecurityOrange)
-        } else if offline {
-            ("Protected (Local only)", NoticeTone::LiveGreen)
         } else {
-            ("Protected", NoticeTone::LiveGreen)
+            let label = pick(offline, "Protected (Local only)", "Protected");
+            (label, NoticeTone::LiveGreen)
         }
     }
 }
@@ -1009,24 +924,18 @@ pub fn inspect_neural_pii_readonly(data_dir: &Path) -> Result<NeuralPiiDiskSnaps
 pub fn check_remote_mcp_store_safe(data_dir: &Path) -> Result<(), String> {
     for name in [REMOTE_MCP_PRIMARY_FILE, REMOTE_MCP_LEGACY_FILE] {
         let path = data_dir.join(name);
-        reject_store_and_lock_symlink(&path, &format!("Remote MCP lease store ({name})"))?;
+        let label = format!("Remote MCP lease store ({name})");
+        reject_store_and_lock_symlink(&path, &label)?;
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.file_type().is_file() {
-                return Err(format!(
-                    "Remote MCP lease store ({name}) is not a regular file."
-                ));
+                return Err(format!("{label} is not a regular file."));
             }
             if meta.len() > DEFAULT_JOURNAL_MAX_BYTES {
-                return Err(format!(
-                    "Remote MCP lease store ({name}) exceeds the 4 MiB safety limit."
-                ));
+                return Err(format!("{label} exceeds the 4 MiB safety limit."));
             }
-            if let Err(err) = read_bounded_json::<Vec<Value>>(&path, DEFAULT_JOURNAL_MAX_BYTES) {
-                return Err(format!(
-                    "Remote MCP lease store ({name}) is unreadable or corrupted (left intact): \
-                     {err}"
-                ));
-            }
+            read_bounded_json::<Vec<Value>>(&path, DEFAULT_JOURNAL_MAX_BYTES).map_err(|err| {
+                format!("{label} is unreadable or corrupted (left intact): {err}")
+            })?;
         }
     }
     Ok(())
@@ -1240,11 +1149,7 @@ impl ConfigTarget {
         Self {
             display: display_tilde_path(path, home),
             symlink: storage::reject_symlink_path(path).is_err(),
-            action: if fs::symlink_metadata(path).is_ok() {
-                "update"
-            } else {
-                "create"
-            },
+            action: pick(fs::symlink_metadata(path).is_ok(), "update", "create"),
         }
     }
 }
@@ -1268,11 +1173,7 @@ fn describe_preflight(
     }
     let primary_disp = &primary.display;
     let mcp_disp = &mcp.display;
-    let backup = if backup_exists {
-        "backup present"
-    } else {
-        "backup saved first"
-    };
+    let backup = pick(backup_exists, "backup present", "backup saved first");
     let wire_line = if wired {
         format!("Unwire restores {primary_disp} ({backup}) and removes the Cloak entry.")
     } else {
@@ -1433,35 +1334,24 @@ pub fn scan_installed_tools_blocking(
 }
 
 pub fn format_relative_age(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let secs = now.signed_duration_since(updated_at).num_seconds();
-    if secs < 0 {
-        updated_at.format("%Y-%m-%d %H:%M UTC").to_string()
-    } else if secs < 60 {
-        "Just now".into()
-    } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h ago", secs / 3600)
-    } else {
-        format!("{}d ago", secs / 86_400)
+    match now.signed_duration_since(updated_at).num_seconds() {
+        ..0 => updated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        0..60 => "Just now".into(),
+        secs @ 60..3600 => format!("{}m ago", secs / 60),
+        secs @ 3600..86_400 => format!("{}h ago", secs / 3600),
+        secs => format!("{}d ago", secs / 86_400),
     }
 }
 
 pub fn summarize_pack_scopes(pack: &ProjectContextPack) -> String {
-    let mut parts = vec![cloak_ui_kit::human_plural(
-        pack.approved_folders.len(),
-        "folder",
-        "folders",
-    )];
+    let folders = pack.approved_folders.len();
+    let providers = pack.allowed_providers.len();
+    let mut parts = vec![human_plural(folders, "folder", "folders")];
     if pack.output_folder.is_some() {
         parts.push("output scoped".into());
     }
-    if !pack.allowed_providers.is_empty() {
-        parts.push(cloak_ui_kit::human_plural(
-            pack.allowed_providers.len(),
-            "provider",
-            "providers",
-        ));
+    if providers > 0 {
+        parts.push(human_plural(providers, "provider", "providers"));
     }
     if let Some(cap) = pack.max_task_cost_micro_usd {
         parts.push(format!("cap {}", format_usd_micros(cap)));

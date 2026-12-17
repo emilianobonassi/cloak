@@ -5,6 +5,7 @@
 use crate::router::cloud_settings_anchor;
 use crate::spheres::local::{notebook_trust_label, runtime_kind_label};
 use crate::spheres::settings::SettingsAnchor;
+use cloak_core::PrivacyShield;
 use cloak_core::app_platform::MalibuHostProposal;
 use cloak_core::arkhai::{
     AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiEvidenceState, ArkhaiProposalStatus,
@@ -464,6 +465,10 @@ pub struct WorkItemRow {
     pub public_brief: Option<TaskmarketPublicBrief>,
 }
 
+fn note(label: &str, value: impl Into<String>) -> (String, String) {
+    (label.to_owned(), value.into())
+}
+
 impl WorkItemRow {
     fn base(tab: WorkTabId, id: String) -> Self {
         Self {
@@ -527,17 +532,12 @@ impl WorkItemRow {
         extra_body: &str,
         source_label: &str,
     ) -> Self {
-        let clean_title: String =
-            cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&sum.title)
-                .trim()
-                .chars()
-                .take(160)
-                .collect();
-        let body_src = if extra_body.is_empty() {
-            &sum.description_preview
-        } else {
-            extra_body
-        };
+        let clean_title: String = PrivacyShield::strip_invisible_smuggling_chars(&sum.title)
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        let body_src = pick(extra_body.is_empty(), &sum.description_preview, extra_body);
         let mut combined = clean_title.clone();
         for raw in [
             Some(body_src),
@@ -548,23 +548,24 @@ impl WorkItemRow {
         .flatten()
         {
             combined.push('\n');
-            combined.push_str(&cloak_core::PrivacyShield::strip_invisible_smuggling_chars(
-                raw,
-            ));
+            combined.push_str(&PrivacyShield::strip_invisible_smuggling_chars(raw));
         }
-        let secrets = cloak_core::PrivacyShield::detect_secrets(&combined);
+        let secrets = PrivacyShield::detect_secrets(&combined);
         let inj = cloak_core::taskmarket::scan_brief_for_prompt_injection(&combined);
         let flagged = sum.brief_safety.flagged || inj.flagged || !secrets.is_empty();
         let chain_id = sum.chain_id;
-        let network_label = task_network_label(chain_id);
+        let reward = match sum.net_reward_micro_usd {
+            0 => sum.reward_micro_usd,
+            net => net,
+        };
         let facet = match chain_id {
             Some(4217 | 42431) => "Tempo 4217",
             Some(8453 | 84532) => "Base 8453",
             _ => "Unknown",
         };
         let mut notes = vec![
-            ("Source".into(), source_label.to_owned()),
-            ("Network".into(), network_label),
+            note("Source", source_label),
+            note("Network", task_network_label(chain_id)),
         ];
         if flagged {
             let mut reasons = sum.brief_safety.reasons.clone();
@@ -579,14 +580,14 @@ impl WorkItemRow {
                     human_plural(secrets.len(), "secret pattern", "secret patterns")
                 ));
             }
-            notes.push((
-                "Safety Gate".into(),
+            notes.push(note(
+                "Safety Gate",
                 format!("Blocked from isolated Chat: {}", reasons.join("; ")),
             ));
         } else {
-            notes.push((
-                "Safety Scan".into(),
-                "Prompt-injection & secret scan clean; personal context excluded in Chat".into(),
+            notes.push(note(
+                "Safety Scan",
+                "Prompt-injection & secret scan clean; personal context excluded in Chat",
             ));
         }
         let summary_brief = TaskmarketPublicBrief {
@@ -611,13 +612,7 @@ impl WorkItemRow {
             } else {
                 sum.status.clone().unwrap_or_else(|| "Live Task".into())
             },
-            amount_micro_usd: (!sum.net_reward_unknown
-                && (sum.net_reward_micro_usd > 0 || sum.reward_micro_usd > 0))
-                .then_some(if sum.net_reward_micro_usd > 0 {
-                    sum.net_reward_micro_usd
-                } else {
-                    sum.reward_micro_usd
-                }),
+            amount_micro_usd: (!sum.net_reward_unknown && reward > 0).then_some(reward),
             amount_display: sum.net_reward_unknown.then(|| "Open auction".into()),
             chain_id,
             needs_reconcile: false,
@@ -630,12 +625,7 @@ impl WorkItemRow {
     }
 
     pub fn from_taskmarket_detail(detail: &RichTaskDetail, api_base: &str) -> Self {
-        let description = if detail.description.trim().is_empty() {
-            detail.summary.description_preview.clone()
-        } else {
-            detail.description.clone()
-        };
-        let feedback = nonblank(detail.feedback.as_deref());
+        let summary = &detail.summary;
         let acceptance_checks_json = if !detail.checks.is_empty() {
             serde_json::to_string(&detail.checks).ok()
         } else {
@@ -645,23 +635,16 @@ impl WorkItemRow {
                 .and_then(|v| serde_json::to_string(v).ok())
                 .or_else(|| Some("[]".into()))
         };
-        let summary = &detail.summary;
+        let metric = |value: &Option<String>, fallback: &Option<String>| {
+            nonblank(value.as_deref().or(fallback.as_deref()))
+        };
         let brief = TaskmarketPublicBrief {
-            description,
-            feedback,
+            description: nonblank(Some(&detail.description))
+                .unwrap_or_else(|| summary.description_preview.clone()),
+            feedback: nonblank(detail.feedback.as_deref()),
             acceptance_checks_json,
-            metric_description: nonblank(
-                detail
-                    .metric_description
-                    .as_deref()
-                    .or(summary.metric_description.as_deref()),
-            ),
-            metric_target: nonblank(
-                detail
-                    .metric_target
-                    .as_deref()
-                    .or(summary.metric_target.as_deref()),
-            ),
+            metric_description: metric(&detail.metric_description, &summary.metric_description),
+            metric_target: metric(&detail.metric_target, &summary.metric_target),
             is_full_detail: true,
         };
         let extra = std::iter::once(brief.description.as_str())
@@ -669,10 +652,8 @@ impl WorkItemRow {
             .collect::<Vec<_>>()
             .join("\n");
         let mut row = Self::from_taskmarket_summary(summary, &extra, api_base);
-        row.detail_notes.push((
-            "Public Brief".into(),
-            "Full task detail resolved & scanned".into(),
-        ));
+        row.detail_notes
+            .push(note("Public Brief", "Full task detail resolved & scanned"));
         row.public_brief = Some(brief);
         row
     }
@@ -680,95 +661,69 @@ impl WorkItemRow {
     pub fn from_arkhai_deal(deal: &AlkahestDeal) -> Self {
         let in_flight = is_arkhai_deal_in_flight(deal);
         let stage_label = arkhai_stage_label(deal.stage);
-        let facet = if matches!(
-            deal.stage,
-            AlkahestStage::Reclaimable | AlkahestStage::Disputed
-        ) {
-            "Reclaimable"
-        } else if in_flight || deal.stage == AlkahestStage::ArbiterCheck {
-            "Pending Reconcile"
-        } else if deal.stage == AlkahestStage::Demand {
-            "Lockable"
-        } else {
-            "All"
+        let facet = match deal.stage {
+            AlkahestStage::Reclaimable | AlkahestStage::Disputed => "Reclaimable",
+            _ if in_flight || deal.stage == AlkahestStage::ArbiterCheck => "Pending Reconcile",
+            AlkahestStage::Demand => "Lockable",
+            _ => "All",
         };
         let has_live_tx = deal.live_broadcast
             && (deal.approve_tx_hash.is_some()
                 || deal.escrow_tx_hash.is_some()
                 || deal.escrow_uid.is_some());
-        let prop_op = if in_flight {
-            None
-        } else {
-            match deal.stage {
-                AlkahestStage::Demand if !has_live_tx => Some("arkhai.erc7730_lock.v3".into()),
-                AlkahestStage::Reclaimable | AlkahestStage::Disputed
-                    if !deal.live_broadcast || deal.escrow_uid.is_some() =>
-                {
-                    Some("arkhai.erc7730_reclaim.v3".into())
-                }
-                _ => None,
+        let prop_op = match deal.stage {
+            _ if in_flight => None,
+            AlkahestStage::Demand if !has_live_tx => Some("arkhai.erc7730_lock.v3".into()),
+            AlkahestStage::Reclaimable | AlkahestStage::Disputed
+                if !deal.live_broadcast || deal.escrow_uid.is_some() =>
+            {
+                Some("arkhai.erc7730_reclaim.v3".into())
             }
+            _ => None,
         };
+        let terms = &deal.terms;
+        let network = deal.network.label();
+        let evidence = arkhai_evidence_label(deal.evidence_state);
+        let arbiter = deal.arbiter_kind.as_str();
+        let step_a = end_truncate(&terms.approval_digest_a, 18);
+        let step_b = end_truncate(&terms.approval_digest_b, 18);
         let mut notes = vec![
-            (
-                "Mode".into(),
-                pick(deal.live_broadcast, "Live On-Chain", "Local Simulation").into(),
+            note(
+                "Mode",
+                pick(deal.live_broadcast, "Live On-Chain", "Local Simulation"),
             ),
-            (
-                "Stage".into(),
-                format!(
-                    "{stage_label} · {} · {}",
-                    deal.network.label(),
-                    arkhai_evidence_label(deal.evidence_state)
-                ),
+            note("Stage", format!("{stage_label} · {network} · {evidence}")),
+            note(
+                "Reclaim Deadline",
+                format!("{} · Arbiter {arbiter}", terms.reclaim_deadline_utc),
             ),
-            (
-                "Reclaim Deadline".into(),
-                format!(
-                    "{} · Arbiter {}",
-                    deal.terms.reclaim_deadline_utc,
-                    deal.arbiter_kind.as_str()
-                ),
-            ),
-            (
-                "Step A / B".into(),
-                format!(
-                    "{} / {}",
-                    end_truncate(&deal.terms.approval_digest_a, 18),
-                    end_truncate(&deal.terms.approval_digest_b, 18)
-                ),
-            ),
+            note("Step A / B", format!("{step_a} / {step_b}")),
         ];
         if let Some(rep) = &deal.hardware_report {
-            notes.push((
-                "Hardware Truth".into(),
-                pick(rep.passed, "PASS", "FAIL").into(),
-            ));
+            notes.push(note("Hardware Truth", pick(rep.passed, "PASS", "FAIL")));
         }
         let identifier = deal
             .escrow_contract
             .clone()
             .or_else(|| deal.network.escrow_contract().map(str::to_string))
-            .unwrap_or_else(|| deal.terms.approval_digest_b.clone());
+            .unwrap_or_else(|| terms.approval_digest_b.clone());
         Self {
             title: format!(
                 "{} · {} × {} ({} h)",
-                deal.terms.reference,
-                deal.terms.gpu_count,
-                deal.terms.gpu.as_str(),
-                deal.terms.hours
+                terms.reference,
+                terms.gpu_count,
+                terms.gpu.as_str(),
+                terms.hours
             ),
             subtitle: format!(
-                "{} · {} · {}",
-                deal.network.label(),
-                stage_label,
+                "{network} · {stage_label} · {}",
                 pick(deal.live_broadcast, "Live On-Chain", "Simulation")
             ),
             identifier,
             facet: facet.into(),
             status_label: stage_label.into(),
-            amount_micro_usd: deal.terms.total_cents.checked_mul(10_000),
-            amount_display: Some(format!("{} USDC", format_usd_cents(deal.terms.total_cents))),
+            amount_micro_usd: terms.total_cents.checked_mul(10_000),
+            amount_display: Some(format!("{} USDC", format_usd_cents(terms.total_cents))),
             chain_id: Some(deal.network.chain_id()),
             needs_reconcile: in_flight
                 || matches!(
@@ -782,6 +737,7 @@ impl WorkItemRow {
     }
 
     pub fn from_arkhai_proposal(prop: &AgentDealProposal) -> Self {
+        let terms = &prop.terms;
         let pending = prop.status == ArkhaiProposalStatus::PendingOwnerApproval;
         let status_label = match prop.status {
             ArkhaiProposalStatus::PendingOwnerApproval => "Pending Owner Approval",
@@ -791,37 +747,32 @@ impl WorkItemRow {
         Self {
             title: format!(
                 "Agent Proposal · {} ({} × {} · {} h)",
-                prop.terms.reference,
-                prop.terms.gpu_count,
-                prop.terms.gpu.as_str(),
-                prop.terms.hours
+                terms.reference,
+                terms.gpu_count,
+                terms.gpu.as_str(),
+                terms.hours
             ),
             subtitle: format!("From {} · {}", prop.caller_label, prop.rationale),
-            identifier: prop.terms.approval_digest_a.clone(),
+            identifier: terms.approval_digest_a.clone(),
             facet: pick(pending, "Lockable", "All").into(),
             status_label: status_label.into(),
-            amount_micro_usd: prop.terms.total_cents.checked_mul(10_000),
-            amount_display: Some(format!("{} USDC", format_usd_cents(prop.terms.total_cents))),
+            amount_micro_usd: terms.total_cents.checked_mul(10_000),
+            amount_display: Some(format!("{} USDC", format_usd_cents(terms.total_cents))),
             needs_reconcile: pending,
             proposal_operation_id: pending.then(|| "arkhai.approve_agent_proposal.v3".into()),
             detail_notes: vec![
-                ("Caller".into(), prop.caller_label.clone()),
-                (
-                    "Origin".into(),
-                    pick(prop.is_remote, "Remote MCP", "Local MCP").into(),
-                ),
-                ("Rationale".into(), prop.rationale.clone()),
-                (
-                    "Reclaim Deadline".into(),
-                    prop.terms.reclaim_deadline_utc.clone(),
-                ),
-                ("Step A Digest".into(), prop.terms.approval_digest_a.clone()),
+                note("Caller", &prop.caller_label),
+                note("Origin", pick(prop.is_remote, "Remote MCP", "Local MCP")),
+                note("Rationale", &prop.rationale),
+                note("Reclaim Deadline", &terms.reclaim_deadline_utc),
+                note("Step A Digest", &terms.approval_digest_a),
             ],
             ..Self::base(WorkTabId::Arkhai, prop.proposal_id.clone())
         }
     }
 
     pub fn from_bio_notebook(doc: &NotebookDocument) -> Self {
+        let trust = notebook_trust_label(doc.trust_state);
         let is_bioemu = doc.title.to_ascii_lowercase().contains("bioemu")
             || doc
                 .dependencies
@@ -836,37 +787,35 @@ impl WorkItemRow {
         Self {
             title: doc.title.clone(),
             subtitle: format!(
-                "marimo {} · {} · {}",
+                "marimo {} · {} · {trust}",
                 doc.provenance.marimo_version,
-                human_plural(doc.cells.len(), "cell", "cells"),
-                notebook_trust_label(doc.trust_state)
+                human_plural(doc.cells.len(), "cell", "cells")
             ),
             identifier: doc.source_path.to_string_lossy().into_owned(),
             facet: pick(is_bioemu, "BioEmu2", "Evidence").into(),
-            status_label: notebook_trust_label(doc.trust_state).into(),
+            status_label: trust.into(),
             needs_reconcile: pending_edits > 0 || pending_pub > 0,
             detail_notes: vec![
-                (
-                    "Runtime".into(),
-                    runtime_kind_label(doc.runtime_kind).into(),
-                ),
-                ("Network".into(), doc.network_policy.label()),
-                (
-                    "Dependencies".into(),
+                note("Runtime", runtime_kind_label(doc.runtime_kind)),
+                note("Network", doc.network_policy.label()),
+                note(
+                    "Dependencies",
                     if doc.dependencies.is_empty() {
                         "Pure Python stdlib".into()
                     } else {
                         doc.dependencies.join(", ")
                     },
                 ),
-                ("Pending Edits".into(), pending_edits.to_string()),
-                ("Pending Publishes".into(), pending_pub.to_string()),
+                note("Pending Edits", pending_edits.to_string()),
+                note("Pending Publishes", pending_pub.to_string()),
             ],
             ..Self::base(WorkTabId::Bio, doc.document_id.clone())
         }
     }
 
     pub fn from_bio_science_op(op: &ScienceOperation) -> Self {
+        let kind = science_op_kind_label(op.kind);
+        let phase = science_op_phase_label(op.phase);
         let needs_rec = matches!(
             op.phase,
             ScienceOpPhase::Prepared | ScienceOpPhase::Reconciling
@@ -877,18 +826,15 @@ impl WorkItemRow {
             identifier: op
                 .target_lab_id
                 .clone()
-                .unwrap_or_else(|| format!("science: {}", science_op_kind_label(op.kind))),
+                .unwrap_or_else(|| format!("science: {kind}")),
             facet: pick(op.target_lab_id.is_some(), "Molecule Lab", "IP X-Ray").into(),
-            status_label: science_op_phase_label(op.phase).into(),
+            status_label: phase.into(),
             amount_micro_usd: op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd),
             needs_reconcile: needs_rec,
             detail_notes: vec![
-                ("Kind".into(), science_op_kind_label(op.kind).into()),
-                ("Phase".into(), science_op_phase_label(op.phase).into()),
-                (
-                    "Privacy".into(),
-                    science_privacy_label(op.privacy_profile).into(),
-                ),
+                note("Kind", kind),
+                note("Phase", phase),
+                note("Privacy", science_privacy_label(op.privacy_profile)),
             ],
             ..Self::base(WorkTabId::Bio, op.op_id.to_string())
         }
@@ -907,13 +853,10 @@ impl WorkItemRow {
             status_label: r.status.clone(),
             amount_micro_usd: r.estimated_micro_usd,
             detail_notes: vec![
-                ("Residency".into(), r.residency.label().into()),
-                ("Endpoint".into(), r.endpoint_host.clone()),
-                ("Timestamp".into(), r.timestamp.to_rfc3339()),
-                (
-                    "Store Prompts".into(),
-                    r.store_prompts_posture.honesty_label().into(),
-                ),
+                note("Residency", r.residency.label()),
+                note("Endpoint", &r.endpoint_host),
+                note("Timestamp", r.timestamp.to_rfc3339()),
+                note("Store Prompts", r.store_prompts_posture.honesty_label()),
             ],
             ..Self::base(WorkTabId::Pearl, r.id.clone())
         }
@@ -951,13 +894,13 @@ impl WorkItemRow {
             proposal_operation_id: (op.status == PoidhOpStatus::Prepared)
                 .then(|| "poidh.review_prepared_tx.v3".into()),
             detail_notes: vec![
-                ("Contract".into(), op.contract_address.clone()),
-                ("Selector".into(), op.selector.clone()),
-                (
-                    "Verified via Tor".into(),
-                    pick(op.verified_via_tor, "Yes", "Direct HTTPS").into(),
+                note("Contract", &op.contract_address),
+                note("Selector", &op.selector),
+                note(
+                    "Verified via Tor",
+                    pick(op.verified_via_tor, "Yes", "Direct HTTPS"),
                 ),
-                ("Intent Hash".into(), op.reviewed_intent_hash.clone()),
+                note("Intent Hash", &op.reviewed_intent_hash),
             ],
             ..Self::base(WorkTabId::Poidh, op.op_id.clone())
         }
@@ -978,13 +921,13 @@ impl WorkItemRow {
             amount_display: Some(format!("{} ETH", item.amount_eth)),
             chain_id: Some(item.chain_id),
             detail_notes: vec![
-                ("Network".into(), item.network.display_name().into()),
-                ("On-Chain ID".into(), item.on_chain_id.to_string()),
-                (
-                    "Type".into(),
-                    pick(item.is_multiplayer, "Open (Multiplayer)", "Solo").into(),
+                note("Network", item.network.display_name()),
+                note("On-Chain ID", item.on_chain_id.to_string()),
+                note(
+                    "Type",
+                    pick(item.is_multiplayer, "Open (Multiplayer)", "Solo"),
                 ),
-                ("Issuer".into(), item.issuer.clone()),
+                note("Issuer", &item.issuer),
             ],
             ..Self::base(
                 WorkTabId::Poidh,
@@ -1002,9 +945,9 @@ impl WorkItemRow {
             status_label: "Cached Offline".into(),
             chain_id: Some(1),
             detail_notes: vec![
-                ("Route".into(), snap.route.record_kind_label().into()),
-                ("As Of".into(), snap.as_of.clone()),
-                ("Received At".into(), snap.received_at.clone()),
+                note("Route", snap.route.record_kind_label()),
+                note("As Of", &snap.as_of),
+                note("Received At", &snap.received_at),
             ],
             ..Self::base(WorkTabId::Imd, format!("imd-cache-{key}"))
         }
@@ -1022,9 +965,9 @@ impl WorkItemRow {
             needs_reconcile: pending,
             proposal_operation_id: pending.then(|| "imd.review_request_proposal.v3".into()),
             detail_notes: vec![
-                ("Output Kind".into(), prop.output_kind.clone()),
-                ("Boundary".into(), prop.boundary_notice.clone()),
-                ("Created".into(), prop.created_at.clone()),
+                note("Output Kind", &prop.output_kind),
+                note("Boundary", &prop.boundary_notice),
+                note("Created", &prop.created_at),
             ],
             ..Self::base(WorkTabId::Imd, prop.proposal_id.clone())
         }
@@ -1042,10 +985,10 @@ impl WorkItemRow {
             status_label: "Quarantined".into(),
             flagged_untrusted: true,
             detail_notes: vec![
-                ("File Size".into(), format_bytes(bytes)),
-                (
-                    "Quarantine Guard".into(),
-                    "Read-only inspection; untrusted payload never auto-executed".into(),
+                note("File Size", format_bytes(bytes)),
+                note(
+                    "Quarantine Guard",
+                    "Read-only inspection; untrusted payload never auto-executed",
                 ),
             ],
             ..Self::base(WorkTabId::Imd, format!("imd-quarantine-{name}"))
@@ -1072,9 +1015,9 @@ impl WorkItemRow {
             needs_reconcile: pending,
             proposal_operation_id: pending.then(|| "malibu.review_host_proposal.v3".into()),
             detail_notes: vec![
-                ("Kind".into(), prop.kind.clone()),
-                ("Proposed By".into(), prop.proposed_by.clone()),
-                ("Created".into(), prop.created_at.clone()),
+                note("Kind", &prop.kind),
+                note("Proposed By", &prop.proposed_by),
+                note("Created", &prop.created_at),
             ],
             ..Self::base(WorkTabId::Malibu, prop.id.clone())
         }
@@ -1210,7 +1153,7 @@ impl IsolatedTaskmarketDraft {
         fallback_preview: &str,
     ) -> Result<Self, String> {
         let strip = |raw: &str| {
-            cloak_core::PrivacyShield::strip_invisible_smuggling_chars(raw)
+            PrivacyShield::strip_invisible_smuggling_chars(raw)
                 .trim()
                 .to_owned()
         };
@@ -1233,7 +1176,7 @@ impl IsolatedTaskmarketDraft {
             .collect::<Vec<_>>()
             .join("\n");
         let [clean_feedback, clean_checks, clean_metric, clean_target] = fields;
-        if !cloak_core::PrivacyShield::detect_secrets(&scan_corpus).is_empty() {
+        if !PrivacyShield::detect_secrets(&scan_corpus).is_empty() {
             return Err("Task brief contains secret-like text and was blocked from Chat.".into());
         }
         let inj = cloak_core::taskmarket::scan_brief_for_prompt_injection(&scan_corpus);
@@ -1715,87 +1658,58 @@ pub fn evaluate_action_graph(i: ActionGraphInput) -> Vec<ActionBlocker> {
 
 /// Dev-only BreakUI `One` preview row per tab — strictly excluded from `BreakUiMode::Normal`.
 fn preview_one_row(tab: WorkTabId) -> WorkItemRow {
-    let sp = tab.spec();
-    let facet = sp.facets_pipe.split('|').nth(1).unwrap_or("All").to_owned();
-    let (id, title, ident, status, micros, disp, chain, flags, op) = match tab {
-        WorkTabId::Taskmarket => (
-            "tm-base-8453-042",
-            "Highlighted Base 8453 task · RFC 8785 JCS audit",
-            "https://taskmarket.dev/tasks/0xfea6e38bafdd556e898c68eeae96668d506dcd87",
-            "Highlighted",
-            Some(18_500_000),
-            None,
-            Some(8453),
-            4u8,
-            Some("taskmarket.claim_and_stage.v3"),
-        ),
-        WorkTabId::Visa => (
-            "tm-tempo-4217-01",
-            "Summarize changelog (0.000000 OUSD stake)",
-            "visa:taskmarket:submit:tm-tempo-4217-01",
-            "0 OUSD Stake",
-            Some(4_250_000),
-            Some("4.25 OUSD"),
-            Some(4217),
-            0,
-            Some("visa.submit_free"),
-        ),
-        WorkTabId::Arkhai => (
-            "ark-deal-01",
-            "SCM Escrow #91e4 · GPU eval fulfillment",
-            "0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0",
-            "Preview",
-            Some(42_000_000),
-            Some("42.00 USDC"),
-            Some(8453),
-            1,
-            Some("arkhai.erc7730_lock.v3"),
-        ),
-        WorkTabId::Imd => (
-            "imd-quote-01",
-            "IMD Worker Report · Offline quote #imd-8841",
-            "imd:order:8841:permit2",
-            "Quote Ready",
-            Some(1_250_000),
-            None,
-            Some(8453),
-            1,
-            Some("imd.checkout_paid_order.v3"),
-        ),
-        _ => (
-            "preview-01",
-            sp.label,
-            sp.mcp_domain,
-            "Preview",
-            None,
-            None,
-            None,
-            0,
-            None,
-        ),
-    };
-    let row_id = if id == "preview-01" {
-        format!("{}-{id}", sp.slug)
-    } else {
-        id.to_owned()
-    };
-    WorkItemRow {
-        id: row_id,
-        tab,
-        title: title.into(),
-        subtitle: sp.subtitle.into(),
-        identifier: ident.into(),
-        facet,
+    let spec = tab.spec();
+    let preview = |id, status: &str| WorkItemRow {
+        subtitle: spec.subtitle.into(),
+        facet: spec.facets_pipe.split('|').nth(1).unwrap_or("All").into(),
         status_label: status.into(),
-        amount_micro_usd: micros,
-        amount_display: disp.map(str::to_owned),
-        chain_id: chain,
-        needs_reconcile: (flags & 1) != 0,
-        flagged_untrusted: (flags & 2) != 0,
-        supports_isolated_draft: (flags & 4) != 0,
-        proposal_operation_id: op.map(str::to_owned),
-        detail_notes: vec![("Preview".into(), "Dev /break-ui single-row fixture".into())],
-        public_brief: None,
+        detail_notes: vec![note("Preview", "Dev /break-ui single-row fixture")],
+        ..WorkItemRow::base(tab, id)
+    };
+    match tab {
+        WorkTabId::Taskmarket => WorkItemRow {
+            title: "Highlighted Base 8453 task · RFC 8785 JCS audit".into(),
+            identifier: "https://taskmarket.dev/tasks/0xfea6e38bafdd556e898c68eeae96668d506dcd87"
+                .into(),
+            amount_micro_usd: Some(18_500_000),
+            chain_id: Some(8453),
+            supports_isolated_draft: true,
+            proposal_operation_id: Some("taskmarket.claim_and_stage.v3".into()),
+            ..preview("tm-base-8453-042".into(), "Highlighted")
+        },
+        WorkTabId::Visa => WorkItemRow {
+            title: "Summarize changelog (0.000000 OUSD stake)".into(),
+            identifier: "visa:taskmarket:submit:tm-tempo-4217-01".into(),
+            amount_micro_usd: Some(4_250_000),
+            amount_display: Some("4.25 OUSD".into()),
+            chain_id: Some(4217),
+            proposal_operation_id: Some("visa.submit_free".into()),
+            ..preview("tm-tempo-4217-01".into(), "0 OUSD Stake")
+        },
+        WorkTabId::Arkhai => WorkItemRow {
+            title: "SCM Escrow #91e4 · GPU eval fulfillment".into(),
+            identifier: "0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0".into(),
+            amount_micro_usd: Some(42_000_000),
+            amount_display: Some("42.00 USDC".into()),
+            chain_id: Some(8453),
+            needs_reconcile: true,
+            proposal_operation_id: Some("arkhai.erc7730_lock.v3".into()),
+            ..preview("ark-deal-01".into(), "Preview")
+        },
+        WorkTabId::Imd => WorkItemRow {
+            title: "IMD Worker Report · Offline quote #imd-8841".into(),
+            identifier: "imd:order:8841:permit2".into(),
+            amount_micro_usd: Some(1_250_000),
+            chain_id: Some(8453),
+            needs_reconcile: true,
+            proposal_operation_id: Some("imd.checkout_paid_order.v3".into()),
+            ..preview("imd-quote-01".into(), "Quote Ready")
+        },
+        _ => WorkItemRow {
+            title: spec.label.into(),
+            identifier: spec.mcp_domain.into(),
+            ..preview(format!("{}-preview-01", spec.slug), "Preview")
+        },
     }
 }
 
@@ -1815,32 +1729,29 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
         fs.next().unwrap_or("All"),
         tab.slug(),
     );
+    let first_id = if matches!(tab, WorkTabId::Taskmarket | WorkTabId::Visa) {
+        "tm-tempo-4217-01".into()
+    } else {
+        format!("{s}-wc-1")
+    };
     vec![
         WorkItemRow {
-            id: if matches!(tab, WorkTabId::Taskmarket | WorkTabId::Visa) {
-                "tm-tempo-4217-01".into()
-            } else {
-                format!("{s}-wc-1")
-            },
-            tab,
             title: format!("{WORST_NAME} · Verification (Phase 2C+2D)"),
             subtitle: format!("{WORST_EMAIL} · https://registry.arkhai.io/escrows/0x91e4"),
             identifier: "0x91e4f2b8c04d3a7f6100a9e2b3c4d5e6f7a8b9c0ff112233".into(),
             facet: f1.into(),
             status_label: "Awaiting Approval".into(),
             amount_micro_usd: Some(999_999_990_000),
-            amount_display: None,
             chain_id: Some(4217),
             needs_reconcile: true,
-            flagged_untrusted: false,
             supports_isolated_draft: tab == WorkTabId::Taskmarket,
             proposal_operation_id: Some(format!("{s}.worst_case_review.v3")),
             detail_notes: vec![
-                ("Literal Escaping".into(), WORST_MARKUP.into()),
-                ("Multiline".into(), WORST_MULTILINE.into()),
-                ("Suffix".into(), WORST_SUFFIX_NAME.into()),
+                note("Literal Escaping", WORST_MARKUP),
+                note("Multiline", WORST_MULTILINE),
+                note("Suffix", WORST_SUFFIX_NAME),
             ],
-            public_brief: None,
+            ..WorkItemRow::base(tab, first_id)
         },
         WorkItemRow {
             title: WORST_SHORT_NAME.into(),
@@ -1860,7 +1771,7 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
             amount_micro_usd: Some(0),
             amount_display: Some("$0.00".into()),
             flagged_untrusted: true,
-            detail_notes: vec![("Script Safety".into(), "Tall diacritics & RTL".into())],
+            detail_notes: vec![note("Script Safety", "Tall diacritics & RTL")],
             ..WorkItemRow::base(tab, format!("{s}-wc-3"))
         },
     ]
@@ -1868,32 +1779,30 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
 
 fn huge_rows(tab: WorkTabId, count: usize) -> Vec<WorkItemRow> {
     let spec = tab.spec();
-    let facets: Vec<&str> = spec.facets_pipe.split('|').skip(1).collect();
+    let mut facets = spec.facets_pipe.split('|').skip(1).cycle();
     (0..count)
         .map(|idx| {
-            let facet = if facets.is_empty() {
-                "All"
-            } else {
-                facets[idx % facets.len()]
-            };
+            let facet = facets.next().unwrap_or("All");
+            let number = idx + 1;
+            let needs_reconcile = idx.is_multiple_of(17);
             WorkItemRow {
-                id: format!("{}-row-{:04}", tab.slug(), idx + 1),
+                id: format!("{}-row-{number:04}", spec.slug),
                 tab,
-                title: format!("{} #{:04} · {facet} verification job", spec.label, idx + 1),
-                subtitle: format!("Virtualized entry {} of {count}", idx + 1),
-                identifier: format!("0x{:08x}a4f9{:08x}c21e", idx + 1, (idx + 1) * 7919),
+                title: format!("{} #{number:04} · {facet} verification job", spec.label),
+                subtitle: format!("Virtualized entry {number} of {count}"),
+                identifier: format!("0x{number:08x}a4f9{:08x}c21e", number * 7919),
                 facet: facet.into(),
-                status_label: pick(idx.is_multiple_of(17), "Needs Reconcile", "Ready").into(),
+                status_label: pick(needs_reconcile, "Needs Reconcile", "Ready").into(),
                 amount_micro_usd: Some(((idx as u64 % 500) + 1) * 250_000),
                 amount_display: None,
                 chain_id: Some([8453, 4217, 42161][idx % 3]),
-                needs_reconcile: idx.is_multiple_of(17),
+                needs_reconcile,
                 flagged_untrusted: idx.is_multiple_of(43),
                 supports_isolated_draft: tab == WorkTabId::Taskmarket,
                 proposal_operation_id: idx
                     .is_multiple_of(11)
-                    .then(|| format!("{}.op_{:04}.v3", tab.slug(), idx + 1)),
-                detail_notes: vec![("Virtualization".into(), "GPUI v_virtual_list".into())],
+                    .then(|| format!("{}.op_{number:04}.v3", spec.slug)),
+                detail_notes: vec![note("Virtualization", "GPUI v_virtual_list")],
                 public_brief: None,
             }
         })
