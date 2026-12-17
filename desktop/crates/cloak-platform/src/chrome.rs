@@ -319,6 +319,7 @@ sub_route_enum! {
             "opengradient-verified"
         ],
         Blackthorn => "blackthorn" | ["arcium"],
+        Gray => "gray" | ["gray.ai", "grayai", "gray_ai", "gray-ai", "megaeth_gray", "megaeth-gray"],
         Activity => "activity",
     }
 }

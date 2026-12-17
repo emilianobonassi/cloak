@@ -596,12 +596,14 @@ fn unavailable_code(route: DoorRoute) -> &'static str {
         DoorRoute::Engy => "engy_unavailable", DoorRoute::DeepInfra => "deepinfra_unavailable",
         DoorRoute::AkashMl => "akashml_unavailable",
         DoorRoute::Malibu => "malibu_unavailable",
+        DoorRoute::Gray => "gray_unavailable",
         DoorRoute::Antseed => "antseed_unavailable",
         DoorRoute::Chutes => "chutes_unavailable",
         DoorRoute::OrbioIncognito => "orbio_incognito_unavailable", DoorRoute::OrbioGateway => "orbio_gateway_unavailable",
         DoorRoute::OpenGradientPrivate => "opengradient_private_unavailable",
         DoorRoute::OpenGradientVerified => "opengradient_verified_unavailable", DoorRoute::Phala => "phala_unavailable",
         DoorRoute::Pearl => "pearl_unavailable",
+        DoorRoute::Blackthorn => "blackthorn_unavailable",
     }
 }
 
@@ -682,9 +684,10 @@ fn effective_model(
         DoorRoute::Venice => pick.ok_or_else(|| miss("venice_unavailable", "Venice lists no private models right now.")),
         DoorRoute::Surplus => pick.ok_or_else(|| miss("surplus_unavailable", "Surplus Intelligence lists no models right now.")),
         DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy
-        | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes
+        | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Gray | DoorRoute::Antseed | DoorRoute::Chutes
         | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
-        | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala => {
+        | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala
+        | DoorRoute::Blackthorn => {
             pick.ok_or_else(|| miss(unavailable_code(route), &format!("{} lists no models right now.", route.provider_name())))
         }
         DoorRoute::Tempo | DoorRoute::Zkapi if anthropic || is_virtual_alias || matches!(asked, "cloak" | "cloak/cloak") => {
@@ -1874,6 +1877,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 (DoorRoute::DeepInfra, _) => (SpendFundingKind::AccountCredit, None, "deepinfra", "DeepInfra credits"),
                 (DoorRoute::AkashMl, _) => (SpendFundingKind::AccountCredit, None, "akashml", "AkashML credits"),
                 (DoorRoute::Malibu, _) => (SpendFundingKind::AccountCredit, None, "malibu", "Malibu quota"),
+                (DoorRoute::Gray, _) => (SpendFundingKind::AccountCredit, None, "gray", "Gray gCREDIT"),
                 (DoorRoute::Antseed, _) => (SpendFundingKind::WalletPayment, Some(PaymentNetworkId::Base), "antseed", "USDC"),
                 (DoorRoute::Chutes, _) => (SpendFundingKind::AccountCredit, None, "chutes", "Chutes credits"),
                 (DoorRoute::OrbioIncognito, _) => (SpendFundingKind::AccountCredit, None, "orbio_incognito", "Orbio USD"),
@@ -1882,6 +1886,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                 (DoorRoute::OpenGradientVerified, _) => (SpendFundingKind::WalletPayment, Some(PaymentNetworkId::Base), "opengradient_verified", "OPG"),
                 (DoorRoute::Phala, _) => (SpendFundingKind::AccountCredit, None, "phala", "Phala credits"),
                 (DoorRoute::Pearl, _) => (SpendFundingKind::AccountCredit, None, "pearl", "Pearl USD credits"),
+                (DoorRoute::Blackthorn, _) => (SpendFundingKind::AccountCredit, None, "blackthorn", "Blackthorn credits"),
                 (DoorRoute::Tempo | DoorRoute::Local, _) => (SpendFundingKind::WalletPayment, Some(PaymentNetworkId::Tempo), "boundless", "USDC.e"),
             };
             let policy = g.config.spend_policy.clone();

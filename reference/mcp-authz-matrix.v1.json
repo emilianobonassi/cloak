@@ -191,6 +191,22 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "siwa-mcp-site-coupling"
+    },
+    {
+      "domainId": "blackthorn",
+      "prefixes": ["cloak_blackthorn_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": false,
+      "reviewedBy": "blackthorn-cloud-provider"
+    },
+    {
+      "domainId": "gray",
+      "prefixes": ["cloak_gray_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "megaeth-gray-gpui"
     }
   ]
 }

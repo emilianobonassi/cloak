@@ -10,7 +10,7 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     let mut ctx = RuntimePrivacyContext::default();
     let tax = reg.evaluate_taxonomy(&ctx);
     assert_eq!(tax.tags.len(), 6);
-    assert_eq!(tax.providers.len(), 16);
+    assert_eq!(tax.providers.len(), 18);
     let modes_of = |id: &str| {
         tax.providers.iter().find(|p| p.provider_id == id).expect(id).modes.clone()
     };
@@ -70,12 +70,20 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     assert!(provider_matches_tags(&phala, &[CloudPrivacyTag::Attested, CloudPrivacyTag::Zdr]));
     assert!(!provider_matches_tags(&phala, &[CloudPrivacyTag::E2ee]) && !provider_matches_tags(&phala, &[CloudPrivacyTag::AnonNet]));
 
-    // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML are Standard.
-    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu"] {
+    // Arcium Blackthorn: GPU-only CC + 3-party MPC (e2ee+attested), no CPU TEE, never claims Unlinkable/AnonNet.
+    let bt = modes_of("blackthorn");
+    assert!(provider_matches_tags(&bt, &[CloudPrivacyTag::E2ee, CloudPrivacyTag::Attested]));
+    assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Standard]));
+    assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Unlinkable]));
+
+    // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML, Malibu, Gray are Standard.
+    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu", "gray"] {
         let m = modes_of(id);
         assert!(provider_matches_tags(&m, &[CloudPrivacyTag::Standard]), "{id} should match Standard");
         assert!(!provider_matches_tags(&m, &[CloudPrivacyTag::Zdr]), "{id} must not claim ZDR by default");
     }
+    assert_eq!(reg.get("gray").unwrap().privacy_matrix.verification_status, VerificationStatus::ProofReceivedUnverified);
+    assert_eq!(reg.get("gray").unwrap().privacy_matrix.plaintext_access, PlaintextAccess::ServingHostOnly);
     assert_eq!(reg.get("akashml").unwrap().privacy_matrix.retention_policy.kind, RetentionPolicyKind::TransientWithErrorLogException { days: 30 });
 
     // Enabling Tor + OpenRouter ZDR + Venice All Tiers dynamically updates enforced tags.

@@ -1,8 +1,9 @@
-//! Schema-driven catalog for Cloud & Credits (Overview, 18 provider groups incl. Antseed &
-//! Arcium Blackthorn GPU-CC, and Activity). Every route resolves strictly by stable `route_id`
-//! from `ProviderRegistry::bundled()` — missing routes NEVER silently substitute another provider.
+//! Cloud & Credits resolves each route by stable ID from the bundled provider registry.
 
 use super::state::{OpenGradientTab, OrbioModeTab};
+pub use cloak_core::blackthorn::{
+    BLACKTHORN_PINNED_MPC_PARTIES, compute_policy_sha256 as compute_blackthorn_policy_sha256,
+};
 use cloak_core::hyperv_guest::zkapi_supported_on_platform;
 use cloak_core::provider_catalog::{CatalogModelEntry, SignedCatalog};
 use cloak_core::provider_registry::{
@@ -11,7 +12,6 @@ use cloak_core::provider_registry::{
     ProviderRegistry, RuntimePrivacyContext, TorSupportPolicy, VerificationStatus,
 };
 use cloak_core::security_profile::{PlatformKind, SecurityProfile};
-use cloak_core::trust_bundle::sha256_hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CloudTab {
@@ -40,6 +40,7 @@ pub enum CloudProviderKey {
     Antseed,
     Chutes,
     Blackthorn,
+    Gray,
 }
 
 const PROVIDER_META: &[(&str, &str, &str)] = &[
@@ -131,7 +132,12 @@ const PROVIDER_META: &[(&str, &str, &str)] = &[
     (
         "blackthorn",
         "Blackthorn",
-        "GPU-only NVIDIA H100/B300 CC sealed by 3-party Arcium Ed25519 MPC.",
+        "A local bridge encrypts prompts for the GPU. Arcium bills your account.",
+    ),
+    (
+        "gray",
+        "Gray.ai",
+        "Model hosts can read prompts and set their own retention terms. Receipt IDs are unverified.",
     ),
 ];
 
@@ -155,6 +161,7 @@ impl CloudProviderKey {
         Self::Antseed,
         Self::Chutes,
         Self::Blackthorn,
+        Self::Gray,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -209,12 +216,6 @@ impl CloudProviderSchema {
     }
 }
 
-pub const BLACKTHORN_PINNED_MPC_PARTIES: [&str; 3] = [
-    "1b883e5e7630dbdaadf98b3e8af085b361fcdb9536be60766c483650e2fad6e1",
-    "3949a1c05ed361a648c28efa0e8d09584e413f25daa4589699a869dffeb7d58e",
-    "78f340eb309ceeac89bfadf8ba7395f944b99696c4da65df0fffcf3b110c1c3b",
-];
-
 pub const BLACKTHORN_EXPECTED_POLICY_SHA256: &str =
     "538eff8bc0ee572ee6859d37326a46335cbd06bbc435afdfecee316e24f9f14d";
 
@@ -241,13 +242,6 @@ pub const BLACKTHORN_LIVE_POLICY: &str = concat!(
     "launch=aaaa18080:b342c83d7060c5852f741e8e009d375103df2e1f7c76fbc512e575cd86d7b03d\n",
     "model=3692f52c127d8f4cfc768525f6bb5cba10eebfb20e3e2f75452388b98a3d6243\n",
 );
-
-pub fn compute_blackthorn_policy_sha256(policy_txt: &[u8]) -> String {
-    let mut buf = Vec::with_capacity(23 + policy_txt.len());
-    buf.extend_from_slice(b"bllm gateway policy v1\0");
-    buf.extend_from_slice(policy_txt);
-    sha256_hex(&buf)
-}
 
 pub fn is_cloud_tab_allowed(tab: CloudTab, profile: SecurityProfile, offline: bool) -> bool {
     if offline || profile == SecurityProfile::LocalOnly {
@@ -278,26 +272,14 @@ pub fn visible_cloud_tabs(profile: SecurityProfile, offline: bool) -> Vec<CloudT
     tabs
 }
 
-/// Evaluates cloud privacy taxonomy strictly from `ProviderRegistry::bundled()`.
-/// Providers absent from the bundled registry receive no synthetic runnable modes or badges.
-pub fn evaluate_full_taxonomy(
-    ctx: &RuntimePrivacyContext,
-    _blackthorn_tor: bool,
-) -> EvaluatedPrivacyTaxonomy {
-    ProviderRegistry::bundled().evaluate_taxonomy(ctx)
-}
-
 /// Builds all provider schemas strictly from `ProviderRegistry::bundled()` +
 /// `SignedCatalog::bundled()` with zero synthetic provider definitions or fallbacks.
 pub fn build_provider_schemas(
     ctx: &RuntimePrivacyContext,
-    blackthorn_tor: bool,
+    tax: &EvaluatedPrivacyTaxonomy,
 ) -> Vec<CloudProviderSchema> {
     let (reg, catalog) = (ProviderRegistry::bundled(), SignedCatalog::bundled());
-    let (tax, platform) = (
-        evaluate_full_taxonomy(ctx, blackthorn_tor),
-        PlatformKind::current(),
-    );
+    let platform = PlatformKind::current();
     CloudProviderKey::ALL
         .iter()
         .map(|&key| {
@@ -426,7 +408,7 @@ pub const fn verification_status_label(v: VerificationStatus) -> &'static str {
         VerificationStatus::LocalRuntime => "Local on-device runtime",
         VerificationStatus::HardwareAttestedVerified => "Hardware attestation verified locally",
         VerificationStatus::SignatureVerified => "Registry cryptographic signature verified",
-        VerificationStatus::ProofReceivedUnverified => "Model math proof received (unverified)",
+        VerificationStatus::ProofReceivedUnverified => "Evidence received, unverified",
         VerificationStatus::None => "Standard TLS / no hardware attestation",
     }
 }

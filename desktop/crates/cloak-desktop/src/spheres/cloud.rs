@@ -1,7 +1,5 @@
 //! Schema-driven Cloud & Credits sphere renderer:
-//! Overview (`wallets`), ALL 18 cloud provider groups (incl. Antseed P2P Buyer & Arcium
-//! Blackthorn GPU-CC) through ONE parameterized `CloudProviderDetailView` resolved strictly
-//! by stable `route_id` (zero silent Blackthorn fallback!), virtualized Cloud Activity ledger,
+//! Overview (`wallets`), provider groups resolved by stable route ID, Cloud Activity ledger,
 //! per-window `on_window_closed` eviction, and unconditional `LocalOnly`/`Offline`/Tor teardown.
 
 mod break_ui;
@@ -10,11 +8,10 @@ mod overview;
 mod schema;
 mod state;
 
-use self::schema::{
-    CloudProviderKey, CloudTab, build_provider_schemas, evaluate_full_taxonomy, visible_cloud_tabs,
-};
+use self::schema::{CloudProviderKey, CloudTab, build_provider_schemas, visible_cloud_tabs};
 use self::state::CloudSphereGlobal;
 use crate::workspace::WorkspaceWindow;
+use cloak_core::provider_registry::ProviderRegistry;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
@@ -38,6 +35,18 @@ const fn cloud_provider_display_label(key: CloudProviderKey) -> &'static str {
     }
 }
 
+pub(super) fn gray_brand_mark(size_px: f32, cx: &App) -> AnyElement {
+    let mark = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="36 36 108 108"><path d="{}"/></svg>"#,
+        cloak_core::GRAY_BRAND_MARK_SVG_PATH
+    );
+    svg()
+        .data(mark.as_bytes())
+        .size(px(size_px))
+        .text_color(cx.theme().foreground)
+        .into_any_element()
+}
+
 fn cloud_provider_mark(key: CloudProviderKey, size_px: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let logo = match key {
@@ -58,6 +67,7 @@ fn cloud_provider_mark(key: CloudProviderKey, size_px: f32, cx: &App) -> AnyElem
         CloudProviderKey::Malibu => BrandLogo::Malibu,
         CloudProviderKey::Antseed => BrandLogo::Antseed,
         CloudProviderKey::Chutes => BrandLogo::Chutes,
+        CloudProviderKey::Gray => return gray_brand_mark(size_px, cx),
         CloudProviderKey::Blackthorn => {
             return lucide_icon(LucideIcon::Cpu, size_px)
                 .text_color(cx.theme().foreground)
@@ -104,6 +114,7 @@ const CLOUD_PROVIDER_TIERS: &[(&str, PrivacyBadgeTone, &str, &[CloudProviderKey]
             CloudProviderKey::Boundless,
             CloudProviderKey::Engy,
             CloudProviderKey::OpenRouter,
+            CloudProviderKey::Gray,
             CloudProviderKey::PrimeInference,
             CloudProviderKey::DeepInfra,
             CloudProviderKey::Chutes,
@@ -243,8 +254,8 @@ impl WorkspaceWindow {
 
         let tabs = visible_cloud_tabs(effective_profile, offline);
         let privacy_ctx = ui.privacy_context(sess.tor_available);
-        let taxonomy = evaluate_full_taxonomy(&privacy_ctx, ui.blackthorn_via_tor);
-        let schemas = build_provider_schemas(&privacy_ctx, ui.blackthorn_via_tor);
+        let taxonomy = ProviderRegistry::bundled().evaluate_taxonomy(&privacy_ctx);
+        let schemas = build_provider_schemas(&privacy_ctx, &taxonomy);
         let active_notice = ui
             .status_notice
             .as_ref()
@@ -302,8 +313,8 @@ impl WorkspaceWindow {
                             card_box("cloud-catalog-summary", cx)
                                 .gap_1p5()
                                 .child(div().text_xs().font_semibold().child(format!(
-                                    "Bundled Signed Provider Catalog (rev {} · {} cloud groups · {} catalog models)",
-                                    host.catalog_revision, CloudProviderKey::ALL.len(), host.catalog_model_count + 2
+                                    "Bundled provider catalog (rev {} · {} cloud groups · {} catalog models)",
+                                    host.catalog_revision, CloudProviderKey::ALL.len(), host.catalog_model_count
                                 )))
                                 .child(quiet_value(format!("All paused: {names}"), cx)),
                         ),
@@ -313,6 +324,12 @@ impl WorkspaceWindow {
                 el.child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().map(|pane| match ui.active_tab {
                     CloudTab::Overview => pane.child(self.render_cloud_overview(&ui, &schemas, &taxonomy, stamp, cx)),
                     CloudTab::Activity => pane.child(self.render_cloud_activity_tab(&ui, cx)),
+                    CloudTab::Provider(CloudProviderKey::Gray) => pane.child(notice_banner(
+                        NoticeTone::InfoBlue,
+                        "Gray.ai setup and chat are unavailable in this build",
+                        Some(CloudProviderKey::Gray.subtitle().into()),
+                        cx,
+                    )),
                     CloudTab::Provider(key) => {
                         if let Some(schema) = schemas.iter().find(|s| s.key == key) {
                             pane.child(self.render_provider_detail(schema, &ui, &taxonomy, stamp, cx))

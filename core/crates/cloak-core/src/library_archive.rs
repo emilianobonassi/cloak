@@ -130,6 +130,8 @@ fn map_route_to_mac(route: ProjectRoutePreference) -> &'static str {
         ProjectRoutePreference::OpenGradientPrivate => "openGradientPrivate",
         ProjectRoutePreference::OpenGradientVerified => "openGradientVerified", ProjectRoutePreference::Phala => "phala",
         ProjectRoutePreference::Pearl => "pearl",
+        ProjectRoutePreference::Blackthorn => "blackthorn",
+        ProjectRoutePreference::Gray => "gray",
     }
 }
 
@@ -149,6 +151,10 @@ fn parse_route_flexible(raw: Option<&str>) -> ProjectRoutePreference {
         "openGradientVerified" | "opengradient_verified" => ProjectRoutePreference::OpenGradientVerified,
         "phala" => ProjectRoutePreference::Phala,
         "pearl" => ProjectRoutePreference::Pearl,
+        "blackthorn" | "arcium" => ProjectRoutePreference::Blackthorn,
+        "gray" | "gray_ai" | "gray-ai" | "megaeth_gray" | "megaeth-gray" => {
+            ProjectRoutePreference::Gray
+        }
         _ => ProjectRoutePreference::KeepCurrent,
     }
 }

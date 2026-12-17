@@ -7,6 +7,7 @@ use chrono::Utc;
 use cloak_core::bridge::{BridgeAsset, RelayBridgeQuote};
 use cloak_core::cloud_usage::ActivityRangeFilter;
 use cloak_core::credentials::WalletSigningKey as SecretBuf;
+use cloak_core::gray::GrayRoutingMode;
 use cloak_core::pearl::{
     PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency, StorePromptsPosture,
     validate_custom_base_url,
@@ -304,6 +305,11 @@ pub struct CloudUiState {
     pub blackthorn_policy_verified_stamp: Option<CloudPostureStamp>,
     pub blackthorn_verify_details_open: bool,
     pub blackthorn_rekor_index: i64,
+    pub gray_routing_mode: GrayRoutingMode,
+    pub gray_trusted_hosts: bool,
+    pub gray_exclude_relay_changes: bool,
+    pub gray_via_tor: bool,
+    pub gray_pin_ref: Option<String>,
     pub selected_item_id: Option<String>,
     pub status_notice: Option<StampedNote>,
 }
@@ -399,11 +405,16 @@ impl Default for CloudUiState {
             pearl_residency_verified_host: None,
             pearl_residency_verified_stamp: None,
             pearl_local_egress_preview: None,
-            blackthorn_loopback_port: 8000,
+            blackthorn_loopback_port: cloak_core::BLACKTHORN_DEFAULT_PORT,
             blackthorn_via_tor: false,
             blackthorn_policy_verified_stamp: None,
             blackthorn_verify_details_open: false,
             blackthorn_rekor_index: 4_123_639_605,
+            gray_routing_mode: GrayRoutingMode::Standard,
+            gray_trusted_hosts: true,
+            gray_exclude_relay_changes: false,
+            gray_via_tor: false,
+            gray_pin_ref: None,
             selected_item_id: None,
             status_notice: None,
         }
@@ -448,6 +459,10 @@ impl CloudUiState {
             Some("antseed" | "antseed_buyer") => CloudTab::Provider(P::Antseed),
             Some("chutes") => CloudTab::Provider(P::Chutes),
             Some("blackthorn" | "arcium") => CloudTab::Provider(P::Blackthorn),
+            Some(
+                "gray" | "gray.ai" | "grayai" | "gray_ai" | "gray-ai" | "megaeth_gray"
+                | "megaeth-gray",
+            ) => CloudTab::Provider(P::Gray),
             _ => self.active_tab,
         };
         let tab_changed = self.active_tab != target;
@@ -473,6 +488,8 @@ impl CloudUiState {
             engy_require_zdr: self.engy_require_zdr,
             prime_show_gateway: self.prime_show_gateway,
             chutes_e2ee_enabled: self.chutes_e2ee_enabled,
+            gray_tor: self.gray_via_tor,
+            gray_trusted_hosts: self.gray_trusted_hosts,
         }
     }
 
@@ -514,6 +531,7 @@ impl CloudUiState {
             CloudProviderKey::PrimeInference => self.prime_tor,
             CloudProviderKey::Pearl => self.pearl_via_tor,
             CloudProviderKey::Blackthorn => self.blackthorn_via_tor,
+            CloudProviderKey::Gray => self.gray_via_tor,
             CloudProviderKey::Antseed => false,
             _ => self.token_tor,
         }
@@ -528,8 +546,6 @@ impl CloudUiState {
         self.bridge_quote_busy = false;
     }
 
-    /// Immediately drops masked secret inputs, clears ephemeral PKCE material, aborts in-flight
-    /// remote tasks, and fences pending vault/key operations whenever Cloak locks.
     pub fn hydrate_from_route_settings(&mut self, rs: &cloak_desktop_service::CloudRouteSettings) {
         self.token_tor = rs.token_tor;
         self.near_via_tor = rs.near_tor;
@@ -544,9 +560,18 @@ impl CloudUiState {
         self.chutes_e2ee_enabled = rs.chutes_e2ee_enabled;
         self.malibu_attribution = rs.malibu_attribution;
         self.pearl_residency = rs.pearl_residency;
+        self.blackthorn_loopback_port = rs.blackthorn_port;
+        self.blackthorn_via_tor = rs.blackthorn_tor;
+        self.gray_routing_mode = rs.gray_routing_mode;
+        self.gray_trusted_hosts = rs.gray_trusted_hosts;
+        self.gray_exclude_relay_changes = rs.gray_exclude_relay_changes;
+        self.gray_via_tor = rs.gray_via_tor;
+        self.gray_pin_ref.clone_from(&rs.gray_pin_ref);
         self.hydrated_from_config = true;
     }
 
+    /// Immediately drops masked secret inputs, clears ephemeral PKCE material, aborts in-flight
+    /// remote tasks, and fences pending vault/key operations whenever Cloak locks.
     pub fn on_session_locked(&mut self) {
         self.hydrated_from_config = false;
         self.last_observed_locked = Some(true);
