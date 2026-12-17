@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "16e6656895739cf0e67776fa5c6ef824b7bf29d0",
-  "totalOutcomes": 1130,
+  "lastCollectedCommit": "3147dd7bafdb12b60e440c9a6b9000084341f2c3",
+  "totalOutcomes": 1128,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -11160,6 +11160,29 @@
       "notes": []
     },
     {
+      "id": "ffi.namespace.agent",
+      "category": "ffi.namespace",
+      "source": "ffi",
+      "line": 578,
+      "origin": "live-3147dd7ba",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
       "id": "ffi.namespace.agent_home",
       "category": "ffi.namespace",
       "source": "ffi",
@@ -16825,6 +16848,29 @@
       "source": "cmd",
       "line": 5759,
       "origin": "seed-0.11.4",
+      "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "tauri.command.agent::project_agent_action",
+      "category": "tauri.command",
+      "source": "cmd",
+      "line": 5862,
+      "origin": "live-3147dd7ba",
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
@@ -25813,57 +25859,11 @@
       "notes": []
     },
     {
-      "id": "wheel.east",
-      "category": "wheel",
-      "source": "wheel",
-      "line": 5,
-      "origin": "live-18dbb34e6",
-      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
-      "platforms": {
-        "macos": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "windows": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "linux": {
-          "status": "unverified",
-          "evidence": null
-        }
-      },
-      "notes": []
-    },
-    {
       "id": "wheel.local",
       "category": "wheel",
       "source": "wheel",
       "line": 32,
       "origin": "seed-0.11.4",
-      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
-      "platforms": {
-        "macos": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "windows": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "linux": {
-          "status": "unverified",
-          "evidence": null
-        }
-      },
-      "notes": []
-    },
-    {
-      "id": "wheel.north",
-      "category": "wheel",
-      "source": "wheel",
-      "line": 5,
-      "origin": "live-18dbb34e6",
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
@@ -25910,52 +25910,6 @@
       "source": "wheel",
       "line": 36,
       "origin": "seed-0.11.4",
-      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
-      "platforms": {
-        "macos": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "windows": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "linux": {
-          "status": "unverified",
-          "evidence": null
-        }
-      },
-      "notes": []
-    },
-    {
-      "id": "wheel.south",
-      "category": "wheel",
-      "source": "wheel",
-      "line": 5,
-      "origin": "live-18dbb34e6",
-      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
-      "platforms": {
-        "macos": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "windows": {
-          "status": "unverified",
-          "evidence": null
-        },
-        "linux": {
-          "status": "unverified",
-          "evidence": null
-        }
-      },
-      "notes": []
-    },
-    {
-      "id": "wheel.west",
-      "category": "wheel",
-      "source": "wheel",
-      "line": 5,
-      "origin": "live-18dbb34e6",
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {

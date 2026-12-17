@@ -1204,6 +1204,19 @@ impl fmt::Debug for PkceDeepLinkCallback {
     }
 }
 
+/// Splits a valid Cloak deep-link scheme (`cloak://`, `cloak-dev://`, or
+/// `cloak-dev-<a-z>://`, ASCII case-insensitive) into `(scheme, rest)`.
+pub fn split_cloak_url_scheme(raw: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let lower = scheme.to_ascii_lowercase();
+    let valid = lower == "cloak"
+        || lower == "cloak-dev"
+        || lower
+            .strip_prefix("cloak-dev-")
+            .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic());
+    valid.then_some((scheme, rest))
+}
+
 #[derive(Default)]
 pub struct PkceHandoffStore {
     pending: Mutex<BTreeMap<String, PkceDeepLinkCallback>>,
@@ -1219,12 +1232,11 @@ impl PkceHandoffStore {
         {
             return Err(PlatformError::InvalidInput("invalid deep link URL".into()));
         }
-        let rest = trimmed
-            .strip_prefix("cloak://")
-            .or_else(|| trimmed.strip_prefix("cloak-dev://"))
-            .ok_or_else(|| {
-                PlatformError::InvalidInput("only cloak:// and cloak-dev:// schemes allowed".into())
-            })?;
+        let (_, rest) = split_cloak_url_scheme(trimmed).ok_or_else(|| {
+            PlatformError::InvalidInput(
+                "only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes allowed".into(),
+            )
+        })?;
         let without_frag = rest.split('#').next().unwrap_or("");
         let (route, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
         let segs: Vec<String> = route

@@ -139,9 +139,10 @@ impl ShellCommand {
         {
             return Err("Invalid or oversized deep link URL.".into());
         }
-        let rest = strip_ascii_prefix_ci(trimmed, "cloak://")
-            .or_else(|| strip_ascii_prefix_ci(trimmed, "cloak-dev://"))
-            .ok_or_else(|| "Only cloak:// and cloak-dev:// schemes are accepted.".to_owned())?;
+        let (_, rest) = crate::split_cloak_url_scheme(trimmed).ok_or_else(|| {
+            "Only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted."
+                .to_owned()
+        })?;
         let route = rest
             .split('#')
             .next()
@@ -631,9 +632,10 @@ impl CloakDestination {
         {
             return Err("Invalid or oversized deep link URL.".into());
         }
-        let rest = strip_ascii_prefix_ci(trimmed, "cloak://")
-            .or_else(|| strip_ascii_prefix_ci(trimmed, "cloak-dev://"))
-            .ok_or_else(|| "Only cloak:// and cloak-dev:// schemes are accepted.".to_owned())?;
+        let (_, rest) = crate::split_cloak_url_scheme(trimmed).ok_or_else(|| {
+            "Only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted."
+                .to_owned()
+        })?;
         let (before_frag, anchor) = match rest.split_once('#') {
             Some((head, frag)) => {
                 let a = frag.trim();
@@ -791,12 +793,6 @@ impl CloakDestination {
             }
         }
     }
-}
-
-fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
 }
 
 fn normalize_item_id(raw: String) -> Option<String> {

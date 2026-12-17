@@ -28,7 +28,7 @@ use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, LifecycleEvent, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
-use cloak_platform::TrayAction;
+use cloak_platform::{TrayAction, split_cloak_url_scheme};
 use cloak_ui_kit::CloakAssets;
 use gpui_kit::*;
 use serde::Serialize;
@@ -403,6 +403,10 @@ struct BundleProbeReport {
     arch: &'static str,
     release_build: bool,
     channel: &'static str,
+    update_channel: String,
+    url_scheme: String,
+    key_namespace: String,
+    dev_letter: Option<char>,
     executable: Option<String>,
     bundle_id: Option<String>,
     display_name: Option<String>,
@@ -423,6 +427,14 @@ struct BundleContext {
     exe_dir_is_dev: bool,
     helpers_dir: Option<PathBuf>,
     app_icon_path: Option<PathBuf>,
+}
+
+struct ResolvedLaunchIdentity {
+    app: AppBundleIdentity,
+    url_scheme: String,
+    key_namespace: String,
+    update_channel: String,
+    default_data_dir: PathBuf,
 }
 
 fn plist_string_value(xml: &str, key: &str) -> Option<String> {
@@ -447,11 +459,19 @@ fn manifest_channel_value(exe: Option<&Path>) -> Option<String> {
 }
 
 fn is_cloak_url(arg: &str) -> bool {
-    arg.get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("cloak://"))
-        || arg
-            .get(..12)
-            .is_some_and(|p| p.eq_ignore_ascii_case("cloak-dev://"))
+    split_cloak_url_scheme(arg).is_some()
+}
+
+fn parse_single_dev_letter(raw: &str) -> Option<char> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
+        .then(|| (bytes[0] as char).to_ascii_uppercase())
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    norm(a) == norm(b)
 }
 
 fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
@@ -543,7 +563,7 @@ impl BundleContext {
             .then(|| (bytes[0] as char).to_ascii_uppercase())
     }
 
-    fn is_dev_channel(&self) -> bool {
+    fn is_dev_channel(&self, env_channel: Option<&str>) -> bool {
         if let Some(id) = self.bundle_id.as_deref()
             && (id == "sh.regents.cloak.dev" || id.starts_with("sh.regents.cloak.dev."))
         {
@@ -566,34 +586,60 @@ impl BundleContext {
         if self.exe_dir_is_dev {
             return true;
         }
-        std::env::var("CLOAK_CHANNEL")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"))
+        env_channel.is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"))
     }
 
-    fn dev_letter(&self) -> Option<char> {
+    fn dev_letter(&self, env_dev_label: Option<&str>) -> Option<char> {
         self.bundle_id
             .as_deref()
             .and_then(|id| id.strip_prefix("sh.regents.cloak.dev."))
-            .map(str::trim)
-            .filter(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
-            .map(|t| t.as_bytes()[0].to_ascii_uppercase() as char)
+            .and_then(parse_single_dev_letter)
             .or_else(|| self.dev_letter_from_bundle_name())
+            .or_else(|| env_dev_label.and_then(parse_single_dev_letter))
     }
 
-    fn to_app_identity(&self) -> AppBundleIdentity {
-        let is_dev = self.is_dev_channel() || cfg!(debug_assertions);
-        let dev_letter = self.dev_letter();
-        let default_id = match (is_dev, dev_letter) {
-            (true, Some(ch)) => format!("sh.regents.cloak.dev.{}", ch.to_ascii_lowercase()),
-            (true, None) => "sh.regents.cloak.dev".to_owned(),
-            (false, _) => "sh.regents.cloak".to_owned(),
+    /// Resolves channel, dev label, bundle ID, display name, URL scheme, key namespace,
+    /// update channel, and default data directory in a single step before any storage access.
+    fn resolve_launch_identity(
+        &self,
+        is_debug_build: bool,
+        env_channel: Option<&str>,
+        env_dev_label: Option<&str>,
+        prod_data_dir: &Path,
+        target_os: &str,
+    ) -> ResolvedLaunchIdentity {
+        let is_dev = is_debug_build || self.is_dev_channel(env_channel);
+        let dev_letter = if is_dev {
+            self.dev_letter(env_dev_label)
+        } else {
+            None
         };
-        let default_name = match (is_dev, dev_letter) {
-            (true, Some(ch)) => format!("Cloak Dev {ch}"),
-            (true, None) => "Cloak Dev".to_owned(),
-            (false, _) => "Regents Cloak".to_owned(),
+        let lower = dev_letter.map(|ch| ch.to_ascii_lowercase());
+        let (default_id, default_name, url_scheme, update_channel) = match (is_dev, dev_letter) {
+            (true, Some(ch)) => {
+                let l = lower.unwrap_or_else(|| ch.to_ascii_lowercase());
+                (
+                    format!("sh.regents.cloak.dev.{l}"),
+                    format!("Cloak Dev {ch}"),
+                    format!("cloak-dev-{l}"),
+                    format!("dev-{l}"),
+                )
+            }
+            (true, None) => (
+                "sh.regents.cloak.dev".to_owned(),
+                "Cloak Dev".to_owned(),
+                "cloak-dev".to_owned(),
+                "dev".to_owned(),
+            ),
+            (false, _) => (
+                "sh.regents.cloak".to_owned(),
+                "Regents Cloak".to_owned(),
+                "cloak".to_owned(),
+                "prod".to_owned(),
+            ),
         };
+        let bundle_id = self.bundle_id.clone().unwrap_or(default_id);
+        let key_namespace = bundle_id.clone();
         let short_version = self.short_version.clone().unwrap_or_else(|| {
             option_env!("CLOAK_APP_VERSION")
                 .map(str::trim)
@@ -605,34 +651,43 @@ impl BundleContext {
             .build_version
             .clone()
             .unwrap_or_else(|| short_version.clone());
-        AppBundleIdentity {
-            bundle_id: self.bundle_id.clone().unwrap_or(default_id),
-            display_name: self.display_name.clone().unwrap_or(default_name),
-            dev_letter,
-            is_dev,
-            short_version,
-            build_version,
-        }
-    }
-
-    fn default_data_dir_for_bundle(&self) -> PathBuf {
-        let prod = default_data_dir();
-        if !self.is_dev_channel() {
-            return prod;
-        }
-        let dev_folder = if cfg!(target_os = "macos") {
-            match self.dev_letter() {
-                Some(ch) => format!("Regents Cloak GPUI Dev {ch}"),
-                None => "Regents Cloak GPUI Dev".to_owned(),
-            }
-        } else if cfg!(windows) {
-            "CloakDev".to_owned()
+        let default_data_dir = if !is_dev {
+            prod_data_dir.to_path_buf()
         } else {
-            "regents-cloak-dev".to_owned()
+            let dev_folder = match (target_os, dev_letter, lower) {
+                ("macos", Some(ch), _) => format!("Regents Cloak GPUI Dev {ch}"),
+                ("macos", None, _) => "Regents Cloak GPUI Dev".to_owned(),
+                ("windows", Some(ch), _) => format!("CloakDev-{ch}"),
+                ("windows", None, _) => "CloakDev".to_owned(),
+                (_, _, Some(l)) => format!("regents-cloak-dev-{l}"),
+                (_, _, None) => "regents-cloak-dev".to_owned(),
+            };
+            match prod_data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(parent) => {
+                    let candidate = parent.join(&dev_folder);
+                    if candidate == prod_data_dir {
+                        prod_data_dir.join(dev_folder)
+                    } else {
+                        candidate
+                    }
+                }
+                None => prod_data_dir.join(dev_folder),
+            }
         };
-        prod.parent()
-            .map(|parent| parent.join(dev_folder))
-            .unwrap_or(prod)
+        ResolvedLaunchIdentity {
+            app: AppBundleIdentity {
+                bundle_id,
+                display_name: self.display_name.clone().unwrap_or(default_name),
+                dev_letter,
+                is_dev,
+                short_version,
+                build_version,
+            },
+            url_scheme,
+            key_namespace,
+            update_channel,
+            default_data_dir,
+        }
     }
 
     fn window_title(&self, fixture_pilot: bool) -> String {
@@ -667,7 +722,11 @@ impl BundleContext {
         }
     }
 
-    fn build_probe_report(&self, exe: Option<&Path>) -> BundleProbeReport {
+    fn build_probe_report(
+        &self,
+        exe: Option<&Path>,
+        launch: &ResolvedLaunchIdentity,
+    ) -> BundleProbeReport {
         let agent_dirs: &[&str] = if cfg!(target_os = "macos") {
             &["../Helpers", "Helpers", "agent-worker", "binaries", "."]
         } else if cfg!(windows) {
@@ -771,11 +830,15 @@ impl BundleContext {
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             release_build: !cfg!(debug_assertions),
-            channel: if self.is_dev_channel() { "dev" } else { "prod" },
+            channel: if launch.app.is_dev { "dev" } else { "prod" },
+            update_channel: launch.update_channel.clone(),
+            url_scheme: launch.url_scheme.clone(),
+            key_namespace: launch.key_namespace.clone(),
+            dev_letter: launch.app.dev_letter,
             executable: exe.map(|p| p.display().to_string()),
             bundle_id: self.bundle_id.clone(),
             display_name: self.display_name.clone(),
-            default_data_dir: self.default_data_dir_for_bundle().display().to_string(),
+            default_data_dir: launch.default_data_dir.display().to_string(),
             app_icon_exists: self.app_icon_path.is_some(),
             app_icon_path: self.app_icon_path.as_ref().map(|p| p.display().to_string()),
             manifest_path,
@@ -870,11 +933,20 @@ fn main() {
     let process_start = Instant::now();
     let current_exe = std::env::current_exe().ok();
     let bundle = detect_bundle_context(current_exe.as_deref());
+    let env_channel = std::env::var("CLOAK_CHANNEL").ok();
+    let env_dev_label = std::env::var("CLOAK_DEV_LABEL").ok();
+    let launch = bundle.resolve_launch_identity(
+        cfg!(debug_assertions),
+        env_channel.as_deref(),
+        env_dev_label.as_deref(),
+        &default_data_dir(),
+        std::env::consts::OS,
+    );
     bundle.propagate_bundled_helper_env();
 
     let args: Vec<String> = std::env::args().collect();
     if let Some(probe_target) = flag_value(&args, "--bundle-probe-json") {
-        let report = bundle.build_probe_report(current_exe.as_deref());
+        let report = bundle.build_probe_report(current_exe.as_deref(), &launch);
         match serde_json::to_string_pretty(&report) {
             Ok(json) => {
                 if !write_json_output(Path::new(&probe_target), &json, "bundle probe") {
@@ -901,16 +973,19 @@ fn main() {
     let wait_activation_path = flag_value(&args, "--wait-for-activation-json").map(PathBuf::from);
     let bench_withhold_focus = args.iter().any(|a| a == "--bench-withhold-focus");
 
-    let ephemeral_kind = explicit_db_dir.is_none().then_some(if fixture_pilot {
+    let ephemeral_kind = if explicit_db_dir.is_some() {
+        None
+    } else if fixture_pilot {
         Some("pilot")
     } else if perf_bench_path.is_some() {
         Some("bench")
     } else if smoke_json_path.is_some() {
         Some("smoke")
+    } else if readonly_host_dir.is_some() {
+        Some("inspect")
     } else {
         None
-    });
-    let ephemeral_kind = ephemeral_kind.flatten();
+    };
     let db_dir = explicit_db_dir.unwrap_or_else(|| {
         if let Some(kind) = ephemeral_kind {
             let nonce = SystemTime::now()
@@ -918,9 +993,18 @@ fn main() {
                 .map_or(0, |d| d.as_nanos());
             std::env::temp_dir().join(format!("cloak-gpui-{kind}-{}-{nonce}", std::process::id()))
         } else {
-            bundle.default_data_dir_for_bundle()
+            launch.default_data_dir.clone()
         }
     });
+    if let Some(ref ro) = readonly_host_dir
+        && paths_refer_to_same_dir(&db_dir, ro)
+    {
+        eprintln!(
+            "cloak-desktop: refusing to open --readonly-host-dir ({}) as writable --db-dir.",
+            ro.display()
+        );
+        std::process::exit(2);
+    }
     let ephemeral_db_dir = ephemeral_kind.map(|_| db_dir.clone());
     let _temp_dir_cleanup = TempDirCleanup(ephemeral_db_dir.clone());
 
@@ -1008,7 +1092,7 @@ fn main() {
         && perf_bench_path.is_none()
         && wait_activation_path.is_none();
     let frame_data_dir = db_dir.clone();
-    let app_identity = bundle.to_app_identity();
+    let app_identity = launch.app;
 
     app.run(move |cx| {
         cx.set_global(app_identity);
@@ -1375,4 +1459,139 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod launch_identity_tests {
+    use super::*;
+
+    fn empty_bundle() -> BundleContext {
+        BundleContext {
+            bundle_id: None,
+            display_name: None,
+            short_version: None,
+            build_version: None,
+            bundle_dir_name: None,
+            manifest_channel: None,
+            exe_dir_is_dev: false,
+            helpers_dir: None,
+            app_icon_path: None,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn bare_debug_never_opens_production_root_and_letters_isolate_all_os() {
+        let mac_prod = Path::new("/tmp/home/Library/Application Support/Regents Cloak");
+        let debug_id = empty_bundle().resolve_launch_identity(true, None, None, mac_prod, "macos");
+        assert!(debug_id.app.is_dev);
+        assert_ne!(debug_id.default_data_dir, mac_prod);
+        assert_eq!(debug_id.url_scheme, "cloak-dev");
+        assert_eq!(debug_id.key_namespace, "sh.regents.cloak.dev");
+        assert_eq!(debug_id.update_channel, "dev");
+
+        let rel_id = empty_bundle().resolve_launch_identity(false, None, None, mac_prod, "macos");
+        assert!(!rel_id.app.is_dev);
+        assert_eq!(rel_id.default_data_dir, mac_prod);
+        assert_eq!(rel_id.url_scheme, "cloak");
+        assert_eq!(rel_id.update_channel, "prod");
+
+        let mut labeled = empty_bundle();
+        labeled.bundle_id = Some("sh.regents.cloak.dev.s".into());
+        let mac_s = labeled.resolve_launch_identity(false, None, None, mac_prod, "macos");
+        assert_eq!(
+            mac_s.default_data_dir,
+            Path::new("/tmp/home/Library/Application Support/Regents Cloak GPUI Dev S")
+        );
+        assert_eq!(mac_s.url_scheme, "cloak-dev-s");
+        assert_eq!(mac_s.key_namespace, "sh.regents.cloak.dev.s");
+        assert_eq!(mac_s.update_channel, "dev-s");
+
+        let win_prod = Path::new("/tmp/localappdata/Regents/Cloak");
+        let win_v = empty_bundle().resolve_launch_identity(
+            false,
+            Some("dev"),
+            Some("v"),
+            win_prod,
+            "windows",
+        );
+        assert_eq!(
+            win_v.default_data_dir,
+            Path::new("/tmp/localappdata/Regents/CloakDev-V")
+        );
+        assert_eq!(win_v.url_scheme, "cloak-dev-v");
+
+        let lin_prod = Path::new("/tmp/home/.local/share/regents-cloak");
+        let lin_w = empty_bundle().resolve_launch_identity(
+            false,
+            Some("dev"),
+            Some("W"),
+            lin_prod,
+            "linux",
+        );
+        assert_eq!(
+            lin_w.default_data_dir,
+            Path::new("/tmp/home/.local/share/regents-cloak-dev-w")
+        );
+        assert_eq!(lin_w.url_scheme, "cloak-dev-w");
+
+        assert!(paths_refer_to_same_dir(mac_prod, mac_prod));
+        assert!(!paths_refer_to_same_dir(
+            mac_prod,
+            &debug_id.default_data_dir
+        ));
+    }
+
+    #[core::prelude::v1::test]
+    fn url_scheme_helper_accepts_per_letter_dev_schemes_only() {
+        assert_eq!(
+            split_cloak_url_scheme("cloak://chat"),
+            Some(("cloak", "chat"))
+        );
+        assert_eq!(
+            split_cloak_url_scheme("cloak-dev://settings/general"),
+            Some(("cloak-dev", "settings/general"))
+        );
+        assert_eq!(
+            split_cloak_url_scheme("cloak-dev-s://oauth/orbio/callback"),
+            Some(("cloak-dev-s", "oauth/orbio/callback"))
+        );
+        assert_eq!(
+            split_cloak_url_scheme("CLOAK-DEV-V://chat"),
+            Some(("CLOAK-DEV-V", "chat"))
+        );
+        assert!(split_cloak_url_scheme("https://example.com").is_none());
+        assert!(split_cloak_url_scheme("cloak-dev-://chat").is_none());
+        assert!(split_cloak_url_scheme("cloak-dev-ab://chat").is_none());
+        assert!(split_cloak_url_scheme("cloak-dev-1://chat").is_none());
+        assert!(is_cloak_url("cloak-dev-v://chat"));
+        assert!(!is_cloak_url("cloak-other://chat"));
+
+        #[cfg(target_os = "macos")]
+        {
+            use cloak_platform::macos::MacOsKeychainVault;
+            let prod_v = MacOsKeychainVault::default();
+            assert_eq!(
+                prod_v.service_name("sh.regents.cloak.keys"),
+                "sh.regents.cloak.keys"
+            );
+            let dev_unlabeled = MacOsKeychainVault {
+                is_dev: true,
+                dev_label: None,
+                ..MacOsKeychainVault::default()
+            };
+            assert_eq!(
+                dev_unlabeled.service_name("sh.regents.cloak.keys"),
+                "sh.regents.cloak.keys.dev"
+            );
+            let dev_v = MacOsKeychainVault {
+                is_dev: true,
+                dev_label: Some('V'),
+                ..MacOsKeychainVault::default()
+            };
+            assert_eq!(
+                dev_v.service_name("sh.regents.cloak.keys"),
+                "sh.regents.cloak.keys.dev.v"
+            );
+        }
+    }
 }

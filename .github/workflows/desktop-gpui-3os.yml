@@ -55,6 +55,12 @@ jobs:
             core -> core/target
             agent-worker -> agent-worker/target
 
+      - name: Verify parity inventory structure & offline docs (PR check; --release reserved for evidence gate)
+        run: |
+          python3 scripts/gpui/collect_inventory.py --check
+          python3 scripts/gpui/check_parity.py
+          python3 scripts/gpui/check_offline_docs.py --all-platforms
+
       - name: Verify Rust formatting (edition 2024)
         run: cargo fmt --manifest-path desktop/Cargo.toml -p cloak-platform -p cloak-ui-kit -p cloak-desktop-service -p cloak-desktop -- --check
 

@@ -28,10 +28,12 @@ pub struct MacOsKeychainVault {
 
 impl MacOsKeychainVault {
     pub fn service_name(&self, base: &str) -> String {
-        if self.is_dev {
-            format!("{base}.dev")
-        } else {
-            base.to_owned()
+        if !self.is_dev {
+            return base.to_owned();
+        }
+        match self.dev_label.filter(char::is_ascii_alphabetic) {
+            Some(ch) => format!("{base}.dev.{}", ch.to_ascii_lowercase()),
+            None => format!("{base}.dev"),
         }
     }
 

@@ -999,14 +999,11 @@ pub fn parse_deep_link_with_oauth_params(
             "disallowed characters in deep link URL".into(),
         ));
     }
-    let rest = trimmed
-        .strip_prefix("cloak://")
-        .or_else(|| trimmed.strip_prefix("cloak-dev://"))
-        .ok_or_else(|| {
-            HostReadOnlyError::InvalidDeepLink(
-                "only cloak:// and cloak-dev:// schemes are accepted".into(),
-            )
-        })?;
+    let (_, rest) = cloak_platform::split_cloak_url_scheme(trimmed).ok_or_else(|| {
+        HostReadOnlyError::InvalidDeepLink(
+            "only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted".into(),
+        )
+    })?;
     let without_fragment = rest.split('#').next().unwrap_or("");
     let (route_only, query_opt) = match without_fragment.split_once('?') {
         Some((route, q)) => (route, Some(q)),

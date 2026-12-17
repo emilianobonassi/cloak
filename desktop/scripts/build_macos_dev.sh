@@ -89,6 +89,25 @@ case "$DEV_LABEL" in
     ;;
 esac
 
+# Protocol Rev 1: T is occupied by 0.11.6 build 1526; W is reserved for Orbit (codex/cloak-orbit);
+# V is reserved for the joint feat/gpui-unified branch (opt-in via CLOAK_ALLOW_JOINT_LABEL=1).
+case "$DEV_LABEL" in
+  T)
+    echo "error: dev label 'T' is off-limits (occupied by 0.11.6 build 1526)." >&2
+    exit 2
+    ;;
+  W)
+    echo "error: dev label 'W' is reserved for Orbit (codex/cloak-orbit)." >&2
+    exit 2
+    ;;
+  V)
+    if [ "${CLOAK_ALLOW_JOINT_LABEL:-0}" != "1" ]; then
+      echo "error: dev label 'V' is reserved for feat/gpui-unified (set CLOAK_ALLOW_JOINT_LABEL=1)." >&2
+      exit 2
+    fi
+    ;;
+esac
+
 DEV_LABEL_LOWER="$(printf '%s' "$DEV_LABEL" | tr '[:upper:]' '[:lower:]')"
 DISPLAY_NAME="Cloak Dev ${DEV_LABEL}"
 BUNDLE_ID="sh.regents.cloak.dev.${DEV_LABEL_LOWER}"
@@ -548,17 +567,19 @@ fi
 
 BUILD_NUMBER="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
 SHORT_VERSION="1.0.0-gpui-dev"
-# Dev bundles MUST register only cloak-dev:// so they never hijack production cloak:// links.
-URL_SCHEME="cloak-dev"
+# Dev bundles MUST register only per-letter cloak-dev-<letter>:// so they never hijack
+# production cloak:// or another agent/branch's Cloak Dev bundle links.
+URL_SCHEME="cloak-dev-${DEV_LABEL_LOWER}"
 
 python3 - "$PLIST_TEMPLATE" "$STAGE_APP/Contents/Info.plist" \
-  "$DISPLAY_NAME" "$BUNDLE_ID" "$SHORT_VERSION" "$BUILD_NUMBER" "$URL_SCHEME" <<'PY'
+  "$DISPLAY_NAME" "$BUNDLE_ID" "$SHORT_VERSION" "$BUILD_NUMBER" "$URL_SCHEME" "$DEV_LABEL_LOWER" <<'PY'
 import plistlib, sys
 from pathlib import Path
 
-tpl_path, out_path, display_name, bundle_id, short_ver, build_num, url_scheme = sys.argv[1:8]
-if url_scheme != "cloak-dev":
-    raise SystemExit(f"refusing non-dev URL scheme '{url_scheme}' in dev bundle")
+tpl_path, out_path, display_name, bundle_id, short_ver, build_num, url_scheme, label_lower = sys.argv[1:9]
+expected_scheme = f"cloak-dev-{label_lower}"
+if url_scheme != expected_scheme:
+    raise SystemExit(f"refusing non-dev URL scheme '{url_scheme}' (expected '{expected_scheme}')")
 xml = Path(tpl_path).read_text(encoding="utf-8")
 replacements = {
     "__BUNDLE_DISPLAY_NAME__": display_name,
@@ -587,8 +608,8 @@ schemes = [
     for entry in parsed.get("CFBundleURLTypes", [])
     for s in entry.get("CFBundleURLSchemes", [])
 ]
-if schemes != ["cloak-dev"]:
-    raise SystemExit(f"expected CFBundleURLSchemes == ['cloak-dev'], got {schemes!r}")
+if schemes != [expected_scheme]:
+    raise SystemExit(f"expected CFBundleURLSchemes == [{expected_scheme!r}], got {schemes!r}")
 PY
 
 plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
@@ -770,7 +791,7 @@ if [ "$DO_INSTALL" -eq 1 ]; then
   ACTUAL_NAME="$(plutil -extract CFBundleDisplayName raw "$INSTALL_APP/Contents/Info.plist")"
   ACTUAL_ID="$(plutil -extract CFBundleIdentifier raw "$INSTALL_APP/Contents/Info.plist")"
   ACTUAL_SCHEMES="$(python3 -c 'import plistlib,sys; p=plistlib.loads(open(sys.argv[1],"rb").read()); print(",".join(s for e in p.get("CFBundleURLTypes",[]) for s in e.get("CFBundleURLSchemes",[])))' "$INSTALL_APP/Contents/Info.plist")"
-  if [ "$ACTUAL_NAME" != "$DISPLAY_NAME" ] || [ "$ACTUAL_ID" != "$BUNDLE_ID" ] || [ "$ACTUAL_SCHEMES" != "cloak-dev" ]; then
+  if [ "$ACTUAL_NAME" != "$DISPLAY_NAME" ] || [ "$ACTUAL_ID" != "$BUNDLE_ID" ] || [ "$ACTUAL_SCHEMES" != "$URL_SCHEME" ]; then
     echo "error: installed Info.plist mismatch ($ACTUAL_NAME / $ACTUAL_ID / schemes=$ACTUAL_SCHEMES)" >&2
     exit 1
   fi
