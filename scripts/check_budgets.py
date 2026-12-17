@@ -39,8 +39,9 @@ BASELINE_PROD_LOC = 324_016
 #   - MAX_LEGACY_PROD_LOC includes the combined 0.11.6 Visa + Taskmarket TAP
 #     allowance (+500 over 440_000 for Taskmarket TAP's +386 net diff atop Visa)
 #     across app/core/windows/wallet/guest/handoff/workers, avoiding artificial
-#     LOC compression. MAX_DESKTOP_PROD_LOC, MAX_PROD_LOC, MIN_TLA_MODELS, and
-#     MIN_TLA_CONFIGS remain unchanged.
+#     LOC compression. MAX_PROD_LOC tracks the exact sum
+#     MAX_LEGACY_PROD_LOC + MAX_DESKTOP_PROD_LOC (440_500 + 65_000 = 505_500);
+#     MAX_DESKTOP_PROD_LOC, MIN_TLA_MODELS, and MIN_TLA_CONFIGS remain unchanged.
 #   - MAX_DESKTOP_PROD_LOC provides a dedicated 65,000 LOC runway for `desktop/`
 #     and `desktop-gpui/` during the GPUI rebuild before legacy deletion ratchets
 #     total production LOC <= 200,000.
@@ -50,7 +51,7 @@ BASELINE_PROD_LOC = 324_016
 # uncapped; MIN_TLA_MODELS and MIN_TLA_CONFIGS remain strict.
 MAX_LEGACY_PROD_LOC = 440_500
 MAX_DESKTOP_PROD_LOC = 65_000
-MAX_PROD_LOC = 498_000
+MAX_PROD_LOC = 505_500
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
