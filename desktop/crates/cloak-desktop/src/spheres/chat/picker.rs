@@ -357,7 +357,7 @@ pub(crate) fn render_route_lock_banner(
     cx: &App,
 ) -> Option<Stateful<Div>> {
     let ui = view_ctx.ui;
-    let chat_input = view_ctx.chat_input;
+    let saved_work = view_ctx.saved_work;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let prompt = thread.route_change_prompt.as_ref()?;
@@ -381,7 +381,7 @@ pub(crate) fn render_route_lock_banner(
                 let svc = service.clone();
                 let par = parent.clone();
                 let ui_c = view_ctx.ui.clone();
-                let c_inp = chat_input.clone();
+                let sw = saved_work.clone();
                 let e_inp = excerpt_inp.clone();
                 let prev_id = thread.id.clone();
                 el.child(
@@ -402,8 +402,7 @@ pub(crate) fn render_route_lock_banner(
                                 .primary()
                                 .label(format!("Start a new chat on {next_model}"))
                                 .on_click(move |_, window, cx| {
-                                    let cur_draft = c_inp.read(cx).value().to_string();
-                                    svc.workspace_save_thread_draft(&prev_id, &cur_draft);
+                                    sw.update(cx, |e, cx| e.sync(window, cx));
                                     let excerpt = e_inp.read(cx).value().to_string();
                                     let next = svc.workspace_start_new_chat_for_route_with_id(
                                         &next_route,
@@ -412,20 +411,17 @@ pub(crate) fn render_route_lock_banner(
                                         Some(&excerpt),
                                     );
                                     if next.active_thread_id != prev_id {
-                                        let fresh_draft = next
-                                            .active_thread
-                                            .as_deref()
-                                            .map(|t| t.draft.clone())
-                                            .unwrap_or_default();
-                                        c_inp.update(cx, |inp, cx| {
-                                            inp.set_value(fresh_draft, window, cx);
-                                        });
+                                        let next_tid = next.active_thread_id.clone();
                                         e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
                                         ui_c.update(cx, |u, _| {
-                                            u.active_draft_thread_id = next.active_thread_id;
+                                            u.active_draft_thread_id = next_tid.clone();
                                         });
+                                        par.update(cx, |w, cx| {
+                                            w.bind_chat_thread(&next_tid, window, cx);
+                                        });
+                                    } else {
+                                        par.update(cx, |_, cx| cx.notify());
                                     }
-                                    par.update(cx, |_, cx| cx.notify());
                                 }),
                         ),
                 )

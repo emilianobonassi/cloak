@@ -18,6 +18,7 @@ pub mod updater;
 pub mod window_frame;
 pub mod workspace;
 
+pub use spheres::chat::saved_work::{install_window_actions, request_quit};
 pub use state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore, LocalSubTab,
     LocalWorkIntegration, PreferencesStore, ReviewSession,

@@ -1106,8 +1106,7 @@ impl WorkspaceWindow {
             "Answer the question using this saved page as reference material.\n\nQuestion: {ask}\n\nSaved page: {title} ({url})\n{}",
             end_truncate(page_text.trim(), 12_000)
         );
-        self.chat_input
-            .update(cx, |inp, cx| inp.set_value(prompt, window, cx));
+        self.set_chat_draft(prompt, window, cx);
         let _ = self.service.workspace_attach_file(
             &format!("saved-page: {}", end_truncate(&title, 48)),
             page_text.len() as u64,

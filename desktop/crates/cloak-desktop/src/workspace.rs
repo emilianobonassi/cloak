@@ -2,10 +2,12 @@
 //! service wakeup loop (zero 250ms polling timers, zero AB-BA subscriber/service lock inversions).
 
 use crate::onboarding::{OnboardingInit, OnboardingState};
+use crate::spheres::chat::saved_work::{CloseWindow, SavedWork, request_quit};
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
     PreferencesStore, ReviewSession,
 };
+use crate::window_frame::{MAIN_WINDOW_FRAME, PersistedWindowFrame, save_window_frame_atomic};
 use cloak_core::FirewallRewriteMode;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
@@ -22,17 +24,17 @@ use cloak_platform::{
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{
-    AgentDetailsSpec, BreakUiMode, ElementTier, INPUT_MAX_LONG, INPUT_MAX_NAME, INPUT_MAX_PATH,
-    LucideIcon, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text,
-    bind_break_ui_window_eviction, break_ui_mode_for, break_ui_toolbar, cap_input_len,
-    capped_input, lucide_icon, quiet_value, regents_crown_mark, set_break_ui_mode_for, toggle_btn,
+    AgentDetailsSpec, BreakUiMode, ElementTier, INPUT_MAX_NAME, INPUT_MAX_PATH, LucideIcon,
+    SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text, bind_break_ui_window_eviction,
+    break_ui_mode_for, break_ui_toolbar, cap_input_len, capped_input, lucide_icon, quiet_value,
+    regents_crown_mark, set_break_ui_mode_for, toggle_btn,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -175,6 +177,11 @@ pub fn dispatch_tray_action_on_app(action: TrayAction, cx: &mut App) {
                 this.dispatch_native_tray_action(action, window, cx);
             });
         });
+    } else if let Some(handler) = cx
+        .try_global::<ClosedWindowTrayHandlerGlobal>()
+        .and_then(|g| g.0.clone())
+    {
+        handler(action, cx);
     } else if action == TrayAction::Quit {
         set_pending_tray_action(None, cx);
         crate::updater::cancel_active_update(None, cx);
@@ -182,11 +189,6 @@ pub fn dispatch_tray_action_on_app(action: TrayAction, cx: &mut App) {
         if !cfg!(test) {
             cx.quit();
         }
-    } else if let Some(handler) = cx
-        .try_global::<ClosedWindowTrayHandlerGlobal>()
-        .and_then(|g| g.0.clone())
-    {
-        handler(action, cx);
     } else if action == TrayAction::LockNow {
         set_pending_tray_action(None, cx);
         crate::updater::cancel_active_update(None, cx);
@@ -347,7 +349,9 @@ pub struct WorkspaceWindow {
     pub(crate) prefs: Entity<PreferencesStore>,
     pub(crate) host_readonly: Entity<HostReadOnlyStore>,
     pub(crate) active_review: Option<ReviewSession>,
-    pub(crate) chat_input: Entity<InputState>,
+    pub(crate) chat_input: Entity<TextareaState>,
+    pub(crate) saved_work: Entity<SavedWork>,
+    last_locked_title_cleared: bool,
     pub(crate) amount_input: Entity<InputState>,
     pub(crate) candidate_input: Entity<InputState>,
     pub(crate) help_search_input: Entity<InputState>,
@@ -442,8 +446,16 @@ impl WorkspaceWindow {
         let tray_snap_for_init = tray_snap.profile_label.clone();
         let host_readonly = cx.new(|_| HostReadOnlyStore::new(host_snap, tray_snap));
 
-        let chat_input =
-            cx.new(|cx| capped_input(window, cx, "Draft a local chat message...", INPUT_MAX_LONG));
+        let chat_input = SavedWork::composer(window, cx);
+        let initial_tid = service.workspace_agent_snapshot().active_thread_id;
+        let saved_work = SavedWork::attach(
+            service.clone(),
+            chat_input.clone(),
+            &initial_tid,
+            false,
+            window,
+            cx,
+        );
         let amount_input =
             cx.new(|cx| capped_input(window, cx, "Verify exact decimal (e.g. 25.000001)", 64));
         let candidate_input = cx.new(|cx| {
@@ -482,6 +494,21 @@ impl WorkspaceWindow {
                 }
             },
         );
+
+        let sw_close = saved_work.clone();
+        let svc_close = service.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let allow = sw_close.update(cx, |e, cx| e.close(window, cx));
+            if allow
+                && !cfg!(test)
+                && !svc_close.is_fixture_mode()
+                && !is_headless_cli_probe()
+                && let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
+            {
+                save_window_frame_atomic(&svc_close.data_dir(), MAIN_WINDOW_FRAME, &frame);
+            }
+            allow
+        });
 
         let my_win_handle = window.window_handle();
         let my_win_id = my_win_handle.window_id();
@@ -726,6 +753,8 @@ impl WorkspaceWindow {
             host_readonly,
             active_review: None,
             chat_input,
+            saved_work,
+            last_locked_title_cleared: false,
             amount_input,
             candidate_input,
             help_search_input,
@@ -886,12 +915,7 @@ impl WorkspaceWindow {
                 self.sync_updater_posture(cx);
             }
             TrayAction::Quit => {
-                crate::updater::cancel_active_update(None, cx);
-                self.execute_tray_action(TrayMenuAction::Quit, window, cx);
-                teardown_native_tray(cx);
-                if !cfg!(test) {
-                    cx.quit();
-                }
+                request_quit(self.service.clone(), cx);
             }
         }
         self.sync_native_tray_state(cx);
@@ -1199,8 +1223,30 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub fn chat_input_entity(&self) -> Entity<InputState> {
+    pub fn chat_input_entity(&self) -> Entity<TextareaState> {
         self.chat_input.clone()
+    }
+
+    pub(crate) fn bind_chat_thread(
+        &mut self,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_work
+            .update(cx, |e, cx| e.bind(thread_id, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn set_chat_draft(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_work
+            .update(cx, |e, cx| e.set_draft(text, window, cx));
+        cx.notify();
     }
 
     /// Lock-order-safe drain: preserves retry state if snapshot resync fails transiently
@@ -3030,6 +3076,19 @@ impl Render for WorkspaceWindow {
         }
         let show_rail = !narrow_collapse || self.rail_peek_open;
         let sess_snap = self.session.read(cx).clone();
+        if self.last_locked_title_cleared != sess_snap.locked {
+            self.last_locked_title_cleared = sess_snap.locked;
+            if sess_snap.locked {
+                window.set_window_title("Cloak");
+                window.close_all_dialogs(cx);
+            } else {
+                let title = cx
+                    .try_global::<crate::updater::AppBundleIdentity>()
+                    .map(|id| id.display_name.clone())
+                    .unwrap_or_else(|| "Cloak".into());
+                window.set_window_title(&title);
+            }
+        }
         if sess_snap.locked && (self.onboarding.modal_open || self.onboarding.tour_open) {
             self.onboarding.close_for_lock();
         }
@@ -3056,6 +3115,11 @@ impl Render for WorkspaceWindow {
 
         div()
             .id("cloak-desktop-root")
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.saved_work.update(cx, |e, cx| e.close(window, cx)) {
+                    window.remove_window();
+                }
+            }))
             .relative()
             .track_focus(&self.window_focus)
             .size_full()

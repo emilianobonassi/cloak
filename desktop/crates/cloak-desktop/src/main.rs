@@ -15,14 +15,14 @@ use cloak_core::sidecar_integrity::{
 use cloak_core::storage::default_data_dir;
 use cloak_desktop::updater::{AppBundleIdentity, cancel_active_update};
 use cloak_desktop::window_frame::{
-    MAIN_WINDOW_FRAME, attach_window_frame_persistence, default_window_bounds,
+    MAIN_WINDOW_FRAME, attach_window_frame_debounced_quit, default_window_bounds,
     load_clamped_window_bounds,
 };
 use cloak_desktop::workspace::{
     has_live_workspace_window, set_closed_window_tray_handler, set_pending_tray_action,
     sync_native_tray_after_lock, take_pending_tray_action, teardown_native_tray,
 };
-use cloak_desktop::{CloakSphere, WorkspaceWindow};
+use cloak_desktop::{CloakSphere, WorkspaceWindow, install_window_actions, request_quit};
 use cloak_desktop_service::domains::wallet_review::custody_bridge::CustodySidecarKind;
 use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, LifecycleEvent, SingleInstanceLock, current_process_rss_mib,
@@ -67,6 +67,7 @@ struct MainWindowRegistry {
     active: Option<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)>,
     opening: bool,
     quitting: bool,
+    quit_flush_reopen_requested: bool,
     pending_urls: Vec<String>,
     _close_sub: Subscription,
 }
@@ -117,13 +118,16 @@ fn open_main_window(
                 )
             });
             if persist_window_frame {
-                attach_window_frame_persistence(
-                    &entity,
-                    frame_dir_for_win,
-                    MAIN_WINDOW_FRAME,
-                    window,
-                    cx,
-                );
+                for sub in entity.update(cx, |_, cx| {
+                    attach_window_frame_debounced_quit(
+                        frame_dir_for_win,
+                        MAIN_WINDOW_FRAME,
+                        window,
+                        cx,
+                    )
+                }) {
+                    sub.detach();
+                }
             }
             entity
         },
@@ -146,6 +150,7 @@ fn finish_open_main_window(
     }
     let pending = cx.update_global::<MainWindowRegistry, Vec<String>>(|g, _| {
         g.opening = false;
+        g.quit_flush_reopen_requested = false;
         g.active = Some((win_handle, view_entity.downgrade()));
         std::mem::take(&mut g.pending_urls)
     });
@@ -242,6 +247,32 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
     let has_live = active.is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok())
         || has_live_workspace_window(cx);
     if has_live {
+        cx.update_global::<MainWindowRegistry, _>(|g, _| {
+            g.quit_flush_reopen_requested = false;
+        });
+        return;
+    }
+    if action == TrayAction::Quit {
+        if !allow_reopen {
+            set_pending_tray_action(None, cx);
+            cx.quit();
+            return;
+        }
+        let already_flushed = cx
+            .try_global::<MainWindowRegistry>()
+            .is_some_and(|g| g.quit_flush_reopen_requested);
+        if already_flushed {
+            cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                g.quit_flush_reopen_requested = false;
+            });
+            set_pending_tray_action(Some(TrayAction::Quit), cx);
+            reopen_main_window(cx);
+            return;
+        }
+        cx.update_global::<MainWindowRegistry, _>(|g, _| {
+            g.quit_flush_reopen_requested = true;
+        });
+        request_quit(service, cx);
         return;
     }
     if action == TrayAction::LockNow {
@@ -279,6 +310,9 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
     if !allow_reopen {
         return;
     }
+    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+        g.quit_flush_reopen_requested = false;
+    });
     set_pending_tray_action(Some(action), cx);
     reopen_main_window(cx);
 }
@@ -1099,13 +1133,16 @@ fn main() {
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
         cx.on_app_quit({
             let cleanup_dir = ephemeral_db_dir.clone();
+            let quit_service = service.clone();
             move |cx| {
                 if cx.has_global::<MainWindowRegistry>() {
                     cx.update_global::<MainWindowRegistry, _>(|g, _| {
                         g.quitting = true;
+                        g.quit_flush_reopen_requested = false;
                         g.pending_urls.clear();
                     });
                 }
+                let _ = quit_service.handle_lifecycle_event(LifecycleEvent::WindowClosed);
                 set_pending_tray_action(None, cx);
                 set_closed_window_tray_handler(None, cx);
                 cancel_active_update(None, cx);
@@ -1119,6 +1156,7 @@ fn main() {
         .detach();
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
         gpui_kit::init(cx);
+        install_window_actions(service.clone(), cx);
         let smoke_path = smoke_json_path.clone();
         let bench_path = perf_bench_path.clone();
         let activation_path = wait_activation_path.clone();
@@ -1152,6 +1190,7 @@ fn main() {
             active: None,
             opening: true,
             quitting: false,
+            quit_flush_reopen_requested: false,
             pending_urls: Vec::new(),
             _close_sub: close_sub,
         });

@@ -501,9 +501,7 @@ impl WorkspaceWindow {
             }
             RouterGlobal::record_sphere_visit(&self.window_id, target, window, cx);
         }
-        if target == CloakSphere::Chat {
-            self.mark_chat_sphere_visited(cx);
-        } else if target == CloakSphere::Local {
+        if target == CloakSphere::Local {
             self.refresh_preferences_store(cx);
             self.sync_candidate_input(window, cx);
         }
@@ -879,8 +877,9 @@ impl WorkspaceWindow {
                 true
             }
             ShellCommand::Quit => {
-                self.close_shell_overlays_for_lock(window, cx);
-                self.execute_tray_action(TrayMenuAction::Quit, window, cx);
+                self.dismiss_command_wheel(window, cx);
+                self.dismiss_quick_bar(window, cx);
+                crate::spheres::chat::saved_work::request_quit(self.service.clone(), cx);
                 true
             }
         }
@@ -981,14 +980,7 @@ impl WorkspaceWindow {
                 );
             }
             TrayMenuAction::Quit => {
-                let _ = self
-                    .service
-                    .handle_lifecycle_event(LifecycleEvent::WindowClosed);
-                self.close_shell_overlays_for_lock(window, cx);
-                self.close_review(window, cx);
-                self.on_settings_hard_lock(cx);
-                self.refresh_all_stores(cx);
-                self.refresh_host_readonly_store(cx);
+                crate::spheres::chat::saved_work::request_quit(self.service.clone(), cx);
             }
             _ => {}
         }

@@ -5,7 +5,7 @@ mod details;
 mod picker;
 pub(crate) mod popout;
 mod review;
-pub(crate) mod saved_work;
+pub mod saved_work;
 mod sidebar;
 mod state;
 
@@ -16,6 +16,7 @@ use self::picker::{
 };
 use self::popout::PopOutCommand;
 use self::review::render_review_card;
+use self::saved_work::SavedWork;
 use self::sidebar::render_thread_sidebar;
 use self::state::{ChatUiState, ChatViewCtx, load_sidebar_open, set_sidebar_open};
 pub(crate) use self::state::{is_chat_narrow_320, toggle_chat_narrow_320};
@@ -33,8 +34,8 @@ use cloak_desktop_service::domains::workspace_agent::project_commit::{
     FileDiskState, FileRecoveryStatus, ReviewState,
 };
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, ConversationThread, DesktopService, GuestCheckState, ProjectGrant,
-    StagedPatch, TurnSubmissionOutcome, WorkspaceMessage, compute_check_binding,
+    AgentRunState, ChatMode, ConversationThread, DesktopService, GuestCheckState,
+    MessageCompletionStatus, ProjectGrant, StagedPatch, WorkspaceMessage, compute_check_binding,
     is_check_report_stale,
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
@@ -50,7 +51,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, TextareaState},
     live_region::LiveRegion,
     message_scroller::MessageScroller,
     text::TextView,
@@ -59,7 +60,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use std::time::Instant;
+
+pub(crate) fn completion_status_suffix(status: Option<MessageCompletionStatus>) -> &'static str {
+    match status {
+        Some(MessageCompletionStatus::Stopped) => " · Stopped",
+        Some(MessageCompletionStatus::Interrupted) => " · Interrupted",
+        None => "",
+    }
+}
 
 const CHAT_POSTURE_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
     element_id: "chat.posture_pill",
@@ -110,33 +118,12 @@ fn prompt_chat_path_into_input(
 }
 
 impl WorkspaceWindow {
-    pub(crate) fn send_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.chat_input.read(cx).value().to_string();
-        if draft.trim().is_empty() {
-            return;
-        }
-        let accepted = matches!(
-            self.service.workspace_submit_turn_checked(&draft),
-            Ok(TurnSubmissionOutcome::Dispatched { .. }
-                | TurnSubmissionOutcome::Queued { .. }
-                | TurnSubmissionOutcome::AwaitingDisclosure { .. })
-        );
-        // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment.
-        // `workspace_agent` is the single authoritative turn handler; `ChatReplayState` /
-        // `append_chat_user_message` stay reserved for explicit perf/replay benchmarking.
-        if accepted {
-            self.chat_input.update(cx, |inp, cx| {
-                inp.set_value("", window, cx);
-            });
-        }
-        cx.notify();
-    }
-
     pub(crate) fn render_chat_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
         ChatSphereSurface {
             parent: cx.entity().clone(),
             service: self.service.clone(),
             chat_input: self.chat_input.clone(),
+            saved_work: self.saved_work.clone(),
             session: self.session.clone(),
             prefs_header: self.render_chat_preferences_header(cx).into_any_element(),
         }
@@ -147,7 +134,8 @@ impl WorkspaceWindow {
 struct ChatSphereSurface {
     parent: Entity<WorkspaceWindow>,
     service: DesktopService,
-    chat_input: Entity<InputState>,
+    chat_input: Entity<TextareaState>,
+    saved_work: Entity<SavedWork>,
     session: Entity<AppSession>,
     prefs_header: AnyElement,
 }
@@ -183,10 +171,40 @@ impl RenderOnce for ChatSphereSurface {
         let ws = self.service.workspace_agent_snapshot();
         let voice_snap = self.service.voice_snapshot();
         let sess = self.session.read(cx).clone();
+        if sess.locked {
+            return v_flex()
+                .id("chat-sphere-locked")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Cloak is locked."),
+                )
+                .into_any_element();
+        }
         let break_mode = break_ui_mode_for(&win_id, cx);
         let narrow_320 = is_chat_narrow_320(&win_id, cx);
-        let sidebar_open = ui.read(cx).sidebar_open && !narrow_320;
-        let details_open = ui.read(cx).details_open && !narrow_320;
+        let compact = narrow_320 || window.viewport_size().width <= px(480.);
+        let was_compact = window.use_keyed_state("cloak-chat-was-compact", cx, |_, _| false);
+        if *was_compact.read(cx) != compact {
+            was_compact.update(cx, |v, _| *v = compact);
+            if compact {
+                ui.update(cx, |u, _| {
+                    u.sidebar_open = false;
+                    u.details_open = false;
+                    u.compact_controls_open = false;
+                });
+            }
+        }
+        let raw_sidebar_open = ui.read(cx).sidebar_open;
+        let raw_details_open = ui.read(cx).details_open;
+        let compact_controls_open = ui.read(cx).compact_controls_open;
+        let sidebar_open = raw_sidebar_open && !compact;
+        let details_open = raw_details_open && !compact;
         let show_prefs_strip = ui.read(cx).show_prefs_strip;
         let toast_text = ui.read(cx).status_toast.as_ref().map(|(_, t)| t.clone());
 
@@ -230,10 +248,6 @@ impl RenderOnce for ChatSphereSurface {
         // by an async `NotSent` runtime failure.
         if break_mode == BreakUiMode::Normal {
             let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
-            let restored_gen = ui.read(cx).restored_draft_run_gen;
-            let live_draft = self.chat_input.read(cx).value().to_string();
-            let active_srv = ws.active_thread.as_deref();
-            let popout_returned = popout::take_returned_draft_resync(&ws.active_thread_id, cx);
             if prev_draft_tid != ws.active_thread_id {
                 if ui.read(cx).dictation_generation.is_some() {
                     let _ = self.service.voice_stop_dictation();
@@ -242,57 +256,10 @@ impl RenderOnce for ChatSphereSurface {
                         u.last_synced_dictated_draft.clear();
                     });
                 }
-                let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
-                if !prev_draft_tid.is_empty() {
-                    if !popout::is_thread_popped_out(&prev_draft_tid, cx) {
-                        self.service
-                            .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
-                    }
-                    self.chat_input.update(cx, |inp, cx| {
-                        inp.set_value(next_draft, window, cx);
-                    });
-                } else if let Some(prev_srv_tid) = ws.previous_active_thread_id.as_deref()
-                    && prev_srv_tid != ws.active_thread_id
-                {
-                    if !live_draft.is_empty() && !popout::is_thread_popped_out(prev_srv_tid, cx) {
-                        self.service
-                            .workspace_save_thread_draft(prev_srv_tid, &live_draft);
-                    }
-                    self.chat_input.update(cx, |inp, cx| {
-                        inp.set_value(next_draft, window, cx);
-                    });
-                } else if (live_draft.is_empty() && !next_draft.is_empty()) || popout_returned {
-                    self.chat_input.update(cx, |inp, cx| {
-                        inp.set_value(next_draft, window, cx);
-                    });
-                }
+                self.saved_work
+                    .update(cx, |e, cx| e.bind(&ws.active_thread_id, window, cx));
                 ui.update(cx, |u, _| {
                     u.active_draft_thread_id = ws.active_thread_id.clone();
-                    u.restored_draft_run_gen = active_srv.map_or(0, |t| t.active_run_generation);
-                });
-            } else if popout_returned {
-                let fresh_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
-                if live_draft != fresh_draft {
-                    self.chat_input.update(cx, |inp, cx| {
-                        inp.set_value(fresh_draft, window, cx);
-                    });
-                }
-            } else if let Some(t) = active_srv
-                && t.active_run_generation != restored_gen
-                && live_draft.is_empty()
-                && !t.draft.is_empty()
-                && matches!(
-                    t.run_state,
-                    AgentRunState::NeedsReview { .. } | AgentRunState::Ready
-                )
-            {
-                let restored = t.draft.clone();
-                let gen_now = t.active_run_generation;
-                self.chat_input.update(cx, |inp, cx| {
-                    inp.set_value(restored, window, cx);
-                });
-                ui.update(cx, |u, _| {
-                    u.restored_draft_run_gen = gen_now;
                 });
             }
             // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
@@ -354,9 +321,8 @@ impl RenderOnce for ChatSphereSurface {
                         });
                     } else if composed_draft != &last_synced {
                         let next_draft = composed_draft.clone();
-                        self.chat_input.update(cx, |inp, cx| {
-                            inp.set_value(next_draft.clone(), window, cx);
-                        });
+                        self.saved_work
+                            .update(cx, |e, cx| e.set_draft(next_draft.clone(), window, cx));
                         ui.update(cx, |u, _| {
                             u.last_synced_dictated_draft = next_draft;
                         });
@@ -376,9 +342,8 @@ impl RenderOnce for ChatSphereSurface {
                         && final_draft != &last_synced
                     {
                         let next_draft = final_draft.clone();
-                        self.chat_input.update(cx, |inp, cx| {
-                            inp.set_value(next_draft.clone(), window, cx);
-                        });
+                        self.saved_work
+                            .update(cx, |e, cx| e.set_draft(next_draft.clone(), window, cx));
                         ui.update(cx, |u, _| {
                             u.last_synced_dictated_draft = next_draft;
                         });
@@ -413,11 +378,8 @@ impl RenderOnce for ChatSphereSurface {
                 }
             }
         }
-        let returned_scroll = (break_mode == BreakUiMode::Normal)
-            .then(|| popout::take_returned_scroll_top(&ws.active_thread_id, cx))
-            .flatten();
         ui.update(cx, |u, cx| {
-            u.sync_scroller(&scroller_key, scroller_count, returned_scroll, cx);
+            u.sync_scroller(&scroller_key, scroller_count, None, cx);
             if let Some((pid, dig, diff_txt)) = diff_sync_args {
                 u.sync_diff(&pid, &dig, &diff_txt, cx);
             }
@@ -442,42 +404,188 @@ impl RenderOnce for ChatSphereSurface {
             sess: &sess,
             ui: &ui,
             chat_input: &self.chat_input,
+            saved_work: &self.saved_work,
             service: &self.service,
             parent: &self.parent,
         };
 
-        let body = v_flex()
+        let top_bar = render_top_workspace_bar(active_thread, active_grant, &view_ctx, cx);
+        let prefs_header = self.prefs_header;
+        let compact_title = active_thread
+            .map(|t| end_truncate(&t.title, 20))
+            .unwrap_or_else(|| "Chat".into());
+        let compact_header = compact.then(|| {
+            let ui_s = ui.clone();
+            let ui_d = ui.clone();
+            let ui_t = ui.clone();
+            let wid_s = win_id.clone();
+            let has_thread = active_thread.is_some();
+            h_flex()
+                .id("chat-compact-header")
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_semibold()
+                        .truncate()
+                        .child(compact_title),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            self::state::toggle_xsmall_btn(
+                                "chat-compact-threads",
+                                "Threads",
+                                raw_sidebar_open,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let next = ui_s.update(cx, |u, cx| {
+                                    u.sidebar_open = !u.sidebar_open;
+                                    if u.sidebar_open {
+                                        u.details_open = false;
+                                        u.compact_controls_open = false;
+                                    }
+                                    cx.notify();
+                                    u.sidebar_open
+                                });
+                                set_sidebar_open(&wid_s, next, window, cx);
+                            }),
+                        )
+                        .child(
+                            self::state::toggle_xsmall_btn(
+                                "chat-compact-details",
+                                "Details",
+                                raw_details_open && has_thread,
+                            )
+                            .disabled(!has_thread)
+                            .on_click(move |_, _, cx| {
+                                ui_d.update(cx, |u, cx| {
+                                    u.details_open = !u.details_open;
+                                    if u.details_open {
+                                        u.sidebar_open = false;
+                                        u.compact_controls_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            self::state::toggle_xsmall_btn(
+                                "chat-compact-tools",
+                                "Tools",
+                                compact_controls_open,
+                            )
+                            .on_click(move |_, _, cx| {
+                                ui_t.update(cx, |u, cx| {
+                                    u.compact_controls_open = !u.compact_controls_open;
+                                    if u.compact_controls_open {
+                                        u.sidebar_open = false;
+                                        u.details_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                )
+        });
+
+        let mut split = h_flex()
+            .id("chat-workspace-split")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_hidden();
+        let mut body = v_flex()
             .id("chat-sphere-surface")
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(cx.theme().background)
-            // AccessKit live region announcing meaningful state transitions ONLY (never tokens).
             .child(
                 LiveRegion::new("chat-run-live-region", live_announcement)
                     .absolute()
                     .size_0()
                     .overflow_hidden(),
-            )
-            // Top workspace bar: drawer, project pill, posture, model picker, usage, credits,
-            // Phone Handoff, Pop-Out/Dock, Mode Settings, 1-Click Paranoid, Details, BreakUI
-            .child(render_top_workspace_bar(
-                active_thread,
-                active_grant,
-                &view_ctx,
-                cx,
-            ))
-            // Preserved AI Profile / Juniper header strip (keeps existing acceptance tests 100% live)
-            .when(show_prefs_strip, |el| {
-                el.child(
-                    div()
-                        .w_full()
+            );
+        if let Some(hdr) = compact_header {
+            body = body.child(hdr);
+            if raw_sidebar_open {
+                split = split.child(render_thread_sidebar(
+                    &render_data.thread_summaries,
+                    active_thread,
+                    true,
+                    &view_ctx,
+                    cx,
+                ));
+            } else if raw_details_open && let Some(t) = active_thread {
+                split = split.child(render_details_drawer(t, active_grant, true, &view_ctx, cx));
+            } else if compact_controls_open {
+                split = split.child(
+                    v_flex()
+                        .id("chat-compact-tools-pane")
+                        .flex_1()
                         .min_w_0()
-                        .px_3()
-                        .pt_2()
-                        .child(self.prefs_header),
-                )
-            })
+                        .h_full()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .gap_2()
+                        .child(top_bar)
+                        .when(show_prefs_strip, |el| el.child(prefs_header)),
+                );
+            } else {
+                split = split.child(render_center_column(
+                    &render_data,
+                    active_thread,
+                    active_grant,
+                    &find_input,
+                    &view_ctx,
+                    cx,
+                ));
+            }
+        } else {
+            body = body.child(top_bar).when(show_prefs_strip, |el| {
+                el.child(div().w_full().min_w_0().px_3().pt_2().child(prefs_header))
+            });
+            split = split
+                .when(sidebar_open, |el| {
+                    el.child(render_thread_sidebar(
+                        &render_data.thread_summaries,
+                        active_thread,
+                        false,
+                        &view_ctx,
+                        cx,
+                    ))
+                })
+                .child(render_center_column(
+                    &render_data,
+                    active_thread,
+                    active_grant,
+                    &find_input,
+                    &view_ctx,
+                    cx,
+                ))
+                .when(details_open, |el| {
+                    if let Some(t) = active_thread {
+                        el.child(render_details_drawer(t, active_grant, false, &view_ctx, cx))
+                    } else {
+                        el
+                    }
+                });
+        }
+        let body = body
             .when_some(toast_text, |el, msg| {
                 el.child(
                     div().px_3().pt_1().child(
@@ -495,38 +603,7 @@ impl RenderOnce for ChatSphereSurface {
                     ),
                 )
             })
-            .child(
-                h_flex()
-                    .id("chat-workspace-split")
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .when(sidebar_open, |el| {
-                        el.child(render_thread_sidebar(
-                            &render_data.thread_summaries,
-                            active_thread,
-                            &view_ctx,
-                            cx,
-                        ))
-                    })
-                    .child(render_center_column(
-                        &render_data,
-                        active_thread,
-                        active_grant,
-                        &find_input,
-                        &view_ctx,
-                        cx,
-                    ))
-                    .when(details_open, |el| {
-                        if let Some(t) = active_thread {
-                            el.child(render_details_drawer(t, active_grant, &view_ctx, cx))
-                        } else {
-                            el
-                        }
-                    }),
-            );
+            .child(split);
 
         if narrow_320 {
             div()
@@ -1152,12 +1229,6 @@ fn render_center_column(
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
-    if !view_ctx.parent.read(cx).is_any_break_ui_active(cx)
-        && let Some(t) = thread
-        && popout::is_thread_popped_out(&t.id, cx)
-    {
-        return render_popped_out_placeholder_card(t, view_ctx.parent, cx);
-    }
     let ws = view_ctx.ws;
     let ui = view_ctx.ui;
     let picker_open = ui.read(cx).picker_open;
@@ -1390,7 +1461,7 @@ fn render_center_column(
                                 )
                                 .child({
                                     let ui_loc = ui.clone();
-                                    let inp_loc = view_ctx.chat_input.clone();
+                                    let sw_loc = view_ctx.saved_work.clone();
                                     let pending_txt =
                                         thread.and_then(|t| t.pending_cloud_prompt.clone());
                                     Button::new("chat-cloud-continue-local")
@@ -1398,6 +1469,7 @@ fn render_center_column(
                                         .ghost()
                                         .label("Continue locally in new chat")
                                         .on_click(move |_, window, cx| {
+                                            sw_loc.update(cx, |e, cx| e.sync(window, cx));
                                             let _ = svc_loc
                                                 .workspace_resolve_cloud_disclosure(false, false);
                                             let next = svc_loc.workspace_start_new_chat_for_route(
@@ -1405,100 +1477,23 @@ fn render_center_column(
                                                 "",
                                                 pending_txt.as_deref(),
                                             );
-                                            let next_draft = next
-                                                .active_thread
-                                                .as_deref()
-                                                .map(|t| t.draft.clone())
-                                                .unwrap_or_default();
-                                            inp_loc.update(cx, |s, cx| {
-                                                s.set_value(next_draft, window, cx)
-                                            });
+                                            let next_id = next.active_thread_id.clone();
                                             ui_loc.update(cx, |u, _| {
-                                                u.active_draft_thread_id = next.active_thread_id;
+                                                u.active_draft_thread_id = next_id.clone();
                                             });
-                                            par_loc.update(cx, |_, cx| cx.notify());
+                                            par_loc.update(cx, |w, cx| {
+                                                w.bind_chat_thread(&next_id, window, cx);
+                                            });
                                         })
                                 }),
                         ),
                 )
             },
         )
-        // While running: single plain activity line + instant <150ms Stop + Steer/Queue with Cancel
+        // While running: single plain activity line (`SavedWork` owns Stop & waiting queue).
         .when_some(thread.filter(|t| t.run_state.is_active()), |el, t| {
-            el.child(render_running_activity_bar(t, ui, service, parent, cx))
+            el.child(render_running_activity_bar(t, cx))
         })
-        // Queued follow-up pill when run finished/stopped so queued text is never stranded invisibly
-        .when_some(
-            thread
-                .filter(|t| !t.run_state.is_active() && !t.queued_followups.is_empty())
-                .map(|t| (t.queued_followups[0].clone(), t.queued_followups.len())),
-            |el, (q_text, q_count)| {
-                let svc_clr = service.clone();
-                let par_clr = parent.clone();
-                let inp_load = view_ctx.chat_input.clone();
-                let svc_load = service.clone();
-                let par_load = parent.clone();
-                let badge = if q_count > 1 {
-                    format!("Queued follow-up ready (1 of {q_count}): \"{q_text}\"")
-                } else {
-                    format!("Queued follow-up ready: \"{q_text}\"")
-                };
-                el.child(
-                    h_flex()
-                        .id("chat-queued-followup-ready-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded_sm()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(badge),
-                        )
-                        .child(
-                            Button::new("chat-queued-load-composer")
-                                .xsmall()
-                                .primary()
-                                .label("Edit / Send")
-                                .on_click(move |_, window, cx| {
-                                    if let Some(popped) =
-                                        svc_load.workspace_take_next_queued_followup()
-                                    {
-                                        let cur = inp_load.read(cx).value().to_string();
-                                        let merged = if cur.trim().is_empty() {
-                                            popped
-                                        } else {
-                                            format!("{} {}", cur.trim_end(), popped)
-                                        };
-                                        inp_load
-                                            .update(cx, |s, cx| s.set_value(merged, window, cx));
-                                    }
-                                    par_load.update(cx, |_, cx| cx.notify());
-                                }),
-                        )
-                        .child(
-                            Button::new("chat-queued-dismiss")
-                                .xsmall()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(move |_, _, cx| {
-                                    let _ = svc_clr.workspace_dismiss_next_queued_followup();
-                                    par_clr.update(cx, |_, cx| cx.notify());
-                                }),
-                        ),
-                )
-            },
-        )
         // Compaction summary pill (user-visible retention summary, zero hidden reasoning)
         .when_some(
             thread.and_then(|t| t.compacted_summary.clone()),
@@ -1551,12 +1546,14 @@ fn render_center_column(
                 })
                 .when_some(
                     thread.and_then(|t| match t.review_state.as_ref() {
-                        Some(ReviewState::Uncertain(rows)) => Some(rows.as_slice()),
+                        Some(ReviewState::Uncertain(rows)) => {
+                            Some((t.id.as_str(), rows.as_slice()))
+                        }
                         _ => None,
                     }),
-                    |area, statuses| {
+                    |area, (tid, statuses)| {
                         area.child(render_uncertain_recovery_banner(
-                            statuses, service, parent, cx,
+                            tid, statuses, ui, service, parent, cx,
                         ))
                     },
                 )
@@ -1581,113 +1578,7 @@ fn render_center_column(
         ))
 }
 
-fn render_popped_out_placeholder_card(
-    thread: &ConversationThread,
-    parent: &Entity<WorkspaceWindow>,
-    cx: &App,
-) -> Stateful<Div> {
-    let tid_focus = thread.id.clone();
-    let tid_dock = thread.id.clone();
-    let par_focus = parent.clone();
-    let par_dock = parent.clone();
-    let title = end_truncate(&thread.title, 48);
-    let has_pending_review = thread.cloud_inspector.is_some()
-        || thread.pending_mode_upgrade_prompt.is_some()
-        || matches!(
-            thread.run_state,
-            AgentRunState::AwaitingApproval { .. }
-                | AgentRunState::NeedsReview { .. }
-                | AgentRunState::ReviewReady
-        );
-
-    v_flex()
-        .id("chat-center-column")
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .p_6()
-        .gap_3()
-        .items_center()
-        .justify_center()
-        .when(has_pending_review, |el| {
-            el.child(div().max_w(px(460.)).w_full().child(notice_banner(
-                NoticeTone::SecurityOrange,
-                "Review required in Main Window",
-                Some(
-                    "Return this conversation to the Main Window to inspect, approve, or cancel \
-                     the pending request."
-                        .into(),
-                ),
-                cx,
-            )))
-        })
-        .child(
-            div()
-                .text_base()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child("Open in Separate Window"),
-        )
-        .child(
-            div()
-                .max_w(px(460.))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .text_center()
-                .child(format!(
-                    "“{title}” is popped out with single-stream Stop authority, draft sync, \
-                     and scroll preservation. Focus its window or return it here."
-                )),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .justify_center()
-                .child(
-                    Button::new("chat-popout-focus-btn")
-                        .small()
-                        .primary()
-                        .label("Focus Window")
-                        .on_click(move |_, window, cx| {
-                            let tid = tid_focus.clone();
-                            par_focus.update(cx, |v, cx| {
-                                let _ = popout::execute_popout_command(
-                                    v,
-                                    PopOutCommand::PopOutOrFocus(tid),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("chat-popout-dock-btn")
-                        .small()
-                        .ghost()
-                        .label("Return to Main Window")
-                        .on_click(move |_, window, cx| {
-                            let tid = tid_dock.clone();
-                            par_dock.update(cx, |v, cx| {
-                                let _ = popout::execute_popout_command(
-                                    v,
-                                    PopOutCommand::Dock(tid),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                ),
-        )
-}
-
-fn render_running_activity_bar(
-    thread: &ConversationThread,
-    ui: &Entity<ChatUiState>,
-    service: &DesktopService,
-    parent: &Entity<WorkspaceWindow>,
-    cx: &App,
-) -> Stateful<Div> {
+fn render_running_activity_bar(thread: &ConversationThread, cx: &App) -> Stateful<Div> {
     let activity = match &thread.run_state {
         AgentRunState::Running { activity, .. } => activity.clone(),
         AgentRunState::Preparing => "Preparing model and permissions".into(),
@@ -1695,134 +1586,30 @@ fn render_running_activity_bar(
         AgentRunState::Stopping => "Stopping cleanly...".into(),
         _ => "Working".into(),
     };
-    let steer_inp = ui.read(cx).steer_input.clone();
-    let queued = if thread.queued_followups.is_empty() {
-        None
-    } else {
-        Some((
-            thread.queued_followups[0].clone(),
-            thread.queued_followups.len(),
-        ))
-    };
-
-    v_flex()
+    h_flex()
         .id("chat-running-activity-bar")
         .w_full()
         .min_w_0()
-        .p_2p5()
-        .gap_2()
-        .rounded(px(10.))
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(8.))
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(cx.theme().primary)
         .child(
-            h_flex()
-                .w_full()
+            div()
+                .flex_1()
                 .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_medium()
-                        .child(activity),
-                )
-                .child({
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    let ui_c = ui.clone();
-                    Button::new("chat-stop-run-btn")
-                        .xsmall()
-                        .danger()
-                        .label("Stop")
-                        .on_click(move |_, _, cx| {
-                            let t0 = Instant::now();
-                            let snap = svc.workspace_stop_active_run();
-                            let elapsed_ms = t0.elapsed().as_millis();
-                            let is_stopping = snap
-                                .active_thread
-                                .as_deref()
-                                .is_some_and(|t| t.run_state == AgentRunState::Stopping);
-                            let msg = if is_stopping {
-                                format!("Stopping active run (requested in {elapsed_ms} ms)...")
-                            } else {
-                                format!("Stopped (acknowledged in {elapsed_ms} ms).")
-                            };
-                            ui_c.update(cx, |u, cx| {
-                                u.bump_gen_and_toast(msg);
-                                cx.notify();
-                            });
-                            par.update(cx, |_, cx| cx.notify());
-                        })
-                }),
+                .text_xs()
+                .font_medium()
+                .child(activity),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1p5()
-                .items_center()
-                .child(Input::new(&steer_inp).id("chat-steer-input").flex_1())
-                .child({
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    let s_inp = steer_inp.clone();
-                    Button::new("chat-steer-queue-btn")
-                        .xsmall()
-                        .ghost()
-                        .label("Queue follow-up")
-                        .on_click(move |_, window, cx| {
-                            let txt = s_inp.read(cx).value().to_string();
-                            let _ = svc.workspace_queue_followup(&txt);
-                            s_inp.update(cx, |s, cx| s.set_value("", window, cx));
-                            par.update(cx, |_, cx| cx.notify());
-                        })
-                }),
-        )
-        .when_some(queued, |el, (q_text, q_count)| {
-            let svc = service.clone();
-            let par = parent.clone();
-            let label = if q_count > 1 {
-                format!("Queued next turns ({q_count}): \"{q_text}\"")
-            } else {
-                format!("Queued next turn: \"{q_text}\"")
-            };
-            el.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label),
-                    )
-                    .child(
-                        Button::new("chat-cancel-queued-followup")
-                            .xsmall()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(move |_, _, cx| {
-                                let _ = svc.workspace_dismiss_next_queued_followup();
-                                par.update(cx, |_, cx| cx.notify());
-                            }),
-                    ),
-            )
-        })
 }
 
 fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<Div> {
     let svc_sample = view_ctx.service.clone();
     let par_sample = view_ctx.parent.clone();
-    let inp_sample = view_ctx.chat_input.clone();
+    let sw_sample = view_ctx.saved_work.clone();
     let ui_folder = view_ctx.ui.clone();
     let svc_missing = view_ctx.service.clone();
     let par_missing = view_ctx.parent.clone();
@@ -1867,9 +1654,10 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                         .label("Try a sample (Juniper Pottery)")
                         .on_click(move |_, window, cx| {
                             if svc_sample.workspace_try_juniper_sample().is_ok() {
-                                inp_sample.update(cx, |inp, cx| {
-                                    inp.set_value(
-                                        "Update the workshop page from my event notes. Keep my writing style.",
+                                sw_sample.update(cx, |e, cx| {
+                                    e.set_draft(
+                                        "Update the workshop page from my event notes. Keep my writing style."
+                                            .into(),
                                         window,
                                         cx,
                                     );
@@ -2014,10 +1802,15 @@ fn render_virtualized_transcript(
                                         .font_semibold()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "{} · {} · {}",
+                                            "{} · {} · {}{}",
                                             if is_user { "You" } else { "Cloak" },
                                             msg.mode.label(),
-                                            msg.created_at
+                                            msg.created_at,
+                                            if is_user {
+                                                ""
+                                            } else {
+                                                completion_status_suffix(msg.completion_status)
+                                            }
                                         )),
                                 )
                                 .child(
@@ -2177,10 +1970,10 @@ fn render_unified_composer(
 ) -> Stateful<Div> {
     let ui = view_ctx.ui;
     let chat_input = view_ctx.chat_input;
+    let saved_work = view_ctx.saved_work;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let mode = thread.map(|t| t.mode).unwrap_or(ChatMode::Ask);
-    let is_running = thread.is_some_and(|t| t.run_state.is_active());
     let attachments = thread.map(|t| t.attachments.clone()).unwrap_or_default();
     let folder_inp = ui.read(cx).folder_input.clone();
     let dict_cap = &view_ctx.voice.dictation_capability;
@@ -2285,6 +2078,7 @@ fn render_unified_composer(
                             let par = parent.clone();
                             let ui_d = ui.clone();
                             let inp_d = chat_input.clone();
+                            let sw_d = saved_work.clone();
                             let unavail_msg = dict_unavailable_msg.clone();
                             let lbl = if is_chat_dictating {
                                 "Stop Dictation"
@@ -2313,8 +2107,8 @@ fn render_unified_composer(
                                 .on_click(move |_, window, cx| {
                                     if is_chat_dictating {
                                         let final_draft = svc.voice_stop_dictation();
-                                        inp_d.update(cx, |i, cx| {
-                                            i.set_value(final_draft.clone(), window, cx);
+                                        sw_d.update(cx, |e, cx| {
+                                            e.set_draft(final_draft.clone(), window, cx);
                                         });
                                         ui_d.update(cx, |u, cx| {
                                             u.dictation_generation = None;
@@ -2515,11 +2309,11 @@ fn render_unified_composer(
             let svc_stop = service.clone();
             let par_stop = parent.clone();
             let ui_stop = ui.clone();
-            let inp_stop = chat_input.clone();
+            let sw_stop = saved_work.clone();
             let svc_cancel = service.clone();
             let par_cancel = parent.clone();
             let ui_cancel = ui.clone();
-            let inp_cancel = chat_input.clone();
+            let sw_cancel = saved_work.clone();
             let bar_msg = if is_chat_dictating {
                 "Listening on this device — appending to your current draft."
             } else {
@@ -2559,8 +2353,8 @@ fn render_unified_composer(
                                     .on_click(move |_, window, cx| {
                                         let final_draft = svc_stop.voice_stop_dictation();
                                         if is_chat_dictating {
-                                            inp_stop.update(cx, |i, cx| {
-                                                i.set_value(final_draft.clone(), window, cx);
+                                            sw_stop.update(cx, |e, cx| {
+                                                e.set_draft(final_draft.clone(), window, cx);
                                             });
                                         }
                                         ui_stop.update(cx, |u, cx| {
@@ -2584,8 +2378,8 @@ fn render_unified_composer(
                                         .label("Cancel")
                                         .on_click(move |_, window, cx| {
                                             let restored = svc_cancel.voice_cancel_dictation();
-                                            inp_cancel.update(cx, |inp, cx| {
-                                                inp.set_value(restored, window, cx);
+                                            sw_cancel.update(cx, |e, cx| {
+                                                e.set_draft(restored, window, cx);
                                             });
                                             ui_cancel.update(cx, |u, cx| {
                                                 u.dictation_generation = None;
@@ -2602,46 +2396,33 @@ fn render_unified_composer(
                     ),
             )
         })
-        // Main Input + Send / Stop row (preserves `chat-draft-input` and `chat-send-btn` IDs!)
-        .child(
-            h_flex()
+        .child(if parent.read(cx).is_any_break_ui_active(cx) {
+            div()
                 .w_full()
-                .min_w_0()
-                .gap_2()
-                .items_center()
-                .child(Input::new(chat_input).id("chat-draft-input").flex_1())
-                .child(if is_running {
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    Button::new("chat-send-btn")
-                        .small()
-                        .danger()
-                        .label("Stop")
-                        .on_click(move |_, _, cx| {
-                            let _ = svc.workspace_stop_active_run();
-                            par.update(cx, |_, cx| cx.notify());
-                        })
-                } else {
-                    let par = parent.clone();
-                    Button::new("chat-send-btn")
-                        .small()
-                        .primary()
-                        .label("Send")
-                        .on_click(move |_, window, cx| {
-                            par.update(cx, |v, cx| {
-                                v.send_chat_draft(window, cx);
-                            });
-                        })
-                }),
-        )
+                .px_2()
+                .py_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Composer disabled in preview mode.")
+                .into_any_element()
+        } else {
+            saved_work.clone().into_any_element()
+        })
 }
 
 fn render_uncertain_recovery_banner(
+    thread_id: &str,
     statuses: &[FileRecoveryStatus],
+    ui: &Entity<ChatUiState>,
     service: &DesktopService,
     parent: &Entity<WorkspaceWindow>,
     cx: &App,
 ) -> Stateful<Div> {
+    let tid = thread_id.to_owned();
+    let ui_c = ui.clone();
     let svc = service.clone();
     let par = parent.clone();
     let svc_dismiss = service.clone();
@@ -2719,7 +2500,22 @@ fn render_uncertain_recovery_banner(
                         .primary()
                         .label("Re-check files on disk")
                         .on_click(move |_, _, cx| {
-                            let _ = svc.workspace_reconcile_uncertain_review();
+                            if !tid.is_empty() && !par.read(cx).is_any_break_ui_active(cx) {
+                                let op_ids = svc
+                                    .chat_get_thread(&tid)
+                                    .map(|v| v.unresolved_op_ids)
+                                    .unwrap_or_default();
+                                if let Err(err) = svc
+                                    .workspace_reconcile_uncertain_review_for_thread(&tid, &op_ids)
+                                {
+                                    ui_c.update(cx, |u, cx| {
+                                        u.bump_gen_and_toast(format!(
+                                            "Disk re-check failed: {err}"
+                                        ));
+                                        cx.notify();
+                                    });
+                                }
+                            }
                             par.update(cx, |_, cx| cx.notify());
                         }),
                 )

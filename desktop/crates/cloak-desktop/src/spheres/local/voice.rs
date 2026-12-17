@@ -1675,9 +1675,7 @@ impl WorkspaceWindow {
                                 Btn::Ghost,
                                 cx.listener(move |this, _, window, cx| {
                                     let draft = note_for_chat.clone();
-                                    this.chat_input.update(cx, |inp, cx| {
-                                        inp.set_value(draft, window, cx);
-                                    });
+                                    this.set_chat_draft(draft, window, cx);
                                     this.select_sphere(CloakSphere::Chat, window, cx);
                                 }),
                             ))

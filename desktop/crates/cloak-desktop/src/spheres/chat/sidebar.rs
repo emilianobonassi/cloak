@@ -9,7 +9,7 @@ use cloak_desktop_service::{ChatMode, ConversationThread, ThreadSidebarSummary};
 use cloak_ui_kit::{end_truncate, human_plural};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -21,12 +21,13 @@ use gpui_kit::*;
 pub(crate) fn render_thread_sidebar(
     threads: &[ThreadSidebarSummary],
     active_thread: Option<&ConversationThread>,
+    full_width: bool,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
     let active_id = active_thread.map(|t| t.id.as_str()).unwrap_or("");
     let ui = view_ctx.ui;
-    let chat_input = view_ctx.chat_input;
+    let saved_work = view_ctx.saved_work;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
@@ -66,12 +67,13 @@ pub(crate) fn render_thread_sidebar(
 
     v_flex()
         .id("chat-thread-sidebar")
-        .w(px(244.))
-        .flex_shrink_0()
+        .when(full_width, |d| d.flex_1().min_w_0())
+        .when(!full_width, |d| {
+            d.w(px(244.)).flex_shrink_0().border_r_1()
+        })
         .h_full()
         .p_2p5()
         .gap_2()
-        .border_r_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
         .child(
@@ -94,25 +96,24 @@ pub(crate) fn render_thread_sidebar(
                 )
                 .child({
                     let svc = service.clone();
-                    let inp = chat_input.clone();
+                    let sw = saved_work.clone();
                     let ui_c = ui.clone();
-                    let cur_id = active_id.to_owned();
                     let par = parent.clone();
                     Button::new("chat-sidebar-new")
                         .xsmall()
                         .primary()
                         .label("+ New")
                         .on_click(move |_, window, cx| {
-                            if !cur_id.is_empty() && !popout::is_thread_popped_out(&cur_id, cx) {
-                                let cur_draft = inp.read(cx).value().to_string();
-                                svc.workspace_save_thread_draft(&cur_id, &cur_draft);
-                            }
+                            sw.update(cx, |e, cx| e.sync(window, cx));
                             let next = svc.workspace_new_thread(ChatMode::Ask, None);
-                            inp.update(cx, |s, cx| s.set_value("", window, cx));
+                            let next_id = next.active_thread_id.clone();
                             ui_c.update(cx, |u, _| {
-                                u.active_draft_thread_id = next.active_thread_id;
+                                u.active_draft_thread_id = next_id.clone();
+                                if full_width {
+                                    u.sidebar_open = false;
+                                }
                             });
-                            par.update(cx, |_, cx| cx.notify());
+                            par.update(cx, |w, cx| w.bind_chat_thread(&next_id, window, cx));
                         })
                 }),
         )
@@ -148,16 +149,19 @@ pub(crate) fn render_thread_sidebar(
                                 }),
                         )
                         .child({
-                            let svc = service.clone();
+                            let sw = saved_work.clone();
                             let par = parent.clone();
                             let tid = active_id.to_owned();
                             Button::new("chat-toggle-save-history")
                                 .xsmall()
                                 .ghost()
+                                .disabled(view_ctx.ws.paranoid_mode)
                                 .label(if active_saved { "Turn off" } else { "Save" })
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     if !tid.is_empty() {
-                                        let _ = svc.workspace_set_thread_saved(&tid, !active_saved);
+                                        sw.update(cx, |e, cx| {
+                                            e.set_saved(&tid, !active_saved, window, cx);
+                                        });
                                     }
                                     par.update(cx, |_, cx| cx.notify());
                                 })
@@ -233,7 +237,7 @@ pub(crate) fn render_thread_sidebar(
                         })
                         .child({
                             let svc = service.clone();
-                            let inp = chat_input.clone();
+                            let sw = saved_work.clone();
                             let par = parent.clone();
                             let ui_c = ui.clone();
                             h_flex()
@@ -251,31 +255,28 @@ pub(crate) fn render_thread_sidebar(
                                         .label(format!("{pin_mark}{title_display}"))
                                         .on_click(move |_, window, cx| {
                                             if tid == prev_id {
+                                                if full_width {
+                                                    ui_c.update(cx, |u, cx| {
+                                                        u.sidebar_open = false;
+                                                        cx.notify();
+                                                    });
+                                                }
                                                 return;
                                             }
-                                            if !prev_id.is_empty()
-                                                && !popout::is_thread_popped_out(&prev_id, cx)
-                                            {
-                                                let cur_draft = inp.read(cx).value().to_string();
-                                                svc.workspace_save_thread_draft(
-                                                    &prev_id, &cur_draft,
-                                                );
-                                            }
+                                            sw.update(cx, |e, cx| e.sync(window, cx));
                                             let next = svc.workspace_select_thread(&tid);
-                                            let fresh_draft = next
-                                                .active_thread
-                                                .as_deref()
-                                                .map(|t| t.draft.clone())
-                                                .unwrap_or_default();
-                                            inp.update(cx, |s, cx| {
-                                                s.set_value(fresh_draft, window, cx)
-                                            });
+                                            let next_id = next.active_thread_id.clone();
                                             ui_c.update(cx, |u, cx| {
                                                 u.renaming_thread_id = None;
-                                                u.active_draft_thread_id = next.active_thread_id;
+                                                u.active_draft_thread_id = next_id.clone();
+                                                if full_width {
+                                                    u.sidebar_open = false;
+                                                }
                                                 cx.notify();
                                             });
-                                            par.update(cx, |_, cx| cx.notify());
+                                            par.update(cx, |w, cx| {
+                                                w.bind_chat_thread(&next_id, window, cx);
+                                            });
                                         }),
                                 )
                                 .child(
@@ -341,7 +342,6 @@ pub(crate) fn render_thread_sidebar(
                             let svc_f = service.clone();
                             let svc_c = service.clone();
                             let svc_e = service.clone();
-                            let svc_d = service.clone();
                             let par_p = parent.clone();
                             let par_f = parent.clone();
                             let par_c = parent.clone();
@@ -409,33 +409,26 @@ pub(crate) fn render_thread_sidebar(
                                             }),
                                     )
                                     .child({
-                                        let inp_f = chat_input.clone();
+                                        let sw_f = saved_work.clone();
                                         let ui_f = ui.clone();
-                                        let cur_f = active_id.to_owned();
                                         Button::new("chat-thread-fork")
                                             .xsmall()
                                             .ghost()
                                             .label("Fork")
                                             .on_click(move |_, window, cx| {
-                                                if !cur_f.is_empty()
-                                                    && !popout::is_thread_popped_out(&cur_f, cx)
-                                                {
-                                                    let cur_draft =
-                                                        inp_f.read(cx).value().to_string();
-                                                    svc_f.workspace_save_thread_draft(
-                                                        &cur_f, &cur_draft,
-                                                    );
-                                                }
+                                                sw_f.update(cx, |e, cx| e.sync(window, cx));
                                                 let next =
                                                     svc_f.workspace_fork_thread(&tid_fork, None);
-                                                inp_f.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
+                                                let next_id = next.active_thread_id.clone();
                                                 ui_f.update(cx, |u, _| {
-                                                    u.active_draft_thread_id =
-                                                        next.active_thread_id;
+                                                    u.active_draft_thread_id = next_id.clone();
+                                                    if full_width {
+                                                        u.sidebar_open = false;
+                                                    }
                                                 });
-                                                par_f.update(cx, |_, cx| cx.notify());
+                                                par_f.update(cx, |w, cx| {
+                                                    w.bind_chat_thread(&next_id, window, cx);
+                                                });
                                             })
                                     })
                                     .child(
@@ -465,47 +458,15 @@ pub(crate) fn render_thread_sidebar(
                                             }),
                                     )
                                     .child({
-                                        let inp_d = chat_input.clone();
-                                        let ui_d = ui.clone();
+                                        let sw_d = saved_work.clone();
                                         Button::new("chat-thread-delete")
                                             .xsmall()
                                             .danger()
                                             .label("Delete")
                                             .on_click(move |_, window, cx| {
-                                                let next = svc_d.workspace_delete_thread(&tid_del);
-                                                if let Some(failed) = next
-                                                    .thread_summaries
-                                                    .iter()
-                                                    .find(|t| t.id == tid_del)
-                                                {
-                                                    let msg = failed
-                                                        .persistence_error
-                                                        .clone()
-                                                        .unwrap_or_else(|| {
-                                                            "Could not remove encrypted chat file."
-                                                                .into()
-                                                        });
-                                                    ui_d.update(cx, |u, cx| {
-                                                        u.bump_gen_and_toast(format!(
-                                                            "Delete failed: {msg}"
-                                                        ));
-                                                        cx.notify();
-                                                    });
-                                                } else {
-                                                    popout::close_popout_for_thread(&tid_del, cx);
-                                                    let next_draft = next
-                                                        .active_thread
-                                                        .as_deref()
-                                                        .map(|t| t.draft.clone())
-                                                        .unwrap_or_default();
-                                                    inp_d.update(cx, |s, cx| {
-                                                        s.set_value(next_draft, window, cx)
-                                                    });
-                                                    ui_d.update(cx, |u, _| {
-                                                        u.active_draft_thread_id =
-                                                            next.active_thread_id;
-                                                    });
-                                                }
+                                                sw_d.update(cx, |e, cx| {
+                                                    e.delete(&tid_del, window, cx);
+                                                });
                                                 par_d.update(cx, |_, cx| cx.notify());
                                             })
                                     }),

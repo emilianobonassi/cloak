@@ -106,13 +106,6 @@ struct QuickBarRunView {
     cancelled: bool,
 }
 
-enum PendingChatInputOwner {
-    /// `chat_input` holds `thread_id`'s live draft (`snapshot`), awaiting `ChatSphereSurface::render`.
-    LiveDraft { thread_id: String, snapshot: String },
-    /// `chat_input` was cleared before Chat ever rendered; do not overwrite any thread draft with `""`.
-    ClearedPreFirstRender,
-}
-
 struct ShellOverlayWindowState {
     wheel: CommandWheelOverlayState,
     quick_bar: QuickBarOverlayState,
@@ -120,9 +113,6 @@ struct ShellOverlayWindowState {
     focus_handle: FocusHandle,
     hud_notice: Option<String>,
     has_explicit_visibility: bool,
-    chat_sphere_visited: bool,
-    chat_input_subscribed: bool,
-    pending_chat_input: Option<PendingChatInputOwner>,
     quick_bar_poll_task: Option<Task<()>>,
     native_hotkey_started: bool,
     pending_quick_bar_input_clear: bool,
@@ -162,9 +152,6 @@ impl ShellOverlayGlobal {
                         focus_handle: fh,
                         hud_notice: None,
                         has_explicit_visibility: false,
-                        chat_sphere_visited: false,
-                        chat_input_subscribed: false,
-                        pending_chat_input: None,
                         quick_bar_poll_task: None,
                         native_hotkey_started: false,
                         pending_quick_bar_input_clear: false,
@@ -359,18 +346,6 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
-    }
-
-    pub(crate) fn mark_chat_sphere_visited(&self, cx: &mut Context<Self>) {
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.chat_sphere_visited = true;
-        });
-    }
-
-    pub(crate) fn is_chat_sphere_visited(&self, cx: &App) -> bool {
-        cx.try_global::<ShellOverlayGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
-            .is_some_and(|st| st.chat_sphere_visited)
     }
 
     fn ensure_native_global_hotkeys_mounted(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -730,85 +705,9 @@ impl WorkspaceWindow {
         });
     }
 
-    fn ensure_chat_input_draft_sync_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
-        let already = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            if st.chat_input_subscribed {
-                true
-            } else {
-                st.chat_input_subscribed = true;
-                false
-            }
-        });
-        if already {
-            return;
-        }
-        let chat_inp = self.chat_input.clone();
-        let sub = cx.subscribe_in(&chat_inp, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) && cx.has_global::<ShellOverlayGlobal>() {
-                ShellOverlayGlobal::mutate(&this.window_id, cx, |st| {
-                    st.pending_chat_input = None;
-                });
-            }
-        });
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st._subs.push(sub);
-        });
-    }
-
-    fn save_active_chat_draft(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (String, Option<String>, String) {
-        self.ensure_chat_input_draft_sync_sub(window, cx);
-        let cur_active = self.service.workspace_agent_snapshot().active_thread_id;
-        let live_draft = self.chat_input.read(cx).value().to_string();
-        let owner_opt =
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| match &st.pending_chat_input {
-                Some(PendingChatInputOwner::LiveDraft {
-                    thread_id,
-                    snapshot,
-                }) if *snapshot == live_draft => Some(thread_id.clone()),
-                Some(PendingChatInputOwner::ClearedPreFirstRender) if live_draft.is_empty() => None,
-                _ => {
-                    st.pending_chat_input = None;
-                    (!cur_active.is_empty()).then(|| cur_active.clone())
-                }
-            });
-        if let Some(ref owner_id) = owner_opt
-            && !crate::spheres::chat::popout::is_thread_popped_out(owner_id, cx)
-        {
-            self.service
-                .workspace_save_thread_draft(owner_id, &live_draft);
-        }
-        (cur_active, owner_opt, live_draft)
-    }
-
-    fn finalize_external_chat_thread_switch(
-        &mut self,
-        owner_opt: Option<String>,
-        live_draft: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let visited = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| st.chat_sphere_visited);
-        if !visited {
-            if !self.chat_input.read(cx).value().is_empty() {
-                self.chat_input
-                    .update(cx, |inp, cx| inp.set_value("", window, cx));
-            }
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.pending_chat_input = Some(PendingChatInputOwner::ClearedPreFirstRender);
-            });
-        } else if let Some(owner_id) = owner_opt {
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.pending_chat_input = Some(PendingChatInputOwner::LiveDraft {
-                    thread_id: owner_id,
-                    snapshot: live_draft,
-                });
-            });
-        }
+    fn save_active_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.saved_work.update(cx, |e, cx| e.sync(window, cx));
+        self.service.workspace_agent_snapshot().active_thread_id
     }
 
     fn resolve_cloud_model_name(&self, route_id: &str) -> String {
@@ -861,7 +760,7 @@ impl WorkspaceWindow {
         }
         if let Some(ex) = draft.map(str::trim).filter(|s| !s.is_empty()) {
             let clipped: String = ex.chars().take(1200).collect();
-            self.service.workspace_save_thread_draft(&new_id, &clipped);
+            let _ = self.service.chat_edit_draft(&new_id, 0, &clipped);
         }
         Some(new_id)
     }
@@ -874,11 +773,11 @@ impl WorkspaceWindow {
     ) -> bool {
         self.dismiss_command_wheel(window, cx);
         self.dismiss_quick_bar(window, cx);
-        let (_, owner_id, live_draft) = self.save_active_chat_draft(window, cx);
+        let _ = self.save_active_chat_draft(window, cx);
         let next = self
             .service
             .workspace_new_thread(ChatMode::Ask, title.map(str::to_owned));
-        self.finalize_external_chat_thread_switch(owner_id, live_draft, window, cx);
+        self.bind_chat_thread(&next.active_thread_id, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
                 item_id: Some(next.active_thread_id),
@@ -925,7 +824,7 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let (prev_id, owner_id, live_draft) = self.save_active_chat_draft(window, cx);
+        let prev_id = self.save_active_chat_draft(window, cx);
         let (route_id, title) = match profile {
             SecurityProfile::AnonCloud => ("zkapi", "Anon Cloud Chat"),
             _ => ("near", "Cloud Chat"),
@@ -942,7 +841,7 @@ impl WorkspaceWindow {
                 cx,
             );
         };
-        self.finalize_external_chat_thread_switch(owner_id, live_draft, window, cx);
+        self.bind_chat_thread(&new_id, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
                 item_id: Some(new_id),
@@ -1354,7 +1253,7 @@ impl WorkspaceWindow {
         }
         // Cancel any prior in-flight Quick Bar run before launching a new one.
         let _ = self.stop_quick_bar_run_if_active(cx);
-        let (prev_id, _, _) = self.save_active_chat_draft(window, cx);
+        let prev_id = self.save_active_chat_draft(window, cx);
         let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
         let Some(new_id) = self.create_isolated_thread_for_route(route_id, &title, None, cx) else {
             if !prev_id.is_empty() {
@@ -1455,7 +1354,7 @@ impl WorkspaceWindow {
     /// clobbering the previous Chat thread's draft.
     pub fn open_quick_bar_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (live_prompt, route_id, last_sent, _) = self.resolve_quick_bar_submission(cx);
-        let (prev_id, owner_opt, live_draft) = self.save_active_chat_draft(window, cx);
+        let prev_id = self.save_active_chat_draft(window, cx);
         let mut handoff_active_run = false;
         let target_tid = if !live_prompt.is_empty() {
             let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
@@ -1481,8 +1380,8 @@ impl WorkspaceWindow {
                 st.quick_bar_poll_task = None;
             });
         }
-        if target_tid.is_some() {
-            self.finalize_external_chat_thread_switch(owner_opt, live_draft, window, cx);
+        if let Some(ref tid) = target_tid {
+            self.bind_chat_thread(tid, window, cx);
         }
         self.dismiss_quick_bar(window, cx);
         self.navigate_destination(

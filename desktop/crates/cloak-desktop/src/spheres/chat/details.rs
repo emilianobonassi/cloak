@@ -25,6 +25,7 @@ use gpui_kit::*;
 pub(crate) fn render_details_drawer(
     thread: &ConversationThread,
     grant: Option<&ProjectGrant>,
+    full_width: bool,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
@@ -33,12 +34,11 @@ pub(crate) fn render_details_drawer(
 
     v_flex()
         .id("chat-details-drawer")
-        .w(px(310.))
-        .flex_shrink_0()
+        .when(full_width, |d| d.flex_1().min_w_0())
+        .when(!full_width, |d| d.w(px(310.)).flex_shrink_0().border_l_1())
         .h_full()
         .p_3()
         .gap_2()
-        .border_l_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
         .child(
@@ -93,7 +93,9 @@ pub(crate) fn render_details_drawer(
                     }
                     DetailsTab::Preferences => el.child(render_preferences_tab(thread, cx)),
                     DetailsTab::ToolsAndCloud => el.child(render_tools_cloud_tab(thread, cx)),
-                    DetailsTab::StorageAndGuest => el.child(render_storage_guest_tab(ws, cx)),
+                    DetailsTab::StorageAndGuest => {
+                        el.child(render_storage_guest_tab(ws, service, cx))
+                    }
                 }),
         )
 }
@@ -397,12 +399,17 @@ fn format_receipt_usage_line(r: &TurnReceipt) -> String {
     }
 }
 
-fn render_storage_guest_tab(ws: &WorkspaceAgentSnapshot, cx: &App) -> Div {
+fn render_storage_guest_tab(
+    ws: &WorkspaceAgentSnapshot,
+    service: &DesktopService,
+    cx: &App,
+) -> Div {
     let (gs, eg, wc) = (
         &ws.active_gate_store,
         &ws.execution_guest,
         &ws.worker_contract,
     );
+    let orphaned = service.chat_list_orphaned_recovery();
     v_flex()
         .w_full()
         .min_w_0()
@@ -438,6 +445,36 @@ fn render_storage_guest_tab(ws: &WorkspaceAgentSnapshot, cx: &App) -> Div {
                             .child(format!("Storage error: {err}")),
                     )
                 }),
+        )
+        .child(
+            section_card(
+                "details-orphaned-recovery-card",
+                format!("Held File Recovery ({})", orphaned.len()),
+                Some("Retained from deleted chats with uncertain file outcomes.".into()),
+                cx,
+            )
+            .when(orphaned.is_empty(), |el| {
+                el.child(muted_xs("No held file recovery records.", cx))
+            })
+            .children(orphaned.into_iter().map(|rec| {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .p_1p5()
+                    .rounded_sm()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(div().text_xs().font_medium().child(format!(
+                        "{} · {} ({})",
+                        rec.operation_id,
+                        human_plural(rec.file_count, "file", "files"),
+                        if rec.undo { "undo" } else { "apply" }
+                    )))
+                    .child(muted_xs(format!("Thread: {}", rec.thread_id), cx))
+                    .child(muted_xs(rec.summary, cx))
+            })),
         )
         .child(
             section_card("details-worker-card", "Nanocode Worker Contract", None, cx)

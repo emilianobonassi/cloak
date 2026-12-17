@@ -43,15 +43,15 @@ impl WindowFrameSpec {
 
 pub const MAIN_WINDOW_FRAME: WindowFrameSpec = WindowFrameSpec {
     filename: "window-frame.json",
-    min_width: 860.0,
-    min_height: 540.0,
+    min_width: 320.0,
+    min_height: 460.0,
     default_width: 1080.0,
     default_height: 680.0,
 };
 
 pub const POPOUT_WINDOW_FRAME: WindowFrameSpec = WindowFrameSpec {
     filename: "popout-window-frame.json",
-    min_width: 480.0,
+    min_width: 320.0,
     min_height: 460.0,
     default_width: 640.0,
     default_height: 620.0,

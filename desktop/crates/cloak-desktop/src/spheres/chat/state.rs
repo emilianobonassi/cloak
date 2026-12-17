@@ -2,19 +2,20 @@
 //! holding GPUI Kit `MessageScrollerState`, `DiffState`, search/rename/steer inputs,
 //! per-thread scroll offsets, generation tokens, and dev-only `BreakUiMode`.
 
+use super::saved_work::SavedWork;
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
 use cloak_ui_kit::{
-    INPUT_MAX_NAME, INPUT_MAX_PATH, INPUT_MAX_PROMPT, WindowStateStore, WindowStoreGlobal,
-    capped_input, ensure_global_window_eviction,
+    INPUT_MAX_NAME, INPUT_MAX_PATH, WindowStateStore, WindowStoreGlobal, capped_input,
+    ensure_global_window_eviction,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     diff::{DiffFile, DiffMode, DiffState},
-    input::InputState,
+    input::{InputState, TextareaState},
     message_scroller::MessageScrollerState,
 };
 use gpui_kit::*;
@@ -163,7 +164,8 @@ pub(crate) struct ChatViewCtx<'a> {
     pub voice: &'a VoiceDomainSnapshot,
     pub sess: &'a AppSession,
     pub ui: &'a Entity<ChatUiState>,
-    pub chat_input: &'a Entity<InputState>,
+    pub chat_input: &'a Entity<TextareaState>,
+    pub saved_work: &'a Entity<SavedWork>,
     pub service: &'a DesktopService,
     pub parent: &'a Entity<WorkspaceWindow>,
 }
@@ -231,12 +233,12 @@ pub(crate) struct ChatUiState {
     pub renaming_thread_id: Option<String>,
     pub folder_input: Entity<InputState>,
     pub folder_picker_open: bool,
-    pub steer_input: Entity<InputState>,
     pub excerpt_input: Entity<InputState>,
     pub model_import_input: Entity<InputState>,
 
     pub sidebar_open: bool,
     pub details_open: bool,
+    pub compact_controls_open: bool,
     pub details_tab: DetailsTab,
     pub picker_open: bool,
     pub picker_group: String,
@@ -248,7 +250,6 @@ pub(crate) struct ChatUiState {
     pub ui_generation: u64,
     pub status_toast: Option<(u64, String)>,
     pub active_draft_thread_id: String,
-    pub restored_draft_run_gen: u64,
     pub dictation_generation: Option<u64>,
     pub last_synced_dictated_draft: String,
     pub last_playback_error: Option<String>,
@@ -265,14 +266,6 @@ impl ChatUiState {
             cx.new(|cx| capped_input(window, cx, "Rename conversation...", INPUT_MAX_NAME));
         let folder_input =
             cx.new(|cx| capped_input(window, cx, "Choose a project folder…", INPUT_MAX_PATH));
-        let steer_input = cx.new(|cx| {
-            capped_input(
-                window,
-                cx,
-                "Steer or queue a follow-up...",
-                INPUT_MAX_PROMPT,
-            )
-        });
         let excerpt_input = cx.new(|cx| {
             capped_input(
                 window,
@@ -311,11 +304,11 @@ impl ChatUiState {
             renaming_thread_id: None,
             folder_input,
             folder_picker_open: false,
-            steer_input,
             excerpt_input,
             model_import_input,
             sidebar_open: true,
             details_open: false,
+            compact_controls_open: false,
             details_tab: DetailsTab::Summary,
             picker_open: false,
             picker_group: "Local".into(),
@@ -326,7 +319,6 @@ impl ChatUiState {
             ui_generation: 1,
             status_toast: None,
             active_draft_thread_id: String::new(),
-            restored_draft_run_gen: 0,
             dictation_generation: None,
             last_synced_dictated_draft: String::new(),
             last_playback_error: None,
