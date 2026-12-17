@@ -8,7 +8,8 @@ use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, DeleteThreadPolicy, TurnSubmissionOutcome, build_redacted_notification,
+    AgentRunState, ChatMode, ConversationThread, DeleteThreadPolicy, TurnSubmissionOutcome,
+    build_redacted_notification,
 };
 use cloak_platform::chrome::{
     CloakDestination, CommandWheelContext, QuickBarModel, RadialCommandWheelGeometry,
@@ -71,6 +72,12 @@ impl Default for CommandWheelOverlayState {
 }
 
 impl CommandWheelOverlayState {
+    fn reset_selection(&mut self) {
+        self.hit = WheelHit::Center;
+        self.locked_sector = None;
+        self.keyboard_driven = false;
+    }
+
     pub fn active_sector(&self) -> Option<WheelSector> {
         self.locked_sector.or_else(|| self.hit.active_sector())
     }
@@ -96,6 +103,20 @@ pub struct QuickBarOverlayState {
     pub last_prompt: Option<String>,
 }
 
+impl QuickBarOverlayState {
+    fn effective_route(&self, profile: SecurityProfile, offline: bool) -> &'static str {
+        QuickBarModel::allowed_routes(from_core_profile(profile), offline)
+            .iter()
+            .copied()
+            .find(|route| *route == self.model.selected_route)
+            .unwrap_or("local")
+    }
+}
+
+fn quick_bar_in_flight(t: &ConversationThread) -> bool {
+    t.run_state.is_active() || t.messages.iter().any(|m| m.streaming)
+}
+
 #[derive(Debug, Clone, Default)]
 struct QuickBarRunView {
     is_running: bool,
@@ -118,6 +139,31 @@ struct ShellOverlayWindowState {
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
     _subs: Vec<Subscription>,
+}
+
+impl ShellOverlayWindowState {
+    fn purge_quick_bar(&mut self) {
+        self.quick_bar
+            .model
+            .dismiss_and_purge(&mut self.chrome_manager);
+        self.quick_bar.last_status = None;
+        self.quick_bar.active_run = None;
+        self.quick_bar.last_prompt = None;
+        self.quick_bar_poll_task = None;
+    }
+
+    fn pointer_hit(&self, position: Point<Pixels>) -> Option<WheelHit> {
+        let (dx, dy) = pointer_to_wheel_offset(position, self.wheel_canvas_bounds.get()?);
+        if dx.hypot(dy) > RadialCommandWheelGeometry::RING2_OUTER_RADIUS + 10.0 {
+            return None;
+        }
+        Some(RadialCommandWheelGeometry::hit_test_with_counts(
+            dx,
+            dy,
+            self.wheel.active_sector(),
+            |s| self.wheel.snapshot.slice_count(s),
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -237,18 +283,15 @@ pub fn render_overlays(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<AnyElement> {
-    let (wheel_visible, qb_visible, pending_clear_input) = cx
-        .try_global::<ShellOverlayGlobal>()
-        .and_then(|g| g.windows.get(&win.window_id))
-        .map(|st| {
-            (
-                st.wheel.visible,
-                st.quick_bar.model.visible,
-                st.pending_quick_bar_input_clear
-                    .then(|| st.quick_bar.input.clone())
-                    .flatten(),
-            )
-        })?;
+    let st = win.shell_overlay_state(cx)?;
+    let wheel_visible = st.wheel.visible;
+    let qb_visible = st.quick_bar.model.visible;
+    let pending_clear_input = st
+        .quick_bar
+        .input
+        .as_ref()
+        .filter(|_| st.pending_quick_bar_input_clear)
+        .cloned();
     if let Some(inp) = pending_clear_input {
         ShellOverlayGlobal::mutate(&win.window_id, cx, |st| {
             st.pending_quick_bar_input_clear = false;
@@ -265,6 +308,12 @@ pub fn render_overlays(
 }
 
 impl WorkspaceWindow {
+    fn shell_overlay_state<'a>(&self, cx: &'a App) -> Option<&'a ShellOverlayWindowState> {
+        cx.try_global::<ShellOverlayGlobal>()?
+            .windows
+            .get(&self.window_id)
+    }
+
     /// Renders any active Radial Command Wheel or Quick Bar overlay on top of the workspace.
     pub fn render_shell_overlays(
         &self,
@@ -276,31 +325,30 @@ impl WorkspaceWindow {
 
     /// Returns a snapshot of this window's live Command Wheel overlay state.
     pub fn command_wheel_state(&self, cx: &App) -> CommandWheelOverlayState {
-        cx.try_global::<ShellOverlayGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
+        self.shell_overlay_state(cx)
             .map(|st| st.wheel.clone())
             .unwrap_or_default()
     }
 
     /// Returns a snapshot of this window's live Quick Bar overlay state.
     pub fn quick_bar_state(&self, cx: &App) -> QuickBarOverlayState {
-        cx.try_global::<ShellOverlayGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
+        self.shell_overlay_state(cx)
             .map(|st| st.quick_bar.clone())
             .unwrap_or_default()
     }
 
     pub fn is_command_wheel_open(&self, cx: &App) -> bool {
-        self.command_wheel_state(cx).visible
+        self.shell_overlay_state(cx)
+            .is_some_and(|st| st.wheel.visible)
     }
 
     pub fn is_quick_bar_open(&self, cx: &App) -> bool {
-        self.quick_bar_state(cx).model.visible
+        self.shell_overlay_state(cx)
+            .is_some_and(|st| st.quick_bar.model.visible)
     }
 
     pub fn last_shell_hud_notice(&self, cx: &App) -> Option<String> {
-        cx.try_global::<ShellOverlayGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
+        self.shell_overlay_state(cx)
             .and_then(|st| st.hud_notice.clone())
     }
 
@@ -342,25 +390,7 @@ impl WorkspaceWindow {
     /// background lock event (`SystemSleep`, `SessionLock`, `SnapshotResync`) arrives without a
     /// `&mut Window` handle; the native `InputState` buffer is cleared on the next frame or open.
     pub(crate) fn purge_shell_overlays_on_lock_event(&mut self, cx: &mut Context<Self>) {
-        crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
-        if !cx.has_global::<ShellOverlayGlobal>() {
-            return;
-        }
-        let _ = self.stop_quick_bar_run_if_active(cx);
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.wheel.visible = false;
-            st.wheel.hit = WheelHit::Center;
-            st.wheel.locked_sector = None;
-            st.wheel.keyboard_driven = false;
-            st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
-            st.quick_bar.last_status = None;
-            st.quick_bar.last_sent_thread_id = None;
-            st.quick_bar.active_run = None;
-            st.quick_bar.last_prompt = None;
-            st.quick_bar_poll_task = None;
-            st.pending_quick_bar_input_clear = st.quick_bar.input.is_some();
-            st.chrome_manager.hide_all_for_lock();
-        });
+        self.purge_shell_overlays(None, cx);
     }
 
     /// Unconditionally dismisses Command Wheel and dismisses + purges Quick Bar (including its
@@ -370,27 +400,25 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.purge_shell_overlays(Some(window), cx);
+    }
+
+    fn purge_shell_overlays(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
         if !cx.has_global::<ShellOverlayGlobal>() {
             return;
         }
         let _ = self.stop_quick_bar_run_if_active(cx);
-        let qb_input = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+        let input = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.wheel.visible = false;
-            st.wheel.hit = WheelHit::Center;
-            st.wheel.locked_sector = None;
-            st.wheel.keyboard_driven = false;
-            st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
-            st.quick_bar.last_status = None;
+            st.wheel.reset_selection();
+            st.purge_quick_bar();
             st.quick_bar.last_sent_thread_id = None;
-            st.quick_bar.active_run = None;
-            st.quick_bar.last_prompt = None;
-            st.quick_bar_poll_task = None;
-            st.pending_quick_bar_input_clear = false;
+            st.pending_quick_bar_input_clear = window.is_none() && st.quick_bar.input.is_some();
             st.chrome_manager.hide_all_for_lock();
             st.quick_bar.input.clone()
         });
-        if let Some(inp) = qb_input {
+        if let (Some(window), Some(inp)) = (window, input) {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
             cx.notify();
         }
@@ -450,29 +478,35 @@ impl WorkspaceWindow {
             return self.dispatch_shortcut_action(&action_id, window, cx);
         }
 
+        let Some(st) = self.shell_overlay_state(cx) else {
+            return false;
+        };
+        if st.wheel.visible {
+            return self.handle_command_wheel_keystroke(
+                keystroke,
+                st.wheel.hit,
+                st.wheel.active_sector(),
+                window,
+                cx,
+            );
+        }
+        if !st.quick_bar.model.visible {
+            return false;
+        }
         let key = keystroke.key.to_ascii_lowercase();
+        if key == "escape" {
+            self.dismiss_quick_bar(window, cx);
+            return true;
+        }
         let mods = keystroke.modifiers;
-
-        if self.is_command_wheel_open(cx) {
-            return self.handle_command_wheel_keystroke(keystroke, window, cx);
-        }
-        if self.is_quick_bar_open(cx) {
-            if key == "escape" {
-                self.dismiss_quick_bar(window, cx);
-                return true;
-            }
-            let primary = mods.platform || mods.control;
-            let blocks_bg_shortcut = key == "f1"
-                || (primary
-                    && mods.alt
-                    && !mods.shift
-                    && matches!(key.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7"))
-                || (primary && !mods.alt && !mods.shift && key == ",");
-            if blocks_bg_shortcut {
-                return true;
-            }
-        }
-        false
+        key == "f1"
+            || ((mods.platform || mods.control)
+                && !mods.shift
+                && match key.as_str() {
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" => mods.alt,
+                    "," => !mods.alt,
+                    _ => false,
+                })
     }
 
     pub(crate) fn toggle_command_wheel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,30 +518,19 @@ impl WorkspaceWindow {
         if self.is_quick_bar_open(cx) {
             self.dismiss_quick_bar(window, cx);
         }
-        let (hidden_spheres, pinned_apps) = {
-            let db_path = self.service.db_path();
-            let (explicit, existing_hidden, existing_pinned) =
-                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                    (
-                        st.has_explicit_visibility,
-                        st.wheel.hidden_spheres.clone(),
-                        st.wheel.pinned_sphere_apps.clone(),
-                    )
-                });
-            let hidden = if explicit {
-                existing_hidden
-            } else {
-                read_persisted_hidden_spheres(&db_path).unwrap_or(existing_hidden)
-            };
-            (hidden, existing_pinned)
-        };
-        let snapshot = self.build_command_wheel_snapshot(&hidden_spheres, &pinned_apps, cx);
+        let st = self.shell_overlay_state(cx).expect("bound wheel overlay");
+        let hidden_spheres = if st.has_explicit_visibility {
+            None
+        } else {
+            read_persisted_hidden_spheres(&self.service.db_path())
+        }
+        .unwrap_or_else(|| st.wheel.hidden_spheres.clone());
+        let snapshot =
+            self.build_command_wheel_snapshot(&hidden_spheres, &st.wheel.pinned_sphere_apps, cx);
         let focus = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.wheel.hidden_spheres = hidden_spheres;
             st.wheel.snapshot = snapshot;
-            st.wheel.hit = WheelHit::Center;
-            st.wheel.locked_sector = None;
-            st.wheel.keyboard_driven = false;
+            st.wheel.reset_selection();
             st.wheel.visibility_generation = st
                 .chrome_manager
                 .show(TransientSurfaceKind::CommandWheel, false);
@@ -525,9 +548,7 @@ impl WorkspaceWindow {
         let was_open = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             let open = st.wheel.visible;
             st.wheel.visible = false;
-            st.wheel.hit = WheelHit::Center;
-            st.wheel.locked_sector = None;
-            st.wheel.keyboard_driven = false;
+            st.wheel.reset_selection();
             if open {
                 st.chrome_manager.hide(
                     TransientSurfaceKind::CommandWheel,
@@ -553,9 +574,7 @@ impl WorkspaceWindow {
         }
         let input = self.ensure_quick_bar_input(window, cx);
         let needs_clear = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            let pending = st.pending_quick_bar_input_clear;
-            st.pending_quick_bar_input_clear = false;
-            pending
+            std::mem::take(&mut st.pending_quick_bar_input_clear)
         });
         if needs_clear {
             input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -579,11 +598,7 @@ impl WorkspaceWindow {
         let _ = self.stop_quick_bar_run_if_active(cx);
         let (was_open, input) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             let open = st.quick_bar.model.visible;
-            st.quick_bar.model.dismiss_and_purge(&mut st.chrome_manager);
-            st.quick_bar.last_status = None;
-            st.quick_bar.active_run = None;
-            st.quick_bar.last_prompt = None;
-            st.quick_bar_poll_task = None;
+            st.purge_quick_bar();
             (open, st.quick_bar.input.clone())
         });
         if let Some(inp) = input {
@@ -600,14 +615,15 @@ impl WorkspaceWindow {
             return;
         }
         let (profile_wire, offline) = self.live_posture_wire(cx);
-        let (hidden, pinned) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.quick_bar.model.clamp_route(profile_wire, offline);
-            (
-                st.wheel.hidden_spheres.clone(),
-                st.wheel.pinned_sphere_apps.clone(),
-            )
         });
-        let snap = self.build_command_wheel_snapshot(&hidden, &pinned, cx);
+        let wheel = &self
+            .shell_overlay_state(cx)
+            .expect("shell overlay state")
+            .wheel;
+        let snap =
+            self.build_command_wheel_snapshot(&wheel.hidden_spheres, &wheel.pinned_sphere_apps, cx);
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.wheel.snapshot = snap;
         });
@@ -616,6 +632,17 @@ impl WorkspaceWindow {
     fn save_active_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
         self.saved_work.update(cx, |e, cx| e.sync(window, cx));
         self.service.workspace_agent_snapshot().active_thread_id
+    }
+
+    fn restore_chat_thread(&self, thread_id: &str) {
+        if !thread_id.is_empty() {
+            let _ = self.service.workspace_select_thread(thread_id);
+        }
+    }
+
+    fn show_new_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.bind_chat_thread(&id, window, cx);
+        self.navigate_destination(CloakDestination::Chat { item_id: Some(id) }, window, cx)
     }
 
     fn resolve_cloud_model_name(&self, route_id: &str) -> String {
@@ -693,14 +720,7 @@ impl WorkspaceWindow {
         else {
             return false;
         };
-        self.bind_chat_thread(&next_id, window, cx);
-        self.navigate_destination(
-            CloakDestination::Chat {
-                item_id: Some(next_id),
-            },
-            window,
-            cx,
-        )
+        self.show_new_chat(next_id, window, cx)
     }
 
     pub(crate) fn exec_new_local_chat(
@@ -746,9 +766,7 @@ impl WorkspaceWindow {
             _ => ("near", "Cloud Chat"),
         };
         let Some(new_id) = self.create_isolated_thread_for_route(route_id, title, None, cx) else {
-            if !prev_id.is_empty() {
-                let _ = self.service.workspace_select_thread(&prev_id);
-            }
+            self.restore_chat_thread(&prev_id);
             return self.navigate_destination(
                 CloakDestination::Settings {
                     sub: SettingsSubRoute::General,
@@ -757,14 +775,7 @@ impl WorkspaceWindow {
                 cx,
             );
         };
-        self.bind_chat_thread(&new_id, window, cx);
-        self.navigate_destination(
-            CloakDestination::Chat {
-                item_id: Some(new_id),
-            },
-            window,
-            cx,
-        )
+        self.show_new_chat(new_id, window, cx)
     }
 
     pub(crate) fn exec_scrub_clipboard(
@@ -855,35 +866,27 @@ impl WorkspaceWindow {
         Option<String>,
         Option<Entity<InputState>>,
     ) {
-        let (draft, selected_route, last_sent, input_opt) =
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                (
-                    st.quick_bar.model.draft.trim().to_owned(),
-                    st.quick_bar.model.selected_route.clone(),
-                    st.quick_bar.last_sent_thread_id.clone(),
-                    st.quick_bar.input.clone(),
-                )
-            });
-        let live_prompt = if !draft.is_empty() {
-            draft
-        } else {
-            input_opt
+        ShellOverlayGlobal::ensure_app(&self.window_id, cx);
+        let qb = &self
+            .shell_overlay_state(cx)
+            .expect("shell overlay state")
+            .quick_bar;
+        let draft = qb.model.draft.trim();
+        let prompt = if draft.is_empty() {
+            qb.input
                 .as_ref()
                 .map(|inp| inp.read(cx).value().trim().to_owned())
                 .unwrap_or_default()
+        } else {
+            draft.to_owned()
         };
         let (profile, offline) = self.live_posture_core(cx);
-        let route_id =
-            if QuickBarModel::route_allowed(&selected_route, from_core_profile(profile), offline) {
-                match selected_route.as_str() {
-                    "zkapi" => "zkapi",
-                    "near" => "near",
-                    _ => "local",
-                }
-            } else {
-                "local"
-            };
-        (live_prompt, route_id, last_sent, input_opt)
+        (
+            prompt,
+            qb.effective_route(profile, offline),
+            qb.last_sent_thread_id.clone(),
+            qb.input.clone(),
+        )
     }
 
     fn inspect_quick_bar_run(&self, active_run: Option<&(String, u64)>) -> QuickBarRunView {
@@ -893,20 +896,14 @@ impl WorkspaceWindow {
         let Some(t) = self.service.workspace_thread_by_id(tid) else {
             return QuickBarRunView::default();
         };
-        let gen_matches = t.active_run_generation == *run_gen;
-        let has_streaming_msg = t.messages.iter().any(|m| m.streaming);
-        let is_running = gen_matches && (t.run_state.is_active() || has_streaming_msg);
-        let activity_label = if is_running {
-            Some(match &t.run_state {
-                AgentRunState::Running { activity, .. } if !activity.trim().is_empty() => {
-                    activity.clone()
-                }
-                AgentRunState::Stopping => "Stopping…".to_owned(),
-                _ => format!("Asking {}…", quick_bar_route_label(&t.selected_route_id)),
-            })
-        } else {
-            None
-        };
+        let is_running = t.active_run_generation == *run_gen && quick_bar_in_flight(&t);
+        let activity_label = is_running.then(|| match &t.run_state {
+            AgentRunState::Running { activity, .. } if !activity.trim().is_empty() => {
+                activity.clone()
+            }
+            AgentRunState::Stopping => "Stopping…".to_owned(),
+            _ => format!("Asking {}…", quick_bar_route_label(&t.selected_route_id)),
+        });
         let answer_text = t
             .messages
             .iter()
@@ -957,26 +954,23 @@ impl WorkspaceWindow {
     }
 
     fn stop_quick_bar_run_if_active(&mut self, cx: &mut Context<Self>) -> bool {
-        let active_run = cx
-            .try_global::<ShellOverlayGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
-            .and_then(|st| st.quick_bar.active_run.clone());
-        let Some((qb_tid, expected_gen)) = active_run else {
+        let Some(run) = self
+            .shell_overlay_state(cx)
+            .and_then(|st| st.quick_bar.active_run.as_ref())
+        else {
             return false;
         };
-        let still_in_flight = self
-            .service
-            .workspace_thread_by_id(&qb_tid)
-            .is_some_and(|t| {
-                t.active_run_generation == expected_gen
-                    && (t.run_state.is_active() || t.messages.iter().any(|m| m.streaming))
-            });
-        if !still_in_flight {
-            return false;
-        }
+        self.quick_bar_run_active(run)
+            && self
+                .service
+                .workspace_stop_thread_run(&run.0, Some(run.1))
+                .is_ok()
+    }
+
+    fn quick_bar_run_active(&self, (id, generation): &(String, u64)) -> bool {
         self.service
-            .workspace_stop_thread_run(&qb_tid, Some(expected_gen))
-            .is_ok()
+            .workspace_thread_by_id(id)
+            .is_some_and(|t| t.active_run_generation == *generation && quick_bar_in_flight(&t))
     }
 
     fn spawn_quick_bar_poll_if_running(
@@ -985,26 +979,20 @@ impl WorkspaceWindow {
         expected_gen: u64,
         cx: &mut Context<Self>,
     ) {
+        let run = (qb_tid, expected_gen);
         let task = cx.spawn(async move |weak_self, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
                 let keep_going = weak_self.update(cx, |this, cx| {
-                    let open_and_matching = cx
-                        .try_global::<ShellOverlayGlobal>()
-                        .and_then(|g| g.windows.get(&this.window_id))
-                        .is_some_and(|st| {
-                            st.quick_bar.model.visible
-                                && st.quick_bar.active_run.as_ref()
-                                    == Some(&(qb_tid.clone(), expected_gen))
-                        });
+                    let open_and_matching = this.shell_overlay_state(cx).is_some_and(|st| {
+                        st.quick_bar.model.visible && st.quick_bar.active_run.as_ref() == Some(&run)
+                    });
                     if !open_and_matching {
                         return false;
                     }
-                    let still_running = this
-                        .inspect_quick_bar_run(Some(&(qb_tid.clone(), expected_gen)))
-                        .is_running;
+                    let still_running = this.quick_bar_run_active(&run);
                     cx.notify();
                     still_running
                 });
@@ -1032,6 +1020,19 @@ impl WorkspaceWindow {
         self.refresh_all_stores(cx);
         cx.notify();
         true
+    }
+
+    fn quick_bar_actions_allowed(&self, cx: &App) -> bool {
+        !self.is_any_break_ui_active(cx)
+            && !self.service.has_external_readonly_host()
+            && self.service.snapshot().is_ok_and(|s| !s.locked)
+    }
+
+    fn set_quick_bar_status(&self, message: &str, cx: &mut Context<Self>) {
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.quick_bar.last_status = Some(message.to_owned());
+        });
+        cx.notify();
     }
 
     fn persist_private_inbox_entry(
@@ -1098,23 +1099,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_any_break_ui_active(cx)
-            || self.service.has_external_readonly_host()
-            || !self.service.snapshot().is_ok_and(|s| !s.locked)
-        {
-            return false;
-        }
-        let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
-        if live_prompt.is_empty() {
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.quick_bar.last_status =
-                    Some("Enter a note to save to Private Inbox.".to_owned());
-            });
-            cx.notify();
-            return false;
-        }
-        let inp = Some(input_opt.unwrap_or_else(|| self.ensure_quick_bar_input(window, cx)));
-        self.persist_private_inbox_entry(None, live_prompt, inp, window, cx)
+        self.save_quick_bar_inbox(false, window, cx)
     }
 
     /// Captures the Quick Bar inline answer (or current composer draft when no answer is shown)
@@ -1125,28 +1110,31 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_any_break_ui_active(cx)
-            || self.service.has_external_readonly_host()
-            || !self.service.snapshot().is_ok_and(|s| !s.locked)
-        {
+        self.save_quick_bar_inbox(true, window, cx)
+    }
+
+    fn save_quick_bar_inbox(
+        &mut self,
+        prefer_answer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.quick_bar_actions_allowed(cx) {
             return false;
         }
         let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
-        let (active_run, last_prompt) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            (
-                st.quick_bar.active_run.clone(),
-                st.quick_bar.last_prompt.clone(),
-            )
-        });
-        let run_view = self.inspect_quick_bar_run(active_run.as_ref());
-
-        if let Some(answer) = run_view
-            .answer_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let qb = &self
+            .shell_overlay_state(cx)
+            .expect("shell overlay state")
+            .quick_bar;
+        if prefer_answer
+            && let Some(answer) = self
+                .inspect_quick_bar_run(qb.active_run.as_ref())
+                .answer_text
         {
-            let q = last_prompt
+            let answer = answer.trim();
+            let q = qb
+                .last_prompt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1163,11 +1151,12 @@ impl WorkspaceWindow {
             let inp = Some(input_opt.unwrap_or_else(|| self.ensure_quick_bar_input(window, cx)));
             self.persist_private_inbox_entry(None, live_prompt, inp, window, cx)
         } else {
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.quick_bar.last_status =
-                    Some("Enter a note or ask a question to save to Private Inbox.".to_owned());
-            });
-            cx.notify();
+            let message = if prefer_answer {
+                "Enter a note or ask a question to save to Private Inbox."
+            } else {
+                "Enter a note to save to Private Inbox."
+            };
+            self.set_quick_bar_status(message, cx);
             false
         }
     }
@@ -1175,10 +1164,7 @@ impl WorkspaceWindow {
     /// Submits the Quick Bar composer on its clamped route inside a dedicated thread without
     /// altering or wiping the main Chat sphere's active thread or draft.
     pub fn submit_quick_bar_send(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.is_any_break_ui_active(cx)
-            || self.service.has_external_readonly_host()
-            || !self.service.snapshot().is_ok_and(|s| !s.locked)
-        {
+        if !self.quick_bar_actions_allowed(cx) {
             return false;
         }
         let (live_prompt, route_id, _, input_opt) = self.resolve_quick_bar_submission(cx);
@@ -1190,14 +1176,8 @@ impl WorkspaceWindow {
         let prev_id = self.save_active_chat_draft(window, cx);
         let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
         let Some(new_id) = self.create_isolated_thread_for_route(route_id, &title, None, cx) else {
-            if !prev_id.is_empty() {
-                let _ = self.service.workspace_select_thread(&prev_id);
-            }
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.quick_bar.last_status =
-                    Some("Route paused by active privacy profile.".to_owned());
-            });
-            cx.notify();
+            self.restore_chat_thread(&prev_id);
+            self.set_quick_bar_status("Route paused by active privacy profile.", cx);
             return false;
         };
         let submit_outcome = match self
@@ -1208,9 +1188,7 @@ impl WorkspaceWindow {
                 let is_in_flight = self
                     .service
                     .workspace_thread_by_id(&new_id)
-                    .is_some_and(|t| {
-                        t.run_state.is_active() || t.messages.iter().any(|m| m.streaming)
-                    });
+                    .is_some_and(|t| quick_bar_in_flight(&t));
                 Ok((run_gen, is_in_flight))
             }
             Ok(TurnSubmissionOutcome::Queued { .. }) => {
@@ -1220,23 +1198,19 @@ impl WorkspaceWindow {
                     .map_or(0, |t| t.active_run_generation);
                 Ok((run_gen, true))
             }
-            Ok(TurnSubmissionOutcome::AwaitingDisclosure { .. }) => Err(Some(
-                "Review cloud disclosure in Chat before sending.".to_owned(),
-            )),
-            Ok(TurnSubmissionOutcome::Rejected { reason, .. }) => Err(Some(reason)),
-            Err(err) => Err(Some(err.to_string())),
+            Ok(TurnSubmissionOutcome::AwaitingDisclosure { .. }) => {
+                Err("Review cloud disclosure in Chat before sending.".to_owned())
+            }
+            Ok(TurnSubmissionOutcome::Rejected { reason, .. }) => Err(reason),
+            Err(err) => Err(err.to_string()),
         };
         let (run_gen, is_in_flight) = match submit_outcome {
             Ok(v) => v,
-            Err(block_reason) => {
+            Err(status) => {
                 let _ = self
                     .service
                     .chat_delete_thread(&new_id, DeleteThreadPolicy::default());
-                if !prev_id.is_empty() {
-                    let _ = self.service.workspace_select_thread(&prev_id);
-                }
-                let status = block_reason
-                    .unwrap_or_else(|| "Could not submit Quick Bar message.".to_owned());
+                self.restore_chat_thread(&prev_id);
                 // Preserve user's prompt in both `InputState` and `model.draft`, and never
                 // overwrite `last_sent_thread_id` or `active_run` on a rejected send!
                 ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
@@ -1251,22 +1225,15 @@ impl WorkspaceWindow {
             }
         };
         // Restore main Chat's active thread immediately so main Chat draft stays 100% untouched.
-        if !prev_id.is_empty() {
-            let _ = self.service.workspace_select_thread(&prev_id);
-        }
+        self.restore_chat_thread(&prev_id);
         if let Some(inp) = input_opt {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
         }
+        let label = quick_bar_route_label(route_id);
         let status = if is_in_flight {
-            format!(
-                "Asking {}… — main chat draft preserved.",
-                quick_bar_route_label(route_id)
-            )
+            format!("Asking {label}… — main chat draft preserved.")
         } else {
-            format!(
-                "Answered via {} — main chat draft preserved.",
-                quick_bar_route_label(route_id)
-            )
+            format!("Answered via {label} — main chat draft preserved.")
         };
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             st.quick_bar.model.draft.clear();
@@ -1291,15 +1258,12 @@ impl WorkspaceWindow {
     pub fn open_quick_bar_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (live_prompt, route_id, last_sent, _) = self.resolve_quick_bar_submission(cx);
         let prev_id = self.save_active_chat_draft(window, cx);
-        let mut handoff_active_run = false;
         let target_tid = if !live_prompt.is_empty() {
             let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
             match self.create_isolated_thread_for_route(route_id, &title, Some(&live_prompt), cx) {
                 Some(tid) => Some(tid),
                 None => {
-                    if !prev_id.is_empty() {
-                        let _ = self.service.workspace_select_thread(&prev_id);
-                    }
+                    self.restore_chat_thread(&prev_id);
                     let msg = "Could not open prompt in Chat — draft kept in Quick Bar.".to_owned();
                     ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
                         st.quick_bar.last_status = Some(msg.clone());
@@ -1310,10 +1274,9 @@ impl WorkspaceWindow {
                 }
             }
         } else {
-            handoff_active_run = last_sent.is_some();
             last_sent
         };
-        if handoff_active_run {
+        if live_prompt.is_empty() && target_tid.is_some() {
             // Promoting the in-flight Quick Bar thread into Chat: detach `active_run` before
             // `dismiss_quick_bar` so the promoted stream keeps running instead of being stopped.
             ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
@@ -1349,13 +1312,10 @@ impl WorkspaceWindow {
         let Some(tid) =
             self.create_isolated_thread_for_route("local", "Local Chat", Some(draft), cx)
         else {
-            if !prev_id.is_empty() {
-                let _ = self.service.workspace_select_thread(&prev_id);
-            }
+            self.restore_chat_thread(&prev_id);
             return false;
         };
-        self.bind_chat_thread(&tid, window, cx);
-        self.navigate_destination(CloakDestination::Chat { item_id: Some(tid) }, window, cx);
+        self.show_new_chat(tid, window, cx);
         true
     }
 
@@ -1452,94 +1412,56 @@ impl WorkspaceWindow {
     fn handle_command_wheel_keystroke(
         &mut self,
         keystroke: &Keystroke,
+        hit: WheelHit,
+        active: Option<WheelSector>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let key = keystroke.key.to_ascii_lowercase();
         let mods = keystroke.modifiers;
-        let no_cmd_mods = !mods.alt && !mods.control && !mods.platform;
-
         match key.as_str() {
-            "escape" => {
-                self.dismiss_command_wheel(window, cx);
-                return true;
-            }
+            "escape" => self.dismiss_command_wheel(window, cx),
             "backspace" | "delete" => {
-                let should_dismiss = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| match st
-                    .wheel
-                    .hit
-                {
-                    WheelHit::Ring2(sector, _) => {
-                        st.wheel.hit = WheelHit::Ring1(sector);
-                        st.wheel.locked_sector = Some(sector);
+                if let WheelHit::Ring2(sector, _) = hit {
+                    self.lock_wheel_sector(sector, true, cx);
+                } else if active.is_some() {
+                    ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                        st.wheel.reset_selection();
                         st.wheel.keyboard_driven = true;
-                        false
-                    }
-                    _ if st.wheel.locked_sector.is_some() || st.wheel.hit != WheelHit::Center => {
-                        st.wheel.locked_sector = None;
-                        st.wheel.hit = WheelHit::Center;
-                        st.wheel.keyboard_driven = true;
-                        false
-                    }
-                    _ => true,
-                });
-                if should_dismiss {
-                    self.dismiss_command_wheel(window, cx);
-                } else {
+                    });
                     cx.notify();
-                }
-                return true;
-            }
-            "enter" | "return" | "space" | " " if no_cmd_mods => {
-                return self.commit_command_wheel_selection(window, cx);
-            }
-            "tab" if no_cmd_mods => {
-                let delta = if mods.shift { -1 } else { 1 };
-                self.step_wheel_sector_keyboard(delta, cx);
-                return true;
-            }
-            "right" | "arrowright" if no_cmd_mods => {
-                self.step_wheel_sector_keyboard(1, cx);
-                return true;
-            }
-            "left" | "arrowleft" if no_cmd_mods => {
-                self.step_wheel_sector_keyboard(-1, cx);
-                return true;
-            }
-            "down" | "arrowdown" if no_cmd_mods => {
-                self.step_wheel_ring2_keyboard(1, cx);
-                return true;
-            }
-            "up" | "arrowup" if no_cmd_mods => {
-                let had_sector = self.command_wheel_state(cx).active_sector().is_some();
-                if had_sector {
-                    self.step_wheel_ring2_keyboard(-1, cx);
                 } else {
-                    self.lock_wheel_sector(WheelSector::Ask, true, cx);
+                    self.dismiss_command_wheel(window, cx);
                 }
-                return true;
+            }
+            _ if mods.alt || mods.control || mods.platform => {}
+            "enter" | "return" | "space" | " " => {
+                if let Some(sector) = hit.active_sector().or(active) {
+                    self.activate_wheel_item(sector, hit.ring2_slice_index(), window, cx);
+                } else {
+                    self.dismiss_command_wheel(window, cx);
+                }
+            }
+            "tab" => self.step_wheel_sector_keyboard(if mods.shift { -1 } else { 1 }, cx),
+            "right" | "arrowright" => self.step_wheel_sector_keyboard(1, cx),
+            "left" | "arrowleft" => self.step_wheel_sector_keyboard(-1, cx),
+            "down" | "arrowdown" => self.step_wheel_ring2_keyboard(1, cx),
+            "up" | "arrowup" => self.step_wheel_ring2_keyboard(-1, cx),
+            _ if key.chars().count() == 1 => {
+                let ch = key.chars().next().expect("single char");
+                if let Some(sector) = WheelSector::from_mnemonic(ch) {
+                    self.lock_wheel_sector(sector, true, cx);
+                } else if let Some(num) = ch.to_digit(10).map(|d| d as usize) {
+                    if let Some(sector) = active {
+                        if (1..=5).contains(&num) {
+                            self.activate_wheel_item(sector, Some(num - 1), window, cx);
+                        }
+                    } else if (1..=WheelSector::ALL.len()).contains(&num) {
+                        self.lock_wheel_sector(WheelSector::ALL[num - 1], true, cx);
+                    }
+                }
             }
             _ => {}
-        }
-
-        if no_cmd_mods && key.chars().count() == 1 {
-            let ch = key.chars().next().expect("single char");
-            if let Some(sector) = WheelSector::from_mnemonic(ch) {
-                self.lock_wheel_sector(sector, true, cx);
-                return true;
-            }
-            if let Some(num) = ch.to_digit(10).map(|d| d as usize) {
-                let active = self.command_wheel_state(cx).active_sector();
-                if let Some(sector) = active {
-                    if (1..=5).contains(&num) {
-                        return self.activate_wheel_ring2_index(sector, num - 1, window, cx);
-                    }
-                    return true;
-                } else if (1..=WheelSector::ALL.len()).contains(&num) {
-                    self.lock_wheel_sector(WheelSector::ALL[num - 1], true, cx);
-                    return true;
-                }
-            }
         }
         // Modal Command Wheel captures remaining keystrokes so background workspace shortcuts
         // (`F1`, `⌘⌥1..7`, `⌘,`) never bleed through while the overlay is open.
@@ -1561,153 +1483,82 @@ impl WorkspaceWindow {
     }
 
     fn step_wheel_sector_keyboard(&mut self, delta: isize, cx: &mut Context<Self>) {
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            let next = match st.wheel.active_sector() {
-                Some(cur) => cur.stepped(delta),
-                None => {
-                    if delta >= 0 {
-                        WheelSector::Ask
-                    } else {
-                        WheelSector::Regents
-                    }
-                }
-            };
-            st.wheel.locked_sector = Some(next);
-            st.wheel.hit = WheelHit::Ring1(next);
-            st.wheel.keyboard_driven = true;
-        });
-        cx.notify();
+        let next = match self
+            .shell_overlay_state(cx)
+            .and_then(|st| st.wheel.active_sector())
+        {
+            Some(cur) => cur.stepped(delta),
+            None if delta >= 0 => WheelSector::Ask,
+            None => WheelSector::Regents,
+        };
+        self.lock_wheel_sector(next, true, cx);
     }
 
     fn step_wheel_ring2_keyboard(&mut self, delta: isize, cx: &mut Context<Self>) {
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            let sector = st.wheel.active_sector().unwrap_or(WheelSector::Ask);
+            let active = st.wheel.active_sector();
+            let sector = active.unwrap_or(WheelSector::Ask);
             let count = st.wheel.snapshot.slice_count(sector);
-            let next_idx = match st.wheel.hit {
-                WheelHit::Ring2(cur_s, cur_idx) if cur_s == sector => {
-                    let n = count as isize;
-                    (((cur_idx as isize + delta) % n + n) % n) as usize
+            st.wheel.hit = match st.wheel.hit {
+                WheelHit::Ring2(cur, idx) if cur == sector => {
+                    let next = (idx as isize + delta).rem_euclid(count as isize);
+                    WheelHit::Ring2(sector, next as usize)
                 }
-                _ => {
-                    if delta >= 0 {
-                        0
-                    } else {
-                        count.saturating_sub(1)
-                    }
-                }
+                _ if delta >= 0 => WheelHit::Ring2(sector, 0),
+                _ if active.is_none() => WheelHit::Ring1(sector),
+                _ => WheelHit::Ring2(sector, count.saturating_sub(1)),
             };
             st.wheel.locked_sector = Some(sector);
-            st.wheel.hit = WheelHit::Ring2(sector, next_idx);
             st.wheel.keyboard_driven = true;
         });
         cx.notify();
     }
 
-    fn activate_wheel_ring2_index(
+    fn activate_wheel_item(
         &mut self,
         sector: WheelSector,
-        idx: usize,
+        index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let maybe_item = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.wheel.snapshot.item(sector, idx).cloned()
+    ) {
+        let item = self.shell_overlay_state(cx).and_then(|st| {
+            let snapshot = &st.wheel.snapshot;
+            match index {
+                Some(idx) => snapshot.item(sector, idx),
+                None => snapshot.find_item(&snapshot.sector_state(sector)?.primary_action_id),
+            }
         });
-        let Some(item) = maybe_item else {
-            return true;
+        let Some(item) = item else {
+            return;
         };
         if !item.enabled {
-            // Strictly non-activatable: keep wheel open with hub surfacing disabled_reason.
-            ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.wheel.locked_sector = Some(sector);
-                st.wheel.hit = WheelHit::Ring2(sector, idx);
-            });
-            cx.notify();
-            return true;
-        }
-        self.dismiss_command_wheel(window, cx);
-        let _ = self.dispatch_shell_command(item.command, window, cx);
-        true
-    }
-
-    fn commit_command_wheel_selection(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let st = self.command_wheel_state(cx);
-        match st.hit {
-            WheelHit::Ring2(sector, idx) => {
-                self.activate_wheel_ring2_index(sector, idx, window, cx)
+            // Disabled primary and ring actions never execute. Keep the reason visible.
+            if let Some(idx) = index {
+                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                    st.wheel.locked_sector = Some(sector);
+                    st.wheel.hit = WheelHit::Ring2(sector, idx);
+                });
             }
-            WheelHit::Ring1(sector) => self.activate_sector_primary(sector, window, cx),
-            WheelHit::Center => {
-                if let Some(sector) = st.locked_sector {
-                    self.activate_sector_primary(sector, window, cx)
-                } else {
-                    self.dismiss_command_wheel(window, cx);
-                    true
-                }
-            }
-        }
-    }
-
-    fn activate_sector_primary(
-        &mut self,
-        sector: WheelSector,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let st = self.command_wheel_state(cx);
-        let primary = st
-            .snapshot
-            .sector_state(sector)
-            .and_then(|meta| st.snapshot.find_item(&meta.primary_action_id))
-            .cloned();
-        let Some(item) = primary else {
-            return true;
-        };
-        if !item.enabled {
-            // Disabled primary action must never execute.
             cx.notify();
-            return true;
+            return;
         }
+        let command = item.command.clone();
         self.dismiss_command_wheel(window, cx);
-        let _ = self.dispatch_shell_command(item.command, window, cx);
-        true
+        let _ = self.dispatch_shell_command(command, window, cx);
     }
 
     fn handle_wheel_pointer_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let changed = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            let Some(bounds) = st.wheel_canvas_bounds.get() else {
+            let Some(next) = st.pointer_hit(position) else {
                 return false;
             };
-            let (dx, dy) = pointer_to_wheel_offset(position, bounds);
-            if dx.hypot(dy) > RadialCommandWheelGeometry::RING2_OUTER_RADIUS + 10.0 {
-                return false;
-            }
-            let active = st.wheel.active_sector();
-            let snap = &st.wheel.snapshot;
-            let next = RadialCommandWheelGeometry::hit_test_with_counts(dx, dy, active, |s| {
-                snap.slice_count(s)
-            });
             if next == st.wheel.hit {
                 return false;
             }
             st.wheel.hit = next;
             st.wheel.keyboard_driven = false;
-            match next {
-                WheelHit::Center => st.wheel.locked_sector = None,
-                WheelHit::Ring1(sec) => {
-                    if st.wheel.locked_sector != Some(sec) {
-                        st.wheel.locked_sector = None;
-                    }
-                }
-                WheelHit::Ring2(sec, _) => {
-                    if st.wheel.locked_sector.is_some_and(|l| l != sec) {
-                        st.wheel.locked_sector = None;
-                    }
-                }
+            if st.wheel.locked_sector != next.active_sector() {
+                st.wheel.locked_sector = None;
             }
             true
         });
@@ -1722,39 +1573,25 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let decision = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            let bounds = st.wheel_canvas_bounds.get()?;
-            let (dx, dy) = pointer_to_wheel_offset(position, bounds);
-            if dx.hypot(dy) > RadialCommandWheelGeometry::RING2_OUTER_RADIUS + 10.0 {
-                return Some((None, WheelHit::Center, true));
-            }
-            let prev_locked = st.wheel.locked_sector;
-            let active = st.wheel.active_sector();
-            let snap = &st.wheel.snapshot;
-            let hit = RadialCommandWheelGeometry::hit_test_with_counts(dx, dy, active, |s| {
-                snap.slice_count(s)
-            });
-            Some((prev_locked, hit, false))
+        let decision = self.shell_overlay_state(cx).and_then(|st| {
+            st.pointer_hit(position)
+                .map(|hit| (st.wheel.locked_sector, hit))
         });
-        let Some((prev_locked, hit, outside)) = decision else {
+        let Some((prev_locked, hit)) = decision else {
             self.dismiss_command_wheel(window, cx);
             return;
         };
-        if outside {
-            self.dismiss_command_wheel(window, cx);
-            return;
-        }
         match hit {
             WheelHit::Center => self.dismiss_command_wheel(window, cx),
             WheelHit::Ring1(sector) => {
                 if prev_locked == Some(sector) {
-                    let _ = self.activate_sector_primary(sector, window, cx);
+                    self.activate_wheel_item(sector, None, window, cx);
                 } else {
                     self.lock_wheel_sector(sector, false, cx);
                 }
             }
             WheelHit::Ring2(sector, idx) => {
-                let _ = self.activate_wheel_ring2_index(sector, idx, window, cx);
+                self.activate_wheel_item(sector, Some(idx), window, cx);
             }
         }
     }
@@ -1889,15 +1726,10 @@ fn render_command_wheel_overlay(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> AnyElement {
-    let (wheel, focus_handle, bounds_cell) = {
-        let g = cx.global::<ShellOverlayGlobal>();
-        let st = g.windows.get(&win.window_id).expect("wheel overlay state");
-        (
-            st.wheel.clone(),
-            st.focus_handle.clone(),
-            Rc::clone(&st.wheel_canvas_bounds),
-        )
-    };
+    let st = win.shell_overlay_state(cx).expect("wheel overlay state");
+    let wheel = &st.wheel;
+    let focus_handle = st.focus_handle.clone();
+    let bounds_cell = Rc::clone(&st.wheel_canvas_bounds);
     let vp = window.viewport_size();
     let max_w = (f64::from(vp.width) - 24.0).max(296.0);
     let max_h = (f64::from(vp.height) - 48.0).max(296.0);
@@ -1908,8 +1740,8 @@ fn render_command_wheel_overlay(
     let half = side / 2.0;
 
     let active_sector = wheel.active_sector();
-    let hovered_item = wheel.hovered_ring2_item().cloned();
-    let (hub_title, hub_subtitle, show_posture_dot) = if let Some(item) = hovered_item.as_ref() {
+    let (hub_title, hub_subtitle, show_posture_dot) = if let Some(item) = wheel.hovered_ring2_item()
+    {
         (
             item.title.clone(),
             item.disabled_reason
@@ -1943,131 +1775,65 @@ fn render_command_wheel_overlay(
     let disabled_fill = cx.theme().background.opacity(0.75);
     let disabled_fg = muted_col.opacity(0.55);
 
-    let paint_wheel = wheel.clone();
-    let bounds_for_prepaint = Rc::clone(&bounds_cell);
-    let wheel_canvas = canvas(
-        move |bounds, _, _| {
-            bounds_for_prepaint.set(Some(bounds));
-            bounds
-        },
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            let s = f64::from(bounds.size.width).min(f64::from(bounds.size.height))
-                / RadialCommandWheelGeometry::PANEL_DIAMETER;
-            let act = paint_wheel.active_sector();
-            if let Some(sec) = act
-                && let Some(items) = paint_wheel.snapshot.sectors.get(&sec)
-            {
-                let slices = RadialCommandWheelGeometry::ring2_slice_angles(sec, items.len());
-                for (idx, (item, angles)) in items.iter().zip(slices).enumerate() {
-                    let selected = paint_wheel.hit == WheelHit::Ring2(sec, idx) && item.enabled;
-                    let fill = if selected {
-                        primary_col
-                    } else if !item.enabled {
-                        disabled_fill
-                    } else {
-                        elevated_fill
-                    };
-                    paint_wedge(
-                        window,
-                        center,
-                        (
-                            RadialCommandWheelGeometry::RING2_INNER_RADIUS * s,
-                            RadialCommandWheelGeometry::RING2_OUTER_RADIUS * s,
-                        ),
-                        angles,
-                        1.4,
-                        fill,
-                        border_col,
-                    );
-                }
-            }
-            for sec in WheelSector::ALL {
-                let is_active = act == Some(sec);
-                let hidden = paint_wheel
-                    .snapshot
-                    .sector_state(sec)
-                    .is_some_and(|m| m.is_hidden_in_sidebar);
-                let fill = if is_active {
-                    primary_col
-                } else if hidden {
-                    disabled_fill
-                } else {
-                    surface_fill
-                };
-                paint_wedge(
-                    window,
-                    center,
-                    (
-                        RadialCommandWheelGeometry::RING1_INNER_RADIUS * s,
-                        RadialCommandWheelGeometry::RING1_OUTER_RADIUS * s,
-                    ),
-                    sec.ring1_range_degrees(),
-                    1.8,
-                    fill,
-                    border_col,
-                );
-            }
-            paint_circle(
-                window,
-                center,
-                RadialCommandWheelGeometry::HUB_RADIUS * s,
-                elevated_fill,
-                border_col,
-            );
-            if let Some(sec) = act {
-                let (st_deg, en_deg) = sec.ring1_range_degrees();
-                paint_dial_arc(
-                    window,
-                    center,
-                    (RadialCommandWheelGeometry::HUB_RADIUS - 2.0) * s,
-                    st_deg + 6.0,
-                    en_deg - 6.0,
-                    primary_col,
-                );
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .size_full();
-
-    let mut ring2_labels: Vec<AnyElement> = Vec::new();
+    let inner_ring = (
+        RadialCommandWheelGeometry::RING1_INNER_RADIUS,
+        RadialCommandWheelGeometry::RING1_OUTER_RADIUS,
+    );
+    let outer_ring = (
+        RadialCommandWheelGeometry::RING2_INNER_RADIUS,
+        RadialCommandWheelGeometry::RING2_OUTER_RADIUS,
+    );
+    let colors = |selected, disabled, base| {
+        if selected {
+            (primary_col, selected_fg)
+        } else if disabled {
+            (disabled_fill, disabled_fg)
+        } else {
+            (base, fg_col)
+        }
+    };
+    let label_box = |id: String, (x, y): (f64, f64), w: f64, h: f64| {
+        v_flex()
+            .id(ElementId::Name(id.into()))
+            .absolute()
+            .left(px((half + x - w / 2.0) as f32))
+            .top(px((half + y - h / 2.0) as f32))
+            .w(px(w as f32))
+            .h(px(h as f32))
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+    };
+    let key_font = px((9.0 * scale).clamp(7.5, 9.5) as f32);
+    let key_label = |key: String, selected: bool, opacity| {
+        div()
+            .text_size(key_font)
+            .text_color(if selected {
+                selected_fg.opacity(opacity)
+            } else {
+                muted_col
+            })
+            .child(key)
+    };
+    // Derive each wedge and its label together, in outer-to-inner paint order.
+    let mut wedges = Vec::new();
+    let mut labels = Vec::new();
     if let Some(sec) = active_sector
         && let Some(items) = wheel.snapshot.sectors.get(&sec)
     {
         let slices = RadialCommandWheelGeometry::ring2_slice_angles(sec, items.len());
-        let r2_mid = (RadialCommandWheelGeometry::RING2_INNER_RADIUS
-            + RadialCommandWheelGeometry::RING2_OUTER_RADIUS)
-            / 2.0
-            * scale;
+        let r2_mid = (outer_ring.0 + outer_ring.1) / 2.0 * scale;
         let box_w = (76.0 * scale).max(52.0);
         let box_h = (42.0 * scale).max(28.0);
         let r2_font = px((10.5 * scale).clamp(8.5, 11.0) as f32);
-        let r2_num_font = px((9.0 * scale).clamp(7.5, 9.5) as f32);
         for (idx, (item, (st, en))) in items.iter().zip(slices).enumerate() {
-            let (ox, oy) = RadialCommandWheelGeometry::polar_point(r2_mid, (st + en) / 2.0);
+            let offset = RadialCommandWheelGeometry::polar_point(r2_mid, (st + en) / 2.0);
             let selected = wheel.hit == WheelHit::Ring2(sec, idx) && item.enabled;
-            let text_col = if selected {
-                selected_fg
-            } else if !item.enabled {
-                disabled_fg
-            } else {
-                fg_col
-            };
+            let (fill, text_col) = colors(selected, !item.enabled, elevated_fill);
+            wedges.push((outer_ring, (st, en), 1.4, fill));
             let title_text = item.title.clone();
-            let shortcut_num = wheel.keyboard_driven.then(|| (idx + 1).to_string());
-            ring2_labels.push(
-                v_flex()
-                    .id(ElementId::Name(format!("wheel-item-{}", item.id).into()))
-                    .absolute()
-                    .left(px((half + ox - box_w / 2.0) as f32))
-                    .top(px((half + oy - box_h / 2.0) as f32))
-                    .w(px(box_w as f32))
-                    .h(px(box_h as f32))
-                    .overflow_hidden()
-                    .items_center()
-                    .justify_center()
+            labels.push(
+                label_box(format!("wheel-item-{}", item.id), offset, box_w, box_h)
                     .gap_0p5()
                     .child(
                         h_flex()
@@ -2092,17 +1858,8 @@ fn render_command_wheel_overlay(
                                     .child(title_text),
                             ),
                     )
-                    .when_some(shortcut_num, |el, num| {
-                        el.child(
-                            div()
-                                .text_size(r2_num_font)
-                                .text_color(if selected {
-                                    selected_fg.opacity(0.85)
-                                } else {
-                                    muted_col
-                                })
-                                .child(num),
-                        )
+                    .when(wheel.keyboard_driven, |el| {
+                        el.child(key_label((idx + 1).to_string(), selected, 0.85))
                     })
                     .test_support()
                     .into_any_element(),
@@ -2110,47 +1867,26 @@ fn render_command_wheel_overlay(
         }
     }
 
-    let r1_mid = (RadialCommandWheelGeometry::RING1_INNER_RADIUS
-        + RadialCommandWheelGeometry::RING1_OUTER_RADIUS)
-        / 2.0
-        * scale;
+    let r1_mid = (inner_ring.0 + inner_ring.1) / 2.0 * scale;
     let r1_w = (68.0 * scale).max(46.0);
     let r1_h = (36.0 * scale).max(24.0);
     let r1_font = px((11.0 * scale).clamp(8.5, 11.5) as f32);
-    let r1_key_font = px((9.0 * scale).clamp(7.5, 9.5) as f32);
-    let ring1_labels: Vec<AnyElement> = WheelSector::ALL
-        .into_iter()
-        .map(|sec| {
-            let (ox, oy) = RadialCommandWheelGeometry::polar_point(r1_mid, sec.center_degrees());
-            let selected = active_sector == Some(sec);
-            let meta = wheel.snapshot.sector_state(sec);
-            let hidden = meta.is_some_and(|m| m.is_hidden_in_sidebar);
-            let badge_count = meta.map_or(0, |m| m.badge_count);
-            let badge_tint = meta.map_or(WheelTint::None, |m| m.badge_tint);
-            let text_col = if selected {
-                selected_fg
-            } else if hidden {
-                disabled_fg
-            } else {
-                fg_col
-            };
-            let dot_col = if selected {
-                selected_fg
-            } else {
-                tint_hsla(badge_tint, cx)
-            };
-            v_flex()
-                .id(ElementId::Name(
-                    format!("wheel-sector-{}", sec.slug()).into(),
-                ))
-                .absolute()
-                .left(px((half + ox - r1_w / 2.0) as f32))
-                .top(px((half + oy - r1_h / 2.0) as f32))
-                .w(px(r1_w as f32))
-                .h(px(r1_h as f32))
-                .overflow_hidden()
-                .items_center()
-                .justify_center()
+    for sec in WheelSector::ALL {
+        let offset = RadialCommandWheelGeometry::polar_point(r1_mid, sec.center_degrees());
+        let selected = active_sector == Some(sec);
+        let meta = wheel.snapshot.sector_state(sec);
+        let hidden = meta.is_some_and(|m| m.is_hidden_in_sidebar);
+        let badge_count = meta.map_or(0, |m| m.badge_count);
+        let badge_tint = meta.map_or(WheelTint::None, |m| m.badge_tint);
+        let (fill, text_col) = colors(selected, hidden, surface_fill);
+        wedges.push((inner_ring, sec.ring1_range_degrees(), 1.8, fill));
+        let dot_col = if selected {
+            selected_fg
+        } else {
+            tint_hsla(badge_tint, cx)
+        };
+        labels.push(
+            label_box(format!("wheel-sector-{}", sec.slug()), offset, r1_w, r1_h)
                 .child(
                     h_flex()
                         .items_center()
@@ -2169,7 +1905,7 @@ fn render_command_wheel_overlay(
                                     .px_1()
                                     .rounded_full()
                                     .bg(dot_col)
-                                    .text_size(r1_key_font)
+                                    .text_size(key_font)
                                     .font_semibold()
                                     .text_color(if selected { primary_col } else { selected_fg })
                                     .child(if badge_count > 9 {
@@ -2184,21 +1920,57 @@ fn render_command_wheel_overlay(
                         }),
                 )
                 .when(wheel.keyboard_driven, |el| {
-                    el.child(
-                        div()
-                            .text_size(r1_key_font)
-                            .text_color(if selected {
-                                selected_fg.opacity(0.8)
-                            } else {
-                                muted_col
-                            })
-                            .child(sec.mnemonic().to_ascii_uppercase().to_string()),
-                    )
+                    let key = sec.mnemonic().to_ascii_uppercase().to_string();
+                    el.child(key_label(key, selected, 0.8))
                 })
                 .test_support()
-                .into_any_element()
-        })
-        .collect();
+                .into_any_element(),
+        );
+    }
+
+    let wheel_canvas = canvas(
+        move |bounds, _, _| {
+            bounds_cell.set(Some(bounds));
+            bounds
+        },
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let s = f64::from(bounds.size.width).min(f64::from(bounds.size.height))
+                / RadialCommandWheelGeometry::PANEL_DIAMETER;
+            for &((inner, outer), angles, gap, fill) in &wedges {
+                paint_wedge(
+                    window,
+                    center,
+                    (inner * s, outer * s),
+                    angles,
+                    gap,
+                    fill,
+                    border_col,
+                );
+            }
+            paint_circle(
+                window,
+                center,
+                RadialCommandWheelGeometry::HUB_RADIUS * s,
+                elevated_fill,
+                border_col,
+            );
+            if let Some(sec) = active_sector {
+                let (st_deg, en_deg) = sec.ring1_range_degrees();
+                paint_dial_arc(
+                    window,
+                    center,
+                    (RadialCommandWheelGeometry::HUB_RADIUS - 2.0) * s,
+                    st_deg + 6.0,
+                    en_deg - 6.0,
+                    primary_col,
+                );
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
 
     let hub_r = RadialCommandWheelGeometry::HUB_RADIUS * scale;
     let hub_title_font = px((12.0 * scale).clamp(9.0, 12.0) as f32);
@@ -2269,8 +2041,7 @@ fn render_command_wheel_overlay(
             }),
         )
         .child(wheel_canvas)
-        .children(ring2_labels)
-        .children(ring1_labels)
+        .children(labels)
         .child(hub_el)
         .test_support();
 
@@ -2340,19 +2111,12 @@ fn render_quick_bar_overlay(
     _window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> AnyElement {
-    let (qb, focus_handle) = {
-        let g = cx.global::<ShellOverlayGlobal>();
-        let st = g.windows.get(&win.window_id).expect("quick bar state");
-        (st.quick_bar.clone(), st.focus_handle.clone())
-    };
+    let st = win.shell_overlay_state(cx).expect("quick bar state");
+    let focus_handle = st.focus_handle.clone();
+    let qb = st.quick_bar.clone();
     let (profile, offline) = win.live_posture_core(cx);
     let shell_profile = from_core_profile(profile);
-    let effective_route =
-        if QuickBarModel::route_allowed(&qb.model.selected_route, shell_profile, offline) {
-            qb.model.selected_route.clone()
-        } else {
-            "local".to_owned()
-        };
+    let effective_route = qb.effective_route(profile, offline);
     let (pill_label, pill_tone) = if offline {
         ("Strict Offline", PrivacyBadgeTone::LocalOnly)
     } else {
@@ -2370,23 +2134,22 @@ fn render_quick_bar_overlay(
         cx,
     );
     let route_buttons = [
-        ("quick-bar-route-local", "local", "Local"),
-        ("quick-bar-route-zkapi", "zkapi", "Anon"),
-        ("quick-bar-route-near", "near", "Cloud"),
+        ("quick-bar-route-local", "local"),
+        ("quick-bar-route-zkapi", "zkapi"),
+        ("quick-bar-route-near", "near"),
     ]
     .into_iter()
-    .map(|(btn_id, route_id, label)| {
+    .map(|(btn_id, route_id)| {
         let allowed = QuickBarModel::route_allowed(route_id, shell_profile, offline);
         let selected = effective_route == route_id;
-        let mut btn = Button::new(btn_id)
+        let btn = Button::new(btn_id)
             .xsmall()
             .disabled(!allowed)
-            .label(label)
+            .label(quick_bar_route_label(route_id))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let _ = this.select_quick_bar_route(route_id, cx);
             }));
-        btn = if selected { btn.primary() } else { btn.ghost() };
-        btn
+        if selected { btn.primary() } else { btn.ghost() }
     });
 
     let input_el: AnyElement = if let Some(ref inp) = qb.input {
@@ -2414,7 +2177,6 @@ fn render_quick_bar_overlay(
             .is_some_and(|i| !i.read(cx).value().trim().is_empty());
 
     let inline_panel: Option<AnyElement> = has_inline_panel.then(|| {
-        let copy_text = run_view.answer_text.clone();
         v_flex()
             .id("quick-bar-answer-panel")
             .w_full()
@@ -2428,7 +2190,7 @@ fn render_quick_bar_overlay(
             } else {
                 cx.theme().border
             })
-            .when_some(run_view.activity_label.clone(), |el, activity| {
+            .when_some(run_view.activity_label, |el, activity| {
                 el.child(
                     h_flex()
                         .w_full()
@@ -2455,7 +2217,7 @@ fn render_quick_bar_overlay(
                         ),
                 )
             })
-            .when_some(run_view.error_text.clone(), |el, err| {
+            .when_some(run_view.error_text, |el, err| {
                 el.child(
                     div()
                         .id("quick-bar-error")
@@ -2475,7 +2237,7 @@ fn render_quick_bar_overlay(
                         .test_support(),
                 )
             })
-            .when_some(run_view.answer_text.clone(), |el, answer| {
+            .when_some(run_view.answer_text, |el, answer| {
                 el.child(
                     div()
                         .id("quick-bar-answer-text")
@@ -2484,12 +2246,10 @@ fn render_quick_bar_overlay(
                         .overflow_y_scroll()
                         .text_xs()
                         .text_color(cx.theme().foreground)
-                        .child(answer)
+                        .child(answer.clone())
                         .test_support(),
                 )
-            })
-            .when(run_view.answer_text.is_some(), |el| {
-                el.child(
+                .child(
                     h_flex()
                         .w_full()
                         .items_center()
@@ -2500,34 +2260,26 @@ fn render_quick_bar_overlay(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(run_view.footer.clone().unwrap_or_default()),
+                                .child(run_view.footer.unwrap_or_default()),
                         )
                         .child(
                             h_flex()
                                 .gap_1()
-                                .when_some(copy_text, |row, ans| {
-                                    row.child(
-                                        Button::new("quick-bar-copy-answer")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Copy")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    ans.clone(),
-                                                ));
-                                                ShellOverlayGlobal::mutate(
-                                                    &this.window_id,
-                                                    cx,
-                                                    |st| {
-                                                        st.quick_bar.last_status = Some(
-                                                            "Copied Quick Bar answer.".to_owned(),
-                                                        );
-                                                    },
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
+                                .child(
+                                    Button::new("quick-bar-copy-answer")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Copy")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                answer.clone(),
+                                            ));
+                                            this.set_quick_bar_status(
+                                                "Copied Quick Bar answer.",
+                                                cx,
+                                            );
+                                        })),
+                                )
                                 .child(
                                     Button::new("quick-bar-save-answer-inbox")
                                         .xsmall()

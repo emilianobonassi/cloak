@@ -263,37 +263,30 @@ fn run_pkcheck_bounded(
     let deadline = Instant::now() + PROMPT_TIMEOUT;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(handle) = stderr_reader {
-                        let _ = handle.join();
-                    }
-                    return Err(PlatformError::AuthDenied(
-                        "Linux Polkit owner authentication timed out.".into(),
-                    ));
-                }
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
+            Ok(None) => {
+                break Err(PlatformError::AuthDenied(
+                    "Linux Polkit owner authentication timed out.".into(),
+                ));
+            }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(handle) = stderr_reader {
-                    let _ = handle.join();
-                }
-                return Err(PlatformError::Unavailable(format!(
+                break Err(PlatformError::Unavailable(format!(
                     "failed waiting for Polkit prompt: {e}"
                 )));
             }
         }
     };
-
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let stderr_buf = stderr_reader
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    Ok((status.code(), stderr_buf))
+    Ok((status?.code(), stderr_buf))
 }
 
 impl OwnerPresenceAuth for LinuxPolkitPamAuth {
@@ -449,11 +442,13 @@ impl LinuxKsniTrayModel {
 
 crate::impl_owned_clipboard_guard!(LinuxClipboardGuard);
 
+fn env_nonempty(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+}
+
 impl LinuxClipboardGuard {
     pub fn is_wayland_session() -> bool {
-        std::env::var("WAYLAND_DISPLAY")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
+        env_nonempty("WAYLAND_DISPLAY")
     }
 
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
@@ -484,9 +479,7 @@ pub struct LinuxConfinementAdapter;
 impl LinuxConfinementAdapter {
     pub fn detect_ubuntu_apparmor_userns_restriction() -> bool {
         std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-            .ok()
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
+            .is_ok_and(|s| s.trim() == "1")
     }
 
     pub fn detect_bwrap_available() -> bool {
@@ -506,7 +499,7 @@ impl ConfinementAdapter for LinuxConfinementAdapter {
         let bwrap = is_linux && Self::detect_bwrap_available();
         let apparmor_restricted = is_linux && Self::detect_ubuntu_apparmor_userns_restriction();
         let kvm = is_linux && Self::detect_kvm_available();
-        let active = is_linux && bwrap && !apparmor_restricted;
+        let active = bwrap && !apparmor_restricted;
         ConfinementStatus {
             backend: SandboxBackend::LinuxBwrapLandlockAppArmor,
             available: active,
@@ -663,7 +656,39 @@ pub fn linux_x11_keysym_and_mods(spec: &GlobalHotkeySpec) -> Result<(u64, u32), 
 }
 
 #[cfg(target_os = "linux")]
+const POLLIN: i16 = 0x0001;
+#[cfg(target_os = "linux")]
+const POLL_FATAL: i16 = 0x0008 | 0x0010 | 0x0020; // POLLERR | POLLHUP | POLLNVAL
+
+#[cfg(target_os = "linux")]
+fn poll_worker(source: i32, wake: i32) -> std::io::Result<[i16; 2]> {
+    use std::ffi::{c_int, c_ulong};
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    }
+
+    let mut fds = [source, wake].map(|fd| PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    });
+    if unsafe { poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fds.map(|fd| fd.revents))
+}
+
+#[cfg(target_os = "linux")]
 mod linux_hotkeys {
+    use super::{POLL_FATAL, POLLIN, poll_worker};
     use super::{detect_linux_hotkey_status_from_env, linux_x11_keysym_and_mods};
     use crate::{
         GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyRegistry, GlobalHotkeyScope,
@@ -683,19 +708,7 @@ mod linux_hotkeys {
     const LOCK_MASK: u32 = 1 << 1;
     const MOD2_MASK: u32 = 1 << 4;
     const RELEVANT_MOD_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6);
-    const POLLIN: i16 = 0x0001;
-    const POLLERR: i16 = 0x0008;
-    const POLLHUP: i16 = 0x0010;
-    const POLLNVAL: i16 = 0x0020;
-    const POLL_FATAL: i16 = POLLERR | POLLHUP | POLLNVAL;
     const BAD_ACCESS: c_int = 10;
-
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
 
     #[repr(C)]
     struct XErrorEvent {
@@ -761,7 +774,6 @@ mod linux_hotkeys {
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     }
 
     static LAST_X11_ERROR: AtomicI32 = AtomicI32::new(0);
@@ -969,33 +981,19 @@ mod linux_hotkeys {
         let mut x_disconnected = false;
 
         while !should_exit {
-            let mut pfds = [
-                PollFd {
-                    fd: x_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: wake_rx_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if (pfds[0].revents & POLL_FATAL) != 0 {
+            let [events, wake_events] = match poll_worker(x_fd, wake_rx_fd) {
+                Ok(events) => events,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if (events & POLL_FATAL) != 0 {
                 x_disconnected = true;
                 break;
             }
-            if (pfds[1].revents & POLL_FATAL) != 0 {
+            if (wake_events & POLL_FATAL) != 0 {
                 break;
             }
-            if (pfds[1].revents & POLLIN) != 0 {
+            if (wake_events & POLLIN) != 0 {
                 let mut drain = [0u8; 32];
                 let _ = unsafe { read(wake_rx_fd, drain.as_mut_ptr().cast::<c_void>(), 32) };
                 loop {
@@ -1289,12 +1287,13 @@ pub use linux_hotkeys::LinuxGlobalHotkeyBackend;
 
 #[cfg(target_os = "linux")]
 mod linux_native_shell {
-    use super::{KsniStatus, LINUX_KSNI_INTERFACE, LinuxKsniTrayModel};
+    use super::{KsniStatus, LINUX_KSNI_INTERFACE, LinuxKsniTrayModel, env_nonempty};
+    use super::{POLL_FATAL, POLLIN, poll_worker};
     use crate::{
         NativeTrayConfig, PlatformError, TrayAction, TrayBackend, TrayEventCallback, TrayMenuState,
         TrayStatus, build_native_tray_menu,
     };
-    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::ptr;
@@ -1327,8 +1326,6 @@ mod linux_native_shell {
     const F_SETFL: c_int = 4;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const O_NONBLOCK: c_int = 0o4000;
-    const POLLIN: i16 = 0x0001;
-    const POLL_FATAL: i16 = 0x0008 | 0x0010 | 0x0020;
 
     const SNI_INTROSPECT_XML: &str = concat!(
         "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" ",
@@ -1367,13 +1364,6 @@ mod linux_native_shell {
         "<property name=\"Status\" type=\"s\" access=\"read\"/>",
         "</interface></node>"
     );
-
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
 
     #[repr(C)]
     struct DBusError {
@@ -1424,7 +1414,6 @@ mod linux_native_shell {
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     }
 
     type ErrInitFn = unsafe extern "C" fn(*mut DBusError);
@@ -1648,77 +1637,56 @@ mod linux_native_shell {
         unsafe { (d.iter_append_basic)(it, ty, ptr::from_ref(&p).cast()) };
     }
 
-    unsafe fn append_var_str(
-        d: &LibDbus,
-        it: &mut DBusMessageIter,
-        sig: &CStr,
-        ty: c_int,
-        s: &str,
-    ) {
-        let mut sub = zero_iter();
-        unsafe {
-            (d.iter_open)(it, DBUS_TYPE_VARIANT, sig.as_ptr(), &mut sub);
-            append_str(d, &mut sub, ty, s);
-            (d.iter_close)(it, &mut sub);
-        }
+    #[derive(Clone, Copy)]
+    enum TrayValue<'a> {
+        Text(&'a str),
+        ObjectPath(&'a str),
+        Bool(bool),
+        Uint(u32),
     }
 
-    unsafe fn append_var_bool(d: &LibDbus, it: &mut DBusMessageIter, v: bool) {
-        let mut sub = zero_iter();
-        let b: u32 = u32::from(v);
-        unsafe {
-            (d.iter_open)(it, DBUS_TYPE_VARIANT, c"b".as_ptr(), &mut sub);
-            (d.iter_append_basic)(&mut sub, DBUS_TYPE_BOOLEAN, ptr::from_ref(&b).cast());
-            (d.iter_close)(it, &mut sub);
+    impl TrayValue<'_> {
+        unsafe fn append(self, d: &LibDbus, it: &mut DBusMessageIter) {
+            let sig = match self {
+                Self::Text(_) => c"s",
+                Self::ObjectPath(_) => c"o",
+                Self::Bool(_) => c"b",
+                Self::Uint(_) => c"u",
+            };
+            let mut sub = zero_iter();
+            unsafe {
+                (d.iter_open)(it, DBUS_TYPE_VARIANT, sig.as_ptr(), &mut sub);
+                match self {
+                    Self::Text(s) => append_str(d, &mut sub, DBUS_TYPE_STRING, s),
+                    Self::ObjectPath(s) => append_str(d, &mut sub, DBUS_TYPE_OBJECT_PATH, s),
+                    Self::Bool(b) => {
+                        let value = u32::from(b);
+                        (d.iter_append_basic)(
+                            &mut sub,
+                            DBUS_TYPE_BOOLEAN,
+                            ptr::from_ref(&value).cast(),
+                        );
+                    }
+                    Self::Uint(value) => {
+                        (d.iter_append_basic)(
+                            &mut sub,
+                            DBUS_TYPE_UINT32,
+                            ptr::from_ref(&value).cast(),
+                        );
+                    }
+                }
+                (d.iter_close)(it, &mut sub);
+            }
         }
-    }
 
-    unsafe fn append_var_u32(d: &LibDbus, it: &mut DBusMessageIter, v: u32) {
-        let mut sub = zero_iter();
-        unsafe {
-            (d.iter_open)(it, DBUS_TYPE_VARIANT, c"u".as_ptr(), &mut sub);
-            (d.iter_append_basic)(&mut sub, DBUS_TYPE_UINT32, ptr::from_ref(&v).cast());
-            (d.iter_close)(it, &mut sub);
-        }
-    }
-
-    unsafe fn append_kv_str(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: &str) {
-        let mut entry = zero_iter();
-        unsafe {
-            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
-            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
-            append_var_str(d, &mut entry, c"s", DBUS_TYPE_STRING, v);
-            (d.iter_close)(dict, &mut entry);
-        }
-    }
-
-    unsafe fn append_kv_bool(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: bool) {
-        let mut entry = zero_iter();
-        unsafe {
-            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
-            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
-            append_var_bool(d, &mut entry, v);
-            (d.iter_close)(dict, &mut entry);
-        }
-    }
-
-    unsafe fn append_kv_obj(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, path: &str) {
-        let mut entry = zero_iter();
-        unsafe {
-            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
-            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
-            append_var_str(d, &mut entry, c"o", DBUS_TYPE_OBJECT_PATH, path);
-            (d.iter_close)(dict, &mut entry);
-        }
-    }
-
-    unsafe fn append_kv_u32(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: u32) {
-        let mut entry = zero_iter();
-        unsafe {
-            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
-            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
-            append_var_u32(d, &mut entry, v);
-            (d.iter_close)(dict, &mut entry);
+        unsafe fn append_entry(self, d: &LibDbus, dict: &mut DBusMessageIter, key: &str) {
+            let mut entry = zero_iter();
+            unsafe {
+                (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
+                append_str(d, &mut entry, DBUS_TYPE_STRING, key);
+                self.append(d, &mut entry);
+                (d.iter_close)(dict, &mut entry);
+            }
         }
     }
 
@@ -1782,6 +1750,133 @@ mod linux_native_shell {
         }
     }
 
+    enum TrayObject {
+        Item,
+        Menu,
+    }
+
+    unsafe fn handle_tray_query(
+        ctx: &KsniCtx<'_>,
+        conn: *mut c_void,
+        msg: *mut c_void,
+        object: TrayObject,
+    ) -> c_int {
+        let d = ctx.dbus;
+        if unsafe {
+            (d.is_call)(
+                msg,
+                c"org.freedesktop.DBus.Introspectable".as_ptr(),
+                c"Introspect".as_ptr(),
+            ) != 0
+        } {
+            let rep = unsafe { (d.new_return)(msg) };
+            if !rep.is_null() {
+                let mut it = zero_iter();
+                unsafe {
+                    (d.iter_append_init)(rep, &mut it);
+                    let xml = match object {
+                        TrayObject::Item => SNI_INTROSPECT_XML,
+                        TrayObject::Menu => MENU_INTROSPECT_XML,
+                    };
+                    append_str(d, &mut it, DBUS_TYPE_STRING, xml);
+                    send_and_unref(d, conn, rep);
+                }
+            }
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
+        let iface = c"org.freedesktop.DBus.Properties";
+        let get = unsafe { (d.is_call)(msg, iface.as_ptr(), c"Get".as_ptr()) != 0 };
+        if !get && unsafe { (d.is_call)(msg, iface.as_ptr(), c"GetAll".as_ptr()) == 0 } {
+            return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+        }
+        match object {
+            TrayObject::Item => {
+                let (_, model) = ctx.model();
+                let properties = [
+                    ("Category", TrayValue::Text("ApplicationStatus")),
+                    ("Id", TrayValue::Text(&model.id)),
+                    ("Title", TrayValue::Text(&model.title)),
+                    ("Status", TrayValue::Text(ksni_status_str(model.status))),
+                    ("IconName", TrayValue::Text(&model.icon_name)),
+                    ("ItemIsMenu", TrayValue::Bool(false)),
+                    ("Menu", TrayValue::ObjectPath("/StatusNotifierMenu")),
+                ];
+                unsafe {
+                    reply_properties(
+                        d,
+                        conn,
+                        msg,
+                        get,
+                        &properties,
+                        c"Unknown StatusNotifierItem property",
+                    )
+                }
+            }
+            TrayObject::Menu => {
+                let properties = [
+                    ("Version", TrayValue::Uint(3)),
+                    ("Status", TrayValue::Text("normal")),
+                    ("TextDirection", TrayValue::Text("ltr")),
+                ];
+                unsafe {
+                    reply_properties(d, conn, msg, get, &properties, c"Unknown dbusmenu property")
+                }
+            }
+        }
+    }
+
+    unsafe fn reply_properties(
+        d: &LibDbus,
+        conn: *mut c_void,
+        msg: *mut c_void,
+        get: bool,
+        properties: &[(&str, TrayValue<'_>)],
+        unknown: &CStr,
+    ) -> c_int {
+        let rep = unsafe { (d.new_return)(msg) };
+        if rep.is_null() {
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
+        let mut out = zero_iter();
+        unsafe { (d.iter_append_init)(rep, &mut out) };
+        if get {
+            let mut it = zero_iter();
+            let prop = if unsafe { (d.iter_init)(msg, &mut it) != 0 && (d.iter_next)(&mut it) != 0 }
+            {
+                unsafe { read_str_arg(d, &mut it) }
+            } else {
+                None
+            };
+            let Some((_, value)) = properties
+                .iter()
+                .find(|(key, _)| Some(*key) == prop.as_deref())
+            else {
+                unsafe {
+                    (d.msg_unref)(rep);
+                    let err = (d.new_error)(
+                        msg,
+                        c"org.freedesktop.DBus.Error.UnknownProperty".as_ptr(),
+                        unknown.as_ptr(),
+                    );
+                    send_and_unref(d, conn, err);
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            };
+            unsafe { value.append(d, &mut out) };
+        } else {
+            let mut dict = zero_iter();
+            unsafe {
+                (d.iter_open)(&mut out, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut dict);
+                for (key, value) in properties {
+                    value.append_entry(d, &mut dict, key);
+                }
+                (d.iter_close)(&mut out, &mut dict);
+            }
+        }
+        unsafe { send_and_unref(d, conn, rep) };
+        DBUS_HANDLER_RESULT_HANDLED
+    }
+
     unsafe extern "C" fn handle_sni_msg(
         conn: *mut c_void,
         msg: *mut c_void,
@@ -1793,24 +1888,6 @@ mod linux_native_shell {
             }
             let ctx = unsafe { &*(user_data as *const KsniCtx<'_>) };
             let d = ctx.dbus;
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Introspectable".as_ptr(),
-                    c"Introspect".as_ptr(),
-                ) != 0
-            } {
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut it = zero_iter();
-                    unsafe {
-                        (d.iter_append_init)(rep, &mut it);
-                        append_str(d, &mut it, DBUS_TYPE_STRING, SNI_INTROSPECT_XML);
-                        send_and_unref(d, conn, rep);
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
             let iface_c = cstr_safe(LINUX_KSNI_INTERFACE);
             if unsafe {
                 (d.is_call)(msg, iface_c.as_ptr(), c"Activate".as_ptr()) != 0
@@ -1820,138 +1897,7 @@ mod linux_native_shell {
                 unsafe { send_and_unref(d, conn, (d.new_return)(msg)) };
                 return DBUS_HANDLER_RESULT_HANDLED;
             }
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Properties".as_ptr(),
-                    c"Get".as_ptr(),
-                ) != 0
-            } {
-                let mut it = zero_iter();
-                let prop = if unsafe { (d.iter_init)(msg, &mut it) != 0 } {
-                    let _ = unsafe { read_str_arg(d, &mut it) };
-                    unsafe { (d.iter_next)(&mut it) };
-                    unsafe { read_str_arg(d, &mut it) }
-                } else {
-                    None
-                };
-                let (_, model) = ctx.model();
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut out = zero_iter();
-                    unsafe { (d.iter_append_init)(rep, &mut out) };
-                    let known = match prop.as_deref() {
-                        Some("Category") => {
-                            unsafe {
-                                append_var_str(
-                                    d,
-                                    &mut out,
-                                    c"s",
-                                    DBUS_TYPE_STRING,
-                                    "ApplicationStatus",
-                                );
-                            }
-                            true
-                        }
-                        Some("Id") => {
-                            unsafe {
-                                append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, &model.id)
-                            };
-                            true
-                        }
-                        Some("Title") => {
-                            unsafe {
-                                append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, &model.title);
-                            }
-                            true
-                        }
-                        Some("Status") => {
-                            unsafe {
-                                append_var_str(
-                                    d,
-                                    &mut out,
-                                    c"s",
-                                    DBUS_TYPE_STRING,
-                                    ksni_status_str(model.status),
-                                );
-                            }
-                            true
-                        }
-                        Some("IconName") => {
-                            unsafe {
-                                append_var_str(
-                                    d,
-                                    &mut out,
-                                    c"s",
-                                    DBUS_TYPE_STRING,
-                                    &model.icon_name,
-                                );
-                            }
-                            true
-                        }
-                        Some("ItemIsMenu") => {
-                            unsafe { append_var_bool(d, &mut out, false) };
-                            true
-                        }
-                        Some("Menu") => {
-                            unsafe {
-                                append_var_str(
-                                    d,
-                                    &mut out,
-                                    c"o",
-                                    DBUS_TYPE_OBJECT_PATH,
-                                    "/StatusNotifierMenu",
-                                );
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if known {
-                        unsafe { send_and_unref(d, conn, rep) };
-                    } else {
-                        unsafe {
-                            (d.msg_unref)(rep);
-                            let err = (d.new_error)(
-                                msg,
-                                c"org.freedesktop.DBus.Error.UnknownProperty".as_ptr(),
-                                c"Unknown StatusNotifierItem property".as_ptr(),
-                            );
-                            send_and_unref(d, conn, err);
-                        }
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Properties".as_ptr(),
-                    c"GetAll".as_ptr(),
-                ) != 0
-            } {
-                let (_, model) = ctx.model();
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut out = zero_iter();
-                    let mut dict = zero_iter();
-                    unsafe {
-                        (d.iter_append_init)(rep, &mut out);
-                        (d.iter_open)(&mut out, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut dict);
-                        append_kv_str(d, &mut dict, "Category", "ApplicationStatus");
-                        append_kv_str(d, &mut dict, "Id", &model.id);
-                        append_kv_str(d, &mut dict, "Title", &model.title);
-                        append_kv_str(d, &mut dict, "Status", ksni_status_str(model.status));
-                        append_kv_str(d, &mut dict, "IconName", &model.icon_name);
-                        append_kv_bool(d, &mut dict, "ItemIsMenu", false);
-                        append_kv_obj(d, &mut dict, "Menu", "/StatusNotifierMenu");
-                        (d.iter_close)(&mut out, &mut dict);
-                        send_and_unref(d, conn, rep);
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
-            DBUS_HANDLER_RESULT_NOT_YET_HANDLED
+            unsafe { handle_tray_query(ctx, conn, msg, TrayObject::Item) }
         }))
         .unwrap_or(DBUS_HANDLER_RESULT_NOT_YET_HANDLED)
     }
@@ -1967,24 +1913,6 @@ mod linux_native_shell {
             }
             let ctx = unsafe { &*(user_data as *const KsniCtx<'_>) };
             let d = ctx.dbus;
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Introspectable".as_ptr(),
-                    c"Introspect".as_ptr(),
-                ) != 0
-            } {
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut it = zero_iter();
-                    unsafe {
-                        (d.iter_append_init)(rep, &mut it);
-                        append_str(d, &mut it, DBUS_TYPE_STRING, MENU_INTROSPECT_XML);
-                        send_and_unref(d, conn, rep);
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
             if unsafe {
                 (d.is_call)(
                     msg,
@@ -2025,7 +1953,11 @@ mod linux_native_shell {
                         );
                         (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut rprops);
                         if parent_id == 0 {
-                            append_kv_str(d, &mut rprops, "children-display", "submenu");
+                            TrayValue::Text("submenu").append_entry(
+                                d,
+                                &mut rprops,
+                                "children-display",
+                            );
                         }
                         (d.iter_close)(&mut root, &mut rprops);
                         (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"v".as_ptr(), &mut children);
@@ -2061,12 +1993,14 @@ mod linux_native_shell {
                                     &mut props,
                                 );
                                 if item.is_separator {
-                                    append_kv_str(d, &mut props, "type", "separator");
+                                    TrayValue::Text("separator")
+                                        .append_entry(d, &mut props, "type");
                                 } else {
                                     let escaped = item.label.replace('_', "__");
-                                    append_kv_str(d, &mut props, "label", &escaped);
-                                    append_kv_bool(d, &mut props, "enabled", item.enabled);
-                                    append_kv_bool(d, &mut props, "visible", true);
+                                    TrayValue::Text(&escaped).append_entry(d, &mut props, "label");
+                                    TrayValue::Bool(item.enabled)
+                                        .append_entry(d, &mut props, "enabled");
+                                    TrayValue::Bool(true).append_entry(d, &mut props, "visible");
                                 }
                                 (d.iter_close)(&mut node, &mut props);
                                 (d.iter_open)(
@@ -2133,75 +2067,7 @@ mod linux_native_shell {
                 unsafe { send_and_unref(d, conn, (d.new_return)(msg)) };
                 return DBUS_HANDLER_RESULT_HANDLED;
             }
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Properties".as_ptr(),
-                    c"Get".as_ptr(),
-                ) != 0
-            } {
-                let mut it = zero_iter();
-                let prop = if unsafe { (d.iter_init)(msg, &mut it) != 0 } {
-                    let _ = unsafe { read_str_arg(d, &mut it) };
-                    unsafe { (d.iter_next)(&mut it) };
-                    unsafe { read_str_arg(d, &mut it) }
-                } else {
-                    None
-                };
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut out = zero_iter();
-                    unsafe { (d.iter_append_init)(rep, &mut out) };
-                    match prop.as_deref() {
-                        Some("Version") => unsafe {
-                            append_var_u32(d, &mut out, 3);
-                            send_and_unref(d, conn, rep);
-                        },
-                        Some("Status") => unsafe {
-                            append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, "normal");
-                            send_and_unref(d, conn, rep);
-                        },
-                        Some("TextDirection") => unsafe {
-                            append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, "ltr");
-                            send_and_unref(d, conn, rep);
-                        },
-                        _ => unsafe {
-                            (d.msg_unref)(rep);
-                            let err = (d.new_error)(
-                                msg,
-                                c"org.freedesktop.DBus.Error.UnknownProperty".as_ptr(),
-                                c"Unknown dbusmenu property".as_ptr(),
-                            );
-                            send_and_unref(d, conn, err);
-                        },
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
-            if unsafe {
-                (d.is_call)(
-                    msg,
-                    c"org.freedesktop.DBus.Properties".as_ptr(),
-                    c"GetAll".as_ptr(),
-                ) != 0
-            } {
-                let rep = unsafe { (d.new_return)(msg) };
-                if !rep.is_null() {
-                    let mut out = zero_iter();
-                    let mut dict = zero_iter();
-                    unsafe {
-                        (d.iter_append_init)(rep, &mut out);
-                        (d.iter_open)(&mut out, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut dict);
-                        append_kv_u32(d, &mut dict, "Version", 3);
-                        append_kv_str(d, &mut dict, "Status", "normal");
-                        append_kv_str(d, &mut dict, "TextDirection", "ltr");
-                        (d.iter_close)(&mut out, &mut dict);
-                        send_and_unref(d, conn, rep);
-                    }
-                }
-                return DBUS_HANDLER_RESULT_HANDLED;
-            }
-            DBUS_HANDLER_RESULT_NOT_YET_HANDLED
+            unsafe { handle_tray_query(ctx, conn, msg, TrayObject::Menu) }
         }))
         .unwrap_or(DBUS_HANDLER_RESULT_NOT_YET_HANDLED)
     }
@@ -2313,12 +2179,8 @@ mod linux_native_shell {
             _pad4: None,
         };
         let menu_vt = DBusObjectPathVTable {
-            _unregister: None,
             _message: Some(handle_menu_msg),
-            _pad1: None,
-            _pad2: None,
-            _pad3: None,
-            _pad4: None,
+            ..sni_vt
         };
         let ctx_ptr = ptr::from_ref(&ctx).cast_mut().cast::<c_void>();
         let reg_sni = unsafe {
@@ -2366,13 +2228,14 @@ mod linux_native_shell {
             }
             unsafe { (dbus.err_free)(&mut err) };
         }
+        let unregister_tray = || unsafe {
+            (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
+            (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
+            (dbus.conn_close)(conn);
+            (dbus.conn_unref)(conn);
+        };
         if !registered || stop.load(Ordering::SeqCst) {
-            unsafe {
-                (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
-                (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
-                (dbus.conn_close)(conn);
-                (dbus.conn_unref)(conn);
-            }
+            unregister_tray();
             let _ = ready_tx.send(Err(
                 "StatusNotifierWatcher rejected tray registration.".into()
             ));
@@ -2380,12 +2243,7 @@ mod linux_native_shell {
         }
         let mut bus_fd: c_int = -1;
         if unsafe { (dbus.get_unix_fd)(conn, &mut bus_fd) == 0 } || bus_fd < 0 {
-            unsafe {
-                (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
-                (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
-                (dbus.conn_close)(conn);
-                (dbus.conn_unref)(conn);
-            }
+            unregister_tray();
             let _ = ready_tx.send(Err("Could not obtain D-Bus socket descriptor.".into()));
             return;
         }
@@ -2395,29 +2253,15 @@ mod linux_native_shell {
         let sni_iface = cstr_safe(LINUX_KSNI_INTERFACE);
         while !stop.load(Ordering::SeqCst) {
             while unsafe { (dbus.dispatch)(conn) == DBUS_DISPATCH_DATA_REMAINS } {}
-            let mut pfds = [
-                PollFd {
-                    fd: bus_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: wake_rx,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+            let [events, wake_events] = match poll_worker(bus_fd, wake_rx) {
+                Ok(events) => events,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if (events & POLL_FATAL) != 0 || (wake_events & POLL_FATAL) != 0 {
                 break;
             }
-            if (pfds[0].revents & POLL_FATAL) != 0 || (pfds[1].revents & POLL_FATAL) != 0 {
-                break;
-            }
-            if (pfds[1].revents & POLLIN) != 0 {
+            if (wake_events & POLLIN) != 0 {
                 let mut drain = [0u8; 32];
                 let _ = unsafe { read(wake_rx, drain.as_mut_ptr().cast(), drain.len()) };
             }
@@ -2475,7 +2319,7 @@ mod linux_native_shell {
                     }
                 }
             }
-            if (pfds[0].revents & POLLIN) != 0 {
+            if (events & POLLIN) != 0 {
                 if unsafe { (dbus.read_write)(conn, 0) == 0 } {
                     break;
                 }
@@ -2483,12 +2327,7 @@ mod linux_native_shell {
             }
         }
 
-        unsafe {
-            (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
-            (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
-            (dbus.conn_close)(conn);
-            (dbus.conn_unref)(conn);
-        }
+        unregister_tray();
     }
 
     struct KsniWorker {
@@ -2525,10 +2364,7 @@ mod linux_native_shell {
                 worker: None,
                 status: TrayStatus::Unavailable { reason },
             };
-            let has_bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-            if !has_bus {
+            if !env_nonempty("DBUS_SESSION_BUS_ADDRESS") {
                 return unavailable(
                     "D-Bus session bus unavailable (DBUS_SESSION_BUS_ADDRESS not set).".into(),
                 );
@@ -2654,32 +2490,26 @@ mod linux_native_shell {
         body: &str,
         play_sound: bool,
     ) -> Result<(), PlatformError> {
-        let non_empty = |k: &str| {
-            std::env::var(k)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        };
-        if !non_empty("DBUS_SESSION_BUS_ADDRESS")
-            || (!non_empty("DISPLAY") && !non_empty("WAYLAND_DISPLAY"))
+        if !env_nonempty("DBUS_SESSION_BUS_ADDRESS")
+            || (!env_nonempty("DISPLAY") && !env_nonempty("WAYLAND_DISPLAY"))
         {
             return Err(PlatformError::Unavailable(
                 "Linux desktop notification bus or display is unavailable.".into(),
             ));
         }
+        let run = |cmd: &mut Command| {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        };
         if let Some(bin) = find_binary("notify-send") {
             let mut cmd = Command::new(bin);
             cmd.args(["--app-name", app_name]);
             if !play_sound {
                 cmd.args(["-h", "boolean:suppress-sound:true"]);
             }
-            if cmd
-                .args(["--", title, body])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            if run(cmd.args(["--", title, body])).is_ok_and(|s| s.success()) {
                 return Ok(());
             }
         }
@@ -2694,30 +2524,25 @@ mod linux_native_shell {
             } else {
                 "{'suppress-sound': <true>}"
             };
-            let status = Command::new(bin)
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.Notifications",
-                    "--object-path",
-                    "/org/freedesktop/Notifications",
-                    "--method",
-                    "org.freedesktop.Notifications.Notify",
-                    &gv_app,
-                    "uint32 0",
-                    "'regents-cloak'",
-                    &gv_title,
-                    &gv_body,
-                    "@as []",
-                    hints,
-                    "int32 5000",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| PlatformError::Unavailable(format!("gdbus notify failed: {e}")))?;
+            let status = run(Command::new(bin).args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                &gv_app,
+                "uint32 0",
+                "'regents-cloak'",
+                &gv_title,
+                &gv_body,
+                "@as []",
+                hints,
+                "int32 5000",
+            ]))
+            .map_err(|e| PlatformError::Unavailable(format!("gdbus notify failed: {e}")))?;
             if status.success() {
                 return Ok(());
             }
