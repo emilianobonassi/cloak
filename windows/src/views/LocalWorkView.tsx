@@ -5,6 +5,7 @@ import { errText, formatDateTime } from "../lib/format";
 import { usePolling, useSeqGuard } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
+import { BioView } from "./BioView";
 import { PearlView } from "./PearlView";
 import { VisaView } from "./VisaView";
 import { YukonView } from "./YukonView";
@@ -149,7 +150,10 @@ export function LocalWorkView({
         </div>
         <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
-          {tabBtn("arkhai", "Arkhai SCM")}{tabBtn("yukon", "Yukon")}{tabBtn("pearl", "Pearl")}
+          {tabBtn("arkhai", "Arkhai SCM")}
+          {tabBtn("bio", "Bio & Molecule")}
+          {tabBtn("yukon", "Yukon")}
+          {tabBtn("pearl", "Pearl")}
           {tabBtn("visa", "Visa")}
         </div>
       </Row>
@@ -252,6 +256,19 @@ export function LocalWorkView({
           chatAvailable={chatAvailable}
           isVisible={tab === "arkhai"}
           openChat={onOpenInChat}
+          onAnnounce={onAnnounce}
+        />
+      )}
+
+      {tab === "bio" && (
+        <BioView
+          state={state}
+          phase3Status={phase3Status}
+          chatAvailable={chatAvailable}
+          onOpenGeneral={onOpenGeneral}
+          onStartTor={onStartTor}
+          onOpenFunds={onOpenFunds}
+          onOpenInChat={(draft) => onOpenInChat(draft)}
           onAnnounce={onAnnounce}
         />
       )}

@@ -7,13 +7,13 @@ import SwiftUI
 struct BioWorkspaceView: View {
     @Bindable var settings: AppSettings
     let supervisor: Supervisor
+    let isVisible: Bool
     let openNotebook: @MainActor (String) -> Void
     let openDraft: ((String) -> Void)?
     let onExternalURL: (URL) -> Void
     @State private var store: BioStore
-    @State private var openlabsLimit = 25
-    @State private var identsLimit = 25
-    @State private var opsLimit = 20
+    @State private var openlabsQuery = ""
+    @State private var opsQuery = ""
     @State private var showGovernanceDrawer = false
     @State private var showOpenLabsDraftComposer = false
     @State private var copiedRuntimeSetup = false
@@ -23,12 +23,14 @@ struct BioWorkspaceView: View {
     init(
         settings: AppSettings,
         supervisor: Supervisor,
+        isVisible: Bool = true,
         openNotebook: @escaping @MainActor (String) -> Void,
         openDraft: ((String) -> Void)? = nil,
         onExternalURL: @escaping (URL) -> Void
     ) {
         self.settings = settings
         self.supervisor = supervisor
+        self.isVisible = isVisible
         self.openNotebook = openNotebook
         self.openDraft = openDraft
         self.onExternalURL = onExternalURL
@@ -101,17 +103,28 @@ struct BioWorkspaceView: View {
             identityCredentialSheet(ident)
                 .applyBreakUILayoutDirection()
         }
-        .task { store.refreshLocalEnvChecks() }
+        .task(id: isVisible) {
+            if isVisible { store.refreshLocalEnvChecks() }
+        }
         .task(id: syncTaskID) {
+            guard isVisible else { return }
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive { return }
             #endif
             await store.syncAndLoad()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .cloakScienceDomainUpdated)) { _ in
+            guard isVisible else { return }
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.isActive { return }
+            #endif
+            Task { await store.syncAndLoad() }
+        }
     }
 
     private var syncTaskID: [String] {
         var parts = [
+            "\(isVisible)",
             settings.securityProfile.rawValue,
             "\(settings.offlineSessionEnforced)",
             "\(settings.tokenTor)",
@@ -137,11 +150,26 @@ struct BioWorkspaceView: View {
                     if store.isBusy { ProgressView().controlSize(.small) }
                 }
             } trailing: {
-                HStack(spacing: 10) {
+                TMFlowLayout(spacing: 8) {
                     Text(verbatim: store.globalNetworkSummary)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .help("Controlled by Cloak's global Security setting (Local, Tor, or Allow All).")
+                    Menu {
+                        ForEach(ScienceUI.agentWorkflows) { wf in
+                            if let openDraft {
+                                Button("Chat: \(wf.title)") { openDraft(wf.prompt) }
+                            }
+                            Button("Copy Prompt: \(wf.title)") {
+                                Clipboard.copy(wf.prompt)
+                                store.setNotice("Copied '\(wf.title)' prompt for Claude Code / Codex.")
+                            }
+                        }
+                    } label: {
+                        Label("Agent", systemImage: "sparkles")
+                    }
+                    .controlSize(.small)
+                    .help("Launch or copy local Cloak Agent & Incognito scientific workflows.")
                     Button {
                         store.refreshLocalEnvChecks()
                         Task { await store.syncAndLoad(clearError: true) }
@@ -178,15 +206,28 @@ struct BioWorkspaceView: View {
         @Bindable var store = store
         let isLocalOnly = activeSnap?.networkGate.allowed != true
         BioHardwareGaugeStrip(store: store, openNotebook: openNotebook, onExternalURL: onExternalURL)
-        BioConformationStudioView(store: store, settings: settings, isLocalOnly: isLocalOnly) { pdbURL, summary in
-            Task { await store.openBioEmu2Notebook(pdbURL: pdbURL, summary: summary, onOpenNotebook: openNotebook) }
-        }
+        BioConformationStudioView(
+            store: store,
+            settings: settings,
+            isLocalOnly: isLocalOnly,
+            isVisible: isVisible,
+            openBioEmu2Notebook: { pdbURL, summary in
+                Task { await store.openBioEmu2Notebook(pdbURL: pdbURL, summary: summary, onOpenNotebook: openNotebook) }
+            },
+            onStageToAirlock: { pdbURL in
+                store.selectedSubTab = .labs
+                Task { await store.stageLabFile(at: pdbURL) }
+            }
+        )
         openLabsIndexSection
     }
 
     private var openLabsIndexSection: some View {
         @Bindable var store = store
-        let projects = activeSnap?.openlabs ?? []
+        let allProjects = activeSnap?.openlabs ?? []
+        let projects = allProjects.filter {
+            ScienceUI.filterMatches(openlabsQuery, in: [$0.title, $0.hypothesisSummary, $0.projectId])
+        }
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 Text("OpenLabs Index").font(.headline).accessibilityAddTraits(.isHeader)
@@ -199,14 +240,23 @@ struct BioWorkspaceView: View {
                     }.buttonStyle(.cloakPush).controlSize(.small)
                 }
             }
+            if allProjects.count > 4 {
+                TextField("Filter OpenLabs studies…", text: $openlabsQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+            }
             if showOpenLabsDraftComposer {
                 openLabsDraftCard
             }
             if projects.isEmpty {
-                ScienceUI.wrappedNote("No OpenLabs projects loaded yet.")
+                ScienceUI.wrappedNote(
+                    allProjects.isEmpty
+                        ? "No OpenLabs projects loaded yet."
+                        : "No OpenLabs studies match '\(openlabsQuery)'."
+                )
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 12)], spacing: 12) {
-                    ForEach(projects.prefix(openlabsLimit)) { proj in
+                    ForEach(projects) { proj in
                         OpenLabsExploreCard(
                             project: proj,
                             settings: settings,
@@ -218,7 +268,6 @@ struct BioWorkspaceView: View {
                         )
                     }
                 }
-                BioPagedFooter(total: projects.count, limit: $openlabsLimit, step: 25, noun: "studies")
             }
         }
     }
@@ -434,57 +483,63 @@ struct BioWorkspaceView: View {
                     }
                     .help(envSubtitle)
                     Divider().padding(.leading, 14)
-                    ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
-                        if idx > 0 { Divider().padding(.leading, 14) }
-                        let identLabel = ScienceUI.singleLine(ident.label, ident.kind)
-                        let defaultHint = ident.configured
-                            ? "Saved locally"
-                            : "Optional — not needed for offline work"
-                        let baseHint = ScienceUI.singleLine(ident.configuredHint ?? "", defaultHint)
-                        let purpose = identityPurposeText(ident.kind, configured: ident.configured)
-                        let subtitle = ScienceUI.joinedNonEmpty([baseHint, purpose])
-                        AppleSettingsRow(
-                            identLabel,
-                            subtitle: subtitle
-                        ) {
-                            TMFlowLayout(spacing: 8) {
-                                Text(ident.configured ? "Set" : (ident.kind == "cloakWallet" ? "Wallet" : "Optional"))
-                                    .font(.callout).foregroundStyle(.secondary)
-                                if ident.kind == "cloakWallet" {
-                                    AppleBlueLink(title: "Open Wallet") {
-                                        AppDelegate.current?.showCloudAndFunds(returnTo: ScienceUI.bioReturnLink)
-                                    }
-                                    .font(.caption)
-                                } else if ident.configurableInGui == true {
-                                    Button(ident.configured ? "Edit…" : "Set…") {
-                                        identitySecretInput = ""
-                                        editingIdentity = ident
-                                    }.buttonStyle(.cloakPush).controlSize(.small)
-                                    if ident.configured {
-                                        Button("Clear") { Task { await store.clearIdentity(kind: ident.kind) } }
-                                            .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(idents.enumerated()), id: \.element.id) { idx, ident in
+                            if idx > 0 { Divider().padding(.leading, 14) }
+                            let identLabel = ScienceUI.singleLine(ident.label, ident.kind)
+                            let defaultHint = ident.configured
+                                ? "Saved locally"
+                                : "Optional — not needed for offline work"
+                            let baseHint = ScienceUI.singleLine(ident.configuredHint ?? "", defaultHint)
+                            let purpose = identityPurposeText(ident.kind, configured: ident.configured)
+                            let subtitle = ScienceUI.joinedNonEmpty([baseHint, purpose])
+                            AppleSettingsRow(
+                                identLabel,
+                                subtitle: subtitle
+                            ) {
+                                TMFlowLayout(spacing: 8) {
+                                    Text(ident.configured ? "Set" : (ident.kind == "cloakWallet" ? "Wallet" : "Optional"))
+                                        .font(.callout).foregroundStyle(.secondary)
+                                    if ident.kind == "cloakWallet" {
+                                        AppleBlueLink(title: "Open Wallet") {
+                                            AppDelegate.current?.showCloudAndFunds(returnTo: ScienceUI.bioReturnLink)
+                                        }
+                                        .font(.caption)
+                                    } else if ident.configurableInGui == true {
+                                        Button(ident.configured ? "Edit…" : "Set…") {
+                                            identitySecretInput = ""
+                                            editingIdentity = ident
+                                        }.buttonStyle(.cloakPush).controlSize(.small)
+                                        if ident.configured {
+                                            Button("Clear") { Task { await store.clearIdentity(kind: ident.kind) } }
+                                                .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    if idents.count > identsLimit {
-                        BioPagedFooter(total: idents.count, limit: $identsLimit, step: 25, noun: "keys")
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                    }
                     Divider()
-                    if ops.isEmpty {
-                        Text("No pending actions.")
+                    if ops.count > 6 {
+                        TextField("Filter activity journal…", text: $opsQuery)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 10)
+                    }
+                    let filteredOps = ops.filter {
+                        ScienceUI.filterMatches(opsQuery, in: [$0.summary, $0.exactEffect, $0.phase, $0.proposedBy ?? ""])
+                    }
+                    if filteredOps.isEmpty {
+                        Text(ops.isEmpty ? "No pending actions." : "No actions match '\(opsQuery)'.")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 14).padding(.vertical, 10)
                     } else {
-                        ForEach(Array(ops.prefix(opsLimit).enumerated()), id: \.element.id) { idx, op in
-                            if idx > 0 { Divider().padding(.leading, 14) }
-                            operationSettingsRow(op)
-                        }
-                        if ops.count > opsLimit {
-                            BioPagedFooter(total: ops.count, limit: $opsLimit, step: 20, noun: "actions")
-                                .padding(.horizontal, 14).padding(.vertical, 8)
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(filteredOps.enumerated()), id: \.element.id) { idx, op in
+                                if idx > 0 { Divider().padding(.leading, 14) }
+                                operationSettingsRow(op)
+                            }
                         }
                     }
                 }
@@ -554,25 +609,8 @@ struct BioWorkspaceView: View {
     }
 }
 
-struct BioPagedFooter: View {
-    let total: Int; @Binding var limit: Int; let step: Int; let noun: String
-    var body: some View {
-        if total > step {
-            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                Text(verbatim: "Showing \(min(limit, total).formatted()) of \(total.formatted()) \(noun)")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-            } trailing: {
-                TMFlowLayout(spacing: 8) {
-                    PagedListFooter(total: total, visible: $limit, step: step, style: .push)
-                    if limit > step { Button("Show fewer") { limit = step }.buttonStyle(.cloakPush).controlSize(.small) }
-                }
-            }
-        }
-    }
-}
-
 extension View {
-    func bioCard(pad: CGFloat = 14, radius: CGFloat = 12, fill: Double = 0.025, stroke: Double = 0.08) -> some View {
+    func bioCard(pad: CGFloat = 14, radius: CGFloat = 12, fill: Double = 0.025, stroke: Double = 0.11) -> some View {
         padding(pad).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.primary.opacity(fill), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(stroke), lineWidth: 0.75))

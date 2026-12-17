@@ -85,7 +85,12 @@ struct LocalWorkspaceView: View {
         case .swarm: ModelSwarmHubView(settings: chat.settings, chatDownloads: downloads.filter { !$0.rewords }, onOpenChat: showChat, onOpenBenchmarks: { selection.page = .benchmarks })
         case .overview: overview
         case .library: LibraryAnswersView(chat: chat) { openModelsFromCurrentPage() }
-        case .notebooks: NotebookLibraryView(settings: chat.settings, selection: selection)
+        case .notebooks:
+            NotebookLibraryView(
+                settings: chat.settings,
+                selection: selection,
+                isVisible: activePage == .notebooks
+            )
         case .inbox: PrivateInboxView(chat: chat, openInChat: { AppDelegate.current?.openLocalChatWithDraft($0) }, openAIProfile: { selection.page = .aiProfile }, openModels: { openModelsFromCurrentPage() })
         case .aiProfile: AIProfileView(chat: chat) { openModelsFromCurrentPage() }
         case .memoryProjects: MemoryProjectsView(settings: chat.settings)

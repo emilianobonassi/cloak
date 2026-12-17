@@ -815,4 +815,63 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(opsRes.readiness.envelopeVerified == false)
         #expect(opsRes.readiness.writableLabIds.contains("mol-local-draft-lab"))
     }
+
+    @Test("10x batch notebook edit commit/dismiss works atomically via FFI")
+    func batchNotebookEditCommitAndDismissViaFFI() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-bio-10x-batch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct CreateTpl: Encodable { let dataDir, templateId, title: String }
+        struct DocState: Decodable {
+            let documentId: String
+            let localDocumentRevision: Int
+            let proposedEdits: [EditItem]
+            struct EditItem: Decodable { let proposalId: String; let committed: Bool }
+        }
+        let doc: DocState = try CloakFFI.invoke(
+            "notebooks.create_from_template",
+            params: CreateTpl(dataDir: dir.path, templateId: "bioemu2-mlx", title: "Batch FFI Test")
+        )
+        struct PropEdit: Encodable { let dataDir, documentId, cellId, code, rationale, proposedBy: String }
+        struct PropOut: Decodable { let proposalId: String }
+        for idx in 1...2 {
+            let _: PropOut = try CloakFFI.invoke(
+                "notebooks.propose_edit",
+                params: PropEdit(
+                    dataDir: dir.path,
+                    documentId: doc.documentId,
+                    cellId: "cell-b-\(idx)",
+                    code: "val_\(idx) = \(idx)",
+                    rationale: "Batch \(idx)",
+                    proposedBy: "Claude Code"
+                )
+            )
+        }
+        struct DocReq: Encodable { let dataDir, documentId: String }
+        let committed: DocState = try CloakFFI.invoke(
+            "notebooks.commit_all_edits",
+            params: DocReq(dataDir: dir.path, documentId: doc.documentId)
+        )
+        #expect(committed.localDocumentRevision > doc.localDocumentRevision)
+        #expect(committed.proposedEdits.allSatisfy { $0.committed })
+
+        let _: PropOut = try CloakFFI.invoke(
+            "notebooks.propose_edit",
+            params: PropEdit(
+                dataDir: dir.path,
+                documentId: doc.documentId,
+                cellId: "cell-drop",
+                code: "drop_me = 1",
+                rationale: "Drop",
+                proposedBy: "Claude Code"
+            )
+        )
+        let dismissed: DocState = try CloakFFI.invoke(
+            "notebooks.dismiss_all_edits",
+            params: DocReq(dataDir: dir.path, documentId: doc.documentId)
+        )
+        #expect(dismissed.proposedEdits.allSatisfy { $0.committed })
+    }
 }

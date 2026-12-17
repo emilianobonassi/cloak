@@ -169,7 +169,13 @@ export const cloakIpc = {
   }),
   ...bindSig({
     onAppsChanged: "cloak://apps-changed", onActivityChanged: "cloak://activity-changed", onTorChanged: "cloak://tor-changed", onCoverLogChanged: "cloak://cover-log-changed",
-    onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal", onPearlStateUpdated: "cloak://pearl-state-updated",
+    onQuickBarHidden: "cloak://quickbar-hidden",
+    onCommandWheelReleased: "cloak://commandwheel-released",
+    onCommandWheelHidden: "cloak://commandwheel-hidden",
+    onPhoneCompanionUpdated: "cloak://phone-companion-updated",
+    onTaskmarketProposal: "taskmarket-proposal",
+    onPearlStateUpdated: "cloak://pearl-state-updated",
+    onScienceUpdated: "cloak://science-updated",
   }),
   probeConnectedApp: (appId?: string | null, toolId?: string | null): Promise<T.DoorConnectionCheck> => rpc("probe_connected_app", { appId: appId ?? null, toolId: toolId ?? null }),
   getMalibuPoolSnapshot: (): Promise<T.MalibuPoolSnapshotDto> => rpc("get_malibu_pool_snapshot"),
@@ -250,6 +256,8 @@ export const cloakIpc = {
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),
+  scienceAction: actionRpc("science_action"),
+  notebooksAction: actionRpc("notebooks_action"),
   visaAction: actionRpc("visa_action"),
   visaStop: (): Promise<void> => rpc("visa_stop"),
   openVisaUrl: (url: string, agentConnected: boolean): Promise<void> =>

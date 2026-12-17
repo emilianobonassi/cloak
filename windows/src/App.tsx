@@ -494,13 +494,15 @@ function MainShell() {
                 const workTab = tabReqs.localWork?.tab ?? (source === "taskmarket" ? "taskmarket" : undefined);
                 const returnTo: ReturnLink | undefined = workTab === "arkhai"
                   ? { sphere: "localWork", localWorkTab: "arkhai", label: "Arkhai SCM" }
-                  : workTab === "yukon"
-                    ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
-                    : workTab === "visa"
-                      ? { sphere: "localWork", localWorkTab: "visa", label: "Visa" }
-                      : workTab === "taskmarket" || source === "taskmarket"
-                        ? { sphere: "localWork", localWorkTab: "taskmarket", label: "Taskmarket" }
-                        : undefined;
+                  : workTab === "bio"
+                    ? { sphere: "localWork", localWorkTab: "bio", label: "Bio & Molecule" }
+                    : workTab === "yukon"
+                      ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
+                      : workTab === "visa"
+                        ? { sphere: "localWork", localWorkTab: "visa", label: "Visa" }
+                        : workTab === "taskmarket" || source === "taskmarket"
+                          ? { sphere: "localWork", localWorkTab: "taskmarket", label: "Taskmarket" }
+                          : undefined;
                 openCompose(text, "local", returnTo, source);
               }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>

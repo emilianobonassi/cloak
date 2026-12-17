@@ -2125,234 +2125,59 @@ fn dispatch_opengradient(op: &str, params: Value) -> FfiResult {
 
 #[inline(never)]
 fn dispatch_science(op: &str, params: Value) -> FfiResult {
-    let err = |e: cloak_core::ScienceError| FfiError::new(e.code(), e.to_string());
+    if op == "science.mcp_call" {
+        return dispatch_app_platform("app_platform.mcp_call", params);
+    }
     let jp = JsonParams(&params);
     let dir = jp.data_dir();
-    let _ = cloak_core::ScienceOpJournal::recover_once_per_boot(&dir);
-    let open_ctrl = || cloak_core::ScienceController::open(&dir).map_err(err);
-    let merge_private_terms = |c: &mut cloak_core::ScienceController| {
-        for t in jp.str_vec("privateTerms") {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() && !c.config.private_terms.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
-                c.config.private_terms.push(trimmed.into());
-            }
-        }
+    let req_sp = jp
+        .parse_opt("securityProfile")
+        .unwrap_or(SecurityProfile::LocalOnly);
+    let req_off = jp.bool("offlineSessionEnforced", false);
+    let (eff_sp, eff_off) = effective_science_policy(req_sp, req_off);
+    let policy = cloak_core::ScienceActionPolicy {
+        security_profile: eff_sp,
+        offline_session_enforced: eff_off,
+        require_tor: params.get("requireTor").and_then(Value::as_bool),
+        allow_anon_public_reads: params.get("allowAnonPublicReads").and_then(Value::as_bool),
+        tor_socks_port: jp.u64("torSocksPort").and_then(|v| u16::try_from(v).ok()),
+        tor_socks_unix_path: jp.opt("torSocksUnixPath").map(str::to_string),
+        private_terms: Vec::new(),
+        private_corpus: Vec::new(),
+        allow_param_gate: true,
+        allow_param_corpus: true,
+        human_confirmed_override: None,
     };
-    let apply_gate = |cfg: &mut cloak_core::ScienceRuntimeConfig| {
-        if let Some(sp) = jp.parse_opt("securityProfile") { cfg.security_profile = sp; }
-        if let Some(off) = params.get("offlineSessionEnforced").and_then(Value::as_bool) { cfg.offline_session_enforced = off; }
-        let (eff_sp, eff_off) = effective_science_policy(cfg.security_profile, cfg.offline_session_enforced);
-        cfg.security_profile = eff_sp;
-        cfg.offline_session_enforced = eff_off;
-        if let Some(pp) = jp.parse_opt("privacyProfile") { cfg.privacy_profile = pp; }
-        if let Some(req_tor) = params.get("requireTor").and_then(Value::as_bool) { cfg.require_tor = req_tor; }
-        if let Some(anon) = params.get("allowAnonPublicReads").and_then(Value::as_bool) { cfg.allow_anon_public_reads = anon; }
-        if let Some(port) = jp.u64("torSocksPort") { cfg.tor_socks_port = u16::try_from(port).ok(); }
-        if let Some(unix) = jp.opt("torSocksUnixPath") {
-            cfg.tor_socks_unix_path = (!unix.trim().is_empty()).then(|| unix.to_string());
-        }
-    };
-    let parse_op_id = || Uuid::parse_str(jp.req("opId")?).map_err(|e| FfiError::invalid(e.to_string()));
-    match op {
-        "science.snapshot" | "science.update_config" => {
-            let mut c = open_ctrl()?;
-            apply_gate(&mut c.config);
-            if op == "science.update_config" { c.save_config().map_err(err)?; }
-            val(c.snapshot().map_err(err)?)
-        }
-        "bio.preview_research" => {
-            let mut c = open_ctrl()?;
-            apply_gate(&mut c.config);
-            let r = cloak_core::BioResearchRequest {
-                question: jp.req("question")?.into(),
-                query_kind: jp.opt("queryKind").unwrap_or("papers").into(),
-                raw_capability_override: jp.opt("tool").or_else(|| jp.opt("capability")).map(str::to_string),
-            };
-            c.preview_literature_research(&r).map_err(err)
-        }
-        "bio.save_research_note" => val(open_ctrl()?.save_research_note(
-            jp.req("question")?, jp.opt("queryKind").unwrap_or("papers"),
-            jp.opt("synthesisMarkdown").unwrap_or(""), jp.str_vec("citations"), jp.opt("peerReviewStatus"),
-        ).map_err(err)?),
-        "bio.delete_research_note" => Ok(json!({ "deleted": open_ctrl()?.delete_research_note(jp.req("researchId")?).map_err(err)? })),
-        "bio.stage_openlabs_post" => {
-            let mut c = open_ctrl()?;
-            merge_private_terms(&mut c);
-            let corpus = jp.private_corpus();
-            val(c.stage_openlabs_post(jp.req("title")?, jp.req("body")?, jp.str_vec("citations"), &corpus).map_err(err)?)
-        }
-        "bio.propose_openlabs_post" => val(open_ctrl()?.propose_openlabs_post(jp.req("draftId")?, None).map_err(err)?),
-        "bio.toggle_launch_watchlist" => Ok(json!({ "launches": open_ctrl()?.toggle_launch_watchlist(jp.req("launchId")?).map_err(err)? })),
-        "molecule.create_local_lab" => val(open_ctrl()?.create_local_lab(jp.req("name")?, jp.opt("summary").unwrap_or("")).map_err(err)?),
-        "molecule.list_files" => {
-            let (c, lab_id) = (open_ctrl()?, jp.req("labId")?);
-            Ok(json!({
-                "files": c.list_files(lab_id).map_err(err)?,
-                "roles": c.list_roles(lab_id).map_err(err)?,
-                "provenance": c.get_provenance(lab_id, None).map_err(err)?,
-            }))
-        }
-        "molecule.get_provenance" => {
-            let p = open_ctrl()?.get_provenance(jp.req("labId")?, jp.opt("fileId")).map_err(err)?;
-            Ok(json!({ "provenance": p }))
-        }
-        "molecule.get_tokenization" => Ok(json!({ "inspections": open_ctrl()?.inspect_tokenization(jp.opt("targetId")).map_err(err)? })),
-        "molecule.stage_upload" => {
-            let mut c = open_ctrl()?;
-            merge_private_terms(&mut c);
-            let corpus = jp.private_corpus();
-            val(c.stage_upload(
-                jp.req("labId")?, jp.req("fileName")?, jp.opt("mimeType").unwrap_or("text/plain"),
-                jp.opt("sourcePath").map(PathBuf::from).as_deref(), jp.opt("inlineContent").map(str::as_bytes),
-                jp.bool("isRemote", false), &corpus,
-            ).map_err(err)?)
-        }
-        "molecule.propose_upload" => val(open_ctrl()?.propose_upload(
-            jp.req("labId")?, jp.req("stageId")?, jp.opt("visibility").unwrap_or("localConfidential"),
-        ).map_err(err)?),
-        "molecule.propose_role_change" => val(open_ctrl()?
-            .propose_role_change(jp.req("labId")?, jp.req("memberId")?, jp.req("role")?)
-            .map_err(err)?),
-        "science.configure_identity" => {
-            let kind = cloak_core::ScienceIdentityKind::parse(jp.req("kind")?).map_err(err)?;
-            val(open_ctrl()?.configure_identity(kind, jp.req("secret")?).map_err(err)?)
-        }
-        "science.clear_identity" => {
-            let kind = cloak_core::ScienceIdentityKind::parse(jp.req("kind")?).map_err(err)?;
-            val(open_ctrl()?.clear_identity(kind).map_err(err)?)
-        }
-        "science.mcp_tools" => Ok(json!({ "tools": cloak_core::science_mcp_tool_definitions() })),
-        "science.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
-        "science.approve_op" => val(open_ctrl()?.approve_and_apply_op(
-            parse_op_id()?, jp.req("expectedPayloadSha256")?, jp.bool("humanConfirmed", false), false,
-        ).map_err(err)?),
-        "science.cancel_op" => val(open_ctrl()?.cancel_op_with_ledger(parse_op_id()?).map_err(err)?),
-        "science.reconcile_op" => val(open_ctrl()?.reconcile_op_with_ledger(
-            parse_op_id()?, params.get("remoteCompleted").and_then(Value::as_bool), jp.opt("txHash").map(str::to_string), false,
-        ).map_err(err)?),
-        "science.verify_contract" => {
-            let chain_id = jp.u64("chainId").ok_or_else(|| FfiError::invalid("chainId is required"))?;
-            val(cloak_core::verify_manifest_contract(chain_id, jp.req("address")?, jp.bool("requireWrite", false)).map_err(err)?)
-        }
-        _ => Err(FfiError::new("unknown_op", format!("unsupported science op: {op}"))),
-    }
+    cloak_core::dispatch_science_action(&dir, op, &params, &policy)
+        .map_err(|e| FfiError::new(e.code(), e.to_string()))
 }
 
 #[inline(never)]
 fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
-    let err = |e: cloak_core::ScienceError| FfiError::new(e.code(), e.to_string());
+    if op == "notebooks.mcp_call" {
+        return dispatch_app_platform("app_platform.mcp_call", params);
+    }
     let jp = JsonParams(&params);
     let dir = jp.data_dir();
     let (profile, offline) = effective_science_policy(
         jp.security_profile("securityProfile"),
         jp.bool("offlineSessionEnforced", false),
     );
-    let _ = cloak_core::NotebookService::recover_once_per_boot(&dir);
-    let svc = || cloak_core::NotebookService::open_live(&dir).map_err(err);
-    let doc_id = || jp.req("documentId");
-    match op {
-        "notebooks.snapshot" => val(svc()?.snapshot()),
-        "notebooks.templates" => Ok(json!({ "templates": cloak_core::notebook_template_catalog() })),
-        "notebooks.create_from_template" => {
-            let kind = cloak_core::NotebookTemplateKind::parse(jp.req("templateId")?)
-                .ok_or_else(|| FfiError::invalid("unsupported notebook templateId"))?;
-            val(svc()?.create_from_template(kind, jp.opt("title")).map_err(err)?)
-        }
-        "notebooks.create" => val(svc()?.create(
-            jp.req("title")?, jp.parse_opt("origin").unwrap_or_default(), jp.str_vec("dependencies"), None,
-        ).map_err(err)?),
-        "notebooks.create_bio_analysis" => val(svc()?.create_bio_analysis(
-            jp.req("title")?, jp.opt("contextSummary").unwrap_or("Bio/Molecule synthesis."), jp.str_vec("citations"),
-        ).map_err(err)?),
-        "notebooks.create_bioemu2_analysis" => {
-            let mut s = svc()?;
-            let pdb_opt = jp.opt("pdbPath").map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
-            if let Some(ref pdb) = pdb_opt {
-                cloak_core::reject_any_symlink_in_path(pdb).map_err(err)?;
-                if cloak_core::taskmarket::is_safe_mcp_staging_path(&dir, pdb).is_none() {
-                    return Err(FfiError::new("unsafe_path", format!("sensitive path refused: {}", pdb.display())));
-                }
-            }
-            let doc = s.create_bioemu2_analysis(jp.opt("title")).map_err(err)?;
-            if let Some(ref pdb) = pdb_opt {
-                s.attach_file(&doc.document_id, pdb, jp.opt("pdbLabel").unwrap_or("BioEmu2 PDB"), true, false, false).map_err(err)?;
-                val(s.get(&doc.document_id).map_err(err)?.clone())
-            } else {
-                val(doc)
-            }
-        }
-        "notebooks.import_ipynb" => val(svc()?.import_ipynb(jp.req("title")?, jp.req("ipynbJson")?.as_bytes()).map_err(err)?),
-        "notebooks.import_py" => val(svc()?.import_python_script(jp.req("title")?, jp.req("pythonSource")?.as_bytes()).map_err(err)?),
-        "notebooks.safe_source_probe" => {
-            let cap = jp.u64("maxBytes").unwrap_or(16_384) as usize;
-            Ok(json!({ "text": svc()?.read_source_for_probe(doc_id()?, cap).map_err(err)? }))
-        }
-        "notebooks.hub_configure" => {
-            let ttl = jp.u64("tokenTtlSecs").and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(cloak_core::MAX_HUB_EXTERNAL_JWT_TTL_SECS);
-            val(svc()?.configure_hub(jp.req("hubUrl")?, jp.opt("defaultProject").unwrap_or("default"), ttl, jp.opt("token")).map_err(err)?)
-        }
-        "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
-        "notebooks.hub_preview_publish" => val(svc()?.preview_hub_publish(
-            doc_id()?, jp.opt("hubUrl"), jp.opt("remoteProject"),
-            &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline,
-        ).map_err(err)?),
-        "notebooks.hub_check_conflict" => {
-            let lock: Option<cloak_core::HubExclusiveEditorLock> = jp.parse_opt("exclusiveLock");
-            val(svc()?
-                .check_hub_sync_conflict(doc_id()?, jp.opt("liveRemoteEtag"), jp.bool("localDirty", true), lock.as_ref())
-                .map_err(err)?)
-        }
-        "notebooks.hub_propose_publish" => val(svc()?.propose_publish_with_expected_sha(
-            doc_id()?, jp.opt("hubUrl"), jp.opt("remoteProject"), jp.opt("proposedBy").unwrap_or("Cloak User"),
-            &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline, false, jp.opt("expectedPayloadSha256"),
-        ).map_err(err)?),
-        "notebooks.hub_approve_publish" => {
-            let lock: Option<cloak_core::HubExclusiveEditorLock> = jp.parse_opt("exclusiveLock");
-            val(svc()?.approve_publish_proposal(
-                doc_id()?, jp.req("proposalId")?, jp.req("expectedPayloadSha256")?, jp.opt("liveRemoteEtag"),
-                lock.as_ref(), &jp.str_vec("privateTerms"), &jp.private_corpus(), profile, offline,
-            ).map_err(err)?)
-        }
-        "notebooks.hub_dismiss_publish" => val(svc()?.dismiss_publish_proposal(doc_id()?, jp.req("proposalId")?).map_err(err)?),
-        "notebooks.set_trust_and_runtime" => val(svc()?.set_trust_and_runtime(
-            doc_id()?, jp.parse_opt("trustState").unwrap_or_default(),
-            jp.parse_opt("runtimeKind").unwrap_or_default(), jp.parse_opt("networkPolicy").unwrap_or_default(),
-            profile, offline,
-        ).map_err(err)?),
-        "notebooks.set_agent_permission" => {
-            let perm = jp.parse_opt("permission").ok_or_else(|| FfiError::invalid("permission is required"))?;
-            val(svc()?.set_agent_permission(doc_id()?, perm).map_err(err)?)
-        }
-        "notebooks.prepare_launch" => {
-            let port = jp.u64("port").unwrap_or(27180) as u16;
-            val(svc()?.prepare_launch_spec(doc_id()?, profile, offline, port, jp.bool("readOnlyApp", false)).map_err(err)?)
-        }
-        "notebooks.record_session_start" => val(svc()?.record_local_session_started(doc_id()?, profile, offline).map_err(err)?),
-        "notebooks.add_dependency" => val(svc()?.add_dependency(doc_id()?, jp.req("packageSpec")?, false).map_err(err)?),
-        "notebooks.propose_edit" => val(svc()?.propose_cell_edit(
-            doc_id()?, jp.req("cellId")?, jp.req("code")?,
-            jp.opt("rationale").unwrap_or("Proposed cell update"), jp.opt("proposedBy").unwrap_or("claude-code"), false,
-        ).map_err(err)?),
-        "notebooks.commit_edit" => val(svc()?.commit_cell_edits(doc_id()?, jp.req("proposalId")?, false).map_err(err)?),
-        "notebooks.dismiss_edit" => val(svc()?.dismiss_cell_edit(doc_id()?, jp.req("proposalId")?).map_err(err)?),
-        "notebooks.attach_file" => val(svc()?.attach_file(
-            doc_id()?, Path::new(jp.req("sourcePath")?), jp.opt("label").unwrap_or(""), jp.bool("readOnly", true), false, false,
-        ).map_err(err)?),
-        "notebooks.interrupt" => val(svc()?.interrupt(doc_id()?).map_err(err)?),
-        "notebooks.export" => {
-            let fmt = cloak_core::MarimoExportFormat::parse(jp.req("format")?).map_err(err)?;
-            val(svc()?.export(doc_id()?, fmt).map_err(err)?)
-        }
-        "notebooks.check_wasm" => {
-            let s = svc()?;
-            let doc = s.get(doc_id()?).map_err(err)?;
-            val(cloak_core::check_wasm_compatibility(&doc.dependencies, &std::fs::read_to_string(&doc.source_path).unwrap_or_default()))
-        }
-        "notebooks.mcp_tools" => Ok(json!({ "tools": cloak_core::notebook_mcp_tool_definitions() })),
-        "notebooks.mcp_call" => dispatch_app_platform("app_platform.mcp_call", params),
-        _ => Err(FfiError::new("unknown_op", format!("unsupported notebooks op: {op}"))),
-    }
+    let policy = cloak_core::ScienceActionPolicy {
+        security_profile: profile,
+        offline_session_enforced: offline,
+        require_tor: None,
+        allow_anon_public_reads: None,
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: Vec::new(),
+        private_corpus: Vec::new(),
+        allow_param_gate: true,
+        allow_param_corpus: true,
+        human_confirmed_override: None,
+    };
+    cloak_core::dispatch_notebooks_action(&dir, op, &params, &policy)
+        .map_err(|e| FfiError::new(e.code(), e.to_string()))
 }
 
 #[inline(never)]

@@ -100,6 +100,7 @@ impl Parity070State {
         if let Ok(mut g) = self.hud_callback.lock() { *g = Some(cb); }
     }
     fn emit_apps_changed(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit(crate::EVENT_APPS_CHANGED, ()); } }
+    fn emit_science_updated(&self) { if let Some(app) = self.app_handle.get() { let _ = app.emit("cloak://science-updated", ()); } }
     pub fn record_cloud_activity(&self, event: CloudActivityEvent) { if let Ok(mut s) = self.cloud_activity.lock() { s.record(event); } }
     pub fn compute_tray_glance(&self, deposit_expires: Option<u64>) -> Option<CloudCreditGlance> {
         compute_tray_credit_glance(deposit_expires, None, Utc::now().timestamp().max(0) as u64)
@@ -312,6 +313,7 @@ impl ContextBackend for TauriContextBackend {
     fn on_taskmarket_proposal(&self, operation: &serde_json::Value) {
         if let Some(ref hook) = self.on_tm_proposal { hook(operation); }
     }
+    fn on_science_mutation(&self, _tool: &str) { self.parity.emit_science_updated(); }
     fn private_terms(&self) -> Vec<String> {
         cloak_core::PrivacyShieldPolicy::parse_private_terms(&self.door_state.config().effective_private_words(None))
     }

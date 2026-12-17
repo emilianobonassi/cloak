@@ -65,7 +65,7 @@ mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; 
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
-mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
+mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
@@ -3681,7 +3681,7 @@ fn build_hf_inspect_config(rt: &CloakRuntime, bearer_token: Option<String>, with
 fn map_studio_err(e: cloak_core::StudioError) -> AppError {
     match e { cloak_core::StudioError::PolicyBlocked(m) => AppError::SecurityProfileBlocked(m), other => AppError::Runtime(other.to_string()) }
 }
-fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(String, String)> {
+pub(crate) fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(String, String)> {
     let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
         .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) }).collect();
     if cfg.local_use_memory {
@@ -5892,6 +5892,7 @@ pub fn run() {
             yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
             agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            science::science_action, science::notebooks_action,
             visa::visa_action, visa::visa_stop, visa::open_visa_url,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
