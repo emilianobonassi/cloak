@@ -1714,8 +1714,9 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                         .primary()
                         .label("Try a sample (Juniper Pottery)")
                         .on_click(move |_, window, cx| {
-                            if svc_sample.workspace_try_juniper_sample().is_ok() {
+                            if let Ok(snap) = svc_sample.workspace_try_juniper_sample() {
                                 sw_sample.update(cx, |e, cx| {
+                                    e.bind(&snap.active_thread_id, window, cx);
                                     e.set_draft(
                                         "Update the workshop page from my event notes. Keep my writing style."
                                             .into(),

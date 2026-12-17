@@ -93,7 +93,7 @@ pub struct OpenRouterPendingPkce {
 impl fmt::Debug for OpenRouterPendingPkce {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenRouterPendingPkce")
-            .field("auth_url", &self.auth_url)
+            .field("auth_url", &"<redacted>")
             .field("state", &"<redacted>")
             .field("expires_at_unix", &self.expires_at_unix)
             .field("verifier", &"<redacted>")

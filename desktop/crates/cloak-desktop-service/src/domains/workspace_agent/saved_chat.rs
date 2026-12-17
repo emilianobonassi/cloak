@@ -3514,4 +3514,162 @@ mod saved_chat_rev1_1_tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn st1_attachments_isolate_blobs_waiting_items_cloud_and_juniper_opens_fresh_thread() {
+        let (_dir, svc, tid_a) = open_test_service();
+        let tid_b = svc
+            .workspace_start_new_chat_for_route("local", "", None)
+            .active_thread_id;
+
+        // 1. Equal-size notes.md across two threads stay isolated with distinct blob refs & text.
+        svc.workspace_attach_bytes_to_thread(&tid_a, "notes.md", b"alpha1")
+            .expect("attach a");
+        svc.workspace_attach_bytes_to_thread(&tid_b, "notes.md", b"bravo2")
+            .expect("attach b");
+        let (ref_a, txt_a, ref_b, txt_b) = {
+            let g = svc.lock_inner();
+            let a = &g.workspace_agent.thread_by_id(&tid_a).unwrap().attachments[0];
+            let b = &g.workspace_agent.thread_by_id(&tid_b).unwrap().attachments[0];
+            (
+                a.blob_ref.clone(),
+                a.text_content.clone(),
+                b.blob_ref.clone(),
+                b.text_content.clone(),
+            )
+        };
+        assert_ne!(ref_a, ref_b);
+        assert_eq!(txt_a.as_deref(), Some("alpha1"));
+        assert_eq!(txt_b.as_deref(), Some("bravo2"));
+        {
+            let mut g = svc.lock_inner();
+            g.workspace_agent
+                .thread_mut_by_id(&tid_a)
+                .unwrap()
+                .attachments
+                .clear();
+        }
+
+        // 2. Identical queued prompts (A, B) + draft C stay independent across fast-NotSent of B.
+        svc.workspace_attach_bytes_to_thread(&tid_a, "a.txt", b"att-A")
+            .unwrap();
+        let r0 = svc.chat_get_thread(&tid_a).unwrap().draft_rev;
+        let v1 = svc.chat_edit_draft(&tid_a, r0, "same prompt").unwrap();
+        let q1 = svc.chat_queue_draft(&tid_a, v1.draft_rev).unwrap();
+        let wi_a = q1.waiting_items[0].id.clone();
+
+        svc.workspace_attach_bytes_to_thread(&tid_a, "b.txt", b"att-B")
+            .unwrap();
+        let v2 = svc
+            .chat_edit_draft(&tid_a, q1.draft_rev, "same prompt")
+            .unwrap();
+        let q2 = svc.chat_queue_draft(&tid_a, v2.draft_rev).unwrap();
+        let wi_b = q2.waiting_items[1].id.clone();
+        let wi_b_rev = q2.waiting_items[1].rev;
+
+        svc.workspace_attach_bytes_to_thread(&tid_a, "c.txt", b"att-C")
+            .unwrap();
+        let v3 = svc
+            .chat_edit_draft(&tid_a, q2.draft_rev, "draft-C")
+            .unwrap();
+        assert_eq!(v3.draft, "draft-C");
+
+        let res_b = svc
+            .chat_send_waiting_item_impl(&tid_a, &wi_b, wi_b_rev, "req-st1-b", |t, p, _| {
+                let res = simulate_local_dispatch(&svc, t, p)?;
+                if let TurnSubmissionOutcome::Dispatched { run_gen, .. } = &res {
+                    let mut g = svc.lock_inner();
+                    let th = g.workspace_agent.thread_mut_by_id(t).unwrap();
+                    th.run_state = AgentRunState::NeedsReview {
+                        reason: "offline".into(),
+                    };
+                    on_run_terminal_locked(&mut g, t, *run_gen, None, RunTerminalKind::NotSent);
+                }
+                Ok(res)
+            })
+            .expect("send wi_b");
+        assert!(res_b.thread.waiting_items.iter().any(|w| w.id == wi_a));
+        assert!(res_b.thread.waiting_items.iter().any(|w| w.id == wi_b));
+        assert_eq!(res_b.thread.draft, "draft-C");
+        {
+            let g = svc.lock_inner();
+            let meta = g.workspace_agent.saved_chat_meta.get(&tid_a).unwrap();
+            assert_eq!(meta.waiting_item_attachments[&wi_a][0].name, "a.txt");
+            assert_eq!(meta.waiting_item_attachments[&wi_b][0].name, "b.txt");
+            assert_eq!(
+                g.workspace_agent.thread_by_id(&tid_a).unwrap().attachments[0].filename,
+                "c.txt"
+            );
+        }
+
+        // 3. Cloud-locked thread rejects attachments (never sends local bytes to cloud).
+        let tid_cloud = svc
+            .workspace_start_new_chat_for_route("openrouter", "", None)
+            .active_thread_id;
+        svc.workspace_attach_bytes_to_thread(&tid_cloud, "secret-note.txt", b"stay-local")
+            .unwrap();
+        let rc = svc.chat_get_thread(&tid_cloud).unwrap().draft_rev;
+        let vc = svc.chat_edit_draft(&tid_cloud, rc, "hello cloud").unwrap();
+        assert!(matches!(
+            svc.chat_start_turn(&tid_cloud, vc.draft_rev, "req-st1-cloud", "hello cloud"),
+            Err(StartTurnError::Rejected(_))
+        ));
+
+        // 4. Juniper sample opens a fresh local-only Agent thread without overwriting active chat.
+        let _ = svc.workspace_select_thread(&tid_a);
+        let before_title = svc.workspace_thread_by_id(&tid_a).unwrap().title.clone();
+        let snap = svc.workspace_try_juniper_sample().expect("juniper sample");
+        assert_ne!(snap.active_thread_id, tid_a);
+        let orig = svc.workspace_thread_by_id(&tid_a).unwrap();
+        assert_eq!(orig.title, before_title);
+        assert_eq!(orig.project_grant_id, None);
+        assert_eq!(svc.chat_get_thread(&tid_a).unwrap().draft, "draft-C");
+        let jun_id = snap.active_thread_id;
+        let jun = svc.workspace_thread_by_id(&jun_id).unwrap();
+        assert_eq!(jun.mode, ChatMode::Agent);
+        assert!(jun.project_grant_id.is_some());
+
+        // 5. Agent mode declines direct & queued chat attachments honestly, preserving them.
+        svc.workspace_attach_bytes_to_thread(&jun_id, "outside.txt", b"Workshop at 4:45 pm")
+            .unwrap();
+        let rj = svc.chat_get_thread(&jun_id).unwrap().draft_rev;
+        let vj = svc
+            .chat_edit_draft(&jun_id, rj, "Check workshop time")
+            .unwrap();
+        assert!(matches!(
+            svc.chat_start_turn(
+                &jun_id,
+                vj.draft_rev,
+                "req-st1-agent-dir",
+                "Check workshop time"
+            ),
+            Err(StartTurnError::Rejected(_))
+        ));
+        assert_eq!(
+            svc.chat_get_thread(&jun_id).unwrap().draft,
+            "Check workshop time"
+        );
+        assert_eq!(
+            svc.workspace_thread_by_id(&jun_id)
+                .unwrap()
+                .attachments
+                .len(),
+            1
+        );
+        let qj = svc
+            .chat_queue_draft(&jun_id, svc.chat_get_thread(&jun_id).unwrap().draft_rev)
+            .unwrap();
+        let wi_j = qj.waiting_items[0].clone();
+        assert!(matches!(
+            svc.chat_send_waiting_item(&jun_id, &wi_j.id, wi_j.rev, "req-st1-agent-q"),
+            Err(StartTurnError::Rejected(_))
+        ));
+        assert!(
+            svc.chat_get_thread(&jun_id)
+                .unwrap()
+                .waiting_items
+                .iter()
+                .any(|w| w.id == wi_j.id)
+        );
+    }
 }

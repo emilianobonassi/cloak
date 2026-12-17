@@ -3969,15 +3969,22 @@ impl DesktopService {
         Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
     }
 
-    /// Creates a real disposable Juniper Pottery sample folder on disk and binds it to the active thread.
+    /// Creates a real disposable Juniper Pottery sample folder on disk and binds it to a fresh
+    /// local-only Agent thread so the user's currently active chat is never overwritten.
     pub fn workspace_try_juniper_sample(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
         let short_tag = Uuid::new_v4().simple().to_string()[..8].to_owned();
-        let sample_dir = self
-            .lock_inner()
-            .workspace_agent
-            .workspace_root
-            .join("samples")
-            .join(format!("juniper-pottery-{short_tag}"));
+        let sample_dir = {
+            let g = self.lock_inner();
+            if g.meta.locked {
+                return Err(ServiceError::Runtime(
+                    "Unlock Cloak before opening the Juniper sample.".into(),
+                ));
+            }
+            g.workspace_agent
+                .workspace_root
+                .join("samples")
+                .join(format!("juniper-pottery-{short_tag}"))
+        };
         fs::create_dir_all(&sample_dir)
             .map_err(|e| ServiceError::Runtime(format!("Failed to create sample dir: {e}")))?;
 
@@ -4008,6 +4015,28 @@ impl DesktopService {
 
         let opened = ProjectRoot::open(sample_dir).map_err(ServiceError::Runtime)?;
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return Err(ServiceError::Runtime(
+                "Unlock Cloak before opening the Juniper sample.".into(),
+            ));
+        }
+        let saved = g.workspace_agent.default_saved();
+        let choice = g.workspace_agent.resolve_default_local_model_choice();
+        let mut t = new_empty_thread(
+            "Juniper Pottery · Workshop Update",
+            ChatMode::Agent,
+            saved,
+            None,
+            choice.clone(),
+        );
+        t.locked_route = Some(RouteLock {
+            route_id: "local".into(),
+            model_id: choice.model_id,
+            model_name: choice.display_name,
+            privacy_label: "Local only · Sample".into(),
+            is_cloud: false,
+        });
+        let id = g.workspace_agent.insert_and_activate_thread(t, 0);
         let grant = new_project_grant(
             format!("grant-juniper-{short_tag}"),
             "Juniper Pottery".into(),
@@ -4022,7 +4051,8 @@ impl DesktopService {
             Some("Juniper Pottery · Workshop Update"),
             "Granted scoped access to disposable sample folder 'Juniper Pottery'.".into(),
         );
-        Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
+        g.workspace_agent.sync_worker_contract_for_active();
+        Ok(finish_ws_update(&mut g, Some(id)))
     }
 
     /// Revokes an active project folder grant immediately, blocking future reads/writes and
@@ -4599,6 +4629,24 @@ impl DesktopService {
                 thread_id,
                 policy_epoch,
                 "Remove unsupported attachments before sending. Your draft was preserved.".into(),
+                None,
+                restore_unsent,
+            ));
+        }
+
+        // Gate 1c: Agent mode reads the granted folder directly and does not forward chat
+        // attachments yet; decline before draining `t.attachments` or queuing so nothing is lost.
+        if mode == ChatMode::Agent && !turn_attachments.is_empty() {
+            return Ok(reject_turn_locked(
+                &mut g,
+                thread_id,
+                policy_epoch,
+                concat!(
+                    "Agent mode reads files inside the granted project folder and cannot send ",
+                    "chat attachments yet. Move the file into the folder or remove it — your ",
+                    "draft was preserved."
+                )
+                .into(),
                 None,
                 restore_unsent,
             ));

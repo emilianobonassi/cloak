@@ -459,7 +459,7 @@ impl WorkspaceWindow {
                     None,
                 ),
                 "local-inbox-virtual",
-                (if narrow_320 { 160.0 } else { 92.0 }, 360.0),
+                (if narrow_320 { 172.0 } else { 92.0 }, 360.0),
                 &inbox_scroll,
                 cx,
                 move |_this, item, _ix, _win, cx| {
@@ -526,13 +526,29 @@ impl WorkspaceWindow {
                 ui.snapshots_scroll.clone(),
             )
         };
+        let blocked = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
         let actions = btn_pair(
-            act_btn(
+            btn(
                 "local-projects-try-sample",
                 "Try sample (Juniper Pottery)",
                 Btn::Primary,
+                blocked,
                 cx.listener(|this, _, _, cx| {
-                    let _ = this.service.workspace_try_juniper_sample();
+                    if this.is_any_break_ui_active(cx)
+                        || this.local_unlocked_generation(cx).is_none()
+                    {
+                        return;
+                    }
+                    match this.service.workspace_try_juniper_sample() {
+                        Ok(_) => this.set_local_status_notice(
+                            "Opened Juniper Pottery sample in a new local chat.".into(),
+                            cx,
+                        ),
+                        Err(e) => this.set_local_status_notice(
+                            format!("Could not open Juniper sample: {e}"),
+                            cx,
+                        ),
+                    }
                     cx.notify();
                 }),
             ),
@@ -540,7 +556,7 @@ impl WorkspaceWindow {
                 "local-snapshot-capture",
                 "Capture Snapshot",
                 Btn::Ghost,
-                self.session.read(cx).locked || self.is_any_break_ui_active(cx),
+                blocked,
                 cx.listener(|this, _, _, cx| this.capture_knowledge_snapshot(cx)),
             ),
         )
@@ -591,11 +607,17 @@ impl WorkspaceWindow {
                             .into(),
                         ),
                         div().when(!grant.revoked, |row| {
-                            row.child(act_btn(
+                            row.child(btn(
                                 format!("revoke-grant-{grant_id}"),
                                 "Revoke access",
                                 Btn::Danger,
+                                blocked,
                                 cx.listener(move |this, _, _, cx| {
+                                    if this.is_any_break_ui_active(cx)
+                                        || this.local_unlocked_generation(cx).is_none()
+                                    {
+                                        return;
+                                    }
                                     let _ = this.service.workspace_revoke_grant(&grant_id);
                                     cx.notify();
                                 }),
@@ -1825,80 +1847,116 @@ fn render_inbox_row(
     } else {
         PrivateInboxStatus::Inbox
     };
-    vrow_line(
-        format!("inbox-row-{item_id}"),
-        format!(
-            "{} · {}",
-            end_truncate(&item.title, if narrow_320 { 26 } else { 44 }),
-            status
-        ),
-        format!(
-            "{} · {} · {}",
-            end_truncate(&item.preview, if narrow_320 { 42 } else { 84 }),
-            item.source_label,
-            item.created_at
-        ),
-        row_wrap()
-            .gap_1()
-            .child(act_btn(
-                format!("inbox-open-{item_id}"),
-                pick(is_open, "Hide", "Open"),
-                Btn::Ghost,
-                cx.listener(move |this, _, _, cx| {
-                    let target = id_open.clone();
-                    this.update_local_ui(cx, |s| {
-                        s.inbox_selected_id = (s.inbox_selected_id.as_deref()
-                            != Some(target.as_str()))
-                        .then_some(target);
-                    });
-                }),
-            ))
-            .child(act_btn(
-                format!("inbox-copy-{item_id}"),
-                "Copy",
-                Btn::Ghost,
-                cx.listener(move |this, _, _, cx| {
-                    this.copy_with_local_notice(
-                        body_copy.clone(),
-                        "Copied Private Inbox item to clipboard.".into(),
-                        cx,
-                    );
-                }),
-            ))
-            .child(mk_mut(
-                "inbox-handle",
-                pick(status == "Inbox", "Mark Handled", "Reopen"),
-                Btn::Ghost,
-                !can_edit,
-                InboxMutation::SetStatus(next_st),
-                cx,
-            ))
-            .when(status != "Archived", |row| {
-                row.child(mk_mut(
-                    "inbox-archive",
-                    "Archive",
-                    Btn::Ghost,
-                    !can_edit,
-                    InboxMutation::SetStatus(PrivateInboxStatus::Archived),
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let full_title = format!("{} · {}", collapse(&item.title), status);
+    let full_sub = format!(
+        "{} · {} · {}",
+        collapse(&item.preview),
+        collapse(&item.source_label),
+        collapse(&item.created_at)
+    );
+    let row_id = format!("inbox-row-{item_id}");
+    let actions = row_wrap()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(act_btn(
+            format!("inbox-open-{item_id}"),
+            pick(is_open, "Hide", "Open"),
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                let target = id_open.clone();
+                this.update_local_ui(cx, |s| {
+                    s.inbox_selected_id =
+                        (s.inbox_selected_id.as_deref() != Some(target.as_str())).then_some(target);
+                });
+            }),
+        ))
+        .child(act_btn(
+            format!("inbox-copy-{item_id}"),
+            "Copy",
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                this.copy_with_local_notice(
+                    body_copy.clone(),
+                    "Copied Private Inbox item to clipboard.".into(),
                     cx,
-                ))
-            })
-            .child(mk_mut(
-                "inbox-promote",
-                pick(promoted, "Promoted", "Promote"),
-                Btn::Primary,
-                !can_edit || promoted,
-                InboxMutation::Promote(slug),
+                );
+            }),
+        ))
+        .child(mk_mut(
+            "inbox-handle",
+            pick(status == "Inbox", "Mark Handled", "Reopen"),
+            Btn::Ghost,
+            !can_edit,
+            InboxMutation::SetStatus(next_st),
+            cx,
+        ))
+        .when(status != "Archived", |row| {
+            row.child(mk_mut(
+                "inbox-archive",
+                "Archive",
+                Btn::Ghost,
+                !can_edit,
+                InboxMutation::SetStatus(PrivateInboxStatus::Archived),
                 cx,
             ))
-            .child(mk_mut(
-                "inbox-delete",
-                "Delete",
-                Btn::Danger,
-                !can_edit,
-                InboxMutation::Delete,
-                cx,
-            )),
+        })
+        .child(mk_mut(
+            "inbox-promote",
+            pick(promoted, "Promoted", "Promote"),
+            Btn::Primary,
+            !can_edit || promoted,
+            InboxMutation::Promote(slug),
+            cx,
+        ))
+        .child(mk_mut(
+            "inbox-delete",
+            "Delete",
+            Btn::Danger,
+            !can_edit,
+            InboxMutation::Delete,
+            cx,
+        ));
+    if narrow_320 {
+        return div()
+            .id(row_id)
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(end_truncate(&full_title, 48)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .line_height(px(16.))
+                    .max_h(px(32.))
+                    .overflow_hidden()
+                    .child(end_truncate(&full_sub, 84)),
+            )
+            .child(actions);
+    }
+    vrow_line(
+        row_id,
+        end_truncate(&full_title, 64),
+        end_truncate(&full_sub, 110),
+        actions,
         cx,
     )
 }
