@@ -521,17 +521,12 @@ pub(crate) fn load_valid_persisted_imported_entries_readonly(
     data_dir: &Path,
     assigned: &mut BTreeMap<String, PathBuf>,
 ) -> Vec<AdoptedLocalModelEntry> {
-    let saved = load_persisted_imported_models_readonly(data_dir);
     let mut entries = Vec::new();
-    for item in saved {
-        let raw_path = PathBuf::from(&item.path);
-        let Ok(raw_meta) = fs::symlink_metadata(&raw_path) else {
-            continue;
-        };
-        if raw_meta.file_type().is_symlink() {
+    for item in load_persisted_imported_models_readonly(data_dir) {
+        if !fs::symlink_metadata(&item.path).is_ok_and(|m| !m.file_type().is_symlink()) {
             continue;
         }
-        let Ok(canon) = fs::canonicalize(&raw_path) else {
+        let Ok(canon) = fs::canonicalize(&item.path) else {
             continue;
         };
         if assigned.values().any(|p| p == &canon) {
@@ -541,16 +536,14 @@ pub(crate) fn load_valid_persisted_imported_entries_readonly(
         if !insp.installed {
             continue;
         }
-        let model_id = if !item.model_id.trim().is_empty() && !assigned.contains_key(&item.model_id)
-        {
-            item.model_id.clone()
-        } else {
+        let model_id = if item.model_id.trim().is_empty() || assigned.contains_key(&item.model_id) {
             compute_imported_model_key(assigned, &canon)
+        } else {
+            item.model_id
         };
         assigned.insert(model_id.clone(), canon.clone());
-        let (_, fallback_name) = imported_model_labels(&model_id, &canon);
         let display_name = if item.display_name.trim().is_empty() {
-            fallback_name
+            imported_model_labels(&model_id, &canon).1
         } else {
             item.display_name
         };
@@ -558,15 +551,15 @@ pub(crate) fn load_valid_persisted_imported_entries_readonly(
             model_id,
             display_name,
             file_path: canon,
-            size_bytes: if item.total_bytes > 0 {
-                item.total_bytes
-            } else {
-                insp.total_bytes
-            },
+            size_bytes: import_size(item.total_bytes, insp.total_bytes),
             sha256: item.sha256,
         });
     }
     entries
+}
+
+fn import_size(known: u64, inspected: u64) -> u64 {
+    if known > 0 { known } else { inspected }
 }
 
 fn read_pinned_artifacts_readonly(data_dir: &Path) -> PinnedArtifactStoreData {
@@ -578,6 +571,18 @@ fn read_pinned_artifacts_readonly(data_dir: &Path) -> PinnedArtifactStoreData {
         return PinnedArtifactStoreData::default();
     }
     PinnedArtifactStore::open(data_dir).data
+}
+
+fn pin_artifact(
+    store: &mut PinnedArtifactStore,
+    art: ModelArtifact,
+    source: &str,
+) -> Result<bool, String> {
+    let backend = format!("{:?}", cloak_core::models::detect_gpu_backend()).to_ascii_lowercase();
+    let profile = ExecutionProfile::default_for_artifact(&art, source, backend);
+    store
+        .pin_side_by_side(art, profile)
+        .map_err(|e| e.to_string())
 }
 
 fn host_memory_bytes() -> u64 {
@@ -1638,43 +1643,18 @@ pub fn draft_recipe_locally_from_brief(brief: &str) -> Result<DocumentRecipe, St
         }
     }
     if phrases.is_empty() {
-        let stop: BTreeSet<&str> = [
-            "find",
-            "across",
-            "sample",
-            "fictional",
-            "clauses",
-            "clause",
-            "document",
-            "documents",
-            "terms",
-            "about",
-            "with",
-            "that",
-            "this",
-            "from",
-            "into",
-            "their",
-            "your",
-            "check",
-            "review",
-            "search",
-            "agreement",
-            "agreements",
-            "contract",
-            "contracts",
-            "policies",
-            "policy",
-            "leases",
-            "lease",
-        ]
-        .into_iter()
-        .collect();
+        const STOP_WORDS: &str = "find check review search sample fictional across about with that this from into their your \
+            clauses clause document documents terms agreement agreements contract contracts policies policy leases lease";
         for seg in trimmed.split([',', ';', '\n']) {
             let candidate = seg
                 .split_whitespace()
                 .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
-                .filter(|w| w.len() >= 3 && !stop.contains(w.to_ascii_lowercase().as_str()))
+                .filter(|w| {
+                    w.len() >= 3
+                        && !STOP_WORDS
+                            .split_ascii_whitespace()
+                            .any(|word| w.eq_ignore_ascii_case(word))
+                })
                 .take(3)
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -1871,10 +1851,9 @@ impl DesktopService {
             if let Some(cache) = &cache {
                 let report = cache.shred_all_detailed();
                 if report.failed > 0 && error.is_none() {
+                    let failed = report.failed;
                     error = report.first_error.or_else(|| {
-                        cached.then(|| {
-                            format!("{} KV cache file(s) could not be removed.", report.failed)
-                        })
+                        cached.then(|| format!("{failed} KV cache file(s) could not be removed."))
                     });
                 }
             }
@@ -1914,9 +1893,10 @@ impl DesktopService {
         let data_dir = self.data_dir();
         let kv_dir = EncryptedKvCache::default_dir(&data_dir);
 
-        let mut kv_dir_err: Option<String> = None;
-        let handle = if let Err(err) = reject_symlink_path(&kv_dir) {
-            kv_dir_err = Some(format!("kv-cache directory: {err}"));
+        let dir_error = reject_symlink_path(&kv_dir)
+            .err()
+            .map(|err| format!("kv-cache directory: {err}"));
+        let handle = if dir_error.is_some() {
             None
         } else {
             let mut st = lock_slot(&slot.kv);
@@ -1931,17 +1911,16 @@ impl DesktopService {
             st.cache.clone()
         };
 
-        let mut report = if let Some(h) = handle.as_ref() {
-            h.shred_all_detailed()
-        } else {
-            ShredReport {
+        let mut report = handle.as_ref().map_or_else(
+            || ShredReport {
                 removed: 0,
-                failed: usize::from(kv_dir_err.is_some()),
+                failed: usize::from(dir_error.is_some()),
                 remaining_entries: 0,
                 remaining_bytes: 0,
-                first_error: kv_dir_err,
-            }
-        };
+                first_error: dir_error,
+            },
+            |cache| cache.shred_all_detailed(),
+        );
 
         let mut record_failure = |err: String| {
             report.failed = report.failed.saturating_add(1);
@@ -1951,19 +1930,17 @@ impl DesktopService {
             record_failure(err);
         }
         let mode_path = data_dir.join(KV_MODE_FILE);
-        match fs::symlink_metadata(&mode_path) {
+        let mode_result = match fs::symlink_metadata(&mode_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                record_failure("kv-cache-mode.txt: refusing symlinked preference file.".into());
+                Err(std::io::Error::other("refusing symlinked preference file."))
             }
-            Ok(_) => {
-                if let Err(err) = reject_symlink_path(&mode_path)
-                    .and_then(|()| write_owner_only_atomically(&mode_path, b"ephemeral"))
-                {
-                    record_failure(format!("kv-cache-mode.txt: {err}"));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => record_failure(format!("kv-cache-mode.txt: {err}")),
+            Ok(_) => reject_symlink_path(&mode_path)
+                .and_then(|()| write_owner_only_atomically(&mode_path, b"ephemeral")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = mode_result {
+            record_failure(format!("kv-cache-mode.txt: {err}"));
         }
 
         let actual_requested_sealed = read_requested_kv_sealed_readonly(&data_dir);
@@ -2097,33 +2074,26 @@ impl DesktopService {
                 Ok(())
             };
         let pinned_gen = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let g = lock_slot(&self.inner);
             let generation = expected_service_gen.unwrap_or(g.meta.service_generation);
             ensure_unlocked_gen(&g.meta, generation)?;
             generation
         };
+        let display = raw_path.display();
         let raw_meta = fs::symlink_metadata(raw_path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("path '{}' does not exist on disk.", raw_path.display())
+                format!("path '{display}' does not exist on disk.")
             } else {
-                format!(
-                    "Local model path '{}' is unavailable: {e}",
-                    raw_path.display()
-                )
+                format!("Local model path '{display}' is unavailable: {e}")
             }
         })?;
         if raw_meta.file_type().is_symlink() || reject_symlink_path(raw_path).is_err() {
             return Err(format!(
-                "Refusing symlinked model path '{}'. Select the real file or directory.",
-                raw_path.display()
+                "Refusing symlinked model path '{display}'. Select the real file or directory."
             ));
         }
-        let canon = fs::canonicalize(raw_path).map_err(|e| {
-            format!(
-                "Could not resolve local model path '{}': {e}",
-                raw_path.display()
-            )
-        })?;
+        let canon = fs::canonicalize(raw_path)
+            .map_err(|e| format!("Could not resolve local model path '{display}': {e}"))?;
         let insp = inspect_imported_model(&canon);
         if !insp.installed {
             return Err(format!(
@@ -2131,15 +2101,13 @@ impl DesktopService {
                 canon.display()
             ));
         }
-        let inspected_artifact = if explicit_artifact.is_none() {
-            if !canon.is_dir() || insp.engine == "llama.cpp" {
-                let target = insp.weights_path.as_deref().unwrap_or(&canon);
-                Some(self.studio_inspect_local_model(target, false)?)
-            } else {
-                self.studio_inspect_local_model(&canon, true).ok()
-            }
-        } else {
+        let inspected_artifact = if explicit_artifact.is_some() {
             None
+        } else if !canon.is_dir() || insp.engine == "llama.cpp" {
+            let target = insp.weights_path.as_deref().unwrap_or(&canon);
+            Some(self.studio_inspect_local_model(target, false)?)
+        } else {
+            self.studio_inspect_local_model(&canon, true).ok()
         };
         let artifact = explicit_artifact.or(inspected_artifact.as_ref());
 
@@ -2210,7 +2178,7 @@ impl DesktopService {
             context_length: gguf
                 .and_then(|m| m.context_length)
                 .or_else(|| mlx.and_then(|m| m.max_position_embeddings)),
-            total_bytes: if summed > 0 { summed } else { insp.total_bytes },
+            total_bytes: import_size(summed, insp.total_bytes),
             sha256: files
                 .iter()
                 .find(|f| f.role == "weights" || f.role == "shard")
@@ -2231,31 +2199,23 @@ impl DesktopService {
         });
         persisted.push(entry.clone());
         {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let g = lock_slot(&self.inner);
             ensure_unlocked_gen(&g.meta, pinned_gen)?;
         }
         save_persisted_imported_models(&data_dir, &persisted)?;
 
         {
             let mut g = self.inner.lock().expect("service lock");
-            g.workspace_agent
-                .imported_local_models
-                .insert(model_id, canon.clone());
-            g.workspace_agent.missing_local_model_override = None;
-            g.workspace_agent.local_models_refresh_gen =
-                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+            let agent = &mut g.workspace_agent;
+            agent.imported_local_models.insert(model_id, canon.clone());
+            agent.missing_local_model_override = None;
+            agent.local_models_refresh_gen = agent.local_models_refresh_gen.saturating_add(1);
         }
-        if let Some(art) = artifact {
-            let pins_path = PinnedArtifactStore::default_path(&data_dir);
-            if reject_symlink_path(&pins_path).is_ok() {
-                let mut store = PinnedArtifactStore::open(&data_dir);
-                let profile = ExecutionProfile::default_for_artifact(
-                    art,
-                    pin_source,
-                    format!("{:?}", cloak_core::models::detect_gpu_backend()).to_ascii_lowercase(),
-                );
-                let _ = store.pin_side_by_side(art.clone(), profile);
-            }
+        if let Some(art) = artifact
+            && reject_symlink_path(&PinnedArtifactStore::default_path(&data_dir)).is_ok()
+        {
+            let mut store = PinnedArtifactStore::open(&data_dir);
+            let _ = pin_artifact(&mut store, art.clone(), pin_source);
         }
         Ok((entry, canon))
     }
@@ -2309,14 +2269,7 @@ impl DesktopService {
         artifact.local_dir = None;
         let data_dir = self.data_dir();
         let mut store = PinnedArtifactStore::open(&data_dir);
-        let profile = ExecutionProfile::default_for_artifact(
-            &artifact,
-            "hf-metadata-pin",
-            format!("{:?}", cloak_core::models::detect_gpu_backend()).to_ascii_lowercase(),
-        );
-        store
-            .pin_side_by_side(artifact, profile)
-            .map_err(|e| e.to_string())?;
+        pin_artifact(&mut store, artifact, "hf-metadata-pin")?;
         Ok(store.data)
     }
 
@@ -2347,14 +2300,10 @@ impl DesktopService {
         };
         let removed_from_mem = {
             let mut g = self.inner.lock().expect("service lock");
-            let had = g
-                .workspace_agent
-                .imported_local_models
-                .remove(model_id)
-                .is_some();
+            let agent = &mut g.workspace_agent;
+            let had = agent.imported_local_models.remove(model_id).is_some();
             if had {
-                g.workspace_agent.local_models_refresh_gen =
-                    g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+                agent.local_models_refresh_gen = agent.local_models_refresh_gen.saturating_add(1);
             }
             had
         };

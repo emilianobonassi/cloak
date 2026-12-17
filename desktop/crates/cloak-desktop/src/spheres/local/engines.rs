@@ -17,7 +17,7 @@ use crate::spheres::local::content_tools::{
     bordered_alert_card, read_input_trimmed, reject_windows_reparse_points,
 };
 use crate::spheres::local::registry::{direct_downloads_allowed, render_empty_state};
-use crate::spheres::local::state::{StudioToolTab, local_ui_entity};
+use crate::spheres::local::state::{LocalUiState, StudioToolTab, local_ui_entity};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
@@ -261,14 +261,12 @@ fn parse_numeric_loopback(raw_url: &str) -> Option<(SocketAddr, String)> {
     if port == 0 {
         return None;
     }
-    let canonical = match ip {
-        IpAddr::V4(v4) => format!("http://{v4}:{port}"),
-        IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
-    };
+    let addr = SocketAddr::new(ip, port);
+    let canonical = format!("http://{addr}");
     if !is_strict_loopback_endpoint(&canonical) {
         return None;
     }
-    Some((SocketAddr::new(ip, port), canonical))
+    Some((addr, canonical))
 }
 
 fn canonicalize_loopback_to_numeric(raw_url: &str) -> Option<String> {
@@ -313,20 +311,17 @@ fn normalize_cap_token(raw: &str) -> String {
 
 fn classify_discovered_model_capabilities(model_id: &str) -> Vec<String> {
     let low = model_id.to_ascii_lowercase();
-    let contains_any = |terms: &[&str]| terms.iter().any(|term| low.contains(term));
-    let mut caps = Vec::new();
-    if contains_any(&["embed", "bge-", "nomic", "e5-"]) {
-        caps.push("embeddings".into());
-    }
-    if contains_any(&["decision", "systemone", "jev"]) {
-        caps.push("decision".into());
-    }
-    if low.contains("rerank") {
-        caps.push("rerank".into());
-    }
-    if contains_any(&["vl", "vision", "inkling"]) {
-        caps.push("vision".into());
-    }
+    let rules: &[(&str, &[&str])] = &[
+        ("embeddings", &["embed", "bge-", "nomic", "e5-"]),
+        ("decision", &["decision", "systemone", "jev"]),
+        ("rerank", &["rerank"]),
+        ("vision", &["vl", "vision", "inkling"]),
+    ];
+    let mut caps: Vec<String> = rules
+        .iter()
+        .filter(|(_, terms)| terms.iter().any(|term| low.contains(term)))
+        .map(|(cap, _)| (*cap).to_owned())
+        .collect();
     if caps.is_empty() || caps == ["vision"] {
         caps.push("chat".into());
     }
@@ -348,7 +343,7 @@ fn model_id(item: &Value) -> Option<&str> {
 }
 
 fn parse_target_evidence_from_models_list(root: &Value, now_unix: u64) -> Vec<TargetEvidence> {
-    let Some(items) = root.get("data").and_then(Value::as_array) else {
+    let Some(items) = root["data"].as_array() else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(items.len().min(256));
@@ -426,6 +421,8 @@ fn parse_target_evidence_from_models_list(root: &Value, now_unix: u64) -> Vec<Ta
             .into_iter()
             .find_map(|k| item.get(k).and_then(Value::as_str))
             .map(str::to_string);
+        // Inferred-only capabilities retain discovery order. A declared set is sorted,
+        // including when the server declared no enabled capabilities.
         let (advertised_capabilities, source) = if has_declared {
             if declared.is_empty() {
                 declared.extend(classify_discovered_model_capabilities(id));
@@ -479,18 +476,23 @@ impl TargetEvidence {
     }
 }
 
+fn declared_caps(values: &Value) -> BTreeSet<String> {
+    normalized_caps(values.as_array().map(Vec::as_slice).unwrap_or_default()).collect()
+}
+
 fn apply_lm_studio_v0_metadata(evidence: &mut [TargetEvidence], root: &Value) {
-    let Some(items) = root.get("data").and_then(Value::as_array) else {
+    let Some(items) = root["data"].as_array() else {
         return;
     };
     for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+        let Some(id) = item["id"].as_str().map(str::trim) else {
             continue;
         };
         let Some(ev) = evidence.iter_mut().find(|t| t.exact_model_id == id) else {
             continue;
         };
-        let mut caps = BTreeSet::new();
+        let capabilities = &item["capabilities"];
+        let mut caps = declared_caps(capabilities);
         let kind = item["type"].as_str();
         if let Some(kind) = kind {
             if kind.eq_ignore_ascii_case("vlm") {
@@ -499,17 +501,13 @@ fn apply_lm_studio_v0_metadata(evidence: &mut [TargetEvidence], root: &Value) {
             let embeddings = kind.eq_ignore_ascii_case("embeddings");
             caps.insert(pick(embeddings, "embeddings", "chat").into());
         }
-        let capabilities = item["capabilities"].as_array();
-        if let Some(values) = capabilities {
-            caps.extend(normalized_caps(values));
-        }
         let context = item
             .get("loaded_context_length")
             .or_else(|| item.get("max_context_length"))
             .and_then(Value::as_u64);
         ev.apply_provider_metadata(
             caps,
-            kind.is_some() || capabilities.is_some(),
+            kind.is_some() || capabilities.is_array(),
             context,
             item["quantization"].as_str(),
         );
@@ -517,52 +515,42 @@ fn apply_lm_studio_v0_metadata(evidence: &mut [TargetEvidence], root: &Value) {
 }
 
 fn apply_ollama_show_metadata(ev: &mut TargetEvidence, root: &Value) {
-    let mut caps = BTreeSet::new();
-    let capabilities = root["capabilities"].as_array();
-    if let Some(values) = capabilities {
-        caps.extend(normalized_caps(values));
-        if caps.remove("completion") {
-            caps.insert("chat".into());
-        }
+    let capabilities = &root["capabilities"];
+    let mut caps = declared_caps(capabilities);
+    if caps.remove("completion") {
+        caps.insert("chat".into());
     }
     let projector = root["projector_info"].is_object();
     if projector {
         caps.insert("vision".into());
         caps.insert("chat".into());
     }
-    let param_ctx = root
-        .get("parameters")
-        .and_then(Value::as_str)
-        .and_then(|p| {
-            p.lines().find_map(|line| {
-                let mut parts = line.split_whitespace();
-                (parts.next() == Some("num_ctx")).then(|| parts.next()?.parse::<u64>().ok())?
-            })
-        });
-    let info_ctx = root
-        .get("model_info")
-        .and_then(Value::as_object)
-        .and_then(|map| {
-            map.iter()
-                .find_map(|(k, v)| k.ends_with(".context_length").then(|| v.as_u64()).flatten())
-        });
+    let param_ctx = root["parameters"].as_str().and_then(|p| {
+        p.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next() == Some("num_ctx")).then(|| parts.next()?.parse::<u64>().ok())?
+        })
+    });
+    let info_ctx = root["model_info"].as_object().and_then(|map| {
+        map.iter()
+            .find_map(|(k, v)| k.ends_with(".context_length").then(|| v.as_u64()).flatten())
+    });
     ev.apply_provider_metadata(
         caps,
-        capabilities.is_some() || projector,
+        capabilities.is_array() || projector,
         param_ctx.or(info_ctx),
         root["details"]["quantization_level"].as_str(),
     );
 }
 
 fn apply_llama_server_props_metadata(evidence: &mut [TargetEvidence], root: &Value) {
-    let n_ctx = root
-        .get("default_generation_settings")
-        .and_then(|s| s.get("n_ctx"))
+    let n_ctx = root["default_generation_settings"]
+        .get("n_ctx")
         .or_else(|| root.get("n_ctx"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
-    let mods = root.get("modalities").and_then(Value::as_object);
-    let tmpl = root.get("chat_template_caps").and_then(Value::as_object);
+    let mods = root["modalities"].as_object();
+    let tmpl = root["chat_template_caps"].as_object();
     if n_ctx.is_none() && mods.is_none() && tmpl.is_none() {
         return;
     }
@@ -586,98 +574,118 @@ fn apply_llama_server_props_metadata(evidence: &mut [TargetEvidence], root: &Val
 // 2. Bounded, Cancellable, Zero-Redirect Loopback HTTP/1.1 Probe
 // ============================================================================
 
-fn loopback_http_request(
+struct LoopbackProbe<'a> {
     addr: SocketAddr,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    max_body_bytes: usize,
-    cancel: &AtomicBool,
+    cancel: &'a AtomicBool,
     deadline: Instant,
-) -> Option<LoopbackHttpResponse> {
-    let limits = LoopbackHttpLimits {
-        max_header_bytes: MAX_HTTP_HEADER_BYTES,
-        max_body_bytes,
-        connect_timeout: PROBE_CONNECT_TIMEOUT,
-        read_slice: PROBE_READ_SLICE,
-        reject_redirects: true,
-        deadline: deadline.min(Instant::now() + PROBE_IO_TIMEOUT),
-    };
-    loopback_http_request_raw(
-        addr,
-        method,
-        path,
-        &[("Accept", "application/json")],
-        body.unwrap_or(&[]),
-        limits,
-        Some(cancel),
-    )
-    .ok()
 }
 
-fn fetch_loopback_json(
-    addr: SocketAddr,
-    path: &str,
-    max_bytes: usize,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Option<Value> {
-    let resp = loopback_http_request(addr, "GET", path, None, max_bytes, cancel, deadline)?;
-    if !(200..300).contains(&resp.status) {
+impl LoopbackProbe<'_> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn managed(addr: SocketAddr, cancel: &AtomicBool) -> LoopbackProbe<'_> {
+        LoopbackProbe {
+            addr,
+            cancel,
+            deadline: Instant::now() + PROBE_IO_TIMEOUT,
+        }
+    }
+
+    fn request(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        max_body_bytes: usize,
+    ) -> Option<LoopbackHttpResponse> {
+        let limits = LoopbackHttpLimits {
+            max_header_bytes: MAX_HTTP_HEADER_BYTES,
+            max_body_bytes,
+            connect_timeout: PROBE_CONNECT_TIMEOUT,
+            read_slice: PROBE_READ_SLICE,
+            reject_redirects: true,
+            deadline: self.deadline.min(Instant::now() + PROBE_IO_TIMEOUT),
+        };
+        loopback_http_request_raw(
+            self.addr,
+            pick(body.is_some(), "POST", "GET"),
+            path,
+            &[("Accept", "application/json")],
+            body.unwrap_or(&[]),
+            limits,
+            Some(self.cancel),
+        )
+        .ok()
+    }
+
+    fn json(&self, path: &str, max_bytes: usize) -> Option<Value> {
+        response_json(&self.request(path, None, max_bytes)?)
+    }
+
+    fn health(&self) -> HealthProbeInfo {
+        let Some(resp) = self.request("/health", None, MAX_HEALTH_BODY_BYTES) else {
+            return HealthProbeInfo::default();
+        };
+        let header_ver = resp.mlx_version_header.or(resp.server_header);
+        let body_json = serde_json::from_slice::<Value>(&resp.body).ok();
+        let text_low = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+        let status = match resp.status {
+            200 => Some("ready"),
+            503 if text_low.contains("loading") => Some("loading"),
+            503 if text_low.contains("warming") => Some("warming"),
+            503 => Some("unavailable"),
+            _ => None,
+        }
+        .map(str::to_owned);
+        let version = body_json
+            .as_ref()
+            .and_then(|v| v.get("version").or_else(|| v.get("server_version")))
+            .and_then(Value::as_str)
+            .or_else(|| header_ver.as_deref()?.split('/').nth(1))
+            .map(str::to_owned);
+        HealthProbeInfo {
+            status,
+            version,
+            body_json,
+        }
+    }
+
+    fn identify(&self, hint: &'static str, models: &Value) -> (&'static str, Option<Value>) {
+        let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else {
+            return (hint, None);
+        };
+        let mut owners = rows
+            .iter()
+            .map(|row| row["owned_by"].as_str().unwrap_or_default());
+        let owner = owners.next().unwrap_or_default().to_ascii_lowercase();
+        if owners.any(|other| !other.eq_ignore_ascii_case(&owner)) {
+            return (hint, None);
+        }
+        match owner.as_str() {
+            "basalt" => {
+                let props = self.json("/props", MAX_META_BODY_BYTES);
+                if props.as_ref().is_some_and(is_cuda_basalt) {
+                    return ("Basalt CUDA", props);
+                }
+                if let Some(ready) = self.json("/health/ready", MAX_HEALTH_BODY_BYTES)
+                    && ready["status"] == "ready"
+                    && ready["waiting"].is_array()
+                {
+                    return ("Basalt Mac", None);
+                }
+                ("Basalt", None)
+            }
+            "llamacpp" | "llama.cpp" | "llama-server" => {
+                ("llama-server", self.json("/props", MAX_META_BODY_BYTES))
+            }
+            other => (classify_server_tag(other).unwrap_or(hint), None),
+        }
+    }
+}
+
+fn response_json(response: &LoopbackHttpResponse) -> Option<Value> {
+    if !(200..300).contains(&response.status) {
         return None;
     }
-    serde_json::from_slice(&resp.body).ok()
-}
-
-fn probe_server_health(
-    addr: SocketAddr,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> HealthProbeInfo {
-    let Some(resp) = loopback_http_request(
-        addr,
-        "GET",
-        "/health",
-        None,
-        MAX_HEALTH_BODY_BYTES,
-        cancel,
-        deadline,
-    ) else {
-        return HealthProbeInfo::default();
-    };
-    let header_ver = resp.mlx_version_header.or(resp.server_header);
-    let body_json = serde_json::from_slice::<Value>(&resp.body).ok();
-    let text_low = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
-    let status = if resp.status == 200 {
-        Some("ready".into())
-    } else if resp.status == 503 && text_low.contains("loading") {
-        Some("loading".into())
-    } else if resp.status == 503 && text_low.contains("warming") {
-        Some("warming".into())
-    } else if resp.status == 503 {
-        Some("unavailable".into())
-    } else {
-        None
-    };
-    let version = body_json
-        .as_ref()
-        .and_then(|v| {
-            v.get("version")
-                .or_else(|| v.get("server_version"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            header_ver
-                .as_deref()
-                .and_then(|h| h.split('/').nth(1))
-                .map(str::to_string)
-        });
-    HealthProbeInfo {
-        status,
-        version,
-        body_json,
-    }
+    serde_json::from_slice(&response.body).ok()
 }
 
 fn is_cuda_basalt(props: &Value) -> bool {
@@ -686,53 +694,9 @@ fn is_cuda_basalt(props: &Value) -> bool {
         && props["is_sleeping"].is_boolean()
 }
 
-fn identify_server(
-    addr: SocketAddr,
-    hint: &'static str,
-    models: &Value,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> (&'static str, Option<Value>) {
-    let Some(rows) = models["data"].as_array().filter(|r| !r.is_empty()) else {
-        return (hint, None);
-    };
-    let owner = rows[0]["owned_by"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if rows.iter().any(|row| {
-        !row["owned_by"]
-            .as_str()
-            .unwrap_or_default()
-            .eq_ignore_ascii_case(&owner)
-    }) {
-        return (hint, None);
-    }
-    match owner.as_str() {
-        "basalt" => {
-            let props = fetch_loopback_json(addr, "/props", MAX_META_BODY_BYTES, cancel, deadline);
-            if props.as_ref().is_some_and(is_cuda_basalt) {
-                return ("Basalt CUDA", props);
-            }
-            if let Some(ready) = fetch_loopback_json(
-                addr,
-                "/health/ready",
-                MAX_HEALTH_BODY_BYTES,
-                cancel,
-                deadline,
-            ) && ready["status"] == "ready"
-                && ready["waiting"].is_array()
-            {
-                return ("Basalt Mac", None);
-            }
-            ("Basalt", None)
-        }
-        "llamacpp" | "llama.cpp" | "llama-server" => (
-            "llama-server",
-            fetch_loopback_json(addr, "/props", MAX_META_BODY_BYTES, cancel, deadline),
-        ),
-        other => (classify_server_tag(other).unwrap_or(hint), None),
-    }
+fn server_base(url: &str) -> &str {
+    let trimmed = url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
 }
 
 fn read_darkbloom_local_base_url() -> Option<(SocketAddr, String)> {
@@ -747,20 +711,16 @@ fn read_darkbloom_local_base_url() -> Option<(SocketAddr, String)> {
     if host.is_empty() {
         return None;
     }
-    let with_scheme = if host
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || host
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
+    let has_scheme = ["http://", "https://"].iter().any(|scheme| {
+        host.get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    });
+    let with_scheme = if has_scheme {
         host.to_string()
     } else {
         format!("http://{host}")
     };
-    let trimmed = with_scheme.trim_end_matches('/');
-    let stripped = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
-    parse_numeric_loopback(stripped)
+    parse_numeric_loopback(server_base(&with_scheme))
 }
 
 fn probe_single_server(
@@ -773,29 +733,20 @@ fn probe_single_server(
         return None;
     }
     let deadline = Instant::now() + SERVER_PROBE_BUDGET;
-    let models_resp = loopback_http_request(
+    let probe = LoopbackProbe {
         addr,
-        "GET",
-        "/v1/models",
-        None,
-        MAX_MODELS_BODY_BYTES,
         cancel,
         deadline,
-    );
-    let models_json = models_resp
-        .as_ref()
-        .filter(|r| (200..300).contains(&r.status))
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .filter(|v| v.get("data").is_some_and(Value::is_array));
-
-    let (mut kind, props, root) = if let Some(root) = models_json {
-        let (k, p) = identify_server(addr, hint, &root, cancel, deadline);
-        (k, p, root)
-    } else if models_resp.is_some()
-        && (matches!(hint, "mlx-serve" | GENERIC_SERVER)
-            || (hint == "Splash" && models_resp.as_ref().is_some_and(|r| r.status == 503)))
-    {
-        let health = probe_server_health(addr, cancel, deadline);
+    };
+    let models_resp = probe.request("/v1/models", None, MAX_MODELS_BODY_BYTES)?;
+    let models_json = response_json(&models_resp).filter(|v| v["data"].is_array());
+    let Some(root) = models_json else {
+        if !(matches!(hint, "mlx-serve" | GENERIC_SERVER)
+            || (hint == "Splash" && models_resp.status == 503))
+        {
+            return None;
+        }
+        let health = probe.health();
         let tagged = identify_from_health(&health);
         if tagged.is_some()
             || (hint == "mlx-serve"
@@ -803,28 +754,15 @@ fn probe_single_server(
         {
             let k = tagged.unwrap_or(hint);
             let empty = json!({ "data": [] });
-            let (ver, caveats) = qualify_server_caveats(k, &empty, &health);
-            return Some(DiscoveredLocalServer {
-                kind: k.to_string(),
-                base_url: base,
-                models: Vec::new(),
-                model_capabilities: BTreeMap::new(),
-                capability_badges: Vec::new(),
-                best_evidence: None,
-                max_context_limit: None,
-                locality_note: external_loopback_locality_note(k),
-                health_status: health.status,
-                server_version: ver,
-                caveat_badges: caveats,
-            });
+            let details = qualify_server_caveats(k, &empty, &health);
+            return Some(server_snapshot(k, base, health.status, details, Vec::new()));
         }
-        return None;
-    } else {
         return None;
     };
 
+    let (mut kind, props) = probe.identify(hint, &root);
     let health = if kind == GENERIC_SERVER || matches!(kind, "mlx-serve" | "oMLX" | "mlx-exl3") {
-        probe_server_health(addr, cancel, deadline)
+        probe.health()
     } else {
         HealthProbeInfo {
             status: Some("ready".into()),
@@ -842,13 +780,7 @@ fn probe_single_server(
     let mut evidence = parse_target_evidence_from_models_list(&root, now_unix);
     match kind {
         "LM Studio" => {
-            if let Some(v) = fetch_loopback_json(
-                addr,
-                "/api/v0/models",
-                MAX_META_BODY_BYTES,
-                cancel,
-                deadline,
-            ) {
+            if let Some(v) = probe.json("/api/v0/models", MAX_META_BODY_BYTES) {
                 apply_lm_studio_v0_metadata(&mut evidence, &v);
             }
         }
@@ -868,16 +800,10 @@ fn probe_single_server(
                 let Ok(req_body) = serde_json::to_vec(&json!({ "name": ev.exact_model_id })) else {
                     continue;
                 };
-                if let Some(r) = loopback_http_request(
-                    addr,
-                    "POST",
-                    "/api/show",
-                    Some(&req_body),
-                    MAX_META_BODY_BYTES,
-                    cancel,
-                    deadline,
-                ) && (200..300).contains(&r.status)
-                    && let Ok(v) = serde_json::from_slice::<Value>(&r.body)
+                if let Some(v) = probe
+                    .request("/api/show", Some(&req_body), MAX_META_BODY_BYTES)
+                    .as_ref()
+                    .and_then(response_json)
                 {
                     apply_ollama_show_metadata(ev, &v);
                 }
@@ -891,7 +817,18 @@ fn probe_single_server(
         }
         _ => {}
     }
-    let (server_version, caveat_badges) = qualify_server_caveats(kind, &root, &health);
+    let details = qualify_server_caveats(kind, &root, &health);
+    let status = health.status.or_else(|| Some("ready".into()));
+    Some(server_snapshot(kind, base, status, details, evidence))
+}
+
+fn server_snapshot(
+    kind: &str,
+    base_url: String,
+    health_status: Option<String>,
+    (server_version, caveat_badges): (Option<String>, Vec<String>),
+    evidence: Vec<TargetEvidence>,
+) -> DiscoveredLocalServer {
     let cap_set: BTreeSet<_> = evidence
         .iter()
         .flat_map(|model| model.advertised_capabilities.iter().cloned())
@@ -906,19 +843,19 @@ fn probe_single_server(
         .into_iter()
         .map(|t| (t.exact_model_id, t.advertised_capabilities))
         .collect();
-    Some(DiscoveredLocalServer {
+    DiscoveredLocalServer {
         kind: kind.to_string(),
-        base_url: base,
+        base_url,
         models,
         model_capabilities,
         capability_badges: cap_set.into_iter().collect(),
         best_evidence,
         max_context_limit,
         locality_note: external_loopback_locality_note(kind),
-        health_status: health.status.or_else(|| Some("ready".into())),
+        health_status,
         server_version,
         caveat_badges,
-    })
+    }
 }
 
 fn discover_local_servers_blocking(
@@ -926,45 +863,33 @@ fn discover_local_servers_blocking(
     include_darkbloom: bool,
     cancel: &AtomicBool,
 ) -> (Vec<DiscoveredLocalServer>, usize) {
-    let mut targets: Vec<(&'static str, SocketAddr, String)> = Vec::new();
+    let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut add = |kind: &'static str, (addr, url): (SocketAddr, String)| {
+        if seen.insert(addr) {
+            targets.push((kind, addr, url));
+        }
+    };
     for spec in WELL_KNOWN_LOCAL_SERVERS {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, spec.port));
-        let url = format!("http://127.0.0.1:{}", spec.port);
-        if seen.insert(url.clone()) {
-            targets.push((spec.kind, addr, url));
-        }
+        add(spec.kind, (addr, format!("http://{addr}")));
     }
-    if include_darkbloom
-        && let Some((addr, url)) = read_darkbloom_local_base_url()
-        && seen.insert(url.clone())
-    {
-        targets.push(("Darkbloom Local", addr, url));
+    if include_darkbloom && let Some(target) = read_darkbloom_local_base_url() {
+        add("Darkbloom Local", target);
     }
     for raw in custom_endpoints.iter().take(MAX_CUSTOM_ENDPOINTS) {
-        if let Some((addr, url)) = parse_numeric_loopback(raw)
-            && seen.insert(url.clone())
-        {
-            targets.push((GENERIC_SERVER, addr, url));
+        if let Some(target) = parse_numeric_loopback(raw) {
+            add(GENERIC_SERVER, target);
         }
     }
     let probed_count = targets.len();
-    let found = Mutex::new(Vec::new());
+    let mut results = vec![None; probed_count];
     std::thread::scope(|scope| {
-        for (idx, (hint, addr, url)) in targets.into_iter().enumerate() {
-            let found_ref = &found;
-            scope.spawn(move || {
-                if let Some(srv) = probe_single_server(hint, addr, url, cancel)
-                    && let Ok(mut g) = found_ref.lock()
-                {
-                    g.push((idx, srv));
-                }
-            });
+        for ((hint, addr, url), slot) in targets.into_iter().zip(&mut results) {
+            scope.spawn(move || *slot = probe_single_server(hint, addr, url, cancel));
         }
     });
-    let mut rows = found.into_inner().unwrap_or_default();
-    rows.sort_by_key(|(idx, _)| *idx);
-    (rows.into_iter().map(|(_, s)| s).collect(), probed_count)
+    (results.into_iter().flatten().collect(), probed_count)
 }
 
 // ============================================================================
@@ -995,10 +920,14 @@ fn sanitize_engines_config(mut cfg: LocalEnginesConfig) -> LocalEnginesConfig {
     cfg
 }
 
+fn check_engine_path(path: &Path, label: &str) -> Result<(), String> {
+    reject_symlink_path(path).map_err(|_| format!("Refused symlink {label}."))?;
+    reject_windows_reparse_points(path, &format!("Refused reparse point {label}."))
+}
+
 fn load_engines_config_readonly(data_dir: &Path) -> Result<LocalEnginesConfig, String> {
     let path = engines_config_path(data_dir);
-    reject_symlink_path(&path).map_err(|_| "Refused symlink local-engines.json.".to_string())?;
-    reject_windows_reparse_points(&path, "Refused reparse point local-engines.json.")?;
+    check_engine_path(&path, "local-engines.json")?;
     let loaded = read_bounded_json::<LocalEnginesConfig>(&path, MAX_CONFIG_BYTES)
         .map_err(|e| format!("Could not read local-engines.json (kept intact): {e}"))?;
     Ok(sanitize_engines_config(loaded.unwrap_or_default()))
@@ -1006,11 +935,9 @@ fn load_engines_config_readonly(data_dir: &Path) -> Result<LocalEnginesConfig, S
 
 fn save_engines_config_atomic(data_dir: &Path, cfg: &LocalEnginesConfig) -> Result<(), String> {
     let clean = sanitize_engines_config(cfg.clone());
-    reject_symlink_path(data_dir).map_err(|_| "Refused symlink data directory.".to_string())?;
-    reject_windows_reparse_points(data_dir, "Refused reparse point data directory.")?;
+    check_engine_path(data_dir, "data directory")?;
     let path = engines_config_path(data_dir);
-    reject_symlink_path(&path).map_err(|_| "Refused symlink local-engines.json.".to_string())?;
-    reject_windows_reparse_points(&path, "Refused reparse point local-engines.json.")?;
+    check_engine_path(&path, "local-engines.json")?;
     make_owner_only_dir(data_dir).map_err(|e| format!("Could not prepare data directory: {e}"))?;
     let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
     write_owner_only_atomically(&path, &bytes)
@@ -1026,11 +953,9 @@ fn mutate_engines_config_locked(
     data_dir: &Path,
     mutate: impl FnOnce(&mut LocalEnginesConfig) -> Result<String, String>,
 ) -> Result<(LocalEnginesConfig, String), String> {
-    reject_symlink_path(data_dir).map_err(|_| "Refused symlink data directory.".to_string())?;
-    reject_windows_reparse_points(data_dir, "Refused reparse point data directory.")?;
+    check_engine_path(data_dir, "data directory")?;
     let path = engines_config_path(data_dir);
-    reject_symlink_path(&path).map_err(|_| "Refused symlink local-engines.json.".to_string())?;
-    reject_windows_reparse_points(&path, "Refused reparse point local-engines.json.")?;
+    check_engine_path(&path, "local-engines.json")?;
     with_io_lock(&path, || {
         let mut cfg = load_engines_config_readonly(data_dir)?;
         let note = mutate(&mut cfg)?;
@@ -1222,26 +1147,14 @@ mod mlx_arm64 {
             return Ok(None);
         };
         if !meta.file_type().is_symlink() {
-            return match is_non_symlink_executable(path) {
-                Ok(true) => Ok(Some((path.to_path_buf(), false))),
-                Ok(false) => Ok(None),
-                Err(e) => Err(e),
-            };
+            return Ok(is_non_symlink_executable(path)?.then(|| (path.to_owned(), false)));
         }
-        let Ok(cellar_root) = fs::canonicalize(HOMEBREW_CELLAR) else {
-            return Err(true);
-        };
-        let Ok(resolved) = fs::canonicalize(path) else {
-            return Err(true);
-        };
+        let cellar_root = fs::canonicalize(HOMEBREW_CELLAR).map_err(|_| true)?;
+        let resolved = fs::canonicalize(path).map_err(|_| true)?;
         if !resolved.starts_with(&cellar_root) || resolved == cellar_root {
             return Err(true);
         }
-        match is_non_symlink_executable(&resolved) {
-            Ok(true) => Ok(Some((resolved, true))),
-            Ok(false) => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(is_non_symlink_executable(&resolved)?.then_some((resolved, true)))
     }
 
     fn verify_pin(path: &Path, expected_hex: &str, label: &str) -> Result<(), String> {
@@ -1636,16 +1549,16 @@ mod mlx_arm64 {
         cancel: &AtomicBool,
     ) -> String {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + PROBE_IO_TIMEOUT;
-        let Some(root) =
-            fetch_loopback_json(addr, "/v1/models", MAX_HEALTH_BODY_BYTES, cancel, deadline)
-        else {
-            return fallback.to_string();
-        };
-        root.get("data")
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.iter().find_map(model_id))
-            .map(str::to_owned)
+        let probe = LoopbackProbe::managed(addr, cancel);
+        probe
+            .json("/v1/models", MAX_HEALTH_BODY_BYTES)
+            .and_then(|root| {
+                root["data"]
+                    .as_array()?
+                    .iter()
+                    .find_map(model_id)
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| fallback.to_string())
     }
 }
@@ -1810,15 +1723,10 @@ fn locate_python_interpreters(data_dir: &Path) -> Vec<PathBuf> {
     };
     let mut raw_candidates = Vec::new();
     let venv_bin = if cfg!(windows) { "Scripts" } else { "bin" };
-    for n in names {
-        raw_candidates.push(
-            data_dir
-                .join("runtime-packs/unsloth")
-                .join(venv_bin)
-                .join(n),
-        );
-        raw_candidates.push(data_dir.join("runtime-packs/mlx").join(venv_bin).join(n));
-        raw_candidates.push(data_dir.join("venv").join(venv_bin).join(n));
+    for name in names {
+        for root in ["runtime-packs/unsloth", "runtime-packs/mlx", "venv"] {
+            raw_candidates.push(data_dir.join(root).join(venv_bin).join(name));
+        }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var).take(48) {
@@ -1852,18 +1760,7 @@ fn locate_python_interpreters(data_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[derive(Debug, Clone)]
-struct PythonProbeResult {
-    path: PathBuf,
-    version: Option<String>,
-    has_unsloth: bool,
-    has_trl: bool,
-    has_datasets: bool,
-    has_torch: bool,
-    has_mlx_lm: bool,
-}
-
-impl PythonProbeResult {
+impl LoraToolchainReport {
     fn unsloth_ready(&self) -> bool {
         self.has_unsloth && self.has_trl && self.has_datasets && self.has_torch
     }
@@ -1885,7 +1782,7 @@ fn probe_single_python(
     py: &Path,
     cancel: &AtomicBool,
     overall_deadline: Instant,
-) -> Option<PythonProbeResult> {
+) -> Option<LoraToolchainReport> {
     if cancel.load(Ordering::Acquire) || Instant::now() >= overall_deadline {
         return None;
     }
@@ -1907,45 +1804,40 @@ fn probe_single_python(
         .stderr(Stdio::null());
     let mut child = spawn_managed_child(cmd).ok()?;
     let _job = ProcessJobObject::attach_pid(child.id()).ok();
-    let stdout = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let reader = stdout.map(|out| {
+    let reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.take(MAX_PROBE_STDOUT_BYTES).read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            buf
         })
     });
     let deadline = overall_deadline.min(Instant::now() + TOOLCHAIN_PROBE_TIMEOUT);
-    let mut exited_ok = false;
-    loop {
+    let exited_ok = loop {
         if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            break;
+            break false;
         }
         if let Ok(Some(st)) = child.try_wait() {
-            exited_ok = st.success();
-            break;
+            break st.success();
         }
         std::thread::sleep(Duration::from_millis(40));
-    }
-    if let Some(h) = reader {
-        let _ = h.join();
-    }
+    };
+    let bytes = reader?.join().ok()?;
     if !exited_ok {
         return None;
     }
-    let bytes = rx.try_recv().ok()?;
     let v = serde_json::from_slice::<Value>(&bytes).ok()?;
-    Some(PythonProbeResult {
-        path: py.to_path_buf(),
-        version: v.get("v").and_then(Value::as_str).map(str::to_string),
-        has_unsloth: v.get("u").and_then(Value::as_bool) == Some(true),
-        has_trl: v.get("t").and_then(Value::as_bool) == Some(true),
-        has_datasets: v.get("d").and_then(Value::as_bool) == Some(true),
-        has_torch: v.get("tc").and_then(Value::as_bool) == Some(true),
-        has_mlx_lm: v.get("m").and_then(Value::as_bool) == Some(true),
+    let installed = |key: &str| v[key].as_bool().unwrap_or(false);
+    Some(LoraToolchainReport {
+        python_path: Some(py.to_path_buf()),
+        python_version: v["v"].as_str().map(str::to_owned),
+        has_unsloth: installed("u"),
+        has_trl: installed("t"),
+        has_datasets: installed("d"),
+        has_torch: installed("tc"),
+        has_mlx_lm: installed("m"),
+        ..LoraToolchainReport::default()
     })
 }
 
@@ -2007,35 +1899,28 @@ fn probe_lora_toolchain_blocking(data_dir: &Path, cancel: &AtomicBool) -> LoraTo
         return rep;
     }
     let overall_deadline = Instant::now() + TOOLCHAIN_PROBE_TOTAL_BUDGET;
-    let mut best: Option<PythonProbeResult> = None;
     for py in locate_python_interpreters(data_dir) {
         if cancel.load(Ordering::Acquire) || Instant::now() >= overall_deadline {
             break;
         }
-        if let Some(res) = probe_single_python(&py, cancel, overall_deadline) {
-            let is_better = best.as_ref().is_none_or(|b| res.rank() > b.rank());
-            if is_better {
-                let done = res.unsloth_ready();
-                best = Some(res);
-                if done {
-                    break;
-                }
+        if let Some(candidate) = probe_single_python(&py, cancel, overall_deadline)
+            && (rep.python_path.is_none() || candidate.rank() > rep.rank())
+        {
+            rep = LoraToolchainReport {
+                probed: true,
+                gpu_backend: rep.gpu_backend,
+                ram_gib,
+                sidecar_path: rep.sidecar_path,
+                ..candidate
+            };
+            if rep.unsloth_ready() {
+                break;
             }
         }
     }
-    if let Some(b) = best {
-        rep.python_path = Some(b.path);
-        rep.python_version = b.version;
-        rep.has_unsloth = b.has_unsloth;
-        rep.has_trl = b.has_trl;
-        rep.has_datasets = b.has_datasets;
-        rep.has_torch = b.has_torch;
-        rep.has_mlx_lm = b.has_mlx_lm;
-    }
-    let unsloth_ready = rep.has_unsloth && rep.has_trl && rep.has_datasets && rep.has_torch;
     rep.active_runner = if rep.sidecar_path.is_some() {
         Some(LoraRunnerKind::Sidecar)
-    } else if unsloth_ready {
+    } else if rep.unsloth_ready() {
         Some(LoraRunnerKind::Unsloth)
     } else if is_apple_silicon_host() && rep.has_mlx_lm {
         Some(LoraRunnerKind::MlxLm)
@@ -2092,15 +1977,13 @@ fn classify_jsonl_record(val: &Value) -> &'static str {
 
 fn resolve_safe_dataset_file(raw_path: &Path) -> Result<(PathBuf, bool, bool), String> {
     reject_secret_path("Dataset path", raw_path)?;
-    reject_symlink_path(raw_path).map_err(|_| "Refused symlink dataset path.".to_string())?;
-    reject_windows_reparse_points(raw_path, "Refused reparse point dataset path.")?;
+    check_engine_path(raw_path, "dataset path")?;
     let meta = fs::symlink_metadata(raw_path)
         .map_err(|_| "Dataset path does not exist or cannot be inspected.".to_string())?;
     if meta.is_dir() {
         let train = raw_path.join("train.jsonl");
         let valid = raw_path.join("valid.jsonl");
-        reject_symlink_path(&train).map_err(|_| "Refused symlink train.jsonl.".to_string())?;
-        reject_windows_reparse_points(&train, "Refused reparse point train.jsonl.")?;
+        check_engine_path(&train, "train.jsonl")?;
         if fs::symlink_metadata(&valid).is_ok_and(|m| m.file_type().is_symlink())
             || reject_symlink_path(&valid).is_err()
         {
@@ -2306,8 +2189,7 @@ fn parse_lora_form_values(
 
 fn load_lora_jobs_readonly(data_dir: &Path) -> Result<Vec<LoraTrainingJob>, String> {
     let path = data_dir.join("lora-jobs.json");
-    reject_symlink_path(&path).map_err(|_| "Refused symlink lora-jobs.json.".to_string())?;
-    reject_windows_reparse_points(&path, "Refused reparse point lora-jobs.json.")?;
+    check_engine_path(&path, "lora-jobs.json")?;
     let loaded = read_bounded_json::<Vec<LoraTrainingJob>>(&path, MAX_LORA_JOBS_BYTES)
         .map_err(|e| format!("Could not read lora-jobs.json (kept intact): {e}"))?;
     Ok(loaded.unwrap_or_default())
@@ -2338,8 +2220,7 @@ fn stage_jsonl_split_for_mlx(
         return Err("Dataset JSONL contains no rows.".into());
     }
     let staged = adapter_out_dir.join("dataset");
-    reject_symlink_path(&staged).map_err(|_| "Refused symlink dataset staging dir.".to_string())?;
-    reject_windows_reparse_points(&staged, "Refused reparse point dataset staging dir.")?;
+    check_engine_path(&staged, "dataset staging dir")?;
     make_owner_only_dir(&staged)
         .map_err(|e| format!("Could not create dataset staging dir: {e}"))?;
     let train_out = staged.join("train.jsonl");
@@ -2406,8 +2287,7 @@ fn save_lora_job_config(
     runner_label: &str,
     stage_mlx_dataset: bool,
 ) -> Result<(LoraTrainingJob, PathBuf, PathBuf), String> {
-    reject_symlink_path(data_dir).map_err(|_| "Refused symlink data directory.".to_string())?;
-    reject_windows_reparse_points(data_dir, "Refused reparse point data directory.")?;
+    check_engine_path(data_dir, "data directory")?;
     reject_secret_path("Dataset path", &form.dataset_path)?;
     if fs::symlink_metadata(&form.dataset_path).is_ok_and(|m| m.file_type().is_symlink())
         || reject_symlink_path(&form.dataset_path).is_err()
@@ -2416,27 +2296,21 @@ fn save_lora_job_config(
     }
     reject_windows_reparse_points(&form.dataset_path, "Refused reparse point dataset path.")?;
     if fs::symlink_metadata(&form.dataset_path).is_ok_and(|m| m.file_type().is_dir()) {
-        let train = form.dataset_path.join("train.jsonl");
-        let valid = form.dataset_path.join("valid.jsonl");
-        reject_symlink_path(&train).map_err(|_| "Refused symlink train.jsonl.".to_string())?;
-        reject_windows_reparse_points(&train, "Refused reparse point train.jsonl.")?;
-        reject_symlink_path(&valid).map_err(|_| "Refused symlink valid.jsonl.".to_string())?;
-        reject_windows_reparse_points(&valid, "Refused reparse point valid.jsonl.")?;
+        for name in ["train.jsonl", "valid.jsonl"] {
+            check_engine_path(&form.dataset_path.join(name), name)?;
+        }
     }
     make_owner_only_dir(data_dir).map_err(|e| format!("Could not prepare data directory: {e}"))?;
     let canon_root = canonical_data_root(data_dir);
     let jobs_path = canon_root.join("lora-jobs.json");
-    reject_symlink_path(&jobs_path).map_err(|_| "Refused symlink lora-jobs.json.".to_string())?;
-    reject_windows_reparse_points(&jobs_path, "Refused reparse point lora-jobs.json.")?;
-    let dataset_dir_str = if form.dataset_path.is_dir() {
-        form.dataset_path.to_string_lossy().into_owned()
+    check_engine_path(&jobs_path, "lora-jobs.json")?;
+    let path = &form.dataset_path;
+    let dataset_dir = if path.is_dir() {
+        path
     } else {
-        form.dataset_path
-            .parent()
-            .unwrap_or(&form.dataset_path)
-            .to_string_lossy()
-            .into_owned()
+        path.parent().unwrap_or(path)
     };
+    let dataset_dir_str = dataset_dir.to_string_lossy().into_owned();
     let spec = form.job_spec(dataset_dir_str, form.output_dir_rel_or_abs.clone());
     with_io_lock(&jobs_path, || {
         reject_symlink_path(&jobs_path)
@@ -2562,39 +2436,23 @@ fn format_reproducible_lora_cli(
     } else {
         raw_out.to_path_buf()
     };
-    let out_str = out_dir.to_string_lossy().into_owned();
-    let recipe_str = out_dir
-        .join("unsloth_recipe.json")
-        .to_string_lossy()
-        .into_owned();
+    let quote_file = |name: &str| shell_quote(&out_dir.join(name).to_string_lossy());
+    let recipe = quote_file("unsloth_recipe.json");
     match runner {
-        Some(LoraRunnerKind::Sidecar) => {
-            format!("cloak-lora-runner --config {}", shell_quote(&recipe_str))
-        }
+        Some(LoraRunnerKind::Sidecar) => format!("cloak-lora-runner --config {recipe}"),
         Some(LoraRunnerKind::Unsloth) => {
-            if matches!(schema, Some("DPO JSONL" | "GRPO JSONL")) {
+            if let Some(schema @ ("DPO JSONL" | "GRPO JSONL")) = schema {
                 return format!(
-                    "# {} requires TRL DPOTrainer/GRPOTrainer (saved recipe: {}).",
-                    schema.unwrap_or("Dataset"),
-                    shell_quote(&recipe_str)
+                    "# {schema} requires TRL DPOTrainer/GRPOTrainer (saved recipe: {recipe})."
                 );
             }
-            let script_str = out_dir
-                .join("train_unsloth.py")
-                .to_string_lossy()
-                .into_owned();
-            format!(
-                "python3 -u {} --config {}",
-                shell_quote(&script_str),
-                shell_quote(&recipe_str)
-            )
+            let script = quote_file("train_unsloth.py");
+            format!("python3 -u {script} --config {recipe}")
         }
         Some(LoraRunnerKind::MlxLm) | None => {
-            if matches!(schema, Some("ShareGPT JSONL" | "DPO JSONL" | "GRPO JSONL")) {
+            if let Some(schema @ ("ShareGPT JSONL" | "DPO JSONL" | "GRPO JSONL")) = schema {
                 return format!(
-                    "# {} is not trained directly by mlx_lm.lora SFT; use Unsloth/TRL with {}.",
-                    schema.unwrap_or("Dataset"),
-                    shell_quote(&recipe_str)
+                    "# {schema} is not trained directly by mlx_lm.lora SFT; use Unsloth/TRL with {recipe}."
                 );
             }
             let data_arg = if form
@@ -2607,7 +2465,7 @@ fn format_reproducible_lora_cli(
             } else {
                 form.dataset_path.to_string_lossy().into_owned()
             };
-            let spec = form.job_spec(data_arg, out_str);
+            let spec = form.job_spec(data_arg, out_dir.to_string_lossy().into_owned());
             let args: Vec<String> = build_mlx_lora_argv(&spec)
                 .into_iter()
                 .map(|a| shell_quote(&a))
@@ -2899,6 +2757,14 @@ impl Default for LocalEnginesState {
 }
 
 impl LocalEnginesState {
+    fn capture_run(&self, ui: &Entity<LocalUiState>, generation: fn(&Self) -> u64) -> EngineRun {
+        EngineRun {
+            ui: ui.downgrade(),
+            generation,
+            expected: generation(self),
+        }
+    }
+
     pub(crate) fn cancel_server_scan(&mut self) {
         self.scan_gen = self.scan_gen.saturating_add(1);
         self.active_scan = None;
@@ -3038,12 +2904,11 @@ impl LocalEnginesState {
         self.lora_dataset_gen = self.lora_dataset_gen.saturating_add(1);
         self.lora_dataset_loading = false;
         self.lora_jobs_gen = self.lora_jobs_gen.saturating_add(1);
-        let msg = if locked {
-            "Stopped on session lock / system sleep."
-        } else {
-            "Stopped."
-        };
-        self.stop_lora_run(msg);
+        self.stop_lora_run(pick(
+            locked,
+            "Stopped on session lock / system sleep.",
+            "Stopped.",
+        ));
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             self.mlx_probe_gen = self.mlx_probe_gen.saturating_add(1);
@@ -3058,78 +2923,56 @@ impl LocalEnginesState {
 // ============================================================================
 
 fn break_ui_servers(mode: BreakUiMode) -> Vec<DiscoveredLocalServer> {
+    let preview = |kind: &str, port, context: Option<u32>| {
+        let mut server = server_snapshot(
+            kind,
+            format!("http://127.0.0.1:{port}"),
+            Some("ready".into()),
+            (None, vec!["External · Unverified".into()]),
+            Vec::new(),
+        );
+        if context.is_some() {
+            server.best_evidence = Some(EvidenceSource::ProviderDeclared);
+            server.max_context_limit = context;
+            server.capability_badges = vec!["chat".into(), "tools".into()];
+        }
+        server
+    };
     match mode {
         BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![DiscoveredLocalServer {
-            kind: "Ollama".into(),
-            base_url: "http://127.0.0.1:11434".into(),
-            models: vec!["qwen3:8b".into()],
-            model_capabilities: BTreeMap::from([(
-                "qwen3:8b".into(),
-                vec!["chat".into(), "tools".into()],
-            )]),
-            capability_badges: vec!["chat".into(), "tools".into()],
-            best_evidence: Some(EvidenceSource::ProviderDeclared),
-            max_context_limit: Some(32_768),
-            locality_note: external_loopback_locality_note("Ollama"),
-            health_status: Some("ready".into()),
-            server_version: None,
-            caveat_badges: vec!["External · Unverified".into()],
-        }],
-        BreakUiMode::WorstCase => vec![
-            DiscoveredLocalServer {
-                kind: "LM Studio".into(),
-                base_url: "http://127.0.0.1:1234".into(),
-                models: vec![
-                    "organization-with-very-long-name/qwen3-vl-235b-a22b-ud-q3-k-xl-preview".into(),
-                    "nomic-embed-text-v1.5".into(),
-                ],
-                model_capabilities: BTreeMap::new(),
-                capability_badges: vec![
-                    "chat".into(),
-                    "embeddings".into(),
-                    "structured_output".into(),
-                    "tools".into(),
-                    "vision".into(),
-                ],
-                best_evidence: Some(EvidenceSource::ProviderDeclared),
-                max_context_limit: Some(131_072),
-                locality_note: external_loopback_locality_note("LM Studio"),
-                health_status: Some("ready".into()),
-                server_version: Some("0.3.99".into()),
-                caveat_badges: vec!["External · Unverified".into()],
-            },
-            DiscoveredLocalServer {
-                kind: "mlx-serve".into(),
-                base_url: "http://127.0.0.1:11234".into(),
-                models: Vec::new(),
-                model_capabilities: BTreeMap::new(),
-                capability_badges: Vec::new(),
-                best_evidence: None,
-                max_context_limit: None,
-                locality_note: external_loopback_locality_note("mlx-serve"),
-                health_status: Some("warming".into()),
-                server_version: Some("v26.11.0".into()),
-                caveat_badges: vec![
-                    "External · Unverified".into(),
-                    "Warming model (HTTP 503)".into(),
-                    "Upgrade v26.11.0 to v26.12.4+".into(),
-                ],
-            },
-        ],
+        BreakUiMode::One => {
+            let mut server = preview("Ollama", 11434, Some(32_768));
+            let model = "qwen3:8b".to_owned();
+            server
+                .model_capabilities
+                .insert(model.clone(), server.capability_badges.clone());
+            server.models.push(model);
+            vec![server]
+        }
+        BreakUiMode::WorstCase => {
+            let mut studio = preview("LM Studio", 1234, Some(131_072));
+            studio.models = vec![
+                "organization-with-very-long-name/qwen3-vl-235b-a22b-ud-q3-k-xl-preview".into(),
+                "nomic-embed-text-v1.5".into(),
+            ];
+            studio.capability_badges =
+                ["chat", "embeddings", "structured_output", "tools", "vision"]
+                    .map(str::to_owned)
+                    .into();
+            studio.server_version = Some("0.3.99".into());
+            let mut mlx = preview("mlx-serve", 11234, None);
+            mlx.health_status = Some("warming".into());
+            mlx.server_version = Some("v26.11.0".into());
+            mlx.caveat_badges.extend([
+                "Warming model (HTTP 503)".to_owned(),
+                "Upgrade v26.11.0 to v26.12.4+".to_owned(),
+            ]);
+            vec![studio, mlx]
+        }
         BreakUiMode::Huge => (0..12)
             .map(|i| DiscoveredLocalServer {
-                kind: if i % 2 == 0 { "Ollama" } else { "oMLX" }.into(),
-                base_url: format!("http://127.0.0.1:{}", 18_000 + i),
                 models: (0..4).map(|m| format!("preview-model-{i}-{m}")).collect(),
-                model_capabilities: BTreeMap::new(),
-                capability_badges: vec!["chat".into(), "tools".into()],
-                best_evidence: Some(EvidenceSource::ProviderDeclared),
-                max_context_limit: Some(65_536),
-                locality_note: external_loopback_locality_note("Ollama"),
-                health_status: Some("ready".into()),
-                server_version: None,
-                caveat_badges: vec!["External · Unverified".into()],
+                ..preview(pick(i % 2 == 0, "Ollama", "oMLX"), 18_000 + i, Some(65_536))
             })
             .collect(),
     }
@@ -3138,6 +2981,112 @@ fn break_ui_servers(mode: BreakUiMode) -> Vec<DiscoveredLocalServer> {
 // ============================================================================
 // 9. WorkspaceWindow Lifecycle, Triggers & Renderers
 // ============================================================================
+
+fn choice_kind(selected: bool) -> Btn {
+    if selected { Btn::Primary } else { Btn::Ghost }
+}
+
+impl DiscoveredLocalServer {
+    fn model_summary(&self) -> String {
+        let count = self.models.len();
+        let mut summary = human_plural(count, "model", "models");
+        if count == 0 {
+            summary.push_str(" loaded");
+        }
+        for (ix, model) in self.models.iter().take(3).enumerate() {
+            summary.push_str(pick(ix == 0, ": ", ", "));
+            summary.push_str(&middle_truncate(model, 44));
+        }
+        if count > 3 {
+            summary.push_str(&format!(" (+{} more)", count - 3));
+        }
+        if let Some(source) = self.best_evidence {
+            summary.push_str(" · ");
+            summary.push_str(source.label());
+        }
+        if let Some(limit) = self.max_context_limit {
+            summary.push_str(&format!(" · max ctx {limit}"));
+        }
+        summary
+    }
+
+    fn badges(&self, cx: &App) -> Option<Div> {
+        if self.capability_badges.is_empty() && self.caveat_badges.is_empty() {
+            return None;
+        }
+        let caps = self
+            .capability_badges
+            .iter()
+            .map(|cap| status_pill(cap.clone(), NoticeTone::InfoBlue, cx));
+        let caveats = self.caveat_badges.iter().map(|cav| {
+            let tone = if cav.contains("RAM-Only") {
+                NoticeTone::LiveGreen
+            } else {
+                NoticeTone::SecurityOrange
+            };
+            status_pill(cav.clone(), tone, cx)
+        });
+        Some(wrap_bar().gap_1().children(caps).children(caveats))
+    }
+}
+
+/// A late background result may update only the run that started it.
+struct EngineRun {
+    ui: WeakEntity<LocalUiState>,
+    generation: fn(&LocalEnginesState) -> u64,
+    expected: u64,
+}
+
+impl EngineRun {
+    fn active(&self, cx: &AsyncApp, active: impl FnOnce(&LocalEnginesState) -> bool) -> bool {
+        self.ui
+            .read_with(cx, |s, _| {
+                (self.generation)(&s.engines) == self.expected && active(&s.engines)
+            })
+            .unwrap_or(false)
+    }
+
+    fn try_update(
+        &self,
+        cx: &mut AsyncApp,
+        apply: impl FnOnce(&mut LocalEnginesState) -> Option<()>,
+    ) -> bool {
+        self.ui
+            .update(cx, |s, cx| {
+                if (self.generation)(&s.engines) != self.expected || apply(&mut s.engines).is_none()
+                {
+                    return false;
+                }
+                cx.notify();
+                true
+            })
+            .unwrap_or(false)
+    }
+
+    fn update(&self, cx: &mut AsyncApp, apply: impl FnOnce(&mut LocalEnginesState)) {
+        self.try_update(cx, |engines| {
+            apply(engines);
+            Some(())
+        });
+    }
+
+    fn install(
+        &self,
+        window: &WeakEntity<WorkspaceWindow>,
+        service_generation: u64,
+        cancel: &AtomicBool,
+        cx: &mut AsyncApp,
+        attach: impl FnOnce(&mut LocalEnginesState) -> Option<()>,
+    ) -> bool {
+        window
+            .read_with(cx, |this, cx| {
+                this.engine_session_current(service_generation, cx)
+            })
+            .unwrap_or(false)
+            && !cancel.load(Ordering::Acquire)
+            && self.try_update(cx, attach)
+    }
+}
 
 fn engine_notice(
     (id, text_id): (&'static str, &'static str),
@@ -3268,12 +3217,11 @@ impl WorkspaceWindow {
         &self,
         service_gen: u64,
         cancel: Arc<AtomicBool>,
-        (generation, expected): (fn(&LocalEnginesState) -> u64, u64),
+        run: EngineRun,
         work: impl FnOnce(&Path, &AtomicBool) -> T + Send + 'static,
         apply: impl FnOnce(&mut LocalEnginesState, T) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let weak_ent = local_ui_entity(&self.window_id, cx).downgrade();
         let data_dir = self.service.data_dir();
         let cancel_bg = Arc::clone(&cancel);
         cx.spawn(async move |weak, cx| {
@@ -3284,18 +3232,14 @@ impl WorkspaceWindow {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let _ = weak.update(cx, |this, cx| {
-                if !this.engine_session_current(service_gen, cx) {
-                    return;
-                }
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if generation(&s.engines) == expected {
-                        apply(&mut s.engines, result);
-                        cx.notify();
-                    }
-                });
-                cx.notify();
-            });
+            if !weak
+                .read_with(cx, |this, cx| this.engine_session_current(service_gen, cx))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            run.update(cx, |engines| apply(engines, result));
+            let _ = weak.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -3328,7 +3272,7 @@ impl WorkspaceWindow {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let (captured_gen, custom_endpoints, cfg_loaded) = ent.update(cx, |s, cx| {
+        let (run, custom_endpoints, cfg_loaded) = ent.update(cx, |s, cx| {
             s.engines.scan_gen = s.engines.scan_gen.saturating_add(1);
             s.engines.active_scan = Some(ActiveScanHandle {
                 cancel: Arc::clone(&cancel),
@@ -3337,7 +3281,7 @@ impl WorkspaceWindow {
             s.engines.last_scan_at = Some(Instant::now());
             cx.notify();
             (
-                s.engines.scan_gen,
+                s.engines.capture_run(&ent, |e| e.scan_gen),
                 s.engines.config.custom_endpoints.clone(),
                 s.engines.config_loaded,
             )
@@ -3345,7 +3289,7 @@ impl WorkspaceWindow {
         self.spawn_engine_probe(
             sess.service_generation,
             cancel,
-            (|e| e.scan_gen, captured_gen),
+            run,
             move |data_dir, cancel| {
                 let eps = if cfg_loaded {
                     custom_endpoints
@@ -3372,10 +3316,10 @@ impl WorkspaceWindow {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn trigger_mlx_detection(&self, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked || self.service.is_fixture_mode() {
-            return;
-        }
-        if self.is_any_break_ui_active(cx) {
+        if self.session.read(cx).locked
+            || self.service.is_fixture_mode()
+            || self.is_any_break_ui_active(cx)
+        {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -3411,39 +3355,35 @@ impl WorkspaceWindow {
         if sess.locked || self.service.is_fixture_mode() {
             return;
         }
-        let (break_mode, kind, bin_opt, model_raw) = {
-            let s = ent.read(cx);
-            let k = s.engines.mlx_selected_kind;
-            let b = s
-                .engines
-                .mlx_detection
-                .binaries
-                .iter()
-                .find(|x| x.kind == k)
-                .cloned();
-            let m = read_input_trimmed(&s.engines.inputs.mlx_model_path, cx);
-            (self.break_ui_mode(cx), k, b, m)
-        };
-        if break_mode != BreakUiMode::Normal {
+        let engines = &ent.read(cx).engines;
+        let kind = engines.mlx_selected_kind;
+        let bin = engines
+            .mlx_detection
+            .binaries
+            .iter()
+            .find(|b| b.kind == kind);
+        let model_raw = read_input_trimmed(&engines.inputs.mlx_model_path, cx);
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return;
         }
-        let Some(bin) = bin_opt else {
+        let report_error = |message: String, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| {
-                s.engines.mlx_error = Some(format!(
-                    "{} binary is not installed. Detect runtimes after installing.",
-                    kind.label()
-                ));
+                s.engines.mlx_error = Some(message);
                 cx.notify();
             });
-            return;
+        };
+        let Some(bin) = bin.cloned() else {
+            let name = kind.label();
+            return report_error(
+                format!("{name} binary is not installed. Detect runtimes after installing."),
+                cx,
+            );
         };
         if model_raw.is_empty() {
-            ent.update(cx, |s, cx| {
-                s.engines.mlx_error =
-                    Some("Choose a local MLX model folder before starting.".into());
-                cx.notify();
-            });
-            return;
+            return report_error(
+                "Choose a local MLX model folder before starting.".into(),
+                cx,
+            );
         }
         let model_path = expand_tilde(&model_raw);
         let model_label = model_path
@@ -3454,7 +3394,7 @@ impl WorkspaceWindow {
         let data_dir = self.service.data_dir();
         let cancel = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let captured_gen = ent.update(cx, |s, cx| {
+        let run = ent.update(cx, |s, cx| {
             s.engines.stop_managed_mlx();
             s.engines.mlx_runtime_gen = s.engines.mlx_runtime_gen.saturating_add(1);
             s.engines.mlx_error = None;
@@ -3471,20 +3411,16 @@ impl WorkspaceWindow {
                 tmp_dir: None,
             });
             cx.notify();
-            s.engines.mlx_runtime_gen
+            s.engines.capture_run(&ent, |e| e.mlx_runtime_gen)
         });
         let expected_svc_gen = sess.service_generation;
-        let weak_ent = ent.downgrade();
         let cancel_spawn = Arc::clone(&cancel);
         cx.spawn(async move |weak_self, cx| {
             let fail_mlx = |msg: String, cx: &mut AsyncApp| {
-                let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.mlx_runtime_gen == captured_gen {
-                        s.engines.mlx_handle = None;
-                        s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
-                        s.engines.mlx_error = Some(msg);
-                        cx.notify();
-                    }
+                run.update(cx, |engines| {
+                    engines.mlx_handle = None;
+                    engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
+                    engines.mlx_error = Some(msg);
                 });
                 let _ = weak_self.update(cx, |_, cx| cx.notify());
             };
@@ -3504,33 +3440,18 @@ impl WorkspaceWindow {
             let pid = child.id();
             let job = ProcessJobObject::attach_pid(pid).ok();
             *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-            let installed = weak_self
-                .read_with(cx, |this, cx| {
-                    this.engine_session_current(expected_svc_gen, cx)
-                })
-                .unwrap_or(false)
-                && !cancel.load(Ordering::Acquire)
-                && weak_ent
-                    .update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen != captured_gen {
-                            return false;
-                        }
-                        if let Some(h) = s.engines.mlx_handle.as_mut() {
-                            h._job = job;
-                            h.tmp_dir = Some(tmp_dir.clone());
-                        } else {
-                            return false;
-                        }
-                        s.engines.mlx_phase = ManagedMlxPhase::Starting {
-                            kind,
-                            port,
-                            model_label: model_label.clone(),
-                            stage: format!("Waiting for 127.0.0.1:{port}/health…"),
-                        };
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
+            let installed = run.install(&weak_self, expected_svc_gen, &cancel, cx, |engines| {
+                let handle = engines.mlx_handle.as_mut()?;
+                handle._job = job;
+                handle.tmp_dir = Some(tmp_dir.clone());
+                engines.mlx_phase = ManagedMlxPhase::Starting {
+                    kind,
+                    port,
+                    model_label: model_label.clone(),
+                    stage: format!("Waiting for 127.0.0.1:{port}/health…"),
+                };
+                Some(())
+            });
             if !installed {
                 terminate_child_async(&child_slot, Some(tmp_dir));
                 return;
@@ -3541,40 +3462,27 @@ impl WorkspaceWindow {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let base_url = format!("http://127.0.0.1:{port}");
             let deadline = Instant::now() + MLX_START_TIMEOUT;
-            let poll_child = move |cs: Arc<std::sync::Mutex<Option<std::process::Child>>>,
-                                   cn: Arc<AtomicBool>,
-                                   check_health: bool| {
-                let mut guard = cs.lock().unwrap_or_else(|e| e.into_inner());
-                let exited = guard
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .map(|st| st.to_string());
-                if exited.is_some() {
-                    *guard = None;
-                }
-                drop(guard);
-                let health = if exited.is_none() && check_health {
-                    Some(probe_server_health(
-                        addr,
-                        &cn,
-                        Instant::now() + PROBE_IO_TIMEOUT,
-                    ))
-                } else {
-                    None
-                };
-                (exited, health)
+            let poll_child = |check_health: bool, cx: &AsyncApp| {
+                let child = Arc::clone(&child_slot);
+                let cancel = Arc::clone(&cancel);
+                cx.background_executor().spawn(async move {
+                    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(exit) = guard.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                        *guard = None;
+                        return (Some(exit.to_string()), None);
+                    }
+                    drop(guard);
+                    let health =
+                        check_health.then(|| LoopbackProbe::managed(addr, &cancel).health());
+                    (None, health)
+                })
             };
             let mut ready = false;
             while Instant::now() < deadline {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let cs = Arc::clone(&child_slot);
-                let cn = Arc::clone(&cancel);
-                let (exited, health) = cx
-                    .background_executor()
-                    .spawn(async move { poll_child(cs, cn, true) })
-                    .await;
+                let (exited, health) = poll_child(true, cx).await;
                 let health = health.unwrap_or_default();
                 if cancel.load(Ordering::Acquire) {
                     return;
@@ -3597,41 +3505,35 @@ impl WorkspaceWindow {
                             )
                             .await;
                         let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-                        let _ = weak_ent.update(cx, |s, cx| {
-                            if s.engines.mlx_runtime_gen == captured_gen {
-                                s.engines.mlx_phase = ManagedMlxPhase::Running {
-                                    kind,
-                                    port,
-                                    base_url: base_url.clone(),
-                                    pid,
-                                    model_label: model_label.clone(),
-                                    served_model_id: served,
-                                    health: "ready".into(),
-                                    last_checked: ts,
-                                };
-                                cx.notify();
-                            }
+                        run.update(cx, |engines| {
+                            engines.mlx_phase = ManagedMlxPhase::Running {
+                                kind,
+                                port,
+                                base_url: base_url.clone(),
+                                pid,
+                                model_label: model_label.clone(),
+                                served_model_id: served,
+                                health: "ready".into(),
+                                last_checked: ts,
+                            };
                         });
                         let _ = weak_self.update(cx, |_, cx| cx.notify());
                         ready = true;
                         break;
                     }
-                    Some("loading") | Some("warming") => {
-                        let stage = if health.status.as_deref() == Some("loading") {
-                            "Loading weights (HTTP 503)…".into()
-                        } else {
-                            "Warming KV cache (HTTP 503)…".into()
-                        };
-                        let _ = weak_ent.update(cx, |s, cx| {
-                            if s.engines.mlx_runtime_gen == captured_gen {
-                                s.engines.mlx_phase = ManagedMlxPhase::Starting {
-                                    kind,
-                                    port,
-                                    model_label: model_label.clone(),
-                                    stage,
-                                };
-                                cx.notify();
-                            }
+                    Some(status @ ("loading" | "warming")) => {
+                        let stage = pick(
+                            status == "loading",
+                            "Loading weights (HTTP 503)…",
+                            "Warming KV cache (HTTP 503)…",
+                        );
+                        run.update(cx, |engines| {
+                            engines.mlx_phase = ManagedMlxPhase::Starting {
+                                kind,
+                                port,
+                                model_label: model_label.clone(),
+                                stage: stage.into(),
+                            };
                         });
                     }
                     _ => {}
@@ -3649,23 +3551,13 @@ impl WorkspaceWindow {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let keep = weak_ent
-                    .read_with(cx, |s, _| {
-                        s.engines.mlx_runtime_gen == captured_gen && s.engines.mlx_handle.is_some()
-                    })
-                    .unwrap_or(false);
-                if !keep {
+                if !run.active(cx, |e| e.mlx_handle.is_some()) {
                     return;
                 }
                 let visible = weak_self
                     .read_with(cx, |this, cx| this.is_local_servers_visible(cx))
                     .unwrap_or(false);
-                let cs = Arc::clone(&child_slot);
-                let cn = Arc::clone(&cancel);
-                let (exited, health) = cx
-                    .background_executor()
-                    .spawn(async move { poll_child(cs, cn, visible) })
-                    .await;
+                let (exited, health) = poll_child(visible, cx).await;
                 if let Some(code) = exited {
                     fail_mlx(
                         format!("{} exited unexpectedly ({code}).", kind.label()),
@@ -3674,12 +3566,7 @@ impl WorkspaceWindow {
                     return;
                 }
                 if let Some(h) = health {
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen == captured_gen {
-                            s.engines.record_mlx_health(h);
-                            cx.notify();
-                        }
-                    });
+                    run.update(cx, |e| e.record_mlx_health(h));
                     let _ = weak_self.update(cx, |_, cx| cx.notify());
                 }
             }
@@ -3698,26 +3585,18 @@ impl WorkspaceWindow {
             return;
         }
         let ent = local_ui_entity(&self.window_id, cx);
-        let (captured_gen, port, cancel) = {
-            let s = ent.read(cx);
-            let Some(handle) = s.engines.mlx_handle.as_ref() else {
-                return;
-            };
-            match &s.engines.mlx_phase {
-                ManagedMlxPhase::Running { port, .. } => {
-                    (s.engines.mlx_runtime_gen, *port, Arc::clone(&handle.cancel))
-                }
-                _ => return,
-            }
+        let engines = &ent.read(cx).engines;
+        let (Some(handle), ManagedMlxPhase::Running { port, .. }) =
+            (&engines.mlx_handle, &engines.mlx_phase)
+        else {
+            return;
         };
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
         self.spawn_engine_probe(
             expected_svc_gen,
-            cancel,
-            (|e| e.mlx_runtime_gen, captured_gen),
-            move |_, cancel| {
-                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                probe_server_health(addr, cancel, Instant::now() + PROBE_IO_TIMEOUT)
-            },
+            Arc::clone(&handle.cancel),
+            engines.capture_run(&ent, |e| e.mlx_runtime_gen),
+            move |_, cancel| LoopbackProbe::managed(addr, cancel).health(),
             LocalEnginesState::record_mlx_health,
             cx,
         );
@@ -3773,19 +3652,19 @@ impl WorkspaceWindow {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let captured_gen = ent.update(cx, |s, cx| {
+        let run = ent.update(cx, |s, cx| {
             s.engines.lora_probe_gen = s.engines.lora_probe_gen.saturating_add(1);
             s.engines.lora_probe_handle = Some(ActiveScanHandle {
                 cancel: Arc::clone(&cancel),
             });
             s.engines.lora_probing = true;
             cx.notify();
-            s.engines.lora_probe_gen
+            s.engines.capture_run(&ent, |e| e.lora_probe_gen)
         });
         self.spawn_engine_probe(
             sess.service_generation,
             cancel,
-            (|e| e.lora_probe_gen, captured_gen),
+            run,
             probe_lora_toolchain_blocking,
             |engines, report| {
                 engines.lora_probing = false;
@@ -3804,12 +3683,12 @@ impl WorkspaceWindow {
         let expected_svc_gen = sess.service_generation;
         let ent = local_ui_entity(&self.window_id, cx);
         let e = &ent.read(cx).engines;
-        let (title, directories, captured_gen, input) = match target {
+        let (title, directories, run, input) = match target {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             EnginePath::Mlx => (
                 "Choose Local MLX Model Folder",
                 true,
-                e.mlx_runtime_gen,
+                e.capture_run(&ent, |e| e.mlx_runtime_gen),
                 e.inputs.mlx_model_path.clone(),
             ),
             EnginePath::Dataset(directories) => (
@@ -3819,11 +3698,10 @@ impl WorkspaceWindow {
                     "Choose Scrubbed JSONL Dataset File",
                 ),
                 directories,
-                e.lora_run_gen,
+                e.capture_run(&ent, |e| e.lora_run_gen),
                 e.inputs.lora_dataset_path.clone(),
             ),
         };
-        let weak_ent = ent.downgrade();
         let win_h = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
@@ -3843,25 +3721,14 @@ impl WorkspaceWindow {
                     this.engine_session_current(expected_svc_gen, cx)
                 })
                 .unwrap_or(false)
-                && weak_ent
-                    .read_with(cx, |s, _| {
-                        let e = &s.engines;
-                        match target {
-                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                            EnginePath::Mlx => {
-                                e.mlx_runtime_gen == captured_gen
-                                    && !matches!(
-                                        e.mlx_phase,
-                                        ManagedMlxPhase::Starting { .. }
-                                            | ManagedMlxPhase::Running { .. }
-                                    )
-                            }
-                            EnginePath::Dataset(_) => {
-                                e.lora_run_gen == captured_gen && !e.lora_run.running
-                            }
-                        }
-                    })
-                    .unwrap_or(false);
+                && run.active(cx, |e| match target {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    EnginePath::Mlx => !matches!(
+                        e.mlx_phase,
+                        ManagedMlxPhase::Starting { .. } | ManagedMlxPhase::Running { .. }
+                    ),
+                    EnginePath::Dataset(_) => !e.lora_run.running,
+                });
             if !still_valid {
                 return;
             }
@@ -4004,7 +3871,7 @@ impl WorkspaceWindow {
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let total_iters = form.values.computed_iters;
         let uses_remote = !form.is_local_model;
-        let captured_gen = ent.update(cx, |s, cx| {
+        let run = ent.update(cx, |s, cx| {
             s.engines.lora_run_gen = s.engines.lora_run_gen.saturating_add(1);
             s.engines.lora_action_error = None;
             s.engines.lora_action_notice = None;
@@ -4024,14 +3891,13 @@ impl WorkspaceWindow {
                 _job: None,
             });
             cx.notify();
-            s.engines.lora_run_gen
+            s.engines.capture_run(&ent, |e| e.lora_run_gen)
         });
         let data_dir = self.service.data_dir();
         let data_dir_done = data_dir.clone();
         let expected_svc_gen = sess.service_generation;
         let offline_env = !online_ok || form.is_local_model;
         let cancel_prep = Arc::clone(&cancel);
-        let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
             let prep = cx
                 .background_executor()
@@ -4049,15 +3915,16 @@ impl WorkspaceWindow {
                     if let Some(reason) = schema_incompatibility_reason(runner, detected_schema) {
                         return Err(reason.into());
                     }
-                    let mut cmd_bin_and_args: Option<Command> = None;
-                    if runner == LoraRunnerKind::Sidecar {
+                    let sidecar = if runner == LoraRunnerKind::Sidecar {
                         let bin = toolchain
                             .sidecar_path
-                            .clone()
-                            .ok_or_else(|| "cloak-lora-runner missing.".to_string())?;
-                        verify_lora_sidecar(&bin)?;
-                        cmd_bin_and_args = Some(Command::new(bin));
-                    }
+                            .as_ref()
+                            .ok_or("cloak-lora-runner missing.")?;
+                        verify_lora_sidecar(bin)?;
+                        Some(Command::new(bin))
+                    } else {
+                        None
+                    };
                     if cancel_prep.load(Ordering::Acquire) {
                         return Err("Cancelled before launch.".into());
                     }
@@ -4068,29 +3935,24 @@ impl WorkspaceWindow {
                         runner.label(),
                         runner == LoraRunnerKind::MlxLm,
                     )?;
-                    let mut cmd = match runner {
-                        LoraRunnerKind::Sidecar => {
-                            let mut command = cmd_bin_and_args
-                                .ok_or_else(|| "cloak-lora-runner missing.".to_string())?;
-                            command.arg("--config").arg(&recipe_path);
+                    let mut cmd = if let Some(mut command) = sidecar {
+                        command.arg("--config").arg(&recipe_path);
+                        command
+                    } else {
+                        let python = toolchain
+                            .python_path
+                            .ok_or("Python 3 interpreter missing.")?;
+                        let mut command = Command::new(python);
+                        command.arg("-u");
+                        if runner == LoraRunnerKind::MlxLm {
+                            command.args(&job.argv);
+                        } else {
                             command
+                                .arg(out_dir.join("train_unsloth.py"))
+                                .arg("--config")
+                                .arg(&recipe_path);
                         }
-                        LoraRunnerKind::MlxLm | LoraRunnerKind::Unsloth => {
-                            let python = toolchain
-                                .python_path
-                                .ok_or_else(|| "Python 3 interpreter missing.".to_string())?;
-                            let mut command = Command::new(python);
-                            command.arg("-u");
-                            if runner == LoraRunnerKind::MlxLm {
-                                command.args(&job.argv);
-                            } else {
-                                command
-                                    .arg(out_dir.join("train_unsloth.py"))
-                                    .arg("--config")
-                                    .arg(&recipe_path);
-                            }
-                            command
-                        }
+                        command
                     };
                     cmd.env("PYTHONUNBUFFERED", "1")
                         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -4127,14 +3989,11 @@ impl WorkspaceWindow {
             let (job, mut child) = match prep {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.lora_run_gen == captured_gen {
-                            s.engines.lora_run_handle = None;
-                            s.engines.lora_run.running = false;
-                            s.engines.lora_run.status_line = Some("Failed to start.".into());
-                            s.engines.lora_action_error = Some(err);
-                            cx.notify();
-                        }
+                    run.update(cx, |engines| {
+                        engines.lora_run_handle = None;
+                        engines.lora_run.running = false;
+                        engines.lora_run.status_line = Some("Failed to start.".into());
+                        engines.lora_action_error = Some(err);
                     });
                     let _ = weak_self.update(cx, |_, cx| cx.notify());
                     return;
@@ -4146,41 +4005,23 @@ impl WorkspaceWindow {
             let job_id = job.job_id.clone();
             let out_dir_str = job.spec.adapter_out_dir.clone();
             *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-            let accepted = weak_self
-                .read_with(cx, |this, cx| {
-                    this.engine_session_current(expected_svc_gen, cx)
-                })
-                .unwrap_or(false)
-                && !cancel.load(Ordering::Acquire)
-                && weak_ent
-                    .update(cx, |s, cx| {
-                        if s.engines.lora_run_gen != captured_gen {
-                            return false;
-                        }
-                        if let Some(h) = s.engines.lora_run_handle.as_mut() {
-                            h._job = job_obj;
-                        } else {
-                            return false;
-                        }
-                        s.engines.lora_run.job_id = Some(job_id.clone());
-                        s.engines.lora_run.output_dir = Some(out_dir_str.clone());
-                        s.engines.lora_run.status_line =
-                            Some(format!("Running {} → {out_dir_str}", runner.label()));
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
+            let accepted = run.install(&weak_self, expected_svc_gen, &cancel, cx, |engines| {
+                let handle = engines.lora_run_handle.as_mut()?;
+                handle._job = job_obj;
+                engines.lora_run.job_id = Some(job_id.clone());
+                engines.lora_run.output_dir = Some(out_dir_str.clone());
+                engines.lora_run.status_line =
+                    Some(format!("Running {} → {out_dir_str}", runner.label()));
+                Some(())
+            });
             if !accepted {
                 terminate_child_async(&child_slot, None);
                 if !suppress_persist.load(Ordering::Acquire) {
-                    let dd = data_dir_done.clone();
-                    let jid = job_id.clone();
-                    let _ =
-                        cx.background_executor()
-                            .spawn(async move {
-                                update_lora_job_status(&dd, &jid, "cancelled", None, true)
-                            })
-                            .await;
+                    cx.background_executor()
+                        .spawn(async move {
+                            update_lora_job_status(&data_dir_done, &job_id, "cancelled", None, true)
+                        })
+                        .await;
                 }
                 return;
             }
@@ -4287,17 +4128,14 @@ impl WorkspaceWindow {
                     }
                 }
                 if !batch_lines.is_empty() || batch_metric.is_some() {
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.lora_run_gen == captured_gen {
-                            let log = &mut s.engines.lora_run.log_tail;
-                            log.extend(batch_lines);
-                            while log.len() > MAX_LOG_TAIL_LINES {
-                                log.pop_front();
-                            }
-                            if let Some(pt) = batch_metric {
-                                s.engines.lora_run.latest_metric = Some(pt);
-                            }
-                            cx.notify();
+                    run.update(cx, |engines| {
+                        let log = &mut engines.lora_run.log_tail;
+                        log.extend(batch_lines);
+                        while log.len() > MAX_LOG_TAIL_LINES {
+                            log.pop_front();
+                        }
+                        if let Some(pt) = batch_metric {
+                            engines.lora_run.latest_metric = Some(pt);
                         }
                     });
                 }
@@ -4310,12 +4148,7 @@ impl WorkspaceWindow {
                             code.map_or_else(|| "unknown".into(), |c| c.to_string())
                         ),
                     };
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.lora_run_gen == captured_gen {
-                            s.engines.finish_lora_run(summary);
-                            cx.notify();
-                        }
-                    });
+                    run.update(cx, |e| e.finish_lora_run(summary));
                     let _ = weak_self.update(cx, |this, cx| {
                         if !this.session.read(cx).locked
                             && !suppress_persist.load(Ordering::Acquire)
@@ -4326,17 +4159,12 @@ impl WorkspaceWindow {
                     });
                     break;
                 }
-                let still_current = weak_ent
-                    .read_with(cx, |s, _| {
-                        s.engines.lora_run_gen == captured_gen && s.engines.lora_run.running
-                    })
-                    .unwrap_or(false);
+                let still_current = run.active(cx, |e| e.lora_run.running);
                 if closed {
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.lora_run_gen == captured_gen && s.engines.lora_run.running {
-                            s.engines.finish_lora_run("Training stream closed.".into());
-                            cx.notify();
-                        }
+                    run.try_update(cx, |e| {
+                        e.lora_run
+                            .running
+                            .then(|| e.finish_lora_run("Training stream closed.".into()))
                     });
                     break;
                 }
@@ -4412,23 +4240,24 @@ impl WorkspaceWindow {
         let live = (break_mode == BreakUiMode::Normal).then_some(&ui.engines);
         let disabled = sess.locked || live.is_none();
         let scanning = live.is_some_and(|state| state.scanning_servers);
-        let servers = live.map_or_else(
-            || break_ui_servers(break_mode),
-            |state| state.discovered_servers.clone(),
-        );
-        let last_scan = live.map_or_else(
-            || {
-                format!(
-                    "Preview mode ({}) — live ports not probed.",
-                    break_mode.label()
+        let previews;
+        let (servers, last_scan) = match live {
+            Some(state) => {
+                let label = state
+                    .last_scan_label
+                    .as_deref()
+                    .unwrap_or("Click Refresh Servers to probe listening loopback APIs.");
+                (&state.discovered_servers, label.to_owned())
+            }
+            None => {
+                previews = break_ui_servers(break_mode);
+                let mode = break_mode.label();
+                (
+                    &previews,
+                    format!("Preview mode ({mode}) — live ports not probed."),
                 )
-            },
-            |state| {
-                state.last_scan_label.clone().unwrap_or_else(|| {
-                    "Click Refresh Servers to probe listening loopback APIs.".into()
-                })
-            },
-        );
+            }
+        };
         let cfg = live.map(|state| state.config.clone()).unwrap_or_default();
         let custom_inp = ui.engines.inputs.custom_endpoint.clone();
         let profile_note = if sess.offline_session_enforced
@@ -4498,7 +4327,7 @@ impl WorkspaceWindow {
                     .child(Self::config_button(
                         "local-engines-routing-toggle",
                         pick(routing_on, "Pause Routing Pref", "Enable Routing Pref"),
-                        if routing_on { Btn::Primary } else { Btn::Ghost },
+                        choice_kind(routing_on),
                         disabled,
                         move |config| {
                             config.routing_enabled = !routing_on;
@@ -4543,7 +4372,7 @@ impl WorkspaceWindow {
                 .into_any_element(),
             );
         } else {
-            for (ix, srv) in servers.into_iter().enumerate() {
+            for (ix, srv) in servers.iter().enumerate() {
                 let is_approved = cfg.approved_server_url.as_deref() == Some(srv.base_url.as_str());
                 let (dot_tone, status_label) = match srv.health_status.as_deref() {
                     Some("warming") => (NoticeTone::SecurityOrange, "Warming"),
@@ -4552,103 +4381,41 @@ impl WorkspaceWindow {
                     _ => (NoticeTone::LiveGreen, "Verified loopback"),
                 };
                 let dot_hex = dot_tone.border_hex(cx.theme().is_dark());
-                let ver_part = srv
-                    .server_version
-                    .as_deref()
-                    .map(|v| format!(" · {v}"))
-                    .unwrap_or_default();
-                let ev_part = srv
-                    .best_evidence
-                    .map(|e| format!(" · {}", e.label()))
-                    .unwrap_or_default();
-                let ctx_part = srv
-                    .max_context_limit
-                    .map(|c| format!(" · max ctx {c}"))
-                    .unwrap_or_default();
-                let mut models_preview = human_plural(srv.models.len(), "model", "models");
-                if srv.models.is_empty() {
-                    models_preview.push_str(" loaded");
-                } else {
-                    let head: Vec<_> = srv
-                        .models
-                        .iter()
-                        .take(3)
-                        .map(|model| middle_truncate(model, 44))
-                        .collect();
-                    models_preview.push_str(": ");
-                    models_preview.push_str(&head.join(", "));
-                    let extra = srv.models.len() - head.len();
-                    if extra > 0 {
-                        models_preview.push_str(&format!(" (+{extra} more)"));
-                    }
+                let mut title = format!("{} · {}", srv.kind, srv.base_url);
+                if let Some(version) = &srv.server_version {
+                    title.push_str(" · ");
+                    title.push_str(version);
                 }
+                let heading = wrap_bar()
+                    .gap_1p5()
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(dot_hex)))
+                    .child(section_heading_xs(title))
+                    .child(status_pill(status_label, dot_tone, cx));
+                let url = srv.base_url.clone();
+                let kind = srv.kind.clone();
                 let approve = Self::config_button(
                     format!("loopback-srv-approve-{ix}"),
                     pick(is_approved, "Approved", "Approve Endpoint"),
-                    if is_approved {
-                        Btn::Ghost
-                    } else {
-                        Btn::Primary
-                    },
+                    choice_kind(!is_approved),
                     is_approved || disabled,
-                    {
-                        let url = srv.base_url.clone();
-                        let kind = srv.kind.clone();
-                        move |config| {
-                            let Some(canon) = canonicalize_loopback_to_numeric(&url) else {
-                                return Err("Refused non-loopback URL.".into());
-                            };
-                            config.approved_server_url = Some(canon.clone());
-                            config.approved_server_kind = Some(kind.clone());
-                            Ok(format!(
-                                "Approved {kind} ({canon}). Enable routing above when ready."
-                            ))
-                        }
+                    move |config| {
+                        let Some(canon) = canonicalize_loopback_to_numeric(&url) else {
+                            return Err("Refused non-loopback URL.".into());
+                        };
+                        config.approved_server_url = Some(canon.clone());
+                        config.approved_server_kind = Some(kind.clone());
+                        Ok(format!(
+                            "Approved {kind} ({canon}). Enable routing above when ready."
+                        ))
                     },
                     cx,
                 );
                 server_rows.push(
                     card_box(format!("loopback-srv-card-{ix}"), cx)
-                        .child(
-                            wrap_bar()
-                                .justify_between()
-                                .child(
-                                    wrap_bar()
-                                        .gap_1p5()
-                                        .child(div().size(px(8.)).rounded_full().bg(rgb(dot_hex)))
-                                        .child(section_heading_xs(format!(
-                                            "{} · {}{ver_part}",
-                                            srv.kind, srv.base_url
-                                        )))
-                                        .child(status_pill(status_label, dot_tone, cx)),
-                                )
-                                .child(approve),
-                        )
-                        .child(quiet_value(
-                            format!("{models_preview}{ev_part}{ctx_part}"),
-                            cx,
-                        ))
-                        .when(
-                            !srv.capability_badges.is_empty() || !srv.caveat_badges.is_empty(),
-                            |c| {
-                                c.child(
-                                    wrap_bar()
-                                        .gap_1()
-                                        .children(srv.capability_badges.iter().map(|cap| {
-                                            status_pill(cap.clone(), NoticeTone::InfoBlue, cx)
-                                        }))
-                                        .children(srv.caveat_badges.iter().map(|cav| {
-                                            let tone = if cav.contains("RAM-Only") {
-                                                NoticeTone::LiveGreen
-                                            } else {
-                                                NoticeTone::SecurityOrange
-                                            };
-                                            status_pill(cav.clone(), tone, cx)
-                                        })),
-                                )
-                            },
-                        )
-                        .child(quiet_value(srv.locality_note, cx))
+                        .child(wrap_bar().justify_between().child(heading).child(approve))
+                        .child(quiet_value(srv.model_summary(), cx))
+                        .children(srv.badges(cx))
+                        .child(quiet_value(srv.locality_note.clone(), cx))
                         .into_any_element(),
                 );
             }
@@ -4668,8 +4435,7 @@ impl WorkspaceWindow {
                         disabled,
                         cx.listener(move |this, _, _, cx| {
                             let raw = read_input_trimmed(&custom_inp_c, cx);
-                            let trimmed = raw.trim_end_matches('/');
-                            let normalized = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+                            let normalized = server_base(&raw);
                             let Some(canon) = canonicalize_loopback_to_numeric(normalized) else {
                                 this.update_local_ui(cx, |s| {
                                     s.engines.config_notice = None;
@@ -4772,10 +4538,7 @@ impl WorkspaceWindow {
         })
     }
 
-    fn collect_mlx_model_picks(
-        ui: &crate::spheres::local::state::LocalUiState,
-        mode: BreakUiMode,
-    ) -> Vec<(String, String, u64)> {
+    fn collect_mlx_model_picks(ui: &LocalUiState, mode: BreakUiMode) -> Vec<(String, String, u64)> {
         if mode != BreakUiMode::Normal {
             return Vec::new();
         }
@@ -4919,11 +4682,7 @@ impl WorkspaceWindow {
                             btn(
                                 id,
                                 kind.label(),
-                                if selected_kind == kind {
-                                    Btn::Primary
-                                } else {
-                                    Btn::Ghost
-                                },
+                                choice_kind(selected_kind == kind),
                                 selection_disabled,
                                 cx.listener(move |this, _, _, cx| {
                                     this.update_local_ui(cx, |s| {

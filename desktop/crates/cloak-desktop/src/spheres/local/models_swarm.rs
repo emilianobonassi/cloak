@@ -25,8 +25,8 @@ use crate::spheres::local::state::{
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::local_models_studio::{
-    CompatibilityVerdict, HfInspectConfig, HfRepoInspection, HfSearchResponse, ModelArtifact,
-    StudioError, inspect_hf_gguf_repo, inspect_hf_mlx_repo, is_apple_silicon_host,
+    ArtifactProvenance, CompatibilityVerdict, HfInspectConfig, HfRepoInspection, HfSearchResponse,
+    ModelArtifact, StudioError, inspect_hf_gguf_repo, inspect_hf_mlx_repo, is_apple_silicon_host,
     normalize_hf_repo_id, search_hf_gguf_repos, search_hf_mlx_repos,
 };
 use cloak_core::models::{
@@ -51,7 +51,7 @@ use cloak_ui_kit::{
     btn_pair, card_box, choice_btn, col, end_truncate, format_bytes, format_thousands,
     grouped_rows, human_plural, input_bar, kv_sub, labeled_checkbox, metrics_rows, middle_truncate,
     page_header, pick, progress_bar, quiet_value, row_sub, row_wrap, section_card,
-    section_heading_sm, section_sub, selectable_mono, v_btn, v_ghost, wrap_bar,
+    section_heading_sm, section_sub, selectable_mono, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -195,6 +195,14 @@ impl SwarmUiState {
         let cell = &mut self.gens[slot as usize];
         *cell = cell.saturating_add(1);
         *cell
+    }
+
+    fn start_task(&mut self, slot: SwarmGen, cx: &Context<Self>) -> SwarmTask {
+        SwarmTask {
+            state: cx.weak_entity(),
+            slot,
+            generation: self.bump(slot),
+        }
     }
 
     fn is_gen(&self, slot: SwarmGen, expected: u64) -> bool {
@@ -379,8 +387,7 @@ impl WorkspaceWindow {
         let recommended = all_models
             .iter()
             .find(|m| m.recommended_for_host)
-            .or_else(|| all_models.first())
-            .cloned();
+            .or_else(|| all_models.first());
         let installed_count = all_models.iter().filter(|m| m.installed).count();
 
         local_page_shell("local-models-page")
@@ -415,7 +422,7 @@ impl WorkspaceWindow {
             })
             .when_some(recommended, |el, rec| {
                 el.child(render_recommended_model_card(
-                    &rec,
+                    rec,
                     hw.ram_gib,
                     active_dl.as_ref(),
                     online_ok,
@@ -880,14 +887,11 @@ impl WorkspaceWindow {
             None => "Checking OS confinement".into(),
         };
         let live_transfers = runtime_snap.map_or(&[][..], |s| s.live_transfers.as_slice());
-        let active_transfer_count = live_transfers
+        let active = live_transfers
             .iter()
-            .filter(|t| is_active_transfer_phase(&t.phase))
-            .count();
-        let active_seed_count = live_transfers
-            .iter()
-            .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
-            .count();
+            .filter(|t| is_active_transfer_phase(&t.phase));
+        let active_transfer_count = active.clone().count();
+        let active_seed_count = active.filter(|t| t.kind == "seed").count();
         let install_count = runtime_snap.map_or(0, |s| s.coordinator.installs.len());
         let snapshot_sub = runtime_snap
             .and_then(|s| s.snapshot_info.as_ref())
@@ -926,17 +930,12 @@ impl WorkspaceWindow {
             online_ok,
             posture_p2p_allowed,
         };
-        let pill_text = if active_seed_count > 0 {
-            "P2P Seeding Active"
+        let (pill_text, pill_tone) = if active_seed_count > 0 {
+            ("P2P Seeding Active", PrivacyBadgeTone::Caution)
         } else if seeding_on {
-            "Seeding Armed · Opt-in"
+            ("Seeding Armed · Opt-in", PrivacyBadgeTone::Caution)
         } else {
-            "Seeding OFF · Confined Swarm"
-        };
-        let pill_tone = if active_seed_count > 0 || seeding_on {
-            PrivacyBadgeTone::Caution
-        } else {
-            PrivacyBadgeTone::LocalOnly
+            ("Seeding OFF · Confined Swarm", PrivacyBadgeTone::LocalOnly)
         };
 
         local_page_shell("local-swarm-page")
@@ -987,17 +986,11 @@ impl WorkspaceWindow {
                 transport_choice,
                 ui_ent.read(cx),
                 sw,
-                online_ok,
-                posture_p2p_allowed,
+                downloads,
                 cx,
             ))
             .when_some(sw.pending_p2p_target.as_ref(), |el, target| {
-                el.child(render_swarm_p2p_confirm_card(
-                    target,
-                    online_ok,
-                    posture_p2p_allowed,
-                    cx,
-                ))
+                el.child(render_swarm_p2p_confirm_card(target, downloads, cx))
             })
             .child(render_swarm_reports_and_transfers(
                 sw,
@@ -1013,7 +1006,7 @@ impl WorkspaceWindow {
                         render_committed_install_row(
                             inst,
                             snap.seed_blocks.get(&inst.install_id).copied(),
-                            online_ok && posture_p2p_allowed && seeding_on,
+                            downloads.p2p_allowed() && seeding_on,
                             sw,
                             cx,
                         )
@@ -1054,10 +1047,21 @@ impl WorkspaceWindow {
         transport_choice: AnyElement,
         ui: &LocalUiState,
         sw: &SwarmUiState,
-        online_ok: bool,
-        posture_p2p_allowed: bool,
+        downloads: SwarmDownloads,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let cap_button = |id: &'static str, label: &'static str, adjust: fn(u32) -> u32| {
+            act_btn(
+                id,
+                label,
+                Btn::Ghost,
+                cx.listener(move |this, _, _, cx| {
+                    this.update_local_ui(cx, |s| {
+                        s.swarm_upload_kib_s = adjust(s.swarm_upload_kib_s)
+                    });
+                }),
+            )
+        };
         grouped_rows(
             "swarm-transport-group",
             [
@@ -1072,7 +1076,7 @@ impl WorkspaceWindow {
                             "swarm-seeding-toggle",
                             "Allow seeding",
                             ui.swarm_seeding_enabled,
-                            !online_ok || !posture_p2p_allowed,
+                            !downloads.p2p_allowed(),
                             cx.listener(|this, checked, _, cx| {
                                 let live = this.session.read(cx).clone();
                                 let allowed = direct_downloads_allowed(
@@ -1096,27 +1100,12 @@ impl WorkspaceWindow {
                                 }
                             }),
                         ))
-                        .child(act_btn(
-                            "swarm-cap-down",
-                            "-256 KiB/s",
-                            Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.update_local_ui(cx, |s| {
-                                    s.swarm_upload_kib_s =
-                                        s.swarm_upload_kib_s.saturating_sub(256).max(128)
-                                });
-                            }),
-                        ))
-                        .child(act_btn(
-                            "swarm-cap-up",
-                            "+256 KiB/s",
-                            Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.update_local_ui(cx, |s| {
-                                    s.swarm_upload_kib_s = (s.swarm_upload_kib_s + 256).min(16_384)
-                                });
-                            }),
-                        )),
+                        .child(cap_button("swarm-cap-down", "-256 KiB/s", |cap| {
+                            cap.saturating_sub(256).max(128)
+                        }))
+                        .child(cap_button("swarm-cap-up", "+256 KiB/s", |cap| {
+                            (cap + 256).min(16_384)
+                        })),
                     cx,
                 ),
                 row_sub(
@@ -1128,14 +1117,14 @@ impl WorkspaceWindow {
                             "swarm-sync-snapshot-btn",
                             pick(sw.syncing_snapshot, "Syncing…", "Sync OpenFace Snapshot"),
                             Btn::Primary,
-                            !online_ok || sw.syncing_snapshot,
+                            !downloads.online_ok || sw.syncing_snapshot,
                             cx.listener(|this, _, _, cx| this.trigger_openface_snapshot_sync(cx)),
                         ))
                         .child(btn(
                             "swarm-pirateface-load-btn",
                             pick(sw.fetching_pirateface, "Loading…", "PirateFace Spotlight"),
                             Btn::Ghost,
-                            !online_ok || sw.fetching_pirateface,
+                            !downloads.online_ok || sw.fetching_pirateface,
                             cx.listener(|this, _, _, cx| this.trigger_pirateface_home_fetch(cx)),
                         ))
                         .child(labeled_checkbox(
@@ -1307,26 +1296,23 @@ impl WorkspaceWindow {
         let captured_scan_gen = ent.read(cx).model_disk_scan_gen;
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let status = cx
+            let Some(status) = cx
                 .background_executor()
                 .spawn(async move {
-                    if !models_dir.is_dir() {
-                        return None;
-                    }
-                    Some(inspect_model_on_disk(&models_dir, spec))
+                    models_dir
+                        .is_dir()
+                        .then(|| inspect_model_on_disk(&models_dir, spec))
                 })
-                .await;
-            let Some(status) = status else {
+                .await
+            else {
                 return;
             };
             let matched = weak_ent
                 .update(cx, |s, cx| {
-                    if s.model_disk_scan_gen != captured_scan_gen {
-                        return false;
-                    }
-                    if s.active_download
-                        .as_ref()
-                        .is_some_and(|dl| dl.spec.id == status.spec.id)
+                    if s.model_disk_scan_gen != captured_scan_gen
+                        || s.active_download
+                            .as_ref()
+                            .is_some_and(|dl| dl.spec.id == status.spec.id)
                     {
                         return false;
                     }
@@ -1341,7 +1327,7 @@ impl WorkspaceWindow {
                 })
                 .unwrap_or(false);
             if matched {
-                let _ = weak_self.update(cx, |_, cx| cx.notify());
+                notify_models(&weak_self, false, cx);
             }
         })
         .detach();
@@ -1351,7 +1337,6 @@ impl WorkspaceWindow {
     /// encrypted KV cache metadata, and previously adopted Swarm pins (zero disk I/O in `render()`).
     pub(crate) fn refresh_local_models_disk_status(&self, cx: &mut Context<Self>) {
         let models_dir = self.local_models_dir();
-        let svc_bg = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let (captured_gen, captured_kv_gen, tracked_specs) = ent.update(cx, |s, _| {
             s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
@@ -1363,41 +1348,36 @@ impl WorkspaceWindow {
                 .collect();
             (s.model_disk_scan_gen, s.kv_cache_gen, specs)
         });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let (scanned, kv_snap, inf_policy, imported_models, pinned_store) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut found = scan_local_models_dir_readonly(&models_dir);
-                    if models_dir.is_dir() {
-                        for spec in tracked_specs {
-                            if !found.contains_key(&spec.id) {
-                                let st = inspect_model_on_disk(&models_dir, spec);
-                                if st.installed || st.has_partials || st.installed_bytes > 0 {
-                                    found.insert(st.spec.id.clone(), st);
-                                }
+        let svc_bg = self.service.clone();
+        Self::run_model_job(
+            &ent,
+            (|s| &mut s.model_disk_scan_gen, captured_gen),
+            move || {
+                let mut found = scan_local_models_dir_readonly(&models_dir);
+                if models_dir.is_dir() {
+                    for spec in tracked_specs {
+                        if !found.contains_key(&spec.id) {
+                            let st = inspect_model_on_disk(&models_dir, spec);
+                            if st.installed || st.has_partials || st.installed_bytes > 0 {
+                                found.insert(st.spec.id.clone(), st);
                             }
                         }
                     }
-                    let mut kv_snap = svc_bg.kv_cache_snapshot();
-                    let (disk_kv_n, disk_kv_b) = inspect_kv_cache_readonly(&svc_bg.data_dir());
-                    if kv_snap.entry_count == 0 && disk_kv_n > 0 {
-                        kv_snap.entry_count = disk_kv_n;
-                        kv_snap.used_bytes = disk_kv_b;
-                    }
-                    let inf_policy = svc_bg.local_inference_policy();
-                    let imported = svc_bg.studio_list_imported_models();
-                    let pinned = svc_bg.studio_list_pinned_artifacts();
-                    let _ = svc_bg.model_share_sync_pinned_adopted_models();
-                    (found, kv_snap, inf_policy, imported, pinned)
-                })
-                .await;
-            let mut disk_status_changed = false;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.model_disk_scan_gen != captured_gen {
-                    return;
                 }
-                disk_status_changed = s.observed_model_statuses.len() != scanned.len()
+                let mut kv_snap = svc_bg.kv_cache_snapshot();
+                let (disk_kv_n, disk_kv_b) = inspect_kv_cache_readonly(&svc_bg.data_dir());
+                if kv_snap.entry_count == 0 && disk_kv_n > 0 {
+                    kv_snap.entry_count = disk_kv_n;
+                    kv_snap.used_bytes = disk_kv_b;
+                }
+                let inf_policy = svc_bg.local_inference_policy();
+                let imported = svc_bg.studio_list_imported_models();
+                let pinned = svc_bg.studio_list_pinned_artifacts();
+                let _ = svc_bg.model_share_sync_pinned_adopted_models();
+                (found, kv_snap, inf_policy, imported, pinned)
+            },
+            move |s, (scanned, kv_snap, inf_policy, imported_models, pinned_store)| {
+                let disk_status_changed = s.observed_model_statuses.len() != scanned.len()
                     || s.observed_model_statuses.iter().any(|(k, prev)| {
                         scanned
                             .get(k)
@@ -1413,16 +1393,10 @@ impl WorkspaceWindow {
                 }
                 s.studio_imported_models = imported_models;
                 s.studio_pinned_store = pinned_store;
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |this, cx| {
-                if disk_status_changed {
-                    this.refresh_local_models_cache_async(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                disk_status_changed
+            },
+            cx,
+        );
     }
 
     /// Refreshes Wave 2A's off-lock `Arc<[LocalPickerModel]>` cache on GPUI's background
@@ -1472,60 +1446,40 @@ impl WorkspaceWindow {
             cx.notify();
             s.model_disk_scan_gen
         });
-        let weak_ent = ent.downgrade();
         let req_id = model_id.to_owned();
         let del_id = target_id.clone();
-        let name_for_task = display_name.to_owned();
-        cx.spawn(async move |weak_self, cx| {
-            let del_res = cx
-                .background_executor()
-                .spawn(async move { delete_curated_model_on_disk(&models_dir, &del_id) })
-                .await;
-            let mut deleted_ok = false;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.model_disk_scan_gen != captured_gen {
-                    return;
-                }
-                match del_res {
-                    Ok(out) => {
-                        deleted_ok = true;
-                        s.observed_model_statuses.remove(&target_id);
-                        s.observed_model_statuses.remove(&req_id);
-                        if s.selected_model_id.as_deref() == Some(req_id.as_str())
-                            || s.selected_model_id.as_deref() == Some(target_id.as_str())
-                        {
-                            s.selected_model_id = None;
-                        }
-                        let note = if out.removed_files.is_empty() && !out.removed_dir {
-                            format!("{name_for_task} was already absent from disk.")
-                        } else if out.preserved_sidecars.is_empty() {
-                            format!(
-                                "Deleted {name_for_task} ({}).",
-                                human_plural(out.removed_files.len(), "file", "files")
-                            )
-                        } else {
-                            format!(
-                                "Deleted {name_for_task} ({}; preserved {} shared sidecar).",
-                                human_plural(out.removed_files.len(), "file", "files"),
-                                out.preserved_sidecars.len()
-                            )
-                        };
-                        s.status_notice = Some(note);
-                    }
+        let name = display_name.to_owned();
+        Self::run_model_job(
+            &ent,
+            (|s| &mut s.model_disk_scan_gen, captured_gen),
+            move || delete_curated_model_on_disk(&models_dir, &del_id),
+            move |s, result| {
+                let out = match result {
+                    Ok(out) => out,
                     Err(err) => {
-                        s.status_notice = Some(format!("Could not delete {name_for_task}: {err}"));
+                        s.status_notice = Some(format!("Could not delete {name}: {err}"));
+                        return false;
+                    }
+                };
+                for id in [target_id, req_id] {
+                    s.observed_model_statuses.remove(&id);
+                    if s.selected_model_id.as_ref() == Some(&id) {
+                        s.selected_model_id = None;
                     }
                 }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |this, cx| {
-                if deleted_ok {
-                    this.refresh_local_models_cache_async(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                let files = human_plural(out.removed_files.len(), "file", "files");
+                let kept = out.preserved_sidecars.len();
+                s.status_notice = Some(if out.removed_files.is_empty() && !out.removed_dir {
+                    format!("{name} was already absent from disk.")
+                } else if kept == 0 {
+                    format!("Deleted {name} ({files}).")
+                } else {
+                    format!("Deleted {name} ({files}; preserved {kept} shared sidecar).")
+                });
+                true
+            },
+            cx,
+        );
     }
 
     fn handle_download_policy_blocked(
@@ -1711,18 +1665,12 @@ impl WorkspaceWindow {
             // If the Tokio worker is still blocked in connect/headers after 500ms, abort it now.
             let abort_gen = weak_ent
                 .update(cx, |s, _| {
-                    let still_same = s.download_gen == cancel_gen
-                        && s.active_download
-                            .as_ref()
-                            .is_some_and(|dl| dl.generation == cancel_gen && dl.cancelling);
-                    if !still_same {
+                    let dl = s.active_download.as_ref()?;
+                    if s.download_gen != cancel_gen || dl.generation != cancel_gen || !dl.cancelling
+                    {
                         return None;
                     }
-                    if let Some(mut dl) = s.active_download.take() {
-                        dl.cancel_and_abort();
-                    }
-                    s.download_gen = s.download_gen.saturating_add(1);
-                    Some(s.download_gen)
+                    Some(abort_download(s))
                 })
                 .ok()
                 .flatten();
@@ -1733,8 +1681,8 @@ impl WorkspaceWindow {
                 (weak_ent, weak_self),
                 (models_dir, spec),
                 abort_gen,
+                &display_name,
                 false,
-                move |st| format_cancelled_download_notice(&display_name, st),
                 cx,
             )
             .await;
@@ -1802,64 +1750,48 @@ impl WorkspaceWindow {
             }
         };
 
-        let total_bytes = active.total_bytes;
-        let total_files = active.total_files;
-        let spec_for_disconnect = active.spec.clone();
-        let models_dir_for_disconnect = active.models_dir.clone();
+        let disk = (active.models_dir.clone(), active.spec.clone());
         ent.update(cx, |s, cx| {
             s.blocked_download_label = None;
-            s.active_download = Some(active);
             s.status_notice = Some(format!(
                 "Connecting to download {display_name} ({} across {}, SHA-256 verified)…",
-                format_bytes(total_bytes),
-                human_plural(total_files, "file", "files")
+                format_bytes(active.total_bytes),
+                human_plural(active.total_files, "file", "files")
             ));
+            s.active_download = Some(active);
             cx.notify();
         });
         cx.notify();
 
         let weak_ent = ent.downgrade();
-        let name_for_task = display_name;
         cx.spawn(async move |weak_self, cx| {
             loop {
                 let mut latest_progress = None;
-                let mut finished_outcome = None;
-                let mut disconnected = false;
-                loop {
+                let (finished_outcome, disconnected) = loop {
                     match rx.try_recv() {
-                        Ok(ModelDownloadEvent::Progress(prog)) => {
-                            latest_progress = Some(prog);
-                        }
-                        Ok(ModelDownloadEvent::Finished(outcome)) => {
-                            finished_outcome = Some(*outcome);
-                            break;
-                        }
-                        Err(smol::channel::TryRecvError::Empty) => break,
-                        Err(smol::channel::TryRecvError::Closed) => {
-                            disconnected = true;
-                            break;
-                        }
+                        Ok(ModelDownloadEvent::Progress(prog)) => latest_progress = Some(prog),
+                        Ok(ModelDownloadEvent::Finished(outcome)) => break (Some(*outcome), false),
+                        Err(smol::channel::TryRecvError::Empty) => break (None, false),
+                        Err(smol::channel::TryRecvError::Closed) => break (None, true),
                     }
-                }
+                };
 
                 if let Some(prog) = latest_progress {
-                    let progress_notice = format_download_progress_notice(&name_for_task, &prog);
+                    let progress_notice = format_download_progress_notice(&display_name, &prog);
                     let keep = weak_ent
                         .update(cx, |s, cx| {
-                            if s.download_gen != next_gen {
+                            let Some(dl) = s.active_download.as_mut() else {
+                                return false;
+                            };
+                            if s.download_gen != next_gen || dl.generation != next_gen {
                                 return false;
                             }
-                            if let Some(dl) = s.active_download.as_mut()
-                                && dl.generation == next_gen
-                            {
-                                dl.last_progress = Some(prog);
-                                if !dl.cancelling {
-                                    s.status_notice = Some(progress_notice);
-                                }
-                                cx.notify();
-                                return true;
+                            dl.last_progress = Some(prog);
+                            if !dl.cancelling {
+                                s.status_notice = Some(progress_notice);
                             }
-                            false
+                            cx.notify();
+                            true
                         })
                         .unwrap_or(false);
                     let _ = weak_self.update(cx, |_, cx| cx.notify());
@@ -1882,14 +1814,14 @@ impl WorkspaceWindow {
                                 should_refresh_picker = true;
                                 let notice = if status.installed {
                                     format!(
-                                        "Installed and verified {name_for_task} ({} across {}, SHA-256 receipt {}).",
+                                        "Installed and verified {display_name} ({} across {}, SHA-256 receipt {}).",
                                         format_bytes(receipt.total_bytes),
                                         human_plural(receipt.files.len(), "file", "files"),
                                         receipt.receipt_id
                                     )
                                 } else {
                                     format!(
-                                        "Verification incomplete for {name_for_task} ({} on disk). Try downloading again.",
+                                        "Verification incomplete for {display_name} ({} on disk). Try downloading again.",
                                         format_bytes(status.installed_bytes)
                                     )
                                 };
@@ -1897,7 +1829,7 @@ impl WorkspaceWindow {
                             }
                             ModelDownloadOutcome::Cancelled { status } => {
                                 let notice =
-                                    format_cancelled_download_notice(&name_for_task, &status);
+                                    format_cancelled_download_notice(&display_name, &status);
                                 (status, notice)
                             }
                             ModelDownloadOutcome::Failed {
@@ -1909,19 +1841,14 @@ impl WorkspaceWindow {
                                 eprintln!(
                                     "cloak-desktop: model download failed ({kind:?}): {detail}"
                                 );
-                                (status, format!("Download failed for {name_for_task}: {message}"))
+                                (status, format!("Download failed for {display_name}: {message}"))
                             }
                         };
                         s.observed_model_statuses.insert(status.spec.id.clone(), status);
                         s.status_notice = Some(notice);
                         cx.notify();
                     });
-                    let _ = weak_self.update(cx, |this, cx| {
-                        if should_refresh_picker {
-                            this.refresh_local_models_cache_async(cx);
-                        }
-                        cx.notify();
-                    });
+                    notify_models(&weak_self, should_refresh_picker, cx);
                     break;
                 }
 
@@ -1933,15 +1860,12 @@ impl WorkspaceWindow {
                             if s.download_gen != next_gen || s.active_download.is_none() {
                                 return None;
                             }
-                            if let Some(mut dl) = s.active_download.take() {
-                                dl.cancel_and_abort();
-                            }
-                            s.download_gen = s.download_gen.saturating_add(1);
+                            let generation = abort_download(s);
                             s.status_notice = Some(format!(
-                                "Download stopped unexpectedly for {name_for_task}. Inspecting saved files on disk…"
+                                "Download stopped unexpectedly for {display_name}. Inspecting saved files on disk…"
                             ));
                             cx.notify();
-                            Some(s.download_gen)
+                            Some(generation)
                         })
                         .ok()
                         .flatten();
@@ -1949,28 +1873,10 @@ impl WorkspaceWindow {
                     if let Some(err_gen) = unexpected_gen {
                         finish_aborted_download_inspect(
                             (weak_ent, weak_self),
-                            (models_dir_for_disconnect, spec_for_disconnect),
+                            disk,
                             err_gen,
+                            &display_name,
                             true,
-                            move |status| {
-                                let saved =
-                                    status.installed_bytes.saturating_add(status.partial_bytes);
-                                if status.installed {
-                                    format!(
-                                        "Installed and verified {name_for_task} ({} on disk).",
-                                        format_bytes(status.installed_bytes)
-                                    )
-                                } else if saved > 0 {
-                                    format!(
-                                        "Download stopped unexpectedly for {name_for_task}. Saved {} on disk for resume.",
-                                        format_bytes(saved)
-                                    )
-                                } else {
-                                    format!(
-                                        "Download stopped unexpectedly for {name_for_task}. Try downloading again."
-                                    )
-                                }
-                            },
                             cx,
                         )
                         .await;
@@ -2013,15 +1919,13 @@ impl WorkspaceWindow {
         slot: SwarmGen,
         prepare: impl FnOnce(&mut SwarmUiState),
         cx: &mut Context<Self>,
-    ) -> (WeakEntity<SwarmUiState>, u64) {
-        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
-        let captured_gen = swarm_ent.update(cx, |s, cx| {
-            let generation = s.bump(slot);
+    ) -> SwarmTask {
+        swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+            let task = s.start_task(slot, cx);
             prepare(s);
             cx.notify();
-            generation
-        });
-        (swarm_ent.downgrade(), captured_gen)
+            task
+        })
     }
 
     fn spawn_swarm_bg<T: Send + 'static>(
@@ -2032,18 +1936,11 @@ impl WorkspaceWindow {
         done: impl FnOnce(&mut SwarmUiState, T) -> (Option<String>, bool) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let (weak_sw, captured_gen) = self.begin_swarm_task(slot, prepare, cx);
+        let task = self.begin_swarm_task(slot, prepare, cx);
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
             let res = cx.background_executor().spawn(async move { work() }).await;
-            apply_swarm_task_outcome(
-                &weak_sw,
-                &weak_ui,
-                &weak_self,
-                (slot, captured_gen),
-                |s| done(s, res),
-                cx,
-            );
+            task.finish(&weak_ui, &weak_self, |s| done(s, res), cx);
         })
         .detach();
     }
@@ -2057,27 +1954,15 @@ impl WorkspaceWindow {
         done: impl FnOnce(&mut SwarmUiState, T) -> (Option<String>, bool) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let (weak_sw, captured_gen) = self.begin_swarm_task(slot, prepare, cx);
+        let task = self.begin_swarm_task(slot, prepare, cx);
         let job = self.service.runtime_bridge().spawn(fut);
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
             let Ok(res) = job.await else {
-                let _ = weak_sw.update(cx, |s, cx| {
-                    if s.is_gen(slot, captured_gen) {
-                        on_cancel(s);
-                        cx.notify();
-                    }
-                });
+                let _ = task.update(cx, on_cancel);
                 return;
             };
-            apply_swarm_task_outcome(
-                &weak_sw,
-                &weak_ui,
-                &weak_self,
-                (slot, captured_gen),
-                |s| done(s, res),
-                cx,
-            );
+            task.finish(&weak_ui, &weak_self, |s| done(s, res), cx);
         })
         .detach();
     }
@@ -2091,35 +1976,26 @@ impl WorkspaceWindow {
             .read(cx)
             .bound_window_id;
         bind_swarm_window_lifecycle(&self.window_id, live_bound_win, &swarm_ent, cx);
-        let captured_gen = swarm_ent.update(cx, |s, _| s.bump(SwarmGen::PolicySync));
+        let task = swarm_ent.update(cx, |s, cx| s.start_task(SwarmGen::PolicySync, cx));
         let svc = self.service.clone();
         let job = self.service.runtime_bridge().spawn(async move {
             let outcome = svc.model_share_sync_live_policy().await;
             let snap = svc.model_share_snapshot().ok();
             (outcome, snap)
         });
-        let weak_sw = swarm_ent.downgrade();
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
             let (outcome, fresh_snap) = job
                 .await
                 .unwrap_or_else(|_| (Err("policy sync interrupted".into()), None));
-            let current = weak_sw
-                .update(cx, |s, cx| {
-                    if !s.is_gen(SwarmGen::PolicySync, captured_gen) {
-                        return false;
-                    }
-                    if let Some(snap) = fresh_snap {
-                        s.runtime_snapshot = Some(snap);
-                    }
-                    s.teardown_in_flight = false;
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !current {
+            let Some(()) = task.update(cx, |s| {
+                if let Some(snap) = fresh_snap {
+                    s.runtime_snapshot = Some(snap);
+                }
+                s.teardown_in_flight = false;
+            }) else {
                 return;
-            }
+            };
             if let Ok(outcome) = outcome {
                 if outcome.stopped_live > 0 {
                     set_weak_ui_notice(
@@ -2175,12 +2051,14 @@ impl WorkspaceWindow {
     /// posture, and locally verified offline OpenFace snapshot rows (zero disk I/O in `render()`).
     pub(crate) fn refresh_swarm_runtime_async(&self, cx: &mut Context<Self>) {
         let swarm_ent = swarm_ui_entity(&self.window_id, cx);
-        let (captured_gen, active_query) = swarm_ent.update(cx, |s, _| {
+        let (task, active_query) = swarm_ent.update(cx, |s, cx| {
             s.initialized = true;
-            (s.bump(SwarmGen::Snapshot), s.last_search_query.clone())
+            (
+                s.start_task(SwarmGen::Snapshot, cx),
+                s.last_search_query.clone(),
+            )
         });
         let svc = self.service.clone();
-        let weak_sw = swarm_ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
             let (posture, snap_res, offline_resp) = cx
                 .background_executor()
@@ -2195,16 +2073,12 @@ impl WorkspaceWindow {
                 })
                 .await;
             let has_active = snap_res.as_ref().is_ok_and(has_live_transfers);
-            let _ = weak_sw.update(cx, |s, cx| {
-                if !s.is_gen(SwarmGen::Snapshot, captured_gen) {
-                    return;
-                }
+            let _ = task.update(cx, |s| {
                 s.sandbox_posture = Some(posture);
                 if let Ok(snap) = snap_res {
                     s.runtime_snapshot = Some(snap);
                 }
                 s.set_catalog(offline_resp);
-                cx.notify();
             });
             let _ = weak_self.update(cx, |this, cx| {
                 if has_active && this.is_swarm_visible(cx) {
@@ -2401,6 +2275,19 @@ impl WorkspaceWindow {
         );
     }
 
+    fn set_pending_p2p_target(
+        &mut self,
+        target: Option<PendingSwarmTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = target.as_ref().map(|t| t.repo_id().to_owned());
+        swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+            s.pending_p2p_target = target;
+            cx.notify();
+        });
+        self.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = repo);
+    }
+
     fn handle_swarm_download_click(
         &mut self,
         target: PendingSwarmTarget,
@@ -2427,12 +2314,7 @@ impl WorkspaceWindow {
                     cx,
                 );
             }
-            let repo_label = target.repo_id().to_owned();
-            swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
-                s.pending_p2p_target = Some(target);
-                cx.notify();
-            });
-            self.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = Some(repo_label));
+            self.set_pending_p2p_target(Some(target), cx);
         } else {
             self.start_swarm_download_target(target, DownloadTransportMode::HttpsOnly, false, cx);
         }
@@ -2452,15 +2334,16 @@ impl WorkspaceWindow {
         OkMsg: FnOnce(&LiveTransferStatus) -> String + 'static,
         ErrMsg: FnOnce(E) -> String + 'static,
     {
-        let (weak_sw, captured_gen) = self.begin_swarm_task(SwarmGen::Action, prepare_sw, cx);
+        let task = self.begin_swarm_task(SwarmGen::Action, prepare_sw, cx);
         let job = self.service.runtime_bridge().spawn(fut);
         let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
         cx.spawn(async move |weak_self, cx| {
             let Ok(res) = job.await else {
                 return;
             };
-            let stale = weak_sw
-                .read_with(cx, |s, _| !s.is_gen(SwarmGen::Action, captured_gen))
+            let stale = task
+                .state
+                .read_with(cx, |s, _| !s.is_gen(task.slot, task.generation))
                 .unwrap_or(true);
             let seed_still_on = !require_seeding_enabled
                 || weak_ui
@@ -2508,11 +2391,7 @@ impl WorkspaceWindow {
     ) {
         self.ensure_local_session_policy_observer(cx);
         if !self.require_local_downloads_allowed(cx) {
-            swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
-                s.pending_p2p_target = None;
-                cx.notify();
-            });
-            return self.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = None);
+            return self.set_pending_p2p_target(None, cx);
         }
         let (profile, offline) = self.service.model_share_live_policy();
         let repo_label = target.repo_id().to_owned();
@@ -2687,7 +2566,7 @@ impl WorkspaceWindow {
     /// off-lock `Arc<[LocalPickerModel]>` cache on GPUI's background executor, and updates Local
     /// Chat selection so the exact `model_id` / filename is immediately usable.
     pub(crate) fn adopt_swarm_install_async(&mut self, install_id: String, cx: &mut Context<Self>) {
-        let (weak_sw, captured_gen) = self.begin_swarm_task(
+        let task = self.begin_swarm_task(
             SwarmGen::Adopt,
             |state| state.running_adopt_id = Some(install_id.clone()),
             cx,
@@ -2700,16 +2579,12 @@ impl WorkspaceWindow {
                 .background_executor()
                 .spawn(async move { svc.model_share_adopt_install_for_chat(&id_bg, true) })
                 .await;
-            let Ok(Some(result)) = weak_sw.update(cx, |state, cx| {
-                if !state.is_gen(SwarmGen::Adopt, captured_gen) {
-                    return None;
-                }
+            let Some(result) = task.update(cx, |state| {
                 state.running_adopt_id = None;
                 if let Ok(adopted) = &res {
                     state.last_adopted = Some(adopted.clone());
                 }
-                cx.notify();
-                Some(res)
+                res
             }) else {
                 return;
             };
@@ -2757,6 +2632,32 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn spawn_swarm_report<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+        &self,
+        slot: SwarmGen,
+        fields: fn(&mut SwarmUiState) -> (&mut bool, &mut Option<T>),
+        failure: impl std::fmt::Display + 'static,
+        work: impl FnOnce() -> Result<T, E> + Send + 'static,
+        summarize: impl FnOnce(&T) -> String + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_swarm_bg(
+            slot,
+            |s| *fields(s).0 = true,
+            work,
+            move |s, result| {
+                let (running, destination) = fields(s);
+                *running = false;
+                let notice = match result {
+                    Ok(report) => summarize(destination.insert(report)),
+                    Err(error) => format!("{failure}: {error}"),
+                };
+                (Some(notice), false)
+            },
+            cx,
+        );
+    }
+
     fn trigger_swarm_dedupe(&mut self, apply_cow: bool, cx: &mut Context<Self>) {
         if apply_cow
             && !local_ui_entity(&self.window_id, cx)
@@ -2769,28 +2670,26 @@ impl WorkspaceWindow {
             );
         }
         let share = self.service.model_share_service();
-        self.spawn_swarm_bg(
+        self.spawn_swarm_report(
             SwarmGen::Dedupe,
-            |s| s.running_dedupe = true,
+            |s| (&mut s.running_dedupe, &mut s.last_dedupe_report),
+            "Weight cache dedupe failed",
             move || share.dedupe_local_weights(&[], apply_cow),
-            move |s, res| {
-                s.running_dedupe = false;
-                store_swarm_report(&mut s.last_dedupe_report, res, "Weight cache dedupe failed", |report| {
-                    if apply_cow {
-                        format!(
-                            "CoW dedupe finished: {} file(s) deduplicated, {} reclaimed.",
-                            report.files_deduped,
-                            format_bytes(report.reclaimed_bytes)
-                        )
-                    } else {
-                        format!(
-                            "Dedupe dry-run scanned {} file(s): {} duplicate(s), {} reclaimable.",
-                            format_thousands(report.files_scanned as u64),
-                            format_thousands(report.duplicate_files as u64),
-                            format_bytes(report.reclaimable_bytes)
-                        )
-                    }
-                })
+            move |report| {
+                if apply_cow {
+                    format!(
+                        "CoW dedupe finished: {} file(s) deduplicated, {} reclaimed.",
+                        report.files_deduped,
+                        format_bytes(report.reclaimed_bytes)
+                    )
+                } else {
+                    format!(
+                        "Dedupe dry-run scanned {} file(s): {} duplicate(s), {} reclaimable.",
+                        format_thousands(report.files_scanned as u64),
+                        format_thousands(report.duplicate_files as u64),
+                        format_bytes(report.reclaimable_bytes)
+                    )
+                }
             },
             cx,
         );
@@ -2798,9 +2697,10 @@ impl WorkspaceWindow {
 
     fn trigger_swarm_cross_seed_scan(&mut self, cx: &mut Context<Self>) {
         let share = self.service.model_share_service();
-        self.spawn_swarm_bg(
+        self.spawn_swarm_report(
             SwarmGen::CrossSeed,
-            |s| s.running_cross_seed = true,
+            |s| (&mut s.running_cross_seed, &mut s.last_cross_seed_report),
+            "Cross-seed scan unavailable",
             move || {
                 let dirs: Vec<PathBuf> = share
                     .discover_model_cache_dirs()
@@ -2815,16 +2715,13 @@ impl WorkspaceWindow {
                 }
                 share.scan_cross_seed_dirs(&dirs).map_err(|e| e.to_string())
             },
-            |s, res| {
-                s.running_cross_seed = false;
-                store_swarm_report(&mut s.last_cross_seed_report, res, "Cross-seed scan unavailable", |report| {
-                    format!(
-                        "Cross-seed scan visited {} file(s): {} repo match(es) ({} full).",
-                        format_thousands(report.stats.files_visited as u64),
-                        format_thousands(report.stats.matched_repos as u64),
-                        format_thousands(report.stats.full_repos as u64),
-                    )
-                })
+            move |report| {
+                format!(
+                    "Cross-seed scan visited {} file(s): {} repo match(es) ({} full).",
+                    format_thousands(report.stats.files_visited as u64),
+                    format_thousands(report.stats.matched_repos as u64),
+                    format_thousands(report.stats.full_repos as u64),
+                )
             },
             cx,
         );
@@ -2875,25 +2772,17 @@ impl WorkspaceWindow {
 
     fn trigger_swarm_hf_export(&mut self, install_id: String, cx: &mut Context<Self>) {
         let share = self.service.model_share_service();
-        let id_bg = install_id.clone();
-        self.spawn_swarm_bg(
+        self.spawn_swarm_report(
             SwarmGen::Export,
-            |s| s.running_export = true,
-            move || share.export_install_to_hf_cache(&id_bg, None, true),
-            move |s, res| {
-                s.running_export = false;
-                store_swarm_report(
-                    &mut s.last_hf_export,
-                    res,
-                    &format!("HF cache export failed for {install_id}"),
-                    |report| {
-                        format!(
-                            "Exported {} to Hugging Face cache ({}, {} CoW clones).",
-                            report.repo_id,
-                            format_bytes(report.total_bytes),
-                            report.cow_clones
-                        )
-                    },
+            |s| (&mut s.running_export, &mut s.last_hf_export),
+            format!("HF cache export failed for {install_id}"),
+            move || share.export_install_to_hf_cache(&install_id, None, true),
+            move |report| {
+                format!(
+                    "Exported {} to Hugging Face cache ({}, {} CoW clones).",
+                    report.repo_id,
+                    format_bytes(report.total_bytes),
+                    report.cow_clones
                 )
             },
             cx,
@@ -2902,41 +2791,20 @@ impl WorkspaceWindow {
 
     fn trigger_swarm_ollama_export(&mut self, install_id: String, cx: &mut Context<Self>) {
         let share = self.service.model_share_service();
-        let id_bg = install_id.clone();
-        self.spawn_swarm_bg(
+        self.spawn_swarm_report(
             SwarmGen::Export,
-            |s| s.running_export = true,
-            move || share.export_install_to_ollama(&id_bg, None, false),
-            move |s, res| {
-                s.running_export = false;
-                store_swarm_report(
-                    &mut s.last_ollama_export,
-                    res,
-                    &format!("Ollama export failed for {install_id}"),
-                    |report| {
-                        format!(
-                            "Prepared Ollama Modelfile for {} ({}).",
-                            report.model_name, report.modelfile_path
-                        )
-                    },
+            |s| (&mut s.running_export, &mut s.last_ollama_export),
+            format!("Ollama export failed for {install_id}"),
+            move || share.export_install_to_ollama(&install_id, None, false),
+            move |report| {
+                format!(
+                    "Prepared Ollama Modelfile for {} ({}).",
+                    report.model_name, report.modelfile_path
                 )
             },
             cx,
         );
     }
-}
-
-fn store_swarm_report<T>(
-    destination: &mut Option<T>,
-    result: Result<T, impl std::fmt::Display>,
-    failure: &str,
-    summarize: impl FnOnce(&T) -> String,
-) -> (Option<String>, bool) {
-    let notice = match result {
-        Ok(report) => summarize(destination.insert(report)),
-        Err(error) => format!("{failure}: {error}"),
-    };
-    (Some(notice), false)
 }
 
 fn set_weak_ui_notice(weak_ui: &WeakEntity<LocalUiState>, msg: String, cx: &mut AsyncApp) {
@@ -2946,48 +2814,83 @@ fn set_weak_ui_notice(weak_ui: &WeakEntity<LocalUiState>, msg: String, cx: &mut 
     });
 }
 
-fn apply_swarm_task_outcome(
-    weak_sw: &WeakEntity<SwarmUiState>,
-    weak_ui: &WeakEntity<LocalUiState>,
-    weak_self: &WeakEntity<WorkspaceWindow>,
-    fence: (SwarmGen, u64),
-    done: impl FnOnce(&mut SwarmUiState) -> (Option<String>, bool),
-    cx: &mut AsyncApp,
-) {
-    let unlocked = weak_self
-        .update(cx, |this, _| {
-            this.service.snapshot().is_ok_and(|s| !s.locked)
-        })
-        .unwrap_or(false);
-    if !unlocked {
-        return;
+struct SwarmTask {
+    state: WeakEntity<SwarmUiState>,
+    slot: SwarmGen,
+    generation: u64,
+}
+
+impl SwarmTask {
+    fn update<T>(
+        &self,
+        cx: &mut AsyncApp,
+        apply: impl FnOnce(&mut SwarmUiState) -> T,
+    ) -> Option<T> {
+        self.state
+            .update(cx, |s, cx| {
+                if !s.is_gen(self.slot, self.generation) {
+                    return None;
+                }
+                let result = apply(s);
+                cx.notify();
+                Some(result)
+            })
+            .ok()
+            .flatten()
     }
-    let mut outcome = None;
-    let _ = weak_sw.update(cx, |s, cx| {
-        if s.is_gen(fence.0, fence.1) {
-            outcome = Some(done(s));
-            cx.notify();
+
+    fn finish(
+        self,
+        weak_ui: &WeakEntity<LocalUiState>,
+        weak_self: &WeakEntity<WorkspaceWindow>,
+        done: impl FnOnce(&mut SwarmUiState) -> (Option<String>, bool),
+        cx: &mut AsyncApp,
+    ) {
+        let unlocked = weak_self
+            .update(cx, |this, _| {
+                this.service.snapshot().is_ok_and(|s| !s.locked)
+            })
+            .unwrap_or(false);
+        if !unlocked {
+            return;
         }
-    });
-    if let Some((notice, refresh)) = outcome {
-        if let Some(msg) = notice {
-            set_weak_ui_notice(weak_ui, msg, cx);
-        }
-        let _ = weak_self.update(cx, |this, cx| {
-            if refresh {
-                this.refresh_swarm_runtime_async(cx);
+        if let Some((notice, refresh)) = self.update(cx, done) {
+            if let Some(msg) = notice {
+                set_weak_ui_notice(weak_ui, msg, cx);
             }
-            cx.notify();
-        });
+            let _ = weak_self.update(cx, |this, cx| {
+                if refresh {
+                    this.refresh_swarm_runtime_async(cx);
+                }
+                cx.notify();
+            });
+        }
     }
+}
+
+fn abort_download(s: &mut LocalUiState) -> u64 {
+    if let Some(mut download) = s.active_download.take() {
+        download.cancel_and_abort();
+    }
+    s.download_gen = s.download_gen.saturating_add(1);
+    s.download_gen
+}
+
+fn notify_models(weak: &WeakEntity<WorkspaceWindow>, refresh: bool, cx: &mut AsyncApp) {
+    let _ = weak.update(cx, |this, cx| {
+        if refresh {
+            this.refresh_local_models_cache_async(cx);
+        }
+        cx.notify();
+    });
 }
 
 async fn finish_aborted_download_inspect(
     targets: (WeakEntity<LocalUiState>, WeakEntity<WorkspaceWindow>),
     disk: (PathBuf, CatalogModelSpec),
     expected_gen: u64,
-    refresh_if_installed: bool,
-    format_notice: impl FnOnce(&cloak_core::models::InstalledModelStatus) -> String,
+    display_name: &str,
+    unexpected: bool,
     cx: &mut AsyncApp,
 ) {
     let ((weak_ent, weak_self), (models_dir, spec)) = (targets, disk);
@@ -2995,8 +2898,8 @@ async fn finish_aborted_download_inspect(
         .background_executor()
         .spawn(async move { inspect_model_on_disk(&models_dir, spec) })
         .await;
-    let was_installed = status.installed;
-    let notice = format_notice(&status);
+    let refresh = unexpected && status.installed;
+    let notice = stopped_download_notice(display_name, &status, unexpected);
     let matched = weak_ent
         .update(cx, |s, cx| {
             if s.download_gen != expected_gen {
@@ -3010,12 +2913,7 @@ async fn finish_aborted_download_inspect(
         })
         .unwrap_or(false);
     if matched {
-        let _ = weak_self.update(cx, |this, cx| {
-            if refresh_if_installed && was_installed {
-                this.refresh_local_models_cache_async(cx);
-            }
-            cx.notify();
-        });
+        notify_models(&weak_self, refresh, cx);
     }
 }
 
@@ -3061,6 +2959,15 @@ fn render_models_return_bar(
         )
 }
 
+fn model_card(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    section_card(id, title, Some(subtitle.into()), cx)
+}
+
 fn render_recommended_model_card(
     rec: &LocalModelEntry,
     host_ram_gib: u32,
@@ -3073,10 +2980,10 @@ fn render_recommended_model_card(
     let rec_active =
         active_dl.filter(|a| a.matches_model(&rec.id, rec.pinned_catalog_id.as_deref()));
     let fits = host_ram_gib >= rec.min_ram_gib;
-    section_card(
+    model_card(
         "local-models-recommended-card",
         format!("Hardware-Matched Pick · {}", rec.display_name),
-        Some(rec.summary.clone().into()),
+        rec.summary.clone(),
         cx,
     )
     .child(
@@ -3128,24 +3035,20 @@ fn render_recommended_model_card(
 
 fn render_swarm_p2p_confirm_card(
     target: &PendingSwarmTarget,
-    online_ok: bool,
-    posture_p2p_allowed: bool,
+    downloads: SwarmDownloads,
     cx: &Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let target_go = target.clone();
-    section_card(
+    model_card(
         "swarm-p2p-confirm-card",
         format!(
             "Confirm Confined P2P Download · {} ({})",
             target.repo_id(),
             target.source_label()
         ),
-        Some(
-            "Confined P2P downloads run with uploads disabled inside OS confinement, \
+        "Confined P2P downloads run with uploads disabled inside OS confinement, \
              but still expose your IP address to public trackers and peers. Seeding \
-             remains OFF unless separately enabled."
-                .into(),
-        ),
+             remains OFF unless separately enabled.",
         cx,
     )
     .child(btn_pair(
@@ -3153,7 +3056,7 @@ fn render_swarm_p2p_confirm_card(
             "swarm-p2p-confirm-go",
             "Download via Confined P2P",
             Btn::Primary,
-            !online_ok || !posture_p2p_allowed,
+            !downloads.p2p_allowed(),
             cx.listener(move |this, _, _, cx| {
                 this.start_swarm_download_target(
                     target_go.clone(),
@@ -3167,13 +3070,7 @@ fn render_swarm_p2p_confirm_card(
             "swarm-p2p-confirm-cancel",
             "Cancel",
             Btn::Ghost,
-            cx.listener(|this, _, _, cx| {
-                swarm_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
-                    s.pending_p2p_target = None;
-                    cx.notify();
-                });
-                this.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = None);
-            }),
+            cx.listener(|this, _, _, cx| this.set_pending_p2p_target(None, cx)),
         ),
     ))
 }
@@ -3189,18 +3086,15 @@ fn render_swarm_reports_and_transfers(
         .when_some(sw.last_adopted.as_ref(), |el, adopted| {
             let adopted_open = adopted.clone();
             el.child(
-                section_card(
+                model_card(
                     "swarm-adopted-chat-card",
                     format!("Ready for Local Chat · {}", adopted.display_name),
-                    Some(
-                        format!(
-                            "model_id: {} · file: {} · format: {} · {}",
-                            adopted.model_id,
-                            adopted.filename,
-                            adopted.format.to_uppercase(),
-                            format_bytes(adopted.total_bytes)
-                        )
-                        .into(),
+                    format!(
+                        "model_id: {} · file: {} · format: {} · {}",
+                        adopted.model_id,
+                        adopted.filename,
+                        adopted.format.to_uppercase(),
+                        format_bytes(adopted.total_bytes)
                     ),
                     cx,
                 )
@@ -3261,21 +3155,18 @@ fn render_swarm_reports_and_transfers(
         .when_some(sw.last_dedupe_report.as_ref(), |el, d| {
             let has_dups = d.dry_run && d.duplicate_files > 0 && !sw.running_dedupe;
             el.child(
-                section_card(
+                model_card(
                     "swarm-dedupe-report-card",
                     format!(
                         "Weight Cache Dedupe · {} scanned · {} duplicate(s)",
                         format_thousands(d.files_scanned as u64),
                         format_thousands(d.duplicate_files as u64)
                     ),
-                    Some(
-                        format!(
-                            "Reclaimable: {} · Reclaimed: {} · {}",
-                            format_bytes(d.reclaimable_bytes),
-                            format_bytes(d.reclaimed_bytes),
-                            d.note
-                        )
-                        .into(),
+                    format!(
+                        "Reclaimable: {} · Reclaimed: {} · {}",
+                        format_bytes(d.reclaimable_bytes),
+                        format_bytes(d.reclaimed_bytes),
+                        d.note
                     ),
                     cx,
                 )
@@ -3310,21 +3201,18 @@ fn render_swarm_reports_and_transfers(
                 .filter(|m| m.full_match && m.seeding_eligible && !m.already_installed)
                 .take(4);
             el.child(
-                section_card(
+                model_card(
                     "swarm-cross-seed-report-card",
                     format!(
                         "Local Cross-Seed Scan · {} repo match(es) · {} full",
                         format_thousands(cs.stats.matched_repos as u64),
                         format_thousands(cs.stats.full_repos as u64)
                     ),
-                    Some(
-                        format!(
-                            "Visited {} file(s) across {} cache dir(s); {} matched.",
-                            format_thousands(cs.stats.files_visited as u64),
-                            cs.scanned_dirs.len(),
-                            format_bytes(cs.stats.matched_bytes)
-                        )
-                        .into(),
+                    format!(
+                        "Visited {} file(s) across {} cache dir(s); {} matched.",
+                        format_thousands(cs.stats.files_visited as u64),
+                        cs.scanned_dirs.len(),
+                        format_bytes(cs.stats.matched_bytes)
                     ),
                     cx,
                 )
@@ -3334,15 +3222,12 @@ fn render_swarm_reports_and_transfers(
                         m.repo_id.clone(),
                         m.matched_files.clone(),
                     );
-                    adaptive_row(
+                    row_sub(
                         middle_truncate(&m.repo_id, 52),
-                        Some(
-                            format!(
-                                "{} · {} · permissive license ready for isolated CoW ingest",
-                                format_bytes(m.matched_bytes),
-                                m.license.as_deref().unwrap_or("SPDX verified")
-                            )
-                            .into(),
+                        format!(
+                            "{} · {} · permissive license ready for isolated CoW ingest",
+                            format_bytes(m.matched_bytes),
+                            m.license.as_deref().unwrap_or("SPDX verified")
                         ),
                         btn(
                             format!(
@@ -3367,19 +3252,16 @@ fn render_swarm_reports_and_transfers(
             )
         })
         .when_some(sw.last_hf_export.as_ref(), |el, hf| {
-            el.child(section_card(
+            el.child(model_card(
                 "swarm-hf-export-card",
                 format!("Exported to Hugging Face Cache · {}", hf.repo_id),
-                Some(
-                    format!(
-                        "{} ({}) · {} CoW clone(s), {} atomic copy(ies) · {}",
-                        human_plural(hf.files_written, "file", "files"),
-                        format_bytes(hf.total_bytes),
-                        hf.cow_clones,
-                        hf.atomic_copies,
-                        middle_truncate(&hf.repo_cache_dir, 64)
-                    )
-                    .into(),
+                format!(
+                    "{} ({}) · {} CoW clone(s), {} atomic copy(ies) · {}",
+                    human_plural(hf.files_written, "file", "files"),
+                    format_bytes(hf.total_bytes),
+                    hf.cow_clones,
+                    hf.atomic_copies,
+                    middle_truncate(&hf.repo_cache_dir, 64)
                 ),
                 cx,
             ))
@@ -3387,15 +3269,12 @@ fn render_swarm_reports_and_transfers(
         .when_some(sw.last_ollama_export.as_ref(), |el, ol| {
             let cmd = ol.command_hint.clone();
             el.child(
-                section_card(
+                model_card(
                     "swarm-ollama-export-card",
                     format!("Prepared Ollama Modelfile · {}", ol.model_name),
-                    Some(
-                        format!(
-                            "Isolated GGUF + owner-only Modelfile ready: {}",
-                            middle_truncate(&ol.command_hint, 80)
-                        )
-                        .into(),
+                    format!(
+                        "Isolated GGUF + owner-only Modelfile ready: {}",
+                        middle_truncate(&ol.command_hint, 80)
                     ),
                     cx,
                 )
@@ -3420,6 +3299,10 @@ struct SwarmDownloads {
 }
 
 impl SwarmDownloads {
+    fn p2p_allowed(self) -> bool {
+        self.online_ok && self.posture_p2p_allowed
+    }
+
     fn label(self) -> &'static str {
         pick(self.p2p, "P2P", "HTTPS 8x")
     }
@@ -3644,39 +3527,27 @@ fn render_live_transfer_row(tr: &LiveTransferStatus, cx: &Context<WorkspaceWindo
     let active = is_active_transfer_phase(&tr.phase);
     let total = tr.total_bytes.max(tr.downloaded_bytes);
     let pct = percent_u64(tr.downloaded_bytes, total);
-    let speed_str = if tr.kind == "seed" {
-        format!("{}/s up", format_bytes(tr.upload_speed_bps))
-    } else {
-        format!("{}/s", format_bytes(tr.download_speed_bps))
-    };
+    let kind = &tr.kind;
+    let phase = &tr.phase;
+    let peers = human_plural(tr.live_peers, "peer", "peers");
     let detail = if let Some(err) = &tr.error {
+        format!("{kind} · {phase} · error: {}", end_truncate(err, 96))
+    } else if kind == "seed" {
         format!(
-            "{} · {} · error: {}",
-            tr.kind,
-            tr.phase,
-            end_truncate(err, 96)
-        )
-    } else if tr.kind == "seed" {
-        format!(
-            "seed · {} · uploaded {} · {} · {}",
-            tr.phase,
+            "seed · {phase} · uploaded {} · {}/s up · {peers}",
             format_bytes(tr.uploaded_bytes),
-            speed_str,
-            human_plural(tr.live_peers, "peer", "peers")
+            format_bytes(tr.upload_speed_bps),
         )
     } else {
         format!(
-            "{} · {} · {} / {} ({pct}%) · {} · {}",
-            tr.kind,
-            tr.phase,
+            "{kind} · {phase} · {} / {} ({pct}%) · {}/s · {peers}",
             format_bytes(tr.downloaded_bytes),
             format_bytes(total),
-            speed_str,
-            human_plural(tr.live_peers, "peer", "peers")
+            format_bytes(tr.download_speed_bps),
         )
     };
-    let stop_id = tr.id.clone();
     let right = if active {
+        let stop_id = tr.id.clone();
         btn(
             format!("swarm-stop-transfer-{}", tr.id),
             "Cancel",
@@ -3795,21 +3666,39 @@ fn format_cancelled_download_notice(
     display_name: &str,
     status: &cloak_core::models::InstalledModelStatus,
 ) -> String {
+    stopped_download_notice(display_name, status, false)
+}
+
+fn stopped_download_notice(
+    name: &str,
+    status: &cloak_core::models::InstalledModelStatus,
+    unexpected: bool,
+) -> String {
     if status.installed {
-        return format!(
-            "Download for {display_name} already completed and verified on disk ({}).",
-            format_bytes(status.installed_bytes)
-        );
+        let bytes = format_bytes(status.installed_bytes);
+        return if unexpected {
+            format!("Installed and verified {name} ({bytes} on disk).")
+        } else {
+            format!("Download for {name} already completed and verified on disk ({bytes}).")
+        };
     }
     let saved = status.installed_bytes.saturating_add(status.partial_bytes);
-    if saved > 0 {
-        format!(
-            "Cancelled download for {display_name}. Saved {} on disk for resume.",
-            format_bytes(saved)
-        )
+    let action = pick(
+        unexpected,
+        "Download stopped unexpectedly",
+        "Cancelled download",
+    );
+    let detail = if saved > 0 {
+        format!("Saved {} on disk for resume.", format_bytes(saved))
     } else {
-        format!("Cancelled download for {display_name}. No partial bytes retained on disk.")
-    }
+        pick(
+            unexpected,
+            "Try downloading again.",
+            "No partial bytes retained on disk.",
+        )
+        .into()
+    };
+    format!("{action} for {name}. {detail}")
 }
 
 fn render_active_download_progress(dl: &ActiveDownloadView, cx: &App) -> Div {
@@ -4018,12 +3907,7 @@ fn render_model_row_card(
                 .child(actions),
         )
         .children(model_download_details(m, row_active, cx))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(end_truncate(&m.summary, 180)),
-        )
+        .child(quiet_value(end_truncate(&m.summary, 180), cx))
         .child(render_wrapped_url_row(
             format!("model-url-{}", m.id),
             &format!(
@@ -4181,6 +4065,7 @@ fn expand_user_local_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+#[derive(Clone)]
 enum StudioPinEdit {
     Import(ModelArtifact),
     Pin(ModelArtifact),
@@ -4231,20 +4116,41 @@ impl WorkspaceWindow {
             cx.notify();
             expected
         });
-        let weak_ent = ent.downgrade();
         let svc = self.service.clone();
+        Self::run_model_job(
+            &ent,
+            (generation, expected),
+            move || work(&svc),
+            move |s, result| {
+                apply(s, result);
+                false
+            },
+            cx,
+        );
+    }
+
+    /// The result handler requests a Chat picker refresh only when the installed models changed.
+    fn run_model_job<T: Send + 'static>(
+        ent: &Entity<LocalUiState>,
+        (generation, expected): (fn(&mut LocalUiState) -> &mut u64, u64),
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut LocalUiState, T) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_ent = ent.downgrade();
         cx.spawn(async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { work(&svc) })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
-                if *generation(s) == expected {
-                    apply(s, result);
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let refresh = weak_ent
+                .update(cx, |s, cx| {
+                    if *generation(s) != expected {
+                        return false;
+                    }
+                    let refresh = apply(s, result);
                     cx.notify();
-                }
-            });
-            let _ = weak.update(cx, |_, cx| cx.notify());
+                    refresh
+                })
+                .unwrap_or(false);
+            notify_models(&weak, refresh, cx);
         })
         .detach();
     }
@@ -4742,27 +4648,11 @@ impl WorkspaceWindow {
         let searching = ui.studio_searching;
         let inspect_disabled = inspecting || sess.locked;
         let import_disabled = ui.studio_importing || sess.locked;
-        let hf_repo_in = ui.studio_hf_repo_input.clone();
-        let (local_art, hf_gguf, hf_mlx, hf_sel, hf_search, err_msg) = (
-            ui.studio_local_artifact.clone(),
-            ui.studio_hf_gguf.clone(),
-            ui.studio_hf_mlx.clone(),
-            ui.studio_hf_selected_candidate.clone(),
-            ui.studio_hf_search.clone(),
-            ui.studio_error.clone(),
-        );
-        let imported_models = ui.studio_imported_models.clone();
-        let pinned_meta_only: Vec<ModelArtifact> = ui
-            .studio_pinned_store
-            .artifacts
-            .iter()
-            .filter(|a| {
-                !imported_models
-                    .iter()
-                    .any(|m| m.artifact_id.as_deref() == Some(a.artifact_id.as_str()))
-            })
-            .cloned()
-            .collect();
+        let cards = StudioCards {
+            ui,
+            inspect_disabled,
+            import_disabled,
+        };
 
         let policy_note = if sess.offline_session_enforced {
             "Offline Session is on. Local GGUF / MLX inspection & import work 100% offline; \
@@ -4856,7 +4746,7 @@ impl WorkspaceWindow {
             .child(inspect_bar(
                 "studio-hf-repo-bar",
                 "studio-hf-inspect-btn",
-                &hf_repo_in,
+                &ui.studio_hf_repo_input,
                 pick(inspecting, "Inspecting…", "Inspect HF Repo"),
                 inspect_disabled || !online_ok,
                 |this, raw, mlx, cx| this.trigger_studio_hf_inspect(raw, None, mlx, cx),
@@ -4869,124 +4759,129 @@ impl WorkspaceWindow {
                 searching || !online_ok || sess.locked,
                 Self::trigger_studio_hf_search,
             ))
-            .when_some(err_msg, |el, msg| {
+            .when_some(ui.studio_error.clone(), |el, msg| {
                 el.child(banner(NoticeTone::ErrorRed, "Model Studio", msg, cx))
             })
-            .when_some(local_art, |el, art| {
-                el.child(self.render_local_artifact_preview_card(art, import_disabled, cx))
-            })
-            .when_some(hf_search, |el, resp| {
-                el.child(self.render_hf_search_results_card(
-                    resp,
-                    is_mlx,
-                    inspect_disabled,
-                    hf_repo_in,
+            .children(
+                ui.studio_local_artifact
+                    .as_ref()
+                    .map(|art| cards.local_preview(art, cx)),
+            )
+            .children(
+                ui.studio_hf_search
+                    .as_ref()
+                    .map(|resp| cards.search_results(resp, cx)),
+            )
+            .children(ui.studio_hf_gguf.as_ref().map(|g| {
+                cards.hf_preview(
+                    (&g.repo_id, &g.commit_sha, &g.privacy_notice),
+                    &g.compatibility,
+                    g.gated_notice.clone(),
+                    g.selected_artifact.as_ref(),
+                    Some(g),
                     cx,
-                ))
-            })
-            .when_some(hf_gguf, |el, insp| {
-                el.child(self.render_hf_gguf_inspection_card(
-                    insp,
-                    hf_sel.as_deref(),
-                    inspect_disabled,
-                    import_disabled,
-                    cx,
-                ))
-            })
-            .when_some(hf_mlx, |el, insp| {
-                el.child(
-                    Self::hf_inspection_card(
-                        true,
-                        (insp.repo_id, insp.commit_sha, insp.privacy_notice),
-                        insp.compatibility,
-                        insp.gated_notice,
-                        insp.artifact.as_ref(),
-                        import_disabled,
-                        cx,
-                    )
-                    .when_some(insp.artifact, |card, art| {
-                        card.child(render_artifact_summary_lines(&art, cx))
-                    }),
                 )
-            })
-            .when(!imported_models.is_empty(), |el| {
-                el.child(self.render_persisted_imported_models_card(
-                    imported_models,
-                    import_disabled,
+            }))
+            .children(ui.studio_hf_mlx.as_ref().map(|m| {
+                cards.hf_preview(
+                    (&m.repo_id, &m.commit_sha, &m.privacy_notice),
+                    &m.compatibility,
+                    m.gated_notice.clone(),
+                    m.artifact.as_ref(),
+                    None,
                     cx,
-                ))
-            })
-            .when(!pinned_meta_only.is_empty(), |el| {
-                el.child(self.render_pinned_metadata_card(pinned_meta_only, import_disabled, cx))
-            })
+                )
+            }))
+            .children(cards.saved_pins(cx))
             .into_any_element()
     }
+}
 
-    fn render_local_artifact_preview_card(
+struct StudioCards<'a> {
+    ui: &'a LocalUiState,
+    inspect_disabled: bool,
+    import_disabled: bool,
+}
+
+impl StudioCards<'_> {
+    fn pin_button(
         &self,
-        art: ModelArtifact,
-        importing: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let can_import = art.compatibility.is_installable();
-        let path_str = match &art.provenance {
-            cloak_core::local_models_studio::ArtifactProvenance::LocalFile { path } => path.clone(),
-            cloak_core::local_models_studio::ArtifactProvenance::HuggingFace {
-                repo_id, ..
-            } => repo_id.clone(),
+        id: impl Into<ElementId>,
+        label: &'static str,
+        kind: Btn,
+        edit: StudioPinEdit,
+        allowed: bool,
+        cx: &Context<WorkspaceWindow>,
+    ) -> Button {
+        btn(
+            id,
+            label,
+            kind,
+            self.import_disabled || !allowed,
+            cx.listener(move |this, _, _, cx| this.edit_studio_pins(edit.clone(), cx)),
+        )
+    }
+
+    fn local_preview(&self, art: &ModelArtifact, cx: &Context<WorkspaceWindow>) -> Stateful<Div> {
+        let path = match &art.provenance {
+            ArtifactProvenance::LocalFile { path } => path,
+            ArtifactProvenance::HuggingFace { repo_id, .. } => repo_id,
         };
-        let art_for_import = art.clone();
-        let header = section_card(
+        let header = model_card(
             "studio-local-inspection-preview",
             format!("Local Inspection Preview · {}", art.display_name),
-            Some(middle_truncate(&path_str, 72).into()),
+            middle_truncate(path, 72),
             cx,
         );
         let actions = btn_pair(
-            v_btn(
+            self.pin_button(
                 "studio-local-import-pin-btn",
-                pick(importing, "Importing…", "Import & Pin to Local Models"),
+                pick(
+                    self.import_disabled,
+                    "Importing…",
+                    "Import & Pin to Local Models",
+                ),
                 Btn::Primary,
-                importing || !can_import,
-                move |t, cx| t.edit_studio_pins(StudioPinEdit::Import(art_for_import.clone()), cx),
+                StudioPinEdit::Import(art.clone()),
+                art.compatibility.is_installable(),
                 cx,
             ),
-            v_ghost(
+            act_btn(
                 "studio-local-clear-preview",
                 "Dismiss",
-                |t, cx| t.update_local_ui(cx, |s| s.studio_local_artifact = None),
-                cx,
+                Btn::Ghost,
+                cx.listener(|this, _, _, cx| {
+                    this.update_local_ui(cx, |s| s.studio_local_artifact = None)
+                }),
             ),
         );
         inspection_card(header, &art.compatibility, actions, None, cx)
-            .child(render_artifact_summary_lines(&art, cx))
+            .child(render_artifact_summary_lines(art, cx))
     }
 
-    fn render_hf_search_results_card(
+    fn search_results(
         &self,
-        resp: HfSearchResponse,
-        is_mlx: bool,
-        inspecting: bool,
-        hf_repo_in: Option<Entity<InputState>>,
-        cx: &mut Context<Self>,
+        resp: &HfSearchResponse,
+        cx: &Context<WorkspaceWindow>,
     ) -> Stateful<Div> {
-        let hits = resp.hits;
-        section_card(
+        let is_mlx = self.ui.studio_format_mlx;
+        let hits = &resp.hits;
+        model_card(
             "studio-hf-search-results",
             format!(
                 "Hugging Face {} Results ({})",
                 pick(is_mlx, "MLX", "GGUF"),
                 hits.len()
             ),
-            Some(resp.privacy_notice.into()),
+            resp.privacy_notice.clone(),
             cx,
         )
         .when(hits.is_empty(), |el| {
             el.child(quiet_value("No matching repositories found.", cx))
         })
-        .children(hits.into_iter().take(8).enumerate().map(|(ix, hit)| {
+        .children(hits.iter().take(8).enumerate().map(|(ix, hit)| {
             let repo = hit.repo_id.clone();
-            let repo_input = hf_repo_in.clone();
+            let repo_input = self.ui.studio_hf_repo_input.clone();
             let gated_note = pick(hit.gated, " · Gated", "");
             row_sub(
                 middle_truncate(&hit.repo_id, 56),
@@ -4999,7 +4894,7 @@ impl WorkspaceWindow {
                     format!("studio-hf-hit-inspect-{ix}"),
                     "Inspect",
                     Btn::Ghost,
-                    inspecting,
+                    self.inspect_disabled,
                     cx.listener(move |this, _, window, cx| {
                         if let Some(inp) = repo_input.as_ref() {
                             inp.update(cx, |st, cx| st.set_value(repo.clone(), window, cx));
@@ -5012,196 +4907,192 @@ impl WorkspaceWindow {
         }))
     }
 
-    fn render_hf_gguf_inspection_card(
-        &self,
-        insp: HfRepoInspection,
-        selected_cand: Option<&str>,
-        inspecting: bool,
-        importing: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let current_id = selected_cand
+    fn gguf_choices(&self, insp: &HfRepoInspection, cx: &Context<WorkspaceWindow>) -> Div {
+        let current_id = self
+            .ui
+            .studio_hf_selected_candidate
+            .as_deref()
             .or(insp.selected_candidate_id.as_deref())
             .or_else(|| insp.candidates.first().map(|c| c.id.as_str()));
-        let range_note = insp.inspect_stats.map(|st| {
-            format!(
-                "Bounded HTTP Range: {} · {} fetched",
-                human_plural(st.requests_used, "request", "requests"),
-                format_bytes(st.bytes_fetched)
-            )
-        });
-        let card = Self::hf_inspection_card(
-            false,
-            (insp.repo_id.clone(), insp.commit_sha, insp.privacy_notice),
-            insp.compatibility,
-            insp.gated_notice,
-            insp.selected_artifact.as_ref(),
-            importing,
-            cx,
-        );
-        card.when_some(range_note, |el, n| el.child(quiet_value(n, cx)))
-            .when(insp.candidates.len() > 1, |el| {
-                let buttons = insp
-                    .candidates
-                    .iter()
-                    .take(10)
-                    .enumerate()
-                    .map(|(ix, cand)| {
-                        let selected = current_id == Some(cand.id.as_str());
-                        let repo = insp.repo_id.clone();
-                        let cid = cand.id.clone();
-                        let size = cand
-                            .total_bytes_known
-                            .map(|b| format!(" · {}", format_bytes(b)))
-                            .unwrap_or_default();
-                        v_btn(
-                            format!("studio-hf-cand-{ix}"),
-                            format!("{}{size}", cand.quant_label),
-                            if selected { Btn::Primary } else { Btn::Ghost },
-                            inspecting,
-                            move |t, cx| {
-                                t.trigger_studio_hf_inspect(
-                                    repo.clone(),
-                                    Some(cid.clone()),
-                                    false,
-                                    cx,
-                                )
-                            },
-                            cx,
-                        )
-                    });
-                let choices = wrap_bar().gap_1().children(buttons);
-                el.child(quiet_value("Choose GGUF variant to inspect:", cx))
-                    .child(choices)
-            })
-            .when_some(insp.selected_artifact, |el, art| {
-                el.child(render_artifact_summary_lines(&art, cx))
-            })
+        let buttons = insp
+            .candidates
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(ix, cand)| {
+                let repo = insp.repo_id.clone();
+                let cid = cand.id.clone();
+                let size = cand
+                    .total_bytes_known
+                    .map(|b| format!(" · {}", format_bytes(b)))
+                    .unwrap_or_default();
+                let selected = current_id == Some(cid.as_str());
+                btn(
+                    format!("studio-hf-cand-{ix}"),
+                    format!("{}{size}", cand.quant_label),
+                    if selected { Btn::Primary } else { Btn::Ghost },
+                    self.inspect_disabled,
+                    cx.listener(move |this, _, _, cx| {
+                        this.trigger_studio_hf_inspect(repo.clone(), Some(cid.clone()), false, cx)
+                    }),
+                )
+            });
+        wrap_bar().gap_1().children(buttons)
     }
 
-    fn hf_inspection_card(
-        mlx: bool,
-        (repo, commit, privacy): (String, String, String),
-        verdict: CompatibilityVerdict,
+    fn hf_preview(
+        &self,
+        (repo, commit, privacy): (&str, &str, &str),
+        verdict: &CompatibilityVerdict,
         gated: Option<String>,
         artifact: Option<&ModelArtifact>,
-        importing: bool,
-        cx: &mut Context<Self>,
+        gguf: Option<&HfRepoInspection>,
+        cx: &Context<WorkspaceWindow>,
     ) -> Stateful<Div> {
+        let mlx = gguf.is_none();
         let format = pick(mlx, "MLX", "GGUF");
         let prefix = pick(mlx, "studio-hf-mlx", "studio-hf-gguf");
-        let pin = artifact.cloned().map(|art| {
-            v_btn(
+        let pin = artifact.map(|art| {
+            self.pin_button(
                 pick(mlx, "studio-hf-mlx-pin-btn", "studio-hf-pin-meta-btn"),
-                pick(importing, "Pinning…", "Pin HF Metadata"),
+                pick(self.import_disabled, "Pinning…", "Pin HF Metadata"),
                 Btn::Primary,
-                importing || !verdict.is_installable(),
-                move |t, cx| t.edit_studio_pins(StudioPinEdit::Pin(art.clone()), cx),
+                StudioPinEdit::Pin(art.clone()),
+                verdict.is_installable(),
                 cx,
             )
         });
-        let dismiss = v_ghost(
+        let dismiss = act_btn(
             format!("{prefix}-dismiss"),
             "Dismiss",
-            move |t, cx| {
-                t.update_local_ui(cx, |s| {
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                this.update_local_ui(cx, |s| {
                     if mlx {
                         s.studio_hf_mlx = None;
                     } else {
                         s.studio_hf_gguf = None;
                     }
                 })
-            },
-            cx,
+            }),
         );
-        let header = section_card(
+        let header = model_card(
             format!("{prefix}-card"),
             format!("HF {format} Inspection · {repo}"),
-            Some(format!("Commit {commit:.12} · {privacy}").into()),
+            format!("Commit {commit:.12} · {privacy}"),
             cx,
         );
         let actions = row_wrap().children(pin).child(dismiss);
-        inspection_card(header, &verdict, actions, gated, cx)
-    }
-
-    fn render_persisted_imported_models_card(
-        &self,
-        models: Vec<PersistedImportedModel>,
-        importing: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        section_card(
-            "studio-imported-models-card",
-            format!("Persisted Imported Local Models ({})", models.len()),
-            Some(
-                "Saved to <data_dir>/imported-local-models.json (0600) so they survive restart."
-                    .into(),
-            ),
-            cx,
-        )
-        .children(models.into_iter().enumerate().map(|(ix, m)| {
-            let mid = m.model_id.clone();
-            let quant = m.quant_label.as_deref().unwrap_or(&m.format);
-            let ctx = m
-                .context_length
-                .map(|c| format!(" · {} ctx", format_thousands(c as u64)))
-                .unwrap_or_default();
-            card_box(format!("studio-imported-row-{ix}"), cx)
-                .child(row_sub(
-                    format!("{} · {}", m.display_name, m.compatibility),
+        inspection_card(header, verdict, actions, gated, cx)
+            .when_some(gguf.and_then(|g| g.inspect_stats), |card, stats| {
+                card.child(quiet_value(
                     format!(
-                        "{quant}{ctx} · {} · {}",
-                        format_bytes(m.total_bytes),
-                        middle_truncate(&m.path, 58)
-                    ),
-                    v_btn(
-                        format!("studio-remove-imported-{ix}"),
-                        "Remove Pin",
-                        Btn::Danger,
-                        importing,
-                        move |t, cx| {
-                            t.edit_studio_pins(StudioPinEdit::RemoveImported(mid.clone()), cx)
-                        },
-                        cx,
+                        "Bounded HTTP Range: {} · {} fetched",
+                        human_plural(stats.requests_used, "request", "requests"),
+                        format_bytes(stats.bytes_fetched)
                     ),
                     cx,
                 ))
-                .child(selectable_mono(
-                    format!("studio-imported-id-{ix}"),
-                    format!("id={} · imported {}", m.model_id, m.imported_at),
-                    cx,
-                ))
-        }))
+            })
+            .when_some(gguf.filter(|g| g.candidates.len() > 1), |card, g| {
+                card.child(quiet_value("Choose GGUF variant to inspect:", cx))
+                    .child(self.gguf_choices(g, cx))
+            })
+            .children(artifact.map(|art| render_artifact_summary_lines(art, cx)))
     }
 
-    fn render_pinned_metadata_card(
+    fn saved_pins(&self, cx: &Context<WorkspaceWindow>) -> Vec<Stateful<Div>> {
+        let models = &self.ui.studio_imported_models;
+        let artifacts: Vec<_> = self
+            .ui
+            .studio_pinned_store
+            .artifacts
+            .iter()
+            .filter(|a| {
+                !models
+                    .iter()
+                    .any(|m| m.artifact_id.as_deref() == Some(a.artifact_id.as_str()))
+            })
+            .collect();
+        let mut cards = Vec::new();
+        if !models.is_empty() {
+            let card = model_card(
+                "studio-imported-models-card",
+                format!("Persisted Imported Local Models ({})", models.len()),
+                "Saved to <data_dir>/imported-local-models.json (0600) so they survive restart.",
+                cx,
+            );
+            cards.push(
+                card.children(
+                    models
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, m)| self.imported_row(ix, m, cx)),
+                ),
+            );
+        }
+        if !artifacts.is_empty() {
+            let card = model_card(
+                "studio-pinned-meta-card",
+                format!("Pinned Model Metadata ({})", artifacts.len()),
+                "Stored in <data_dir>/local-model-pins.json.",
+                cx,
+            );
+            cards.push(
+                card.children(artifacts.into_iter().enumerate().map(|(ix, art)| {
+                    row_sub(
+                        format!("{} · {}", art.display_name, art.compatibility.label()),
+                        format!("{} · {}", art.badge_text, art.resource_estimate.fit_summary),
+                        self.pin_button(
+                            format!("studio-remove-pin-{ix}"),
+                            "Remove",
+                            Btn::Ghost,
+                            StudioPinEdit::RemovePinned(art.artifact_id.clone()),
+                            true,
+                            cx,
+                        ),
+                        cx,
+                    )
+                })),
+            );
+        }
+        cards
+    }
+
+    fn imported_row(
         &self,
-        artifacts: Vec<ModelArtifact>,
-        importing: bool,
-        cx: &mut Context<Self>,
+        ix: usize,
+        m: &PersistedImportedModel,
+        cx: &Context<WorkspaceWindow>,
     ) -> Stateful<Div> {
-        section_card(
-            "studio-pinned-meta-card",
-            format!("Pinned Model Metadata ({})", artifacts.len()),
-            Some("Stored in <data_dir>/local-model-pins.json.".into()),
-            cx,
-        )
-        .children(artifacts.into_iter().enumerate().map(|(ix, art)| {
-            let aid = art.artifact_id.clone();
-            row_sub(
-                format!("{} · {}", art.display_name, art.compatibility.label()),
-                format!("{} · {}", art.badge_text, art.resource_estimate.fit_summary),
-                v_btn(
-                    format!("studio-remove-pin-{ix}"),
-                    "Remove",
-                    Btn::Ghost,
-                    importing,
-                    move |t, cx| t.edit_studio_pins(StudioPinEdit::RemovePinned(aid.clone()), cx),
+        let quant = m.quant_label.as_deref().unwrap_or(&m.format);
+        let ctx = m
+            .context_length
+            .map(|c| format!(" · {} ctx", format_thousands(c as u64)))
+            .unwrap_or_default();
+        card_box(format!("studio-imported-row-{ix}"), cx)
+            .child(row_sub(
+                format!("{} · {}", m.display_name, m.compatibility),
+                format!(
+                    "{quant}{ctx} · {} · {}",
+                    format_bytes(m.total_bytes),
+                    middle_truncate(&m.path, 58)
+                ),
+                self.pin_button(
+                    format!("studio-remove-imported-{ix}"),
+                    "Remove Pin",
+                    Btn::Danger,
+                    StudioPinEdit::RemoveImported(m.model_id.clone()),
+                    true,
                     cx,
                 ),
                 cx,
-            )
-        }))
+            ))
+            .child(selectable_mono(
+                format!("studio-imported-id-{ix}"),
+                format!("id={} · imported {}", m.model_id, m.imported_at),
+                cx,
+            ))
     }
 }
 
