@@ -28,14 +28,11 @@ use cloak_platform::{PlatformCapabilities, TrayStatus, evaluate_signed_updater_g
 use cloak_ui_kit::{
     BreakUiMode, LucideIcon, NoticeTone, banner, btn_pair, col, format_bytes, human_plural,
     middle_truncate, pick, quiet_value, row_wrap, section_header, section_sub, settings_group,
-    settings_squircle_spec, squircle_icon,
+    settings_squircle_spec, squircle_icon, v_choice,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    switch::Switch,
+    ActiveTheme as _, Disableable as _, Theme, ThemeMode, button::Button, h_flex, switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -377,6 +374,23 @@ pub(super) fn settings_pane_squircle_header(
         .when_some(trailing_badge, |el, badge| el.child(quiet_value(badge, cx)))
 }
 
+const HOST_ROW_HEIGHT: f32 = 54.;
+
+#[derive(IntoElement)]
+struct RemoteHostList {
+    list: UniformList,
+    narrow: bool,
+}
+
+impl RenderOnce for RemoteHostList {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let rows = (f32::from(window.viewport_size().height) * 0.4 / HOST_ROW_HEIGHT).floor();
+        self.list.h(px(
+            rows.clamp(1., if self.narrow { 4. } else { 6. }) * HOST_ROW_HEIGHT
+        ))
+    }
+}
+
 impl WorkspaceWindow {
     /// Returns `true` while Settings -> Shortcuts is actively recording a key chord so
     /// `WorkspaceWindow::capture_key_down` does not intercept the chord before the recorder runs.
@@ -417,6 +431,17 @@ impl WorkspaceWindow {
 
     pub(crate) fn on_settings_break_ui_mode_changed(&self, cx: &mut App) {
         SettingsGlobal::on_break_ui_mode_changed_if_present(&self.window_id, cx);
+        if SettingsGlobal::is_recording_shortcut(&self.window_id, cx) {
+            SettingsGlobal::mutate_ui(&self.window_id, &self.service.db_path(), cx, |ui| {
+                ui.d.recording_shortcut_id = None;
+            });
+        }
+    }
+
+    fn primary_settings_action_allowed(&self, cx: &App) -> bool {
+        !self.session.read(cx).locked
+            && !self.is_any_break_ui_active(cx)
+            && self.service.snapshot().is_ok_and(|s| !s.locked)
     }
 
     pub(crate) fn settings_notification_allowed(
@@ -594,8 +619,8 @@ impl WorkspaceWindow {
         );
         let door = self.service.door_gateway_snapshot();
         let in_break_ui = break_mode != BreakUiMode::Normal;
-        let profile_locked =
-            door.paranoid.enabled || sess.offline_session_enforced || sess.locked || in_break_ui;
+        let disabled = sess.locked || in_break_ui;
+        let profile_locked = door.paranoid.enabled || sess.offline_session_enforced || disabled;
         let profile_btns = h_flex().gap_1().flex_wrap().children(
             [
                 (
@@ -616,47 +641,42 @@ impl WorkspaceWindow {
             ]
             .into_iter()
             .map(|(prof, id, label)| {
-                let btn = Button::new(id)
-                    .xsmall()
-                    .disabled(profile_locked)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_security_profile_from_ui(prof, cx);
-                    }));
-                if sess.security_profile == prof {
-                    btn.primary()
-                } else {
-                    btn.ghost()
-                }
+                v_choice(
+                    id,
+                    label,
+                    sess.security_profile == prof,
+                    move |this, cx| this.set_security_profile_from_ui(prof, cx),
+                    cx,
+                )
+                .disabled(profile_locked)
             }),
         );
-        let locale_btns = seg_btns(
+        let locale_btns = h_flex().gap_1().flex_wrap().children(
             [
-                (
-                    DisplayLocale::EnUs,
-                    "settings-loc-en".into(),
-                    "en-US (25.000001)",
-                ),
-                (
-                    DisplayLocale::DeDe,
-                    "settings-loc-de".into(),
-                    "de-DE (25,000001)",
-                ),
-                (
-                    DisplayLocale::FrFr,
-                    "settings-loc-fr".into(),
-                    "fr-FR (25,000001)",
-                ),
-            ],
-            sess.display_locale,
-            cx,
-            |this, loc, _, cx| {
-                this.session.update(cx, |s, cx| {
-                    s.display_locale = loc;
-                    cx.notify();
-                });
-                cx.notify();
-            },
+                (DisplayLocale::EnUs, "settings-loc-en", "en-US (25.000001)"),
+                (DisplayLocale::DeDe, "settings-loc-de", "de-DE (25,000001)"),
+                (DisplayLocale::FrFr, "settings-loc-fr", "fr-FR (25,000001)"),
+            ]
+            .into_iter()
+            .map(|(loc, id, label)| {
+                v_choice(
+                    id,
+                    label,
+                    sess.display_locale == loc,
+                    move |this, cx| {
+                        if !this.primary_settings_action_allowed(cx) {
+                            return;
+                        }
+                        this.session.update(cx, |s, cx| {
+                            s.display_locale = loc;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .disabled(disabled)
+            }),
         );
 
         let update_sub = gate.paused_reason.as_deref().unwrap_or(pick(
@@ -678,21 +698,23 @@ impl WorkspaceWindow {
             ]
             .into_iter()
             .map(|(ch, id, lbl)| {
-                let mut b = Button::new(id)
-                    .xsmall()
-                    .disabled(sess.locked || in_break_ui || upd_snap.state.is_busy())
-                    .label(lbl)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                v_choice(
+                    id,
+                    lbl,
+                    upd_snap.channel == ch,
+                    move |this, cx| {
+                        if !this.primary_settings_action_allowed(cx)
+                            || updater_snapshot(cx).state.is_busy()
+                        {
+                            return;
+                        }
                         set_updater_channel(ch, cx);
                         this.sync_native_tray_state(cx);
                         cx.notify();
-                    }));
-                b = if upd_snap.channel == ch {
-                    b.primary()
-                } else {
-                    b.ghost()
-                };
-                b
+                    },
+                    cx,
+                )
+                .disabled(disabled || upd_snap.state.is_busy())
             }),
         );
         let installed_short = if identity.is_dev {
@@ -1288,16 +1310,16 @@ impl WorkspaceWindow {
                         door_toggle_label,
                         BtnStyle::Default,
                         "settings-door-restart",
-                        in_break_ui || sess.offline_session_enforced || door.suspended,
+                        disabled || sess.offline_session_enforced || door.suspended,
                         cx,
                     ))
                     .child(self.action_btn(
                         "settings-sim-sleep",
                         "Simulate Sleep / Hard Lock",
                         BtnStyle::Danger,
-                        in_break_ui,
+                        disabled,
                         |this, _, cx| {
-                            if this.is_any_break_ui_active(cx) {
+                            if !this.primary_settings_action_allowed(cx) {
                                 return;
                             }
                             let _ = this
@@ -1483,8 +1505,9 @@ impl WorkspaceWindow {
             let list_data = Rc::new(hosts);
             return settings_group("settings-group-remote-hosts", cx)
                 .flex_shrink_0()
-                .child(
-                    uniform_list(
+                .child(RemoteHostList {
+                    narrow,
+                    list: uniform_list(
                         "settings-remote-hosts-virtual",
                         host_count,
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
@@ -1507,7 +1530,7 @@ impl WorkspaceWindow {
                                     };
                                     virtual_two_line_row(
                                         ("remote-host-vrow", ix),
-                                        54.,
+                                        HOST_ROW_HEIGHT,
                                         middle_truncate(&h.name, max_chars),
                                         format!(
                                             "{}{blocked_tag}",
@@ -1533,9 +1556,8 @@ impl WorkspaceWindow {
                                 })
                                 .collect()
                         }),
-                    )
-                    .h(px(320.)),
-                )
+                    ),
+                })
                 .into_any_element();
         }
         let rows: Vec<AnyElement> = hosts
@@ -2006,16 +2028,16 @@ impl WorkspaceWindow {
                                 .child(div().text_xs().text_color(text_col).child("~/")),
                         )
                         .child(
-                            Button::new(format!("theme-pick-{tag}-{}", theme.label()))
-                                .xsmall()
-                                .w_full()
-                                .ghost()
-                                .label(if is_selected {
+                            self.action_btn(
+                                format!("theme-pick-{tag}-{}", theme.label()),
+                                if is_selected {
                                     format!("✓ {}", theme.label())
                                 } else {
                                     theme.label().to_owned()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                },
+                                BtnStyle::Ghost,
+                                self.session.read(cx).locked || self.is_any_break_ui_active(cx),
+                                move |this, _, cx| {
                                     this.update_settings_prefs(cx, |p| {
                                         if dark_target {
                                             p.dark_theme = theme;
@@ -2023,7 +2045,11 @@ impl WorkspaceWindow {
                                             p.light_theme = theme;
                                         }
                                     });
-                                })),
+                                },
+                                cx,
+                            )
+                            .w_full()
+                            .aria_selected(is_selected),
                         )
                 })),
         )
@@ -2043,6 +2069,9 @@ impl WorkspaceWindow {
             st.focus_handle.clone(),
         );
 
+        let disabled = self.session.read(cx).locked
+            || self.is_any_break_ui_active(cx)
+            || self.service.has_external_readonly_host();
         let global_rows: Vec<AnyElement> = shortcuts
             .iter()
             .map(|sc| {
@@ -2087,8 +2116,11 @@ impl WorkspaceWindow {
                             format!("shortcut-rec-{action_id}"),
                             pick(is_rec, "Cancel", "Record…"),
                             BtnStyle::Default,
-                            false,
+                            disabled,
                             move |this, window, cx| {
+                                if !this.primary_settings_action_allowed(cx) || this.service.has_external_readonly_host() {
+                                    return;
+                                }
                                 let id = action_id.clone();
                                 this.update_settings_ui(cx, |s| {
                                     s.d.recording_shortcut_id =
@@ -2185,13 +2217,17 @@ impl WorkspaceWindow {
                 "notif-send-test",
                 "Send Test Notification",
                 BtnStyle::Default,
-                !enabled,
+                !enabled || self.session.read(cx).locked || self.is_any_break_ui_active(cx) || self.service.has_external_readonly_host(),
                 |this, _, cx| {
+                    if !this.primary_settings_action_allowed(cx) || this.service.has_external_readonly_host() {
+                        return;
+                    }
                     let db = this.service.db_path();
-                    let label = SettingsGlobal::ensure(&this.window_id, &db, cx)
-                        .1
-                        .device_label
-                        .clone();
+                    let prefs = SettingsGlobal::ensure(&this.window_id, &db, cx).1;
+                    if !prefs.allow_notifications {
+                        return;
+                    }
+                    let label = &prefs.device_label;
                     let note = build_redacted_notification(
                         "sh.regents.cloak.test",
                         "general",
