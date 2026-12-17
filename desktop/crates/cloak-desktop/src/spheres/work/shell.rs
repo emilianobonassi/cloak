@@ -48,7 +48,7 @@ fn work_tab_brand_logo(tab: WorkTabId) -> Option<BrandLogo> {
     }
 }
 
-fn work_tab_mark(tab: WorkTabId, size_px: f32, cx: &App) -> AnyElement {
+pub(super) fn work_tab_mark(tab: WorkTabId, size_px: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     match work_tab_brand_logo(tab) {
         Some(logo) => brand_logo(logo, size_px, is_dark),
@@ -134,7 +134,7 @@ impl Render for WorkWorkbenchView {
             .max_w_full()
             .gap_1()
             .items_center()
-            .when(compact, |r| r.overflow_x_scroll())
+            .when(compact, cloak_ui_kit::horizontal_scroll)
             .when(!compact, |r| r.flex_wrap())
             .child(div().flex_shrink_0().child(r_btn))
             .into_any_element();
@@ -218,7 +218,7 @@ impl WorkWorkbenchView {
         sess: &AppSession,
         cx: &mut Cx,
     ) -> AnyElement {
-        if compact {
+        if compact && !(self.active_tab == WorkTabId::Overview && rows.is_empty()) {
             let list = self.render_virtualized_list(rows, true, 260.0 * rem_scale, rem_scale, cx);
             return v_flex()
                 .id("work-split-body-stacked")
@@ -372,7 +372,7 @@ impl WorkWorkbenchView {
             .flex_shrink_0()
             .items_center()
             .gap_1()
-            .overflow_x_scroll()
+            .map(cloak_ui_kit::horizontal_scroll)
             .children(tabs)
     }
 
@@ -407,7 +407,7 @@ impl WorkWorkbenchView {
                 .map(|spec| self.render_rail_tab(spec, "work", sess, cx));
             section(cat.label()).children(tabs)
         });
-        sidebar_rail("work-tab-rail", 188.0, cx)
+        sidebar_rail("work-tab-rail", 196.0, cx)
             .p_2p5()
             .children(categories.next()) // Summary contains Overview.
             .when(pinned.peek().is_some(), |rail| {
@@ -610,7 +610,7 @@ impl WorkWorkbenchView {
             .id("work-facet-strip")
             .min_w_0()
             .gap_1()
-            .when(compact, |r| r.w_full().overflow_x_scroll())
+            .when(compact, |r| cloak_ui_kit::horizontal_scroll(r.w_full()))
             .when(!compact, |r| r.flex_wrap())
             .children(spec.facets_pipe.split('|').map(|f| {
                 let owned = f.to_owned();
@@ -631,6 +631,7 @@ impl WorkWorkbenchView {
                 el.child(
                     Input::new(inp)
                         .id("work-inline-search")
+                        .cleanable(self.active_tab == WorkTabId::Overview)
                         .flex_1()
                         .min_w(px(100.))
                         .max_w(px(260.)),
@@ -672,7 +673,14 @@ impl WorkWorkbenchView {
     ) -> AnyElement {
         if rows.is_empty() {
             let filt = !self.filter_query.trim().is_empty() || self.active_facet != "All";
-            let (t, b) = self.active_tab_empty_copy(filt);
+            let (t, b) = if self.active_tab == WorkTabId::Overview && filt {
+                (
+                    "No matching activity",
+                    "Try another search or clear the filters to see all activity.".into(),
+                )
+            } else {
+                self.active_tab_empty_copy(filt)
+            };
             let act = filt.then(|| {
                 let cb = cx.listener(|this, _, w, cx| {
                     this.filter_query.clear();

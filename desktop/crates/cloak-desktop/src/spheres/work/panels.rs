@@ -33,8 +33,8 @@ use cloak_core::visa::Command;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, card_box,
     choice_strip, col, end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group,
-    kv_sub, metrics_rows, notice_banner, pick, quiet_value, row_sub, row_wrap, section_heading_sm,
-    section_sub, v_btn, v_ghost, v_primary, v_row_btn, v_toggle, wrap_bar,
+    kv_sub, metrics_rows, notice_banner, pick, quiet_value, row_sub, row_wrap, section_sub, v_btn,
+    v_ghost, v_primary, v_row_btn, v_toggle, wrap_bar,
 };
 use gpui_kit::component::{
     h_flex,
@@ -196,8 +196,12 @@ impl WorkWorkbenchView {
             .map(|&t| self.pending_reconcile_count(t, cx))
             .sum();
         let mac_si = is_apple_silicon_host(caps);
-        let shared = WORK_TAB_SPECS
+        let integrations = WORK_TAB_SPECS
             .iter()
+            .filter(|x| x.id != WorkTabId::Overview);
+        let total = integrations.clone().count();
+        let shared = integrations
+            .clone()
             .filter(|x| x.support == PlatformSupportKind::CrossPlatform)
             .count();
         let (pv, ps) = match self.read_only_pearl_spend() {
@@ -217,44 +221,75 @@ impl WorkWorkbenchView {
             .workspace
             .read_with(cx, |ws, cx| ws.command_wheel_state(cx).pinned_sphere_apps)
             .unwrap_or_default();
-        let quick = wrap_bar().items_stretch().gap_1p5().children(
-            WORK_TAB_SPECS
-                .iter()
-                .filter(|x| x.id != WorkTabId::Overview)
-                .map(|sp| {
+        let query = self.filter_query.trim().to_lowercase();
+        let mut cards: Vec<_> = integrations
+            .filter_map(|sp| {
+                let tgt = sp.id;
+                let support = match sp.support {
+                    PlatformSupportKind::CrossPlatform => "3-OS",
+                    PlatformSupportKind::MacOsAppleSiliconHostOnly => "macOS Host",
+                    PlatformSupportKind::ClientAllOsHostMacSilicon => "3-OS / MLX",
+                };
+                if !query.is_empty()
+                    && ![
+                        sp.label,
+                        sp.slug,
+                        sp.subtitle,
+                        sp.category.label(),
+                        sp.mcp_domain,
+                        support,
+                    ]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+                {
+                    return None;
+                }
+                let key = if tgt == WorkTabId::Arkhai && pins.contains("work.arkhai scm") {
+                    "work.arkhai scm".to_owned()
+                } else {
+                    format!("work.{}", sp.slug)
+                };
+                Some((sp, key, support))
+            })
+            .collect();
+        cards.sort_by_key(|(_, key, _)| !pins.contains(key));
+        let shown = cards.len();
+        let quick = cloak_ui_kit::GalleryGrid {
+            id: "work-quick-launch",
+            min: 230.,
+            max: 420.,
+            gap: 12.,
+            cards: cards
+                .into_iter()
+                .map(|(sp, key, support)| {
                     let tgt = sp.id;
-                    let sfx = match sp.support {
-                        PlatformSupportKind::CrossPlatform => "3-OS",
-                        PlatformSupportKind::MacOsAppleSiliconHostOnly => "macOS Host",
-                        PlatformSupportKind::ClientAllOsHostMacSilicon => "3-OS / MLX",
-                    };
-                    let pin_key = if tgt == WorkTabId::Arkhai && pins.contains("work.arkhai scm") {
-                        "work.arkhai scm".to_owned()
-                    } else {
-                        format!("work.{}", sp.slug)
-                    };
                     let (card, actions) = gallery::card(
                         card_box(format!("work-card-{}", sp.slug), cx),
                         self.workspace.clone(),
-                        (&pins, pin_key),
+                        (&pins, key),
                         sp.label,
                         (format!("work-quick-{}", sp.slug), "Open"),
                         cx,
                         move |this, w, cx| this.select_tab(tgt, w, cx),
                     );
-                    card.w(px(236.))
-                        .flex_grow(1.)
-                        .child(section_heading_sm(sp.label))
-                        .child(quiet_value(sp.subtitle, cx))
-                        .child(
-                            wrap_bar()
-                                .mt_auto()
-                                .justify_between()
-                                .child(quiet_value(sfx, cx))
-                                .child(actions),
-                        )
-                }),
-        );
+                    card.child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(super::shell::work_tab_mark(tgt, 24., cx))
+                            .child(section_sub(sp.label, sp.category.label(), cx).flex_1()),
+                    )
+                    .child(quiet_value(sp.subtitle, cx))
+                    .child(
+                        wrap_bar()
+                            .mt_auto()
+                            .justify_between()
+                            .child(quiet_value(support, cx))
+                            .child(actions),
+                    )
+                })
+                .collect(),
+        };
         let plat_s = pick(
             mac_si,
             "MLX & Darkbloom host capable",
@@ -263,7 +298,7 @@ impl WorkWorkbenchView {
         let coverage = format!("{shared} portable across 3 OSes");
         let platform = format!("{}/{}", caps.os, caps.arch);
         let m = [
-            count_metric("Work Integrations", WORK_TAB_SPECS.len(), coverage),
+            count_metric("Work Integrations", total, coverage),
             count_metric("Pending Reconcile", pend, "Checked before new writes"),
             ("Host Platform", platform, plat_s.into()),
             ("Pearl Daily Spend", pv, ps),
@@ -272,11 +307,26 @@ impl WorkWorkbenchView {
             "Policy epoch {} · All tabs follow Settings posture.",
             s.policy_epoch
         );
-        let hdr_t = "Quick Launch & Platform Capability Legend";
-        col()
-            .child(metrics_rows(m, cx))
-            .child(section_sub(hdr_t, hdr_s, cx))
-            .child(quick)
+        let title = if query.is_empty() {
+            "Quick Launch".to_owned()
+        } else {
+            format!("Quick Launch · {shown} of {total}")
+        };
+        let summary = metrics_rows(m, cx);
+        let gallery = col()
+            .child(section_sub(title, hdr_s, cx))
+            .when(shown == 0, |el| {
+                el.child(quiet_value(
+                    "No matching integrations. Try a name or category.",
+                    cx,
+                ))
+            })
+            .when(shown > 0, |el| el.child(quick));
+        if query.is_empty() {
+            col().child(summary).child(gallery)
+        } else {
+            col().child(gallery).child(summary)
+        }
     }
 
     fn render_antseed_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {

@@ -43,6 +43,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -208,6 +209,103 @@ pub(crate) fn rounded_surface(id: impl Into<ElementId>, cx: &App) -> Stateful<Di
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(cx.theme().border)
+}
+
+/// Keep trackpad swipes in a horizontal strip from also moving the enclosing page.
+pub fn horizontal_scroll(strip: Stateful<Div>) -> Stateful<Div> {
+    strip
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .on_scroll(|ev, w, cx| {
+            let delta = ev.delta.pixel_delta(w.line_height());
+            if delta.x.abs() > delta.y.abs() {
+                cx.stop_propagation();
+            }
+        })
+}
+
+/// Fit whole columns to the content pane. A partial final row keeps the same tracks.
+#[derive(IntoElement)]
+pub struct GalleryGrid {
+    pub id: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub gap: f32,
+    pub cards: Vec<Stateful<Div>>,
+}
+
+impl RenderOnce for GalleryGrid {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            min,
+            max,
+            gap,
+            cards,
+        } = self;
+        let columns = window.use_keyed_state(id, cx, |_, _| 0u16);
+        let count = *columns.read(cx);
+        let grid = div()
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .gap(px(gap))
+            .when_else(
+                count == 0,
+                |g| g.flex().flex_wrap(),
+                |g| g.grid().grid_cols(count),
+            )
+            .children(cards.into_iter().map(|card| {
+                card.max_w(px(max))
+                    .when(count == 0, |tile| tile.w(px(min)).flex_grow(1.))
+            }));
+        let owner = window.current_view();
+        div()
+            .w_full()
+            .min_w_0()
+            .on_children_prepainted(move |bounds, _, cx| {
+                let width = f32::from(bounds[0].size.width);
+                let next = ((width + gap) / (min + gap)).max(1.) as u16;
+                if count != next {
+                    columns.update(cx, |value, _| *value = next);
+                    cx.notify(owner);
+                }
+            })
+            .child(grid)
+    }
+}
+
+/// The search field belongs to a single mounted gallery in one window.
+pub fn gallery_search(
+    id: &'static str,
+    label: &'static str,
+    generation: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<InputState>, Div) {
+    let state = window.use_keyed_state((id, generation), cx, |w, cx| {
+        capped_input(w, cx, label, 120)
+    });
+    let field = h_flex()
+        .w(px(220.))
+        .max_w_full()
+        .min_w_0()
+        .px(px(9.))
+        .py(px(3.))
+        .gap(px(6.))
+        .rounded_full()
+        .bg(cx.theme().foreground.opacity(0.06))
+        .child(lucide_icon(LucideIcon::Search, 13.).text_color(cx.theme().muted_foreground))
+        .child(
+            Input::new(&state)
+                .id(id)
+                .appearance(false)
+                .cleanable(true)
+                .small()
+                .flex_1()
+                .min_w_0(),
+        );
+    (state, field)
 }
 
 /// Renders a quiet muted metadata label.

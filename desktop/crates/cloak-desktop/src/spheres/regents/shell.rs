@@ -92,7 +92,7 @@ impl Render for RegentsWorkbenchView {
                     .map(|pane| {
                         let pane = match self.active_slug {
                             RegentsSlug::Gallery => {
-                                return pane.child(self.render_all_apps_gallery(&sess, online, cx));
+                                return pane.child(self.render_all_apps_gallery(window,&sess, online, cx));
                             }
                             RegentsSlug::Mobile => {
                                 pane.child(self.render_phone_companion_card(&sess, cx))
@@ -130,10 +130,11 @@ impl RegentsWorkbenchView {
                 let _ = weak.update(cx, |this, cx| this.select_slug(slug, w, cx));
             },
         )
+        .map(cloak_ui_kit::horizontal_scroll)
     }
 
     fn render_product_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        sidebar_rail("regents-product-rail", 196.0, cx)
+        sidebar_rail("regents-product-rail", 192.0, cx)
             .p_2p5()
             .child(
                 h_flex()
@@ -208,7 +209,11 @@ impl RegentsWorkbenchView {
         h_flex()
             .min_w_0()
             .gap_2p5()
-            .when_else(in_gallery, |row| row.w_full(), |row| row.flex_1())
+            .when_else(
+                in_gallery,
+                |row| row.w_full(),
+                |row| row.flex_1().min_w(px(224.)).max_w_full(),
+            )
             .child(regents_crown_tile(spec.accent_hex, size))
             .child(
                 v_flex()
@@ -339,6 +344,7 @@ impl RegentsWorkbenchView {
 
     fn render_all_apps_gallery(
         &self,
+        window: &mut Window,
         sess: &AppSession,
         online: bool,
         cx: &mut Context<Self>,
@@ -347,6 +353,26 @@ impl RegentsWorkbenchView {
             .workspace
             .read_with(cx, |ws, cx| ws.command_wheel_state(cx).pinned_sphere_apps)
             .unwrap_or_default();
+        let (filter, search) = cloak_ui_kit::gallery_search(
+            "regents-gallery-filter",
+            "Filter Regents",
+            sess.service_generation,
+            window,
+            cx,
+        );
+        let query = filter.read(cx).value().trim().to_lowercase();
+        let mut apps: Vec<_> = REGENTS_PRODUCTS
+            .iter()
+            .filter(|p| p.slug != RegentsSlug::Gallery)
+            .filter(|p| {
+                query.is_empty()
+                    || [p.display_title, p.slug_str, p.detail]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&query))
+            })
+            .map(|p| (p, format!("regents.{}", p.slug_str)))
+            .collect();
+        apps.sort_by_key(|(_, key)| !pins.contains(key));
         col()
             .id("regents-all-apps-gallery")
             .gap_4()
@@ -377,16 +403,42 @@ impl RegentsWorkbenchView {
                 )
             })
             .child(
-                h_flex().w_full().gap_2p5().flex_wrap().children(
-                    REGENTS_PRODUCTS
-                        .iter()
-                        .filter(|p| p.slug != RegentsSlug::Gallery)
-                        .map(|spec| {
+                wrap_bar()
+                    .justify_between()
+                    .child(section_heading_sm(format!("Regents Apps · {}", apps.len())))
+                    .child(search),
+            )
+            .when(apps.is_empty(), |c| {
+                let clear = act_btn(
+                    "regents-gallery-clear",
+                    "Clear search",
+                    Btn::Ghost,
+                    move |_, w, cx| {
+                        filter.update(cx, |s, cx| s.set_value("", w, cx));
+                    },
+                );
+                c.child(empty_state_card(
+                    "regents-gallery-empty",
+                    "No Matching Regents Apps",
+                    "Try another name or clear the search to show all apps.",
+                    Some(clear.into_any_element()),
+                    cx,
+                ))
+            })
+            .when(!apps.is_empty(), |c| {
+                c.child(cloak_ui_kit::GalleryGrid {
+                    id: "regents-apps-grid",
+                    min: 220.,
+                    max: 360.,
+                    gap: 12.,
+                    cards: apps
+                        .into_iter()
+                        .map(|(spec, key)| {
                             let target = spec.slug;
                             let (card, actions) = gallery::card(
                                 card_box(format!("regents-card-box-{}", spec.slug_str), cx),
                                 self.workspace.clone(),
-                                (&pins, format!("regents.{}", spec.slug_str)),
+                                (&pins, key),
                                 spec.display_title,
                                 (format!("regents-card-{}", spec.slug_str), "Open"),
                                 cx,
@@ -405,15 +457,13 @@ impl RegentsWorkbenchView {
                                     this.stage_external_url(web_url, cx);
                                 },
                             ));
-                            card.w(px(236.))
-                                .min_w(px(180.))
-                                .flex_grow(1.0)
-                                .child(Self::product_heading(spec, true, cx))
+                            card.child(Self::product_heading(spec, true, cx))
                                 .child(quiet_value(end_truncate(spec.detail, 88), cx))
                                 .child(actions.mt_auto().justify_end().child(website))
-                        }),
-                ),
-            )
+                        })
+                        .collect(),
+                })
+            })
             .child(self.render_regents_account_card(sess, cx))
             .child(self.render_phone_companion_card(sess, cx))
     }
