@@ -447,19 +447,37 @@ impl PinnedArtifactStore {
     }
     /// Commits a downloaded artifact ONLY with a trusted `VerifiedInstallReceipt` minted by `cloak-core`.
     pub fn pin_verified_download(&mut self, mut artifact: ModelArtifact, profile: ExecutionProfile, receipt: &VerifiedInstallReceipt) -> Result<bool, StudioError> {
-        if receipt.target_id != artifact.artifact_id || receipt.files.is_empty() {
+        if receipt.target_id != artifact.artifact_id || receipt.files.is_empty() || receipt.files.len() != artifact.files.len() {
             return Err(StudioError::InvalidRef("install receipt does not match artifact".into()));
+        }
+        let mut verified = BTreeMap::new();
+        for vf in &receipt.files {
+            let path = vf.path.as_str();
+            if path.contains(['\\', ':', '\0']) || path.split('/').any(|part| matches!(part.trim(), "" | "." | ".."))
+                || verified.insert(path, vf).is_some()
+            {
+                return Err(StudioError::InvalidRef("unsafe or duplicate install receipt path".into()));
+            }
+        }
+        for entry in &mut artifact.files {
+            let Some(vf) = verified.remove(entry.path.as_str()) else {
+                return Err(StudioError::InvalidRef("install receipt does not cover every artifact file".into()));
+            };
+            if entry.size_bytes.is_some_and(|size| size != vf.size_bytes)
+                || entry.sha256.as_deref().is_some_and(|sha| !sha.eq_ignore_ascii_case(&vf.sha256))
+            {
+                return Err(StudioError::InvalidRef("install receipt conflicts with a pinned file".into()));
+            }
+            entry.size_bytes = Some(vf.size_bytes);
+            entry.sha256 = Some(vf.sha256.clone());
+        }
+        if !all_required_files_hashed(&artifact.files) {
+            return Err(StudioError::InvalidRef("invalid install receipt digest".into()));
         }
         artifact.local_dir = Some(receipt.target_dir.to_string_lossy().into_owned());
         artifact.files_verified = true;
         artifact.installed_at = Some(receipt.verified_at);
         artifact.badge_text = PINNED_VERIFIED_BADGE.into();
-        for vf in &receipt.files {
-            if let Some(entry) = artifact.files.iter_mut().find(|f| f.path == vf.path) {
-                entry.size_bytes = Some(vf.size_bytes);
-                entry.sha256 = Some(vf.sha256.clone());
-            }
-        }
         self.pin_side_by_side(artifact, profile)
     }
     pub fn remove_artifact(&mut self, artifact_id: &str) -> Result<bool, StudioError> {
@@ -1433,6 +1451,38 @@ mod tests { use super::*; use axum::{Router, http::{HeaderMap, StatusCode, Uri},
         let mut r = BoundedRemoteRangeReader::with_limits(MemRangeFetcher { bytes: multi, ignore_range_200: false, mutate_etag_after: None, calls: 0 },
             1, 64 * 1024, 64 * 1024, 64 * 1024,); assert!(parse_gguf_header_reader(&mut r).is_err());
         assert!(matches!(r.last_range_error(), Some(RemoteRangeError::BudgetExceeded { .. }))); }
+    #[test]
+    fn verified_download_requires_every_pinned_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let weights = dir.join("demo.gguf");
+        fs::write(&weights, build_test_gguf("qwen3", 0)).unwrap();
+        fs::write(dir.join("mmproj-demo.gguf"), b"projection").unwrap();
+        let mut art = inspect_local_gguf_file(&weights, 32 << 30, None).unwrap();
+        let specs: Vec<_> = art.files.iter().map(|f| ModelFileSpec {
+            path: f.path.clone(), remote_path: f.path.clone(), source_repo: "org/demo".into(), source_revision: "a".repeat(40),
+            size: f.size_bytes.unwrap(), sha256: f.sha256.clone().unwrap(),
+        }).collect();
+        assert_eq!(specs.len(), 2);
+        art.files_verified = false;
+        art.badge_text.clear();
+        let profile = ExecutionProfile::default_for_artifact(&art, "built-in", "cpu");
+        let mut store = PinnedArtifactStore::open(dir);
+        let partial = crate::models::verify_and_mint_install_receipt(&art.artifact_id, dir, &specs[..1]).unwrap();
+        assert!(matches!(store.pin_verified_download(art.clone(), profile.clone(), &partial), Err(StudioError::InvalidRef(_))));
+        let receipt = crate::models::verify_and_mint_install_receipt(&art.artifact_id, dir, &specs).unwrap();
+        let mut mismatched = art.clone();
+        mismatched.files[0].sha256 = Some("0".repeat(64));
+        assert!(matches!(store.pin_verified_download(mismatched, profile.clone(), &receipt), Err(StudioError::InvalidRef(_))));
+        assert!(store.data.artifacts.is_empty() && store.data.profiles.is_empty());
+        assert!(store.data.active_artifact_id.is_none() && !store.path.exists());
+        art.files[0].sha256 = Some(specs[0].sha256.to_ascii_uppercase());
+        art.files[1].sha256 = None;
+        assert!(store.pin_verified_download(art, profile, &receipt).unwrap());
+        let pinned = &store.data.artifacts[0];
+        assert!(pinned.files_verified && all_required_files_hashed(&pinned.files));
+        assert_eq!(pinned.badge_text, PINNED_VERIFIED_BADGE);
+    }
     #[test]
     fn local_import_split_detection_side_by_side_pinning_and_profile_invalidation() {
         assert_eq!(detect_split_gguf_shard("Qwen3-32B-Q4_K_M-00001-of-00003.gguf"), Some(("Qwen3-32B-Q4_K_M".into(), 1, 3)));
