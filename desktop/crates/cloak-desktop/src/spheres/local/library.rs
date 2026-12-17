@@ -23,10 +23,10 @@ use cloak_desktop_service::domains::workspace_agent::{
 };
 use cloak_desktop_service::{DesktopService, ProjectGrant, SaveAckScope};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, banner, btn, capped_input, compact_label,
-    end_truncate, ensure_global_window_eviction_with, format_bytes, human_plural, metrics_rows,
-    middle_truncate, page_header, pick, quiet_value, row_sub, row_wrap, section_card, v_btn,
-    v_ghost, v_primary, window_mount_hook,
+    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, capped_input,
+    compact_label, end_truncate, ensure_global_window_eviction_with, format_bytes, human_plural,
+    metrics_rows, middle_truncate, page_header, pick, quiet_value, row_sub, row_wrap, section_card,
+    v_btn, v_primary, window_mount_hook,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -299,6 +299,17 @@ impl LibraryRagState {
         }
     }
 
+    fn reset_session(&mut self, locked: bool, generation: u64) {
+        self.cancel_all(true);
+        self.last_locked = locked;
+        self.last_service_gen = generation;
+    }
+
+    fn show_excerpt(&mut self, excerpt: VerifiedExcerpt) {
+        self.freshness_error = None;
+        self.verified_excerpt = Some(excerpt);
+    }
+
     fn ready_query_handles(&self) -> Vec<ReadyQueryHandle> {
         self.folders
             .iter()
@@ -325,12 +336,10 @@ impl LibraryRagState {
 cloak_ui_kit::impl_window_store_global!(LibraryRagGlobal, Entity<LibraryRagState>);
 
 fn library_rag_entity(window_id: &str, cx: &mut App) -> Entity<LibraryRagState> {
-    if let Some(e) = cx
-        .try_global::<LibraryRagGlobal>()
-        .and_then(|g| g.inner.windows.get(window_id))
-        .cloned()
+    if let Some(global) = cx.try_global::<LibraryRagGlobal>()
+        && let Some(existing) = global.inner.windows.get(window_id)
     {
-        return e;
+        return existing.clone();
     }
     let created = cx.new(|_| LibraryRagState::default());
     cx.default_global::<LibraryRagGlobal>()
@@ -386,9 +395,7 @@ pub(super) fn ensure_library_rag_observers(
             let prev_gen = rag.read(cx).last_service_gen;
             if live.locked || (prev_gen != 0 && prev_gen != live.service_generation) {
                 rag.update(cx, |st, _| {
-                    st.cancel_all(true);
-                    st.last_locked = live.locked;
-                    st.last_service_gen = live.service_generation;
+                    st.reset_session(live.locked, live.service_generation)
                 });
             }
             if live.locked {
@@ -400,18 +407,14 @@ pub(super) fn ensure_library_rag_observers(
             cx.notify();
         }));
     }
-    if mask & 0b110 != 0b110 {
-        let (rag_inp, web_inp) = {
-            let ui = local_ui_entity(&ws.window_id, cx).read(cx);
-            (ui.rag_filter_input.clone(), ui.website_search_input.clone())
-        };
-        for (bit, inp) in [(2u8, rag_inp), (4u8, web_inp)] {
-            if mask & bit == 0
-                && let Some(s) = sub_input_notify(inp, cx)
-            {
-                added |= bit;
-                new_subs.push(s);
-            }
+    let ui = local_ui_entity(&ws.window_id, cx).read(cx);
+    let inputs = [ui.rag_filter_input.clone(), ui.website_search_input.clone()];
+    for (bit, input) in [2, 4].into_iter().zip(inputs) {
+        if mask & bit == 0
+            && let Some(sub) = sub_input_notify(input, cx)
+        {
+            added |= bit;
+            new_subs.push(sub);
         }
     }
     if added != 0 {
@@ -581,30 +584,29 @@ fn run_live_rag_query(
             return Vec::new();
         }
         let Ok(db) = index.lock() else { continue };
+        let hit = |id, rel_path, citation, snippet, tags| LiveRagHit {
+            id,
+            grant_name: gname.clone(),
+            folder_root: Some(root.clone()),
+            rel_path,
+            citation,
+            snippet,
+            tags,
+        };
         if trimmed.is_empty() {
             let Ok(docs) = db.library_documents(&fid) else {
                 continue;
             };
             'browse: for doc in docs {
+                let path = doc.relative_path;
+                let slug = path.replace('/', "-");
                 for (p_ix, p) in doc.passages.into_iter().enumerate() {
                     if !alive() {
                         return Vec::new();
                     }
-                    scored.push((
-                        0.0,
-                        LiveRagHit {
-                            id: format!(
-                                "live-rag-{gid}-{}-{p_ix}",
-                                doc.relative_path.replace('/', "-")
-                            ),
-                            grant_name: gname.clone(),
-                            folder_root: Some(root.clone()),
-                            rel_path: doc.relative_path.clone(),
-                            citation: p.citation,
-                            snippet: p.text,
-                            tags: String::new(),
-                        },
-                    ));
+                    let id = format!("live-rag-{gid}-{slug}-{p_ix}");
+                    let row = hit(id, path.clone(), p.citation, p.text, String::new());
+                    scored.push((0.0, row));
                     if scored.len() >= MAX_BROWSE_PASSAGES {
                         break 'browse;
                     }
@@ -621,18 +623,9 @@ fn run_live_rag_query(
                     .map(|t| format!("#{t}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                scored.push((
-                    h.score,
-                    LiveRagHit {
-                        id: format!("live-hit-{gid}-{ix}"),
-                        grant_name: gname.clone(),
-                        folder_root: Some(root.clone()),
-                        rel_path: h.relative_path,
-                        citation: h.citation,
-                        snippet: h.snippet,
-                        tags,
-                    },
-                ));
+                let id = format!("live-hit-{gid}-{ix}");
+                let row = hit(id, h.relative_path, h.citation, h.snippet, tags);
+                scored.push((h.score, row));
             }
         }
     }
@@ -707,6 +700,24 @@ enum MediaRowItem {
     Preview(MediaItemRow),
 }
 
+fn citation_actions<T: Clone + 'static>(
+    item: &T,
+    id: &str,
+    actions: &[(&str, &'static str, CitationAction)],
+    handle: fn(&mut WorkspaceWindow, &T, CitationAction, &mut Context<WorkspaceWindow>),
+    cx: &Context<WorkspaceWindow>,
+) -> RowActions {
+    let mut buttons = actions.iter().map(|&(prefix, label, action)| {
+        let item = item.clone();
+        let click = cx.listener(move |this, _, _, cx| handle(this, &item, action, cx));
+        act_btn(format!("{prefix}{id}"), label, Btn::Ghost, click)
+    });
+    RowActions {
+        primary: buttons.next(),
+        more: Some(row_wrap().children(buttons)),
+    }
+}
+
 fn grants_signature(grants: &[ProjectGrant]) -> Vec<(String, PathBuf, u64)> {
     grants
         .iter()
@@ -764,33 +775,28 @@ impl WorkspaceWindow {
         }
         let session = self.session.read(cx);
         let service_gen = session.service_generation;
+        let st = rag.read(cx);
         if session.locked {
-            let st = rag.read(cx);
             if !st.last_locked
                 || !st.folders.is_empty()
                 || !st.live_hits.is_empty()
                 || st.verified_excerpt.is_some()
                 || st.search.active.is_some()
             {
-                rag.update(cx, |st, _| {
-                    st.cancel_all(true);
-                    st.last_locked = true;
-                    st.last_service_gen = service_gen;
-                });
+                rag.update(cx, |st, _| st.reset_session(true, service_gen));
             }
             return rag;
         }
         let sig = grants_signature(grants);
-        let (rescan, next_query) = rag.update(cx, |st, _| {
-            let rescan =
-                st.last_service_gen != service_gen || st.last_locked || st.last_grants_sig != sig;
+        let rescan =
+            st.last_service_gen != service_gen || st.last_locked || st.last_grants_sig != sig;
+        let next_query = query.filter(|q| st.last_query.as_deref() != Some(*q));
+        rag.update(cx, |st, _| {
             st.last_locked = false;
             st.last_service_gen = service_gen;
-            let changed = query.filter(|q| st.last_query.as_deref() != Some(*q));
-            if let Some(q) = changed {
+            if let Some(q) = next_query {
                 st.last_query = Some(q.to_owned());
             }
-            (rescan, changed)
         });
         if rescan {
             self.launch_folder_scans(grants, sig, cx);
@@ -823,15 +829,13 @@ impl WorkspaceWindow {
         for g in grants {
             let active = Arc::new(AtomicBool::new(true));
             let (gid, gname, groot) = (g.id.clone(), g.name.clone(), g.root_path.clone());
+            let scanning = FolderIndexHandle::Scanning {
+                active: Arc::clone(&active),
+            };
             rag.update(cx, |st, _| {
-                st.folders.insert(
-                    gid.clone(),
-                    FolderIndexHandle::Scanning {
-                        active: Arc::clone(&active),
-                    },
-                );
+                st.folders.insert(g.id.clone(), scanning);
             });
-            let (gid_d, gname_d) = (gid.clone(), gname.clone());
+            let (grant_id, grant_name) = (g.id.clone(), g.name.clone());
             self.spawn_rag_bg(
                 active,
                 move |flag| scan_approved_folder_off_thread(gid, gname, groot, flag),
@@ -842,14 +846,11 @@ impl WorkspaceWindow {
                     let handle = match res {
                         Ok(Some(ready)) => ready,
                         Ok(None) => return,
-                        Err(reason) => FolderIndexHandle::Failed {
-                            grant_name: gname_d,
-                            reason,
-                        },
+                        Err(reason) => FolderIndexHandle::Failed { grant_name, reason },
                     };
                     let ready = matches!(handle, FolderIndexHandle::Ready { .. });
                     rag_done.update(cx, |st, _| {
-                        st.folders.insert(gid_d, handle);
+                        st.folders.insert(grant_id, handle);
                     });
                     if ready {
                         let q = rag_done.read(cx).last_query.clone().unwrap_or_default();
@@ -947,28 +948,26 @@ impl WorkspaceWindow {
         media_bytes: Option<&[u8]>,
         cx: &mut Context<Self>,
     ) -> String {
+        let filename = &ex.title;
+        let citation = &ex.citation_or_digest;
         match action {
-            CitationAction::Inspect => format!("Verified fresh on disk: {}.", ex.title),
+            CitationAction::Inspect => format!("Verified fresh on disk: {filename}."),
             CitationAction::Copy => {
                 let clip = if ex.body.is_empty() {
-                    format!("{}\n{}", ex.title, ex.citation_or_digest)
+                    format!("{filename}\n{citation}")
                 } else {
-                    format!("{} [{}]\n\n{}", ex.title, ex.citation_or_digest, ex.body)
+                    format!("{filename} [{citation}]\n\n{}", ex.body)
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(clip));
-                format!(
-                    "Verified fresh and copied {} to clipboard.",
-                    ex.citation_or_digest
-                )
+                format!("Verified fresh and copied {citation} to clipboard.")
             }
             CitationAction::Attach => {
-                let filename = ex.title.clone();
                 let Some((scope, rev)) = origin else {
                     return format!(
                         "Verified fresh, but could not attach {filename} (open or create a Chat thread first)."
                     );
                 };
-                let text_bytes;
+                let text;
                 let bytes: &[u8] = if ex.is_media {
                     let Some(b) = media_bytes else {
                         return format!(
@@ -977,16 +976,12 @@ impl WorkspaceWindow {
                     };
                     b
                 } else {
-                    text_bytes = format!(
-                        "Source: {} ({})\n\n{}",
-                        ex.title, ex.citation_or_digest, ex.body
-                    )
-                    .into_bytes();
-                    &text_bytes
+                    text = format!("Source: {filename} ({citation})\n\n{}", ex.body);
+                    text.as_bytes()
                 };
                 match self
                     .service
-                    .workspace_attach_bytes_to_thread_scoped(&scope, rev, &filename, bytes)
+                    .workspace_attach_bytes_to_thread_scoped(&scope, rev, filename, bytes)
                 {
                     Ok(_) => format!("Verified fresh and attached {filename} to Chat."),
                     Err(e) => format!("Verified fresh, but could not attach {filename}: {e}"),
@@ -1005,12 +1000,9 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
-        let Ok(snap) = self.service.snapshot() else {
+        let Some(snap) = self.service.snapshot().ok().filter(|s| !s.locked) else {
             return;
         };
-        if snap.locked {
-            return;
-        }
         let exp_svc_gen = snap.service_generation;
         let origin = if action == CitationAction::Attach {
             let tid = self.service.workspace_agent_snapshot().active_thread_id;
@@ -1056,10 +1048,7 @@ impl WorkspaceWindow {
                 }
                 match res {
                     Ok(media_bytes) => {
-                        rag_done.update(cx, |st, _| {
-                            st.freshness_error = None;
-                            st.verified_excerpt = Some(excerpt.clone());
-                        });
+                        rag_done.update(cx, |st, _| st.show_excerpt(excerpt.clone()));
                         let msg = this.apply_verified_citation_action(
                             &excerpt,
                             action,
@@ -1082,12 +1071,12 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> (Option<AnyElement>, Option<AnyElement>) {
         let st = rag.read(cx);
-        let err = st.freshness_error.clone();
         let excerpt = st
             .verified_excerpt
-            .clone()
-            .filter(|ex| !media_only || ex.is_media);
-        let err_el = err.map(|msg| {
+            .as_ref()
+            .filter(|ex| !media_only || ex.is_media)
+            .cloned();
+        let err_el = st.freshness_error.clone().map(|msg| {
             let (button, text, title) = if media_only {
                 (
                     "media-freshness-rescan-btn",
@@ -1101,29 +1090,24 @@ impl WorkspaceWindow {
                     "Citation Out of Date — Rescan Required",
                 )
             };
-            let b = v_primary(
-                button,
-                "Rescan Folders",
-                false,
-                |t, cx| t.trigger_manual_rag_rescan(cx),
-                cx,
-            );
+            let rescan = |t: &mut Self, cx: &mut Context<Self>| t.trigger_manual_rag_rescan(cx);
+            let button = v_primary(button, "Rescan Folders", false, rescan, cx).into_any_element();
             bordered_alert_card(
                 None,
                 NoticeTone::ErrorRed,
                 title,
                 text,
                 msg,
-                Some(b.into_any_element()),
+                Some(button),
                 cx,
             )
         });
         let ex_el = excerpt.map(|ex| {
-            let rag_d = rag.clone();
+            let rag = rag.clone();
             let pfx = pick(ex.is_media, "Verified Media Digest", "Verified Passage");
             let close_cb = ws_cb(
                 move |_, cx| {
-                    rag_d.update(cx, |st, _| st.verified_excerpt = None);
+                    rag.update(cx, |st, _| st.verified_excerpt = None);
                     cx.notify();
                 },
                 cx,
@@ -1156,23 +1140,16 @@ impl WorkspaceWindow {
             folder_label: hit.grant_name.clone(),
             is_media: false,
         };
-        if let Some(root) = hit.folder_root.clone() {
-            return self.verify_and_use_citation(
-                CitationTarget::Passage {
-                    folder_root: root,
-                    relative_path: hit.rel_path.clone(),
-                    citation: hit.citation.clone(),
-                    indexed_text: hit.snippet.clone(),
-                },
-                ex,
-                action,
-                cx,
-            );
+        if let Some(folder_root) = hit.folder_root.clone() {
+            let target = CitationTarget::Passage {
+                folder_root,
+                relative_path: ex.title.clone(),
+                citation: ex.citation_or_digest.clone(),
+                indexed_text: ex.body.clone(),
+            };
+            return self.verify_and_use_citation(target, ex, action, cx);
         }
-        library_rag_entity(&self.window_id, cx).update(cx, |st, _| {
-            st.freshness_error = None;
-            st.verified_excerpt = Some(ex);
-        });
+        library_rag_entity(&self.window_id, cx).update(cx, |st, _| st.show_excerpt(ex));
         if action == CitationAction::Copy {
             cx.write_to_clipboard(ClipboardItem::new_string(hit.citation.clone()));
             self.set_local_status_notice(
@@ -1194,22 +1171,19 @@ impl WorkspaceWindow {
         action: CitationAction,
         cx: &mut Context<Self>,
     ) {
-        self.verify_and_use_citation(
-            CitationTarget::Media {
-                folder_root: m.folder_root.clone(),
-                relative_path: m.relative_path.clone(),
-                expected_sha256: m.sha256.clone(),
-            },
-            VerifiedExcerpt {
-                title: m.relative_path.clone(),
-                citation_or_digest: format!("sha256:{}", m.sha256),
-                body: String::new(),
-                folder_label: m.grant_name.clone(),
-                is_media: true,
-            },
-            action,
-            cx,
-        );
+        let target = CitationTarget::Media {
+            folder_root: m.folder_root.clone(),
+            relative_path: m.relative_path.clone(),
+            expected_sha256: m.sha256.clone(),
+        };
+        let excerpt = VerifiedExcerpt {
+            title: m.relative_path.clone(),
+            citation_or_digest: format!("sha256:{}", m.sha256),
+            body: String::new(),
+            folder_label: m.grant_name.clone(),
+            is_media: true,
+        };
+        self.verify_and_use_citation(target, excerpt, action, cx);
     }
 
     fn rag_actions(id: &'static str, disabled: bool, cx: &mut Context<Self>) -> Div {
@@ -1278,47 +1252,38 @@ impl WorkspaceWindow {
                 el.child(Input::new(confirm).id("archive-confirm").w_full())
             })
             .when_some(problem, |el, text| el.child(quiet_value(text, cx)));
+        let pick_archive =
+            |id: ElementId, label: &'static str, source: Option<ProjectGrant>, empty| {
+                let click = cx
+                    .listener(move |this, _, _, cx| this.pick_library_archive(source.clone(), cx));
+                btn(id, label, Btn::Primary, problem.is_some() || empty, click)
+            };
         if export {
             for grant in grants {
-                let Some(FolderIndexHandle::Ready { summary, .. }) = st.folders.get(&grant.id)
-                else {
-                    continue;
-                };
-                let source = grant.clone();
-                form = form.child(row_sub(
-                    grant.root_path.display().to_string(),
-                    human_plural(summary.file_count, "indexed file", "indexed files"),
-                    btn(
-                        format!("archive-save-{}", grant.id),
-                        "Save…",
-                        Btn::Primary,
-                        problem.is_some() || summary.file_count == 0,
-                        cx.listener(move |this, _, _, cx| {
-                            this.pick_library_archive(Some(source.clone()), cx)
-                        }),
-                    ),
-                    cx,
-                ));
+                if let Some(FolderIndexHandle::Ready { summary, .. }) = st.folders.get(&grant.id) {
+                    let count = summary.file_count;
+                    let id = format!("archive-save-{}", grant.id);
+                    form = form.child(row_sub(
+                        grant.root_path.display().to_string(),
+                        human_plural(count, "indexed file", "indexed files"),
+                        pick_archive(id.into(), "Save…", Some(grant.clone()), count == 0),
+                        cx,
+                    ));
+                }
             }
         } else {
-            form = form.child(btn(
-                "archive-choose-file",
+            form = form.child(pick_archive(
+                "archive-choose-file".into(),
                 "Choose archive…",
-                Btn::Primary,
-                problem.is_some(),
-                cx.listener(|this, _, _, cx| this.pick_library_archive(None, cx)),
+                None,
+                false,
             ));
         }
-        form.child(btn(
-            "archive-cancel",
-            "Cancel",
-            Btn::Ghost,
-            false,
-            cx.listener(|this, _, _, cx| {
-                library_rag_entity(&this.window_id, cx).update(cx, |st, _| st.cancel_archive());
-                cx.notify();
-            }),
-        ))
+        let cancel = cx.listener(|this, _, _, cx| {
+            library_rag_entity(&this.window_id, cx).update(cx, |st, _| st.cancel_archive());
+            cx.notify();
+        });
+        form.child(act_btn("archive-cancel", "Cancel", Btn::Ghost, cancel))
     }
 
     fn pick_library_archive(&self, source: Option<ProjectGrant>, cx: &mut Context<Self>) {
@@ -1444,17 +1409,16 @@ impl WorkspaceWindow {
         let locked = self.session.read(cx).locked;
         let mode = self.break_ui_mode(cx);
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (scroll, renewal_note, filter_in) = (
-            ui.rag_scroll.clone(),
-            ui.rag_renewal_notice.clone(),
-            ui.rag_filter_input.clone(),
-        );
+        let scroll = ui.rag_scroll.clone();
+        let renewal_note = ui.rag_renewal_notice.clone();
+        let filter_in = ui.rag_filter_input.clone();
         let raw_q = read_input_raw(&filter_in, cx);
         let grants = self.active_project_grants();
         let rag = self.sync_live_rag_state(&grants, Some(&raw_q), mode, cx);
         let st = rag.read(cx);
         let searching = st.search.active.is_some();
         let auditing = st.renewal.active.is_some();
+        let live = mode == BreakUiMode::Normal;
         let mut scanning = 0usize;
         let mut ready_folders = 0;
         let mut indexed_files = 0;
@@ -1473,7 +1437,7 @@ impl WorkspaceWindow {
                 }
             }
         }
-        let hits = if mode == BreakUiMode::Normal {
+        let hits = if live {
             st.live_hits.clone()
         } else {
             let q_low = raw_q.to_ascii_lowercase();
@@ -1496,7 +1460,7 @@ impl WorkspaceWindow {
                 })
                 .collect()
         };
-        let (idx_val, idx_sub) = if mode != BreakUiMode::Normal {
+        let (idx_val, idx_sub) = if !live {
             (hits.len().to_string(), "BreakUI preview dataset".to_owned())
         } else {
             let value = if scanning > 0 {
@@ -1516,13 +1480,20 @@ impl WorkspaceWindow {
             (value, subtitle)
         };
         let busy = st.archive.active.is_some();
-        let show_archive = !locked && mode == BreakUiMode::Normal;
+        let show_archive = !locked && live;
         let archive_disabled = !show_archive || busy || st.archive_prompt.is_some();
-        let archive_form = st
-            .archive_prompt
-            .as_ref()
-            .filter(|_| show_archive && !busy)
-            .map(|prompt| Self::render_archive_prompt(prompt, &grants, st, cx));
+        let archive = match &st.archive_prompt {
+            _ if !show_archive => None,
+            _ if busy => Some(quiet_value("Working on the folder archive…", cx).into_any_element()),
+            Some(prompt) => {
+                Some(Self::render_archive_prompt(prompt, &grants, st, cx).into_any_element())
+            }
+            None if indexed_files == 0 => {
+                let hint = "Export is available once an approved folder has indexed files.";
+                Some(quiet_value(hint, cx).into_any_element())
+            }
+            None => None,
+        };
         let (err_el, ex_el) = Self::render_rag_excerpt_and_error(&rag, false, cx);
         let win_id = self.window_id.clone();
         let actions = Self::rag_actions(
@@ -1562,6 +1533,27 @@ impl WorkspaceWindow {
         )
         .into_any_element();
 
+        let approved = grants.len().to_string();
+        let metrics = [
+            (
+                "Approved Folders",
+                approved,
+                "Symlink-safe owner-scoped read".to_owned(),
+            ),
+            ("Indexed Passages", idx_val, idx_sub),
+            (
+                "Secret Guard",
+                "Active".into(),
+                ".env, .pem, .key excluded".into(),
+            ),
+        ];
+        let empty_title = if live && scanning > 0 {
+            "Indexing approved local folders…"
+        } else if raw_q.trim().is_empty() {
+            "No indexed local citations yet"
+        } else {
+            "No matching citations in approved local folders"
+        };
         local_page_shell("local-library-page")
             .child(window_mount_hook(move |w, cx| {
                 bind_library_rag_window_close(&win_id, w, cx)
@@ -1576,38 +1568,10 @@ impl WorkspaceWindow {
                 Some(actions),
                 cx,
             ))
-            .when(show_archive, |el| {
-                if busy {
-                    el.child(quiet_value("Working on the folder archive…", cx))
-                } else if let Some(form) = archive_form {
-                    el.child(form)
-                } else if indexed_files == 0 {
-                    el.child(quiet_value(
-                        "Export is available once an approved folder has indexed files.",
-                        cx,
-                    ))
-                } else {
-                    el
-                }
-            })
-            .child(metrics_rows(
-                [
-                    (
-                        "Approved Folders",
-                        grants.len().to_string(),
-                        "Symlink-safe owner-scoped read".to_owned(),
-                    ),
-                    ("Indexed Passages", idx_val, idx_sub),
-                    (
-                        "Secret Guard",
-                        "Active".to_owned(),
-                        ".env, .pem, .key excluded".to_owned(),
-                    ),
-                ],
-                cx,
-            ))
-            .when_some(err_el, |el, c| el.child(c))
-            .when(!failed.is_empty() && mode == BreakUiMode::Normal, |el| {
+            .children(archive)
+            .child(metrics_rows(metrics, cx))
+            .children(err_el)
+            .when(!failed.is_empty() && live, |el| {
                 el.child(banner(
                     NoticeTone::SecurityOrange,
                     "Some Approved Folders Could Not Be Indexed",
@@ -1615,34 +1579,20 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when_some(renewal_note, |el, m| {
-                el.child(banner(
-                    NoticeTone::LiveGreen,
-                    "Library Renewal Report",
-                    m,
-                    cx,
-                ))
-            })
-            .when_some(ex_el, |el, c| el.child(c))
-            .when_some(filter_in, |el, inp| {
-                el.child(Input::new(&inp).id("library-rag-search-input").w_full())
-            })
-            .when(searching && mode == BreakUiMode::Normal, |el| {
+            .children(
+                renewal_note
+                    .map(|msg| banner(NoticeTone::LiveGreen, "Library Renewal Report", msg, cx)),
+            )
+            .children(ex_el)
+            .children(filter_in.map(|inp| Input::new(&inp).id("library-rag-search-input").w_full()))
+            .when(searching && live, |el| {
                 el.child(quiet_value("Searching approved local folders…", cx))
             })
             .child(render_virtual_or_empty(
                 hits,
                 (
                     "library-rag-empty",
-                    pick(
-                        scanning > 0 && mode == BreakUiMode::Normal,
-                        "Indexing approved local folders…",
-                        pick(
-                            raw_q.trim().is_empty(),
-                            "No indexed local citations yet",
-                            "No matching citations in approved local folders",
-                        ),
-                    ),
+                    empty_title,
                     "Grant a project folder in Memory & Projects or clear your search filter.",
                     Some(empty_act),
                 ),
@@ -1660,22 +1610,12 @@ impl WorkspaceWindow {
         } else {
             format!(" · {}", end_truncate(&hit.tags, 36))
         };
-        let mut action = |prefix: &str, label: &'static str, action| {
-            let h = hit.clone();
-            v_ghost(
-                format!("{prefix}{}", hit.id),
-                label,
-                move |t, cx| t.handle_rag_hit_action(&h, action, cx),
-                cx,
-            )
-        };
-        let verify = action("rag-verify-open-", "Verify", CitationAction::Inspect);
-        let copy = action("rag-copy-cite-", "Copy Citation", CitationAction::Copy);
-        let attach = action("rag-attach-cite-", "Attach", CitationAction::Attach);
-        let actions = RowActions {
-            primary: Some(verify),
-            more: Some(row_wrap().child(copy).child(attach)),
-        };
+        let actions = [
+            ("rag-verify-open-", "Verify", CitationAction::Inspect),
+            ("rag-copy-cite-", "Copy Citation", CitationAction::Copy),
+            ("rag-attach-cite-", "Attach", CitationAction::Attach),
+        ];
+        let actions = citation_actions(hit, &hit.id, &actions, Self::handle_rag_hit_action, cx);
         vrow_line(
             format!("rag-row-{}", hit.id),
             hit.rel_path.clone(),
@@ -1741,8 +1681,8 @@ impl WorkspaceWindow {
         local_page_shell("local-media-page")
             .child(window_mount_hook(move |w, cx| bind_library_rag_window_close(&win_id, w, cx)))
             .child(page_header("Local Media Search", Some(os_note.into()), Some(right), cx))
-            .when_some(err_el, |el, c| el.child(c))
-            .when_some(ex_el, |el, c| el.child(c))
+            .children(err_el)
+            .children(ex_el)
             .child(render_virtual_or_empty(
                 items,
                 (
@@ -1757,21 +1697,11 @@ impl WorkspaceWindow {
                 cx,
                 move |_, item, _, _, cx| match item {
                     MediaRowItem::Live(m) => {
-                        let mut action = |prefix: &str, label: &'static str, action| {
-                            let item = m.clone();
-                            v_ghost(
-                                format!("{prefix}{}", m.id),
-                                label,
-                                move |t, cx| t.handle_media_action(&item, action, cx),
-                                cx,
-                            )
-                        };
-                        let attach = action("media-attach-", "Attach", CitationAction::Attach);
-                        let copy = action("media-verify-copy-", "Verify & Copy", CitationAction::Copy);
-                        let btns = RowActions {
-                            primary: Some(attach),
-                            more: Some(row_wrap().child(copy)),
-                        };
+                        let actions = [
+                            ("media-attach-", "Attach", CitationAction::Attach),
+                            ("media-verify-copy-", "Verify & Copy", CitationAction::Copy),
+                        ];
+                        let btns = citation_actions(m, &m.id, &actions, Self::handle_media_action, cx);
                         vrow_line(
                             format!("media-row-{}", m.id),
                             middle_truncate(&m.relative_path, if narrow { 28 } else { 56 }),

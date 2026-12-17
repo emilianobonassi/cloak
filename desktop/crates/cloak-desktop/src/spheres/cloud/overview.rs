@@ -8,6 +8,7 @@ use super::state::{
     CloudPostureStamp, CloudSphereGlobal, CloudUiState, LiveBridgeQuoteView, StampedNote,
     VaultDiskReport, discover_live_tor_proxy_in,
 };
+use crate::spheres::settings::SettingsAnchor;
 use crate::state::gallery;
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
@@ -33,14 +34,15 @@ use cloak_core::state::CURRENT_WALLET_TERMS_VERSION;
 use cloak_core::storage::{
     SecretStore, make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path,
 };
+use cloak_core::trust_bundle::decode_standard_base64;
 use cloak_core::vault::{VaultEnvelope, WalletKind, WalletRecoveryVault, is_valid_evm_address};
 use cloak_desktop_service::ServiceSnapshot;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, check_row, choice_btn,
     choice_strip, empty_group, end_truncate, format_usd_micros, grouped_rows, header_bar,
-    human_plural, list_or_notice, metrics_rows, middle_truncate, padded_notice, pick, quiet_value,
-    row_sub, row_wrap, scroll_pane, section_heading_xs, section_sub, selectable_mono,
-    settings_group, v_ghost, vlist_flex_frame, vlist_row,
+    human_plural, list_or_notice, metrics_rows, middle_truncate, pick, quiet_value, row_sub,
+    row_wrap, scroll_pane, section_heading_xs, section_sub, selectable_mono, settings_group,
+    v_ghost, vlist_flex_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -144,32 +146,29 @@ fn parse_relay_quote_v2(
     let steps = payload
         .get("steps")
         .and_then(Value::as_array)
-        .ok_or_else(|| "Relay quote response missing steps.".to_owned())?;
-    let step = steps
-        .first()
-        .ok_or_else(|| "Relay quote returned zero steps.".to_owned())?;
+        .ok_or("Relay quote response missing steps.")?;
+    let step = steps.first().ok_or("Relay quote returned zero steps.")?;
     let request_id = step
         .get("requestId")
         .and_then(Value::as_str)
         .filter(|id| is_valid_relay_request_id(id))
-        .ok_or_else(|| "Relay quote missing valid requestId.".to_owned())?
+        .ok_or("Relay quote missing valid requestId.")?
         .to_owned();
     let data = step
         .pointer("/items/0/data")
-        .ok_or_else(|| "Relay quote item missing execution data.".to_owned())?;
+        .ok_or("Relay quote item missing execution data.")?;
 
-    let use_permit = origin == BridgeAsset::BaseUsdc;
-    let (execution_kind, deposit_address, base_permit) = if use_permit {
+    let (execution_kind, deposit_address, base_permit) = if origin.is_gasless_origin() {
         let sign = data
             .get("sign")
-            .ok_or_else(|| "Relay Base permit quote missing EIP-712 sign payload.".to_owned())?;
+            .ok_or("Relay Base permit quote missing EIP-712 sign payload.")?;
         let ptype = ptr_str(sign, "/primaryType", "");
         if ptype != "ReceiveWithAuthorization" {
             return Err(format!("Unexpected Relay permit primaryType '{ptype}'."));
         }
         let domain = sign
             .get("domain")
-            .ok_or_else(|| "Relay permit missing EIP-712 domain.".to_owned())?;
+            .ok_or("Relay permit missing EIP-712 domain.")?;
         let verifying = ptr_str(domain, "/verifyingContract", "");
         if domain.get("chainId").and_then(Value::as_u64) != Some(BridgeAsset::BaseUsdc.chain_id())
             || !verifying.eq_ignore_ascii_case(BASE_USDC_ADDRESS)
@@ -178,16 +177,16 @@ fn parse_relay_quote_v2(
         }
         let msg = sign
             .get("value")
-            .ok_or_else(|| "Relay permit missing EIP-712 value.".to_owned())?;
+            .ok_or("Relay permit missing EIP-712 value.")?;
         let from = ptr_str(msg, "/from", "");
         let to = ptr_str(msg, "/to", "");
         let value_str = msg
             .get("value")
             .and_then(Value::as_str)
-            .ok_or_else(|| "Relay permit missing value.".to_owned())?;
+            .ok_or("Relay permit missing value.")?;
         let valid_after = json_u64(msg, "validAfter").unwrap_or(0);
-        let valid_before = json_u64(msg, "validBefore")
-            .ok_or_else(|| "Relay permit missing validBefore.".to_owned())?;
+        let valid_before =
+            json_u64(msg, "validBefore").ok_or("Relay permit missing validBefore.")?;
         let nonce = ptr_str(msg, "/nonce", "");
         if !from.eq_ignore_ascii_case(expected_user) {
             return Err("Relay permit signer mismatch (from != origin wallet).".into());
@@ -238,7 +237,7 @@ fn parse_relay_quote_v2(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| is_valid_evm_address(s) && !is_zero_evm_address(s))
-            .ok_or_else(|| "Relay quote missing valid depositAddress.".to_owned())?;
+            .ok_or("Relay quote missing valid depositAddress.")?;
         (
             BridgeExecutionKind::DepositAddress,
             Some(dep.to_owned()),
@@ -246,8 +245,16 @@ fn parse_relay_quote_v2(
         )
     };
 
-    let (amount_in_usd, _) = ptr_usd_str(payload, "/details/currencyIn/amountUsd", "input USD")?;
-    let (amount_out_usd, _) = ptr_usd_str(payload, "/details/currencyOut/amountUsd", "output USD")?;
+    let currency = |key: &str, asset: BridgeAsset, label: &str| {
+        let value = &payload["details"][key];
+        let formatted = ptr_str(value, "/amountFormatted", "").to_owned();
+        let symbol = ptr_str(value, "/currency/symbol", asset.symbol()).to_owned();
+        ptr_usd_str(value, "/amountUsd", label).map(|(usd, _)| (formatted, symbol, usd))
+    };
+    let (amount_in_formatted, amount_in_symbol, amount_in_usd) =
+        currency("currencyIn", origin, "input USD")?;
+    let (amount_out_formatted, amount_out_symbol, amount_out_usd) =
+        currency("currencyOut", dest, "output USD")?;
     let (relayer_fee_usd, relayer_fee_val) =
         ptr_usd_str(payload, "/fees/relayer/amountUsd", "relayer fee USD")?;
     let (gas_fee_usd, gas_fee_val) = ptr_usd_str(payload, "/fees/gas/amountUsd", "gas fee USD")?;
@@ -262,22 +269,11 @@ fn parse_relay_quote_v2(
         deposit_address,
         base_permit,
         amount_in_atomic: expected_amount.to_owned(),
-        amount_in_formatted: ptr_str(payload, "/details/currencyIn/amountFormatted", "").to_owned(),
-        amount_in_symbol: ptr_str(
-            payload,
-            "/details/currencyIn/currency/symbol",
-            origin.symbol(),
-        )
-        .to_owned(),
+        amount_in_formatted,
+        amount_in_symbol,
         amount_in_usd,
-        amount_out_formatted: ptr_str(payload, "/details/currencyOut/amountFormatted", "")
-            .to_owned(),
-        amount_out_symbol: ptr_str(
-            payload,
-            "/details/currencyOut/currency/symbol",
-            dest.symbol(),
-        )
-        .to_owned(),
+        amount_out_formatted,
+        amount_out_symbol,
         amount_out_usd,
         relayer_fee_usd,
         gas_fee_usd,
@@ -314,20 +310,19 @@ fn lookup_bridge_addresses_readonly(
     origin: BridgeAsset,
     dest: BridgeAsset,
 ) -> (String, String, bool) {
-    let cred_path = data_dir.join("credentials.enc");
-    if let Ok(store) =
-        EncryptedCredentialStore::open_existing(&cred_path, SecretStore::new(data_dir))
-    {
-        let u = wallet_address_for_bridge_asset(&store, origin);
-        let r = wallet_address_for_bridge_asset(&store, dest);
-        let both = u.is_some() && r.is_some();
-        return (
-            u.unwrap_or_else(|| QUOTE_SIM_ADDRESS.into()),
-            r.unwrap_or_else(|| QUOTE_SIM_ADDRESS.into()),
-            both,
-        );
-    }
-    (QUOTE_SIM_ADDRESS.into(), QUOTE_SIM_ADDRESS.into(), false)
+    let path = data_dir.join("credentials.enc");
+    let store = EncryptedCredentialStore::open_existing(&path, SecretStore::new(data_dir)).ok();
+    let [user, recipient] = [origin, dest].map(|asset| {
+        store
+            .as_ref()
+            .and_then(|s| wallet_address_for_bridge_asset(s, asset))
+    });
+    let ready = user.is_some() && recipient.is_some();
+    (
+        user.unwrap_or_else(|| QUOTE_SIM_ADDRESS.into()),
+        recipient.unwrap_or_else(|| QUOTE_SIM_ADDRESS.into()),
+        ready,
+    )
 }
 
 fn parse_circle_iris_fast_fee_bps(iris_val: &Value) -> Option<u64> {
@@ -382,7 +377,7 @@ async fn fetch_live_bridge_quote(
         .ok_or_else(|| format!("Invalid bridge amount '{amount_preset}'."))?;
     let (user_addr, recipient_addr, wallet_ready) =
         lookup_bridge_addresses_readonly(&data_dir, origin, dest);
-    let use_permit = origin == BridgeAsset::BaseUsdc;
+    let use_permit = origin.is_gasless_origin();
     let body = json!({
         "user": user_addr,
         "recipient": recipient_addr,
@@ -493,47 +488,11 @@ fn inspect_arc_bridge_journal_readonly(data_dir: &Path) -> (usize, Option<String
     }
 }
 
-fn std_base64_val(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-/// Validates canonical standard base64 alphabet, padding, zero trailing bits (RFC 4648 §3.5),
-/// and exact decoded byte length so structural checks match `base64::engine::general_purpose::STANDARD`.
+/// Vault fields require canonical padded Base64. The shared decoder otherwise strips whitespace.
 fn validate_std_base64_len(raw: &str, exact: Option<usize>, min_len: usize) -> bool {
-    let b = raw.as_bytes();
-    if b.is_empty() || !b.len().is_multiple_of(4) {
-        return false;
-    }
-    let pad = if b.ends_with(b"==") {
-        2
-    } else if b.ends_with(b"=") {
-        1
-    } else {
-        0
-    };
-    let body = &b[..b.len() - pad];
-    if body.iter().any(|&c| std_base64_val(c).is_none()) {
-        return false;
-    }
-    if let Some(&last) = body.last()
-        && let Some(val) = std_base64_val(last)
-        && ((pad == 1 && (val & 0x03) != 0) || (pad == 2 && (val & 0x0F) != 0))
-    {
-        return false;
-    }
-    let decoded_len = (b.len() / 4) * 3 - pad;
-    if let Some(req) = exact {
-        decoded_len == req
-    } else {
-        decoded_len >= min_len
-    }
+    !raw.bytes().any(|b| b.is_ascii_whitespace())
+        && decode_standard_base64(raw)
+            .is_ok_and(|bytes| exact.map_or(bytes.len() >= min_len, |len| bytes.len() == len))
 }
 
 fn inspect_cloakvault_file_structural(path: &Path) -> Result<(), String> {
@@ -596,11 +555,10 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
         };
         for entry in entries.flatten().take(256) {
             let path = entry.path();
-            let is_vault = path
+            if !path
                 .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("cloakvault"));
-            if !is_vault {
+                .is_some_and(|e| e.eq_ignore_ascii_case("cloakvault"))
+            {
                 continue;
             }
             let name = path
@@ -710,6 +668,13 @@ fn verify_cloakvault_bytes(bytes: &[u8], passphrase: &str) -> Result<String, Str
     ))
 }
 
+fn bridge_amounts(q: &RelayBridgeQuote) -> String {
+    format!(
+        "{} {} -> {} {}",
+        q.amount_in_formatted, q.amount_in_symbol, q.amount_out_formatted, q.amount_out_symbol
+    )
+}
+
 fn privacy_tag_label(meta: &PrivacyTagMeta) -> String {
     format!("{} {}", tag_marker(meta.id), meta.label)
 }
@@ -799,12 +764,10 @@ impl WorkspaceWindow {
             return;
         }
         let data_dir = self.service.data_dir();
-        let gen_id = {
-            let st = self.overview_ui_mut(cx);
-            st.bridge_journal_loaded = true;
-            st.bridge_journal_gen = st.bridge_journal_gen.saturating_add(1);
-            st.bridge_journal_gen
-        };
+        let st = self.overview_ui_mut(cx);
+        st.bridge_journal_loaded = true;
+        st.bridge_journal_gen = st.bridge_journal_gen.saturating_add(1);
+        let gen_id = st.bridge_journal_gen;
         cx.spawn(async move |weak, cx| {
             let (burns, note) = cx
                 .background_executor()
@@ -834,61 +797,45 @@ impl WorkspaceWindow {
         if sess.offline_session_enforced || sess.security_profile != SecurityProfile::PrivateCloud {
             return;
         }
-        let (origin, dest, amount_preset, via_tor, live, op_gen, abort_slot) = {
-            let st = self.overview_ui_mut(cx);
-            if !st.terms_accepted
-                || st.bridge_origin == st.bridge_dest
-                || (st.token_tor && !sess.tor_available)
-            {
-                return;
-            }
-            let live = st.bridge_stamp(&sess);
-            st.invalidate_bridge_quote();
-            st.bridge_quote_busy = true;
-            st.bridge_status_note = Some(StampedNote {
-                text: format!(
-                    "Fetching live Relay.link quote ({} {} -> {})…",
-                    st.bridge_amount_preset,
-                    st.bridge_origin.short_label(),
-                    st.bridge_dest.short_label(),
-                ),
-                stamp: live,
-            });
-            (
-                st.bridge_origin,
-                st.bridge_dest,
-                st.bridge_amount_preset,
-                st.token_tor,
-                live,
-                st.bridge_quote_gen,
-                st.bridge_quote_abort.clone(),
-            )
-        };
+        let st = self.overview_ui_mut(cx);
+        let (origin, dest) = (st.bridge_origin, st.bridge_dest);
+        let via_tor = st.token_tor;
+        if !st.terms_accepted || origin == dest || (via_tor && !sess.tor_available) {
+            return;
+        }
+        let amount_preset = st.bridge_amount_preset;
+        let live = st.bridge_stamp(&sess);
+        st.invalidate_bridge_quote();
+        st.bridge_quote_busy = true;
+        st.bridge_status_note = Some(StampedNote {
+            text: format!(
+                "Fetching live Relay.link quote ({amount_preset} {} -> {})…",
+                origin.short_label(),
+                dest.short_label(),
+            ),
+            stamp: live,
+        });
+        let op_gen = st.bridge_quote_gen;
+        let abort_slot = st.bridge_quote_abort.clone();
         cx.notify();
 
         let data_dir = self.service.data_dir();
         let policy = self.service.door_gateway_spend_policy();
-        let spend_policy = policy.clone();
         let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = fetch_live_bridge_quote(
-                data_dir,
-                (origin, dest),
-                amount_preset,
-                spend_policy,
-                via_tor,
-                tor_proxy,
-                live,
-            )
-            .await;
-            let _ = tx.send(res).await;
-        });
+        let join = self.service.runtime_bridge().spawn(fetch_live_bridge_quote(
+            data_dir,
+            (origin, dest),
+            amount_preset,
+            policy.clone(),
+            via_tor,
+            tor_proxy,
+            live,
+        ));
         let ah = join.abort_handle();
         abort_slot.arm(move || ah.abort());
 
         cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
+            let Ok(res) = join.await else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
@@ -920,11 +867,8 @@ impl WorkspaceWindow {
                         None => {
                             let q = &view.quote;
                             format!(
-                                "Live quote: {} {} -> {} {} (~${} · total fee ${:.2} · ~{}s).",
-                                q.amount_in_formatted,
-                                q.amount_in_symbol,
-                                q.amount_out_formatted,
-                                q.amount_out_symbol,
+                                "Live quote: {} (~${} · total fee ${:.2} · ~{}s).",
+                                bridge_amounts(q),
                                 q.amount_out_usd,
                                 q.total_fee_usd(),
                                 q.time_estimate_seconds,
@@ -1260,14 +1204,11 @@ impl WorkspaceWindow {
         let dark = cx.theme().is_dark();
 
         let selected_vec: Vec<_> = ui.selected_tags.iter().copied().collect();
-        let allowed = |s: &&CloudProviderSchema| {
-            is_cloud_tab_allowed(
-                CloudTab::Provider(s.key),
-                stamp.effective_profile,
-                stamp.offline,
-            )
+        let available = |schema: &&CloudProviderSchema| {
+            let tab = CloudTab::Provider(schema.key);
+            is_cloud_tab_allowed(tab, stamp.effective_profile, stamp.offline)
         };
-        let mut filtered: Vec<_> = schemas.iter().filter(allowed).collect();
+        let mut filtered: Vec<_> = schemas.iter().filter(available).collect();
         let allowed_count = filtered.len();
         filtered.retain(|s| provider_matches_tags(&s.modes, &selected_vec));
         let weak_range = cx.weak_entity();
@@ -1319,9 +1260,7 @@ impl WorkspaceWindow {
             }
         );
 
-        let content = v_flex()
-            .w_full()
-            .min_w_0()
+        let content = cloak_ui_kit::col()
             .flex_shrink_0()
             .gap_4()
             .child(section_sub(
@@ -1444,18 +1383,15 @@ impl WorkspaceWindow {
                             .py_1()
                             .rounded_sm()
                             .border_1()
-                            .border_color(if active {
-                                Hsla::from(rgb(tag_accent_hex(meta, dark)))
-                            } else {
-                                cx.theme().border
-                            })
-                            .bg(if active { cx.theme().primary } else { cx.theme().secondary })
                             .text_xs()
                             .font_medium()
-                            .text_color(if active {
-                                cx.theme().primary_foreground
-                            } else {
-                                cx.theme().foreground
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().foreground)
+                            .when(active, |el| {
+                                el.border_color(rgb(tag_accent_hex(meta, dark)))
+                                    .bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_cloud_ui(cx, |st| {
@@ -1496,7 +1432,12 @@ impl WorkspaceWindow {
                 format!("{prefix}-{}", asset.id()),
                 asset.short_label(),
                 active == asset,
-                cx.listener(move |this, _, _, cx| this.update_cloud_ui(cx, |st| apply(st, asset))),
+                cx.listener(move |this, _, _, cx| {
+                    this.update_cloud_ui(cx, |st| {
+                        apply(st, asset);
+                        st.invalidate_bridge_quote();
+                    });
+                }),
             )
         }))
     }
@@ -1507,30 +1448,26 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sess_locked = self.session.read(cx).locked;
-        let allowed = !sess_locked
+        let tor_stopped = ui.token_tor && !stamp.tor_available;
+        let allowed = !self.session.read(cx).locked
             && !self.is_any_break_ui_active(cx)
             && ui.terms_accepted
             && stamp.effective_profile == SecurityProfile::PrivateCloud
             && !stamp.offline
-            && !(ui.token_tor && !stamp.tor_available);
-        let circle =
-            CrossRailBridgePolicy::circle_alternative_note(ui.bridge_origin, ui.bridge_dest);
-        let privacy = CrossRailBridgePolicy::privacy_notice(ui.bridge_origin, ui.bridge_dest);
-        let same_transport = ui
-            .bridge_live_quote
-            .as_ref()
-            .is_none_or(|q| q.via_tor == ui.token_tor);
+            && !tor_stopped;
+        let (origin, dest) = (ui.bridge_origin, ui.bridge_dest);
+        let circle = CrossRailBridgePolicy::circle_alternative_note(origin, dest)
+            .unwrap_or_else(|| "Self-custodial Relay.link quote with hard $25 fee cap.".into());
+        let privacy = CrossRailBridgePolicy::privacy_notice(origin, dest);
+        let quote = ui.bridge_live_quote.as_ref();
+        let same_transport = quote.is_none_or(|q| q.via_tor == ui.token_tor);
         let note = ui
             .bridge_status_note
             .as_ref()
             .filter(|_| same_transport)
             .and_then(|n| n.current(stamp))
             .map(str::to_owned);
-        let live_quote = ui
-            .bridge_live_quote
-            .as_ref()
-            .filter(|q| same_transport && q.stamp == stamp);
+        let live_quote = quote.filter(|q| same_transport && q.stamp == stamp);
         let burn_sub = match &ui.bridge_journal_note {
             Some(err) => format!("{err} · Max fee cap $25"),
             None => format!(
@@ -1539,108 +1476,96 @@ impl WorkspaceWindow {
             ),
         };
         let mut rows = Vec::new();
-        let pause = if stamp.effective_profile == SecurityProfile::AnonCloud {
-            Some((
-                "Cross-rail bridging paused under Anonymous cloud",
-                "Switch to Private cloud in Settings to fetch Relay.link / Circle Gateway quotes.",
-            ))
-        } else if ui.token_tor && !stamp.tor_available {
-            Some((
-                "Token Tor routing is enabled, but Tor is stopped",
-                "Bridge quote requests stop cleanly instead of falling back to clearnet.",
-            ))
-        } else {
-            None
-        };
-        if let Some((title, detail)) = pause {
-            rows.push(padded_notice(
-                NoticeTone::SecurityOrange,
-                title,
-                Some(detail.into()),
-                cx,
-            ));
+        let anonymous = stamp.effective_profile == SecurityProfile::AnonCloud;
+        if anonymous || tor_stopped {
+            let (title, detail) = if anonymous {
+                (
+                    "Cross-rail bridging paused under Anonymous cloud",
+                    "Switch to Private cloud in Settings to fetch Relay.link / Circle Gateway quotes.",
+                )
+            } else {
+                (
+                    "Token Tor routing is enabled, but Tor is stopped",
+                    "Bridge quote requests stop cleanly instead of falling back to clearnet.",
+                )
+            };
+            let notice =
+                banner(NoticeTone::SecurityOrange, title, detail, cx).when(anonymous, |el| {
+                    el.child(row_wrap().child(act_btn(
+                        "cloud-bridge-open-settings",
+                        "Open Settings",
+                        Btn::Ghost,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings_at(SettingsAnchor::Connections, window, cx);
+                        }),
+                    )))
+                });
+            rows.push(div().px_3().py_2().child(notice).into_any_element());
         }
-        rows.extend([
-            row_sub(
-                "Origin rail",
-                ui.bridge_origin.gas_summary(),
-                self.bridge_asset_bar(
-                    "bridge-orig",
-                    BridgeAsset::ALL.into_iter(),
-                    ui.bridge_origin,
-                    |st, asset| {
-                        st.bridge_origin = asset;
-                        st.bridge_amount_preset = asset.presets()[0];
-                        if st.bridge_dest == asset {
-                            st.bridge_dest = BridgeAsset::ALL
-                                .into_iter()
-                                .find(|a| *a != asset)
-                                .unwrap_or(BridgeAsset::ArcUsdc);
-                        }
-                        st.invalidate_bridge_quote();
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-            row_sub(
-                "Destination rail",
-                circle.unwrap_or_else(|| {
-                    "Self-custodial Relay.link quote with hard $25 fee cap.".into()
-                }),
-                self.bridge_asset_bar(
-                    "bridge-dest",
-                    BridgeAsset::ALL
-                        .into_iter()
-                        .filter(|a| *a != ui.bridge_origin),
-                    ui.bridge_dest,
-                    |st, asset| {
-                        st.bridge_dest = asset;
-                        st.invalidate_bridge_quote();
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-            row_sub(
-                "Amount preset & CCTP / Circle Gateway lifecycle",
-                burn_sub,
-                row_wrap()
-                    .children(ui.bridge_origin.presets().iter().copied().map(|amt| {
-                        choice_btn(
-                            format!("bridge-amt-{amt}"),
-                            amt,
-                            ui.bridge_amount_preset == amt,
-                            cx.listener(move |this, _, _, cx| {
-                                this.update_cloud_ui(cx, |st| {
-                                    st.bridge_amount_preset = amt;
-                                    st.invalidate_bridge_quote();
-                                });
-                            }),
-                        )
-                    }))
-                    .child(btn(
-                        "cloud-bridge-preview-quote",
-                        pick(ui.bridge_quote_busy, "Fetching…", "Preview Live Quote"),
-                        Btn::Primary,
-                        !allowed || ui.bridge_quote_busy,
-                        cx.listener(|this, _, _, cx| this.trigger_live_bridge_quote(cx)),
-                    ))
-                    .when(ui.bridge_quote_busy, |row| {
-                        row.child(act_btn(
-                            "cloud-bridge-cancel-quote",
-                            "Cancel",
-                            Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.update_cloud_ui(cx, CloudUiState::cancel_bridge_quote)
-                            }),
-                        ))
-                    }),
-                cx,
-            ),
-        ]);
+        let select_origin = |st: &mut CloudUiState, asset: BridgeAsset| {
+            st.bridge_origin = asset;
+            st.bridge_amount_preset = asset.presets()[0];
+            if st.bridge_dest == asset {
+                st.bridge_dest = BridgeAsset::ALL
+                    .into_iter()
+                    .find(|a| *a != asset)
+                    .unwrap_or(BridgeAsset::ArcUsdc);
+            }
+        };
+        let origins = BridgeAsset::ALL.into_iter();
+        let destinations = origins.clone().filter(|a| *a != origin);
+        let from = self.bridge_asset_bar("bridge-orig", origins, origin, select_origin, cx);
+        let to = self.bridge_asset_bar(
+            "bridge-dest",
+            destinations,
+            dest,
+            |st, asset| st.bridge_dest = asset,
+            cx,
+        );
+        rows.push(row_sub("Origin rail", origin.gas_summary(), from, cx));
+        rows.push(row_sub("Destination rail", circle, to, cx));
+
+        let presets = origin.presets().iter().map(|&amt| {
+            let selected = ui.bridge_amount_preset == amt;
+            let click = cx.listener(move |this, _, _, cx| {
+                this.update_cloud_ui(cx, |st| {
+                    st.bridge_amount_preset = amt;
+                    st.invalidate_bridge_quote();
+                });
+            });
+            choice_btn(format!("bridge-amt-{amt}"), amt, selected, click)
+        });
+        let busy = ui.bridge_quote_busy;
+        let preview = btn(
+            "cloud-bridge-preview-quote",
+            pick(busy, "Fetching…", "Preview Live Quote"),
+            Btn::Primary,
+            !allowed || busy,
+            cx.listener(|this, _, _, cx| this.trigger_live_bridge_quote(cx)),
+        );
+        let amounts = row_wrap()
+            .children(presets)
+            .child(preview)
+            .when(busy, |row| {
+                let cancel = cx.listener(|this, _, _, cx| {
+                    this.update_cloud_ui(cx, CloudUiState::cancel_bridge_quote)
+                });
+                row.child(act_btn(
+                    "cloud-bridge-cancel-quote",
+                    "Cancel",
+                    Btn::Ghost,
+                    cancel,
+                ))
+            });
+        rows.push(row_sub(
+            "Amount preset & CCTP / Circle Gateway lifecycle",
+            burn_sub,
+            amounts,
+            cx,
+        ));
         if let Some(lq) = live_quote {
-            let route_detail = match (&lq.quote.base_permit, &lq.quote.deposit_address) {
+            let quote = &lq.quote;
+            let route_detail = match (&quote.base_permit, &quote.deposit_address) {
                 (Some(permit), _) => {
                     let exp = DateTime::<Utc>::from_timestamp(permit.valid_before as i64, 0)
                         .map(|dt| dt.format("%H:%M:%S UTC").to_string())
@@ -1660,6 +1585,16 @@ impl WorkspaceWindow {
                 .circle_cctp_fee_bps
                 .map(|bps| format!(" · Circle IRIS CCTP min fee: {bps} bps"))
                 .unwrap_or_default();
+            let route = middle_truncate(&quote.request_id, 24);
+            let amounts = bridge_amounts(quote);
+            let fees = format!(
+                "Relayer ${} · Gas ${} · Total ${:.2} · ETA ~{}s · {}{cctp_note}",
+                quote.relayer_fee_usd,
+                quote.gas_fee_usd,
+                quote.total_fee_usd(),
+                quote.time_estimate_seconds,
+                pick(lq.via_tor, "Tor circuit", "Direct HTTPS"),
+            );
             rows.push(
                 v_flex()
                     .id("cloud-bridge-live-quote-box")
@@ -1682,31 +1617,11 @@ impl WorkspaceWindow {
                             cx,
                         ))
                     })
-                    .child(section_heading_xs(format!(
-                        "{} {} -> {} {} (~${})",
-                        lq.quote.amount_in_formatted,
-                        lq.quote.amount_in_symbol,
-                        lq.quote.amount_out_formatted,
-                        lq.quote.amount_out_symbol,
-                        lq.quote.amount_out_usd,
-                    )))
-                    .child(quiet_value(
-                        format!(
-                            "Relayer ${} · Gas ${} · Total ${:.2} · ETA ~{}s · {}{cctp_note}",
-                            lq.quote.relayer_fee_usd,
-                            lq.quote.gas_fee_usd,
-                            lq.quote.total_fee_usd(),
-                            lq.quote.time_estimate_seconds,
-                            pick(lq.via_tor, "Tor circuit", "Direct HTTPS"),
-                        ),
-                        cx,
-                    ))
+                    .child(section_heading_xs(format!("{amounts} (~${})", quote.amount_out_usd)))
+                    .child(quiet_value(fees, cx))
                     .child(selectable_mono(
                         "cloud-bridge-quote-route",
-                        format!(
-                            "{route_detail} · requestId {}",
-                            middle_truncate(&lq.quote.request_id, 24)
-                        ),
+                        format!("{route_detail} · requestId {route}"),
                         cx,
                     ))
                     .into_any_element(),
@@ -1741,10 +1656,9 @@ impl WorkspaceWindow {
                     unavailable,
                 ),
                 cx.listener(|this, checked, _, cx| {
-                    let v = *checked;
                     this.update_cloud_ui(cx, |st| {
-                        st.terms_accepted = v;
-                        if !v {
+                        st.terms_accepted = *checked;
+                        if !*checked {
                             st.invalidate_bridge_quote();
                         }
                     });
@@ -1772,21 +1686,15 @@ impl WorkspaceWindow {
             let has_pass_inputs = ui.vault_passphrase_input.is_some();
             let disabled = unavailable || ui.vault_busy;
             let picker = |id: &'static str, label: &'static str, action: VaultAction| {
-                let style = if action == VaultAction::Export {
-                    Btn::Primary
-                } else {
-                    Btn::Ghost
+                let style = match action {
+                    VaultAction::Export => Btn::Primary,
+                    VaultAction::Verify | VaultAction::Import => Btn::Ghost,
                 };
                 let blocked = disabled || (action.needs_terms() && !ui.terms_accepted);
-                btn(
-                    id,
-                    label,
-                    style,
-                    blocked,
-                    cx.listener(move |this, _, window, cx| {
-                        this.trigger_vault_picker(action, window, cx)
-                    }),
-                )
+                let click = cx.listener(move |this, _, window, cx| {
+                    this.trigger_vault_picker(action, window, cx)
+                });
+                btn(id, label, style, blocked, click)
             };
             let input_ids = ["cloud-vault-passphrase-input", "cloud-vault-confirm-input"];
             rows.push(

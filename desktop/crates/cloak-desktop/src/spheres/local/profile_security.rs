@@ -21,6 +21,7 @@ use crate::spheres::local::registry::{
     render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::local_ui_entity;
+use crate::spheres::settings::SettingsAnchor;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::knowledge_history::{KnowledgeHistoryStore, KnowledgeSnapshotKind};
 use cloak_core::private_inbox::{
@@ -1367,7 +1368,17 @@ impl WorkspaceWindow {
                         host.door_port,
                         pick(sess.apps_paused, "Yes", "No")
                     ),
-                    local_boundary_pill("127.0.0.1 loopback-only", PrivacyBadgeTone::LocalOnly, cx),
+                    btn_pair(
+                        local_boundary_pill("127.0.0.1 loopback-only", PrivacyBadgeTone::LocalOnly, cx),
+                        act_btn(
+                            "local-access-open-remote-hosts",
+                            "Open Settings",
+                            Btn::Ghost,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings_at(SettingsAnchor::RemoteHosts, window, cx);
+                            }),
+                        ),
+                    ),
                     cx,
                 ),
                 action_row(
