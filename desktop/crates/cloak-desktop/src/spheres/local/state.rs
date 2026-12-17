@@ -1139,7 +1139,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         cx,
     );
     let onefold_path_input = mk(
-        "Explicit Onefold folder path (read-only, e.g. /path/to/onefold)",
+        "Choose or paste a Onefold folder path (imported read-only)...",
         window,
         cx,
     );

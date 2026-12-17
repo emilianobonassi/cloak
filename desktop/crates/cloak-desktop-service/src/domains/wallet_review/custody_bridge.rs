@@ -37,6 +37,8 @@ use cloak_core::sidecar_integrity::{
     env_override_binary, locate_bundled_manifest, locate_installed_sidecar, resolve_sidecar_path,
     verify_sidecar_against_manifest, verify_sidecar_before_spawn,
 };
+#[cfg(unix)]
+use cloak_core::storage::unix_socket_owned_by_self;
 use cloak_core::storage::{
     ProcessJobObject, SecretStore, make_owner_only_dir, reject_symlink_path, spawn_managed_child,
     write_owner_only_atomically,
@@ -637,8 +639,10 @@ pub fn probe_private_funds_tor_socks(data_dir: &Path) -> Option<String> {
         unix_cands.push(default_tor_unix_socket_path(data_dir));
         unix_cands.push(default_tor_unix_socket_path(&data_dir.join("tor")));
         for path in unix_cands {
-            let is_sock = fs::symlink_metadata(&path)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket());
+            let is_sock = reject_symlink_path(&path).is_ok()
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+                && unix_socket_owned_by_self(&path);
             if !is_sock {
                 continue;
             }
@@ -680,8 +684,139 @@ pub fn probe_private_funds_tor_socks(data_dir: &Path) -> Option<String> {
     None
 }
 
-fn parse_loopback_socks5(raw: &str) -> Result<(String, SocketAddr), CustodyBridgeError> {
+#[derive(Clone, Debug)]
+enum TorUpstream {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+enum TorUpstreamStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl TorUpstream {
+    fn connect(&self) -> std::io::Result<TorUpstreamStream> {
+        match self {
+            Self::Tcp(addr) => TcpStream::connect_timeout(addr, CONNECT_HANDSHAKE_TIMEOUT)
+                .map(TorUpstreamStream::Tcp),
+            #[cfg(unix)]
+            Self::Unix(path) => {
+                validate_managed_tor_unix_socket(path)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                UnixStream::connect(path).map(TorUpstreamStream::Unix)
+            }
+        }
+    }
+}
+
+impl TorUpstreamStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+            #[cfg(unix)]
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+}
+
+impl Read for TorUpstreamStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TorUpstreamStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn validate_managed_tor_unix_socket(path: &Path) -> Result<(), CustodyBridgeError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(CustodyBridgeError::TorRequired(
+            "Tor Unix socket path must not contain parent traversal.".into(),
+        ));
+    }
+    reject_symlink_path(path).map_err(|e| {
+        CustodyBridgeError::TorRequired(format!("Refused symlink Tor Unix socket: {e}"))
+    })?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        CustodyBridgeError::TorRequired(format!("Tor Unix socket unavailable: {e}"))
+    })?;
+    if !meta.file_type().is_socket() {
+        return Err(CustodyBridgeError::TorRequired(
+            "Tor Unix proxy path is not a Unix domain socket.".into(),
+        ));
+    }
+    if !unix_socket_owned_by_self(path) {
+        return Err(CustodyBridgeError::TorRequired(
+            "Tor Unix socket is not owned by the current user.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_loopback_socks5(raw: &str) -> Result<(String, TorUpstream), CustodyBridgeError> {
     let trimmed = raw.trim();
+    #[cfg(unix)]
+    if let Some(rest) = trimmed.strip_prefix("unix:") {
+        let sock_str = rest.strip_prefix("//").unwrap_or(rest);
+        if sock_str.is_empty()
+            || !sock_str.starts_with('/')
+            || sock_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CustodyBridgeError::TorRequired(
+                "Tor Unix socket proxy must be an absolute path.".into(),
+            ));
+        }
+        let path = PathBuf::from(sock_str);
+        validate_managed_tor_unix_socket(&path)?;
+        return Ok((format!("unix:{sock_str}"), TorUpstream::Unix(path)));
+    }
     let rest = trimmed
         .strip_prefix("socks5h://")
         .ok_or_else(|| CustodyBridgeError::TorRequired("Tor proxy must use socks5h://".into()))?;
@@ -721,7 +856,7 @@ fn parse_loopback_socks5(raw: &str) -> Result<(String, SocketAddr), CustodyBridg
             "Tor SOCKS5 proxy must be loopback-only.".into(),
         ));
     };
-    Ok((canonical_url, SocketAddr::new(ip, port)))
+    Ok((canonical_url, TorUpstream::Tcp(SocketAddr::new(ip, port))))
 }
 
 fn validate_loopback_socks5h(raw: &str) -> Result<String, CustodyBridgeError> {
@@ -753,7 +888,7 @@ struct TorConnectBridge {
 
 impl TorConnectBridge {
     fn start(kind: CustodySidecarKind, upstream_socks: &str) -> Result<Self, CustodyBridgeError> {
-        let (_, upstream_addr) = parse_loopback_socks5(upstream_socks)?;
+        let (_, upstream_target) = parse_loopback_socks5(upstream_socks)?;
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .map_err(|e| CustodyBridgeError::Io(format!("bind Tor CONNECT bridge: {e}")))?;
         let listen_addr = listener
@@ -782,11 +917,12 @@ impl TorConnectBridge {
                         continue;
                     }
                     let guard = ActiveConnGuard(Arc::clone(&active));
+                    let upstream_conn = upstream_target.clone();
                     let _ = std::thread::Builder::new()
                         .name("cloak-tor-bridge-conn".into())
                         .spawn(move || {
                             let _g = guard;
-                            handle_connect_client(stream, kind, upstream_addr, &nonce);
+                            handle_connect_client(stream, kind, &upstream_conn, &nonce);
                         });
                 }
             })
@@ -798,6 +934,10 @@ impl TorConnectBridge {
         })
     }
 
+    /// Returns the loopback proxy URL without embedded userinfo: `wallet/engine/src/http.rs`
+    /// unconditionally overwrites `Proxy-Authorization` with `.basic_auth(&tag, "x")` per
+    /// request for Tor `IsolateSOCKSAuth`, so requiring a static URL token here would break
+    /// `cloak-wallet` and its circuit isolation.
     fn http_proxy_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.listen_addr.port())
     }
@@ -879,7 +1019,7 @@ fn send_http_err(stream: &mut TcpStream, code: u16) {
 fn handle_connect_client(
     mut client: TcpStream,
     kind: CustodySidecarKind,
-    upstream_addr: SocketAddr,
+    upstream_target: &TorUpstream,
     nonce: &[u8; 16],
 ) {
     let _ = client.set_read_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
@@ -951,8 +1091,7 @@ fn handle_connect_client(
         rand::rngs::OsRng.fill_bytes(&mut r);
         hex::encode(r)
     };
-    let Ok(mut upstream) = TcpStream::connect_timeout(&upstream_addr, CONNECT_HANDSHAKE_TIMEOUT)
-    else {
+    let Ok(mut upstream) = upstream_target.connect() else {
         send_http_err(&mut client, 502);
         return;
     };
@@ -996,7 +1135,7 @@ fn handle_connect_client(
 }
 
 fn socks5h_connect_domain(
-    stream: &mut TcpStream,
+    stream: &mut (impl Read + Write),
     host: &str,
     port: u16,
     iso_user: &str,
@@ -1891,7 +2030,9 @@ impl ServiceCustodySlot {
         };
 
         #[cfg(unix)]
-        if let Some(sock_path) = raw.strip_prefix("unix:") {
+        if raw.starts_with("unix:") {
+            let canonical = validate_loopback_socks5h(&raw)?;
+            let sock_path = canonical.strip_prefix("unix:").unwrap_or("");
             let mut g = self.tor_resolver.lock().unwrap_or_else(|e| e.into_inner());
             let resolver = g.get_or_insert_with(|| TorSocksResolver::new(None));
             resolver.set(Some(format!("unix://{sock_path}")));

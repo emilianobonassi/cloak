@@ -10,6 +10,8 @@ use crate::domains::types::{
     LifecycleEvent, PresenceEvidence, ProverLeaseHandle, ServiceError, ServiceEvent,
     ServiceEventKind, TeardownAck,
 };
+use crate::domains::wallet_review::custody_bridge::OWNED_CLIPBOARD_MARKER;
+use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
 use crate::service::{DesktopService, broadcast_event, profile_to_wire, wire_to_profile};
 use uuid::Uuid;
 
@@ -60,8 +62,10 @@ impl Drop for OsAuthInProgressGuard<'_> {
 
 impl DesktopService {
     pub fn set_owned_clipboard_secret(&self, token: Option<String>) -> Result<(), ServiceError> {
+        let marker = token.is_some().then(|| OWNED_CLIPBOARD_MARKER.to_owned());
+        drop(token);
         let mut g = self.inner.lock().expect("service lock");
-        g.meta.owned_clipboard_token = token;
+        g.meta.owned_clipboard_token = marker;
         g.ledger.save_meta(&g.meta)?;
         Ok(())
     }
@@ -237,10 +241,12 @@ impl DesktopService {
         expected_generation: u64,
     ) -> smol::channel::Receiver<Result<PresenceEvidence, ServiceError>> {
         let (tx, rx) = smol::channel::bounded(1);
-        let svc = self.clone();
+        let svc = OffRuntimeServiceHandle::new(self.clone());
         let prompt = reason.into();
         self.runtime_bridge().handle().spawn_blocking(move || {
-            let res = svc.request_owner_presence(&prompt, expected_generation);
+            let res = svc
+                .get()
+                .request_owner_presence(&prompt, expected_generation);
             let _ = tx.send_blocking(res);
         });
         rx
@@ -258,6 +264,7 @@ impl DesktopService {
         let mut cancelled_unclaimed = Vec::new();
         let mut preserved_claimed = Vec::new();
         let mut door_action: Option<DoorLifecycleAction> = None;
+        let mut custody_teardown_reason: Option<&'static str> = None;
         let message: String;
 
         match event {
@@ -368,6 +375,9 @@ impl DesktopService {
                 g.meta.tor_available = avail;
                 g.ledger.save_meta(&g.meta)?;
                 door_action = Some(DoorLifecycleAction::TorChanged(avail));
+                if !avail {
+                    custody_teardown_reason = Some("Tor route unavailable");
+                }
                 message = if avail {
                     "Tor route available.".into()
                 } else {
@@ -504,35 +514,41 @@ impl DesktopService {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
                             "CloakDoor stopped on system sleep. Unlock to restart.",
                         ));
+                        custody_teardown_reason = Some("system sleep");
                         "Locked when system went to sleep".to_owned()
                     }
                     LifecycleEvent::SessionLock => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
                             "CloakDoor stopped on OS session lock. Unlock to restart.",
                         ));
+                        custody_teardown_reason = Some("OS session lock");
                         "Locked on OS session lock".to_owned()
                     }
                     LifecycleEvent::UserSwitch => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
                             "CloakDoor stopped on OS user switch. Unlock to restart.",
                         ));
+                        custody_teardown_reason = Some("OS user switch");
                         "Locked on OS user switch".to_owned()
                     }
                     LifecycleEvent::EmergencyLockdown => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
                             "CloakDoor stopped by Emergency Lockdown. Unlock to restart.",
                         ));
+                        custody_teardown_reason = Some("emergency lockdown");
                         "Locked by Emergency Lockdown".to_owned()
                     }
                     LifecycleEvent::OfflineEnforced(true) => {
                         g.meta.offline_session_enforced = true;
                         door_action = Some(DoorLifecycleAction::OfflineChanged(true));
+                        custody_teardown_reason = Some("Offline Session enforced");
                         "Locked because Offline Session is enforced".to_owned()
                     }
                     LifecycleEvent::SecurityProfileChanged(prof) => {
                         g.meta.security_profile = profile_to_wire(prof).to_owned();
                         door_action = Some(DoorLifecycleAction::ProfileChanged(prof));
                         if prof == SecurityProfile::LocalOnly {
+                            custody_teardown_reason = Some("Local only security profile");
                             "Locked in Local only security profile".to_owned()
                         } else {
                             "Locked after security profile change".to_owned()
@@ -606,8 +622,12 @@ impl DesktopService {
             || cur_profile == SecurityProfile::LocalOnly
             || cur_offline
             || door_action.is_some()
+            || custody_teardown_reason.is_some()
         {
             drop(g);
+            if let Some(reason) = custody_teardown_reason {
+                self.teardown_custody_sidecars(reason);
+            }
             if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
                 let _ =
                     self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);

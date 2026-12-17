@@ -41,11 +41,10 @@ use self::protocol::WorkerLaunchContract;
 use self::runtime::{
     ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, LocalModelChoice,
     OffRuntimeServiceHandle, ResolvedLocalModel, collect_live_local_models, imported_model_labels,
-    inspect_imported_model, local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch,
-    probe_available_disk_bytes, resolve_default_local_model_choice, spawn_agent_turn,
-    spawn_ask_turn,
+    local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch, probe_available_disk_bytes,
+    resolve_default_local_model_choice, spawn_agent_turn, spawn_ask_turn,
 };
-use crate::domains::types::{LifecycleEvent, ServiceError};
+use crate::domains::types::ServiceError;
 use crate::service::{
     DesktopService, ServiceInner, broadcast_workspace_update, build_policy_snapshot,
     wire_to_profile,
@@ -2503,7 +2502,9 @@ fn active_data_dir(g: &ServiceInner) -> PathBuf {
 
 fn finish_ws_update(g: &mut ServiceInner, tid: Option<String>) -> WorkspaceAgentSnapshot {
     broadcast_workspace_update(g, tid);
-    g.workspace_agent.snapshot(g.meta.policy_epoch)
+    let mut snap = g.workspace_agent.snapshot(g.meta.policy_epoch);
+    snap.paranoid_mode = g.door_gateway.is_paranoid_enabled();
+    snap
 }
 
 fn dispatch_async_turn_locked(
@@ -2747,10 +2748,7 @@ impl DesktopService {
     pub fn workspace_agent_snapshot(&self) -> WorkspaceAgentSnapshot {
         let g = self.lock_inner();
         let mut snap = g.workspace_agent.snapshot(g.meta.policy_epoch);
-        let profile = wire_to_profile(&g.meta.security_profile);
-        snap.paranoid_mode = snap.paranoid_mode
-            && g.meta.offline_session_enforced
-            && profile == SecurityProfile::LocalOnly;
+        snap.paranoid_mode = g.door_gateway.is_paranoid_enabled();
         snap
     }
 
@@ -3258,59 +3256,32 @@ impl DesktopService {
         }
     }
 
-    /// 1-Click Paranoid Mode toggle (`PRD §4.1`): locks down to `LocalOnly` + `Strict Offline`,
-    /// cancels any active cloud runs, and marks active thread RAM-only.
+    /// Delegates 1-Click Paranoid Mode to `DesktopService::door_gateway_set_paranoid_mode`
+    /// so `CloakDoor` remains the single source of truth for Paranoid Mode state and lock guards.
     pub fn workspace_toggle_paranoid_mode(&self) -> WorkspaceAgentSnapshot {
-        let enable = !self.lock_inner().workspace_agent.paranoid_mode;
-        if enable {
-            let _ = self.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
-                SecurityProfile::LocalOnly,
-            ));
-            let _ = self.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(true));
-            let _ = self.refresh_local_models_off_lock();
+        let enable = !self.lock_inner().door_gateway.is_paranoid_enabled();
+        let door_snap = self.door_gateway_set_paranoid_mode(enable);
+        if door_snap.paranoid.enabled == enable {
             let mut g = self.lock_inner();
-            g.workspace_agent.paranoid_mode = true;
-            g.workspace_agent.save_history_enabled = false;
-            let active_id = g.workspace_agent.active_thread_id.clone();
-            let retention_res = g
-                .workspace_agent
-                .gate_store
-                .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly);
-            let fallback_local = g.workspace_agent.resolve_default_local_model_choice();
+            g.workspace_agent.paranoid_mode = enable;
             if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.pending_cloud_prompt = None;
-                t.cloud_inspector = None;
-                let needs_local_default = t.selected_route_id != "local"
-                    || (t.selected_model_id.is_none() && t.selected_model.trim().is_empty());
-                if t.locked_route.is_none() && needs_local_default {
-                    t.apply_local_model(fallback_local.model_id, fallback_local.display_name);
+                if enable {
+                    t.pending_cloud_prompt = None;
+                    t.cloud_inspector = None;
+                    t.log_event(
+                        "paranoid",
+                        "1-Click Paranoid Mode ON: Anonymous cloud (Tor), cover traffic, prompt rewriting, and ephemeral chat history.",
+                    );
+                } else {
+                    t.log_event(
+                        "paranoid",
+                        "Paranoid Mode OFF: restored previous security posture.",
+                    );
                 }
-                match retention_res {
-                    Ok(()) => {
-                        t.saved = false;
-                        t.persistence_error = None;
-                    }
-                    Err(err) => t.persistence_error = Some(err.to_string()),
-                }
-                t.log_event(
-                    "paranoid",
-                    "1-Click Paranoid Mode ON: Local only, Strict Offline, zero new disk writes.",
-                );
             }
-            g.workspace_agent.sync_worker_contract_for_active();
-            finish_ws_update(&mut g, Some(active_id))
-        } else {
-            let _ = self.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false));
-            let mut g = self.lock_inner();
-            g.workspace_agent.paranoid_mode = false;
-            if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.log_event(
-                    "paranoid",
-                    "Paranoid Mode OFF (Strict Offline released; Security Profile stays Local only until changed in Settings).",
-                );
-            }
-            finish_ws_update(&mut g, None)
+            return finish_ws_update(&mut g, None);
         }
+        self.workspace_agent_snapshot()
     }
 
     pub fn workspace_set_mode(&self, mode: ChatMode) -> WorkspaceAgentSnapshot {
@@ -3739,65 +3710,38 @@ impl DesktopService {
 
     pub fn workspace_import_local_model(&self, path: &str) -> WorkspaceAgentSnapshot {
         let trimmed = path.trim();
-        let candidate = Path::new(trimmed);
-        // Validate & canonicalize strictly OFF-LOCK using the exact same single-source
-        // `inspect_imported_model` used by `collect_live_local_models`.
-        let exists = !trimmed.is_empty() && candidate.exists();
-        let insp = exists.then(|| inspect_imported_model(candidate));
-        if !exists || insp.as_ref().is_none_or(|i| !i.installed) {
-            let mut g = self.lock_inner();
-            if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.run_state = AgentRunState::NeedsReview {
-                    reason: if !exists {
-                        format!(
-                            "Could not import local model: path '{}' does not exist on disk.",
-                            if trimmed.is_empty() {
-                                "(empty)"
-                            } else {
-                                trimmed
-                            }
-                        )
-                    } else {
-                        format!(
-                            concat!(
-                                "Could not import '{}': choose a runnable .gguf weights file ",
-                                "or an MLX folder containing model weights ",
-                                "(projector/LoRA/draft-only files cannot run standalone)."
-                            ),
-                            trimmed
-                        )
-                    },
+        let res = if trimmed.is_empty() {
+            Err("path '(empty)' does not exist on disk.".into())
+        } else {
+            self.persist_and_register_local_model_import(Path::new(trimmed), None, "chat-import")
+        };
+        let (entry, canon) = match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let reason = if err.starts_with("Could not import") {
+                    err
+                } else {
+                    format!("Could not import local model: {err}")
                 };
+                let mut g = self.lock_inner();
+                if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    t.run_state = AgentRunState::NeedsReview { reason };
+                }
+                return finish_ws_update(&mut g, None);
             }
-            return g.workspace_agent.snapshot(g.meta.policy_epoch);
-        }
-        let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        };
         let label = canon
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Imported Local GGUF".into());
+        let (_, display_label) = imported_model_labels(&entry.model_id, &canon);
 
         {
             let mut g = self.lock_inner();
-            let base_key = format!("imported:{label}");
-            let import_key = match g.workspace_agent.imported_local_models.get(&base_key) {
-                Some(existing) if existing != &canon => {
-                    let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
-                    format!("imported:{label}#{tag}")
-                }
-                _ => base_key,
-            };
-            let (_, display_label) = imported_model_labels(&import_key, &canon);
-            g.workspace_agent
-                .imported_local_models
-                .insert(import_key.clone(), canon);
-            g.workspace_agent.missing_local_model_override = None;
-            g.workspace_agent.local_models_refresh_gen =
-                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
             if let Some(t) = g.workspace_agent.active_thread_mut() {
                 if t.locked_route.is_none() || t.has_unselected_local_lock() {
-                    t.apply_local_model(Some(import_key), display_label);
+                    t.apply_local_model(Some(entry.model_id), display_label);
                 }
                 if t.staged_patch.is_none()
                     && matches!(t.run_state, AgentRunState::NeedsReview { .. })

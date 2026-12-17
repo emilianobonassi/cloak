@@ -42,6 +42,7 @@ use tokio::sync::oneshot;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
 use crate::service::{DesktopService, wire_to_profile};
 
 /// Hugging Face repository pinned for Supertonic 3 offline neural read-aloud.
@@ -1552,7 +1553,7 @@ impl DesktopService {
             }
         }
         let files = supertonic_file_specs(&pins);
-        let svc_bg = self.clone();
+        let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
         let cancel_bg = Arc::clone(&cancel_flag);
         let sub = self.subscribe(16);
@@ -1599,14 +1600,14 @@ impl DesktopService {
                         }
                     }
                     if should_notify {
-                        svc_bg.notify_workspace_updated(None);
+                        svc_bg.get().notify_workspace_updated(None);
                     }
                 },
             );
 
             let policy_watch = async {
                 loop {
-                    let (prof, off) = svc_bg.current_download_policy();
+                    let (prof, off) = svc_bg.get().current_download_policy();
                     if check_provisioning_allowed(prof, off, "Supertonic 3 offline voice download")
                         .is_err()
                     {
@@ -1689,7 +1690,7 @@ impl DesktopService {
                     }
                 }
             }
-            svc_bg.notify_workspace_updated(None);
+            svc_bg.get().notify_workspace_updated(None);
         });
 
         {
@@ -1892,12 +1893,14 @@ impl DesktopService {
 
     fn schedule_supertonic_idle_unload(&self, expected_last_used: Instant) {
         let mgr = self.voice_manager();
-        let svc_bg = self.clone();
+        let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
         let handle = self.runtime_bridge().spawn(async move {
             tokio::time::sleep(SUPERTONIC_IDLE_UNLOAD_TIMEOUT).await;
             if mgr_bg.lock_pack().last_used == Some(expected_last_used) {
-                let _ = svc_bg.voice_unload_if_idle(SUPERTONIC_IDLE_UNLOAD_TIMEOUT);
+                let _ = svc_bg
+                    .get()
+                    .voice_unload_if_idle(SUPERTONIC_IDLE_UNLOAD_TIMEOUT);
             }
         });
         let mut g = mgr.lock_pack();
@@ -2025,7 +2028,7 @@ impl DesktopService {
         }
         self.notify_workspace_updated(None);
 
-        let svc_bg = self.clone();
+        let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
         let root_dir = mgr.supertonic_root.clone();
         let turn_bg = turn_owned.clone();
@@ -2070,7 +2073,7 @@ impl DesktopService {
                     if !matches!(pk.state, VoicePackState::Ready { .. }) {
                         drop(pk);
                         let _ = fs::remove_file(&wav_path);
-                        svc_bg.finish_playback_with_error(
+                        svc_bg.get().finish_playback_with_error(
                             next_gen,
                             "Supertonic 3 pack was removed during synthesis.".to_owned(),
                         );
@@ -2086,7 +2089,7 @@ impl DesktopService {
                 }
                 Err(err) => {
                     let _ = fs::remove_file(&wav_path);
-                    svc_bg.finish_playback_with_error(next_gen, err);
+                    svc_bg.get().finish_playback_with_error(next_gen, err);
                     return;
                 }
             }
@@ -2109,12 +2112,12 @@ impl DesktopService {
                     Err(err) => {
                         let _ = fs::remove_file(&wav_path);
                         drop(pb);
-                        svc_bg.finish_playback_with_error(next_gen, err);
+                        svc_bg.get().finish_playback_with_error(next_gen, err);
                         return;
                     }
                 }
             }
-            svc_bg.notify_workspace_updated(None);
+            svc_bg.get().notify_workspace_updated(None);
 
             let wait_res = wait_playback_child(Arc::clone(&mgr_bg), next_gen).await;
             let _ = fs::remove_file(&wav_path);
@@ -2129,12 +2132,12 @@ impl DesktopService {
                         pb.task_abort = None;
                         std::mem::take(&mut pb.governor_in_flight)
                     };
-                    svc_bg.finish_playback_release(held, false);
-                    svc_bg.notify_workspace_updated(None);
+                    svc_bg.get().finish_playback_release(held, false);
+                    svc_bg.get().notify_workspace_updated(None);
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    svc_bg.finish_playback_with_error(next_gen, err);
+                    svc_bg.get().finish_playback_with_error(next_gen, err);
                 }
             }
         });
@@ -2262,7 +2265,7 @@ impl DesktopService {
         };
 
         let dict_gen = self.voice_begin_dictation_session(current_draft)?;
-        let svc_bg = self.clone();
+        let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
         let handle = self.runtime_bridge().spawn(async move {
             let spawn_res = tokio::task::spawn_blocking(move || {
@@ -2289,12 +2292,12 @@ impl DesktopService {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     mgr_bg.mark_dictation_stream_done(dict_gen);
-                    svc_bg.set_dictation_error_if_gen(dict_gen, err);
+                    svc_bg.get().set_dictation_error_if_gen(dict_gen, err);
                     return;
                 }
                 Err(err) => {
                     mgr_bg.mark_dictation_stream_done(dict_gen);
-                    svc_bg.set_dictation_error_if_gen(
+                    svc_bg.get().set_dictation_error_if_gen(
                         dict_gen,
                         format!("On-device dictation startup interrupted: {err}"),
                     );
@@ -2346,6 +2349,7 @@ impl DesktopService {
                             (true, cleaned)
                         };
                         if svc_stream
+                            .get()
                             .voice_apply_dictation_stream_chunk(dict_gen, text, is_final)
                             .is_none()
                         {
@@ -2386,7 +2390,7 @@ impl DesktopService {
                 } else {
                     format!("On-device dictation failed: {stderr_msg}")
                 };
-                svc_bg.set_dictation_error_if_gen(dict_gen, detail);
+                svc_bg.get().set_dictation_error_if_gen(dict_gen, detail);
                 return;
             }
 
@@ -2398,7 +2402,7 @@ impl DesktopService {
                 dc.state = DictationState::Idle;
                 dc.task_abort = None;
                 drop(dc);
-                svc_bg.notify_workspace_updated(None);
+                svc_bg.get().notify_workspace_updated(None);
             }
         });
 
@@ -3037,9 +3041,10 @@ impl DesktopService {
         model_override: Option<String>,
     ) -> smol::channel::Receiver<Result<VoiceNote, String>> {
         let (tx, rx) = smol::channel::bounded(1);
-        let svc = self.clone();
+        let svc = OffRuntimeServiceHandle::new(self.clone());
         self.runtime_bridge().spawn(async move {
             let res = svc
+                .get()
                 .voice_summarize_note_loopback_async(id, explicit_loopback_url, model_override)
                 .await;
             let _ = tx.send(res).await;
@@ -3053,10 +3058,11 @@ impl DesktopService {
         wav_path: PathBuf,
     ) -> smol::channel::Receiver<Result<TranscribedWav, String>> {
         let (tx, rx) = smol::channel::bounded(1);
-        let svc = self.clone();
+        let svc = OffRuntimeServiceHandle::new(self.clone());
         self.runtime_bridge().spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                svc.voice_transcribe_local_wav_with_duration(&wav_path)
+                svc.get()
+                    .voice_transcribe_local_wav_with_duration(&wav_path)
             })
             .await
             .unwrap_or_else(|_| Err("WAV transcription interrupted.".to_owned()));

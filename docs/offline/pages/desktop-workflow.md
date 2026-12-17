@@ -34,8 +34,10 @@ Cloak runs project build and test commands inside an **execution-only networkles
 
 If Cloak reports **Linux checks unavailable**:
 
-- **macOS (Apple Silicon):** Confirm macOS 26+ and install the signed **Execution-Only Linux Guest Pack** in [Local → Offline Packs](cloak://local/offline), or verify an already-placed pack on disk with **Rescan Disk**.
-- **Intel macOS, Windows 11, and Linux:** Isolated Linux checks are **not yet implemented** on these hosts in this desktop build. Enabling Windows Hyper-V / Virtual Machine Platform or `/dev/kvm` does not currently enable isolated checks.
+- **macOS (Apple Silicon):** Confirm macOS 26+ and install the signed **Execution-Only Linux Guest Pack** in [Local → Offline Packs](cloak://local/offline), or click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**) and then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
+- **Linux (`x86_64`/`aarch64`):** Uses the KVM (`/dev/kvm`) + pinned Firecracker backend, available once a matching-architecture pinned guest pack and staged Firecracker/check-service binaries are published and installed.
+- **Windows 11 (`x64`):** Uses the Hyper-V HCS backend (`computecore.dll` + `AF_HYPERV` `cloak-check-host.exe` helper, leaving WSL2 untouched), available once a matching-architecture pinned guest pack and helper binary are published and installed.
+- **Intel macOS / unsupported architectures:** Isolated Linux checks are not supported.
 - **Continue without checks:** Reading project files, reviewing exact diffs, and applying reviewed edits stay fully available on every OS even while isolated checks are unavailable.
 
 ## Delete a conversation & saved history {#delete-a-conversation}
@@ -51,5 +53,5 @@ To delete a conversation:
 
 - Manage standing preferences and optional writing/coding guides in [Local → AI Profile](cloak://local/profile). Cloak imports selected Onefold folders read-only and never modifies external dotfiles unless you explicitly approve a share plan in [Connected Apps](cloak://apps).
 - Turning off or revoking preferences immediately cancels affected runs and invalidates stale patch approvals; changes apply to new conversations.
-- On an air-gapped machine, import local `.gguf` or MLX model weights offline in Chat or [Local → Models](cloak://local/local-models). For offline knowledge packs and optional runtime packs, copy the verified source files into Cloak's local `offline-data/` folder (knowledge datasets), `runtimes/guest/` folder (the **Execution-Only Linux Guest Pack** on Apple Silicon macOS: `Image` and `initrd.gz`), or `runtime-packs/` folder (directory runtime packs), then click **Rescan Disk** in [Local → Offline Packs](cloak://local/offline) to detect and verify SHA-256 checksums with zero network requests.
+- On an air-gapped machine, import local `.gguf` or MLX model weights offline in Chat or [Local → Models](cloak://local/local-models). For offline knowledge packs and optional runtime packs, copy the verified source files into Cloak's local `offline-data/` folder (knowledge datasets), `runtimes/guest/` folder (the **Execution-Only Linux Guest Pack**: `vmlinux` or manifest-pinned `Image` + `initrd.gz` on Linux `x86_64`; `Image` + `initrd.gz` on Apple Silicon macOS, Linux `aarch64`, and Windows `x64`), or `runtime-packs/` folder (directory runtime packs), then open [Local → Offline Packs](cloak://local/offline): click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**), then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
 - If startup fails or memory is tight, unload unused models in [Local → Models](cloak://local/local-models) and check [Settings → Status & Proofs](cloak://settings/status).

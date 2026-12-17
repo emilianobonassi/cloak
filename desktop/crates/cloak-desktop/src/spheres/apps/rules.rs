@@ -1083,11 +1083,12 @@ impl WorkspaceWindow {
         }
         cx.notify();
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res: Result<(DoorGatewayPolicy, Option<NeuralPiiDiskSnapshot>), String> = cx
                 .background_executor()
                 .spawn(async move {
-                    if neural_pii_enabled == Some(true) {
+                    let updated = if neural_pii_enabled == Some(true) {
                         inspect_neural_pii_readonly(&data_dir).and_then(|snap| {
                             if !snap.is_installed_on_disk {
                                 Err("Download the Neural PII model before enabling it.".into())
@@ -1109,7 +1110,16 @@ impl WorkspaceWindow {
                             neural_pii_enabled,
                         )
                         .map(|p| (p, None))
+                    }?;
+                    let gw_snap = svc.door_gateway_set_firewall(
+                        updated.0.block_secrets,
+                        updated.0.mask_entities,
+                        updated.0.neural_pii_enabled,
+                    );
+                    if let Some(err) = gw_snap.policy_error {
+                        return Err(err);
                     }
+                    Ok(updated)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -1324,6 +1334,7 @@ impl WorkspaceWindow {
         }
         cx.notify();
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -1342,7 +1353,20 @@ impl WorkspaceWindow {
                         return Err("Model files could not be removed from disk.".into());
                     }
                     let policy_res =
-                        update_firewall_policy_fields(&data_dir, None, None, Some(false));
+                        update_firewall_policy_fields(&data_dir, None, None, Some(false)).and_then(
+                            |policy| {
+                                let gw_snap = svc.door_gateway_set_firewall(
+                                    policy.block_secrets,
+                                    policy.mask_entities,
+                                    policy.neural_pii_enabled,
+                                );
+                                if let Some(err) = gw_snap.policy_error {
+                                    Err(err)
+                                } else {
+                                    Ok(policy)
+                                }
+                            },
+                        );
                     Ok::<_, String>((disk, policy_res))
                 })
                 .await;

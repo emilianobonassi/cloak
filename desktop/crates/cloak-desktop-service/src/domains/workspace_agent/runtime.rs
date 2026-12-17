@@ -32,10 +32,9 @@ use cloak_core::provider_registry::{
 };
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
 use cloak_core::state::CloakConfig;
-#[cfg(unix)]
-use cloak_core::storage::reject_symlink_path;
 use cloak_core::storage::{
-    SecretStore, read_bounded_regular_file_if_present, write_owner_only_atomically,
+    SecretStore, read_bounded_regular_file_if_present, reject_symlink_path,
+    write_owner_only_atomically,
 };
 use cloak_core::task_grant::GrantCaller;
 #[cfg(unix)]
@@ -44,7 +43,7 @@ use cloak_core::vault::WalletKind;
 use cloak_core::{
     EncryptedCredentialStore, NormalizedTokenUsage, PrivacyShield, PrivacyShieldPolicy,
     RedactionMap, SpendLedger, StreamingUnscrubber, SurplusPaymentGuard, TorSocksResolver,
-    VenicePays,
+    VenicePays, is_strict_loopback_endpoint,
 };
 use cloak_door::providers::{
     map_opengradient_error, parse_incognito_door_request, shared_opengradient_service,
@@ -53,9 +52,9 @@ use cloak_door::{
     BoxFuture, CloudRouteSettings, CompatTransport, DEFAULT_NEAR_MODEL, DEFAULT_PHALA_MODEL,
     DoorFailure, DoorServer, DoorState, LoopbackUpstreamAdapter, ManagedLlamaConfig,
     ManagedLlamaRuntime, NearRoute, NearSidecarClient, SenderSidecarClient, StreamEvent,
-    SurplusClient, UpstreamAdapter, VeniceClient, compat_stream, discover_loopback_servers,
-    fresh_64_hex_identity, is_loopback_url, locate_llama_server, locate_near_sidecar,
-    locate_sender_sidecar,
+    SurplusClient, UpstreamAdapter, VeniceClient, canonicalize_loopback_to_numeric, compat_stream,
+    discover_loopback_servers, fresh_64_hex_identity, is_loopback_url, locate_llama_server,
+    locate_near_sidecar, locate_sender_sidecar,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -758,6 +757,43 @@ fn load_readonly_config(workspace_root: &Path, readonly_host_dir: Option<&Path>)
     CloakConfig::default()
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovedLocalEnginePref {
+    #[serde(default)]
+    approved_server_url: Option<String>,
+    #[serde(default)]
+    routing_enabled: bool,
+}
+
+fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join("local-engines.json");
+    if reject_symlink_path(&path).is_err() {
+        return None;
+    }
+    let bytes =
+        read_bounded_regular_file_if_present(&path, 64 * 1024, "local-engines.json").ok()??;
+    let pref: ApprovedLocalEnginePref = serde_json::from_slice(&bytes).ok()?;
+    if !pref.routing_enabled {
+        return None;
+    }
+    let raw = pref.approved_server_url?;
+    let canon = canonicalize_loopback_to_numeric(&raw)?;
+    if !is_strict_loopback_endpoint(&canon) {
+        return None;
+    }
+    let after_scheme = canon.strip_prefix("http://")?;
+    if after_scheme.contains('/') {
+        return None;
+    }
+    let (_, port_str) = after_scheme.rsplit_once(':')?;
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .map(|_| canon)
+}
+
 fn persist_surplus_payment_guard(
     data_dir: &Path,
     guard: Option<SurplusPaymentGuard>,
@@ -1088,12 +1124,14 @@ pub(crate) enum LocalEndpointPlan {
     Running { url: String, observed_model: String },
     AutoStart(AutoStartGguf),
     EnvLoopback { url: String, model_id: String },
+    ApprovedExternal { url: String, model_id: String },
 }
 
 pub(crate) fn resolve_builtin_local_endpoint(
     selected_model_id: Option<&str>,
     selected_model: &str,
     wire_model: &str,
+    workspace_root: &Path,
     live_models: &[ResolvedLocalModel],
     managed_llama: &ManagedLlamaRuntime,
 ) -> Result<LocalEndpointPlan, String> {
@@ -1116,6 +1154,18 @@ pub(crate) fn resolve_builtin_local_endpoint(
         return Ok(LocalEndpointPlan::EnvLoopback {
             url: env_url,
             model_id: env_model,
+        });
+    }
+
+    if let Some(approved_url) = load_approved_local_engine_url(workspace_root) {
+        let model_id = if !wire_model.trim().is_empty() {
+            wire_model.to_owned()
+        } else {
+            req_id_clean.unwrap_or("local").to_owned()
+        };
+        return Ok(LocalEndpointPlan::ApprovedExternal {
+            url: approved_url,
+            model_id,
         });
     }
 
@@ -1398,11 +1448,13 @@ pub(crate) fn prepare_ask_dispatch(
             input.selected_model_id,
             input.selected_model,
         );
-        let configured = cfg
-            .local_server_url
-            .clone()
-            .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-            .filter(|u| is_loopback_url(u));
+        let configured = load_approved_local_engine_url(input.workspace_root).or_else(|| {
+            cfg.local_server_url
+                .clone()
+                .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
+                .filter(|u| is_loopback_url(u))
+                .and_then(|u| canonicalize_loopback_to_numeric(&u))
+        });
         return Ok(PreparedAskDispatch::LocalLoopback {
             base_url: configured.clone(),
             auto_start_model: None,
@@ -1443,16 +1495,18 @@ pub(crate) fn prepare_ask_dispatch(
             input.selected_model_id,
             input.selected_model,
             &model_id,
+            input.workspace_root,
             input.live_local_models,
             input.managed_llama,
         )?;
-        let (base_url, auto_start_model, resolved_model) = match plan {
+        let (base_url, auto_start_model, resolved_model, is_external) = match plan {
             LocalEndpointPlan::Running {
                 url,
                 observed_model,
-            } => (Some(url), None, observed_model),
-            LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m),
-            LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id),
+            } => (Some(url), None, observed_model, false),
+            LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m, false),
+            LocalEndpointPlan::ApprovedExternal { url, model_id: m } => (Some(url), None, m, true),
+            LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id, false),
         };
         return Ok(PreparedAskDispatch::LocalLoopback {
             base_url,
@@ -1466,7 +1520,7 @@ pub(crate) fn prepare_ask_dispatch(
                 input.history,
                 input.prompt,
             ),
-            is_external: false,
+            is_external,
         });
     }
 
@@ -3446,10 +3500,12 @@ pub(crate) fn prepare_agent_dispatch(
     let wire_model = wire_model_id(route_id, selected_model_id, selected_model);
     if route_id == "external_local" {
         let cfg = load_readonly_config(workspace_root, readonly_host_dir);
-        let configured = cfg
-            .local_server_url
-            .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-            .filter(|u| is_loopback_url(u));
+        let configured = load_approved_local_engine_url(workspace_root).or_else(|| {
+            cfg.local_server_url
+                .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
+                .filter(|u| is_loopback_url(u))
+                .and_then(|u| canonicalize_loopback_to_numeric(&u))
+        });
         return Ok(PreparedAgentDispatch {
             worker_bin,
             upstream_url: configured.clone(),
@@ -3463,6 +3519,7 @@ pub(crate) fn prepare_agent_dispatch(
         selected_model_id,
         selected_model,
         &wire_model,
+        workspace_root,
         live_local_models,
         managed_llama,
     )?;
@@ -3471,7 +3528,8 @@ pub(crate) fn prepare_agent_dispatch(
             url,
             observed_model,
         } => (Some(url), None, observed_model),
-        LocalEndpointPlan::EnvLoopback { url, model_id } => (Some(url), None, model_id),
+        LocalEndpointPlan::EnvLoopback { url, model_id }
+        | LocalEndpointPlan::ApprovedExternal { url, model_id } => (Some(url), None, model_id),
         LocalEndpointPlan::AutoStart(g) => (None, Some(g), wire_model),
     };
     Ok(PreparedAgentDispatch {

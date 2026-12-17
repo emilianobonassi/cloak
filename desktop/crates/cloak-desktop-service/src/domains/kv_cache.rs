@@ -2198,6 +2198,171 @@ impl DesktopService {
         read_pinned_artifacts_readonly(&self.data_dir())
     }
 
+    /// Shared persist-before-insert import helper backing both Model Studio
+    /// (`studio_import_local_artifact`) and Chat (`workspace_import_local_model`).
+    ///
+    /// Enforces `meta.locked`, rejects symlinks (`fs::symlink_metadata` + `reject_symlink_path`),
+    /// serializes on `import_lock`, computes the single-source `compute_imported_model_key`,
+    /// deduplicates duplicate paths, persists `<data_dir>/imported-local-models.json` atomically
+    /// BEFORE inserting into `WorkspaceAgentState::imported_local_models`, and pins in
+    /// `PinnedArtifactStore` when artifact metadata is available.
+    pub(crate) fn persist_and_register_local_model_import(
+        &self,
+        raw_path: &Path,
+        explicit_artifact: Option<&ModelArtifact>,
+        pin_source: &str,
+    ) -> Result<(PersistedImportedModel, PathBuf), String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before importing a local model.".into());
+        }
+        let raw_meta = fs::symlink_metadata(raw_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("path '{}' does not exist on disk.", raw_path.display())
+            } else {
+                format!(
+                    "Local model path '{}' is unavailable: {e}",
+                    raw_path.display()
+                )
+            }
+        })?;
+        if raw_meta.file_type().is_symlink() || reject_symlink_path(raw_path).is_err() {
+            return Err(format!(
+                "Refusing symlinked model path '{}'. Select the real file or directory.",
+                raw_path.display()
+            ));
+        }
+        let canon = fs::canonicalize(raw_path).map_err(|e| {
+            format!(
+                "Could not resolve local model path '{}': {e}",
+                raw_path.display()
+            )
+        })?;
+        let insp = inspect_imported_model(&canon);
+        if !insp.installed {
+            return Err(format!(
+                "'{}' is not a runnable standalone GGUF weights file or MLX snapshot directory.",
+                canon.display()
+            ));
+        }
+        let inspected_artifact = if explicit_artifact.is_none() {
+            self.studio_inspect_local_model(&canon, canon.is_dir()).ok()
+        } else {
+            None
+        };
+        let artifact = explicit_artifact.or(inspected_artifact.as_ref());
+
+        let slot = kv_slot_for_service(self);
+        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data_dir = self.data_dir();
+        let mut persisted = load_persisted_imported_models_readonly(&data_dir);
+        let model_id = {
+            let g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err("Unlock Cloak before importing a local model.".into());
+            }
+            let mut known = g.workspace_agent.imported_local_models.clone();
+            for item in &persisted {
+                if !item.model_id.trim().is_empty() && !known.contains_key(&item.model_id) {
+                    let p =
+                        fs::canonicalize(&item.path).unwrap_or_else(|_| PathBuf::from(&item.path));
+                    known.insert(item.model_id.clone(), p);
+                }
+            }
+            compute_imported_model_key(&known, &canon)
+        };
+
+        let (_, fallback_display) = imported_model_labels(&model_id, &canon);
+        let entry = if let Some(art) = artifact {
+            let summed: u64 = art.files.iter().filter_map(|f| f.size_bytes).sum();
+            let total_bytes = if summed > 0 { summed } else { insp.total_bytes };
+            let sha256 = art
+                .files
+                .iter()
+                .find(|f| f.role == "weights" || f.role == "shard")
+                .and_then(|f| f.sha256.clone())
+                .or_else(|| art.files.iter().find_map(|f| f.sha256.clone()));
+            let architecture = art
+                .gguf_metadata
+                .as_ref()
+                .and_then(|m| m.architecture.clone())
+                .or_else(|| art.mlx_metadata.as_ref().and_then(|m| m.model_type.clone()));
+            let context_length = art
+                .gguf_metadata
+                .as_ref()
+                .and_then(|m| m.context_length)
+                .or_else(|| {
+                    art.mlx_metadata
+                        .as_ref()
+                        .and_then(|m| m.max_position_embeddings)
+                });
+            let quant_label = art.tensor_encoding.as_ref().map(|e| e.canonical_tag());
+            PersistedImportedModel {
+                model_id: model_id.clone(),
+                artifact_id: Some(art.artifact_id.clone()),
+                display_name: art.display_name.clone(),
+                path: canon.to_string_lossy().into_owned(),
+                format: match art.format {
+                    ArtifactFormat::Gguf => "gguf".into(),
+                    ArtifactFormat::MlxSnapshot => "mlx".into(),
+                },
+                architecture,
+                quant_label,
+                context_length,
+                total_bytes,
+                sha256,
+                compatibility: art.compatibility.label().into(),
+                imported_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+            }
+        } else {
+            PersistedImportedModel {
+                model_id: model_id.clone(),
+                artifact_id: None,
+                display_name: fallback_display,
+                path: canon.to_string_lossy().into_owned(),
+                format: if canon.is_dir() { "mlx" } else { "gguf" }.into(),
+                architecture: None,
+                quant_label: None,
+                context_length: None,
+                total_bytes: insp.total_bytes,
+                sha256: None,
+                compatibility: "Imported".into(),
+                imported_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+            }
+        };
+
+        // Persist to disk FIRST so a disk/symlink failure never pollutes live in-memory state.
+        persisted.retain(|m| {
+            m.model_id != model_id
+                && Path::new(&m.path) != canon
+                && fs::canonicalize(&m.path).ok().as_deref() != Some(canon.as_path())
+        });
+        persisted.push(entry.clone());
+        save_persisted_imported_models(&data_dir, &persisted)?;
+
+        {
+            let mut g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .imported_local_models
+                .insert(model_id, canon.clone());
+            g.workspace_agent.missing_local_model_override = None;
+            g.workspace_agent.local_models_refresh_gen =
+                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+        }
+        if let Some(art) = artifact {
+            let pins_path = PinnedArtifactStore::default_path(&data_dir);
+            if reject_symlink_path(&pins_path).is_ok() {
+                let mut store = PinnedArtifactStore::open(&data_dir);
+                let profile = ExecutionProfile::default_for_artifact(
+                    art,
+                    pin_source,
+                    format!("{:?}", cloak_core::models::detect_gpu_backend()).to_ascii_lowercase(),
+                );
+                let _ = store.pin_side_by_side(art.clone(), profile);
+            }
+        }
+        Ok((entry, canon))
+    }
+
     /// Explicitly imports and pins an inspected local GGUF/MLX artifact into:
     /// 1. `<data_dir>/imported-local-models.json` (`0600` atomic, survives restart)
     /// 2. `<data_dir>/local-model-pins.json` (`PinnedArtifactStore`)
@@ -2208,9 +2373,6 @@ impl DesktopService {
         &self,
         artifact: &ModelArtifact,
     ) -> Result<PersistedImportedModel, String> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err("Unlock Cloak before importing a local model.".into());
-        }
         if let CompatibilityVerdict::Unsupported { reason } = &artifact.compatibility {
             return Err(format!("Cannot import incompatible model: {reason}"));
         }
@@ -2224,111 +2386,11 @@ impl DesktopService {
                 );
             }
         };
-        let raw_meta = fs::symlink_metadata(&raw_path).map_err(|e| {
-            format!(
-                "Local model path '{}' is unavailable: {e}",
-                raw_path.display()
-            )
-        })?;
-        if raw_meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing symlinked model path '{}'. Select the real file or directory.",
-                raw_path.display()
-            ));
-        }
-        let canon = fs::canonicalize(&raw_path).map_err(|e| {
-            format!(
-                "Could not resolve local model path '{}': {e}",
-                raw_path.display()
-            )
-        })?;
-        let insp = inspect_imported_model(&canon);
-        if !insp.installed {
-            return Err(format!(
-                "'{}' is not a runnable standalone GGUF weights file or MLX snapshot directory.",
-                canon.display()
-            ));
-        }
-
-        let slot = kv_slot_for_service(self);
-        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = self.data_dir();
-        let mut persisted = load_persisted_imported_models_readonly(&data_dir);
-        let model_id = {
-            let g = self.inner.lock().expect("service lock");
-            compute_imported_model_key(&g.workspace_agent.imported_local_models, &canon)
-        };
-
-        let total_bytes = {
-            let summed: u64 = artifact.files.iter().filter_map(|f| f.size_bytes).sum();
-            if summed > 0 { summed } else { insp.total_bytes }
-        };
-        let sha256 = artifact
-            .files
-            .iter()
-            .find(|f| f.role == "weights" || f.role == "shard")
-            .and_then(|f| f.sha256.clone())
-            .or_else(|| artifact.files.iter().find_map(|f| f.sha256.clone()));
-        let architecture = artifact
-            .gguf_metadata
-            .as_ref()
-            .and_then(|m| m.architecture.clone())
-            .or_else(|| {
-                artifact
-                    .mlx_metadata
-                    .as_ref()
-                    .and_then(|m| m.model_type.clone())
-            });
-        let context_length = artifact
-            .gguf_metadata
-            .as_ref()
-            .and_then(|m| m.context_length)
-            .or_else(|| {
-                artifact
-                    .mlx_metadata
-                    .as_ref()
-                    .and_then(|m| m.max_position_embeddings)
-            });
-        let quant_label = artifact.tensor_encoding.as_ref().map(|e| e.canonical_tag());
-        let entry = PersistedImportedModel {
-            model_id: model_id.clone(),
-            artifact_id: Some(artifact.artifact_id.clone()),
-            display_name: artifact.display_name.clone(),
-            path: canon.to_string_lossy().into_owned(),
-            format: match artifact.format {
-                ArtifactFormat::Gguf => "gguf".into(),
-                ArtifactFormat::MlxSnapshot => "mlx".into(),
-            },
-            architecture,
-            quant_label,
-            context_length,
-            total_bytes,
-            sha256,
-            compatibility: artifact.compatibility.label().into(),
-            imported_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
-        };
-
-        // Persist to disk FIRST so a disk/symlink failure never pollutes live in-memory state.
-        persisted.retain(|m| m.model_id != model_id && Path::new(&m.path) != canon);
-        persisted.push(entry.clone());
-        save_persisted_imported_models(&data_dir, &persisted)?;
-
-        {
-            let mut g = self.inner.lock().expect("service lock");
-            g.workspace_agent
-                .imported_local_models
-                .insert(model_id, canon);
-            g.workspace_agent.missing_local_model_override = None;
-            g.workspace_agent.local_models_refresh_gen =
-                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
-        }
-        let mut store = PinnedArtifactStore::open(&data_dir);
-        let profile = ExecutionProfile::default_for_artifact(
-            artifact,
+        let (entry, _) = self.persist_and_register_local_model_import(
+            &raw_path,
+            Some(artifact),
             "studio-import",
-            format!("{:?}", cloak_core::models::detect_gpu_backend()).to_ascii_lowercase(),
-        );
-        let _ = store.pin_side_by_side(artifact.clone(), profile);
+        )?;
         let _ = self.workspace_refresh_local_models();
         Ok(entry)
     }
