@@ -1,6 +1,6 @@
 # Zcash Private Funds Wallet in Regents Cloak
 
-> **Status (`v0.10.6 Beta` — Testnet Beta):** Cloak’s Zcash wallet ships in **Testnet Beta** (`utest1…` shielded-only Unified Addresses). **Zcash Mainnet is compile-time locked** (`CLOAK_ZCASH_MAINNET_AUDITED`) and cannot be enabled until Phase 4 independent cryptographic security audit completes. Never rely on Testnet Beta builds for real Mainnet funds.
+> **Status (`0.11.6` — Testnet Beta):** Cloak’s Zcash wallet ships in **Testnet Beta** (`utest1…` shielded-only Unified Addresses). **Zcash Mainnet is compile-time locked** (`CLOAK_ZCASH_MAINNET_AUDITED`) and cannot be enabled until Phase 4 independent cryptographic security audit completes. Never rely on Testnet Beta builds for real Mainnet funds.
 
 Regents Cloak includes an isolated, **shielded-only Zcash (ZEC)** wallet alongside its EVM shielded rails (**Settings → Private Funds Wallet → Zcash (ZEC)** on macOS, Windows 11, and Linux). It runs a standalone, SHA-256-pinned Rust worker (`cloak-zcash-wallet`) inside an OS-confined process with an encrypted **SQLCipher** database, an independent **24-word ZIP-32** seed, and **Tor-first** `lightwalletd` / `Zaino` routing.
 

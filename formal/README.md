@@ -1,6 +1,6 @@
 # Regents Cloak Formal State-Machine & Policy Checks (`Everystate` + `OpenShell Z3`)
 
-**Synchronized 3-OS 0.11.6 (Stable + Beta) line (2026-12-16).** Unified `reference/formal-catalog.json` reports **50 Everystate TLA+ models (233 configs)**, **6 decisive OpenShell Z3 containment checks**, and **13 Lean 4 `CloakPPv2` theorems** (`196` trace checks) across macOS, Windows, and Linux Trust & Proofs surfaces. Formal checks verify modeled invariants in CI and do not substitute for desktop clean-installer verification or an external security audit.
+**Synchronized 3-OS 0.11.6 (Stable + Beta) line (2026-12-17).** Unified `reference/formal-catalog.json` reports **50 Everystate TLA+ models (233 configs)**, **6 decisive OpenShell Z3 containment checks**, and **21 Lean 4 `CloakPPv2` theorems** (`196` trace checks) across macOS, Windows, and Linux Trust & Proofs surfaces. Formal checks verify modeled invariants in CI and do not substitute for desktop clean-installer verification or an external security audit.
 
 **Mac 0.11.0 Beta · pending.** The model suite is unchanged. Verify the task, network and copy feedback in the app separately.
 
@@ -28,7 +28,7 @@ paired with OpenShell Z3 SMT policy containment checks (`openshell-prover`).
 > PQ-Frames/LeanPCS prototypes remain dev-gated (`-DCLOAK_SHIELDED_WALLET_DEV`, `0` symbols
 > in production `Cloak.app`).
 
-## State-Machine Models (`Everystate TLA+` — 233 configs across 50 models + 13 Lean 4 theorems)
+## State-Machine Models (`Everystate TLA+` — 233 configs across 50 models + 21 Lean 4 theorems)
 
 | Model | Code mapped | Invariants & liveness checked | Planted-bug configs |
 | --- | --- | --- | --- |
