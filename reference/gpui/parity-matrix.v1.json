@@ -174,8 +174,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -266,8 +274,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -312,8 +328,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -335,8 +359,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::capability_manifest_contracts_match_matrix_and_runtime_gates"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -381,8 +413,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -404,8 +445,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -427,8 +477,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/chat.rs (WP-2A)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -450,8 +509,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -473,8 +541,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -496,8 +573,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -519,8 +605,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -542,8 +637,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -565,8 +669,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -588,8 +701,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -611,8 +733,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -634,8 +765,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -657,8 +797,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -680,8 +829,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -703,8 +861,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -726,8 +893,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -749,8 +925,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -772,8 +957,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -795,8 +989,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -818,8 +1021,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -841,8 +1053,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -864,8 +1085,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -887,8 +1117,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -910,8 +1149,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -933,8 +1181,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -956,8 +1213,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -979,8 +1245,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1002,8 +1277,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1025,8 +1309,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1048,8 +1341,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1071,8 +1373,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1094,8 +1405,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1117,8 +1437,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/local.rs (WP-2B/WP-2C)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1140,8 +1469,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1163,8 +1501,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1186,8 +1533,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1209,8 +1565,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1232,8 +1597,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1255,8 +1629,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1278,8 +1661,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/settings.rs (WP-1D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1301,8 +1693,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/settings.rs (WP-1D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1324,8 +1725,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/settings.rs (WP-1D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1347,8 +1757,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/settings.rs (WP-1D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1370,8 +1789,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/private_funds.rs (WP-2F/WP-2G)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1393,8 +1821,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1416,8 +1853,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1439,8 +1885,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1462,8 +1917,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1485,8 +1949,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1508,8 +1981,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1531,8 +2013,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1554,8 +2045,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -1577,8 +2077,17 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/work.rs (WP-2H/WP-2I)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "recovery_and_lifecycle::offline_guide_manifest_pages_search_links_and_damaged_fallbacks",
+              "scripts/gpui/check_offline_docs.py"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15494,8 +16003,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15517,8 +16034,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15540,8 +16065,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15563,8 +16096,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15586,8 +16127,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15609,8 +16158,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15632,8 +16189,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15655,8 +16220,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15678,8 +16251,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15701,8 +16282,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15724,8 +16313,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15747,8 +16344,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15770,8 +16375,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15793,8 +16406,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15816,8 +16437,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15839,8 +16468,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15862,8 +16499,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/apps.rs (WP-2E)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::mcp_domain_contracts_match_matrix_and_authz_policy"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15885,8 +16530,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15908,8 +16561,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15931,8 +16592,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15954,8 +16623,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -15977,8 +16654,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16000,8 +16685,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16023,8 +16716,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16046,8 +16747,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16069,8 +16778,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16092,8 +16809,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16115,8 +16840,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16138,8 +16871,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16161,8 +16902,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16184,8 +16933,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16207,8 +16964,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16230,8 +16995,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16253,8 +17026,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16276,8 +17057,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16299,8 +17088,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -16322,8 +17119,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/spheres/cloud.rs (WP-2D)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::route_contracts_match_matrix_and_enforce_security_profiles"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25844,8 +26649,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25867,8 +26680,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25890,8 +26711,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25913,8 +26742,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25936,8 +26773,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
@@ -25959,8 +26804,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::wheel_contracts_match_matrix_six_sectors"
+            ],
+            "kind": "contract-test",
+            "commit": "74250bf138c4ea666e59238a082ad06cafed5f1f",
+            "timestamp": "2026-12-17T09:06:43Z",
+            "osBuild": "macOS 27.2.1 (26B131) arm64"
+          }
         },
         "windows": {
           "status": "unverified",
