@@ -9,15 +9,16 @@ use cloak_core::models::OFFLINE_DATASETS_JSON;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::locate_bundled_manifest;
 use cloak_core::state::constant_time_eq;
+#[cfg(windows)]
+use cloak_core::storage::set_owner_only_file_permissions;
+use cloak_core::storage::{
+    create_new_owner_only_file, make_owner_only_dir, reject_symlink_path, spawn_managed_child,
+};
 #[cfg(unix)]
 use cloak_core::storage::{default_runtime_dir, unix_socket_owned_by_self};
-use cloak_core::storage::{
-    make_owner_only_dir, reject_symlink_path, set_owner_only_file_permissions, spawn_managed_child,
-};
 #[cfg(unix)]
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::trust_bundle::sha256_file_hex;
-use cloak_desktop_service::ServiceSnapshot;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::{
     bundled_manifest_has_matching_linux_vm_pack, is_macos_arm64_pin, is_valid_sha256_hex,
     resolve_non_symlink_path, target_matches,
@@ -27,6 +28,7 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     current_host_supports_isolated_checks, host_isolated_check_availability,
     static_linux_vm_pack_availability,
 };
+use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_ui_kit::{
     Btn, NoticeTone, act_btn, banner, btn, ensure_global_window_eviction, format_bytes,
     middle_truncate, window_mount_hook,
@@ -36,14 +38,14 @@ use gpui_kit::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_PACK_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -247,6 +249,7 @@ pub(crate) enum RuntimePackStatus {
         reason: String,
     },
     Checking,
+    Removing,
     Downloading {
         bytes_done: u64,
         total_bytes: u64,
@@ -257,7 +260,10 @@ pub(crate) enum RuntimePackStatus {
 
 impl RuntimePackStatus {
     pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading { .. })
+        matches!(
+            self,
+            Self::Checking | Self::Removing | Self::Downloading { .. }
+        )
     }
 
     pub(crate) fn is_on_disk(&self) -> bool {
@@ -297,6 +303,7 @@ impl RuntimePackStatus {
                 format!("Needs Reinstall ({})", format_bytes(*bytes_on_disk))
             }
             Self::Checking => "Checking…".into(),
+            Self::Removing => "Removing…".into(),
             Self::Downloading {
                 bytes_done,
                 total_bytes,
@@ -338,6 +345,7 @@ pub(crate) struct RuntimePacksSnapshot {
 pub(crate) struct RuntimePackActionView {
     pub needs_reinstall: bool,
     pub is_busy: bool,
+    removing: bool,
     pub can_act: bool,
     pub can_remove: bool,
     pub button_label: &'static str,
@@ -435,6 +443,7 @@ pub(crate) fn pack_action_view_for_availability(
     RuntimePackActionView {
         needs_reinstall,
         is_busy: st.is_busy(),
+        removing: matches!(st, RuntimePackStatus::Removing),
         can_act,
         can_remove,
         button_label,
@@ -497,6 +506,18 @@ struct WindowRuntimePacksState {
 cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRuntimePacksState);
 
 impl RuntimePacksGlobal {
+    fn pack_in_use(data_dir: &Path, pack_id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|g| {
+            g.inner.windows.values().any(|state| {
+                state
+                    .scanned_dir
+                    .as_deref()
+                    .is_none_or(|dir| dir == data_dir)
+                    && state.active_jobs.contains_key(pack_id)
+            })
+        })
+    }
+
     fn get_win<'a>(cx: &'a App, window_id: &str) -> Option<&'a WindowRuntimePacksState> {
         cx.try_global::<Self>()
             .and_then(|g| g.inner.windows.get(window_id))
@@ -664,6 +685,12 @@ impl RuntimePacksGlobal {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PackRequest {
+    CheckOrInstall { force_reinstall: bool },
+    Remove,
+}
+
 enum PackWorkerEvent {
     Progress {
         bytes_done: u64,
@@ -672,6 +699,7 @@ enum PackWorkerEvent {
     },
     Finished {
         status: RuntimePackStatus,
+        meta: PackCardMeta,
         notice: String,
     },
 }
@@ -1211,7 +1239,29 @@ fn run_tar_checked(args: &[&OsStr], cancel: &Arc<AtomicBool>) -> Result<String, 
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
-    let mut cmd = Command::new("tar");
+    #[cfg(windows)]
+    let tar = {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_absolute()
+                    && matches!(p.components().next(), Some(Component::Prefix(prefix))
+                        if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+            })
+            .ok_or_else(|| "Could not locate the Windows system directory.".to_owned())?;
+        let path = root.join("System32").join("tar.exe");
+        reject_symlink_path(&path).map_err(|e| format!("Invalid system tar path: {e}"))?;
+        path
+    };
+    #[cfg(target_os = "linux")]
+    let tar = if Path::new("/usr/bin/tar").is_file() {
+        "/usr/bin/tar"
+    } else {
+        "/bin/tar"
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let tar = "/usr/bin/tar";
+    let mut cmd = Command::new(tar);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1358,6 +1408,7 @@ fn install_verified_staging_files(
             ));
         }
         let root = data_dir.join("runtime-packs");
+        reject_symlink_path(&root.join(pack_id))?;
         make_owner_only_dir(&root)?;
         if let Some(bk) = swap_into_place(&src, &root.join(pack_id))? {
             let _ = fs::remove_dir_all(bk);
@@ -1432,8 +1483,11 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("Refused download URL for '{title}': {why}."));
     let trimmed = raw.trim();
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return refuse("invalid control or whitespace characters");
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return refuse("invalid characters");
     }
     let Some(after_scheme) = trimmed.strip_prefix("https://") else {
         return Err(format!("Refused non-HTTPS download URL for '{title}'."));
@@ -1477,10 +1531,20 @@ fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
             "Refused internal or loopback HTTPS host for '{title}'."
         ));
     }
-    if host_low.parse::<IpAddr>().is_ok_and(is_non_public_ip) {
-        return Err(format!(
-            "Refused non-public IP download host for '{title}'."
-        ));
+    if let Ok(ip) = host_low.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(format!(
+                "Refused non-public IP download host for '{title}'."
+            ));
+        }
+    } else if host_low
+        .split('.')
+        .all(|part| match part.strip_prefix("0x") {
+            Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => part.bytes().all(|b| b.is_ascii_digit()),
+        })
+    {
+        return refuse("use standard dotted decimal IPv4 notation");
     }
     Ok(())
 }
@@ -1587,7 +1651,7 @@ async fn verify_installed_parts_offline(
 async fn run_pack_verify_or_install(
     pack: RuntimePackSpec,
     data_dir: PathBuf,
-    policy: PackPolicy,
+    service: Weak<DesktopService>,
     force_reinstall: bool,
     allow_download: bool,
     cancel: Arc<AtomicBool>,
@@ -1609,7 +1673,7 @@ async fn run_pack_verify_or_install(
     match download_and_install_pack(
         pack,
         data_dir,
-        policy,
+        service,
         manifest_pair.as_ref().map(|(_, m)| m),
         cancel,
         tx,
@@ -1625,14 +1689,12 @@ async fn run_pack_verify_or_install(
 async fn download_and_install_pack(
     pack: RuntimePackSpec,
     data_dir: PathBuf,
-    policy: PackPolicy,
+    service: Weak<DesktopService>,
     manifest: Option<&RuntimeManifestDoc>,
     cancel: Arc<AtomicBool>,
     tx: smol::channel::Sender<PackWorkerEvent>,
 ) -> Result<(RuntimePackStatus, String), PackOpOutcome> {
     let title = pack.title;
-    let (must_use_tor, tor_proxy) = check_pack_download_policy(pack, &data_dir, policy)
-        .map_err(|(msg, _)| PackOpOutcome::Err(msg))?;
     let doc = manifest.ok_or_else(|| {
         format!("No signed runtime manifest (`manifest.json`) is configured in this build to download '{title}'.")
     })?;
@@ -1700,17 +1762,54 @@ async fn download_and_install_pack(
     }
 
     let runtimes_dir = data_dir.join("runtimes");
-    make_owner_only_dir(&runtimes_dir)
-        .map_err(|e| format!("Could not prepare runtimes directory: {e}"))?;
+    reject_symlink_path(&runtimes_dir).map_err(|e| e.to_string())?;
+    if is_directory_pack(pack.id) {
+        reject_symlink_path(&data_dir.join("runtime-packs").join(pack.id))
+            .map_err(|e| e.to_string())?;
+    } else {
+        for pin in &required_pins {
+            reject_symlink_path(&runtimes_dir.join(&pin.path)).map_err(|e| e.to_string())?;
+        }
+    }
     let part_path = runtimes_dir.join(format!(
         ".{}-{}.tar.gz.part",
         pack.id,
         Uuid::new_v4().simple()
     ));
-    let _part_guard = TempPathGuard(part_path.clone(), false);
+    // The window owns the service. Read and drop the short-lived handle off the Tokio runtime.
+    let policy = run_blocking_io(move || {
+        let service = service
+            .upgrade()
+            .ok_or("The workspace closed before the download.")?;
+        let snap = service
+            .snapshot()
+            .map_err(|_| "Could not verify download settings.")?;
+        if snap.locked || service.has_external_readonly_host() {
+            return Err("Downloads are unavailable in a locked or read-only workspace.");
+        }
+        Ok(PackPolicy::from_snapshot(&snap))
+    })
+    .await?
+    .map_err(str::to_owned)?;
+    let (must_use_tor, tor_proxy) = check_pack_download_policy(pack, &data_dir, policy)
+        .map_err(|(msg, _)| PackOpOutcome::Err(msg))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(PackOpOutcome::Early(
+            inspect_single_pack_readonly(&data_dir, pack.id),
+            format!("Cancelled download for '{title}'."),
+        ));
+    }
+    reject_symlink_path(&part_path).map_err(|e| e.to_string())?;
+    make_owner_only_dir(&runtimes_dir)
+        .map_err(|e| format!("Could not prepare runtimes directory: {e}"))?;
+    let part_file = create_new_owner_only_file(&part_path)
+        .map_err(|e| format!("Could not create staging archive file: {e}"))?;
+    let part_guard = Arc::new(TempPathGuard(part_path, false));
+    #[cfg(windows)]
+    set_owner_only_file_permissions(&part_guard.0).map_err(|e| e.to_string())?;
     let bytes_done = stream_pack_archive(
         pack,
-        (&data_dir, &part_path),
+        (&data_dir, part_file),
         (archive_url, mpack.archive_size),
         (must_use_tor, tor_proxy),
         &cancel,
@@ -1720,14 +1819,18 @@ async fn download_and_install_pack(
 
     let staging_dir =
         runtimes_dir.join(format!(".staging-{}-{}", pack.id, Uuid::new_v4().simple()));
-    let _staging_guard = TempPathGuard(staging_dir.clone(), true);
+    reject_symlink_path(&staging_dir).map_err(|e| e.to_string())?;
+    let staging_guard = Arc::new(TempPathGuard(staging_dir, true));
+    // Cancelling the async task cannot remove files still in use by the detached worker.
+    let part = Arc::clone(&part_guard);
+    let staging = Arc::clone(&staging_guard);
     let (data_io, sha_io) = (data_dir.clone(), expected_archive_sha.clone());
     let io_res = run_blocking_io(move || {
         extract_verify_and_install_blocking(
             pack,
             &data_io,
-            &part_path,
-            &staging_dir,
+            &part.0,
+            &staging.0,
             &sha_io,
             &required_pins,
             &cancel,
@@ -1767,14 +1870,14 @@ async fn download_and_install_pack(
 
 async fn stream_pack_archive(
     pack: RuntimePackSpec,
-    paths: (&Path, &Path),
+    output: (&Path, fs::File),
     archive: (&str, u64),
     tor: (bool, Option<String>),
     cancel: &Arc<AtomicBool>,
     tx: &smol::channel::Sender<PackWorkerEvent>,
 ) -> Result<u64, PackOpOutcome> {
-    let ((data_dir, part_path), (archive_url, archive_size), (must_use_tor, tor_proxy), title) =
-        (paths, archive, tor, pack.title);
+    let ((data_dir, mut part_file), (archive_url, archive_size), (must_use_tor, tor_proxy), title) =
+        (output, archive, tor, pack.title);
     let cancelled = || {
         PackOpOutcome::Early(
             inspect_single_pack_readonly(data_dir, pack.id),
@@ -1837,13 +1940,6 @@ async fn stream_pack_archive(
     if response.content_length().is_some_and(|n| n > size_limit) {
         return Err(format!("Archive size for '{title}' exceeds manifest limit.").into());
     }
-    let mut part_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part_path)
-        .map_err(|e| format!("Could not create staging archive file: {e}"))?;
-    let _ = set_owner_only_file_permissions(part_path);
-
     let mut written = 0u64;
     let send_progress = |bytes_done| {
         let _ = tx.try_send(PackWorkerEvent::Progress {
@@ -1853,6 +1949,7 @@ async fn stream_pack_archive(
         });
     };
     send_progress(0);
+    let mut last_progress = Instant::now();
     while let Some(chunk) = {
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled());
@@ -1869,7 +1966,10 @@ async fn stream_pack_archive(
         part_file
             .write_all(chunk.as_ref())
             .map_err(|e| format!("Failed writing staging archive for '{title}': {e}"))?;
-        send_progress(written);
+        if last_progress.elapsed() >= Duration::from_millis(100) {
+            send_progress(written);
+            last_progress = Instant::now();
+        }
     }
     part_file
         .flush()
@@ -1882,6 +1982,13 @@ async fn stream_pack_archive(
         )
         .into());
     }
+    let _ = tx
+        .send(PackWorkerEvent::Progress {
+            bytes_done: written,
+            total_bytes: expected_total,
+            via_tor: must_use_tor,
+        })
+        .await;
     Ok(written)
 }
 
@@ -1910,6 +2017,7 @@ fn extract_verify_and_install_blocking(
         ));
     }
     validate_tar_archive_before_extract(part_path, cancel)?;
+    reject_symlink_path(staging_dir).map_err(|e| e.to_string())?;
     make_owner_only_dir(staging_dir)
         .map_err(|e| format!("Could not create staging directory: {e}"))?;
     let extract_args: &[&OsStr] = &[
@@ -2027,10 +2135,15 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if view.is_busy {
-            act_btn(
+            btn(
                 format!("pack-cancel-{}", pack.id),
-                "Cancel",
+                if view.removing {
+                    "Removing…"
+                } else {
+                    "Cancel"
+                },
                 Btn::Ghost,
+                view.removing,
                 cx.listener(move |this, _, _, cx| this.cancel_runtime_pack_operation(pack, cx)),
             )
             .into_any_element()
@@ -2070,14 +2183,11 @@ impl WorkspaceWindow {
         pack: RuntimePackSpec,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
-            return self.emit_runtime_pack_notice(
-                Some("Unlock Cloak before removing runtime packs.".into()),
-                cx,
-            );
-        }
-        let data_dir = self.service.data_dir();
-        let manifest_pair = load_runtime_manifest_readonly(&data_dir);
+        self.start_pack_job(pack, PackRequest::Remove, cx);
+    }
+
+    fn remove_runtime_pack_files(data_dir: &Path, pack: RuntimePackSpec) -> String {
+        let manifest_pair = load_runtime_manifest_readonly(data_dir);
         let mut removed_any = false;
         let mut refused_symlink = false;
         let mut remove_err: Option<String> = None;
@@ -2128,11 +2238,7 @@ impl WorkspaceWindow {
                 }
             }
         }
-        RuntimePacksGlobal::rescan_idle_packs(&self.window_id, &data_dir, cx);
-        if pack.id == "linux_vm" {
-            let _ = self.service.workspace_refresh_execution_guest();
-        }
-        let notice = if let Some(err) = remove_err {
+        if let Some(err) = remove_err {
             format!("Could not remove '{}' from disk: {err}", pack.title)
         } else if refused_symlink && removed_any {
             format!(
@@ -2151,8 +2257,7 @@ impl WorkspaceWindow {
                 "'{}' is bundled with the app or has no removable user files.",
                 pack.title
             )
-        };
-        self.emit_runtime_pack_notice(Some(notice), cx);
+        }
     }
 
     fn emit_runtime_pack_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
@@ -2190,21 +2295,60 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        RuntimePacksGlobal::bind_window_lifecycle(&self.window_id, &self.session, window, cx);
+        self.start_pack_job(pack, PackRequest::CheckOrInstall { force_reinstall }, cx);
+    }
+
+    fn start_pack_job(
+        &mut self,
+        pack: RuntimePackSpec,
+        request: PackRequest,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(snap) = self.service.snapshot() else {
-            return;
-        };
-        let policy = PackPolicy::from_snapshot(&snap);
-        let data_dir = self.service.data_dir();
-        let (win_id, session_entity) = (self.window_id.clone(), self.session.clone());
-        RuntimePacksGlobal::bind_window_lifecycle(&win_id, &session_entity, window, cx);
-        if policy.locked {
             return self.emit_runtime_pack_notice(
-                Some("Unlock Cloak before verifying or installing runtime packs.".into()),
+                Some("Could not check workspace settings. Try again.".into()),
+                cx,
+            );
+        };
+        if snap.locked {
+            return self.emit_runtime_pack_notice(
+                Some("Unlock Cloak to manage runtime packs.".into()),
                 cx,
             );
         }
-        let is_network_download =
-            force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk();
+        let data_dir = self.service.data_dir();
+        let win_id = self.window_id.clone();
+        if RuntimePacksGlobal::pack_in_use(&data_dir, pack.id, cx) {
+            return self.emit_runtime_pack_notice(
+                Some(format!(
+                    "An operation for '{}' is already in progress.",
+                    pack.title
+                )),
+                cx,
+            );
+        }
+        let policy = PackPolicy::from_snapshot(&snap);
+        let (removing, force_reinstall) = match request {
+            PackRequest::Remove => (true, false),
+            PackRequest::CheckOrInstall { force_reinstall } => (false, force_reinstall),
+        };
+        let is_network_download = !removing
+            && (force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk());
+        if removing || is_network_download {
+            if self.is_any_break_ui_active(cx) {
+                return self.emit_runtime_pack_notice(
+                    Some("Leave preview mode to change runtime packs.".into()),
+                    cx,
+                );
+            }
+            if self.service.has_external_readonly_host() {
+                return self.emit_runtime_pack_notice(
+                    Some("Runtime packs are read-only in this workspace.".into()),
+                    cx,
+                );
+            }
+        }
         if is_network_download && pack.id == "linux_vm" {
             let live_avail = host_isolated_check_availability(&data_dir);
             let blocked_reason = if !pack_supported_on_host(pack.id) {
@@ -2241,21 +2385,53 @@ impl WorkspaceWindow {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = smol::channel::bounded::<PackWorkerEvent>(16);
-        let (cancel_worker, tx_finish, data_dir_worker) =
-            (Arc::clone(&cancel), tx.clone(), data_dir);
+        let (cancel_worker, tx_finish) = (Arc::clone(&cancel), tx.clone());
+        let service_gen = snap.service_generation;
+        let policy_epoch = snap.policy_epoch;
+        let service = Arc::new(self.service.clone());
+        let worker_service = Arc::downgrade(&service);
         let join = self.service.runtime_bridge().spawn(async move {
-            let (status, notice) = run_pack_verify_or_install(
-                pack,
-                data_dir_worker,
-                policy,
-                force_reinstall,
-                is_network_download,
-                cancel_worker,
-                tx,
-            )
-            .await;
+            let data_dir_worker = data_dir.clone();
+            let (result, notice) = if removing {
+                let notice = run_blocking_io(move || {
+                    let current = worker_service.upgrade().is_some_and(|svc| {
+                        !svc.has_external_readonly_host()
+                            && svc.snapshot().is_ok_and(|live| {
+                                !live.locked
+                                    && live.service_generation == service_gen
+                                    && live.policy_epoch == policy_epoch
+                            })
+                    });
+                    if current && !cancel_worker.load(Ordering::SeqCst) {
+                        Self::remove_runtime_pack_files(&data_dir_worker, pack)
+                    } else {
+                        "Workspace changed before removal. No files were removed.".into()
+                    }
+                })
+                .await
+                .unwrap_or_else(|err| err);
+                (None, notice)
+            } else {
+                let (status, notice) = run_pack_verify_or_install(
+                    pack,
+                    data_dir_worker,
+                    worker_service,
+                    force_reinstall,
+                    is_network_download,
+                    cancel_worker,
+                    tx,
+                )
+                .await;
+                (Some(status), notice)
+            };
+            let (disk, meta) = inspect_single_pack_and_meta_readonly(&data_dir, pack.id);
+            let status = result.unwrap_or(disk);
             let _ = tx_finish
-                .send(PackWorkerEvent::Finished { status, notice })
+                .send(PackWorkerEvent::Finished {
+                    status,
+                    meta,
+                    notice,
+                })
                 .await;
         });
 
@@ -2265,7 +2441,14 @@ impl WorkspaceWindow {
             let pgen = st.next_pack_gen;
             st.last_locked = policy.locked;
             st.last_notice = None;
-            st.statuses.insert(pack.id, RuntimePackStatus::Checking);
+            st.statuses.insert(
+                pack.id,
+                if removing {
+                    RuntimePackStatus::Removing
+                } else {
+                    RuntimePackStatus::Checking
+                },
+            );
             st.active_jobs.insert(
                 pack.id,
                 ActivePackJob {
@@ -2295,13 +2478,18 @@ impl WorkspaceWindow {
                         done = true;
                         return;
                     }
-                    let live_ok = this.service.snapshot().is_ok_and(|live| {
-                        job_allowed_under_policy(
-                            is_network_download,
-                            must_use_tor,
-                            job_via_tor,
-                            PackPolicy::from_snapshot(&live),
-                        )
+                    let live_ok = service.snapshot().is_ok_and(|live| {
+                        live.service_generation == service_gen
+                            && (!(removing || is_network_download)
+                                || (!this.is_any_break_ui_active(cx)
+                                    && !service.has_external_readonly_host()))
+                            && (!removing || live.policy_epoch == policy_epoch)
+                            && job_allowed_under_policy(
+                                is_network_download,
+                                must_use_tor,
+                                job_via_tor,
+                                PackPolicy::from_snapshot(&live),
+                            )
                     });
                     if !live_ok {
                         let d = this.service.data_dir();
@@ -2329,12 +2517,12 @@ impl WorkspaceWindow {
                             });
                             cx.notify();
                         }
-                        PackWorkerEvent::Finished { status, notice } => {
+                        PackWorkerEvent::Finished {
+                            status,
+                            meta,
+                            notice,
+                        } => {
                             done = true;
-                            let (_, meta) = inspect_single_pack_and_meta_readonly(
-                                &this.service.data_dir(),
-                                pack.id,
-                            );
                             RuntimePacksGlobal::update_win(cx, &wid, |st| {
                                 st.active_jobs.remove(pack.id);
                                 st.statuses.insert(pack.id, status);
