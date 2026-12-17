@@ -106,7 +106,7 @@ jobs:
           ./desktop/scripts/build_macos_dev.sh --no-install --debug Z
 
   windows-x64:
-    name: Windows x64 MSVC (GPUI Clippy, Tests & Release Build)
+    name: Windows x64 MSVC (GPUI Clippy, Tests & Verification Build)
     runs-on: windows-2025
     timeout-minutes: 75
     steps:
@@ -165,11 +165,11 @@ jobs:
 
       - name: Build cloak-desktop.exe & cloak-handoff.exe and validate Windows packaging
         run: |
-          cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p cloak-desktop --bin cloak-desktop
+          cargo build --manifest-path desktop/Cargo.toml --locked --profile verify -p cloak-desktop --bin cloak-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $stage = Join-Path $env:RUNNER_TEMP "cloak-win-bundle"
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "binaries") | Out-Null
-          Copy-Item desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe (Join-Path $stage "cloak-desktop.exe")
+          Copy-Item desktop/target/verify/cloak-desktop.exe (Join-Path $stage "cloak-desktop.exe")
           Push-Location handoff
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
@@ -194,7 +194,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   linux-x64:
-    name: Linux x64 Ubuntu 24.04 (GPUI Clippy, Tests & Release Build)
+    name: Linux x64 Ubuntu 24.04 (GPUI Clippy, Tests & Verification Build)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -255,10 +255,10 @@ jobs:
 
       - name: Build cloak-desktop & cloak-handoff and validate Linux packaging templates
         run: |
-          cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu -p cloak-desktop --bin cloak-desktop
+          cargo build --manifest-path desktop/Cargo.toml --locked --profile verify -p cloak-desktop --bin cloak-desktop
           STAGE="$RUNNER_TEMP/cloak-linux-bundle"
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/regents-cloak"
-          install -m 0755 desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop "$STAGE/usr/bin/cloak-desktop"
+          install -m 0755 desktop/target/verify/cloak-desktop "$STAGE/usr/bin/cloak-desktop"
           (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/usr/lib/regents-cloak/cloak-handoff" .)
           chmod 0755 "$STAGE/usr/lib/regents-cloak/cloak-handoff"
           ls -lh "$STAGE/usr/bin/cloak-desktop" "$STAGE/usr/lib/regents-cloak/cloak-handoff"
