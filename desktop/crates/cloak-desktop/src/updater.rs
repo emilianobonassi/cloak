@@ -24,7 +24,7 @@ use cloak_core::trust_bundle::{
     verify_minisign_signature, verify_minisign_signature_with_trusted_comment,
 };
 use cloak_platform::evaluate_signed_updater_gate;
-use cloak_ui_kit::format_bytes;
+use cloak_ui_kit::{format_bytes, pick};
 use gpui_kit::*;
 use serde::Deserialize;
 use std::cmp::Ordering as CmpOrdering;
@@ -102,13 +102,8 @@ impl AppBundleIdentity {
             .filter(|v| !v.is_empty())
             .unwrap_or(env!("CARGO_PKG_VERSION"));
         Self {
-            bundle_id: if is_dev {
-                "sh.regents.cloak.dev"
-            } else {
-                "sh.regents.cloak"
-            }
-            .into(),
-            display_name: if is_dev { "Cloak Dev" } else { "Regents Cloak" }.into(),
+            bundle_id: pick(is_dev, "sh.regents.cloak.dev", "sh.regents.cloak").into(),
+            display_name: pick(is_dev, "Cloak Dev", "Regents Cloak").into(),
             dev_letter: None,
             is_dev,
             short_version: version.into(),
@@ -295,6 +290,10 @@ impl UpdaterGlobal {
         };
         self.state = next;
         notify
+    }
+
+    fn is_current(cx: &App, op_gen: u64) -> bool {
+        cx.try_global::<Self>().is_some_and(|g| g.op_gen == op_gen)
     }
 
     fn transfer_active(&self) -> bool {
@@ -529,25 +528,22 @@ impl WorkspaceWindow {
                     Err(_) => None,
                 };
                 let done = cx.update(|cx| {
-                    if cx
-                        .try_global::<UpdaterGlobal>()
-                        .is_none_or(|g| g.op_gen != op_gen)
-                    {
+                    if !UpdaterGlobal::is_current(cx, op_gen) {
                         return true;
                     }
                     let host = weak
                         .upgrade()
                         .or_else(|| crate::workspace::any_workspace_entity(cx));
-                    let Some(event) = event else {
-                        cancel_active_update(
-                            Some("Update download stopped unexpectedly.".into()),
-                            cx,
-                        );
+                    let stop = |reason, host: Option<Entity<Self>>, cx: &mut App| {
+                        cancel_active_update(Some(reason), cx);
                         if let Some(host) = host {
                             host.update(cx, |this, cx| this.sync_native_tray_state(cx));
                         }
                         cx.refresh_windows();
-                        return true;
+                        true
+                    };
+                    let Some(event) = event else {
+                        return stop("Update download stopped unexpectedly.".into(), host, cx);
                     };
                     let Some(host) = host else {
                         cancel_active_update(None, cx);
@@ -556,10 +552,7 @@ impl WorkspaceWindow {
                     if let Some(reason) =
                         host.update(cx, |this, cx| this.updater_policy_block_reason(cx))
                     {
-                        cancel_active_update(Some(reason), cx);
-                        host.update(cx, |this, cx| this.sync_native_tray_state(cx));
-                        cx.refresh_windows();
-                        return true;
+                        return stop(reason, Some(host), cx);
                     }
                     let g = cx.global_mut::<UpdaterGlobal>();
                     let finished = matches!(event, UpdateEvent::Finished(_));
@@ -674,7 +667,7 @@ impl WorkspaceWindow {
                 })
                 .await;
             cx.update(|cx| {
-                if cx.try_global::<UpdaterGlobal>().is_none_or(|g| g.op_gen != op_gen) {
+                if !UpdaterGlobal::is_current(cx, op_gen) {
                     return;
                 }
                 let Some(host) = weak.upgrade() else {
@@ -1309,8 +1302,7 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
     let cleaned = sanitize_xml_comments_and_cdata(xml);
     let mut best: Option<UpdateRelease> = None;
     let mut rest = cleaned.as_str();
-    while let Some(start) = rest.find("<item") {
-        let after_tag = &rest[start + 5..];
+    while let Some((_, after_tag)) = rest.split_once("<item") {
         let Some(first_ch) = after_tag.chars().next() else {
             break;
         };
@@ -1318,15 +1310,13 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
             rest = after_tag;
             continue;
         }
-        let Some(open_end) = after_tag.find('>') else {
+        let Some((_, body)) = after_tag.split_once('>') else {
             break;
         };
-        let body_start = &after_tag[open_end + 1..];
-        let Some(close_idx) = body_start.find("</item>") else {
+        let Some((item_raw, after)) = body.split_once("</item>") else {
             break;
         };
-        let item_raw = &body_start[..close_idx];
-        rest = &body_start[close_idx + 7..];
+        rest = after;
 
         let item_no_deltas = strip_xml_block(item_raw, "sparkle:deltas");
         let item = strip_xml_block(&item_no_deltas, "description");
@@ -1377,16 +1367,14 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
             expected_bytes,
             signature_kind: SignatureKind::SparkleEd25519,
         };
-        let replace = match &best {
-            None => true,
-            Some(cur) => is_newer_release(
+        if best.as_ref().is_none_or(|cur| {
+            is_newer_release(
                 &cur.version,
                 cur.build.as_deref().unwrap_or(""),
                 &candidate.version,
                 candidate.build.as_deref(),
-            ),
-        };
-        if replace {
+            )
+        }) {
             best = Some(candidate);
         }
     }
@@ -1540,43 +1528,30 @@ fn sanitize_xml_comments_and_cdata(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while !rest.is_empty() {
-        let next_comment = rest.find("<!--");
-        let next_cdata = rest.find("<![CDATA[");
-        match (next_comment, next_cdata) {
-            (Some(ci), Some(di)) if ci <= di => {
-                out.push_str(&rest[..ci]);
-                rest = match rest[ci + 4..].find("-->") {
-                    Some(end) => &rest[ci + 4 + end + 3..],
-                    None => "",
-                };
-            }
-            (Some(ci), None) => {
-                out.push_str(&rest[..ci]);
-                rest = match rest[ci + 4..].find("-->") {
-                    Some(end) => &rest[ci + 4 + end + 3..],
-                    None => "",
-                };
-            }
-            (_, Some(di)) => {
-                out.push_str(&rest[..di]);
-                let body = &rest[di + 9..];
-                let (inner, after) = match body.find("]]>") {
-                    Some(end) => (&body[..end], &body[end + 3..]),
-                    None => (body, ""),
-                };
-                for ch in inner.chars() {
-                    match ch {
-                        '<' => out.push_str("&lt;"),
-                        '>' => out.push_str("&gt;"),
-                        _ => out.push(ch),
-                    }
+        let comment = rest.find("<!--");
+        let cdata = rest.find("<![CDATA[");
+        if let Some(start) = comment
+            && cdata.is_none_or(|pos| start <= pos)
+        {
+            out.push_str(&rest[..start]);
+            rest = rest[start + 4..]
+                .split_once("-->")
+                .map_or("", |(_, after)| after);
+        } else if let Some(start) = cdata {
+            out.push_str(&rest[..start]);
+            let body = &rest[start + 9..];
+            let (inner, after) = body.split_once("]]>").unwrap_or((body, ""));
+            for ch in inner.chars() {
+                match ch {
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    _ => out.push(ch),
                 }
-                rest = after;
             }
-            (None, None) => {
-                out.push_str(rest);
-                break;
-            }
+            rest = after;
+        } else {
+            out.push_str(rest);
+            break;
         }
     }
     out
@@ -1637,10 +1612,9 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     if open.ends_with("/>") {
         return None;
     }
-    let start = xml.find(open)? + open.len();
-    let close = format!("</{tag}>");
-    let end = xml[start..].find(&close)?;
-    let mut inner = xml[start..start + end].trim();
+    let (_, body) = xml.split_once(open)?;
+    let (text, _) = body.split_once(&format!("</{tag}>"))?;
+    let mut inner = text.trim();
     if let Some(stripped) = inner
         .strip_prefix("<![CDATA[")
         .and_then(|s| s.strip_suffix("]]>"))
