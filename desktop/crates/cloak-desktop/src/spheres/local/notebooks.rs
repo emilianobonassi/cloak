@@ -2036,8 +2036,13 @@ impl WorkspaceWindow {
         + Send
         + 'static,
     ) {
-        if self.session.read(cx).locked {
-            return self.update_local_ui(cx, |s| s.notebook_error_notice = Some(locked_msg.into()));
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
+            let msg = if self.is_any_break_ui_active(cx) {
+                "Exit preview mode before modifying notebooks."
+            } else {
+                locked_msg
+            };
+            return self.update_local_ui(cx, |s| s.notebook_error_notice = Some(msg.into()));
         }
         self.bump_and_spawn_local_bg(
             true,

@@ -665,6 +665,10 @@ impl RegentsWorkbenchView {
         offline_msg: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
+            self.fail("Exit preview mode first.", cx);
+            return false;
+        }
         let Ok(snap) = self.service.snapshot() else {
             return false;
         };
@@ -2846,6 +2850,10 @@ impl RegentsWorkbenchView {
     }
 
     fn require_aztec_net(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
+            self.fail("Exit preview mode first.", cx);
+            return false;
+        }
         let Ok(snap) = self.service.snapshot() else {
             return false;
         };

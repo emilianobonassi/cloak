@@ -339,7 +339,7 @@ impl WorkspaceWindow {
         recipe: DocumentRecipe,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let expected_col = grant.id.clone();
@@ -457,9 +457,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_export_recipe_report(&mut self, as_json: bool, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return self.set_local_status_notice(
-                "Unlock Cloak before exporting a recipe report.".into(),
+                "Unlock Cloak and exit preview mode before exporting a recipe report.".into(),
                 cx,
             );
         }
@@ -563,7 +563,7 @@ impl WorkspaceWindow {
     }
 
     fn trigger_save_document_recipe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let (title_in, phrases_in, replacing_id) = {
@@ -637,7 +637,7 @@ impl WorkspaceWindow {
     }
 
     fn trigger_delete_document_recipe(&mut self, recipe: DocumentRecipe, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let svc = self.service.clone();
@@ -679,7 +679,7 @@ impl WorkspaceWindow {
         recipe: DocumentRecipe,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let svc = self.service.clone();

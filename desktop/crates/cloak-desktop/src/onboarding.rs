@@ -356,7 +356,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let sess = self.session.read(cx).clone();
-        if sess.locked {
+        if sess.locked || self.is_any_break_ui_active(cx) {
             self.onboarding.close_for_lock();
             cx.notify();
             return;

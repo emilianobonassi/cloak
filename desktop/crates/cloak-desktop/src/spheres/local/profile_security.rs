@@ -127,6 +127,9 @@ impl WorkspaceWindow {
     }
 
     fn guard_inbox_mutation_dir(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return None;
+        }
         let data_dir = self.service.data_dir();
         if let Err(err) = reject_symlink_path(&data_dir.join("private-inbox").join("items.json")) {
             self.sync_private_inbox_from_disk(true, cx);
@@ -722,6 +725,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_secrets_broker_revoke_all(&self, cx: &mut Context<Self>) {
+        if self.is_any_break_ui_active(cx) {
+            return;
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -753,9 +759,10 @@ impl WorkspaceWindow {
     }
 
     fn trigger_secrets_broker_git_signing_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return self.set_local_status_notice(
-                "Unlock Cloak before updating Secrets & SSH Broker policy.".into(),
+                "Unlock Cloak and exit preview mode before updating Secrets & SSH Broker policy."
+                    .into(),
                 cx,
             );
         }
@@ -1318,7 +1325,10 @@ impl WorkspaceWindow {
         kind_override: Option<LegacyStoreKind>,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+        if self.session.read(cx).locked
+            || self.is_any_break_ui_active(cx)
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
             return;
         }
         let dir_override =

@@ -473,7 +473,7 @@ impl WorkspaceWindow {
     }
 
     fn export_benchmark_receipt(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.is_live_locked(cx) {
+        if self.is_live_locked(cx) || self.is_any_break_ui_active(cx) {
             return self.set_local_status_notice(
                 "Unlock Cloak before exporting benchmark receipts.".into(),
                 cx,
@@ -514,7 +514,7 @@ impl WorkspaceWindow {
     }
 
     fn delete_benchmark_receipt(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.is_live_locked(cx) {
+        if self.is_live_locked(cx) || self.is_any_break_ui_active(cx) {
             return self.set_local_status_notice(
                 "Unlock Cloak before deleting benchmark receipts.".into(),
                 cx,

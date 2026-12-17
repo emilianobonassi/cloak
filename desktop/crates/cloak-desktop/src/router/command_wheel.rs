@@ -1092,6 +1092,12 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_any_break_ui_active(cx)
+            || self.service.has_external_readonly_host()
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return false;
+        }
         let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
         if live_prompt.is_empty() {
             ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
@@ -1113,6 +1119,12 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_any_break_ui_active(cx)
+            || self.service.has_external_readonly_host()
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return false;
+        }
         let (live_prompt, _, _, input_opt) = self.resolve_quick_bar_submission(cx);
         let (active_run, last_prompt) = ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
             (
@@ -1157,6 +1169,12 @@ impl WorkspaceWindow {
     /// Submits the Quick Bar composer on its clamped route inside a dedicated thread without
     /// altering or wiping the main Chat sphere's active thread or draft.
     pub fn submit_quick_bar_send(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_any_break_ui_active(cx)
+            || self.service.has_external_readonly_host()
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return false;
+        }
         let (live_prompt, route_id, _, input_opt) = self.resolve_quick_bar_submission(cx);
         if live_prompt.is_empty() {
             return false;

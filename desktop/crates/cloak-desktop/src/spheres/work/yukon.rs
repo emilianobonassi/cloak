@@ -1049,6 +1049,11 @@ impl YukonPanelView {
     }
 
     fn delete_ledger_entry(&mut self, entry_id: Uuid, cx: &mut Context<Self>) {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return;
+        }
         match self.service.yukon_delete_shared_ledger(entry_id) {
             Ok(_) => {
                 self.ledger = self
@@ -1178,6 +1183,11 @@ impl YukonPanelView {
     }
 
     fn approve_pending_op(&mut self, op_id: Uuid, cx: &mut Context<Self>) {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return;
+        }
         if !self.owner_confirmed_ops.contains(&op_id) {
             self.error = Some(
                 "Tick the explicit owner confirmation checkbox before approving this submission."
@@ -1262,6 +1272,11 @@ impl YukonPanelView {
     }
 
     fn clear_saved_data(&mut self, cx: &mut Context<Self>) {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
+            return;
+        }
         if !self.confirm_clear_armed {
             self.confirm_clear_armed = true;
             self.notice = Some(

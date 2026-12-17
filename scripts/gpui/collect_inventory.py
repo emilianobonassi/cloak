@@ -169,6 +169,10 @@ def extract_ffi_inventory(text: str) -> tuple[list[tuple[str, int]], list[tuple[
     # 2. All dotted `"namespace.op"` match arms across `dispatch.rs`
     for lineno, line in enumerate(text.splitlines(), start=1):
         if "=>" not in line:
+            for lit in re.findall(r'\bif\s+op\s*==\s*"([a-z][a-z0-9_]*\.[a-z0-9_]+)"', line):
+                if lit not in seen_lit:
+                    seen_lit.add(lit)
+                    literals.append((lit, lineno))
             continue
         lhs = line.split("=>", 1)[0]
         if "Err(" in lhs or "Ok(" in lhs:
@@ -206,9 +210,17 @@ def collect_live_rows(root: Path = ROOT) -> list[dict[str, Any]]:
         ln_apps, apps_vals = extract_ts_inline_union(nav, "appsTab")
         for v in apps_vals:
             add(f"tauri.apps.{v}", "nav", ln_apps)
+        seen_regents: set[str] = set()
+        m_reg = re.search(r"const\s+REGENTS_SLUGS\b[^=]*=\s*\[(.*?)\]", nav, re.DOTALL)
+        if m_reg:
+            for ms in re.finditer(r'"([a-z0-9_-]+)"', m_reg.group(1)):
+                if ms.group(1) not in seen_regents:
+                    seen_regents.add(ms.group(1))
+                    add(f"tauri.regents.{ms.group(1)}", "nav", nav[: m_reg.start(1) + ms.start()].count("\n") + 1)
         for m in re.finditer(r'slug:\s*"([a-z0-9_-]+)"', nav):
-            ln = nav[: m.start()].count("\n") + 1
-            add(f"tauri.regents.{m.group(1)}", "nav", ln)
+            if m.group(1) not in seen_regents:
+                seen_regents.add(m.group(1))
+                add(f"tauri.regents.{m.group(1)}", "nav", nav[: m.start()].count("\n") + 1)
 
     # 2. Tauri wallet tabs & rails (`windows/src/views/ShieldedWalletView.tsx`)
     wallet_path = root / "windows/src/views/ShieldedWalletView.tsx"

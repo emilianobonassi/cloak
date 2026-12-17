@@ -1020,9 +1020,11 @@ impl WorkspaceWindow {
     }
 
     fn delete_saved_website(&self, id: String, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return self.update_local_ui(cx, |s| {
-                s.status_notice = Some("Unlock Cloak before removing a saved website.".into())
+                s.status_notice = Some(
+                    "Unlock Cloak and exit preview mode before removing a saved website.".into(),
+                )
             });
         }
         let exp_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {

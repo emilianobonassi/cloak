@@ -1524,6 +1524,9 @@ impl WorkspaceWindow {
         display_name: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         let ent = local_ui_entity(&self.window_id, cx);
         let pinned_id = resolve_downloadable_model_spec(model_id).map(|s| s.id);
         let target_id = pinned_id.clone().unwrap_or_else(|| model_id.to_owned());
@@ -1772,6 +1775,9 @@ impl WorkspaceWindow {
         req: ModelDownloadRequest,
         cx: &mut Context<Self>,
     ) {
+        if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         self.ensure_local_session_policy_observer(cx);
         let ent = local_ui_entity(&self.window_id, cx);
         let display_name = req.display_name.clone();
@@ -4534,6 +4540,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_kv_cache_shred_async(&self, cx: &mut Context<Self>) {
+        if self.is_any_break_ui_active(cx) || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -5875,9 +5884,11 @@ mod tests {
     ) {
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc);
 
         let payload = TEST_CHUNK.repeat(TEST_REPEATS);
@@ -5931,9 +5942,11 @@ mod tests {
     fn real_download_cancel_and_cross_sphere_policy_downgrade_teardown(cx: &mut TestAppContext) {
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc.clone());
 
         // Case 1: Mid-stream cooperative cancel via `handle_model_download_click`.
@@ -6097,9 +6110,11 @@ mod tests {
     fn real_download_checksum_mismatch_and_hung_connect_cancel_watchdog(cx: &mut TestAppContext) {
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc);
 
         // 1. Tampered payload fails SHA-256 verification honestly and leaves installed=false.
@@ -6250,9 +6265,11 @@ mod tests {
     ) {
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc);
 
         let payload = TEST_CHUNK.repeat(TEST_REPEATS);
@@ -6361,9 +6378,11 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc);
 
         // Navigate into Local sphere so `ensure_local_inputs` binds `on_window_closed`.
@@ -6465,9 +6484,11 @@ mod tests {
         //    recovery when a worker task aborts without bumping `download_gen`.
         let dir = TempDir::new().unwrap();
         let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
             SecurityProfile::PrivateCloud,
         ));
+        let _ = svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
         let (mut vcx, view) = open_test_workspace(cx, svc);
 
         let payload = TEST_CHUNK.repeat(TEST_REPEATS);
