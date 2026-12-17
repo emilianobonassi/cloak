@@ -14,9 +14,10 @@
 //!   reads in `BreakUiMode != Normal`, and immediate wipe of loaded paths/atoms on lock or drop.
 
 use super::pick;
+use super::schema::WorkTabId;
 use super::state::{Cx, WorkWorkbenchView};
 use crate::spheres::local::reject_windows_reparse_points;
-use crate::state::AppSession;
+use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
 use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, banner, btn, card_box, choice_strip, end_truncate,
@@ -128,12 +129,10 @@ pub(crate) struct BioViewerState {
     pub backbone_color: BackboneColorMode,
     pub model_index: usize,
     pub molecule: Option<Arc<ParsedMolecule>>,
-    pub loading: bool,
-    pub loading_name: Option<String>,
+    loading: Option<(GuardToken, u64, String)>,
     pub error: Option<String>,
     pub load_gen: u64,
-    pub load_cancel: Option<Arc<AtomicBool>>,
-    pub load_task: Option<Task<()>>,
+    load_slot: AbortSlot,
 }
 
 impl Default for BioViewerState {
@@ -147,12 +146,10 @@ impl Default for BioViewerState {
             backbone_color: BackboneColorMode::Spectrum,
             model_index: 0,
             molecule: None,
-            loading: false,
-            loading_name: None,
+            loading: None,
             error: None,
             load_gen: 1,
-            load_cancel: None,
-            load_task: None,
+            load_slot: AbortSlot::default(),
         }
     }
 }
@@ -172,12 +169,8 @@ impl BioViewerState {
     }
 
     pub(crate) fn cancel_in_flight(&mut self) -> u64 {
-        if let Some(flag) = self.load_cancel.take() {
-            flag.store(true, Ordering::Release);
-        }
-        self.load_task = None;
-        self.loading = false;
-        self.loading_name = None;
+        self.load_slot.abort_now();
+        self.loading = None;
         self.drag_anchor = None;
         self.load_gen = self.load_gen.saturating_add(1);
         self.load_gen
@@ -196,7 +189,7 @@ impl BioViewerState {
     }
 
     pub(crate) fn has_active_data(&self) -> bool {
-        self.molecule.is_some() || self.loading || self.error.is_some()
+        self.molecule.is_some() || self.loading.is_some() || self.error.is_some()
     }
 
     pub(crate) fn on_break_ui_change(&mut self, mode: BreakUiMode) {
@@ -2149,93 +2142,104 @@ fn paint_molecule(
 }
 
 impl WorkWorkbenchView {
+    fn bio_guard(&self, work_gen: u64, cx: &App) -> Option<GuardToken> {
+        if !self.is_visible
+            || self.active_tab != WorkTabId::Bio
+            || self.fetch_token.generation != work_gen
+            || self.break_ui_mode(cx) != BreakUiMode::Normal
+        {
+            return None;
+        }
+        GuardToken::from_session(
+            self.session.read(cx),
+            self.local.bio_viewer.load_gen,
+            Some(self.active_tab.slug()),
+            false,
+        )
+    }
+
     pub(crate) fn browse_bio_structure(&mut self, cx: &mut Cx) {
-        let sess = self.session.read(cx);
-        if sess.locked || self.break_ui_mode(cx) != BreakUiMode::Normal {
+        let work_gen = self.fetch_token.generation;
+        if self.bio_guard(work_gen, cx).is_none()
+            || !self.service.snapshot().is_ok_and(|s| !s.locked)
+        {
             return;
         }
-        let expected_svc_gen = sess.service_generation;
-        let expected_gen = self.local.bio_viewer.cancel_in_flight();
+        self.local.bio_viewer.cancel_in_flight();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Select a local molecular structure (.pdb, .cif, .mmcif, .xyz)".into()),
         });
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.local.bio_viewer.load_cancel = Some(Arc::clone(&cancel));
-        let task = cx.spawn(async move |weak, cx| {
-            let picked = rx
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .and_then(|mut v| v.pop());
-            let Some(path) = picked else {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.local.bio_viewer.load_gen == expected_gen {
-                        this.local.bio_viewer.load_cancel = None;
-                        this.local.bio_viewer.load_task = None;
-                        cx.notify();
+        spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.local.bio_viewer.load_slot, None),
+            move |this, cx| this.bio_guard(work_gen, cx),
+            rx,
+            move |this, picked, cx| match picked {
+                Ok(Ok(Some(mut paths))) => {
+                    if let Some(path) = paths.pop() {
+                        this.parse_bio_structure(path, work_gen, cx);
                     }
-                });
-                return;
-            };
-            let display_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| sanitize_single_line(s, 80))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "structure".into());
-            let proceed = weak
-                .update(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    if live.locked
-                        || live.service_generation != expected_svc_gen
-                        || this.break_ui_mode(cx) != BreakUiMode::Normal
-                        || this.local.bio_viewer.load_gen != expected_gen
-                        || cancel.load(Ordering::Acquire)
-                    {
-                        return false;
-                    }
-                    this.local.bio_viewer.loading = true;
-                    this.local.bio_viewer.loading_name = Some(display_name);
-                    this.local.bio_viewer.error = None;
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !proceed {
-                return;
-            }
-            let cancel_bg = Arc::clone(&cancel);
-            let parsed = cx
-                .background_executor()
-                .spawn(async move { load_structure_file_blocking(&path, &cancel_bg) })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked
-                    || live.service_generation != expected_svc_gen
-                    || this.break_ui_mode(cx) != BreakUiMode::Normal
-                    || this.local.bio_viewer.load_gen != expected_gen
-                    || cancel.load(Ordering::Acquire)
-                {
-                    return;
                 }
-                this.local.bio_viewer.loading = false;
-                this.local.bio_viewer.loading_name = None;
-                this.local.bio_viewer.load_cancel = None;
-                this.local.bio_viewer.load_task = None;
+                Ok(Ok(None)) => {}
+                _ => {
+                    this.local.bio_viewer.error =
+                        Some("Could not open the file picker. Try again.".into());
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn parse_bio_structure(&mut self, path: PathBuf, work_gen: u64, cx: &mut Cx) {
+        self.local.bio_viewer.cancel_in_flight();
+        let Some(token) = self.bio_guard(work_gen, cx) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| sanitize_single_line(s, 80))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "structure".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let runtime = self.service.runtime_bridge().handle();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (
+                &self.local.bio_viewer.load_slot,
+                Some(Box::new(move || cancel.store(true, Ordering::Release))),
+            ),
+            move |this, cx| this.bio_guard(work_gen, cx),
+            async move {
+                runtime
+                    .spawn_blocking(move || load_structure_file_blocking(&path, &flag))
+                    .await
+                    .map_err(|_| "Structure load interrupted. Try again.".to_owned())?
+            },
+            |this, parsed, cx| {
+                let viewer = &mut this.local.bio_viewer;
+                viewer.loading = None;
                 match parsed {
-                    Ok(mol) => this.local.bio_viewer.install_molecule(mol),
-                    Err(err) => this.local.bio_viewer.error = Some(err),
+                    Ok(mol) => viewer.install_molecule(mol),
+                    Err(err) => viewer.error = Some(err),
                 }
                 cx.notify();
-            });
-        });
-        self.local.bio_viewer.load_task = Some(task);
-        cx.notify();
+            },
+        );
+        if started {
+            self.local.bio_viewer.loading = Some((token, work_gen, name));
+            self.local.bio_viewer.error = None;
+            cx.notify();
+        }
     }
 
     pub(crate) fn load_bio_sample_caffeine(&mut self, cx: &mut Cx) {
@@ -2280,9 +2284,13 @@ impl WorkWorkbenchView {
     ) -> impl IntoElement {
         let v = &self.local.bio_viewer;
         let is_normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
-        let actions_disabled = s.locked || v.loading || !is_normal;
+        let loading = v
+            .loading
+            .as_ref()
+            .filter(|(token, gen_id, _)| self.bio_guard(*gen_id, cx) == Some(*token));
+        let actions_disabled = s.locked || loading.is_some() || !is_normal;
         let has_mol = v.molecule.is_some();
-        let can_clear = is_normal && (has_mol || v.error.is_some() || v.loading);
+        let can_clear = is_normal && (has_mol || v.error.is_some() || loading.is_some());
 
         let header_btns = row_wrap()
             .child(btn(
@@ -2656,11 +2664,8 @@ impl WorkWorkbenchView {
         } else {
             let empty_msg = if s.locked {
                 "Cloak is locked. Unlock to open local molecular structures.".to_owned()
-            } else if v.loading {
-                format!(
-                    "Parsing {} off the UI thread…",
-                    v.loading_name.as_deref().unwrap_or("structure")
-                )
+            } else if let Some((_, _, name)) = loading {
+                format!("Opening {name}…")
             } else if !is_normal {
                 "Empty BreakUI preview state (no disk read performed).".to_owned()
             } else {

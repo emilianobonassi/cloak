@@ -14,19 +14,19 @@
 
 use super::schema::WorkTabId;
 use super::state::WorkWorkbenchView;
-use crate::state::{AppSession, CloakSphere};
+use crate::state::{AbortSlot, AppSession, CloakSphere, GuardToken, spawn_guarded};
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Duration, Utc};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::yukon::{
-    ActiveYukonFetch, YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonFetchEvent,
-    YukonFetchKind, YukonFrontierPoint, YukonLeaderboard, YukonLedgerEntry, YukonLoadState,
-    YukonOfflineCache, YukonOpPhase, YukonParetoPoint, YukonPreflightFile, YukonPreflightReply,
-    YukonPreflightRequest, YukonProposeSubmissionInput, YukonReceipt, YukonReply,
-    YukonStageCandidateInput, YukonSubmissionOp, YukonTracePolicyVerdict, YukonTrack,
-    classify_yukon_load_state, decode_and_ingest_catalog_bytes, decode_and_ingest_history_bytes,
-    ingest_catalog_into_cache, ingest_history_into_cache,
+    YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonFetchEvent, YukonFetchKind,
+    YukonFrontierPoint, YukonLeaderboard, YukonLedgerEntry, YukonLoadState, YukonOfflineCache,
+    YukonOpPhase, YukonParetoPoint, YukonPreflightFile, YukonPreflightReply, YukonPreflightRequest,
+    YukonProposeSubmissionInput, YukonReceipt, YukonReply, YukonStageCandidateInput,
+    YukonSubmissionOp, YukonTracePolicyVerdict, YukonTrack, classify_yukon_load_state,
+    decode_and_ingest_catalog_bytes, decode_and_ingest_history_bytes, ingest_catalog_into_cache,
+    ingest_history_into_cache,
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row,
@@ -150,8 +150,8 @@ pub(crate) struct YukonPanelView {
     rate_limited_until: Option<DateTime<Utc>>,
     fetch_gen: u64,
     browse_gen: u64,
-    active_fetch: Option<ActiveYukonFetch>,
-    busy_label: Option<String>,
+    active_fetch: AbortSlot,
+    browse_slot: AbortSlot,
     notice: Option<String>,
     error: Option<String>,
     partial_warning: Option<String>,
@@ -249,8 +249,8 @@ impl YukonPanelView {
             rate_limited_until: None,
             fetch_gen: 1,
             browse_gen: 1,
-            active_fetch: None,
-            busy_label: None,
+            active_fetch: AbortSlot::default(),
+            browse_slot: AbortSlot::default(),
             notice: None,
             error: offline_state.error,
             partial_warning: None,
@@ -293,6 +293,7 @@ impl YukonPanelView {
     fn on_break_ui_mode_changed(&mut self, mode: BreakUiMode, cx: &mut Context<Self>) {
         if mode != BreakUiMode::Normal {
             self.cancel_active_fetch();
+            self.cancel_browse();
         }
         cx.notify();
     }
@@ -417,7 +418,10 @@ impl YukonPanelView {
                     if should_evict
                         && let Some(ent) = cx.global_mut::<YukonUiGlobal>().windows.remove(&win_key)
                     {
-                        ent.update(cx, |v, _| v.cancel_active_fetch());
+                        ent.update(cx, |v, _| {
+                            v.cancel_active_fetch();
+                            v.cancel_browse();
+                        });
                     }
                 }
             });
@@ -427,10 +431,12 @@ impl YukonPanelView {
 
     fn cancel_active_fetch(&mut self) {
         self.fetch_gen = self.fetch_gen.saturating_add(1);
-        if let Some(mut handle) = self.active_fetch.take() {
-            handle.cancel();
-        }
-        self.busy_label = None;
+        self.active_fetch.abort_now();
+    }
+
+    fn cancel_browse(&mut self) {
+        self.browse_gen = self.browse_gen.saturating_add(1);
+        self.browse_slot.abort_now();
     }
 
     fn reclassify(&mut self) {
@@ -450,6 +456,7 @@ impl YukonPanelView {
         if !now_visible {
             // Unconditionally cancel background fetches on leave; preserve selected track & tab!
             self.cancel_active_fetch();
+            self.cancel_browse();
             self.confirm_clear_armed = false;
         } else {
             self.reload_offline_readonly();
@@ -471,21 +478,15 @@ impl YukonPanelView {
         if !drifted {
             return false;
         }
-        let posture_or_gen_changed = sess.policy_epoch != self.last_policy_epoch
-            || sess.service_generation != self.last_service_generation
-            || sess.security_profile != self.last_profile
-            || sess.offline_session_enforced != self.last_offline
-            || sess.locked != self.last_locked;
         self.last_policy_epoch = sess.policy_epoch;
         self.last_service_generation = sess.service_generation;
         self.last_profile = sess.security_profile;
         self.last_offline = sess.offline_session_enforced;
         self.last_locked = sess.locked;
         self.last_tor_available = sess.tor_available;
-        let had_active = self.active_fetch.is_some();
-        if posture_or_gen_changed || tor_dropped {
-            self.cancel_active_fetch();
-        }
+        let had_active = self.active_fetch.is_armed();
+        self.cancel_active_fetch();
+        self.cancel_browse();
         if had_active && tor_dropped {
             self.notice = Some(
                 concat!(
@@ -503,9 +504,7 @@ impl YukonPanelView {
                 .into(),
             );
         }
-        if drifted || tightened {
-            self.confirm_clear_armed = false;
-        }
+        self.confirm_clear_armed = false;
         if sess.locked {
             self.owner_confirmed_ops.clear();
             self.last_inspection = None;
@@ -563,7 +562,24 @@ impl YukonPanelView {
             && sess.security_profile == SecurityProfile::PrivateCloud
     }
 
-    fn start_fetch(&mut self, kind: YukonFetchKind, label: &'static str, cx: &mut Context<Self>) {
+    fn fetch_guard(&self, cx: &App) -> Option<GuardToken> {
+        let session = self.session.read(cx);
+        if !self.is_visible
+            || self.break_ui_mode(cx) != BreakUiMode::Normal
+            || !self.is_online_allowed(session)
+            || (self.via_tor && !session.tor_available)
+        {
+            return None;
+        }
+        GuardToken::from_session(
+            session,
+            self.fetch_gen,
+            Some(WorkTabId::Yukon.slug()),
+            self.via_tor,
+        )
+    }
+
+    fn start_fetch(&mut self, kind: YukonFetchKind, cx: &mut Context<Self>) {
         if let Some(until) = self.rate_limited_until {
             let rem = (until - Utc::now()).num_seconds();
             if rem > 0 {
@@ -576,74 +592,51 @@ impl YukonPanelView {
             }
             self.rate_limited_until = None;
         }
-        let sess = self.session.read(cx).clone();
-        let captured_via_tor = self.via_tor;
-        let tor_proxy = if captured_via_tor {
-            self.live_tor_proxy(&sess)
-        } else {
-            None
-        };
         self.cancel_active_fetch();
-        let captured_gen = self.fetch_gen;
-        let captured_epoch = sess.policy_epoch;
-        let captured_sgen = sess.service_generation;
-        let res = self
-            .service
-            .yukon_start_fetch(captured_gen, kind, captured_via_tor, tor_proxy);
-        match res {
-            Ok((handle, rx)) => {
-                self.active_fetch = Some(handle);
-                self.busy_label = Some(label.into());
-                self.error = None;
-                self.notice = None;
-                cx.spawn(async move |weak, cx| {
-                    let Ok(ev) = rx.recv().await else { return };
-                    let _ = weak.update(cx, |this, cx| {
-                        this.handle_fetch_event(
-                            captured_gen,
-                            captured_epoch,
-                            captured_sgen,
-                            captured_via_tor,
-                            ev,
-                            cx,
-                        );
-                    });
-                })
-                .detach();
-            }
-            Err(err) => {
-                self.error = Some(err.message);
-                self.reclassify();
-            }
+        let generation = self.fetch_gen;
+        let via_tor = self.via_tor;
+        let tor_available = self.session.read(cx).tor_available;
+        let service = self.service.clone();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.active_fetch, None),
+            Self::fetch_guard,
+            async move {
+                let proxy = via_tor
+                    .then(|| service.discover_managed_tor_endpoint(tor_available))
+                    .flatten();
+                // Dropping the handle on cancellation also aborts the underlying HTTP request.
+                let (mut handle, rx) = service
+                    .yukon_start_fetch(generation, kind, via_tor, proxy)
+                    .map_err(|e| e.message)?;
+                let event = rx
+                    .recv()
+                    .await
+                    .map_err(|_| "Yukon read interrupted.".to_owned())?;
+                handle.mark_finished();
+                Ok::<_, String>(event)
+            },
+            |this, result, cx| match result {
+                Ok(event) => this.handle_fetch_event(event, cx),
+                Err(message) => {
+                    this.error = Some(message);
+                    this.reclassify();
+                    cx.notify();
+                }
+            },
+        );
+        if started {
+            self.error = None;
+            self.notice = None;
         }
         cx.notify();
     }
 
-    fn handle_fetch_event(
-        &mut self,
-        captured_gen: u64,
-        captured_epoch: u64,
-        captured_sgen: u64,
-        captured_via_tor: bool,
-        ev: YukonFetchEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let live = self.session.read(cx).clone();
-        if self.fetch_gen != captured_gen
-            || live.policy_epoch != captured_epoch
-            || live.service_generation != captured_sgen
-            || !self.is_online_allowed(&live)
-            || (captured_via_tor && (!self.via_tor || !live.tor_available))
-        {
-            return;
-        }
-        if let Some(mut handle) = self.active_fetch.take() {
-            handle.mark_finished();
-        }
-        self.busy_label = None;
-
+    fn handle_fetch_event(&mut self, ev: YukonFetchEvent, cx: &mut Context<Self>) {
         match ev {
-            YukonFetchEvent::Completed { generation, reply } if generation == captured_gen => {
+            YukonFetchEvent::Completed { generation, reply } if generation == self.fetch_gen => {
                 match *reply {
                     YukonReply::Catalog { tracks, fetched_at } => {
                         let count = tracks.len();
@@ -731,7 +724,7 @@ impl YukonPanelView {
                 generation,
                 message,
                 ..
-            } if generation == captured_gen => {
+            } if generation == self.fetch_gen => {
                 self.error = Some(message);
             }
             _ => return,
@@ -790,10 +783,74 @@ impl YukonPanelView {
     }
 
     fn select_track(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.cancel_browse();
         self.selected_track_id = Some(id);
         self.selected_receipt_id = None;
         self.reclassify();
         cx.notify();
+    }
+
+    fn browse_guard(&self, cx: &App) -> Option<GuardToken> {
+        if !self.is_visible
+            || self.active_sub_tab != YukonSubTab::Runs
+            || self.break_ui_mode(cx) != BreakUiMode::Normal
+            || self
+                .workspace
+                .upgrade()?
+                .read(cx)
+                .is_any_break_ui_active(cx)
+        {
+            return None;
+        }
+        GuardToken::from_session(
+            self.session.read(cx),
+            self.browse_gen,
+            Some("yukon-checkout"),
+            false,
+        )
+    }
+
+    fn browse_checkout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browse_guard(cx).is_none() || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
+        self.cancel_browse();
+        let track = self.selected_track_id;
+        let win = window.window_handle();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a local Yukon checkout directory".into()),
+        });
+        spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.browse_slot, None),
+            move |this, cx| {
+                (this.selected_track_id == track)
+                    .then(|| this.browse_guard(cx))
+                    .flatten()
+            },
+            rx,
+            move |this, picked, cx| {
+                let Some(inputs) = &this.inputs else { return };
+                match picked {
+                    Ok(Ok(Some(mut paths))) => {
+                        let Some(path) = paths.pop() else { return };
+                        let _ = cx.update_window(win, |_, window, cx| {
+                            inputs.checkout_dir.update(cx, |st, cx| {
+                                st.set_value(path.to_string_lossy().into_owned(), window, cx);
+                            });
+                        });
+                    }
+                    Ok(Ok(None)) => return,
+                    _ => this.error = Some("Could not open the folder picker. Try again.".into()),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn run_checkout_inspection(&mut self, cx: &mut Context<Self>) {
@@ -1651,8 +1708,8 @@ impl YukonPanelView {
         let submissions = ds.submissions.as_slice();
         let leaderboard = ds.leaderboard.as_ref();
         let load_state = &ds.load_state;
-        let online = self.is_online_allowed(sess);
-        let rate_limited = self.is_rate_limited();
+        let busy = self.active_fetch.is_armed();
+        let refresh_disabled = busy || self.is_rate_limited() || self.fetch_guard(cx).is_none();
         let search_q = self
             .inputs
             .as_ref()
@@ -1727,42 +1784,29 @@ impl YukonPanelView {
                     .gap_2()
                     .child(btn(
                         "yukon-refresh-catalog",
-                        pick(self.busy_label.is_some(), "Loading…", "Refresh Challenges"),
+                        pick(busy, "Loading…", "Refresh Challenges"),
                         Btn::Primary,
-                        !online
-                            || rate_limited
-                            || self.busy_label.is_some()
-                            || self.break_ui_mode(cx) != BreakUiMode::Normal,
-                        cx.listener(|this, _, _, cx| {
-                            this.start_fetch(
-                                YukonFetchKind::Catalog,
-                                "Loading public Yukon catalog…",
-                                cx,
-                            );
-                        }),
+                        refresh_disabled,
+                        cx.listener(|this, _, _, cx| this.start_fetch(YukonFetchKind::Catalog, cx)),
                     ))
                     .when_some(selected.cloned(), |bar, tr| {
                         bar.child(btn(
                             "yukon-refresh-history",
                             "Refresh Track History",
                             Btn::Ghost,
-                            !online
-                                || rate_limited
-                                || self.busy_label.is_some()
-                                || self.break_ui_mode(cx) != BreakUiMode::Normal,
+                            refresh_disabled,
                             cx.listener(move |this, _, _, cx| {
                                 this.start_fetch(
                                     YukonFetchKind::History {
                                         track_id: tr.id,
                                         eval_key: tr.eval_key.clone(),
                                     },
-                                    "Loading track submissions & computing frontier…",
                                     cx,
                                 );
                             }),
                         ))
                     })
-                    .when(self.active_fetch.is_some(), |bar| {
+                    .when(busy, |bar| {
                         bar.child(act_btn(
                             "yukon-cancel-fetch",
                             "Cancel",
@@ -1788,6 +1832,9 @@ impl YukonPanelView {
                     )),
             );
 
+        if self.via_tor && !sess.tor_available {
+            body = body.child(quiet_value("Start Tor to refresh Yukon.", cx));
+        }
         if let Some(inp) = self.inputs.as_ref().map(|i| &i.track_search) {
             body = body.child(Input::new(inp));
         }
@@ -1980,14 +2027,7 @@ impl YukonPanelView {
                     .gap_2()
                     .child(quiet_value("Checkout root directory (O_NOFOLLOW enforced; symlinks, .env, .git refused)", cx))
                     .child({
-                        let dir_inp = inputs.checkout_dir.clone();
-                        let global_break = self
-                            .workspace
-                            .update(cx, |w, cx| w.is_any_break_ui_active(cx))
-                            .unwrap_or(false);
-                        let browse_disabled = self.session.read(cx).locked
-                            || self.break_ui_mode(cx) != BreakUiMode::Normal
-                            || global_break;
+                        let browse_disabled = self.browse_guard(cx).is_none();
                         h_flex()
                             .w_full()
                             .min_w_0()
@@ -2004,76 +2044,7 @@ impl YukonPanelView {
                                 "Browse…",
                                 Btn::Ghost,
                                 browse_disabled,
-                                cx.listener(move |this, _, window, cx| {
-                                    let any_break = this
-                                        .workspace
-                                        .update(cx, |w, cx| w.is_any_break_ui_active(cx))
-                                        .unwrap_or(false);
-                                    if this.session.read(cx).locked
-                                        || this.break_ui_mode(cx) != BreakUiMode::Normal
-                                        || any_break
-                                    {
-                                        return;
-                                    }
-                                    let Some(svc_gen) = this
-                                        .service
-                                        .snapshot()
-                                        .ok()
-                                        .filter(|s| !s.locked)
-                                        .map(|s| s.service_generation)
-                                    else {
-                                        return;
-                                    };
-                                    this.browse_gen = this.browse_gen.saturating_add(1);
-                                    let browse_gen = this.browse_gen;
-                                    let track_id = this.selected_track_id;
-                                    let inp_c = dir_inp.clone();
-                                    let win_handle = window.window_handle();
-                                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                                        files: false,
-                                        directories: true,
-                                        multiple: false,
-                                        prompt: Some(
-                                            "Choose a local Yukon checkout directory".into(),
-                                        ),
-                                    });
-                                    cx.spawn(async move |weak, cx| {
-                                        let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
-                                        let Some(path) = picked.and_then(|mut v| v.pop()) else {
-                                            return;
-                                        };
-                                        let display = path.to_string_lossy().into_owned();
-                                        let _ = cx.update_window(win_handle, |_, window, cx| {
-                                            let allowed = weak
-                                                .update(cx, |v, cx| {
-                                                    let ws_break = v
-                                                        .workspace
-                                                        .update(cx, |w, cx| {
-                                                            w.is_any_break_ui_active(cx)
-                                                        })
-                                                        .unwrap_or(true);
-                                                    v.is_visible
-                                                        && v.service.snapshot().is_ok_and(|s| {
-                                                            !s.locked
-                                                                && s.service_generation == svc_gen
-                                                        })
-                                                        && v.selected_track_id == track_id
-                                                        && v.browse_gen == browse_gen
-                                                        && v.break_ui_mode(cx)
-                                                            == BreakUiMode::Normal
-                                                        && !ws_break
-                                                })
-                                                .unwrap_or(false);
-                                            if allowed {
-                                                inp_c.update(cx, |st, cx| {
-                                                    st.set_value(display, window, cx);
-                                                });
-                                            }
-                                        });
-                                        let _ = weak.update(cx, |_, cx| cx.notify());
-                                    })
-                                    .detach();
-                                }),
+                                cx.listener(|this, _, window, cx| this.browse_checkout(window, cx)),
                             ))
                     })
                     .child(Input::new(&inputs.editable_paths))
@@ -2691,6 +2662,7 @@ impl Render for YukonPanelView {
                 self.active_sub_tab,
                 move |tab, _, cx| {
                     let _ = weak.update(cx, |this, cx| {
+                        this.cancel_browse();
                         this.active_sub_tab = tab;
                         this.confirm_clear_armed = false;
                         cx.notify();

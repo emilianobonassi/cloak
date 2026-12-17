@@ -6,13 +6,19 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
     AgentDetailsSpec, Btn, ElementTier, LucideIcon, NoticeTone, PrivacyBadgeTone, act_btn,
-    check_row, choice_strip, col, notice_banner, privacy_pill, quiet_value, virtual_list_frame,
-    wrap_bar,
+    check_row, choice_strip, clamped_sheet, col, notice_banner, privacy_pill, quiet_value,
+    selectable_text, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Sizable as _, VirtualListScrollHandle,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    popover::Popover,
+    v_flex, v_virtual_list,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -566,20 +572,98 @@ pub(crate) fn blocked_download_reason(profile: SecurityProfile, offline_enforced
     }
 }
 
-pub(crate) fn vrow_line(
+fn row_scale(window: &Window) -> f32 {
+    (f32::from(window.rem_size()) / 16.0).max(1.0)
+}
+
+const ROW_HEIGHT: f32 = 76.0;
+
+pub(super) struct RowActions {
+    pub primary: Option<Button>,
+    pub more: Option<Div>,
+}
+
+impl From<Button> for RowActions {
+    fn from(button: Button) -> Self {
+        Self {
+            primary: Some(button),
+            more: None,
+        }
+    }
+}
+
+impl From<Div> for RowActions {
+    fn from(group: Div) -> Self {
+        Self {
+            primary: None,
+            more: Some(group),
+        }
+    }
+}
+
+pub(super) fn vrow_line(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     sub: impl Into<SharedString>,
-    right: impl IntoElement,
-    cx: &App,
+    right: impl Into<RowActions>,
+    _cx: &App,
 ) -> Stateful<Div> {
-    v_flex()
+    let (id, title, sub) = (id.into(), title.into(), sub.into());
+    let RowActions { mut primary, more } = right.into();
+    // The list can be much narrower than the window. Use this row's allocated width.
+    let row = canvas(
+        move |bounds, window, cx| {
+            let scale = row_scale(window);
+            let mut actions = h_flex().min_w_0().gap(px(8.)).items_center();
+            if bounds.size.width >= px(400.0 * scale)
+                && let Some(button) = primary.take()
+            {
+                actions = actions.child(button.max_w(px(96.)).min_w_0().overflow_hidden());
+            }
+            let trigger = Button::new("more")
+                .ghost()
+                .small()
+                .w(px(32.))
+                .label("…")
+                .accessibility_label("More")
+                .tooltip("More");
+            let menu = Popover::new("row-actions")
+                .anchor(Anchor::TopRight)
+                .trigger(trigger)
+                .w(px(340.).min(window.viewport_size().width - px(24.)))
+                .child(
+                    clamped_sheet("row-actions-content", window)
+                        .gap_2()
+                        .when_some(primary, |el, button| el.child(button))
+                        .when_some(more, |el, group| el.child(group))
+                        .child(selectable_text(
+                            "row-details",
+                            format!("{title}\n{sub}"),
+                            cx,
+                        )),
+                );
+            let mut row = vlist_row(
+                "line",
+                (ROW_HEIGHT * scale).ceil(),
+                cx.theme().border,
+                title,
+                Some(sub),
+                actions.child(menu),
+                cx,
+            )
+            .into_any_element();
+            row.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            row
+        },
+        |_, mut row, window, cx| row.paint(window, cx),
+    );
+    div()
         .id(id)
         .w_full()
         .min_w_0()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(adaptive_row(title, Some(sub.into()), right, cx))
+        .h(rems(ROW_HEIGHT / 16.))
+        .min_h(px(ROW_HEIGHT))
+        .child(row.size_full())
 }
 
 pub(crate) fn render_inline_mode_switch_bar(
@@ -698,6 +782,15 @@ pub(crate) fn render_wrapped_url_row(
         ))
 }
 
+#[derive(IntoElement)]
+struct VirtualRows<F: FnOnce(&mut Window, &mut App) -> Stateful<Div> + 'static>(F);
+
+impl<F: FnOnce(&mut Window, &mut App) -> Stateful<Div> + 'static> RenderOnce for VirtualRows<F> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        (self.0)(window, cx)
+    }
+}
+
 pub(crate) fn render_virtual_rows<R, F>(
     id: impl Into<ElementId>,
     count: usize,
@@ -706,37 +799,55 @@ pub(crate) fn render_virtual_rows<R, F>(
     scroll_handle: &VirtualListScrollHandle,
     cx: &mut Context<WorkspaceWindow>,
     render_row: F,
-) -> Stateful<Div>
+) -> AnyElement
 where
     R: IntoElement + Styled,
     F: 'static + Fn(&mut WorkspaceWindow, usize, &mut Window, &mut Context<WorkspaceWindow>) -> R,
 {
-    let elem_id: ElementId = id.into();
-    let frame_id = format!("{elem_id}-frame");
-    let clamped_h = ((count as f32) * row_height_px + 4.0)
-        .min(viewport_height_px)
-        .max(row_height_px);
-    let sizes = Rc::new(vec![size(px(0.), px(row_height_px)); count]);
-    let list_el = v_virtual_list(
-        cx.entity(),
-        elem_id,
-        sizes,
-        move |this, range: Range<usize>, w, cx| {
+    let view = cx.entity();
+    let scroll = scroll_handle.clone();
+    let id = id.into();
+    // These callers supply their own multi-line cards instead of vrow_line.
+    let base = match id.to_string().as_str() {
+        "models-virtual-list" | "pref-break-virtual" => row_height_px,
+        "local-inbox-virtual" if row_height_px == 172.0 => row_height_px,
+        _ => ROW_HEIGHT,
+    };
+    VirtualRows(move |window: &mut Window, cx: &mut App| {
+        let height = (base * row_scale(window)).ceil();
+        let last = window.use_keyed_state(format!("{id}-height"), cx, |_, _| Cell::new(height));
+        let previous = last.read(cx).replace(height);
+        if previous != height {
+            // Scaling leaves row order unchanged. Keep the first visible item and its pixel inset.
+            let offset = scroll.offset();
+            let top = (-f32::from(offset.y)).max(0.);
+            let first = (top / previous).floor();
+            let inset = (top % previous).min(height - 1.);
+            scroll.set_offset(point(offset.x, px(-(first * height + inset))));
+        }
+        let clamped_h = (count as f32 * height + 4.)
+            .min(viewport_height_px)
+            .max(height);
+        let sizes = Rc::new(vec![size(px(0.), px(height)); count]);
+        let frame_id = format!("{id}-frame");
+        let list = v_virtual_list(view, id, sizes, move |this, range: Range<usize>, w, cx| {
             range
                 .map(|ix| {
                     render_row(this, ix, w, cx)
                         .w_full()
-                        .h(px(row_height_px))
                         .min_w_0()
+                        .h(px(height))
                         .overflow_hidden()
                 })
                 .collect::<Vec<_>>()
-        },
-    )
-    .track_scroll(scroll_handle)
-    .h(px(clamped_h))
-    .w_full();
-    virtual_list_frame(frame_id, clamped_h, list_el, cx)
+        })
+        .track_scroll(&scroll)
+        .h(px(clamped_h))
+        .w_full()
+        .min_w_0();
+        virtual_list_frame(frame_id, clamped_h, list, cx).min_w_0()
+    })
+    .into_any_element()
 }
 
 pub(crate) fn render_virtual_or_empty<T, R, F>(
@@ -773,7 +884,6 @@ where
         cx,
         move |this, ix, win, cx| render_item(this, &shared[ix], ix, win, cx),
     )
-    .into_any_element()
 }
 
 pub(crate) fn local_boundary_pill(label: &str, tone: PrivacyBadgeTone, cx: &App) -> Div {
