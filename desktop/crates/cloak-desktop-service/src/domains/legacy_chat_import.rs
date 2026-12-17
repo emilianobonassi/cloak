@@ -18,13 +18,17 @@ pub use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::Nonce;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chrono::{DateTime, TimeZone, Utc};
-use cloak_core::storage::{SecretStore, default_data_dir};
+use cloak_core::storage::{
+    SecretStore, create_new_owner_only_file, default_data_dir, make_owner_only_dir,
+    open_regular_file_no_follow, read_bounded_regular_file_if_present, reject_symlink_path,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -129,15 +133,16 @@ impl LegacyChatSource {
     ) -> Self {
         let base_dir = dir_override.unwrap_or_else(default_data_dir);
         let inferred_kind = kind_override.unwrap_or_else(|| {
-            if base_dir.join("chat-history.sqlite3").is_file()
-                || base_dir
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("sqlite3"))
+            let direct = reject_symlink_path(&base_dir).is_ok();
+            if base_dir
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("sqlite3"))
+                || (direct && fs::symlink_metadata(base_dir.join("chat-history.sqlite3")).is_ok())
             {
                 LegacyStoreKind::WindowsLinuxSqlite
-            } else if resolve_macos_conversations_dir(&base_dir).is_some()
-                || cfg!(target_os = "macos")
+            } else if cfg!(target_os = "macos")
+                || (direct && resolve_macos_conversations_dir(&base_dir).is_some())
             {
                 LegacyStoreKind::MacOsConversations
             } else {
@@ -322,6 +327,31 @@ struct PreparedImportBatch {
     unreadable_entries: Vec<UnreadableLegacyEntry>,
 }
 
+impl PreparedImportBatch {
+    fn empty(store_kind: LegacyStoreKind, profile: &str, source_path: &Path) -> Self {
+        Self {
+            store_kind,
+            original_profile: profile.to_owned(),
+            source_path: source_path.to_path_buf(),
+            bytes_preserved: 0,
+            chat_saving_preference: None,
+            snapshots: Vec::new(),
+            unreadable_entries: Vec::new(),
+        }
+    }
+
+    fn skip_file(&mut self, path: &Path, reason: impl std::fmt::Display) {
+        self.unreadable_entries.push(unreadable(
+            self.store_kind,
+            path.to_path_buf(),
+            file_stem_lossy(path),
+            0,
+            format!("Cloak skipped this item ({reason})."),
+            "Select the original files without symbolic links. Check permissions and available disk space before retrying.",
+        ));
+    }
+}
+
 fn unreadable(
     store_kind: LegacyStoreKind,
     source_path: PathBuf,
@@ -348,14 +378,8 @@ pub fn import_legacy_chat_into_gate_store(
 ) -> Result<LegacyChatImportReport, LegacyImportError> {
     let batch = read_legacy_batch_readonly(source)?;
     let workspace_root = store.workspace_root().to_path_buf();
-    let (mut report, _inserted_ids, inserted_snapshots, _applied_saving) =
-        commit_batch_to_gate_store(batch, store)?;
-    report.transcripts_visible_after_relaunch = verify_relaunch_visibility(
-        &workspace_root,
-        &report.imported_thread_ids,
-        &inserted_snapshots,
-    );
-    Ok(report)
+    let committed = commit_batch_to_gate_store(batch, store)?;
+    verified_import_report(&workspace_root, committed)
 }
 
 impl DesktopService {
@@ -374,12 +398,19 @@ impl DesktopService {
     ) -> Result<LegacyChatImportReport, LegacyImportError> {
         let batch = read_legacy_batch_readonly(source)?;
 
-        let (workspace_root, mut report, inserted_snapshots) = {
+        let (workspace_root, committed) = {
             let mut g = self.inner.lock().expect("service lock");
             let ws_root = g.workspace_agent.workspace_root.clone();
-            let snapshot_ids: Vec<String> = batch.snapshots.iter().map(|s| s.id.clone()).collect();
-            let (report, inserted_ids, inserted_snapshots, _applied_saving) =
-                commit_batch_to_gate_store(batch, &mut g.workspace_agent.gate_store)?;
+            let store = &mut g.workspace_agent.gate_store;
+            // Each chat commits independently. Compare under the same lock so earlier
+            // inserts become visible even when a later chat or the preference fails.
+            let candidate_ids: Vec<_> = batch
+                .snapshots
+                .iter()
+                .filter(|s| store.session_records(&s.id).is_none_or(|r| r.is_empty()))
+                .map(|s| s.id.clone())
+                .collect();
+            let committed = commit_batch_to_gate_store(batch, store);
 
             let mut existing_thread_ids: BTreeSet<String> = g
                 .workspace_agent
@@ -389,9 +420,8 @@ impl DesktopService {
                 .collect();
             let mut max_msg_id = g.workspace_agent.next_msg_id;
             let mut added_any_live = false;
-            for sid in snapshot_ids {
-                if !inserted_ids.contains(&sid)
-                    || g.workspace_agent.deleted_thread_ids.contains(&sid)
+            for sid in candidate_ids {
+                if g.workspace_agent.deleted_thread_ids.contains(&sid)
                     || !existing_thread_ids.insert(sid.clone())
                 {
                     continue;
@@ -418,15 +448,10 @@ impl DesktopService {
                     g.workspace_agent.search_revision.wrapping_add(1);
                 broadcast_workspace_update(&mut g, None);
             }
-            (ws_root, report, inserted_snapshots)
+            (ws_root, committed?)
         };
 
-        report.transcripts_visible_after_relaunch = verify_relaunch_visibility(
-            &workspace_root,
-            &report.imported_thread_ids,
-            &inserted_snapshots,
-        );
-        Ok(report)
+        verified_import_report(&workspace_root, committed)
     }
 }
 
@@ -496,13 +521,6 @@ fn commit_batch_to_gate_store(
     batch: PreparedImportBatch,
     store: &mut HostGateStore,
 ) -> Result<CommitBatchResult, LegacyImportError> {
-    let applied_saving = match batch.chat_saving_preference {
-        Some(saving) => store
-            .import_legacy_chat_saving_once(saving)
-            .map_err(|e| LegacyImportError::GateStore(e.to_string()))?,
-        None => false,
-    };
-
     let mut records_imported = 0usize;
     let mut conversations_imported = 0usize;
     let mut conversations_already_present = 0usize;
@@ -617,6 +635,13 @@ fn commit_batch_to_gate_store(
         }
     }
 
+    let applied_saving = match batch.chat_saving_preference {
+        Some(saving) if batch.unreadable_entries.is_empty() => store
+            .import_legacy_chat_saving_once(saving)
+            .map_err(|e| LegacyImportError::GateStore(e.to_string()))?,
+        _ => false,
+    };
+
     Ok((
         LegacyChatImportReport {
             store_kind: batch.store_kind,
@@ -642,6 +667,26 @@ fn commit_batch_to_gate_store(
         inserted_snapshots,
         applied_saving,
     ))
+}
+
+fn verified_import_report(
+    workspace_root: &Path,
+    committed: CommitBatchResult,
+) -> Result<LegacyChatImportReport, LegacyImportError> {
+    let (mut report, _, inserted_snapshots, _) = committed;
+    let expected = report.imported_thread_ids.len();
+    let visible = verify_relaunch_visibility(
+        workspace_root,
+        &report.imported_thread_ids,
+        &inserted_snapshots,
+    );
+    if visible < expected {
+        return Err(LegacyImportError::GateStore(format!(
+            "Only {visible} of {expected} chats could be verified after reopening. Keep the original history and retry."
+        )));
+    }
+    report.transcripts_visible_after_relaunch = visible;
+    Ok(report)
 }
 
 /// Reopens `HostGateStore` read-only and verifies that each imported session reconstructs
@@ -709,6 +754,15 @@ fn verify_session_reconstructable(
 fn read_legacy_batch_readonly(
     source: &LegacyChatSource,
 ) -> Result<PreparedImportBatch, LegacyImportError> {
+    if let Err(e) = reject_symlink_path(source.source_dir()) {
+        let mut batch = PreparedImportBatch::empty(
+            source.store_kind(),
+            source.original_profile(),
+            source.source_dir(),
+        );
+        batch.skip_file(source.source_dir(), e);
+        return Ok(batch);
+    }
     match source {
         LegacyChatSource::MacOs {
             source_dir,
@@ -729,15 +783,10 @@ fn resolve_macos_conversations_dir(source_dir: &Path) -> Option<PathBuf> {
     if has_conversation_files(source_dir) {
         return Some(source_dir.to_path_buf());
     }
-    let lower = source_dir.join("conversations");
-    if lower.is_dir() {
-        return Some(lower);
-    }
-    let upper = source_dir.join("Conversations");
-    if upper.is_dir() {
-        return Some(upper);
-    }
-    None
+    ["conversations", "Conversations"]
+        .into_iter()
+        .map(|name| source_dir.join(name))
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() || m.is_symlink()))
 }
 
 fn has_conversation_files(dir: &Path) -> bool {
@@ -1201,52 +1250,48 @@ fn read_macos_conversations_readonly(
 ) -> Result<PreparedImportBatch, LegacyImportError> {
     let kind = LegacyStoreKind::MacOsConversations;
     let Some(conv_dir) = resolve_macos_conversations_dir(source_dir) else {
-        return Ok(PreparedImportBatch {
-            store_kind: kind,
-            original_profile: original_profile.to_owned(),
-            source_path: source_dir.to_path_buf(),
-            bytes_preserved: 0,
-            chat_saving_preference: None,
-            snapshots: Vec::new(),
-            unreadable_entries: Vec::new(),
-        });
+        return Ok(PreparedImportBatch::empty(
+            kind,
+            original_profile,
+            source_dir,
+        ));
     };
-
-    let mut files: Vec<PathBuf> = fs::read_dir(&conv_dir)
-        .map_err(|e| LegacyImportError::Source(format!("read {}: {e}", conv_dir.display())))?
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".conversation"))
-        })
-        .collect();
-    files.sort();
-
-    let mut bytes_preserved = 0u64;
-    let mut unreadable_entries = Vec::new();
-    let mut snapshots = Vec::new();
-
-    if files.is_empty() {
-        return Ok(PreparedImportBatch {
-            store_kind: kind,
-            original_profile: original_profile.to_owned(),
-            source_path: conv_dir,
-            bytes_preserved: 0,
-            chat_saving_preference: None,
-            snapshots,
-            unreadable_entries,
-        });
+    let mut batch = PreparedImportBatch::empty(kind, original_profile, &conv_dir);
+    if let Err(e) = reject_symlink_path(&conv_dir) {
+        batch.skip_file(&conv_dir, e);
+        return Ok(batch);
     }
+
+    let mut files = Vec::new();
+    let read_error = |e| LegacyImportError::Source(format!("read {}: {e}", conv_dir.display()));
+    for entry in fs::read_dir(&conv_dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .ends_with(b".conversation")
+        {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => files.push((path, meta.len())),
+            Ok(_) => batch.skip_file(&path, "expected a regular conversation file"),
+            Err(e) => batch.skip_file(&path, e),
+        }
+    }
+    if files.is_empty() {
+        return Ok(batch);
+    }
+    files.sort();
 
     let key = match resolve_macos_key_readonly(key_source) {
         ResolvedMacOsKey::Key(k) => k,
         ResolvedMacOsKey::MissingOrLocked(reason, guidance) => {
-            for path in files {
-                let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                bytes_preserved = bytes_preserved.saturating_add(len);
+            for (path, len) in files {
+                batch.bytes_preserved = batch.bytes_preserved.saturating_add(len);
                 let stem = file_stem_lossy(&path);
-                unreadable_entries.push(unreadable(
+                batch.unreadable_entries.push(unreadable(
                     kind,
                     path,
                     stem,
@@ -1255,45 +1300,31 @@ fn read_macos_conversations_readonly(
                     guidance.clone(),
                 ));
             }
-            return Ok(PreparedImportBatch {
-                store_kind: kind,
-                original_profile: original_profile.to_owned(),
-                source_path: conv_dir,
-                bytes_preserved,
-                chat_saving_preference: None,
-                snapshots,
-                unreadable_entries,
-            });
+            return Ok(batch);
         }
     };
 
     let cipher = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| LegacyImportError::Source(format!("invalid ChaCha20-Poly1305 key: {e}")))?;
 
-    for path in files {
+    for (path, len) in files {
         let stem = file_stem_lossy(&path);
-        let raw = match fs::read(&path) {
-            Ok(b) => b,
+        let raw = match read_bounded_regular_file_if_present(&path, len, "conversation") {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                batch.skip_file(&path, "the conversation file is no longer available");
+                continue;
+            }
             Err(e) => {
-                unreadable_entries.push(unreadable(
-                    kind,
-                    path,
-                    stem,
-                    0,
-                    format!("Could not read .conversation file: {e}"),
-                    concat!(
-                        "Check file permissions on the legacy conversations folder and retry; ",
-                        "source files were left untouched."
-                    ),
-                ));
+                batch.skip_file(&path, e);
                 continue;
             }
         };
         let byte_len = raw.len() as u64;
-        bytes_preserved = bytes_preserved.saturating_add(byte_len);
+        batch.bytes_preserved = batch.bytes_preserved.saturating_add(byte_len);
 
         let Ok(file_uuid) = Uuid::parse_str(&stem) else {
-            unreadable_entries.push(unreadable(
+            batch.unreadable_entries.push(unreadable(
                 kind,
                 path,
                 stem,
@@ -1309,7 +1340,7 @@ fn read_macos_conversations_readonly(
 
         let aad_str = file_uuid.hyphenated().to_string().to_ascii_uppercase();
         if raw.len() < 28 {
-            unreadable_entries.push(unreadable(
+            batch.unreadable_entries.push(unreadable(
                 kind,
                 path,
                 aad_str,
@@ -1333,7 +1364,7 @@ fn read_macos_conversations_readonly(
         ) {
             Ok(p) => p,
             Err(_) => {
-                unreadable_entries.push(unreadable(
+                batch.unreadable_entries.push(unreadable(
                     kind,
                     path,
                     aad_str,
@@ -1351,7 +1382,7 @@ fn read_macos_conversations_readonly(
         let conv: SwiftConversation = match serde_json::from_slice(&plaintext) {
             Ok(c) => c,
             Err(e) => {
-                unreadable_entries.push(unreadable(
+                batch.unreadable_entries.push(unreadable(
                     kind,
                     path,
                     aad_str,
@@ -1364,7 +1395,7 @@ fn read_macos_conversations_readonly(
         };
 
         if conv.id != file_uuid {
-            unreadable_entries.push(unreadable(
+            batch.unreadable_entries.push(unreadable(
                 kind,
                 path,
                 aad_str,
@@ -1376,19 +1407,11 @@ fn read_macos_conversations_readonly(
         }
 
         if let Some(snap) = convert_swift_conversation(original_profile, conv) {
-            snapshots.push(snap);
+            batch.snapshots.push(snap);
         }
     }
 
-    Ok(PreparedImportBatch {
-        store_kind: kind,
-        original_profile: original_profile.to_owned(),
-        source_path: conv_dir,
-        bytes_preserved,
-        chat_saving_preference: None,
-        snapshots,
-        unreadable_entries,
-    })
+    Ok(batch)
 }
 
 fn file_stem_lossy(path: &Path) -> String {
@@ -1690,8 +1713,10 @@ fn unprotect_legacy_sqlite_blob_readonly(
                 if blob.len() < 36 {
                     return Err("invalid secret envelope header".into());
                 }
-                let mut key_bytes = fs::read(&legacy_key_path)
-                    .map_err(|e| format!("read .cloak-secret-key: {e}"))?;
+                let mut key_bytes =
+                    read_bounded_regular_file_if_present(&legacy_key_path, 32, "legacy key")
+                        .map_err(|e| format!("read .cloak-secret-key: {e}"))?
+                        .ok_or("legacy key file no longer present")?;
                 if key_bytes.len() != 32 {
                     for b in &mut key_bytes {
                         // SAFETY: valid mutable byte reference within owned Vec buffer.
@@ -1727,6 +1752,14 @@ fn unprotect_legacy_sqlite_blob_readonly(
         .map_err(|e| e.to_string())
 }
 
+fn copy_sqlite_file(source: &Path, destination: &Path) -> io::Result<Option<u64>> {
+    let Some((mut input, _)) = open_regular_file_no_follow(source, "legacy SQLite file")? else {
+        return Ok(None);
+    };
+    let mut output = create_new_owner_only_file(destination)?;
+    io::copy(&mut input, &mut output).map(Some)
+}
+
 fn read_winlinux_sqlite_readonly(
     source_dir: &Path,
     original_profile: &str,
@@ -1747,23 +1780,28 @@ fn read_winlinux_sqlite_readonly(
         )
     };
 
-    if !db_path.is_file() {
-        return Ok(PreparedImportBatch {
-            store_kind: kind,
-            original_profile: original_profile.to_owned(),
-            source_path: db_path,
-            bytes_preserved: 0,
-            chat_saving_preference: None,
-            snapshots: Vec::new(),
-            unreadable_entries: Vec::new(),
-        });
-    }
-
-    let mut bytes_preserved = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-    for sidecar in ["-wal", "-shm"] {
-        let side = PathBuf::from(format!("{}{sidecar}", db_path.display()));
-        if let Ok(m) = fs::metadata(&side) {
-            bytes_preserved = bytes_preserved.saturating_add(m.len());
+    // Even a read-only SQLite connection may create or update shared memory.
+    // Keep SQLite and its WAL together in a private directory until the connection drops.
+    let mut batch = PreparedImportBatch::empty(kind, original_profile, &db_path);
+    let scratch = tempfile::tempdir()
+        .map_err(|e| LegacyImportError::Source(format!("create temporary import folder: {e}")))?;
+    make_owner_only_dir(scratch.path())
+        .map_err(|e| LegacyImportError::Source(format!("make import folder private: {e}")))?;
+    let copy_path = scratch.path().join("chat-history.sqlite3");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        let path = Path::new(&name);
+        let destination = scratch.path().join(format!("chat-history.sqlite3{suffix}"));
+        match copy_sqlite_file(path, &destination) {
+            Ok(Some(len)) => batch.bytes_preserved = batch.bytes_preserved.saturating_add(len),
+            Ok(None) if suffix.is_empty() => return Ok(batch),
+            Ok(None) => {}
+            Err(e) => {
+                // A missing WAL is normal. An unreadable one may hold newer commits.
+                batch.skip_file(path, e);
+                return Ok(batch);
+            }
         }
     }
 
@@ -1774,34 +1812,24 @@ fn read_winlinux_sqlite_readonly(
     };
 
     let db = match Connection::open_with_flags(
-        &db_path,
+        &copy_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(c) => c,
         Err(e) => {
-            return Ok(PreparedImportBatch {
-                store_kind: kind,
-                original_profile: original_profile.to_owned(),
-                source_path: db_path.clone(),
-                bytes_preserved,
-                chat_saving_preference: None,
-                snapshots: Vec::new(),
-                unreadable_entries: vec![unreadable(
-                    kind,
-                    db_path,
-                    "chat-history.sqlite3".into(),
-                    bytes_preserved,
-                    format!("Could not open legacy SQLite database read-only: {e}"),
-                    concat!(
-                        "Close any running Cloak 0.11.5 instance and verify file permissions; ",
-                        "the database was left untouched."
-                    ),
-                )],
-            });
+            batch.unreadable_entries.push(unreadable(
+                kind,
+                db_path,
+                "chat-history.sqlite3".into(),
+                batch.bytes_preserved,
+                format!("Could not open legacy SQLite database read-only: {e}"),
+                "Close Cloak 0.11.5 and verify file permissions. The original database was left untouched.",
+            ));
+            return Ok(batch);
         }
     };
 
-    let chat_saving_pref: Option<bool> = db
+    batch.chat_saving_preference = db
         .query_row("SELECT EXISTS (SELECT 1 FROM chat_saving)", [], |r| {
             r.get::<_, bool>(0)
         })
@@ -1817,22 +1845,15 @@ fn read_winlinux_sqlite_readonly(
     let chats = match chats_res {
         Ok(c) => c,
         Err(e) => {
-            return Ok(PreparedImportBatch {
-                store_kind: kind,
-                original_profile: original_profile.to_owned(),
-                source_path: db_path.clone(),
-                bytes_preserved,
-                chat_saving_preference: chat_saving_pref,
-                snapshots: Vec::new(),
-                unreadable_entries: vec![unreadable(
-                    kind,
-                    db_path,
-                    "chats".into(),
-                    bytes_preserved,
-                    format!("Legacy SQLite schema unreadable: {e}"),
-                    "Verify this is a Cloak 0.11.5 chat-history.sqlite3 file; left untouched.",
-                )],
-            });
+            batch.unreadable_entries.push(unreadable(
+                kind,
+                db_path,
+                "chats".into(),
+                batch.bytes_preserved,
+                format!("Legacy SQLite schema unreadable: {e}"),
+                "Verify this is a Cloak 0.11.5 chat-history.sqlite3 file. The original was left untouched.",
+            ));
+            return Ok(batch);
         }
     };
 
@@ -1862,27 +1883,17 @@ fn read_winlinux_sqlite_readonly(
             }
         }
         Err(e) => {
-            return Ok(PreparedImportBatch {
-                store_kind: kind,
-                original_profile: original_profile.to_owned(),
-                source_path: db_path.clone(),
-                bytes_preserved,
-                chat_saving_preference: chat_saving_pref,
-                snapshots: Vec::new(),
-                unreadable_entries: vec![unreadable(
-                    kind,
-                    db_path,
-                    "chat_messages".into(),
-                    bytes_preserved,
-                    format!("Could not read chat_messages table: {e}"),
-                    "Keep the SQLite file intact and verify backup integrity before retrying.",
-                )],
-            });
+            batch.unreadable_entries.push(unreadable(
+                kind,
+                db_path,
+                "chat_messages".into(),
+                batch.bytes_preserved,
+                format!("Could not read chat_messages table: {e}"),
+                "Keep the SQLite file intact and verify backup integrity before retrying.",
+            ));
+            return Ok(batch);
         }
     }
-
-    let mut snapshots = Vec::new();
-    let mut unreadable_entries = Vec::new();
 
     for (chat_id, created_raw, sealed_link) in chats {
         let raw_messages = msgs_by_chat.remove(&chat_id).unwrap_or_default();
@@ -1917,7 +1928,7 @@ fn read_winlinux_sqlite_readonly(
                         title: link.title,
                     }),
                     None => {
-                        unreadable_entries.push(unreadable(
+                        batch.unreadable_entries.push(unreadable(
                             kind,
                             db_path.clone(),
                             chat_id,
@@ -1963,7 +1974,7 @@ fn read_winlinux_sqlite_readonly(
             }
         }
         if let Some(reason) = msg_failed {
-            unreadable_entries.push(unreadable(
+            batch.unreadable_entries.push(unreadable(
                 kind,
                 db_path.clone(),
                 chat_id,
@@ -1985,19 +1996,11 @@ fn read_winlinux_sqlite_readonly(
             continued_from,
             decoded_msgs,
         ) {
-            snapshots.push(snap);
+            batch.snapshots.push(snap);
         }
     }
 
-    Ok(PreparedImportBatch {
-        store_kind: kind,
-        original_profile: original_profile.to_owned(),
-        source_path: db_path,
-        bytes_preserved,
-        chat_saving_preference: chat_saving_pref,
-        snapshots,
-        unreadable_entries,
-    })
+    Ok(batch)
 }
 
 fn convert_winlinux_chat(
