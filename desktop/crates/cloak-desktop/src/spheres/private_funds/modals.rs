@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::ServiceError;
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     LiveClearSignDispatchOutcome, ZeroizingText,
 };
@@ -13,6 +12,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
     PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
 };
+use cloak_desktop_service::{PresenceEvidence, ServiceError};
 #[cfg(any(test, feature = "fixture-pilot"))]
 use cloak_ui_kit::act_btn;
 use cloak_ui_kit::{
@@ -39,6 +39,34 @@ use super::state::{
     parse_nonzero_evm_addr, scrub_owned_clipboard_if_matching, wipe_opt_secret, wipe_secret_string,
     with_window_state,
 };
+
+// A late completion may release its own busy state, never a newer request's.
+fn finish_request(current: &mut Option<u64>, seq: u64) -> bool {
+    current.take_if(|id| *id == seq).is_some()
+}
+
+async fn receive_presence(
+    rx: smol::channel::Receiver<Result<PresenceEvidence, ServiceError>>,
+) -> Result<PresenceEvidence, String> {
+    match rx.recv().await {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(_) => Err("Owner authentication did not complete.".into()),
+    }
+}
+
+fn clear_wallet_reviews(s: &mut PrivateFundsUiState) {
+    s.allowance_scan_gen = None;
+    s.allowance_scan_status = None;
+    s.allowances.clear();
+    s.allowance_chain_ids.clear();
+    s.clear_sign_plan = None;
+    s.clear_sign_acks.clear();
+    s.clear_sign_mutated_banner = None;
+    s.clear_sign_dry_run_confirmed = false;
+    s.clear_sign_dispatch_gen = None;
+    s.staged_effect = None;
+    s.clear_sign_live_receipt = None;
+}
 
 struct ClearSignGuard {
     posture: PrivateFundsPostureDecision,
@@ -215,7 +243,9 @@ impl WorkspaceWindow {
             wipe_secret_string(&mut s.seed_import_draft);
             wipe_secret_string(&mut s.vault_passphrase_draft);
             s.clear_sign_dispatch_gen = None;
-            s.seed_busy_gen = None;
+            if s.seed_busy_gen.take().is_some() {
+                s.seed_status_note = None;
+            }
             s.bump_generation();
             s.pending_input_sync = Some(s.active_rail);
             s.active_modal = ActivePrivateModal::None;
@@ -697,7 +727,7 @@ impl WorkspaceWindow {
                 .as_ref()
                 .filter(|(rev, _)| *rev == p.revision)
                 .map(|(_, e)| e.clone());
-            s.set_status("Requesting fresh OS Owner Presence to sign and broadcast over Tor…");
+            s.set_status("Requested identity verification to sign and broadcast over Tor.");
             Some((s.ui_generation, seq, p, hw, eff))
         });
         cx.notify();
@@ -710,32 +740,17 @@ impl WorkspaceWindow {
         let prompt = format!("Confirm it is you to authorize {}", plan.headline);
         let rx = svc.request_owner_presence_async(prompt, sgen);
         cx.spawn(async move |weak, cx| {
-            let auth_res = rx.recv().await;
-            let presence = match auth_res {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => {
+            let presence = match receive_presence(rx).await {
+                Ok(p) => p,
+                Err(message) => {
                     let _ = weak.update(cx, |this, cx| {
                         let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
-                            if s.ui_generation == ui_gen && s.clear_sign_dispatch_gen == Some(seq) {
-                                s.clear_sign_dispatch_gen = None;
-                                if !restricted {
-                                    s.set_error(err.to_string());
-                                }
-                            }
-                        });
-                    });
-                    return;
-                }
-                Err(_) => {
-                    let _ = weak.update(cx, |this, cx| {
-                        let restricted = this.pf_posture_stale(sgen, epoch);
-                        this.pf_update(cx, |s| {
-                            if s.ui_generation == ui_gen && s.clear_sign_dispatch_gen == Some(seq) {
-                                s.clear_sign_dispatch_gen = None;
-                                if !restricted {
-                                    s.set_error("Owner authentication did not complete.");
-                                }
+                            if finish_request(&mut s.clear_sign_dispatch_gen, seq)
+                                && s.ui_generation == ui_gen
+                                && !restricted
+                            {
+                                s.set_error(message);
                             }
                         });
                     });
@@ -746,6 +761,9 @@ impl WorkspaceWindow {
             let proceed = weak
                 .update(cx, |this, cx| {
                     let Ok(now) = this.service.snapshot() else {
+                        this.pf_update(cx, |s| {
+                            finish_request(&mut s.clear_sign_dispatch_gen, seq);
+                        });
                         return false;
                     };
                     if now.locked
@@ -756,12 +774,9 @@ impl WorkspaceWindow {
                     {
                         this.service
                             .teardown_custody_sidecars("Posture changed during Owner Presence");
-                        with_window_state(cx, &win_id, |s| {
-                            if s.clear_sign_dispatch_gen == Some(seq) {
-                                s.clear_sign_dispatch_gen = None;
-                            }
+                        this.pf_update(cx, |s| {
+                            finish_request(&mut s.clear_sign_dispatch_gen, seq);
                         });
-                        cx.notify();
                         return false;
                     }
                     let ok = with_window_state(cx, &win_id, |s| {
@@ -793,9 +808,7 @@ impl WorkspaceWindow {
                                 .as_ref()
                                 .is_some_and(|p| p.revision == plan.revision);
                         if !matches {
-                            if s.clear_sign_dispatch_gen == Some(seq) {
-                                s.clear_sign_dispatch_gen = None;
-                            }
+                            finish_request(&mut s.clear_sign_dispatch_gen, seq);
                             return false;
                         }
                         if let Some(StagedConfirmEffect::AllowanceRevoke {
@@ -806,7 +819,9 @@ impl WorkspaceWindow {
                         {
                             item.state = AllowanceBadgeState::RevokePending;
                         }
-                        s.set_status("Dispatching signed request to verified custody sidecar…");
+                        s.set_status(
+                            "Identity verified. Check Activity for the transaction status.",
+                        );
                         true
                     });
                     cx.notify();
@@ -829,20 +844,13 @@ impl WorkspaceWindow {
 
             let _ = weak.update(cx, |this, cx| {
                 let restricted = this.pf_posture_stale(sgen, epoch);
-                if restricted {
-                    with_window_state(cx, &win_id, |s| {
-                        if s.clear_sign_dispatch_gen == Some(seq) {
-                            s.clear_sign_dispatch_gen = None;
-                        }
-                    });
-                    cx.notify();
-                    return;
-                }
                 this.pf_update(cx, |s| {
-                    if s.ui_generation != ui_gen || s.clear_sign_dispatch_gen != Some(seq) {
+                    if !finish_request(&mut s.clear_sign_dispatch_gen, seq)
+                        || s.ui_generation != ui_gen
+                        || restricted
+                    {
                         return;
                     }
-                    s.clear_sign_dispatch_gen = None;
                     match outcome {
                         Ok(rec) => {
                             let is_awaiting_hw = rec.stage == "awaiting_hardware_signature";
@@ -892,7 +900,9 @@ impl WorkspaceWindow {
                         }
                     }
                 });
-                this.refresh_all_stores(cx);
+                if !restricted {
+                    this.refresh_all_stores(cx);
+                }
             });
         })
         .detach();
@@ -900,6 +910,9 @@ impl WorkspaceWindow {
 
     /// Scans USB HID hardware signers off the UI thread via `cloak-wallet`'s `hardwareDevices` RPC.
     pub(super) fn scan_hardware_devices_live(&self, cx: &mut Context<Self>) {
+        if self.is_any_break_ui_active(cx) {
+            return;
+        }
         let Ok(live) = self.service.snapshot() else {
             return;
         };
@@ -932,27 +945,15 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.scan_hardware_devices(0) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let Ok(now) = this.service.snapshot() else {
-                    return;
-                };
-                if now.locked
-                    || now.offline_session_enforced
-                    || now.security_profile == SecurityProfile::LocalOnly
-                    || now.service_generation != sgen
-                    || now.policy_epoch != epoch
-                {
-                    with_window_state(cx, &win_id, |s| {
-                        if s.hw_scan_gen == Some(seq) {
-                            s.hw_scan_gen = None;
-                        }
-                    });
-                    return;
-                }
+                let restricted = this.pf_posture_stale(sgen, epoch);
                 this.pf_update(cx, |s| {
-                    if s.ui_generation != ui_gen || s.hw_scan_gen != Some(seq) {
+                    if !finish_request(&mut s.hw_scan_gen, seq) {
                         return;
                     }
-                    s.hw_scan_gen = None;
+                    if restricted || s.ui_generation != ui_gen {
+                        s.hw_scan_status = None;
+                        return;
+                    }
                     s.hw_scanned_once = true;
                     match res {
                         Ok(report) => {
@@ -1095,7 +1096,7 @@ impl WorkspaceWindow {
             "pf-hw-scan-usb",
             pick(scanning, "Scanning USB…", "Scan USB Devices"),
             Btn::Primary,
-            scanning,
+            scanning || self.is_any_break_ui_active(cx),
             cx.listener(|this, _, _, cx| this.scan_hardware_devices_live(cx)),
         )
         .into_any_element();
@@ -1169,6 +1170,9 @@ impl WorkspaceWindow {
     }
 
     fn scan_allowances_over_tor(&self, cx: &mut Context<Self>) {
+        if self.is_any_break_ui_active(cx) {
+            return;
+        }
         let Ok(live) = self.service.snapshot() else {
             return;
         };
@@ -1204,39 +1208,31 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.scan_token_allowances(owner_req.as_deref()) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let Ok(now) = this.service.snapshot() else {
-                    return;
-                };
-                if now.locked
-                    || now.offline_session_enforced
-                    || now.security_profile == SecurityProfile::LocalOnly
-                    || !now.tor_available
-                    || now.service_generation != sgen
-                    || now.policy_epoch != epoch
-                {
-                    with_window_state(cx, &win_id, |s| {
-                        if s.allowance_scan_gen == Some(seq) {
-                            s.allowance_scan_gen = None;
-                        }
-                    });
-                    return;
-                }
+                let live = this.service.snapshot().is_ok_and(|now| {
+                    !now.locked
+                        && !now.offline_session_enforced
+                        && now.security_profile != SecurityProfile::LocalOnly
+                        && now.tor_available
+                        && now.service_generation == sgen
+                        && now.policy_epoch == epoch
+                });
                 this.pf_update(cx, |s| {
-                    if s.ui_generation != ui_gen || s.allowance_scan_gen != Some(seq) {
+                    if !finish_request(&mut s.allowance_scan_gen, seq) {
                         return;
                     }
-                    s.allowance_scan_gen = None;
-                    if s.wallet_public_address != owner {
+                    if !live || s.ui_generation != ui_gen || s.wallet_public_address != owner {
+                        s.allowance_scan_status = None;
                         return;
                     }
                     match res {
                         Ok(entries) => {
-                            let pending_pairs: std::collections::BTreeSet<(String, String)> = s
+                            let pending_pairs: std::collections::BTreeSet<_> = s
                                 .allowances
                                 .iter()
                                 .filter(|a| a.state == AllowanceBadgeState::RevokePending)
                                 .map(|a| {
                                     (
+                                        s.allowance_chain_ids.get(&a.id).copied(),
                                         a.token_address.to_ascii_lowercase(),
                                         a.spender_address.to_ascii_lowercase(),
                                     )
@@ -1249,6 +1245,7 @@ impl WorkspaceWindow {
                                 .map(|e| {
                                     s.allowance_chain_ids.insert(e.id.clone(), e.chain_id);
                                     let pair = (
+                                        Some(e.chain_id),
                                         e.token_address.to_ascii_lowercase(),
                                         e.spender_address.to_ascii_lowercase(),
                                     );
@@ -1304,7 +1301,7 @@ impl WorkspaceWindow {
             "pf-allow-scan-tor",
             pick(scanning, "Scanning Tor…", "Scan Allowances (Tor)"),
             Btn::Primary,
-            offline_or_local || !tor_available || scanning,
+            offline_or_local || !tor_available || scanning || self.is_any_break_ui_active(cx),
             cx.listener(|this, _, _, cx| this.scan_allowances_over_tor(cx)),
         )
         .into_any_element();
@@ -1314,6 +1311,8 @@ impl WorkspaceWindow {
             "Click Scan Allowances (Tor) with a staged cloak-wallet sidecar to inspect live token approvals.",
             cx,
             |cx| {
+                let scroll = st.modal_allowance_scroll.0.borrow().base_handle.clone();
+                let top = -scroll.offset().y;
                 virtual_list_frame(
                     "private-modal-allowance-frame",
                     264.0,
@@ -1387,6 +1386,14 @@ impl WorkspaceWindow {
                     .size_full(),
                     cx,
                 )
+                .on_scroll(move |event, window, cx| {
+                    // Let the page scroll only when the list has reached that edge.
+                    let dy = event.delta.pixel_delta(window.line_height()).y;
+                    if (dy < px(0.) && top < scroll.max_offset().y) || (dy > px(0.) && top > px(0.))
+                    {
+                        cx.stop_propagation();
+                    }
+                })
             },
         );
 
@@ -1473,33 +1480,17 @@ impl WorkspaceWindow {
         let epoch = live.policy_epoch;
         let rx = svc.request_owner_presence_async(prompt, sgen);
         cx.spawn(async move |weak, cx| {
-            let auth_res = rx.recv().await;
-            let presence = match auth_res {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => {
+            let presence = match receive_presence(rx).await {
+                Ok(p) => p,
+                Err(message) => {
                     let _ = weak.update(cx, |this, cx| {
                         let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
-                            if s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq) {
-                                s.seed_busy_gen = None;
-                                if !restricted {
-                                    s.seed_status_note = Some(err.to_string());
-                                }
-                            }
-                        });
-                    });
-                    return;
-                }
-                Err(_) => {
-                    let _ = weak.update(cx, |this, cx| {
-                        let restricted = this.pf_posture_stale(sgen, epoch);
-                        this.pf_update(cx, |s| {
-                            if s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq) {
-                                s.seed_busy_gen = None;
-                                if !restricted {
-                                    s.seed_status_note =
-                                        Some("Owner authentication did not complete.".into());
-                                }
+                            if finish_request(&mut s.seed_busy_gen, seq) {
+                                s.seed_status_note = (!restricted
+                                    && s.ui_generation == ui_gen
+                                    && s.active_modal == ActivePrivateModal::SeedRecovery)
+                                    .then_some(message);
                             }
                         });
                     });
@@ -1508,29 +1499,32 @@ impl WorkspaceWindow {
             };
             let still_live = weak
                 .update(cx, |this, cx| {
-                    let Ok(now) = this.service.snapshot() else {
-                        return false;
-                    };
-                    let ok = !now.locked
-                        && !now.offline_session_enforced
-                        && now.security_profile != SecurityProfile::LocalOnly
-                        && (!require_tor || now.tor_available)
-                        && now.service_generation == sgen
-                        && now.policy_epoch == epoch
-                        && with_window_state(cx, &win_id, |s| {
-                            s.ui_generation == ui_gen
-                                && s.seed_busy_gen == Some(seq)
-                                && s.active_modal == ActivePrivateModal::SeedRecovery
-                        });
-                    if !ok {
-                        with_window_state(cx, &win_id, |s| {
-                            if s.seed_busy_gen == Some(seq) {
-                                s.seed_busy_gen = None;
-                            }
-                        });
+                    let live = this.service.snapshot().is_ok_and(|now| {
+                        !now.locked
+                            && !now.offline_session_enforced
+                            && now.security_profile != SecurityProfile::LocalOnly
+                            && (!require_tor || now.tor_available)
+                            && now.service_generation == sgen
+                            && now.policy_epoch == epoch
+                    });
+                    let proceed = with_window_state(cx, &win_id, |s| {
+                        if s.seed_busy_gen != Some(seq) {
+                            return false;
+                        }
+                        if !live
+                            || s.ui_generation != ui_gen
+                            || s.active_modal != ActivePrivateModal::SeedRecovery
+                        {
+                            s.seed_busy_gen = None;
+                            s.seed_status_note = None;
+                            return false;
+                        }
+                        true
+                    });
+                    if !proceed {
                         cx.notify();
                     }
-                    ok
+                    proceed
                 })
                 .unwrap_or(false);
             if !still_live {
@@ -1543,29 +1537,20 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let restricted = this.pf_posture_stale(sgen, epoch);
-                if restricted {
-                    with_window_state(cx, &win_id, |s| {
-                        if s.seed_busy_gen == Some(seq) {
-                            s.seed_busy_gen = None;
-                        }
-                    });
-                    cx.notify();
-                    return;
-                }
-                let mut should_refresh = false;
-                let mut res_opt = Some(res);
-                with_window_state(cx, &win_id, |s| {
-                    if s.ui_generation != ui_gen
-                        || s.seed_busy_gen != Some(seq)
+                let should_refresh = with_window_state(cx, &win_id, |s| {
+                    if !finish_request(&mut s.seed_busy_gen, seq) {
+                        return false;
+                    }
+                    if restricted
+                        || s.ui_generation != ui_gen
                         || s.active_modal != ActivePrivateModal::SeedRecovery
                     {
-                        return;
+                        s.seed_status_note = None;
+                        return false;
                     }
-                    s.seed_busy_gen = None;
-                    if let Some(r) = res_opt.take() {
-                        should_refresh = r.is_ok();
-                        apply(this, s, r);
-                    }
+                    let success = res.is_ok();
+                    apply(this, s, res);
+                    success
                 });
                 if should_refresh {
                     this.refresh_private_rails_runtime_status(cx);
@@ -1687,6 +1672,15 @@ impl WorkspaceWindow {
         let inp_row: AnyElement = match st.inputs.as_ref() {
             Some(inp) => col()
                 .gap_2()
+                .when(st.pending_modal_focus, |el| {
+                    // Inputs outlive this dialog. A reveal applies to this opening only.
+                    let fields = [inp.seed_import.clone(), inp.vault_passphrase.clone()];
+                    el.child(cloak_ui_kit::window_mount_hook(move |window, cx| {
+                        for field in fields {
+                            field.update(cx, |input, cx| input.set_masked(true, window, cx));
+                        }
+                    }))
+                })
                 .child(input_strip(
                     div().flex_1().min_w(px(240.)).max_w_full().child(
                         Input::new(&inp.seed_import)
@@ -1785,6 +1779,9 @@ impl WorkspaceWindow {
                                 },
                                 |_this, s, res| match res {
                                     Ok(opened) => {
+                                        clear_wallet_reviews(s);
+                                        wipe_opt_secret(&mut s.railgun_viewing_key_revealed);
+                                        s.wallet_chain_id = Some(opened.chain_id);
                                         s.wallet_public_address = opened.public_address.clone();
                                         s.wallet_private_address =
                                             (!opened.private_address.is_empty())
@@ -1828,6 +1825,8 @@ impl WorkspaceWindow {
                                         let ua = std::mem::take(&mut created.unified_address);
                                         s.zcash_seed_revealed = Some(m24);
                                         s.zcash_unified_address = (!ua.is_empty()).then_some(ua);
+                                        s.zcash_spendable_zatoshis = 0;
+                                        s.zcash_unknown_outcome_txs.clear();
                                         s.zcash_synced_height = created.birthday_height;
                                         s.zcash_tip_height = created.birthday_height;
                                         s.seed_status_note = Some(format!(
@@ -1868,9 +1867,8 @@ impl WorkspaceWindow {
                                             .then_some(restored.unified_address);
                                         s.zcash_synced_height = restored.birthday_height;
                                         s.zcash_tip_height = restored.birthday_height;
-                                        if !restored.pending_txids.is_empty() {
-                                            s.zcash_unknown_outcome_txs = restored.pending_txids;
-                                        }
+                                        s.zcash_spendable_zatoshis = 0;
+                                        s.zcash_unknown_outcome_txs = restored.pending_txids;
                                         s.seed_status_note = Some(format!(
                                             "Restored Zcash Orchard wallet ({}, birthday {}).",
                                             restored.network, restored.birthday_height
@@ -1958,6 +1956,9 @@ impl WorkspaceWindow {
                                 },
                                 |_this, s, res| match res {
                                     Ok(restored) => {
+                                        if restored.imported_count > 0 {
+                                            clear_wallet_reviews(s);
+                                        }
                                         s.seed_status_note = Some(format!(
                                             "Restored {} wallet(s) ({} duplicate skipped; {} total in store).",
                                             restored.imported_count,

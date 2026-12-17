@@ -2818,7 +2818,15 @@ impl DesktopService {
         let val = self
             .call_wallet_op("allowanceScan", fields, true, DEFAULT_RPC_TIMEOUT)
             .map_err(CustodyBridgeError::into_service_error)?;
-        let chain_id = val.get("chainId").and_then(Value::as_u64).unwrap_or(1);
+        let chain_id = val
+            .get("chainId")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                ServiceError::Worker(
+                    "Allowance scan response omitted a valid numeric chainId.".into(),
+                )
+            })?;
         if chain_id != 31_337 && val.get("routedViaTor").and_then(Value::as_bool) != Some(true) {
             return Err(ServiceError::Worker(
                 "Refused allowance scan response that was not routed over Private Funds Tor."

@@ -782,7 +782,7 @@ impl PrivateFundsUiState {
         self.zcash_synced_height = status.zcash_synced_height;
         self.zcash_tip_height = status.zcash_tip_height;
         self.zcash_unified_address = status.zcash_unified_address.clone();
-        if !status.zcash_pending_txids.is_empty() {
+        if status.zcash_unified_address.is_some() || !status.zcash_pending_txids.is_empty() {
             self.zcash_unknown_outcome_txs = status.zcash_pending_txids.clone();
         }
         self.wallet_public_address = status.wallet_opened_address.clone();
