@@ -57,6 +57,8 @@ pub enum AppContainerProfileId {
     ModelShareDownload,
     ModelShareSeed,
     AztecHelper,
+    CloakAgentWorker,
+    CloakPassageSelector,
 }
 
 impl AppContainerProfileId {
@@ -68,6 +70,8 @@ impl AppContainerProfileId {
             Self::ModelShareDownload => ("Regents.Cloak.ModelShareDownload.v1", "Cloak Model Share Download Worker"),
             Self::ModelShareSeed => ("Regents.Cloak.ModelShareSeed.v1", "Cloak Model Share Seed Worker"),
             Self::AztecHelper => ("Regents.Cloak.AztecHelper.v1", "Cloak Aztec Helper Worker"),
+            Self::CloakAgentWorker => ("Regents.Cloak.AgentWorker.v1", "Cloak Project Agent Worker"),
+            Self::CloakPassageSelector => ("Regents.Cloak.PassageSelector.v1", "Cloak Passage Selector Worker"),
         }
     }
     pub const fn name(self) -> &'static str { self.meta().0 }
@@ -433,6 +437,8 @@ mod tests {
             AppContainerProfileId::ModelShareDownload,
             AppContainerProfileId::ModelShareSeed,
             AppContainerProfileId::AztecHelper,
+            AppContainerProfileId::CloakAgentWorker,
+            AppContainerProfileId::CloakPassageSelector,
         ];
         let mut names = std::collections::BTreeSet::new();
         for p in profiles {

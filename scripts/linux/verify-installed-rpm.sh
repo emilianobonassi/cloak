@@ -165,7 +165,7 @@ print("[verify-rpm:session] Doctor verified:", ", ".join(f"{k}=PASS" for k in re
 kill -9 "${APP_PID}" 2>/dev/null || true; wait "${APP_PID}" 2>/dev/null || true; sleep 1
 LEFTOVER="$(python3 -c '
 import os, pathlib
-names = {"regents-cloak", "tor", "cloak-near", "cloak-sender", "cloak-wallet", "cloak-zcash-wallet", "cloak-share-worker", "cloak-handoff", "cloak-web", "cloak-workspace-agent", "llama-server", "firecracker"}
+names = {"regents-cloak", "tor", "cloak-near", "cloak-sender", "cloak-wallet", "cloak-zcash-wallet", "cloak-share-worker", "cloak-handoff", "cloak-web", "cloak-agent", "llama-server", "firecracker"}
 uid, me, found = os.getuid(), os.getpid(), []
 for p in pathlib.Path("/proc").iterdir():
     if not p.name.isdigit() or int(p.name) == me: continue

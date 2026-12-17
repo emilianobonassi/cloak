@@ -21,7 +21,24 @@ pub const REMOTE_MCP_CONTEXT_TOOLS: &[&str] = &[
     "cloak_pack_get",
     "cloak_pack_list_handoffs",
 ];
-pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &["cloak_tm_status", "cloak_tm_list_tasks", "cloak_tm_get_task", "cloak_tm_list_submissions", "cloak_tm_list_ops", "cloak_tm_get_op", "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_search_playbooks", "cloak_tm_notify_match"];
+pub const REMOTE_MCP_TASKMARKET_READ_TOOLS: &[&str] = &[
+    "cloak_tm_status",
+    "cloak_tm_list_tasks",
+    "cloak_tm_get_task",
+    "cloak_tm_list_submissions",
+    "cloak_tm_list_ops",
+    "cloak_tm_get_op",
+    "cloak_tm_action_queue",
+    "cloak_tm_poll_events",
+    "cloak_tm_search_playbooks",
+    "cloak_tm_notify_match",
+    "cloak_tm_entry_check",
+    "cloak_tm_requester_stats",
+    "cloak_tm_agent_profile",
+    "cloak_tm_list_bids",
+    "cloak_tm_list_pitches",
+    "cloak_tm_my_work",
+];
 pub const REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS: &[&str] = &["cloak_tm_abstract_task", "cloak_tm_draft_task_request", "cloak_tm_register_holdout_suite", "cloak_tm_stage_and_check", "cloak_tm_inspect_submission", "cloak_tm_deabstract_submission", "cloak_tm_propose_action", "cloak_tm_reconcile_op", "cloak_tm_record_dead_end"];
 pub const REMOTE_MCP_SCIENCE_READ_TOOLS: &[&str] = &[
     "cloak_bio_search_research",
@@ -97,10 +114,19 @@ pub struct RemoteMcpValidated { pub lease_id: Uuid, pub label: String, pub allow
 
 pub(crate) fn remote_mcp_store_path(data_dir: &Path) -> PathBuf { data_dir.join("remote_mcp_leases.json") }
 fn legacy_remote_mcp_store_path(data_dir: &Path) -> PathBuf { data_dir.join("hermes_remote_mcp_leases.json") }
-fn load_remote_mcp_leases(data_dir: &Path) -> Vec<StoredRemoteMcpLease> {
+fn try_load_remote_mcp_leases(data_dir: &Path) -> Result<Vec<StoredRemoteMcpLease>, AgentError> {
     let primary = remote_mcp_store_path(data_dir);
-    let path = if primary.exists() { primary } else { legacy_remote_mcp_store_path(data_dir) };
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let legacy = legacy_remote_mcp_store_path(data_dir);
+    let path = if primary.exists() {
+        primary
+    } else if legacy.exists() {
+        legacy
+    } else {
+        return Ok(Vec::new());
+    };
+    let bytes = fs::read(path)?;
+    let leases = serde_json::from_slice(&bytes)?;
+    Ok(leases)
 }
 fn save_remote_mcp_leases(data_dir: &Path, leases: &[StoredRemoteMcpLease]) -> Result<(), AgentError> {
     storage::make_owner_only_dir(data_dir)?;
@@ -122,8 +148,24 @@ fn summarize_lease(l: &StoredRemoteMcpLease, now: DateTime<Utc>) -> RemoteMcpLea
     }
 }
 pub fn remote_mcp_status(data_dir: &Path, profile: SecurityProfile, offline_enforced: bool) -> RemoteMcpStatus {
-    let now = Utc::now(); let blocked_reason = remote_mcp_profile_block_reason(profile, offline_enforced);
-    let active_leases = load_remote_mcp_leases(data_dir).into_iter().filter(|l| !l.revoked && l.expires_at > now).map(|l| summarize_lease(&l, now)).collect();
+    let now = Utc::now();
+    let mut blocked_reason = remote_mcp_profile_block_reason(profile, offline_enforced);
+    let active_leases = match try_load_remote_mcp_leases(data_dir) {
+        Ok(leases) => leases
+            .into_iter()
+            .filter(|l| !l.revoked && l.expires_at > now)
+            .map(|l| summarize_lease(&l, now))
+            .collect(),
+        Err(_) => {
+            if blocked_reason.is_none() {
+                blocked_reason = Some(
+                    "Remote MCP lease store is unreadable or corrupted. Fix or remove remote_mcp_leases.json before issuing new leases."
+                        .into(),
+                );
+            }
+            Vec::new()
+        }
+    };
     RemoteMcpStatus { allowed_by_profile: blocked_reason.is_none(), blocked_reason, active_leases }
 }
 pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcpLeaseOptions, profile: SecurityProfile, offline_enforced: bool) -> Result<RemoteMcpCreateOutcome, AgentError> {
@@ -174,7 +216,10 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
     };
     let store_path = remote_mcp_store_path(data_dir);
     storage::with_file_lock::<(), AgentError>(&store_path, || {
-        let mut leases: Vec<StoredRemoteMcpLease> = load_remote_mcp_leases(data_dir).into_iter().filter(|l| !l.revoked && l.expires_at > now).collect();
+        let mut leases: Vec<StoredRemoteMcpLease> = try_load_remote_mcp_leases(data_dir)?
+            .into_iter()
+            .filter(|l| !l.revoked && l.expires_at > now)
+            .collect();
         if leases.len() >= MAX_ACTIVE_REMOTE_MCP_LEASES {
             return Err(AgentError::Policy(format!("Active Remote MCP lease limit ({MAX_ACTIVE_REMOTE_MCP_LEASES}) reached. Revoke an unused lease first.")));
         }
@@ -191,16 +236,26 @@ pub fn create_remote_mcp_lease(data_dir: &Path, door_port: u16, opts: &RemoteMcp
 pub fn revoke_remote_mcp_lease(data_dir: &Path, lease_id: Option<&str>) -> Result<usize, AgentError> {
     let store_path = remote_mcp_store_path(data_dir);
     storage::with_file_lock::<usize, AgentError>(&store_path, || {
-        let mut leases = load_remote_mcp_leases(data_dir); let mut revoked = 0usize;
-        for l in &mut leases { if !l.revoked && (lease_id.is_none() || lease_id == Some(l.id.to_string().as_str())) { l.revoked = true; revoked += 1; } }
-        if revoked > 0 { save_remote_mcp_leases(data_dir, &leases)?; }
+        let mut leases = try_load_remote_mcp_leases(data_dir)?;
+        let mut revoked = 0usize;
+        for l in &mut leases {
+            if !l.revoked && (lease_id.is_none() || lease_id == Some(l.id.to_string().as_str())) {
+                l.revoked = true;
+                revoked += 1;
+            }
+        }
+        if revoked > 0 {
+            save_remote_mcp_leases(data_dir, &leases)?;
+        }
         Ok(revoked)
     })
 }
 pub fn validate_remote_mcp_token(data_dir: &Path, presented: &str, profile: SecurityProfile, offline_enforced: bool) -> Option<RemoteMcpValidated> {
     if !presented.starts_with(REMOTE_MCP_TOKEN_PREFIX) || remote_mcp_profile_block_reason(profile, offline_enforced).is_some() { return None; }
-    let now = Utc::now(); let digest = hash_api_key(presented);
-    for l in load_remote_mcp_leases(data_dir) {
+    let now = Utc::now();
+    let digest = hash_api_key(presented);
+    let leases = try_load_remote_mcp_leases(data_dir).ok()?;
+    for l in leases {
         if l.revoked || l.expires_at <= now { continue; }
         if hex::decode(&l.token_sha256_hex).is_ok_and(|stored| constant_time_eq(&stored, &digest)) {
             let safe_tools = l.allowed_tools.into_iter().filter(|t| is_remote_mcp_safe_tool(t)).collect();
@@ -212,31 +267,67 @@ pub fn validate_remote_mcp_token(data_dir: &Path, presented: &str, profile: Secu
 pub fn record_remote_mcp_call(data_dir: &Path, lease_id: Uuid, secrets_redacted: usize) {
     let store_path = remote_mcp_store_path(data_dir);
     let _ = storage::with_file_lock::<(), AgentError>(&store_path, || {
-        let mut leases = load_remote_mcp_leases(data_dir);
+        let mut leases = try_load_remote_mcp_leases(data_dir)?;
         if let Some(l) = leases.iter_mut().find(|x| x.id == lease_id && !x.revoked) {
-            l.call_count = l.call_count.saturating_add(1); l.secrets_redacted_count = l.secrets_redacted_count.saturating_add(secrets_redacted as u64);
+            l.call_count = l.call_count.saturating_add(1);
+            l.secrets_redacted_count = l.secrets_redacted_count.saturating_add(secrets_redacted as u64);
             save_remote_mcp_leases(data_dir, &leases)?;
         }
         Ok(())
     });
 }
-pub fn redact_remote_mcp_json_secrets(raw_json: &[u8]) -> (Vec<u8>, usize) {
-    fn walk(v: &mut serde_json::Value, total: &mut usize) { match v {
-        serde_json::Value::String(s) => { let (clean, n) = PrivacyShield::scrub_secrets(s); if n > 0 { *s = clean; *total += n; } }
-        serde_json::Value::Array(arr) => for item in arr { walk(item, total); },
-        serde_json::Value::Object(map) => for (_, val) in map.iter_mut() { walk(val, total); },
-        _ => {}
-    }}
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw_json) else { return (raw_json.to_vec(), 0); };
-    let mut total = 0usize; walk(&mut val, &mut total);
-    if total == 0 { (raw_json.to_vec(), 0) } else { (serde_json::to_vec(&val).unwrap_or_else(|_| raw_json.to_vec()), total) }
+/// Fail-closed Remote MCP secret redaction: scrubs both JSON object keys and string values,
+/// strips invisible smuggling characters, and verifies zero secrets remain before returning.
+pub fn redact_remote_mcp_json_secrets_strict(raw_json: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    if serde_json::from_slice::<serde_json::Value>(raw_json).is_err() {
+        return Err("Blocked Remote MCP response: payload is not valid JSON.".into());
+    }
+    let findings = PrivacyShield::scan_request_json_for_secrets(raw_json);
+    if findings.is_empty() {
+        return Ok((raw_json.to_vec(), 0));
+    }
+    match PrivacyShield::scrub_secrets_in_request_json(raw_json) {
+        Some((clean, count)) => Ok((clean, count)),
+        None => {
+            let kinds: Vec<String> = findings.into_iter().map(|f| f.kind).collect();
+            Err(format!(
+                "Blocked Remote MCP response: unredactable secret pattern(s) detected ({}).",
+                kinds.join(", ")
+            ))
+        }
+    }
 }
-fn is_loopback_http_url(raw: &str) -> bool {
+pub fn redact_remote_mcp_json_secrets(raw_json: &[u8]) -> (Vec<u8>, usize) {
+    match redact_remote_mcp_json_secrets_strict(raw_json) {
+        Ok(res) => res,
+        Err(reason) => {
+            let blocked = serde_json::to_vec(&json!({
+                "error": "remote_mcp_redaction_failed",
+                "message": reason,
+            }))
+            .unwrap_or_else(|_| br#"{"error":"remote_mcp_redaction_failed"}"#.to_vec());
+            (blocked, 1)
+        }
+    }
+}
+pub fn is_loopback_http_url(raw: &str) -> bool {
     reqwest::Url::parse(raw).ok().is_some_and(|u| matches!(u.scheme(), "http" | "https") && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")))
+}
+pub fn is_https_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some())
 }
 pub async fn forward_mcp_jsonrpc_http(url: &str, bearer_token: &str, line: &[u8], task_id: Option<&str>, grant_id: Option<&str>, allow_remote_url: bool) -> Result<Option<Vec<u8>>, String> {
     let trimmed = url.trim();
-    if !allow_remote_url && !is_loopback_http_url(trimmed) { return Err(format!("Refusing non-loopback MCP bridge URL '{trimmed}' without --allow-remote-url.")); }
+    if !is_loopback_http_url(trimmed) {
+        if !allow_remote_url {
+            return Err(format!("Refusing non-loopback MCP bridge URL '{trimmed}' without --allow-remote-url."));
+        }
+        if !is_https_url(trimmed) {
+            return Err(format!("Refusing non-HTTPS remote MCP bridge URL '{trimmed}'; non-loopback targets require https://."));
+        }
+    }
     let is_notif = serde_json::from_slice::<serde_json::Value>(line).ok().is_some_and(|v| v.get("id").is_none());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))

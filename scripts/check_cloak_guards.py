@@ -6,10 +6,10 @@ optional diff-mode checks (`--base origin/main` or `--diff-file <path>`).
 
 Checks enforced:
   1. Public Copy Jargon Linter:
-     Bans internal "fail-closed" / "fail closed" / "fails closed" / "failing closed"
-     jargon across public docs, provider catalog, and user-facing Swift/TSX copy
-     (while explicitly allowing internal source comments `//`/`///`, tests, and
-     `docs/internal/**`).
+     Bans internal "fail-closed" / "fail closed" / "fails closed" / "failed closed" /
+     "failing closed" jargon across public docs, provider catalog, and user-facing
+     Swift/TSX/GPUI (`desktop/`) copy (while explicitly allowing internal source
+     comments `//`/`///`, tests, and `docs/internal/**`).
   2. Anti-LOC-Gaming Detector (diff mode):
      - Added production lines > 140 chars across `.rs`, `.swift`, `.ts`, `.tsx`
        (exempting comments, URLs, raw strings, Tailwind/SVG string-literal-only
@@ -88,7 +88,7 @@ TOP_LEVEL_MONOLITH_DIRS: tuple[tuple[str, str], ...] = (
 )
 
 BANNED_PUBLIC_COPY_RE = re.compile(
-    r"\bfail[- ]?closed\b|\bfails\s+closed\b|\bfailing\s+closed\b",
+    r"\bfail(?:s|ed|ing)?[- ]?closed\b",
     re.IGNORECASE,
 )
 PUBLIC_COPY_FIX_HINT = (
@@ -865,6 +865,112 @@ def strip_rust_non_code(text: str) -> str:
     return "".join(out)
 
 
+def extract_rust_string_literals(text: str) -> list[tuple[int, str]]:
+    """Return `(line_no, literal_text)` for non-test Rust string literals, skipping comments."""
+    out: list[tuple[int, str]] = []
+    test_lines = rust_cfg_test_line_numbers(text)
+    n = len(text)
+    i = 0
+    line = 1
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        # Line comment // ...
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            line += 1
+            i = nl + 1
+            continue
+        # Nested block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "\n":
+                    line += 1
+                    j += 1
+                elif text[j] == "/" and j + 1 < n and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif text[j] == "*" and j + 1 < n and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            i = j
+            continue
+        # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_start = -1
+        if ch == "r":
+            raw_start = i + 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+            raw_start = i + 2
+        if raw_start != -1 and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = 0
+            j = raw_start
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start_line = line
+                j += 1
+                closing = '"' + ("#" * hashes)
+                end = text.find(closing, j)
+                if end == -1:
+                    val = text[j:]
+                    line += val.count("\n")
+                    if start_line not in test_lines:
+                        out.append((start_line, val))
+                    break
+                val = text[j:end]
+                line += val.count("\n")
+                if start_line not in test_lines:
+                    out.append((start_line, val))
+                i = end + len(closing)
+                continue
+        # Regular / byte / c string "...", b"...", c"..."
+        str_start = -1
+        if ch == '"':
+            str_start = i + 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == '"' and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            str_start = i + 2
+        if str_start != -1:
+            start_line = line
+            j = str_start
+            buf: list[str] = []
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    nxt = text[j + 1]
+                    if nxt == "\n":
+                        line += 1
+                    buf.append(nxt)
+                    j += 2
+                    continue
+                if c == "\n":
+                    line += 1
+                if c == '"':
+                    j += 1
+                    break
+                buf.append(c)
+                j += 1
+            if start_line not in test_lines:
+                out.append((start_line, "".join(buf)))
+            i = j
+            continue
+        i += 1
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Repository file discovery
 # ---------------------------------------------------------------------------
@@ -954,7 +1060,7 @@ def check_public_copy(root: Path = ROOT, files: list[str] | None = None) -> list
                         )
                     )
         elif (
-            rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/"))
+            rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/", "app/Sources/CloakDoor/"))
             and rel.endswith(".swift")
         ):
             text = full.read_text(encoding="utf-8", errors="replace")
@@ -973,7 +1079,32 @@ def check_public_copy(root: Path = ROOT, files: list[str] | None = None) -> list
                             fix=PUBLIC_COPY_FIX_HINT,
                         )
                     )
-        elif rel.startswith("windows/src/") and rel.endswith((".ts", ".tsx")):
+        elif (
+            rel.startswith(("desktop/", "desktop-gpui/"))
+            and rel.endswith(".rs")
+            and not _is_rust_test_file(rel)
+        ):
+            text = full.read_text(encoding="utf-8", errors="replace")
+            if not BANNED_PUBLIC_COPY_RE.search(text):
+                continue
+            for line_no, literal in extract_rust_string_literals(text):
+                match = BANNED_PUBLIC_COPY_RE.search(literal)
+                if match:
+                    violations.append(
+                        GuardViolation(
+                            check="public-copy",
+                            severity="P1",
+                            file=rel,
+                            line=line_no,
+                            issue=f"Banned public-facing jargon {match.group(0)!r} in Desktop GPUI string literal.",
+                            fix=PUBLIC_COPY_FIX_HINT,
+                        )
+                    )
+        elif (
+            rel.startswith(("windows/src/", "desktop/", "desktop-gpui/"))
+            and rel.endswith((".ts", ".tsx"))
+            and not _is_ts_test_or_dev_file(rel)
+        ):
             text = full.read_text(encoding="utf-8", errors="replace")
             if not BANNED_PUBLIC_COPY_RE.search(text):
                 continue
@@ -1639,7 +1770,7 @@ def check_diff_text(
                             )
                         )
             elif (
-                rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/"))
+                rel.startswith(("app/Sources/RegentsCloak/", "app/Sources/CloakChat/", "app/Sources/CloakDoor/"))
                 and rel.endswith(".swift")
             ):
                 for ln, txt in hunk.added:
@@ -1656,7 +1787,33 @@ def check_diff_text(
                                     fix=PUBLIC_COPY_FIX_HINT,
                                 )
                             )
-            elif rel.startswith("windows/src/") and rel.endswith((".ts", ".tsx")):
+            elif (
+                rel.startswith(("desktop/", "desktop-gpui/"))
+                and rel.endswith(".rs")
+                and not _is_rust_test_file(rel)
+            ):
+                cfg_test_lines = get_rust_cfg_test_lines(rel)
+                for ln, txt in hunk.added:
+                    if ln in cfg_test_lines:
+                        continue
+                    for _, lit in extract_rust_string_literals(txt):
+                        m = BANNED_PUBLIC_COPY_RE.search(lit)
+                        if m:
+                            violations.append(
+                                GuardViolation(
+                                    check="public-copy",
+                                    severity="P1",
+                                    file=rel,
+                                    line=ln,
+                                    issue=f"Added banned public-facing jargon {m.group(0)!r} in Desktop GPUI string literal.",
+                                    fix=PUBLIC_COPY_FIX_HINT,
+                                )
+                            )
+            elif (
+                rel.startswith(("windows/src/", "desktop/", "desktop-gpui/"))
+                and rel.endswith((".ts", ".tsx"))
+                and not _is_ts_test_or_dev_file(rel)
+            ):
                 for ln, txt in hunk.added:
                     for _, lit in extract_ts_user_strings(txt, is_tsx=rel.endswith(".tsx")):
                         m = BANNED_PUBLIC_COPY_RE.search(lit)

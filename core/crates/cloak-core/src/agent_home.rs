@@ -41,7 +41,7 @@ pub enum AgentHomeError {
     Invalid(String),
     #[error("Not found: {0}")]
     NotFound(String),
-    #[error("Storage failed closed: {0}")]
+    #[error("Storage blocked due to an error: {0}")]
     Storage(String),
 }
 

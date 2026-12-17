@@ -1,13 +1,14 @@
-name: Windows Nanocode source selection
+name: Windows Cloak Agent & source selection
 
 on:
   push:
     branches: [windows/hyperv-boot]
     paths:
       - '.github/workflows/windows-workspace-agent.yml'
-      - 'windows/workspace-agent/**'
+      - 'agent-protocol/**'
+      - 'agent-worker/**'
+      - 'core/crates/cloak-agent-client/**'
       - 'windows/src-tauri/src/workspace_agent.rs'
-      - 'core/crates/cloak-door/examples/windows_workspace_selection.rs'
       - 'reference/windows-models.json'
       - 'core/crates/cloak-door/src/llama_runtime.rs'
   workflow_dispatch:
@@ -17,46 +18,45 @@ permissions:
 
 jobs:
   select:
-    env:
-      QA_MODEL: qwen3-4b
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
-        with:
-          deno-version: v2.9.7
-      - name: Build the release helper and the application-side verification client
+      - name: Build and test unified confined cloak-agent worker (rust-toolchain 1.97.1)
         shell: pwsh
         run: |
-          cargo build --locked --manifest-path core/Cargo.toml -p cloak-door --example windows_workspace_selection
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          uv run --python 3.13 windows/workspace-agent/build.py core/target/debug/examples/workspace-agent
-      - name: Stage the bundled engine and download the pinned model once
-        shell: pwsh
-        run: |
-          $examples = "core/target/debug/examples"
-          uv run --python 3.13 windows/scripts/stage-llama.py "$examples/llama-runtime"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$examples/windows_workspace_selection.exe" "$examples/workspace-agent/cloak-workspace-agent.exe" "$env:RUNNER_TEMP/cloak-workspace-agent" $env:QA_MODEL download
-      - name: Verify real local source selection, revocation and helper failure
-        shell: pwsh
-        run: |
-          $examples = Resolve-Path "core/target/debug/examples"
-          $proof = "$env:RUNNER_TEMP/cloak-workspace-agent"
-          foreach ($name in "windows_workspace_selection.exe", "workspace-agent/cloak-workspace-agent.exe", "llama-runtime/llama-server.exe") {
-            $program = (Resolve-Path "$examples/$name").Path
-            New-NetFirewallRule -DisplayName "Cloak QA offline $name" -Program $program -Direction Outbound -Action Block -RemoteAddress Internet | Out-Null
+          Push-Location agent-worker
+          try {
+            cargo test --locked -p agent-protocol
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo test --locked -- --test-threads=1
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo build --locked --release --bin cloak-agent
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
           }
-          $helper = (Resolve-Path "$examples/workspace-agent/cloak-workspace-agent.exe").Path
-          [ordered]@{commit=$env:GITHUB_SHA; system=(Get-CimInstance Win32_OperatingSystem).Caption; helperSha256=(Get-FileHash $helper).Hash} | ConvertTo-Json | Set-Content "$proof/runtime.json"
-          & "$examples/windows_workspace_selection.exe" $helper $proof $env:QA_MODEL
+      - name: Verify AppContainer-confined project agent and passage selection
+        shell: pwsh
+        run: |
+          $helper = (Resolve-Path "agent-worker/target/release/cloak-agent.exe").Path
+          $env:CLOAK_AGENT_WORKER_BIN = $helper
+          cargo test --manifest-path core/Cargo.toml -p cloak-agent-client -- --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --manifest-path windows/src-tauri/Cargo.toml --lib workspace_agent -- --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $proof = "$env:RUNNER_TEMP/cloak-agent"
+          New-Item -ItemType Directory -Force -Path $proof | Out-Null
+          [ordered]@{
+            commit = $env:GITHUB_SHA
+            system = (Get-CimInstance Win32_OperatingSystem).Caption
+            helperSha256 = (Get-FileHash $helper).Hash
+          } | ConvertTo-Json | Set-Content "$proof/runtime.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: windows-workspace-agent-proof-${{ env.QA_MODEL }}
-          path: ${{ runner.temp }}/cloak-workspace-agent/*.json
+          name: windows-cloak-agent-proof
+          path: ${{ runner.temp }}/cloak-agent/*.json
           if-no-files-found: warn

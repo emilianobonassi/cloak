@@ -88,6 +88,10 @@
         { "url": "https://openlabs.bio/*" },
         { "url": "https://app.molecule.xyz" },
         { "url": "https://app.molecule.xyz/*" },
+        { "url": "https://app.visacli.sh" },
+        { "url": "https://app.visacli.sh/docs/client-integrations" },
+        { "url": "https://app.visacli.sh/agents" },
+        { "url": "https://app.visacli.sh/wallet" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

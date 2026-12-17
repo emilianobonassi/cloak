@@ -32,10 +32,28 @@ public struct RedactionMap: Sendable {
         guard !text.isEmpty else { return (text, 0) }
         var working = self; let normalized = PrivacyShield.stripInvisibleSmugglingChars(text), hadSmuggling = normalized != text
         working.reserveExistingAliases(in: normalized); var current = normalized, total = 0
+        let hasWindowsPath = Self.utf8Contains(current, ":\\Users\\")
+            || Self.utf8Contains(current, ":/Users/")
+            || Self.utf8Contains(current, ":\\users\\")
+            || Self.utf8Contains(current, ":/users/")
+        let hasShieldedAddr = Self.utf8Contains(current, "0zk1")
+            || Self.utf8Contains(current, "u1")
+            || Self.utf8Contains(current, "zs1")
+            || current.range(of: "0zk1", options: [.caseInsensitive, .literal]) != nil
+            || current.range(of: "u1", options: [.caseInsensitive, .literal]) != nil
+            || current.range(of: "zs1", options: [.caseInsensitive, .literal]) != nil
+        let hasHex = Self.utf8Contains(current, "0x") || Self.utf8Contains(current, "0X")
+        let hasNoteRef = hasHex
+            && (current.range(of: "commitment", options: [.caseInsensitive, .literal]) != nil
+                || current.range(of: "nullifier", options: [.caseInsensitive, .literal]) != nil
+                || current.range(of: "note", options: [.caseInsensitive, .literal]) != nil)
         let structured: [(Bool, NSRegularExpression, String, Bool, (String) -> Bool)] = [
             (Self.utf8Contains(current, "/Users/") || Self.utf8Contains(current, "/home/"), Self.homePathRegex, "PATH", false, { !Self.isAliasToken($0) }),
+            (hasWindowsPath, Self.windowsHomePathRegex, "PATH", false, { !Self.isAliasToken($0) }),
             (Self.utf8ContainsByte(current, 0x40), Self.emailRegex, "EMAIL", true, { !Self.isAliasToken($0) }),
-            (Self.utf8Contains(current, "0x") || Self.utf8Contains(current, "0X"), Self.ethAddressRegex, "ETH", true, { !Self.isAliasToken($0) }),
+            (hasShieldedAddr, Self.shieldedAddressRegex, "SHIELDED_ADDR", true, { !Self.isAliasToken($0) }),
+            (hasNoteRef, Self.noteRefRegex, "NOTE_REF", true, { !Self.isAliasToken($0) }),
+            (hasHex, Self.ethAddressRegex, "ETH", true, { !Self.isAliasToken($0) }),
             (current.range(of: ".eth", options: [.caseInsensitive, .literal]) != nil, Self.ensRegex, "ENS", true, { !Self.isAliasToken($0) }),
             (Self.utf8ContainsByte(current, 0x2E) && current.utf8.count >= 7, Self.ipv4Regex, "IP", true, { !Self.isAliasToken($0) && $0 != "127.0.0.1" && $0 != "0.0.0.0" && !$0.hasPrefix("127.") }),
         ]
@@ -149,7 +167,10 @@ public struct RedactionMap: Sendable {
             else { let k = orig.lowercased(); if cMap[k] == nil { cMap[k] = tok; cTerms.append(orig) } }
         }
         var current = text, total = 0
-        if !pTerms.isEmpty, Self.utf8ContainsByte(current, 0x2F), let r = Self.cachedCombinedRegex(terms: pTerms.sorted { $0.count > $1.count }, caseInsensitive: false) {
+        let hasSlash = Self.utf8ContainsByte(current, 0x2F) || Self.utf8ContainsByte(current, 0x5C)
+        if !pTerms.isEmpty,
+           hasSlash,
+           let r = Self.cachedCombinedRegex(terms: pTerms.sorted { $0.count > $1.count }, caseInsensitive: false) {
             let (u, n) = Self.applyStaticReplacements(in: current, regex: r) { pMap[$0] }; current = u; total += n
         }
         if !cTerms.isEmpty, let r = Self.cachedCombinedRegex(terms: cTerms.sorted { $0.count > $1.count }, caseInsensitive: true) {
@@ -211,8 +232,22 @@ public struct RedactionMap: Sendable {
         guard count > 0 else { return (text, 0) }; if cursor < text.endIndex { out += text[cursor..<text.endIndex] }; return (out, count)
     }
 
-    private static let aliasRegex = literalRegex(#"\[(?:ENTITY|EMAIL|ETH|ENS|PATH|IP|PERSON|ORG|PHONE|ADDRESS|ID|FIN|DOB|USER)_\d+\]"#)
-    private static let homePathRegex = literalRegex(#"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*"#)
+    private static let aliasRegex = literalRegex(
+        #"\[(?:ENTITY|EMAIL|ETH|ENS|PATH|IP|PERSON|ORG|PHONE|ADDRESS|ID|FIN|DOB|USER|SHIELDED_ADDR|NOTE_REF)_\d+\]"#
+    )
+    private static let homePathRegex = literalRegex(#"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*(?<!\.)"#)
+    private static let windowsHomePathRegex = literalRegex(
+        #"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\Users\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._@%+-]+)*|/Users/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*)(?<!\.)"#,
+        options: [.caseInsensitive]
+    )
+    private static let shieldedAddressRegex = literalRegex(
+        #"(?<![A-Za-z0-9_])(?:0zk1[02-9ac-hj-np-z]{50,}|(?:u|zs)1[02-9ac-hj-np-z]{60,})(?![A-Za-z0-9_])"#,
+        options: [.caseInsensitive]
+    )
+    private static let noteRefRegex = literalRegex(
+        #"\b(?:commitment|nullifier|note[_-]?hash)[ \t]*[:=][ \t]*0[xX][0-9a-fA-F]{64}\b"#,
+        options: [.caseInsensitive]
+    )
     private static let emailRegex = literalRegex(#"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9-])"#)
     private static let ethAddressRegex = literalRegex(#"(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])"#)
     private static let ensRegex = literalRegex(#"(?<![A-Za-z0-9._@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+eth(?![A-Za-z0-9._-])"#, options: [.caseInsensitive])
@@ -249,15 +284,32 @@ public enum PrivacyShield {
     }
     public static func detectSecrets(in text: String) -> [SecretFinding] { (try? detectSecretsStrict(in: text)) ?? [] }
     public static func scanRequestJSONForSecrets(_ body: Data) -> [SecretFinding] { (try? scanRequestJSONForSecretsStrict(body)) ?? [] }
-    private static func detectSecretsStrict(in text: String) throws(Failure) -> [SecretFinding] {
+    public static func detectSecretsStrict(in text: String) throws(Failure) -> [SecretFinding] {
         guard text.utf8.count >= 12 else { return [] }
         do { return try CloakFFI.invoke("privacy_shield.detect_secrets", params: TextReq(text: text)) }
-        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+        catch {
+            throw Failure(
+                503,
+                "secret_scan_unavailable",
+                "Blocked before sending: secret scanner could not complete."
+            )
+        }
     }
-    private static func scanRequestJSONForSecretsStrict(_ body: Data) throws(Failure) -> [SecretFinding] {
+    public static func scanRequestJSONForSecretsStrict(_ body: Data) throws(Failure) -> [SecretFinding] {
         guard body.count >= 12 else { return [] }
-        do { return try CloakFFI.invoke("privacy_shield.scan_request_json", params: BodyReq(bodyBase64: body.base64EncodedString())) }
-        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+        do {
+            return try CloakFFI.invoke(
+                "privacy_shield.scan_request_json",
+                params: BodyReq(bodyBase64: body.base64EncodedString())
+            )
+        }
+        catch {
+            throw Failure(
+                503,
+                "secret_scan_unavailable",
+                "Blocked before sending: secret scanner could not complete."
+            )
+        }
     }
     public static func scrubSecrets(in text: String) -> (scrubbed: String, count: Int) {
         guard text.utf8.count >= 12, let r: ScrubRes = try? CloakFFI.invoke("privacy_shield.scrub_secrets", params: TextReq(text: text)), r.count > 0 else { return (text, 0) }
@@ -348,8 +400,16 @@ public enum PrivacyShield {
                     if let t = msgs[i]["content"] as? String { let (m, r) = try strict(t); if r > 0 { msgs[i]["content"] = m; n += r } }
                     else if var parts = msgs[i]["content"] as? [[String: Any]] {
                         var ch = false
-                        for j in parts.indices where (parts[j]["type"] as? String) == "text" && parts[j]["text"] is String {
-                            let (m, r) = try strict(parts[j]["text"] as! String); if r > 0 { parts[j]["text"] = m; ch = true; n += r }
+                        for j in parts.indices {
+                            let partType = parts[j]["type"] as? String
+                            guard partType == "text" || partType == "input_text" || partType == "output_text",
+                                  let partText = parts[j]["text"] as? String else { continue }
+                            let (m, r) = try strict(partText)
+                            if r > 0 {
+                                parts[j]["text"] = m
+                                ch = true
+                                n += r
+                            }
                         }
                         if ch { msgs[i]["content"] = parts }
                     }
@@ -384,6 +444,100 @@ public enum PrivacyShield {
                     var ch = false
                     for i in parts.indices where parts[i]["text"] is String { let (m, r) = try strict(parts[i]["text"] as! String); if r > 0 { parts[i]["text"] = m; ch = true; total += r } }
                     if ch { root[k] = parts }
+                }
+            }
+            if let inputStr = root["input"] as? String {
+                let (m, r) = try strict(inputStr)
+                if r > 0 {
+                    root["input"] = m
+                    total += r
+                }
+            } else if var inputItems = root["input"] as? [Any] {
+                var n = 0
+                for i in inputItems.indices {
+                    if let s = inputItems[i] as? String {
+                        let (m, r) = try strict(s)
+                        if r > 0 {
+                            inputItems[i] = m
+                            n += r
+                        }
+                    } else if var obj = inputItems[i] as? [String: Any] {
+                        var itemChanged = false
+                        let itemType = (obj["type"] as? String) ?? ""
+                        switch itemType {
+                        case "function_call":
+                            if let a = obj["arguments"] as? String {
+                                let (m, r) = workingMap.mask(a, privateTerms: policy.privateTerms)
+                                if r > 0 {
+                                    obj["arguments"] = m
+                                    itemChanged = true
+                                    n += r
+                                }
+                            }
+                        case "function_call_output":
+                            if let o = obj["output"] as? String {
+                                let (m, r) = try strict(o)
+                                if r > 0 {
+                                    obj["output"] = m
+                                    itemChanged = true
+                                    n += r
+                                }
+                            } else if var outParts = obj["output"] as? [[String: Any]] {
+                                var pch = false
+                                for j in outParts.indices where outParts[j]["text"] is String {
+                                    let (m, r) = try strict(outParts[j]["text"] as! String)
+                                    if r > 0 {
+                                        outParts[j]["text"] = m
+                                        pch = true
+                                        n += r
+                                    }
+                                }
+                                if pch {
+                                    obj["output"] = outParts
+                                    itemChanged = true
+                                }
+                            }
+                        default:
+                            if let contentStr = obj["content"] as? String {
+                                let (m, r) = try strict(contentStr)
+                                if r > 0 {
+                                    obj["content"] = m
+                                    itemChanged = true
+                                    n += r
+                                }
+                            } else if var contentParts = obj["content"] as? [[String: Any]] {
+                                var pch = false
+                                for j in contentParts.indices {
+                                    let pt = contentParts[j]["type"] as? String
+                                    guard pt == "text" || pt == "input_text" || pt == "output_text",
+                                          let ptext = contentParts[j]["text"] as? String else { continue }
+                                    let (m, r) = try strict(ptext)
+                                    if r > 0 {
+                                        contentParts[j]["text"] = m
+                                        pch = true
+                                        n += r
+                                    }
+                                }
+                                if pch {
+                                    obj["content"] = contentParts
+                                    itemChanged = true
+                                }
+                            }
+                            if let textStr = obj["text"] as? String {
+                                let (m, r) = try strict(textStr)
+                                if r > 0 {
+                                    obj["text"] = m
+                                    itemChanged = true
+                                    n += r
+                                }
+                            }
+                        }
+                        if itemChanged { inputItems[i] = obj }
+                    }
+                }
+                if n > 0 {
+                    root["input"] = inputItems
+                    total += n
                 }
             }
             if let meta = root["metadata"] as? [String: Any] { let (u, n) = try maskAny(meta); if n > 0 { root["metadata"] = u; total += n } }
@@ -461,9 +615,27 @@ public enum ChatPrivacyProtector: Sendable {
         guard let targetIndex = conversation.turns.firstIndex(where: { $0.id == targetTurn }) else { return .ready(wire: conversation, maskedCount: 0) }
         if policy.blockSecrets {
             var seen: Set<String> = [], kinds: [String] = []
-            func scan(_ t: String) { for h in PrivacyShield.detectSecrets(in: t) where seen.insert(h.kind).inserted { kinds.append(h.kind) } }
-            for i in 0..<targetIndex { let t = conversation.turns[i]; if let a = t.answer { scan(t.sent); scan(a) } }
-            scan(conversation.turns[targetIndex].sent); if !kinds.isEmpty { return .blockedSecrets(kinds) }
+            func scan(_ t: String) -> Bool {
+                do {
+                    for h in try PrivacyShield.detectSecretsStrict(in: t) where seen.insert(h.kind).inserted {
+                        kinds.append(h.kind)
+                    }
+                    return true
+                } catch {
+                    if seen.insert("Secret scanner unavailable").inserted {
+                        kinds.append("Secret scanner unavailable")
+                    }
+                    return false
+                }
+            }
+            for i in 0..<targetIndex {
+                let t = conversation.turns[i]
+                if let a = t.answer {
+                    guard scan(t.sent), scan(a) else { return .blockedSecrets(kinds) }
+                }
+            }
+            _ = scan(conversation.turns[targetIndex].sent)
+            if !kinds.isEmpty { return .blockedSecrets(kinds) }
         }
         guard policy.maskEntities else { return .ready(wire: conversation, maskedCount: 0) }
         var workingMap = map, degradedReason: String?, activeNeural: NeuralSpanDetector?

@@ -176,7 +176,7 @@ test("createDraftMap notifies subscribers reactively, preserves empty-text route
 });
 
 test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and validates finite holdout numeric bounds", () => {
-  const src = readSrc("../views/LocalWorkView.tsx");
+  const src = readSrc("../components/TaskmarketWorkbench.tsx");
   const toolBlock = src.slice(src.indexOf("const toolChoiceKey"), src.indexOf("const safeHttpsUrl"));
   const { toolChoiceKey, findToolByChoice } = new Function(
     `${stripBlock(toolBlock)}\nreturn { toolChoiceKey, findToolByChoice };`,
@@ -195,7 +195,7 @@ test("LocalWorkView W3 encodes ::wsl vs ::host tool choices distinctly and valid
 
   // Extract real handleAddHoldout validation directly from LocalWorkView.tsx.
   const holdStart = src.indexOf("const handleAddHoldout = () => {");
-  const holdEnd = src.indexOf("const toWireHoldout =");
+  const holdEnd = src.indexOf("const activeNetName =", holdStart);
   const holdFnBody = stripBlock(src.slice(holdStart, holdEnd));
   const runHoldout = (kind, expVal, maxVal) => {
     let err = null;

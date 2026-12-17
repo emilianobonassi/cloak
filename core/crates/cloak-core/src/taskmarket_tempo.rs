@@ -158,23 +158,95 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
         }
     }
 }
-/// Validates a server-supplied presigned upload URL per `raw-api.md:544`:
-/// Allows ONLY `https://` on a public host, OR plain `http://` to loopback (`127.0.0.1` / `localhost` / `[::1]`).
-pub fn validate_presigned_upload_url(raw_url: &str) -> Result<(), TaskmarketError> {
-    let parsed = reqwest::Url::parse(raw_url).map_err(|e| TaskmarketError::Http(format!("invalid presigned uploadUrl: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() { return Err(TaskmarketError::Http( "refusing presigned uploadUrl containing embedded credentials".into(), )); }
-    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned uploadUrl missing host".into()))?;
+/// Returns true when `base_url` explicitly targets a plain-HTTP loopback server (used only by local test servers).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else { return false };
+    parsed.scheme() == "http" && parsed.host_str().is_some_and(is_loopback_host)
+}
+
+/// Validates a server-supplied presigned URL (`uploadUrl` / `previewUrl` / `downloadUrl`):
+/// Allows ONLY `https://` on a public host. Plain `http://` loopback is refused unless
+/// `allow_http_loopback` is true (strictly when the configured API `base_url` itself is loopback).
+pub fn validate_presigned_url_with_loopback(
+    raw_url: &str,
+    allow_http_loopback: bool,
+) -> Result<(), TaskmarketError> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| TaskmarketError::Http(format!("invalid presigned URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TaskmarketError::Http(
+            "refusing presigned URL containing embedded credentials".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned URL missing host".into()))?;
     let host_low = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
     let loopback = is_loopback_host(&host_low);
     match parsed.scheme() {
-        "http" => { if loopback { Ok(()) } else { Err(TaskmarketError::Http(format!( "refusing non-HTTPS presigned uploadUrl host '{host}'" ))) } }
+        "http" => {
+            if loopback && allow_http_loopback {
+                Ok(())
+            } else {
+                Err(TaskmarketError::Http(format!("refusing non-HTTPS presigned URL host '{host}'")))
+            }
+        }
         "https" => {
-            if loopback || host_low.ends_with(".local") || host_low.ends_with(".internal") { return Err(TaskmarketError::Http(format!("refusing internal/loopback HTTPS presigned uploadUrl host '{host}'"))); }
-            if let Ok(ip) = host_low.parse::<IpAddr>() && is_non_public_ip(ip) { return Err(TaskmarketError::Http(format!( "refusing non-public IP presigned uploadUrl host '{host}'" ))); }
+            if loopback || host_low.ends_with(".local") || host_low.ends_with(".internal") {
+                return Err(TaskmarketError::Http(format!(
+                    "refusing internal/loopback HTTPS presigned URL host '{host}'"
+                )));
+            }
+            if let Ok(ip) = host_low.parse::<IpAddr>() && is_non_public_ip(ip) {
+                return Err(TaskmarketError::Http(format!(
+                    "refusing non-public IP presigned URL host '{host}'"
+                )));
+            }
             Ok(())
         }
-        other => Err(TaskmarketError::Http(format!("refusing unsupported presigned uploadUrl scheme '{other}'"))),
+        other => Err(TaskmarketError::Http(format!("refusing unsupported presigned URL scheme '{other}'"))),
     }
+}
+
+/// Strict default validator for presigned URLs — refuses ALL `http://` (including loopback),
+/// internal `.local`/`.internal` hosts, embedded credentials, and non-public IP literals.
+pub fn validate_presigned_upload_url(raw_url: &str) -> Result<(), TaskmarketError> {
+    validate_presigned_url_with_loopback(raw_url, false)
+}
+
+/// Validates a presigned URL and, when making a direct (non-Tor) request to a non-loopback host,
+/// resolves DNS upfront to block DNS-rebinding SSRF to loopback, RFC1918, link-local, or cloud metadata IPs.
+pub async fn validate_presigned_url_dns(
+    raw_url: &str,
+    allow_http_loopback: bool,
+    require_tor: bool,
+) -> Result<(), TaskmarketError> {
+    validate_presigned_url_with_loopback(raw_url, allow_http_loopback)?;
+    if require_tor {
+        // Under Tor (`socks5h://`), DNS resolves remotely at the exit node — never leak locally.
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| TaskmarketError::Http(format!("invalid presigned URL: {e}")))?;
+    let host = parsed.host_str().ok_or_else(|| TaskmarketError::Http("presigned URL missing host".into()))?;
+    let host_low = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+    if allow_http_loopback && parsed.scheme() == "http" && is_loopback_host(&host_low) {
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let mut resolved = tokio::net::lookup_host((host_low.as_str(), port))
+        .await
+        .map_err(|e| TaskmarketError::Http(format!("DNS lookup failed for presigned host '{host}': {e}")))?;
+    let mut count = 0usize;
+    for addr in resolved.by_ref() {
+        count += 1;
+        if is_non_public_ip(addr.ip()) {
+            return Err(TaskmarketError::Http(format!(
+                "refusing presigned URL host '{host}' resolving to non-public IP {}",
+                addr.ip()
+            )));
+        }
+    }
+    if count == 0 {
+        return Err(TaskmarketError::Http(format!("presigned host '{host}' resolved to zero addresses")));
+    }
+    Ok(())
 }
 // ---- Cross-Platform In-Process + Cross-Process Advisory Lock (Bug 27) ----
 static DIR_MUTEXES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));

@@ -258,12 +258,33 @@ common_chat_msg message(const char * role, const char * content) {
     return msg;
 }
 
+std::string serialize_tool_calls_json(const std::vector<common_chat_tool_call> & calls) {
+    if (calls.empty()) {
+        return {};
+    }
+    common_json arr = common_json::array();
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const auto & tc = calls[i];
+        const std::string id = tc.id.empty() ? ("call_" + std::to_string(i)) : tc.id;
+        common_json fn = common_json::object();
+        fn["name"] = tc.name;
+        fn["arguments"] = tc.arguments;
+        common_json obj = common_json::object();
+        obj["id"] = id;
+        obj["type"] = "function";
+        obj["function"] = std::move(fn);
+        arr.push_back(std::move(obj));
+    }
+    return arr.dump_safe();
+}
+
 // What the model's chat template is given: the messages, a turn for the
 // model to answer, the pinned settings, and how a reply's thinking is told
 // apart from its answer when it is parsed.
 common_chat_templates_inputs template_inputs(const cloak_engine & engine, std::vector<common_chat_msg> messages,
                                              common_reasoning_format reasoning,
-                                             const char * reasoning_effort = nullptr) {
+                                             const char * reasoning_effort = nullptr,
+                                             const char * tools_json = nullptr) {
     common_chat_templates_inputs inputs;
     inputs.messages              = std::move(messages);
     inputs.use_jinja             = true;
@@ -272,6 +293,11 @@ common_chat_templates_inputs template_inputs(const cloak_engine & engine, std::v
     inputs.chat_template_kwargs  = engine.template_settings;
     if (is_valid_reasoning_effort(reasoning_effort)) {
         inputs.chat_template_kwargs["reasoning_effort"] = std::string("\"") + reasoning_effort + "\"";
+    }
+    if (tools_json && tools_json[0] != '\0') {
+        inputs.tools               = common_chat_tools_parse_oaicompat(common_json::parse(tools_json));
+        inputs.tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        inputs.parallel_tool_calls = false;
     }
     inputs.enable_thinking       = engine.enable_thinking;
     return inputs;
@@ -637,9 +663,10 @@ extern "C" cloak_result cloak_engine_rewrite(cloak_engine * engine, const char *
 }
 
 extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * const * roles, const char * const * contents,
-                                            const char * const * reasonings, const size_t * image_counts,
+                                            const char * const * reasonings, const char * const * tool_calls_jsons,
+                                            const char * const * tool_call_ids, const size_t * image_counts,
                                             const cloak_image_buffer * images, size_t total_images, size_t count,
-                                            const char * reasoning_effort, int32_t max_answer_tokens,
+                                            const char * reasoning_effort, const char * tools_json, int32_t max_answer_tokens,
                                             int32_t max_thinking_tokens, uint32_t max_context,
                                             cloak_partial_callback on_partial, void * user_data) {
     cloak_result result = {};
@@ -710,6 +737,7 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
 
     std::vector<common_chat_msg> messages;
     messages.reserve(count);
+    std::map<std::string, std::string> tool_names_by_id;
     for (size_t i = 0; i < count; ++i) {
         const size_t n_img = image_counts ? image_counts[i] : 0;
         common_chat_msg msg;
@@ -733,6 +761,42 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
         if (reasonings && reasonings[i] && reasonings[i][0] != '\0') {
             msg.reasoning_content = reasonings[i];
         }
+        if (tool_calls_jsons && tool_calls_jsons[i] && tool_calls_jsons[i][0] != '\0') {
+            try {
+                const common_json arr = common_json::parse(tool_calls_jsons[i]);
+                if (!arr.is_array()) {
+                    return failed(result, "template", 0);
+                }
+                for (const auto & item : arr) {
+                    if (!item.is_object() || !item.contains("function")) {
+                        return failed(result, "template", 0);
+                    }
+                    const auto & fn = item.at("function");
+                    common_chat_tool_call call;
+                    call.id   = item.value("id", "");
+                    call.name = fn.value("name", "");
+                    if (fn.contains("arguments")) {
+                        const auto & args = fn.at("arguments");
+                        call.arguments = args.is_string() ? static_cast<std::string>(args) : args.dump();
+                    }
+                    if (!call.name.empty()) {
+                        if (!call.id.empty()) {
+                            tool_names_by_id[call.id] = call.name;
+                        }
+                        msg.tool_calls.push_back(std::move(call));
+                    }
+                }
+            } catch (const std::exception &) {
+                return failed(result, "template", 0);
+            }
+        }
+        if (tool_call_ids && tool_call_ids[i] && tool_call_ids[i][0] != '\0') {
+            msg.tool_call_id = tool_call_ids[i];
+            const auto it = tool_names_by_id.find(msg.tool_call_id);
+            if (it != tool_names_by_id.end()) {
+                msg.tool_name = it->second;
+            }
+        }
         messages.push_back(std::move(msg));
     }
 
@@ -746,7 +810,8 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
     try {
         chat = common_chat_session(
             engine->templates.get(), engine->vocab,
-            template_inputs(*engine, std::move(messages), COMMON_REASONING_FORMAT_DEEPSEEK, reasoning_effort));
+            template_inputs(
+                *engine, std::move(messages), COMMON_REASONING_FORMAT_DEEPSEEK, reasoning_effort, tools_json));
         if (total_images == 0) {
             prompt          = tokenize(*engine, chat.prompt().str());
             prompt_n_tokens = prompt.size();
@@ -898,9 +963,9 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
             try {
                 const auto & parsed = chat.feed(pending);
                 pending = {};
-                if (!parsed.content.empty()) {
+                if (!parsed.content.empty() || !parsed.tool_calls.empty()) {
                     saw_answer = true;
-                    if (on_partial && parsed.content != last_emitted) {
+                    if (on_partial && !parsed.content.empty() && parsed.content != last_emitted) {
                         last_emitted = parsed.content;
                         on_partial(last_emitted.data(), last_emitted.size(), user_data);
                     }
@@ -936,25 +1001,28 @@ extern "C" cloak_result cloak_engine_answer(cloak_engine * engine, const char * 
 
     std::string answer;
     std::string reasoning;
+    std::string tool_calls_json;
     try {
         const auto finished = chat.finish(pending);
-        answer    = finished.content;
-        reasoning = finished.reasoning_content;
+        answer          = finished.content;
+        reasoning       = finished.reasoning_content;
+        tool_calls_json = serialize_tool_calls_json(finished.tool_calls);
     } catch (const std::exception &) {
         return failed(result, "parse", 0);
     }
-    if (answer.empty()) {
+    if (answer.empty() && tool_calls_json.empty()) {
         if (thinking_exhausted || result.finish == CLOAK_FINISH_LENGTH) {
             result.finish = CLOAK_FINISH_THINKING_EXHAUSTED;
             return result;
         }
         return failed(result, "answer", 0);
     }
-    if (on_partial && answer != last_emitted) {
+    if (on_partial && !answer.empty() && answer != last_emitted) {
         on_partial(answer.data(), answer.size(), user_data);
     }
     copy_result_str(answer, result.text, result.text_length, true);
     copy_result_str(reasoning, result.reasoning, result.reasoning_length, false);
+    copy_result_str(tool_calls_json, result.tool_calls_json, result.tool_calls_json_length, false);
     return result;
 }
 
@@ -963,6 +1031,8 @@ extern "C" void cloak_result_free(cloak_result * result) {
     result->text = nullptr;
     free(result->reasoning);
     result->reasoning = nullptr;
+    free(result->tool_calls_json);
+    result->tool_calls_json = nullptr;
 }
 
 extern "C" uint64_t cloak_engine_weights_bytes(const cloak_engine * engine) {

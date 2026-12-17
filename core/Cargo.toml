@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cloak-core",
     "crates/cloak-door",
+    "crates/cloak-agent-client",
     "crates/cloak-cli",
     "crates/cloak-ffi",
     "crates/cloak-model-share",

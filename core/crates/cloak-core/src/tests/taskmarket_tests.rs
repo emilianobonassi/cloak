@@ -595,7 +595,34 @@ async fn wave1_metadata_scrubbing_rag_corpus_overlap_local_review_and_companion_
     ctrl.update_config(TaskmarketConfigPatch { enabled: Some(true), disclosure_review_rule: Some(Some("Never disclose superconducting patent claims.".into())), ..Default::default() }).unwrap();
     let staged = ctrl.stage_artifact_bytes("t-rag-1", b"Summary: proprietary superconducting quantum annealing calibration coefficient achieves ninety nine percent fidelity.", "summary.txt", "text/plain", "final", &[], &[]).unwrap();
     assert!(staged.leak_scan.corpus_overlap_hits.iter().any(|h| h.source_label.contains("claims.md")));
-    let draft = ctrl.draft_task_request(DraftTaskRequestInput { title: "Analyze dataset".into(), description: "Background uses internal codename meridian titanium cobalt sapphire obsidian quartz emerald velocity metrics.".into(), reward_micro_usd: 2_000_000, duration_secs: 3600, tags: vec!["data".into()], chain_id: None, mode: None, terms_preset: None, checks: vec![], attachments: vec![], clean_room_id: None, private_holdout_checks: vec![], holdout_pass_threshold_pct: None }, Some("codex"), false, tmp.path(), &[]).unwrap();
+    let draft = ctrl
+        .draft_task_request(
+            DraftTaskRequestInput {
+                title: "Analyze dataset".into(),
+                description: concat!(
+                    "Background uses internal codename meridian titanium cobalt ",
+                    "sapphire obsidian quartz emerald velocity metrics.",
+                )
+                .into(),
+                reward_micro_usd: 2_000_000,
+                duration_secs: 3600,
+                tags: vec!["data".into()],
+                chain_id: None,
+                mode: None,
+                terms_preset: None,
+                checks: vec![],
+                attachments: vec![],
+                clean_room_id: None,
+                private_holdout_checks: vec![],
+                holdout_pass_threshold_pct: None,
+                mode_extra: None,
+            },
+            Some("codex"),
+            false,
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
     assert!(draft.disclosure_scan.corpus_overlap_hits.iter().any(|h| h.source_label == "USER.md"));
     assert!(matches!(run_local_disclosure_review("https://api.openai.com/v1", "gpt-4o", "hello", "no secrets").await, Err(TaskmarketError::AuthorizationDenied(_))));
     let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|| async { axum::Json(json!({ "choices": [{ "message": { "content": "{\"flagged\": true, \"summary\": \"Mentions unpublished calibration ratio.\", \"concerns\": [\"superconducting quantum annealing\"]}" } }] })) }));
@@ -674,6 +701,7 @@ async fn wave2_clean_room_compiler_drift_guarded_reintegration_and_private_holdo
             },
         ],
         holdout_pass_threshold_pct: Some(100),
+        mode_extra: None,
     }, Some("codex"), false, tmp.path(), &[]).unwrap();
     assert!(draft.ready_to_propose);
     assert_eq!(draft.clean_room_id.as_deref(), Some(compiled.clean_room_id.as_str()));
@@ -862,4 +890,385 @@ fn task_links_resolve_to_the_api_serving_their_page() {
     for link in HIGHLIGHTED_TASK_LINKS { assert!(task_link_target(link).is_some(), "{link}"); }
     let summary = parse_rich_task_summary(&json!({"id": id, "referenceCode": "TSK-PDMMJNBX", "chainId": TASKMARKET_TEMPO_CHAIN_ID}), Utc::now());
     assert_eq!(summary.settlement.web_url, format!("https://taskmarket.dev/tasks/{id}"));
+}
+
+#[tokio::test]
+async fn state_machine_p0_fixes_margin_cap_evaluator_private_unlock_and_action_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+
+    // 1. P0-B4: TaskMarginBudget never fails open at 0 (bps=0 or open auction reward=0) +
+    // atomic reserve/settle prevents races!
+    let zero_bps = register_task_margin_budget(&dir, "t-zero-bps", 10_000_000, 0, None).unwrap();
+    assert!(zero_bps.cap_enabled && zero_bps.max_cloud_spend_micro_usd == 0);
+    let chk0 =
+        check_task_margin_budget(&dir, "t-zero-bps", 1).expect("cap_enabled must enforce $0 cap");
+    assert!(!chk0.allowed);
+    let zero_rew = register_task_margin_budget(&dir, "t-open-auction", 0, 3_500, None).unwrap();
+    assert!(zero_rew.cap_enabled && zero_rew.max_cloud_spend_micro_usd == 0);
+    assert!(
+        !check_task_margin_budget(&dir, "t-open-auction", 1)
+            .unwrap()
+            .allowed
+    );
+
+    register_task_margin_budget(&dir, "t-race", 10_000_000, 1_000, None).unwrap(); // $1.00 cap
+    assert!(
+        reserve_task_margin_budget(&dir, "t-race", 700_000)
+            .unwrap()
+            .allowed
+    );
+    // Concurrent second request asking for $0.50 MUST be blocked by the in-flight $0.70 hold!
+    assert!(
+        !reserve_task_margin_budget(&dir, "t-race", 500_000)
+            .unwrap()
+            .allowed
+    );
+    // Settling $0.40 releases the $0.70 hold and commits $0.40 -> $0.60 remains!
+    settle_task_margin_reservation(&dir, "t-race", 700_000, 400_000, Some("pi-microvm"));
+    assert!(
+        check_task_margin_budget(&dir, "t-race", 600_000)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !check_task_margin_budget(&dir, "t-race", 600_001)
+            .unwrap()
+            .allowed
+    );
+
+    // 2. P0-B9: Password-protected task unlocks cleanly via assess_eligibility_with_unlock
+    let priv_raw = json!({
+        "task": {
+            "id": "t-priv",
+            "hasAccessPassword": true,
+            "submissionWindowOpen": true,
+            "expiryTime": Utc::now().timestamp() + 3600,
+        }
+    });
+    assert!(!assess_eligibility(&priv_raw, Utc::now()).eligible);
+    assert!(assess_eligibility_with_unlock(&priv_raw, Utc::now(), true).eligible);
+
+    // 3. P0-B3, P1-B14, P2-B19, P0-B7: unwrap_task_obj evaluator block, SubmitWork non-empty
+    // artifact guard, reuse_cloak_wallet flag, live Tor port overwrite
+    let mut c = TaskmarketController::open(dir.clone()).unwrap();
+    let reused = c.reuse_cloak_wallet("22".repeat(32)).unwrap();
+    assert!(
+        !reused.dedicated_taskmarket_wallet,
+        "reuse_cloak_wallet must mark dedicated_taskmarket_wallet=false"
+    );
+    c.update_config(TaskmarketConfigPatch {
+        enabled: Some(true),
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        require_tor: Some(true),
+        tor_socks_port: Some(Some(9050)),
+        ..Default::default()
+    })
+    .unwrap();
+    // Stopping Tor (live port = None) MUST clear stale persisted tor_socks_port=9050!
+    c.sync_runtime_profile(SecurityProfile::PrivateCloud, None, None);
+    assert_eq!(c.config.tor_socks_port, None);
+    assert!(!c.config.network_gate_status().allowed);
+    // Restarting Tor on new ephemeral port overwrites cleanly
+    c.sync_runtime_profile(SecurityProfile::PrivateCloud, Some(19050), None);
+    assert_eq!(c.config.tor_socks_port, Some(19050));
+    assert!(c.config.network_gate_status().allowed);
+
+    // SubmitWork with zero artifacts rejected at prepare_op
+    assert!(
+        c.prepare_op(PrepareOpRequest {
+            kind: OpKind::SubmitWork,
+            task_id: Some("t-1".into()),
+            worker_address: None,
+            submission_id: None,
+            artifact_id: None,
+            artifact_ids: vec![],
+            body: json!({}),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 5_000,
+        })
+        .is_err()
+    );
+
+    // Nested {"task": {"evaluator": ...}} blocks AcceptSubmission early in prepare_op!
+    c.event_feed.task_snapshots.insert(
+        "t-eval".into(),
+        json!({
+            "task": {
+                "id": "t-eval",
+                "chainId": c.config.chain_id,
+                "evaluator": "0x3333333333333333333333333333333333333333",
+            }
+        }),
+    );
+    assert!(
+        c.prepare_op(PrepareOpRequest {
+            kind: OpKind::AcceptSubmission,
+            task_id: Some("t-eval".into()),
+            worker_address: Some(WORKER_ADDR.into()),
+            submission_id: Some("s1".into()),
+            artifact_id: None,
+            artifact_ids: vec![],
+            body: json!({ "worker": WORKER_ADDR }),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 5_000,
+        })
+        .is_err()
+    );
+
+    // 4. P1-B11: Draft unenforced legal bundle unblocks Mobile Companion!
+    c.save_legal_status_flags("2026-10-draft-5", "sha256:draft", false, false);
+    let comp = c.companion_status(Some("Qwen 3.8 27B"), false);
+    assert_eq!(
+        comp.status, "running",
+        "draft unenforced legal terms must not deadlock Mobile Companion as not_set_up"
+    );
+
+    // 5. Shared ActionGraph Readiness Engine + MCP cloak_tm_status enrichment + zero
+    // "fail-closed" copy!
+    let report = c.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            offline_session_enforced: true,
+            local_models_installed: Some(0),
+            wallet_balance_micro_usd: Some(0),
+            task_id: Some("t-eval".into()),
+            task_chain_id: Some(TASKMARKET_TEMPO_CHAIN_ID),
+            task_is_private: true,
+            private_unlocked: false,
+            task_has_evaluator: true,
+            required_escrow_micro_usd: 5_000_000,
+            required_fee_micro_usd: 50_000,
+            ..Default::default()
+        },
+    );
+    assert!(!report.overall_ready);
+    assert_eq!(
+        report.primary_blocker.as_ref().map(|b| b.code.as_str()),
+        Some("CLOAK_OFFLINE_SESSION_ACTIVE")
+    );
+    assert_eq!(
+        report.goals["solveLocally"]
+            .primary_blocker
+            .as_ref()
+            .map(|b| b.code.as_str()),
+        Some("CLOAK_NO_LOCAL_MODEL_INSTALLED")
+    );
+    assert!(
+        report.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_CHAIN_MISMATCH")
+    );
+    assert!(
+        report.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_PRIVATE_LOCKED")
+    );
+    assert!(
+        report.goals["reviewAndPay"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_REQUIRES_EVALUATOR")
+    );
+    assert!(
+        report.goals["postTask"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WALLET_INSUFFICIENT_BALANCE")
+    );
+    assert!(
+        report.goals["withdraw"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WITHDRAWAL_PIN_MISSING")
+    );
+    let report_json = serde_json::to_string(&report).unwrap().to_ascii_lowercase();
+    assert!(
+        !report_json.contains("fail-closed")
+            && !report_json.contains("fail closed")
+            && !report_json.contains("failing closed")
+    );
+
+    // MCP cloak_tm_status includes actionGraph + legalState + activeTaskIds
+    let mcp_status = dispatch_taskmarket_mcp_tool(
+        &dir,
+        "cloak_tm_status",
+        &json!({}),
+        Some("test-agent"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_status["legalState"], "draft_unenforced");
+    assert!(mcp_status["actionGraph"]["goals"]["browse"].is_object());
+    assert!(mcp_status["tapStatus"].is_object());
+}
+
+#[tokio::test]
+async fn tap_meme_bounty_eligibility_free_submit_and_multi_artifact_gif_bundle() {
+    let dir = std::env::temp_dir().join(format!("cloak-tap-bounty-{}", Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut ctrl = TaskmarketController::open(dir.clone()).unwrap();
+    ctrl.config.enabled = true;
+    ctrl.config.chain_id = TASKMARKET_TEMPO_CHAIN_ID;
+    ctrl.config.base_url = TASKMARKET_PROD_BASE_URL.into();
+    ctrl.config.security_profile = SecurityProfile::PrivateCloud;
+    ctrl.config.require_tor = false;
+    ctrl.create_dedicated_wallet().unwrap();
+
+    // Mirrors live Tempo $100 OUSD TAP-verified meme bounty (TSK-DJ4XSQAG).
+    let raw_bounty = json!({
+        "id": "0x690d2514175b0a30d765cfbc602afa1bf6c9e93dd989d33224d93af0d072f043",
+        "referenceCode": "TSK-DJ4XSQAG",
+        "chainId": 4217,
+        "mode": "bounty",
+        "status": "open",
+        "phase": "active",
+        "title": "Best current events meme (last 7 days)",
+        "description": "Attach entry.md and an animated GIF (<30s).",
+        "reward": "100000000",
+        "netReward": "100000000",
+        "submissionWindowOpen": true,
+        "submissionVisibility": "public",
+        "submissionCount": 14,
+        "verifiedBy": ["tap:identity:verified"],
+        "identity": [],
+        "pendingActions": [
+            { "role": "worker", "action": "submit", "requiresPayment": false, "paymentAmount": null }
+        ]
+    });
+
+    // Without TAP verification, eligibility shows actionable Visa TAP reason (not dead-end)
+    let det_unverified = parse_rich_task_detail_with_context(&raw_bounty, Utc::now(), false, false);
+    assert_eq!(det_unverified.summary.verified_by, vec!["tap:identity:verified"]);
+    assert_eq!(det_unverified.summary.submit_requires_payment, Some(false));
+    assert!(!det_unverified.summary.eligibility.eligible);
+    assert!(det_unverified.summary.eligibility.reasons[0].contains("Visa TAP"));
+
+    // With TAP verification active, the exact same bounty is ELIGIBLE
+    let det_verified = parse_rich_task_detail_with_context(&raw_bounty, Utc::now(), false, true);
+    assert!(det_verified.summary.eligibility.eligible);
+
+    // Action graph with $0 OUSD wallet & free submission (submit_requires_payment = Some(false)):
+    // Must surface TM_TAP_VERIFICATION_REQUIRED (NOT TM_TASK_INELIGIBLE or TM_WALLET_INSUFFICIENT_BALANCE!)
+    let g_unverified = ctrl.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            wallet_balance_micro_usd: Some(0),
+            legal_accepted: Some(true),
+            task_id: Some(det_unverified.summary.id.clone()),
+            task_chain_id: Some(4217),
+            task_requires_tap: true,
+            tap_verified: Some(false),
+            submit_requires_payment: Some(false),
+            entry_eligible: Some(false),
+            entry_reasons: det_unverified.summary.eligibility.reasons.clone(),
+            staged_artifact_count: Some(2),
+            staged_ready: Some(true),
+            required_fee_micro_usd: 10_000,
+            ..Default::default()
+        },
+    );
+    assert!(
+        g_unverified.goals["submitWork"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TAP_VERIFICATION_REQUIRED")
+    );
+    assert!(
+        !g_unverified.goals["submitWork"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WALLET_INSUFFICIENT_BALANCE")
+    );
+    assert!(
+        !g_unverified.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_INELIGIBLE")
+    );
+
+    // Once TAP is verified, free submission with $0 OUSD wallet is 100% READY!
+    let g_ready = ctrl.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            wallet_balance_micro_usd: Some(0),
+            legal_accepted: Some(true),
+            task_id: Some(det_verified.summary.id.clone()),
+            task_chain_id: Some(4217),
+            task_requires_tap: true,
+            tap_verified: Some(true),
+            submit_requires_payment: Some(false),
+            entry_eligible: Some(true),
+            staged_artifact_count: Some(2),
+            staged_ready: Some(true),
+            required_fee_micro_usd: 10_000,
+            ..Default::default()
+        },
+    );
+    assert!(g_ready.goals["submitWork"].ready);
+
+    // Multi-artifact bundle: entry.md + valid GIF89a animated GIF stages, approves, and validates!
+    let md_art = ctrl
+        .stage_artifact_bytes_with_options(
+            &det_verified.summary.id,
+            b"# Meme Entry\n\n- Event: Example news\n- Joke: Punchline\n",
+            "entry.md",
+            "text/markdown",
+            "final",
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    let minimal_gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    assert!(is_verified_raster_media_bytes("image/gif", "meme.gif", minimal_gif));
+    let gif_art = ctrl
+        .stage_artifact_bytes_with_options(
+            &det_verified.summary.id,
+            minimal_gif,
+            "meme.gif",
+            "image/gif",
+            "attachment",
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+    let op = ctrl
+        .prepare_op(PrepareOpRequest {
+            kind: OpKind::SubmitWork,
+            task_id: Some(det_verified.summary.id.clone()),
+            worker_address: ctrl.config.wallet.wallet_address.clone(),
+            submission_id: None,
+            artifact_id: Some(md_art.artifact_id.clone()),
+            artifact_ids: vec![md_art.artifact_id.clone(), gif_art.artifact_id.clone()],
+            body: json!({}),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 0,
+        })
+        .unwrap();
+    let approved = ctrl.approve_op_with_biometric(op.op_id, None, true).unwrap();
+    assert_eq!(approved.effective_artifact_ids().len(), 2);
+    assert!(approved.approved_artifact_hashes.contains_key(&md_art.artifact_id));
+    assert!(approved.approved_artifact_hashes.contains_key(&gif_art.artifact_id));
+
+    // Verify ownerAction TAP refusal parsing
+    let api_err = TaskmarketApiError::from_response(
+        "/tasks/0x1/submissions/from-keys",
+        403,
+        &HeaderMap::new(),
+        json!({
+            "error": "Visa TAP verification required",
+            "taskmarket": { "reason": "task_requirement_not_met" },
+            "ownerAction": { "code": "tap_owner_verify", "message": "Verify card via Visa TAP" }
+        }),
+    );
+    assert_eq!(api_err.owner_action_code.as_deref(), Some("tap_owner_verify"));
+    let (code, slug, msg) = map_taskmarket_error_to_mcp(TaskmarketError::ApiError(Box::new(api_err)));
+    assert_eq!(code, 403);
+    assert_eq!(slug, "tm_tap_verification_required");
+    assert!(msg.contains("ENROL_TAP_KEY"));
 }
