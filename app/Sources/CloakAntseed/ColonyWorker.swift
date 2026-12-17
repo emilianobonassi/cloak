@@ -862,7 +862,7 @@ public final class ColonyWorker {
         _ = await send(["t": "response-error", "id": id, "message": message], on: conn, generation: generation)
     }
 
-    private static func parseUsageObject(_ data: Data?) -> [String: Any]? {
+    nonisolated private static func parseUsageObject(_ data: Data?) -> [String: Any]? {
         data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 

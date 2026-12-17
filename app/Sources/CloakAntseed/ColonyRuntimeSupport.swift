@@ -282,7 +282,7 @@ public enum ColonyEnvironmentDiagnostics {
                 let iface = String(cString: ptr.pointee.ifa_name)
                 guard iface.hasPrefix("utun") || iface.hasPrefix("ipsec") || iface.hasPrefix("ppp") else { continue }
                 let family = Int32(addr.pointee.sa_family)
-                if let ipStr = formatNonLinkLocalIP(addr: addr, family: family), !tunnels.contains(iface) {
+                if formatNonLinkLocalIP(addr: addr, family: family) != nil, !tunnels.contains(iface) {
                     tunnels.append(iface)
                 }
             }
