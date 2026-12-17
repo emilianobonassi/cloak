@@ -18,10 +18,6 @@
 - Updated Antseed Colony & Pearl inference copy, plus Chat, Cloud, Antseed icon, and update-banner fixes.
 ]]></description>
             <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.7-1636/Regents-Cloak-0.11.7-1636.dmg" length="111793651" type="application/octet-stream" sparkle:edSignature="k+AOSyPDhZzKpCsO3BcHX2OzGBVmODjCeMjiRYGu48ufMXWtF4k6CnGmdTsZ5YTnaofO97ArxRjSUUU5S23WDQ=="/>
-            <sparkle:deltas>
-                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.7-1636/Cloak1636-1634.delta" sparkle:deltaFrom="1634" length="45115891" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="qO7BCJeXXrf6ehEmTX10+0vfRwbIyCFAGcIkLR3lbJx/Vkzephj0BsXtPd8nYXRr9UtqcVigMLQpWVSpTMG6Dg=="/>
-                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.7-1636/Cloak1636-1632.delta" sparkle:deltaFrom="1632" length="45126764" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="cI1hHmUPyCjLegTvDqYTYZ7dhqaEwN4l4rtIR/A+PJXNiWszFD2Ip0OoJyx7mHB3I97pBDSok7hCH0+bU19BBA=="/>
-            </sparkle:deltas>
         </item>
         <item>
             <title>0.11.6</title>
