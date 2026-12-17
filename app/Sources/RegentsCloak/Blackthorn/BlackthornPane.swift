@@ -14,6 +14,7 @@ struct BlackthornPane: View {
     @State private var store = BlackthornStore.shared
     @State private var portDraft = "8000"
     @State private var dailyCapDraft = "10.00"
+    @State private var draftsDirty = false
     @State private var receiptSearch = ""
     @State private var showChecks = false
     @State private var showAdvanced = false
@@ -115,16 +116,18 @@ struct BlackthornPane: View {
         .textSelection(.enabled)
         .cloakExternalBrowserSheet($pendingExternalURL)
         .task(id: "\(isVisible)-\(settings.effectiveSecurityProfile.rawValue)-\(settings.offlineSessionEnforced)-\(torRunning)") {
-            guard isVisible else { return }
-            await store.refreshStatus(settings: settings, torRunning: torRunning)
-            syncDrafts()
-        }
-        .onChange(of: isVisible) { _, visible in
-            guard visible else { return }
-            Task {
-                await store.refreshStatus(settings: settings, torRunning: torRunning)
-                syncDrafts()
+            guard isVisible else {
+                store.invalidatePending(clearTransient: true)
+                return
             }
+            if !networkAllowed {
+                store.invalidatePending(clearTransient: true)
+            }
+            await store.refreshStatus(settings: settings, torRunning: torRunning)
+            syncDrafts(force: false)
+        }
+        .onDisappear {
+            store.invalidatePending(clearTransient: true)
         }
         .alert("Clear Blackthorn receipt list?", isPresented: $confirmClearReceipts) {
             Button("Clear Receipts", role: .destructive) {
@@ -183,13 +186,14 @@ struct BlackthornPane: View {
         Section {
             Row(
                 "GPU-only MPC & CC",
-                note: "Verifies bt-api.arcium.com/v1/attestation/policy against Arcium's Sigstore Rekor transparency log."
+                note: "Cross-checks bt-api.arcium.com/v1/attestation/policy against statement.json "
+                    + "(run `blackthorn verify` for full 11-step cryptographic checks)."
             ) {
                 HStack(spacing: 8) {
                     if let att = store.snapshot?.state.lastAttestation {
-                        CalmStatusLabel(att.verified ? "Verified" : "Mismatch", att.verified ? .ready : .attention)
+                        CalmStatusLabel(att.verified ? "Digest Matched" : "Mismatch", att.verified ? .ready : .attention)
                     }
-                    Button(store.busyOp == "verify" ? "Verifying…" : "Verify Attestation") {
+                    Button(store.busyOp == "verify" ? "Checking…" : "Check Policy") {
                         Task {
                             await store.verifyLiveAttestation(
                                 settings: settings,
@@ -242,15 +246,21 @@ struct BlackthornPane: View {
                     }
                 }
                 LabeledContent("MPC party roster") {
-                    Text(verbatim: "\(att.mpcPartyCount)/3 pinned Ed25519 keys")
-                        .foregroundStyle(.secondary)
+                    let rosterState = att.mpcRosterMatchesPinned ? "matched" : "mismatch"
+                    Text(verbatim: "\(att.mpcPartyCount)/3 pinned Ed25519 keys (\(rosterState))")
+                        .foregroundStyle(att.mpcRosterMatchesPinned ? Color.secondary : Color.orange)
                 }
-                if let rekor = att.rekorLogIndex {
-                    LabeledContent("Sigstore Rekor entry") {
-                        Text(verbatim: "#\(rekor)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                LabeledContent("Rekor bundle (unverified)") {
+                    let rekorText: String = if !att.transparencyLogged {
+                        "Statement mismatch"
+                    } else if let rekor = att.rekorLogIndex {
+                        "#\(rekor) (metadata only)"
+                    } else {
+                        "Not fetched (run blackthorn verify)"
                     }
+                    Text(verbatim: rekorText)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
                 SettingsDisclosureButton(
                     title: "Checks (\(att.checks.count + att.cliChecks.count))",
@@ -284,7 +294,7 @@ struct BlackthornPane: View {
                     pendingExternalURL = Self.docsURL
                 }
                 .buttonStyle(.link)
-                Button("Sigstore Transparency Log ↗") {
+                Button("Transparency Repository ↗") {
                     pendingExternalURL = Self.transparencyURL
                 }
                 .buttonStyle(.link)
@@ -333,7 +343,7 @@ struct BlackthornPane: View {
             SettingsDisclosureButton(title: "Bridge Port, Spend Caps & Receipts", isExpanded: $showAdvanced)
             if showAdvanced {
                 Toggle(
-                    "Route remote attestation over Tor",
+                    "Route policy checks over Tor",
                     isOn: Binding(
                         get: { settings.blackthornTor },
                         set: { next in
@@ -347,6 +357,7 @@ struct BlackthornPane: View {
                         }
                     )
                 )
+                .disabled(store.busyOp != nil)
                 Toggle(
                     isOn: Binding(
                         get: { settings.blackthornRequireAttestation },
@@ -362,21 +373,24 @@ struct BlackthornPane: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Require verified attestation")
-                        Text("Flags readiness when live GPU-CC and Sigstore checks have not passed.")
+                        Text("Require policy digest check (readiness)")
+                        Text("Flags readiness when the live GPU-CC policy and statement.json cross-check have not passed.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
+                .disabled(store.busyOp != nil)
                 LabeledContent("Bridge port (127.0.0.1)") {
                     TextField("8000", text: $portDraft)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 96)
+                        .onChange(of: portDraft) { _, _ in draftsDirty = true }
                 }
-                LabeledContent("Daily local cap (USD)") {
+                LabeledContent("Daily local cap (USD, readiness; 0 = off)") {
                     TextField("10.00", text: $dailyCapDraft)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 96)
+                        .onChange(of: dailyCapDraft) { _, _ in draftsDirty = true }
                 }
                 HStack {
                     if let spend = store.snapshot?.spend {
@@ -444,8 +458,7 @@ struct BlackthornPane: View {
                 Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button(copiedCommand == key ? "Copied" : "Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(command, forType: .string)
+                    Clipboard.copy(command)
                     copiedCommand = key
                 }
                 .controlSize(.mini)
@@ -458,7 +471,8 @@ struct BlackthornPane: View {
         }
     }
 
-    private func syncDrafts() {
+    private func syncDrafts(force: Bool) {
+        guard force || !draftsDirty else { return }
         if let cfg = store.snapshot?.state.config {
             portDraft = String(cfg.bridgePort)
             let dollars = Decimal(cfg.dailySpendCapMicroUsd) / Decimal(1_000_000)
@@ -466,15 +480,49 @@ struct BlackthornPane: View {
         } else {
             portDraft = String(settings.blackthornPort)
         }
+        draftsDirty = false
+    }
+
+    private static func parseStrictPort(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber),
+              let port = Int(trimmed), (1024...65535).contains(port)
+        else { return nil }
+        return port
+    }
+
+    private static func parseStrictUSDToMicro(_ raw: String) -> UInt64? {
+        let maxCapMicro: UInt64 = 1_000_000_000_000
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII) else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return nil }
+        let wholeStr = parts[0]
+        let fracStr = parts.count == 2 ? parts[1] : ""
+        guard !wholeStr.isEmpty, wholeStr.allSatisfy(\.isNumber) else { return nil }
+        if parts.count == 2 {
+            guard !fracStr.isEmpty, fracStr.count <= 6, fracStr.allSatisfy(\.isNumber) else { return nil }
+        }
+        let paddedFrac = String(fracStr) + String(repeating: "0", count: 6 - fracStr.count)
+        guard let whole = UInt64(wholeStr), let frac = UInt64(paddedFrac) else { return nil }
+        let (scaled, overflow1) = whole.multipliedReportingOverflow(by: 1_000_000)
+        guard !overflow1 else { return nil }
+        let (total, overflow2) = scaled.addingReportingOverflow(frac)
+        guard !overflow2, total <= maxCapMicro else { return nil }
+        return total
     }
 
     private func savePortAndCap() {
-        let trimmedPort = portDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedPort = Int(trimmedPort), parsedPort >= 1024, parsedPort <= 65535 else {
+        guard let parsedPort = Self.parseStrictPort(portDraft) else {
+            store.setValidationError("Bridge port must be a whole number between 1024 and 65535.")
             return
         }
-        let trimmedCap = dailyCapDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let capMicro = ArcUSDC.parseUSD(trimmedCap)?.microUnits ?? 0
+        guard let capMicro = Self.parseStrictUSDToMicro(dailyCapDraft) else {
+            store.setValidationError(
+                "Daily cap must be 0 (unlimited) or a USD amount up to 1,000,000 (max 6 decimals)."
+            )
+            return
+        }
         Task {
             await store.saveConfig(
                 settings: settings,
@@ -482,6 +530,9 @@ struct BlackthornPane: View {
                 bridgePort: parsedPort,
                 dailySpendCapMicroUSD: capMicro
             )
+            if store.errorMessage == nil {
+                syncDrafts(force: true)
+            }
         }
     }
 

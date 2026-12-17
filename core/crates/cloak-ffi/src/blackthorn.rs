@@ -109,22 +109,62 @@ pub(crate) fn dispatch(
                 #[serde(default)] tor_socks_proxy: Option<String>,
                 #[serde(default)] include_cli_verify: bool
             );
+            let persisted = load_blackthorn_state(&p.data_dir);
+            if persisted.config.via_tor_attestation && !p.via_tor {
+                return Err(FfiError::new(
+                    "blackthorn_tor_downgrade_blocked",
+                    "Blackthorn Tor routing is enabled; refusing to downgrade to direct HTTPS.",
+                ));
+            }
+            let effective_tor = p.via_tor || persisted.config.via_tor_attestation;
             let (profile, offline) = clamp_policy(p.security_profile, p.offline_session_enforced);
             let mut bundle = runtime()
                 .block_on(fetch_and_verify_blackthorn_attestation(
                     profile,
                     offline,
-                    p.via_tor,
+                    effective_tor,
                     p.tor_socks_proxy.as_deref(),
                 ))
                 .map_err(|e| FfiError::new(e.code(), e.to_string()))?;
-            // Skip invoking the external `blackthorn` CLI when Tor is required so
-            // it can never open a direct clearnet connection bypassing Tor.
+            let (mid_profile, mid_offline) =
+                clamp_policy(p.security_profile, p.offline_session_enforced);
+            let mid_tor = load_blackthorn_state(&p.data_dir)
+                .config
+                .via_tor_attestation;
+            if mid_profile != SecurityProfile::PrivateCloud || mid_offline {
+                return Err(FfiError::new(
+                    "blackthorn_posture_changed",
+                    "Blackthorn check cancelled after security posture changed.",
+                ));
+            }
+            if mid_tor && !effective_tor {
+                return Err(FfiError::new(
+                    "blackthorn_tor_downgrade_blocked",
+                    "Blackthorn Tor routing was enabled during check; discarding direct result.",
+                ));
+            }
+            // Skip invoking external `blackthorn` CLI when Tor is enabled so it
+            // can never open a direct clearnet connection bypassing Tor.
             if p.include_cli_verify
-                && !p.via_tor
-                && let Ok(cli_checks) = run_blackthorn_cli_verify(profile, offline)
+                && !effective_tor
+                && !mid_tor
+                && let Ok(cli_checks) = run_blackthorn_cli_verify(mid_profile, mid_offline)
             {
                 bundle.cli_checks = cli_checks;
+            }
+            let (post_profile, post_offline) =
+                clamp_policy(p.security_profile, p.offline_session_enforced);
+            let post_tor = load_blackthorn_state(&p.data_dir)
+                .config
+                .via_tor_attestation;
+            if post_profile != SecurityProfile::PrivateCloud
+                || post_offline
+                || (post_tor && !effective_tor)
+            {
+                return Err(FfiError::new(
+                    "blackthorn_posture_changed",
+                    "Blackthorn check cancelled before saving after posture changed.",
+                ));
             }
             let saved = bundle.clone();
             let _ = mutate_blackthorn_state(&p.data_dir, |st| {

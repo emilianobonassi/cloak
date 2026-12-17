@@ -6,6 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use crate::app_platform::validate_remote_domain_mcp_call;
 use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 
@@ -99,8 +100,11 @@ pub fn evaluate_blackthorn_readiness(
         push_blk(
             "attestation_unverified",
             "Blackthorn GPU-CC + 3-party MPC policy has not been verified yet.".into(),
-            "Click Verify Attestation in Cloud AI -> Blackthorn to check live policy & Sigstore log."
-                .into(),
+            concat!(
+                "Click Check Policy in Cloud AI -> Blackthorn to cross-check the live policy ",
+                "against statement.json (use `blackthorn verify` for full cryptographic checks)."
+            )
+            .into(),
             "cloud.blackthorn",
         );
     }
@@ -195,10 +199,19 @@ pub fn dispatch_blackthorn_mcp_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, BlackthornError> {
-    if ctx.offline_session_enforced && ctx.is_remote_lease {
-        return Err(BlackthornError::OfflineBlocked(
-            "Offline Session blocks remote MCP access to Blackthorn tools.".into(),
-        ));
+    if ctx.is_remote_lease
+        && let Err((_, _, msg)) = validate_remote_domain_mcp_call(
+            name,
+            true,
+            Some(ctx.security_profile),
+            ctx.offline_session_enforced,
+        )
+    {
+        return Err(if ctx.offline_session_enforced {
+            BlackthornError::OfflineBlocked(msg)
+        } else {
+            BlackthornError::ProfileBlocked(msg)
+        });
     }
     let state = load_blackthorn_state(ctx.data_dir);
     let now = Utc::now();
@@ -240,9 +253,15 @@ pub fn dispatch_blackthorn_mcp_tool(
             }
         })),
         "cloak_blackthorn_quote" => {
+            const MAX_QUOTE_PROMPT_BYTES: usize = 512 * 1024;
             let prompt = args.get("prompt").and_then(Value::as_str).ok_or_else(|| {
                 BlackthornError::InvalidRequest("Missing required `prompt`.".into())
             })?;
+            if prompt.len() > MAX_QUOTE_PROMPT_BYTES {
+                return Err(BlackthornError::InvalidRequest(
+                    "Prompt exceeds 512 KiB quote inspection limit.".into(),
+                ));
+            }
             let model = args
                 .get("model")
                 .and_then(Value::as_str)
@@ -297,7 +316,10 @@ pub fn dispatch_blackthorn_mcp_tool(
                 "attestation": state.last_attestation,
                 "transparencyRepoUrl": BLACKTHORN_TRANSPARENCY_REPO_URL,
                 "docsUrl": BLACKTHORN_DOCS_URL,
-                "note": "Use Cloud AI -> Blackthorn -> Verify Attestation to fetch live policy and Sigstore transparency proof."
+                "note": concat!(
+                    "Use Cloud AI -> Blackthorn -> Check Policy for a live statement.json ",
+                    "digest cross-check, or `blackthorn verify` for full cryptographic proofs."
+                )
             }))
         }
         "cloak_blackthorn_audit_receipts" => {

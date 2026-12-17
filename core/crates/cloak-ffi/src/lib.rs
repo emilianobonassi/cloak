@@ -499,6 +499,31 @@ mod tests {
         assert!(bt_cleared["receipts"].as_array().unwrap().is_empty());
         assert_eq!(bt_cleared["spendLedger"]["totalRequests"], 1);
         assert_eq!(bt_cleared["spendLedger"]["totalCachedTokens"], 800);
+        // P1-2: persisted viaTorAttestation cannot be downgraded to direct HTTPS via FFI.
+        call_err(
+            "blackthorn.verify_live",
+            json!({
+                "dataDir": bt_dir.path(),
+                "securityProfile": "privateCloud",
+                "offlineSessionEnforced": false,
+                "viaTor": false,
+                "includeCliVerify": true
+            }),
+        );
+        // Remote MCP lease is refused for blackthorn domain tools (remoteAllowedByDefault = false).
+        call_err(
+            "blackthorn.mcp_dispatch",
+            json!({
+                "dataDir": bt_dir.path(),
+                "name": "cloak_blackthorn_status",
+                "arguments": {},
+                "securityProfile": "privateCloud",
+                "hasApiKey": true,
+                "isRemoteLease": true,
+                "offlineSessionEnforced": false,
+                "torRunning": false
+            }),
+        );
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
         assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);

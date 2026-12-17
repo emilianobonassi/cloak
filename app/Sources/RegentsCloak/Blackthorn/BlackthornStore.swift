@@ -143,6 +143,24 @@ final class BlackthornStore {
 
     private var dataDir: String { Launch.layout.support.path }
 
+    func invalidatePending(clearTransient: Bool) {
+        statusGen &+= 1
+        verifyGen &+= 1
+        probeGen &+= 1
+        saveGen &+= 1
+        busyOp = nil
+        if clearTransient {
+            bridgeProbe = nil
+            errorMessage = nil
+            statusBanner = nil
+        }
+    }
+
+    func setValidationError(_ message: String) {
+        errorMessage = message
+        statusBanner = nil
+    }
+
     func refreshStatus(settings: AppSettings, torRunning: Bool) async {
         statusGen &+= 1
         let gen = statusGen
@@ -194,6 +212,7 @@ final class BlackthornStore {
         let proxy = torSocket
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
+        let torUp = proxy != nil
         let params = Params(
             dataDir: dataDir,
             securityProfile: settings.effectiveSecurityProfile.rawValue,
@@ -209,7 +228,7 @@ final class BlackthornStore {
             )
             guard gen == verifyGen else { return }
             statusBanner = bundle.summary
-            await refreshStatus(settings: settings, torRunning: torSocket != nil)
+            await refreshStatus(settings: settings, torRunning: torUp)
         } catch {
             guard gen == verifyGen else { return }
             errorMessage = error.localizedDescription

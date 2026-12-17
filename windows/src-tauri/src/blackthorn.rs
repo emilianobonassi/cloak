@@ -40,6 +40,49 @@ fn has_blackthorn_key(rt: &CloakRuntime) -> bool {
         .unwrap_or(false)
 }
 
+const TOR_DOWNGRADE_REFUSAL: &str =
+    "Blackthorn Tor routing is enabled; refusing to downgrade to direct HTTPS.";
+
+fn parse_optional_port(p: &Value) -> Result<Option<u16>, AppError> {
+    let Some(raw) = p.get("bridgePort") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let val = raw
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| {
+            AppError::InvalidInput("Bridge port must be an integer between 1024 and 65535.".into())
+        })?;
+    validate_blackthorn_port(val)
+        .map(Some)
+        .map_err(|e| AppError::InvalidInput(e.to_string()))
+}
+
+fn parse_optional_u64_field(p: &Value, key: &str, label: &str) -> Result<Option<u64>, AppError> {
+    let Some(raw) = p.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    raw.as_u64().map(Some).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "{label} must be a non-negative whole number of micro-USD."
+        ))
+    })
+}
+
+fn resolve_blackthorn_via_tor(
+    cfg_tor: bool,
+    persisted_tor: bool,
+    p: &Value,
+) -> Result<bool, AppError> {
+    crate::platform_io::resolve_via_tor(cfg_tor || persisted_tor, p, TOR_DOWNGRADE_REFUSAL)
+}
+
 #[tauri::command]
 pub async fn blackthorn_action(
     app: AppHandle,
@@ -85,10 +128,7 @@ pub async fn blackthorn_action(
             }))
         }
         "save_config" => {
-            let port_opt = p
-                .get("bridgePort")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok());
+            let port_opt = parse_optional_port(&p)?;
             let model_opt = p
                 .get("selectedModelId")
                 .and_then(Value::as_str)
@@ -96,8 +136,10 @@ pub async fn blackthorn_action(
                 .filter(|s| !s.is_empty());
             let via_tor_opt = p.get("viaTorAttestation").and_then(Value::as_bool);
             let req_att_opt = p.get("requireVerifiedAttestation").and_then(Value::as_bool);
-            let daily_cap_opt = p.get("dailySpendCapMicroUsd").and_then(Value::as_u64);
-            let per_req_cap_opt = p.get("perRequestCapMicroUsd").and_then(Value::as_u64);
+            let daily_cap_opt =
+                parse_optional_u64_field(&p, "dailySpendCapMicroUsd", "Daily local spend cap")?;
+            let per_req_cap_opt =
+                parse_optional_u64_field(&p, "perRequestCapMicroUsd", "Per-request spend cap")?;
 
             let next = mutate_blackthorn_state(&runtime.data_dir, |st| {
                 if let Some(port) = port_opt {
@@ -136,10 +178,8 @@ pub async fn blackthorn_action(
         }
         "verify_live" => {
             let cur = load_blackthorn_state(&runtime.data_dir);
-            let via_tor = p
-                .get("viaTor")
-                .and_then(Value::as_bool)
-                .unwrap_or(cur.config.via_tor_attestation);
+            let via_tor =
+                resolve_blackthorn_via_tor(cfg.blackthorn_tor, cur.config.via_tor_attestation, &p)?;
             let include_cli = p
                 .get("includeCliVerify")
                 .and_then(Value::as_bool)
@@ -153,18 +193,28 @@ pub async fn blackthorn_action(
             )
             .await
             .map_err(|e| AppError::Runtime(e.to_string()))?;
-            let live_cfg = runtime.door_state.config();
-            let live_profile = live_cfg.effective_security_profile();
-            let live_offline = live_cfg.offline_session_enforced;
-            if live_profile != cloak_core::SecurityProfile::PrivateCloud || live_offline {
+            let mid_cfg = runtime.door_state.config();
+            let mid_profile = mid_cfg.effective_security_profile();
+            let mid_offline = mid_cfg.offline_session_enforced;
+            let mid_persisted_tor = load_blackthorn_state(&runtime.data_dir)
+                .config
+                .via_tor_attestation;
+            let mid_tor = mid_cfg.blackthorn_tor || mid_persisted_tor;
+            if mid_profile != cloak_core::SecurityProfile::PrivateCloud || mid_offline {
                 return Err(AppError::SecurityProfileBlocked(
-                    "Blackthorn attestation check cancelled after posture changed.".into(),
+                    "Blackthorn policy check cancelled after posture changed.".into(),
+                ));
+            }
+            if mid_tor && !via_tor {
+                return Err(AppError::SecurityProfileBlocked(
+                    "Blackthorn Tor routing was enabled during check; discarding direct result."
+                        .into(),
                 ));
             }
             // Never invoke external `blackthorn` CLI when Tor routing is enabled.
-            if include_cli && !via_tor {
+            if include_cli && !via_tor && !mid_tor {
                 let cli_res = tokio::task::spawn_blocking(move || {
-                    run_blackthorn_cli_verify(live_profile, live_offline)
+                    run_blackthorn_cli_verify(mid_profile, mid_offline)
                 })
                 .await
                 .ok()
@@ -172,6 +222,21 @@ pub async fn blackthorn_action(
                 if let Some(checks) = cli_res {
                     bundle.cli_checks = checks;
                 }
+            }
+            let post_cfg = runtime.door_state.config();
+            let post_profile = post_cfg.effective_security_profile();
+            let post_offline = post_cfg.offline_session_enforced;
+            let post_tor = post_cfg.blackthorn_tor
+                || load_blackthorn_state(&runtime.data_dir)
+                    .config
+                    .via_tor_attestation;
+            if post_profile != cloak_core::SecurityProfile::PrivateCloud
+                || post_offline
+                || (post_tor && !via_tor)
+            {
+                return Err(AppError::SecurityProfileBlocked(
+                    "Blackthorn policy check cancelled before saving after posture changed.".into(),
+                ));
             }
             let saved = bundle.clone();
             let _ = mutate_blackthorn_state(&runtime.data_dir, |st| {
@@ -182,14 +247,18 @@ pub async fn blackthorn_action(
         }
         "probe_bridge" => {
             let cur = load_blackthorn_state(&runtime.data_dir);
-            let port = p
-                .get("bridgePort")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok())
-                .unwrap_or(cur.config.bridge_port);
+            let port = parse_optional_port(&p)?.unwrap_or(cur.config.bridge_port);
             let probe = probe_blackthorn_bridge(profile, offline, port)
                 .await
                 .map_err(|e| AppError::Runtime(e.to_string()))?;
+            let post_cfg = runtime.door_state.config();
+            if post_cfg.effective_security_profile() != cloak_core::SecurityProfile::PrivateCloud
+                || post_cfg.offline_session_enforced
+            {
+                return Err(AppError::SecurityProfileBlocked(
+                    "Blackthorn bridge probe cancelled after posture changed.".into(),
+                ));
+            }
             let models_copy = probe.models.clone();
             let checked_copy = probe.checked_at.clone();
             let _ = mutate_blackthorn_state(&runtime.data_dir, |st| {
@@ -207,5 +276,71 @@ pub async fn blackthorn_action(
         other => Err(AppError::Runtime(format!(
             "Unsupported Blackthorn action: {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackthorn_tor_setting_cannot_be_downgraded_by_ipc_param() {
+        assert!(matches!(
+            resolve_blackthorn_via_tor(true, false, &json!({ "viaTor": false })),
+            Err(AppError::SecurityProfileBlocked(_))
+        ));
+        assert!(matches!(
+            resolve_blackthorn_via_tor(false, true, &json!({ "viaTor": false })),
+            Err(AppError::SecurityProfileBlocked(_))
+        ));
+        assert!(matches!(
+            resolve_blackthorn_via_tor(true, true, &json!({ "via_tor": false })),
+            Err(AppError::SecurityProfileBlocked(_))
+        ));
+        assert!(resolve_blackthorn_via_tor(false, true, &json!({})).unwrap());
+        assert!(resolve_blackthorn_via_tor(false, false, &json!({ "viaTor": true })).unwrap());
+        assert!(!resolve_blackthorn_via_tor(false, false, &json!({})).unwrap());
+    }
+
+    #[test]
+    fn blackthorn_save_config_rejects_invalid_port_and_spend_caps() {
+        assert_eq!(parse_optional_port(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_optional_port(&json!({ "bridgePort": 8123 })).unwrap(),
+            Some(8123)
+        );
+        for bad in [
+            json!({ "bridgePort": 80 }),
+            json!({ "bridgePort": 70000 }),
+            json!({ "bridgePort": -1 }),
+            json!({ "bridgePort": 8000.5 }),
+            json!({ "bridgePort": "8000abc" }),
+        ] {
+            assert!(matches!(
+                parse_optional_port(&bad),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+
+        assert_eq!(
+            parse_optional_u64_field(
+                &json!({ "dailySpendCapMicroUsd": 0 }),
+                "dailySpendCapMicroUsd",
+                "Cap"
+            )
+            .unwrap(),
+            Some(0)
+        );
+        for bad in [
+            json!({ "dailySpendCapMicroUsd": -5 }),
+            json!({ "dailySpendCapMicroUsd": 12.5 }),
+            json!({ "dailySpendCapMicroUsd": "10abc" }),
+            json!({ "dailySpendCapMicroUsd": 1e30 }),
+        ] {
+            assert!(matches!(
+                parse_optional_u64_field(&bad, "dailySpendCapMicroUsd", "Cap"),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
     }
 }

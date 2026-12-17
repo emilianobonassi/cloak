@@ -133,7 +133,7 @@ function paranoidBoundaryNoteForRoute(route: string): string {
   if (lower.includes("blackthorn")) {
     return (
       "Routed via your local Blackthorn E2EE bridge (NVIDIA GPU-only CC + 3-party Arcium MPC; no CPU TEE). " +
-      "Cloak checks the public Sigstore policy and records local bridge receipts."
+      "Cloak cross-checks the public policy digest and records local bridge receipts."
     );
   }
   if (lower.includes("phala") || lower.includes("orbio") || lower.includes("opengradient")) {

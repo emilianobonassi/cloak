@@ -23,6 +23,7 @@ pub mod policy;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
 use reqwest::Url;
@@ -395,6 +396,11 @@ pub fn save_blackthorn_state(
     write_owner_only_atomically(&path, &bytes).map_err(|e| BlackthornError::IoError(e.to_string()))
 }
 
+fn state_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Field-scoped atomic state mutation that bumps `revision` against live disk state.
 pub fn mutate_blackthorn_state<F>(
     data_dir: &Path,
@@ -403,6 +409,9 @@ pub fn mutate_blackthorn_state<F>(
 where
     F: FnOnce(&mut BlackthornPersistedState) -> Result<(), BlackthornError>,
 {
+    let _guard = state_io_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut live = load_blackthorn_state(data_dir);
     mutator(&mut live)?;
     live.revision = live.revision.saturating_add(1);

@@ -107,6 +107,11 @@ pub fn parse_gateway_policy(policy_txt: &str) -> Result<BlackthornPolicySummary,
             continue;
         }
         if let Some(val) = line.strip_prefix("root=") {
+            if gpu_root.is_some() {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy contains a duplicate `root=` digest.".into(),
+                ));
+            }
             let trimmed = val.trim().to_ascii_lowercase();
             if !is_hex_len(&trimmed, 96) {
                 return Err(BlackthornError::PolicyParseError(
@@ -118,24 +123,35 @@ pub fn parse_gateway_policy(policy_txt: &str) -> Result<BlackthornPolicySummary,
         } else if let Some(val) = line.strip_prefix("secret=") {
             secret_label = val.rsplit(':').next().map(|s| s.trim().to_string());
         } else if let Some(val) = line.strip_prefix("program=") {
-            if let Some((_, digest)) = val.split_once(':') {
-                if !is_hex_len(digest.trim(), 64) {
-                    return Err(BlackthornError::PolicyParseError(
-                        "Blackthorn policy contains a malformed `program=` SHA-256 digest.".into(),
-                    ));
-                }
-                pinned_program_writes += 1;
+            let Some((_, digest)) = val.split_once(':') else {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy `program=` line must use `addr:sha256` format.".into(),
+                ));
+            };
+            if !is_hex_len(digest.trim(), 64) {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy contains a malformed `program=` SHA-256 digest.".into(),
+                ));
             }
+            pinned_program_writes += 1;
         } else if let Some(val) = line.strip_prefix("launch=") {
-            if let Some((_, digest)) = val.split_once(':') {
-                if !is_hex_len(digest.trim(), 64) {
-                    return Err(BlackthornError::PolicyParseError(
-                        "Blackthorn policy contains a malformed `launch=` SHA-256 digest.".into(),
-                    ));
-                }
-                pinned_launch_writes += 1;
+            let Some((_, digest)) = val.split_once(':') else {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy `launch=` line must use `addr:sha256` format.".into(),
+                ));
+            };
+            if !is_hex_len(digest.trim(), 64) {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy contains a malformed `launch=` SHA-256 digest.".into(),
+                ));
             }
+            pinned_launch_writes += 1;
         } else if let Some(val) = line.strip_prefix("model=") {
+            if model_weights_sha256.is_some() {
+                return Err(BlackthornError::PolicyParseError(
+                    "Blackthorn policy contains a duplicate `model=` digest.".into(),
+                ));
+            }
             let trimmed = val.trim().to_ascii_lowercase();
             if !is_hex_len(&trimmed, 64) {
                 return Err(BlackthornError::PolicyParseError(
@@ -273,6 +289,7 @@ pub fn verify_policy_against_transparency(
         .map(|p| p.to_ascii_lowercase())
         .collect();
 
+    let format_ok = stmt.format == "blackthorn-release/1";
     let digest_ok = stmt.policy_sha256 == policy.policy_sha256;
     let host_ok = stmt
         .hosts
@@ -349,21 +366,45 @@ pub fn verify_policy_against_transparency(
             },
         },
         BlackthornVerifyCheck {
-            name: "Sigstore Rekor log".into(),
-            ok: digest_ok && rekor_log_index.is_some(),
-            detail: match rekor_log_index {
-                Some(idx) => format!(
-                    "Logged in Sigstore Rekor (entry {idx}, released {})",
-                    stmt.released.as_deref().unwrap_or("unknown")
-                ),
-                None => {
-                    "Transparency statement matched; Sigstore Rekor bundle not inspected".into()
+            name: "Statement format".into(),
+            ok: format_ok,
+            detail: if format_ok {
+                "Matches expected `blackthorn-release/1` schema".into()
+            } else {
+                format!(
+                    "Unexpected statement format `{}` (expected `blackthorn-release/1`)",
+                    stmt.format
+                )
+            },
+        },
+        BlackthornVerifyCheck {
+            name: "Sigstore Rekor bundle".into(),
+            ok: false,
+            detail: if !format_ok || !digest_ok {
+                concat!(
+                    "Statement did not match policy digest; Rekor metadata skipped. ",
+                    "Run `blackthorn verify` for full 11-step cryptographic verification."
+                )
+                .into()
+            } else {
+                match rekor_log_index {
+                    Some(idx) => format!(
+                        "Unverified entry #{idx} (released {}) — JSON metadata only; \
+                         run `blackthorn verify` for cryptographic Sigstore/Rekor proof checks.",
+                        stmt.released.as_deref().unwrap_or("unknown")
+                    ),
+                    None => concat!(
+                        "statement.json digest matched; no Sigstore bundle fetched. ",
+                        "Run `blackthorn verify` for full 11-step cryptographic verification."
+                    )
+                    .into(),
                 }
             },
         },
     ];
 
-    let all_core_ok = digest_ok
+    let all_core_ok = format_ok
+        && digest_ok
         && host_ok
         && roster_ok
         && model_ok
@@ -371,7 +412,7 @@ pub fn verify_policy_against_transparency(
         && engine_writes_ok;
     let summary = if all_core_ok {
         format!(
-            "Verified GPU-only CC + {}-party MPC policy ({}…) · {}",
+            "Policy digest & statement.json matched ({}-party MPC, {}…) · {}",
             stmt.parties.len(),
             &policy.policy_sha256[..10],
             transparency_model_name
@@ -379,8 +420,7 @@ pub fn verify_policy_against_transparency(
                 .unwrap_or("pinned weights")
         )
     } else {
-        "Blackthorn policy verification found a mismatch; refusing unverified hardware state."
-            .into()
+        "Blackthorn policy cross-check found a mismatch; refusing unverified policy state.".into()
     };
 
     Ok(BlackthornAttestationBundle {
@@ -389,11 +429,13 @@ pub fn verify_policy_against_transparency(
         host: expected_host.to_string(),
         via_tor,
         cpu_tee_in_trust_chain: false,
-        trust_model_summary:
-            "Trust split across NVIDIA GPU Confidential Computing and Arcium 3-party MPC — zero CPU TEE and zero host plaintext."
-                .into(),
+        trust_model_summary: concat!(
+            "Pinned-HTTPS statement.json digest cross-check (no CPU TEE; NVIDIA GPU CC + ",
+            "Arcium 3-party MPC). Run `blackthorn verify` for full cryptographic attestation."
+        )
+        .into(),
         policy,
-        transparency_logged: digest_ok,
+        transparency_logged: format_ok && digest_ok,
         transparency_release_date: stmt.released,
         transparency_source_revision: stmt.source_revision,
         transparency_model_name,
@@ -572,5 +614,63 @@ mod tests {
         .unwrap();
         assert!(!wrong_roster.verified);
         assert!(!wrong_roster.mpc_roster_matches_pinned);
+
+        let rekor_check = bundle
+            .checks
+            .iter()
+            .find(|c| c.name == "Sigstore Rekor bundle")
+            .unwrap();
+        assert!(!rekor_check.ok);
+        assert!(!rekor_check.detail.contains("digest matched"));
+    }
+
+    #[test]
+    fn rejects_invalid_format_duplicates_and_malformed_program_launch_lines() {
+        let bad_fmt = SAMPLE_STATEMENT.replace("blackthorn-release/1", "blackthorn-release/99");
+        let res = verify_policy_against_transparency(
+            SAMPLE_LIVE_POLICY,
+            &bad_fmt,
+            None,
+            "bt-api.arcium.com",
+            None,
+            false,
+            "2026-12-17T00:00:00Z".into(),
+        )
+        .unwrap();
+        assert!(!res.verified);
+        assert!(!res.transparency_logged);
+
+        let dup_root = format!("{SAMPLE_LIVE_POLICY}root={}\n", "a".repeat(96));
+        assert!(parse_gateway_policy(&dup_root).is_err());
+
+        let dup_model = format!("{SAMPLE_LIVE_POLICY}model={}\n", "b".repeat(64));
+        assert!(parse_gateway_policy(&dup_model).is_err());
+
+        let bad_prog = format!("{SAMPLE_LIVE_POLICY}program=missingcolon\n");
+        assert!(parse_gateway_policy(&bad_prog).is_err());
+
+        let bad_launch = format!("{SAMPLE_LIVE_POLICY}launch=missingcolon\n");
+        assert!(parse_gateway_policy(&bad_launch).is_err());
+
+        let sigstore = r#"{"verificationMaterial":{"tlogEntries":[{"logIndex":"42"}]}}"#;
+        let ok_bundle = verify_policy_against_transparency(
+            SAMPLE_LIVE_POLICY,
+            SAMPLE_STATEMENT,
+            Some(sigstore),
+            "bt-api.arcium.com",
+            None,
+            false,
+            "2026-12-17T00:00:00Z".into(),
+        )
+        .unwrap();
+        let rekor = ok_bundle
+            .checks
+            .iter()
+            .find(|c| c.name == "Sigstore Rekor bundle")
+            .unwrap();
+        assert!(
+            !rekor.ok,
+            "unverified JSON metadata must never claim cryptographic verification"
+        );
     }
 }

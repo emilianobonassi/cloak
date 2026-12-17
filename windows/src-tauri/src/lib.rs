@@ -519,7 +519,16 @@ impl CloakRuntime {
                 }
             });
         });
-        door_state.set_context_backend(Arc::new(parity_070::TauriContextBackend::new(Arc::clone(&parity), door_state.clone(), Arc::clone(&rag_index)).with_taskmarket_runtime(Arc::clone(&tor_manager), Arc::clone(&taskmarket_gate)).with_taskmarket_proposal_hook(proposal_hook)));
+        door_state.set_context_backend(Arc::new(
+            parity_070::TauriContextBackend::new(
+                Arc::clone(&parity),
+                door_state.clone(),
+                Arc::clone(&rag_index),
+            )
+            .with_credentials(Arc::clone(&credentials))
+            .with_taskmarket_runtime(Arc::clone(&tor_manager), Arc::clone(&taskmarket_gate))
+            .with_taskmarket_proposal_hook(proposal_hook),
+        ));
         let memory_governor = Arc::new(cloak_core::MemoryGovernor::default());
         memory_governor.set_heavy_idle_timeout(door_state.config().free_memory.after());
         if let Some(gib) = detect_system_memory_gib() { memory_governor.set_memory_budget(gib.saturating_mul(1_073_741_824), if gib >= 24 { 2u64 << 30 } else { 1u64 << 30 }, 0, 2u64 << 30); }

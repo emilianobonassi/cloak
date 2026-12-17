@@ -24,9 +24,17 @@ async fn blackthorn_compat_stream_delivers_sse_and_restores_redacted_aliases() {
         "/v1/chat/completions",
         post(|| async {
             let sse = concat!(
-                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"}}]}\n\n",
-                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[EMAIL_1]!\"}}]}\n\n",
-                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"total_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":90}}}\n\n",
+                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",",
+                "\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,",
+                "\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"}}]}\n\n",
+                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",",
+                "\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,",
+                "\"delta\":{\"content\":\"[EMAIL_1]!\"}}]}\n\n",
+                "data: {\"id\":\"bt-1\",\"object\":\"chat.completion.chunk\",",
+                "\"model\":\"qwen4-35b-a3b-bllm\",\"choices\":[{\"index\":0,",
+                "\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{",
+                "\"prompt_tokens\":120,\"completion_tokens\":8,\"total_tokens\":128,",
+                "\"prompt_tokens_details\":{\"cached_tokens\":90}}}\n\n",
                 "data: [DONE]\n\n",
             );
             ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()

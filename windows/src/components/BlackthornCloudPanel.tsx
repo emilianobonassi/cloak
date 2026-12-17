@@ -41,6 +41,24 @@ const DOCS_URL = "https://docs.arcium.com/blackthorn";
 const TRANSPARENCY_URL = "https://github.com/arcium-hq/blackthorn-transparency";
 const DEFAULT_MODEL = "qwen4-35b-a3b-bllm";
 
+const MAX_DAILY_CAP_MICRO_USD = 1_000_000_000_000; // $1,000,000.00 local cap ceiling
+
+function parseStrictPort(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1024 && n <= 65535 ? n : null;
+}
+
+function parseStrictUsdToMicro(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(trimmed)) return null;
+  const [wholeStr, fracStr = ""] = trimmed.split(".");
+  const micro = BigInt(wholeStr) * 1_000_000n + BigInt(fracStr.padEnd(6, "0"));
+  if (micro < 0n || micro > BigInt(MAX_DAILY_CAP_MICRO_USD)) return null;
+  return Number(micro);
+}
+
 export function BlackthornCloudPanel({
   state,
   creds,
@@ -66,6 +84,7 @@ export function BlackthornCloudPanel({
   const verifyGenRef = useRef(0);
   const probeGenRef = useRef(0);
   const saveGenRef = useRef(0);
+  const draftsDirtyRef = useRef(false);
 
   const profile = state.securityProfile;
   const offline = Boolean(state.offlineSessionEnforced);
@@ -79,33 +98,69 @@ export function BlackthornCloudPanel({
   const viaTorAtt = Boolean(cfg?.viaTorAttestation);
   const torBlocked = viaTorAtt && !torRunning;
 
-  const loadStatus = useCallback(async () => {
+  const invalidatePending = useCallback((clearTransient: boolean) => {
+    statusGenRef.current += 1;
+    verifyGenRef.current += 1;
+    probeGenRef.current += 1;
+    saveGenRef.current += 1;
+    setBusyOp(null);
+    if (clearTransient) {
+      setProbe(null);
+      setErrorMsg(null);
+      setConfirmClear(false);
+    }
+  }, []);
+
+  const loadStatus = useCallback(async (forceDraftSync = false) => {
     const gen = ++statusGenRef.current;
     try {
       const next = (await cloakIpc.blackthornAction("status", {})) as BlackthornStatusSnapshotDto;
       if (gen !== statusGenRef.current) return;
       setSnap(next);
-      setPortDraft(String(next.state.config.bridgePort));
-      setDailyCapDraft((next.state.config.dailySpendCapMicroUsd / 1_000_000).toFixed(2));
+      if (forceDraftSync || !draftsDirtyRef.current) {
+        setPortDraft(String(next.state.config.bridgePort));
+        setDailyCapDraft((next.state.config.dailySpendCapMicroUsd / 1_000_000).toFixed(2));
+        draftsDirtyRef.current = false;
+      }
     } catch (err) {
       if (gen === statusGenRef.current) setErrorMsg(errText(err));
     }
   }, []);
 
   useEffect(() => {
-    if (!isVisible) return;
+    if (!isVisible) {
+      invalidatePending(true);
+      return;
+    }
+    if (!networkAllowed) {
+      invalidatePending(true);
+    }
     void loadStatus();
-  }, [isVisible, loadStatus, profile, offline, hasKey]);
+  }, [isVisible, loadStatus, invalidatePending, profile, offline, hasKey, torRunning, networkAllowed]);
+
+  useEffect(() => {
+    return () => {
+      statusGenRef.current += 1;
+      verifyGenRef.current += 1;
+      probeGenRef.current += 1;
+      saveGenRef.current += 1;
+    };
+  }, []);
 
   const handleSaveKey = async (nextKey: string | null) => {
+    const gen = ++saveGenRef.current;
+    setBusyOp("key");
     setErrorMsg(null);
     try {
       const updated = await cloakIpc.setProviderApiKey("blackthorn", nextKey);
+      if (gen !== saveGenRef.current) return;
       onCredentialsUpdated(updated);
       onAnnounce(nextKey ? "Saved Arcium Blackthorn API key" : "Cleared Arcium Blackthorn API key");
-      void loadStatus();
+      await loadStatus();
     } catch (err) {
-      setErrorMsg(errText(err));
+      if (gen === saveGenRef.current) setErrorMsg(errText(err));
+    } finally {
+      if (gen === saveGenRef.current) setBusyOp(null);
     }
   };
 
@@ -147,7 +202,11 @@ export function BlackthornCloudPanel({
     }
   };
 
-  const handleSavePatch = async (patch: Record<string, unknown>, message: string) => {
+  const handleSavePatch = async (
+    patch: Record<string, unknown>,
+    message: string,
+    syncDrafts = false,
+  ) => {
     const gen = ++saveGenRef.current;
     setBusyOp("save");
     setErrorMsg(null);
@@ -156,10 +215,11 @@ export function BlackthornCloudPanel({
       if (gen !== saveGenRef.current) return;
       if (typeof patch.selectedModelId === "string") {
         const nextState = await cloakIpc.setChatModel("blackthorn", patch.selectedModelId);
+        if (gen !== saveGenRef.current) return;
         onStateUpdated(nextState);
       }
       onAnnounce(message);
-      await loadStatus();
+      await loadStatus(syncDrafts);
     } catch (err) {
       if (gen === saveGenRef.current) setErrorMsg(errText(err));
     } finally {
@@ -168,37 +228,40 @@ export function BlackthornCloudPanel({
   };
 
   const handleSavePortAndCap = async () => {
-    const parsedPort = Number.parseInt(portDraft.trim(), 10);
-    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-      setErrorMsg("Bridge port must be between 1024 and 65535.");
+    const parsedPort = parseStrictPort(portDraft);
+    if (parsedPort === null) {
+      setErrorMsg("Bridge port must be a whole number between 1024 and 65535.");
       return;
     }
-    const parsedUsd = Number.parseFloat(dailyCapDraft.trim());
-    if (!Number.isFinite(parsedUsd) || parsedUsd < 0) {
-      setErrorMsg("Daily spend cap must be 0 (unlimited) or a positive USD amount.");
+    const microCap = parseStrictUsdToMicro(dailyCapDraft);
+    if (microCap === null) {
+      setErrorMsg("Daily cap must be 0 (unlimited) or a USD amount up to 1,000,000 (max 6 decimals).");
       return;
     }
     await handleSavePatch(
       {
         bridgePort: parsedPort,
-        dailySpendCapMicroUsd: Math.round(parsedUsd * 1_000_000),
+        dailySpendCapMicroUsd: microCap,
       },
       "Saved Blackthorn bridge port and local daily spend cap",
+      true,
     );
   };
 
   const handleClearReceipts = async () => {
+    const gen = ++saveGenRef.current;
     setBusyOp("clear");
     setErrorMsg(null);
     try {
       await cloakIpc.blackthornAction("clear_receipts", {});
+      if (gen !== saveGenRef.current) return;
       setConfirmClear(false);
       onAnnounce("Cleared Blackthorn receipt list (daily spend total preserved)");
       await loadStatus();
     } catch (err) {
-      setErrorMsg(errText(err));
+      if (gen === saveGenRef.current) setErrorMsg(errText(err));
     } finally {
-      setBusyOp(null);
+      if (gen === saveGenRef.current) setBusyOp(null);
     }
   };
 
@@ -364,14 +427,16 @@ export function BlackthornCloudPanel({
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium">GPU-Only MPC &amp; CC Attestation Inspector</p>
             <p className="text-[11.5px] text-sec">
-              Checks live <code className="font-mono-cloak">bt-api.arcium.com/v1/attestation/policy</code>{" "}
-              against Arcium&apos;s Sigstore Rekor transparency log and 3-party Ed25519 roster.
+              Cross-checks live <code className="font-mono-cloak">bt-api.arcium.com/v1/attestation/policy</code>{" "}
+              against pinned-HTTPS <code className="font-mono-cloak">statement.json</code> and the 3-party
+              Ed25519 roster. Run <code className="font-mono-cloak">blackthorn verify</code> for full
+              11-step cryptographic checks.
             </p>
           </div>
           <div className="flex items-center gap-2">
             <OutsideLink
               href={TRANSPARENCY_URL}
-              label="Transparency Log"
+              label="Transparency Repo"
               name="Open Arcium Blackthorn transparency repository"
             />
             <button
@@ -381,7 +446,7 @@ export function BlackthornCloudPanel({
               className="cloak-btn-primary inline-flex items-center gap-1.5"
             >
               <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />
-              {busyOp === "verify" ? "Verifying…" : "Verify Attestation"}
+              {busyOp === "verify" ? "Checking…" : "Check Policy"}
             </button>
           </div>
         </div>
@@ -420,11 +485,13 @@ export function BlackthornCloudPanel({
                   value: `${att.mpcPartyCount}/3 pinned Ed25519 keys (${att.mpcRosterMatchesPinned ? "matched" : "mismatch"})`,
                 },
                 {
-                  label: "Sigstore Rekor entry",
-                  value: att.rekorLogIndex != null
-                    ? `#${att.rekorLogIndex} (${att.transparencyReleaseDate ?? "verified"})`
-                    : "Statement matched",
-                  mono: att.rekorLogIndex != null,
+                  label: "Rekor bundle (unverified)",
+                  value: !att.transparencyLogged
+                    ? "Statement mismatch"
+                    : att.rekorLogIndex != null
+                      ? `#${att.rekorLogIndex} (metadata only)`
+                      : "Not fetched (run blackthorn verify)",
+                  mono: att.transparencyLogged && att.rekorLogIndex != null,
                 },
               ]}
             />
@@ -452,8 +519,8 @@ export function BlackthornCloudPanel({
           </SubtlePanel>
         ) : (
           <SubtlePanel className="p-3 text-[12px] text-sec">
-            Not verified yet. Click Verify Attestation to inspect live NVIDIA GPU CC policy and
-            Sigstore transparency proofs without spending credits.
+            Not checked yet. Click Check Policy to cross-check the live NVIDIA GPU CC policy against
+            statement.json without spending credits.
           </SubtlePanel>
         )}
       </div>
@@ -508,23 +575,23 @@ export function BlackthornCloudPanel({
       >
         <div className="space-y-3">
           <ToggleRow
-            title="Route attestation checks over Tor"
-            description="Routes remote policy and transparency log verification through Tor (loopback inference always stays local)."
-            disabled={!networkAllowed}
+            title="Route policy checks over Tor"
+            description="Routes remote policy and statement.json checks through Tor (loopback inference always stays local)."
+            disabled={!networkAllowed || busyOp !== null}
             checked={viaTorAtt}
             onChange={(next) =>
-              void handleSavePatch({ viaTorAttestation: next }, `Blackthorn attestation Tor ${next ? "enabled" : "disabled"}`)
+              void handleSavePatch({ viaTorAttestation: next }, `Blackthorn policy Tor ${next ? "enabled" : "disabled"}`)
             }
           />
           <ToggleRow
-            title="Require verified attestation"
-            description="Flags readiness when live GPU-CC and Sigstore transparency policy checks have not passed."
-            disabled={!networkAllowed}
+            title="Require policy digest check (readiness)"
+            description="Flags readiness when live GPU-CC policy digest and statement.json cross-check have not passed."
+            disabled={!networkAllowed || busyOp !== null}
             checked={Boolean(cfg?.requireVerifiedAttestation ?? true)}
             onChange={(next) =>
               void handleSavePatch(
                 { requireVerifiedAttestation: next },
-                `Blackthorn attestation requirement ${next ? "enabled" : "disabled"}`,
+                `Blackthorn policy check requirement ${next ? "enabled" : "disabled"}`,
               )
             }
           />
@@ -537,19 +604,25 @@ export function BlackthornCloudPanel({
                 id="blackthorn-port-input"
                 type="text"
                 value={portDraft}
-                onChange={(e) => setPortDraft(e.target.value)}
+                onChange={(e) => {
+                  draftsDirtyRef.current = true;
+                  setPortDraft(e.target.value);
+                }}
                 className="cloak-input w-full font-mono-cloak"
               />
             </div>
             <div>
               <label htmlFor="blackthorn-cap-input" className="text-[11.5px] text-sec block mb-1">
-                Daily local spend cap (USD, 0 = off)
+                Daily local cap (USD, readiness; 0 = off)
               </label>
               <input
                 id="blackthorn-cap-input"
                 type="text"
                 value={dailyCapDraft}
-                onChange={(e) => setDailyCapDraft(e.target.value)}
+                onChange={(e) => {
+                  draftsDirtyRef.current = true;
+                  setDailyCapDraft(e.target.value);
+                }}
                 className="cloak-input w-full font-mono-cloak"
               />
             </div>
@@ -577,6 +650,7 @@ export function BlackthornCloudPanel({
               {receipts.length > 0 && !confirmClear && (
                 <button
                   type="button"
+                  disabled={busyOp !== null}
                   onClick={() => setConfirmClear(true)}
                   className="cloak-btn-secondary text-[11px]"
                 >
@@ -587,6 +661,7 @@ export function BlackthornCloudPanel({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={busyOp !== null}
                     onClick={() => setConfirmClear(false)}
                     className="cloak-btn-secondary text-[11px]"
                   >
@@ -594,6 +669,7 @@ export function BlackthornCloudPanel({
                   </button>
                   <button
                     type="button"
+                    disabled={busyOp !== null}
                     onClick={() => void handleClearReceipts()}
                     className="cloak-btn-primary text-[11px]"
                   >

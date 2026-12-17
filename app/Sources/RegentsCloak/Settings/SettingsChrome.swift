@@ -215,7 +215,7 @@ enum SettingsSearchIndex {
             .init(
                 id: "cloud.blackthorn",
                 title: "Arcium Blackthorn (GPU-Only CC + MPC)",
-                subtitle: "NVIDIA H100/B300 confidential computing with 3-party Arcium MPC and Sigstore policy checks",
+                subtitle: "NVIDIA H100/B300 confidential computing with 3-party Arcium MPC and policy digest checks",
                 destination: .cloud(.blackthorn),
                 keywords: ["arcium", "blackthorn", "mpc", "gpu", "spdm", "sigstore", "rekor", "corim", "h100", "b300"]
             ),

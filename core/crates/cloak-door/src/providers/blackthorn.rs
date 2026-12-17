@@ -98,6 +98,14 @@ impl OpenAiCompatHooks for BlackthornHooks {
                     format!("Blackthorn rejected the request.{suffix}"),
                 )
             }
+            401 => DoorFailure::new(
+                StatusCode::UNAUTHORIZED,
+                "blackthorn_key_refused",
+                format!(
+                    "Blackthorn rejected your API key. Run `blackthorn login` or update \
+                     your key from {BLACKTHORN_PORTAL_URL}.{suffix}"
+                ),
+            ),
             402 => DoorFailure::new(
                 StatusCode::PAYMENT_REQUIRED,
                 "blackthorn_credit_exhausted",
