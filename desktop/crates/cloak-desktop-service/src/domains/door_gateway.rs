@@ -26,7 +26,8 @@ use cloak_core::storage::{
     write_owner_only_atomically,
 };
 #[cfg(unix)]
-use cloak_core::tor::{TorManager, TorState, default_tor_unix_socket_path, locate_tor_binary};
+use cloak_core::tor::default_tor_unix_socket_path;
+use cloak_core::tor::{TorManager, TorState, locate_tor_binary};
 use cloak_core::{
     CoverLiveState, CoverSessionController, CoverTrafficPolicy, EncryptedCredentialStore,
     FirewallRewriteMode, FirewallRulePatch, ParanoidReadinessInput, ParanoidStatusSnapshot,
@@ -1263,15 +1264,9 @@ impl DoorGatewayRuntime {
         if self.tor_start_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
-        struct ClearFlag(Arc<DoorGatewayRuntime>);
-        impl Drop for ClearFlag {
-            fn drop(&mut self) {
-                self.0.tor_start_inflight.store(false, Ordering::Release);
-            }
-        }
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let _guard = ClearFlag(Arc::clone(&rt));
+            let _guard = crate::service::AtomicFlagResetGuard(&rt.tor_start_inflight);
             let mgr = Arc::clone(&rt.tor_manager);
             let started = tokio::task::spawn_blocking(move || mgr.start(|_| Ok(())))
                 .await

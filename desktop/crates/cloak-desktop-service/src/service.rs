@@ -647,3 +647,11 @@ impl<T: Clone> ServiceSlotMap<T> {
         slot
     }
 }
+
+pub(crate) struct AtomicFlagResetGuard<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}

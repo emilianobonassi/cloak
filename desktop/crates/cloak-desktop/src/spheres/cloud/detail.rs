@@ -465,19 +465,63 @@ struct ProviderProbeOutcome {
     refresh_vault: bool,
 }
 
+impl ProviderProbeOutcome {
+    fn from_report(
+        ok: bool,
+        summary: String,
+        detail: Option<String>,
+        stamp: CloudPostureStamp,
+    ) -> Self {
+        Self {
+            report: ProviderHealthReport {
+                ok,
+                summary,
+                detail,
+                stamp,
+            },
+            venice_live: None,
+            near_verified: false,
+            pearl_verified_host: None,
+            blackthorn_verified: false,
+            refresh_vault: false,
+        }
+    }
+}
+
+enum ProbeGetErr {
+    Http(u16, Vec<u8>),
+    Read(String),
+    Transport(String),
+}
+
+macro_rules! probe_json_get {
+    ($req:expr) => {{
+        match $req.send().await {
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                    Ok(bytes) if (200..300).contains(&code) => Ok((code, bytes)),
+                    Ok(bytes) => Err(ProbeGetErr::Http(code, bytes)),
+                    Err(e) => Err(ProbeGetErr::Read(e.to_string())),
+                }
+            }
+            Err(e) => Err(ProbeGetErr::Transport(redact_diagnostic_text(
+                &e.to_string(),
+            ))),
+        }
+    }};
+}
+
 async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeOutcome {
-    let fail = |summary: String, detail: Option<String>| ProviderProbeOutcome {
-        report: ProviderHealthReport {
-            ok: false,
-            summary,
-            detail,
-            stamp: ctx.stamp,
-        },
-        venice_live: None,
-        near_verified: false,
-        pearl_verified_host: None,
-        blackthorn_verified: false,
-        refresh_vault: false,
+    let ok_out = |summary: String, detail: Option<String>| {
+        ProviderProbeOutcome::from_report(true, summary, detail, ctx.stamp)
+    };
+    let fail = |summary: String, detail: Option<String>| {
+        ProviderProbeOutcome::from_report(false, summary, detail, ctx.stamp)
+    };
+    let loopback_client = || {
+        build_strict_loopback_client(Some(Duration::from_secs(2)), Duration::from_secs(6))
+            .map_err(|e| redact_diagnostic_text(&e.to_string()))
     };
 
     if ctx.stamp.offline || ctx.stamp.effective_profile == SecurityProfile::LocalOnly {
@@ -502,59 +546,29 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
     }
 
     if ctx.key == CloudProviderKey::Antseed {
-        let client = match build_strict_loopback_client(
-            Some(Duration::from_secs(2)),
-            Duration::from_secs(6),
-        ) {
+        let client = match loopback_client() {
             Ok(c) => c,
-            Err(e) => {
-                return fail(
-                    "Loopback client unavailable".into(),
-                    Some(redact_diagnostic_text(&e.to_string())),
-                );
-            }
+            Err(e) => return fail("Loopback client unavailable".into(), Some(e)),
         };
         let url = format!("{}/models", ctx.base_url.trim_end_matches('/'));
-        return match client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(mut resp) => {
-                let code = resp.status().as_u16();
-                match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                    Ok(bytes) if (200..300).contains(&code) => {
-                        let count = count_models_in_json(&bytes);
-                        let summary = match count {
-                            Some(n) => format!(
-                                "Antseed loopback proxy reachable ({})",
-                                cloak_ui_kit::human_plural(n, "model", "models")
-                            ),
-                            None => "Antseed loopback proxy reachable (HTTP 200)".into(),
-                        };
-                        ProviderProbeOutcome {
-                            report: ProviderHealthReport {
-                                ok: true,
-                                summary,
-                                detail: Some(url),
-                                stamp: ctx.stamp,
-                            },
-                            venice_live: None,
-                            near_verified: false,
-                            pearl_verified_host: None,
-                            blackthorn_verified: false,
-                            refresh_vault: false,
-                        }
-                    }
-                    Ok(bytes) => fail(extract_http_error_summary(code, &bytes), Some(url)),
-                    Err(e) => fail(format!("Antseed read error: {e}"), Some(url)),
-                }
+        return match probe_json_get!(client.get(&url).header("Accept", "application/json")) {
+            Ok((_, bytes)) => {
+                let summary = match count_models_in_json(&bytes) {
+                    Some(n) => format!(
+                        "Antseed loopback proxy reachable ({})",
+                        cloak_ui_kit::human_plural(n, "model", "models")
+                    ),
+                    None => "Antseed loopback proxy reachable (HTTP 200)".into(),
+                };
+                ok_out(summary, Some(url))
             }
-            Err(e) => fail(
-                "Antseed loopback proxy unreachable".into(),
-                Some(redact_diagnostic_text(&e.to_string())),
-            ),
+            Err(ProbeGetErr::Http(code, bytes)) => {
+                fail(extract_http_error_summary(code, &bytes), Some(url))
+            }
+            Err(ProbeGetErr::Read(e)) => fail(format!("Antseed read error: {e}"), Some(url)),
+            Err(ProbeGetErr::Transport(e)) => {
+                fail("Antseed loopback proxy unreachable".into(), Some(e))
+            }
         };
     }
 
@@ -572,65 +586,41 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                 Some("Clearnet fallback blocked.".into()),
             );
         }
-        let client = match build_strict_loopback_client(
-            Some(Duration::from_secs(2)),
-            Duration::from_secs(6),
-        ) {
+        let client = match loopback_client() {
             Ok(c) => c,
-            Err(e) => {
-                return fail(
-                    "Loopback client unavailable".into(),
-                    Some(redact_diagnostic_text(&e.to_string())),
-                );
-            }
+            Err(e) => return fail("Loopback client unavailable".into(), Some(e)),
         };
         let url = format!("http://127.0.0.1:{}/v1/models", ctx.blackthorn_port);
-        return match client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(mut resp) => {
-                let code = resp.status().as_u16();
-                match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                    Ok(bytes) if (200..300).contains(&code) => {
-                        let count = count_models_in_json(&bytes).unwrap_or(0);
-                        ProviderProbeOutcome {
-                            report: ProviderHealthReport {
-                                ok: true,
-                                summary: format!(
-                                    "Blackthorn local policy SHA-256 matched & bridge reachable ({})",
-                                    cloak_ui_kit::human_plural(count, "model", "models")
-                                ),
-                                detail: Some(format!(
-                                    "Loopback 127.0.0.1:{} · Pinned Rekor #{} \
-                                     (local SHA-256 check only)",
-                                    ctx.blackthorn_port,
-                                    format_thousands(ctx.blackthorn_rekor_index.max(0) as u64)
-                                )),
-                                stamp: ctx.stamp,
-                            },
-                            venice_live: None,
-                            near_verified: false,
-                            pearl_verified_host: None,
-                            blackthorn_verified: true,
-                            refresh_vault: false,
-                        }
-                    }
-                    Ok(bytes) => fail(
-                        format!(
-                            "Policy SHA-256 matched, but loopback bridge returned {}",
-                            extract_http_error_summary(code, &bytes)
-                        ),
-                        Some(url),
+        return match probe_json_get!(client.get(&url).header("Accept", "application/json")) {
+            Ok((_, bytes)) => {
+                let count = count_models_in_json(&bytes).unwrap_or(0);
+                let mut out = ok_out(
+                    format!(
+                        "Blackthorn local policy SHA-256 matched & bridge reachable ({})",
+                        cloak_ui_kit::human_plural(count, "model", "models")
                     ),
-                    Err(e) => fail(format!("Blackthorn bridge read error: {e}"), Some(url)),
-                }
+                    Some(format!(
+                        "Loopback 127.0.0.1:{} · Pinned Rekor #{} (local SHA-256 check only)",
+                        ctx.blackthorn_port,
+                        format_thousands(ctx.blackthorn_rekor_index.max(0) as u64)
+                    )),
+                );
+                out.blackthorn_verified = true;
+                out
             }
-            Err(e) => fail(
+            Err(ProbeGetErr::Http(code, bytes)) => fail(
+                format!(
+                    "Policy SHA-256 matched, but loopback bridge returned {}",
+                    extract_http_error_summary(code, &bytes)
+                ),
+                Some(url),
+            ),
+            Err(ProbeGetErr::Read(e)) => {
+                fail(format!("Blackthorn bridge read error: {e}"), Some(url))
+            }
+            Err(ProbeGetErr::Transport(e)) => fail(
                 "Policy SHA-256 matched, but Blackthorn loopback bridge is not running".into(),
-                Some(format!("{url}: {}", redact_diagnostic_text(&e.to_string()))),
+                Some(format!("{url}: {e}")),
             ),
         };
     }
@@ -685,19 +675,12 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                             if !info.scopes.is_empty() {
                                 parts.push(format!("Scopes: {}", info.scopes.join(", ")));
                             }
-                            ProviderProbeOutcome {
-                                report: ProviderHealthReport {
-                                    ok: true,
-                                    summary: "Orbio OAuth session & balance verified".into(),
-                                    detail: (!parts.is_empty()).then(|| parts.join(" · ")),
-                                    stamp: ctx.stamp,
-                                },
-                                venice_live: None,
-                                near_verified: false,
-                                pearl_verified_host: None,
-                                blackthorn_verified: false,
-                                refresh_vault: true,
-                            }
+                            let mut out = ok_out(
+                                "Orbio OAuth session & balance verified".into(),
+                                (!parts.is_empty()).then(|| parts.join(" · ")),
+                            );
+                            out.refresh_vault = true;
+                            out
                         }
                         Err(e) => fail(
                             "Orbio live balance check failed".into(),
@@ -733,109 +716,77 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
         CloudProviderKey::OpenRouter => {
             if let Some(key) = api_key {
                 let url = "https://openrouter.ai/api/v1/key";
-                return match client
-                    .get(url)
-                    .bearer_auth(key.as_str())
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                {
-                    Ok(mut resp) => {
-                        let code = resp.status().as_u16();
-                        match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                            Ok(bytes) if (200..300).contains(&code) => {
-                                let (summary, detail) = serde_json::from_slice::<Value>(&bytes)
-                                    .map(|v| parse_openrouter_key_summary(&v))
-                                    .unwrap_or_else(|_| {
-                                        ("OpenRouter key verified (HTTP 200)".into(), None)
-                                    });
-                                ProviderProbeOutcome {
-                                    report: ProviderHealthReport {
-                                        ok: true,
-                                        summary: format!("{summary} ({route_via})"),
-                                        detail,
-                                        stamp: ctx.stamp,
-                                    },
-                                    venice_live: None,
-                                    near_verified: false,
-                                    pearl_verified_host: None,
-                                    blackthorn_verified: false,
-                                    refresh_vault: false,
-                                }
-                            }
-                            Ok(bytes) => {
-                                fail(extract_http_error_summary(code, &bytes), Some(url.into()))
-                            }
-                            Err(e) => fail(format!("OpenRouter read error: {e}"), None),
-                        }
+                return match probe_json_get!(
+                    client
+                        .get(url)
+                        .bearer_auth(key.as_str())
+                        .header("Accept", "application/json")
+                ) {
+                    Ok((_, bytes)) => {
+                        let (summary, detail) = serde_json::from_slice::<Value>(&bytes)
+                            .map(|v| parse_openrouter_key_summary(&v))
+                            .unwrap_or_else(|_| {
+                                ("OpenRouter key verified (HTTP 200)".into(), None)
+                            });
+                        ok_out(format!("{summary} ({route_via})"), detail)
                     }
-                    Err(e) => fail(
-                        "OpenRouter health check failed".into(),
-                        Some(redact_diagnostic_text(&e.to_string())),
-                    ),
+                    Err(ProbeGetErr::Http(code, bytes)) => {
+                        fail(extract_http_error_summary(code, &bytes), Some(url.into()))
+                    }
+                    Err(ProbeGetErr::Read(e)) => fail(format!("OpenRouter read error: {e}"), None),
+                    Err(ProbeGetErr::Transport(e)) => {
+                        fail("OpenRouter health check failed".into(), Some(e))
+                    }
                 };
             }
         }
         CloudProviderKey::Venice => {
             if let Some(key) = api_key {
                 let url = "https://api.venice.ai/api/v1/api_keys/rate_limits";
-                return match client
-                    .get(url)
-                    .bearer_auth(key.as_str())
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                {
-                    Ok(mut resp) => {
-                        let code = resp.status().as_u16();
-                        match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                            Ok(bytes) if (200..300).contains(&code) => {
-                                let Some((live, access_permitted)) =
-                                    parse_venice_rate_limits_body(&bytes, ctx.via_tor, ctx.stamp)
-                                else {
-                                    return fail(
-                                        "Venice rate-limits response was unreadable JSON".into(),
-                                        Some(url.into()),
-                                    );
-                                };
-                                let detail = format!(
-                                    "DIEM: {} · USD: {} · {} rate limit(s)",
-                                    live.diem_balance.as_deref().unwrap_or("—"),
-                                    live.usd_balance.as_deref().unwrap_or("—"),
-                                    live.rates.len()
-                                );
-                                let summary = if access_permitted {
-                                    format!("Venice API key & rate limits synced ({route_via})")
-                                } else {
-                                    format!(
-                                        "Venice API key restricted (accessPermitted=false, \
-                                         {route_via})"
-                                    )
-                                };
-                                ProviderProbeOutcome {
-                                    report: ProviderHealthReport {
-                                        ok: access_permitted,
-                                        summary,
-                                        detail: Some(detail),
-                                        stamp: ctx.stamp,
-                                    },
-                                    venice_live: Some(live),
-                                    near_verified: false,
-                                    pearl_verified_host: None,
-                                    blackthorn_verified: false,
-                                    refresh_vault: false,
-                                }
-                            }
-                            Ok(bytes) => {
-                                fail(extract_http_error_summary(code, &bytes), Some(url.into()))
-                            }
-                            Err(e) => fail(format!("Venice read error: {e}"), None),
-                        }
+                return match probe_json_get!(
+                    client
+                        .get(url)
+                        .bearer_auth(key.as_str())
+                        .header("Accept", "application/json")
+                ) {
+                    Ok((_, bytes)) => {
+                        let Some((live, access_permitted)) =
+                            parse_venice_rate_limits_body(&bytes, ctx.via_tor, ctx.stamp)
+                        else {
+                            return fail(
+                                "Venice rate-limits response was unreadable JSON".into(),
+                                Some(url.into()),
+                            );
+                        };
+                        let detail = format!(
+                            "DIEM: {} · USD: {} · {} rate limit(s)",
+                            live.diem_balance.as_deref().unwrap_or("—"),
+                            live.usd_balance.as_deref().unwrap_or("—"),
+                            live.rates.len()
+                        );
+                        let summary = if access_permitted {
+                            format!("Venice API key & rate limits synced ({route_via})")
+                        } else {
+                            format!(
+                                "Venice API key restricted (accessPermitted=false, {route_via})"
+                            )
+                        };
+                        let mut out = ProviderProbeOutcome::from_report(
+                            access_permitted,
+                            summary,
+                            Some(detail),
+                            ctx.stamp,
+                        );
+                        out.venice_live = Some(live);
+                        out
                     }
-                    Err(e) => fail(
-                        "Venice balance check failed".into(),
-                        Some(redact_diagnostic_text(&e.to_string())),
-                    ),
+                    Err(ProbeGetErr::Http(code, bytes)) => {
+                        fail(extract_http_error_summary(code, &bytes), Some(url.into()))
+                    }
+                    Err(ProbeGetErr::Read(e)) => fail(format!("Venice read error: {e}"), None),
+                    Err(ProbeGetErr::Transport(e)) => {
+                        fail("Venice balance check failed".into(), Some(e))
+                    }
                 };
             }
         }
@@ -876,19 +827,12 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                     } else {
                         format!("OpenGradient TEE registry returned 0 active TEEs ({route_via})")
                     };
-                    ProviderProbeOutcome {
-                        report: ProviderHealthReport {
-                            ok,
-                            summary,
-                            detail: Some(parts.join(" · ")),
-                            stamp: ctx.stamp,
-                        },
-                        venice_live: None,
-                        near_verified: false,
-                        pearl_verified_host: None,
-                        blackthorn_verified: false,
-                        refresh_vault: false,
-                    }
+                    ProviderProbeOutcome::from_report(
+                        ok,
+                        summary,
+                        Some(parts.join(" · ")),
+                        ctx.stamp,
+                    )
                 }
                 Err(e) => fail(
                     "OpenGradient TEE registry check failed".into(),
@@ -921,69 +865,53 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
             if let Some(ref key) = api_key {
                 req = req.bearer_auth(key.as_str());
             }
-            return match req.send().await {
-                Ok(mut resp) => {
-                    let code = resp.status().as_u16();
-                    match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                        Ok(bytes) if (200..300).contains(&code) => {
-                            let valid =
-                                serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
-                                    let has_quote = v
-                                        .get("intel_quote")
-                                        .or_else(|| v.get("nvidia_payload"))
-                                        .or_else(|| v.get("signing_address"))
-                                        .or_else(|| v.pointer("/model_attestations/0"))
-                                        .is_some();
-                                    let signer = v
-                                        .get("signing_address")
-                                        .and_then(Value::as_str)
-                                        .map(|s| middle_truncate(s, 20));
-                                    has_quote.then_some(signer)
-                                });
-                            if let Some(signer) = valid {
-                                let detail = match signer {
-                                    Some(s) => format!(
-                                        "Enclave signer {s} · model {model} \
-                                         (full TDX/Ed25519 appraisal runs in cloak-near)"
-                                    ),
-                                    None => format!(
-                                        "model {model} (full TDX/Ed25519 appraisal runs in \
-                                         cloak-near)"
-                                    ),
-                                };
-                                ProviderProbeOutcome {
-                                    report: ProviderHealthReport {
-                                        ok: true,
-                                        summary: format!(
-                                            "NEAR Stage 1 attestation report received ({route_via})"
-                                        ),
-                                        detail: Some(detail),
-                                        stamp: ctx.stamp,
-                                    },
-                                    venice_live: None,
-                                    near_verified: true,
-                                    pearl_verified_host: None,
-                                    blackthorn_verified: false,
-                                    refresh_vault: false,
-                                }
-                            } else {
-                                fail(
-                                    "NEAR attestation response missing enclave quote fields".into(),
-                                    Some(format!("model {model}")),
-                                )
-                            }
-                        }
-                        Ok(bytes) => fail(
-                            extract_http_error_summary(code, &bytes),
+            return match probe_json_get!(req) {
+                Ok((_, bytes)) => {
+                    let valid = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                        let has_quote = v
+                            .get("intel_quote")
+                            .or_else(|| v.get("nvidia_payload"))
+                            .or_else(|| v.get("signing_address"))
+                            .or_else(|| v.pointer("/model_attestations/0"))
+                            .is_some();
+                        let signer = v
+                            .get("signing_address")
+                            .and_then(Value::as_str)
+                            .map(|s| middle_truncate(s, 20));
+                        has_quote.then_some(signer)
+                    });
+                    if let Some(signer) = valid {
+                        let detail = match signer {
+                            Some(s) => format!(
+                                "Enclave signer {s} · model {model} (full TDX/Ed25519 appraisal runs in cloak-near)"
+                            ),
+                            None => format!(
+                                "model {model} (full TDX/Ed25519 appraisal runs in cloak-near)"
+                            ),
+                        };
+                        let mut out = ok_out(
+                            format!("NEAR Stage 1 attestation report received ({route_via})"),
+                            Some(detail),
+                        );
+                        out.near_verified = true;
+                        out
+                    } else {
+                        fail(
+                            "NEAR attestation response missing enclave quote fields".into(),
                             Some(format!("model {model}")),
-                        ),
-                        Err(e) => fail(format!("NEAR attestation read error: {e}"), None),
+                        )
                     }
                 }
-                Err(e) => fail(
-                    "NEAR attestation endpoint unreachable".into(),
-                    Some(redact_diagnostic_text(&e.to_string())),
+                Err(ProbeGetErr::Http(code, bytes)) => fail(
+                    extract_http_error_summary(code, &bytes),
+                    Some(format!("model {model}")),
                 ),
+                Err(ProbeGetErr::Read(e)) => {
+                    fail(format!("NEAR attestation read error: {e}"), None)
+                }
+                Err(ProbeGetErr::Transport(e)) => {
+                    fail("NEAR attestation endpoint unreachable".into(), Some(e))
+                }
             };
         }
         _ => {}
@@ -1003,47 +931,33 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
     if let Some(ref key) = api_key {
         req = req.bearer_auth(key.as_str());
     }
-    match req.send().await {
-        Ok(mut resp) => {
-            let code = resp.status().as_u16();
-            match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
-                Ok(bytes) if (200..300).contains(&code) => {
-                    let count = count_models_in_json(&bytes);
-                    let pearl_host = (ctx.key == CloudProviderKey::Pearl)
-                        .then(|| extract_https_host(&base))
-                        .flatten();
-                    let auth_note = pick(had_key, "authenticated", "unauthenticated probe");
-                    let summary = match count {
-                        Some(n) => format!(
-                            "{} reachable · {n} live models ({auth_note}, {route_via})",
-                            ctx.key.short_label()
-                        ),
-                        None => format!(
-                            "{} reachable · HTTP {code} ({auth_note}, {route_via})",
-                            ctx.key.short_label()
-                        ),
-                    };
-                    ProviderProbeOutcome {
-                        report: ProviderHealthReport {
-                            ok: true,
-                            summary,
-                            detail: Some(models_url),
-                            stamp: ctx.stamp,
-                        },
-                        venice_live: None,
-                        near_verified: false,
-                        pearl_verified_host: pearl_host,
-                        blackthorn_verified: false,
-                        refresh_vault: false,
-                    }
-                }
-                Ok(bytes) => fail(extract_http_error_summary(code, &bytes), Some(models_url)),
-                Err(e) => fail(format!("Provider read error: {e}"), Some(models_url)),
-            }
+    match probe_json_get!(req) {
+        Ok((code, bytes)) => {
+            let pearl_host = (ctx.key == CloudProviderKey::Pearl)
+                .then(|| extract_https_host(&base))
+                .flatten();
+            let auth_note = pick(had_key, "authenticated", "unauthenticated probe");
+            let summary = match count_models_in_json(&bytes) {
+                Some(n) => format!(
+                    "{} reachable · {n} live models ({auth_note}, {route_via})",
+                    ctx.key.short_label()
+                ),
+                None => format!(
+                    "{} reachable · HTTP {code} ({auth_note}, {route_via})",
+                    ctx.key.short_label()
+                ),
+            };
+            let mut out = ok_out(summary, Some(models_url));
+            out.pearl_verified_host = pearl_host;
+            out
         }
-        Err(e) => fail(
+        Err(ProbeGetErr::Http(code, bytes)) => {
+            fail(extract_http_error_summary(code, &bytes), Some(models_url))
+        }
+        Err(ProbeGetErr::Read(e)) => fail(format!("Provider read error: {e}"), Some(models_url)),
+        Err(ProbeGetErr::Transport(e)) => fail(
             format!("{} endpoint unreachable", ctx.key.short_label()),
-            Some(redact_diagnostic_text(&e.to_string())),
+            Some(e),
         ),
     }
 }
@@ -1645,6 +1559,69 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn spawn_cloud_oauth_op<T, Fut, OnDone>(
+        &self,
+        key: CloudProviderKey,
+        required_live: Option<CloudPostureStamp>,
+        reload_on_ok: bool,
+        work: Fut,
+        on_done: OnDone,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        OnDone: FnOnce(
+                &mut WorkspaceWindow,
+                Result<T, String>,
+                CloudPostureStamp,
+                &mut Context<WorkspaceWindow>,
+            ) + 'static,
+    {
+        let reload_tx = reload_on_ok.then(|| self.spawn_deferred_credential_reload(cx));
+        let (op_gen, abort_slot) = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_health_abort.abort_now();
+            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+            st.provider_health_busy = Some(key);
+            (st.provider_health_gen, st.provider_health_abort.clone())
+        };
+        cx.notify();
+        let (tx, rx) = smol::channel::bounded(1);
+        let join = self.service.runtime_bridge().spawn(async move {
+            let res = work.await;
+            if res.is_ok()
+                && let Some(rtx) = reload_tx
+            {
+                let _ = rtx.try_send(());
+            }
+            let _ = tx.send(res).await;
+        });
+        let ah = join.abort_handle();
+        abort_slot.arm(move || ah.abort());
+        cx.spawn(async move |weak, cx| {
+            let Ok(res) = rx.recv().await else { return };
+            let _ = weak.update(cx, |this, cx| {
+                let (_, now_live) = this.live_cloud_ctx(cx);
+                let locked = this.session.read(cx).locked;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_health_gen != op_gen {
+                    return;
+                }
+                st.provider_health_abort.disarm();
+                st.provider_health_busy = None;
+                if locked || required_live.is_some_and(|req| now_live != req) {
+                    return cx.notify();
+                }
+                on_done(this, res, now_live, cx);
+            });
+        })
+        .detach();
+    }
+
     fn start_orbio_oauth_action(&self, cx: &mut Context<Self>) {
         let (_, live) = self.live_cloud_ctx(cx);
         if self.session.read(cx).locked {
@@ -1661,54 +1638,24 @@ impl WorkspaceWindow {
             });
         }
         let data_dir = self.service.data_dir();
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(CloudProviderKey::Orbio);
-            (st.provider_health_gen, st.provider_health_abort.clone())
-        };
-        cx.notify();
-
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let oauth = OrbioOAuthManager::new(data_dir);
-            let res = oauth
-                .start_oauth(
-                    SecurityProfile::PrivateCloud,
-                    ORBIO_MAC_REDIRECT_URI,
-                    &[],
-                    chrono::Utc::now(),
-                )
-                .await
-                .map(|p| p.auth_url)
-                .map_err(|e| redact_diagnostic_text(&e.to_string()));
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                let (_, now_live) = this.live_cloud_ctx(cx);
-                let locked = this.session.read(cx).locked;
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
-                }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                if now_live != live || locked {
-                    return cx.notify();
-                }
-                match res {
+        self.spawn_cloud_oauth_op(
+            CloudProviderKey::Orbio,
+            Some(live),
+            false,
+            async move {
+                OrbioOAuthManager::new(data_dir)
+                    .start_oauth(
+                        SecurityProfile::PrivateCloud,
+                        ORBIO_MAC_REDIRECT_URI,
+                        &[],
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    .map(|p| p.auth_url)
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            },
+            |this, res, now_live, cx| {
+                this.update_cloud_ui(cx, |st| match res {
                     Ok(auth_url) => {
                         st.orbio_auth_url = Some(StampedNote {
                             text: auth_url,
@@ -1729,11 +1676,10 @@ impl WorkspaceWindow {
                             stamp: now_live,
                         });
                     }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                });
+            },
+            cx,
+        );
     }
 
     fn complete_orbio_oauth_action(&self, cx: &mut Context<Self>) {
@@ -1790,66 +1736,36 @@ impl WorkspaceWindow {
                 });
             });
         }
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(CloudProviderKey::Orbio);
-            (st.provider_health_gen, st.provider_health_abort.clone())
-        };
-        cx.notify();
-
-        let reload_tx = self.spawn_deferred_credential_reload(cx);
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let oauth =
-                OrbioOAuthManager::with_broker(data_dir, OrbioNetworkBroker::new(tor_proxy));
-            let res = oauth
-                .complete_oauth(
-                    SecurityProfile::PrivateCloud,
-                    &state,
-                    &code,
-                    iss.as_deref(),
-                    via_tor,
-                    chrono::Utc::now(),
-                )
-                .await
-                .map(|status| {
-                    format!(
-                        "Orbio connected ({} granted).",
-                        cloak_ui_kit::human_plural(status.granted_scopes.len(), "scope", "scopes")
+        self.spawn_cloud_oauth_op(
+            CloudProviderKey::Orbio,
+            Some(live),
+            true,
+            async move {
+                OrbioOAuthManager::with_broker(data_dir, OrbioNetworkBroker::new(tor_proxy))
+                    .complete_oauth(
+                        SecurityProfile::PrivateCloud,
+                        &state,
+                        &code,
+                        iss.as_deref(),
+                        via_tor,
+                        chrono::Utc::now(),
                     )
-                })
-                .map_err(|e| redact_diagnostic_text(&e.to_string()));
-            if res.is_ok() {
-                let _ = reload_tx.try_send(());
-            }
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                let (_, now_live) = this.live_cloud_ctx(cx);
-                let locked = this.session.read(cx).locked;
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
-                }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                if now_live != live || locked {
-                    return cx.notify();
-                }
-                match res {
+                    .await
+                    .map(|status| {
+                        format!(
+                            "Orbio connected ({} granted).",
+                            cloak_ui_kit::human_plural(
+                                status.granted_scopes.len(),
+                                "scope",
+                                "scopes"
+                            )
+                        )
+                    })
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            },
+            |this, res, now_live, cx| {
+                let ok = res.is_ok();
+                this.update_cloud_ui(cx, |st| match res {
                     Ok(msg) => {
                         st.orbio_auth_url = None;
                         st.orbio_pkce_status = Some(StampedNote {
@@ -1859,20 +1775,20 @@ impl WorkspaceWindow {
                         if st.active_tab == CloudTab::Provider(CloudProviderKey::Orbio) {
                             st.set_notice(msg, now_live);
                         }
-                        cx.notify();
-                        this.trigger_cloud_vault_scan(true, cx);
                     }
                     Err(err) => {
                         st.orbio_pkce_status = Some(StampedNote {
                             text: format!("Orbio token exchange failed: {err}"),
                             stamp: now_live,
                         });
-                        cx.notify();
                     }
+                });
+                if ok {
+                    this.trigger_cloud_vault_scan(true, cx);
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn disconnect_orbio_oauth_action(&self, cx: &mut Context<Self>) {
@@ -1880,64 +1796,31 @@ impl WorkspaceWindow {
             return;
         }
         let data_dir = self.service.data_dir();
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(CloudProviderKey::Orbio);
-            (st.provider_health_gen, st.provider_health_abort.clone())
-        };
-        cx.notify();
-
-        let reload_tx = self.spawn_deferred_credential_reload(cx);
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let oauth = OrbioOAuthManager::new(data_dir);
-            let res = oauth
-                .disconnect_local()
-                .await
-                .map_err(|e| redact_diagnostic_text(&e.to_string()));
-            if res.is_ok() {
-                let _ = reload_tx.try_send(());
-            }
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                let (_, now_live) = this.live_cloud_ctx(cx);
-                let locked = this.session.read(cx).locked;
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
-                }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                if locked {
-                    return cx.notify();
-                }
-                st.orbio_auth_url = None;
-                st.orbio_pkce_status = Some(StampedNote {
-                    text: match res {
-                        Ok(()) => "Cleared local Orbio rotating OAuth session.".into(),
-                        Err(e) => format!("Could not disconnect Orbio locally: {e}"),
-                    },
-                    stamp: now_live,
+        self.spawn_cloud_oauth_op(
+            CloudProviderKey::Orbio,
+            None,
+            true,
+            async move {
+                OrbioOAuthManager::new(data_dir)
+                    .disconnect_local()
+                    .await
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            },
+            |this, res, now_live, cx| {
+                this.update_cloud_ui(cx, |st| {
+                    st.orbio_auth_url = None;
+                    st.orbio_pkce_status = Some(StampedNote {
+                        text: match res {
+                            Ok(()) => "Cleared local Orbio rotating OAuth session.".into(),
+                            Err(e) => format!("Could not disconnect Orbio locally: {e}"),
+                        },
+                        stamp: now_live,
+                    });
                 });
-                cx.notify();
                 this.trigger_cloud_vault_scan(true, cx);
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn start_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
@@ -2074,24 +1957,15 @@ impl WorkspaceWindow {
             });
         };
 
-        let reload_tx = self.spawn_deferred_credential_reload(cx);
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.openrouter_pending_pkce = None;
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(CloudProviderKey::OpenRouter);
-            (st.provider_health_gen, st.provider_health_abort.clone())
-        };
-        cx.notify();
-
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let tor = TorSocksResolver::new(tor_proxy);
-            let res: Result<String, String> = async {
-                let client = tor.build_http_client(
+        cx.default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id)
+            .openrouter_pending_pkce = None;
+        self.spawn_cloud_oauth_op(
+            CloudProviderKey::OpenRouter,
+            Some(live),
+            true,
+            async move {
+                let client = TorSocksResolver::new(tor_proxy).build_http_client(
                     via_tor,
                     Duration::from_secs(12),
                     Some("Regents-Cloak-Desktop/1.0"),
@@ -2127,60 +2001,32 @@ impl WorkspaceWindow {
                         .to_owned(),
                 );
                 save_provider_api_key_in(&data_dir, "openrouter", api_key)
-            }
-            .await;
-            if res.is_ok() {
-                let _ = reload_tx.try_send(());
-            }
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                let (_, now_live) = this.live_cloud_ctx(cx);
-                let locked = this.session.read(cx).locked;
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
-                }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                if now_live != live || locked {
-                    return cx.notify();
-                }
-                match res {
+            },
+            |this, res, now_live, cx| {
+                let ok = res.is_ok();
+                this.update_cloud_ui(cx, |st| match res {
                     Ok(masked) => {
                         let msg = format!(
                             "OpenRouter PKCE complete: saved key ({masked}) to encrypted SecretStore."
                         );
-                        st.openrouter_pkce_status = Some(StampedNote {
-                            text: msg.clone(),
-                            stamp: now_live,
-                        });
+                        st.openrouter_pkce_status = Some(StampedNote { text: msg.clone(), stamp: now_live });
                         if st.active_tab == CloudTab::Provider(CloudProviderKey::OpenRouter) {
                             st.set_notice(msg, now_live);
                         }
-                        cx.notify();
-                        this.trigger_cloud_vault_scan(true, cx);
                     }
                     Err(err) => {
                         st.openrouter_pkce_status = Some(StampedNote {
                             text: format!("OpenRouter PKCE exchange failed: {err}"),
                             stamp: now_live,
                         });
-                        cx.notify();
                     }
+                });
+                if ok {
+                    this.trigger_cloud_vault_scan(true, cx);
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn render_provider_vault_and_health_group(

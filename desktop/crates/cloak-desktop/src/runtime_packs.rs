@@ -28,7 +28,8 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     static_linux_vm_pack_availability,
 };
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, banner, btn, format_bytes, middle_truncate, window_mount_hook,
+    Btn, NoticeTone, act_btn, banner, btn, ensure_global_window_eviction, format_bytes,
+    middle_truncate, window_mount_hook,
 };
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
@@ -491,22 +492,14 @@ struct WindowRuntimePacksState {
     dataset_installed: BTreeMap<String, usize>,
     active_jobs: BTreeMap<&'static str, ActivePackJob>,
     last_notice: Option<String>,
-    bound_window_id: Option<WindowId>,
-    _close_sub: Option<Subscription>,
-    _session_sub: Option<Subscription>,
 }
 
-#[derive(Default)]
-pub(crate) struct RuntimePacksGlobal {
-    windows: BTreeMap<String, WindowRuntimePacksState>,
-}
-
-impl Global for RuntimePacksGlobal {}
+cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRuntimePacksState);
 
 impl RuntimePacksGlobal {
     fn get_win<'a>(cx: &'a App, window_id: &str) -> Option<&'a WindowRuntimePacksState> {
         cx.try_global::<Self>()
-            .and_then(|g| g.windows.get(window_id))
+            .and_then(|g| g.inner.windows.get(window_id))
     }
 
     fn update_win<R>(
@@ -514,10 +507,8 @@ impl RuntimePacksGlobal {
         window_id: &str,
         f: impl FnOnce(&mut WindowRuntimePacksState) -> R,
     ) -> R {
-        if !cx.has_global::<Self>() {
-            cx.set_global(Self::default());
-        }
-        cx.update_global::<Self, R>(|g, _| f(g.windows.entry(window_id.to_owned()).or_default()))
+        cx.default_global::<Self>();
+        cx.update_global::<Self, R>(|g, _| f(g.inner.entry_mut(window_id)))
     }
 
     pub(crate) fn sync_and_snapshot(
@@ -596,22 +587,14 @@ impl RuntimePacksGlobal {
         cx: &mut Context<WorkspaceWindow>,
     ) {
         let live_win_id = window.window_handle().window_id();
-        if Self::get_win(cx, window_id).is_some_and(|st| st.bound_window_id == Some(live_win_id)) {
+        if cx
+            .try_global::<Self>()
+            .and_then(|g| g.inner.bound_windows.get(window_id))
+            == Some(&live_win_id)
+        {
             return;
         }
-        let wid = window_id.to_owned();
-        let close_sub = cx.on_window_closed(move |cx, closed_id| {
-            if closed_id == live_win_id && cx.has_global::<Self>() {
-                cx.update_global::<Self, _>(|g, _| {
-                    if g.windows
-                        .get(&wid)
-                        .is_some_and(|st| st.bound_window_id == Some(closed_id))
-                    {
-                        g.windows.remove(&wid);
-                    }
-                });
-            }
-        });
+        ensure_global_window_eviction::<WindowRuntimePacksState, Self>(window_id, window, cx);
         let session_sub = cx.observe(session_entity, |this, s, cx| {
             let policy = PackPolicy::from_session(s.read(cx));
             let data_dir = this.service.data_dir();
@@ -619,11 +602,7 @@ impl RuntimePacksGlobal {
                 cx.notify();
             }
         });
-        Self::update_win(cx, window_id, |st| {
-            st.bound_window_id = Some(live_win_id);
-            st._close_sub = Some(close_sub);
-            st._session_sub = Some(session_sub);
-        });
+        cx.update_global::<Self, _>(|g, _| g.inner.add_subscription(window_id, session_sub));
     }
 
     pub(crate) fn notice(window_id: &str, cx: &App) -> Option<String> {
@@ -633,7 +612,7 @@ impl RuntimePacksGlobal {
     pub(crate) fn clear_notice(window_id: &str, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
-                if let Some(st) = g.windows.get_mut(window_id) {
+                if let Some(st) = g.inner.windows.get_mut(window_id) {
                     st.last_notice = None;
                 }
             });
@@ -660,7 +639,7 @@ impl RuntimePacksGlobal {
         let (disk_st, meta) = inspect_single_pack_and_meta_readonly(data_dir, pack_id);
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
-                if let Some(st) = g.windows.get_mut(window_id) {
+                if let Some(st) = g.inner.windows.get_mut(window_id) {
                     st.active_jobs.remove(pack_id);
                     st.statuses.insert(pack_id, disk_st);
                     st.card_meta.insert(pack_id, meta);

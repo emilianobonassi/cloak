@@ -18,9 +18,9 @@ use cloak_core::storage::reject_symlink_path;
 use cloak_desktop_service::ProjectGrant;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, banner, btn, btn_pair, compact_label,
-    end_truncate, format_bytes, human_plural, metrics_rows, middle_truncate, page_header, pick,
-    quiet_value, row_wrap, selectable_mono, selectable_text, v_btn, v_ghost, v_primary,
-    window_mount_hook,
+    end_truncate, ensure_global_window_eviction_with, format_bytes, human_plural, metrics_rows,
+    middle_truncate, page_header, pick, quiet_value, row_wrap, selectable_mono, selectable_text,
+    v_btn, v_ghost, v_primary, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -159,7 +159,6 @@ impl Drop for FolderIndexHandle {
 
 #[derive(Default)]
 struct LibraryRagState {
-    bound_window_id: Option<WindowId>,
     _subs: Vec<Subscription>,
     obs_mask: u8,
     scan_gen: u64,
@@ -219,60 +218,31 @@ impl LibraryRagState {
     }
 }
 
-#[derive(Default)]
-struct LibraryRagGlobal {
-    windows: BTreeMap<String, Entity<LibraryRagState>>,
-}
-
-impl Global for LibraryRagGlobal {}
+cloak_ui_kit::impl_window_store_global!(LibraryRagGlobal, Entity<LibraryRagState>);
 
 fn library_rag_entity(window_id: &str, cx: &mut App) -> Entity<LibraryRagState> {
-    if !cx.has_global::<LibraryRagGlobal>() {
-        cx.set_global(LibraryRagGlobal::default());
-    }
     if let Some(e) = cx
-        .global::<LibraryRagGlobal>()
-        .windows
-        .get(window_id)
+        .try_global::<LibraryRagGlobal>()
+        .and_then(|g| g.inner.windows.get(window_id))
         .cloned()
     {
         return e;
     }
     let created = cx.new(|_| LibraryRagState::default());
-    cx.global_mut::<LibraryRagGlobal>()
+    cx.default_global::<LibraryRagGlobal>()
+        .inner
         .windows
         .insert(window_id.to_owned(), created.clone());
     created
 }
 
 fn bind_library_rag_window_close(window_id: &str, window: &mut Window, cx: &mut App) {
-    let live_id = window.window_handle().window_id();
-    let ent = library_rag_entity(window_id, cx);
-    let prev = ent.read(cx).bound_window_id;
-    if prev == Some(live_id) {
-        return;
-    }
-    if prev.is_some() {
-        ent.update(cx, |st, _| st.cancel_all(true));
-    }
-    let key = window_id.to_owned();
-    let sub = cx.on_window_closed(move |cx, closed_id| {
-        if closed_id == live_id
-            && cx.has_global::<LibraryRagGlobal>()
-            && cx
-                .global::<LibraryRagGlobal>()
-                .windows
-                .get(&key)
-                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id))
-            && let Some(removed) = cx.global_mut::<LibraryRagGlobal>().windows.remove(&key)
-        {
-            removed.update(cx, |st, _| st.cancel_all(true));
-        }
-    });
-    ent.update(cx, |st, _| {
-        st.bound_window_id = Some(live_id);
-        st._subs.push(sub);
-    });
+    ensure_global_window_eviction_with::<Entity<LibraryRagState>, LibraryRagGlobal>(
+        window_id,
+        window,
+        cx,
+        |ent, cx| ent.update(cx, |st, _| st.cancel_all(true)),
+    );
 }
 
 fn sub_input_notify(

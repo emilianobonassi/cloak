@@ -2974,33 +2974,54 @@ impl DesktopService {
         })
     }
 
-    /// Generates a fresh 12-word BIP-39 EVM shielded seed via `cloak-wallet` behind fresh OS presence.
-    pub fn create_evm_shielded_seed(
+    fn presence_wallet_secret_field(
         &self,
         presence: &PresenceEvidence,
-    ) -> Result<SeedCreateResult, ServiceError> {
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "evm_seed_create",
-            "Generated ephemeral 12-word EVM shielded seed via verified custody sidecar.",
-        )?;
+        action: &str,
+        audit_msg: &str,
+        op: &str,
+        field: &str,
+        empty_err: &str,
+    ) -> Result<String, ServiceError> {
+        let _ = self.verify_and_consume_presence(presence, action, audit_msg)?;
         let mut val = self
-            .call_wallet_op("phrase", Map::new(), false, DEFAULT_RPC_TIMEOUT)
+            .call_wallet_op(op, Map::new(), false, DEFAULT_RPC_TIMEOUT)
             .map_err(CustodyBridgeError::into_service_error)?;
         let extracted = val
-            .get("phrase")
+            .get(field)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         wipe_json_strings(&mut val);
-        let phrase = extracted.ok_or_else(|| {
-            ServiceError::Worker("Custody sidecar returned an empty recovery phrase.".into())
-        })?;
-        let word_count = phrase.split_whitespace().count();
+        extracted.ok_or_else(|| ServiceError::Worker(empty_err.into()))
+    }
+
+    fn open_verified_credential_store(&self) -> Result<EncryptedCredentialStore, ServiceError> {
+        let data_dir = self.data_dir();
+        let cred_path = data_dir.join("credentials.enc");
+        reject_symlink_path(&cred_path)
+            .map_err(|e| ServiceError::ExecutionBlocked(format!("Unsafe vault store: {e}")))?;
+        EncryptedCredentialStore::open(&cred_path, SecretStore::new(&data_dir))
+            .map_err(|e| ServiceError::Worker(e.to_string()))
+    }
+
+    /// Generates a fresh 12-word BIP-39 EVM shielded seed via `cloak-wallet` behind fresh OS presence.
+    pub fn create_evm_shielded_seed(
+        &self,
+        presence: &PresenceEvidence,
+    ) -> Result<SeedCreateResult, ServiceError> {
+        let phrase = self.presence_wallet_secret_field(
+            presence,
+            "evm_seed_create",
+            "Generated ephemeral 12-word EVM shielded seed via verified custody sidecar.",
+            "phrase",
+            "phrase",
+            "Custody sidecar returned an empty recovery phrase.",
+        )?;
         Ok(SeedCreateResult {
+            word_count: phrase.split_whitespace().count(),
             phrase,
-            word_count,
             sidecar_kind: CustodySidecarKind::CloakWallet,
         })
     }
@@ -3075,26 +3096,62 @@ impl DesktopService {
         &self,
         presence: &PresenceEvidence,
     ) -> Result<String, ServiceError> {
-        let _ = self.verify_and_consume_presence(
+        self.presence_wallet_secret_field(
             presence,
             "railgun_viewing_key_export",
             "Exported volatile RAILGUN viewing key from verified custody sidecar.",
-        )?;
-        let mut val = self
-            .call_wallet_op("exportViewingKey", Map::new(), false, DEFAULT_RPC_TIMEOUT)
-            .map_err(CustodyBridgeError::into_service_error)?;
-        let extracted = val
-            .get("viewingKey")
+            "exportViewingKey",
+            "viewingKey",
+            "No RAILGUN viewing key returned (open a 12-word shielded wallet first).",
+        )
+    }
+
+    fn record_zcash_opened_from_reply(
+        slot: &ServiceCustodySlot,
+        instance_id: u64,
+        val: &Value,
+        fallback_bday: u64,
+        bad_addr_err: &str,
+    ) -> Result<(String, String, u64, Vec<String>), ServiceError> {
+        let wallet_id = val
+            .get("walletId")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        wipe_json_strings(&mut val);
-        extracted.ok_or_else(|| {
-            ServiceError::Worker(
-                "No RAILGUN viewing key returned (open a 12-word shielded wallet first).".into(),
-            )
-        })
+            .unwrap_or("default")
+            .to_owned();
+        let unified_address = val
+            .get("unifiedAddress")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if is_blocked_zcash_address(&unified_address) {
+            return Err(ServiceError::Worker(bad_addr_err.into()));
+        }
+        let bday = val
+            .get("birthdayHeight")
+            .and_then(Value::as_u64)
+            .unwrap_or(fallback_bday);
+        let pending_txids: Vec<String> = val
+            .get("pendingTxids")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut opened) = slot.zcash_opened.lock() {
+            *opened = Some(OpenedZcashSession {
+                instance_id,
+                wallet_id: wallet_id.clone(),
+                unified_address: unified_address.clone(),
+                spendable_zatoshis: 0,
+                synced_height: bday,
+                tip_height: bday,
+                pending_txids: pending_txids.clone(),
+            });
+        }
+        Ok((wallet_id, unified_address, bday, pending_txids))
     }
 
     /// Generates a fresh isolated 24-word Zcash Orchard seed via `cloak-zcash-wallet`.
@@ -3118,48 +3175,27 @@ impl DesktopService {
             )
             .map_err(CustodyBridgeError::into_service_error)?;
         drop(db_key);
-        let wallet_id = val
-            .get("walletId")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
         let mut mnemonic24 = ZeroizingText::new(
             val.get("mnemonic24")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
         );
-        let unified_address = val
-            .get("unifiedAddress")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let birthday_height = val
-            .get("birthdayHeight")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        wipe_json_strings(&mut val);
         if mnemonic24.split_whitespace().count() != 24 {
+            wipe_json_strings(&mut val);
             return Err(ServiceError::Worker(
                 "Zcash sidecar did not return a valid 24-word recovery phrase.".into(),
             ));
         }
-        if is_blocked_zcash_address(&unified_address) {
-            return Err(ServiceError::Worker(
-                "Refused non-Orchard transparent or Sapling Zcash address.".into(),
-            ));
-        }
-        if let Ok(mut opened) = slot.zcash_opened.lock() {
-            *opened = Some(OpenedZcashSession {
-                instance_id,
-                wallet_id: wallet_id.clone(),
-                unified_address: unified_address.clone(),
-                spendable_zatoshis: 0,
-                synced_height: birthday_height,
-                tip_height: birthday_height,
-                pending_txids: Vec::new(),
-            });
-        }
+        let reply = Self::record_zcash_opened_from_reply(
+            &slot,
+            instance_id,
+            &val,
+            0,
+            "Refused non-Orchard transparent or Sapling Zcash address.",
+        );
+        wipe_json_strings(&mut val);
+        let (wallet_id, unified_address, birthday_height, _) = reply?;
         Ok(ZcashCreateResult {
             wallet_id,
             mnemonic24: mnemonic24.take(),
@@ -3199,58 +3235,49 @@ impl DesktopService {
             .map_err(CustodyBridgeError::into_service_error)?;
         drop(clean);
         drop(db_key);
-        let wallet_id = val
-            .get("walletId")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
         let network = val
             .get("network")
             .and_then(Value::as_str)
             .unwrap_or("testnet")
             .to_owned();
-        let unified_address = val
-            .get("unifiedAddress")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if is_blocked_zcash_address(&unified_address) {
-            return Err(ServiceError::Worker(
-                "Refused non-Orchard transparent or Sapling Zcash address on restore.".into(),
-            ));
-        }
-        let bday = val
-            .get("birthdayHeight")
-            .and_then(Value::as_u64)
-            .unwrap_or(birthday_height.unwrap_or(0));
-        let pending_txids: Vec<String> = val
-            .get("pendingTxids")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Ok(mut opened) = slot.zcash_opened.lock() {
-            *opened = Some(OpenedZcashSession {
+        let (wallet_id, unified_address, birthday_height, pending_txids) =
+            Self::record_zcash_opened_from_reply(
+                &slot,
                 instance_id,
-                wallet_id: wallet_id.clone(),
-                unified_address: unified_address.clone(),
-                spendable_zatoshis: 0,
-                synced_height: bday,
-                tip_height: bday,
-                pending_txids: pending_txids.clone(),
-            });
-        }
+                &val,
+                birthday_height.unwrap_or(0),
+                "Refused non-Orchard transparent or Sapling Zcash address on restore.",
+            )?;
         Ok(ZcashRestoreResult {
             wallet_id,
             network,
             unified_address,
-            birthday_height: bday,
+            birthday_height,
             pending_txids,
         })
+    }
+
+    fn require_backup_passphrase(passphrase: &str) -> Result<(), ServiceError> {
+        if passphrase.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH {
+            return Err(ServiceError::ExecutionBlocked(format!(
+                "Use a recovery passphrase of at least {} characters.",
+                WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
+            )));
+        }
+        Ok(())
+    }
+
+    fn prepare_backup_dest(
+        data_dir: &Path,
+        prefix: &str,
+        ext: &str,
+    ) -> Result<PathBuf, ServiceError> {
+        let backups_dir = data_dir.join("backups");
+        make_owner_only_dir(&backups_dir)
+            .map_err(|e| ServiceError::Worker(format!("Could not prepare backups dir: {e}")))?;
+        let stamp = Utc::now().format("%Y-%m-%d-%H%M%S");
+        let suffix = unique_backup_suffix();
+        Ok(backups_dir.join(format!("{prefix}-{stamp}-{suffix}.{ext}")))
     }
 
     /// Exports an encrypted `.cloakvault` backup (PBKDF2-HMAC-SHA512 600k + ChaCha20-Poly1305)
@@ -3260,29 +3287,15 @@ impl DesktopService {
         passphrase: &str,
         presence: &PresenceEvidence,
     ) -> Result<VaultBackupResult, ServiceError> {
-        if passphrase.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH {
-            return Err(ServiceError::ExecutionBlocked(format!(
-                "Use a recovery passphrase of at least {} characters.",
-                WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
-            )));
-        }
+        Self::require_backup_passphrase(passphrase)?;
         let _ = self.verify_and_consume_presence(
             presence,
             "cloakvault_export",
             "Exported encrypted 0600 .cloakvault recovery backup.",
         )?;
-        let data_dir = self.data_dir();
-        let cred_path = data_dir.join("credentials.enc");
-        reject_symlink_path(&cred_path)
-            .map_err(|e| ServiceError::ExecutionBlocked(format!("Unsafe vault store: {e}")))?;
-        let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(&data_dir))
-            .map_err(|e| ServiceError::Worker(e.to_string()))?;
-        let backups_dir = data_dir.join("backups");
-        make_owner_only_dir(&backups_dir)
-            .map_err(|e| ServiceError::Worker(format!("Could not prepare backups dir: {e}")))?;
-        let stamp = Utc::now().format("%Y-%m-%d-%H%M%S");
-        let suffix = unique_backup_suffix();
-        let dest = backups_dir.join(format!("Regents-Cloak-Wallets-{stamp}-{suffix}.cloakvault"));
+        let store = self.open_verified_credential_store()?;
+        let dest =
+            Self::prepare_backup_dest(&self.data_dir(), "Regents-Cloak-Wallets", "cloakvault")?;
         let summary = store
             .export_cloakvault(passphrase, &dest)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
@@ -3314,12 +3327,7 @@ impl DesktopService {
             "cloakvault_restore",
             "Restored encrypted .cloakvault recovery backup into local credential store.",
         )?;
-        let data_dir = self.data_dir();
-        let cred_path = data_dir.join("credentials.enc");
-        reject_symlink_path(&cred_path)
-            .map_err(|e| ServiceError::ExecutionBlocked(format!("Unsafe vault store: {e}")))?;
-        let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(&data_dir))
-            .map_err(|e| ServiceError::Worker(e.to_string()))?;
+        let mut store = self.open_verified_credential_store()?;
         let imported = store
             .import_cloakvault(source_path, passphrase)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
@@ -3337,12 +3345,7 @@ impl DesktopService {
         passphrase: &str,
         presence: &PresenceEvidence,
     ) -> Result<VaultBackupResult, ServiceError> {
-        if passphrase.trim().chars().count() < WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH {
-            return Err(ServiceError::ExecutionBlocked(format!(
-                "Use a recovery passphrase of at least {} characters.",
-                WalletRecoveryVault::MINIMUM_PASSPHRASE_LENGTH
-            )));
-        }
+        Self::require_backup_passphrase(passphrase)?;
         let _ = self.verify_and_consume_presence(
             presence,
             "zcash_backup_export",
@@ -3358,19 +3361,14 @@ impl DesktopService {
             .map_err(CustodyBridgeError::into_service_error)?;
         let bytes = serde_json::to_vec_pretty(&val)
             .map_err(|e| ServiceError::Worker(format!("Encode Zcash backup: {e}")))?;
-        let backups_dir = self.data_dir().join("backups");
-        make_owner_only_dir(&backups_dir)
-            .map_err(|e| ServiceError::Worker(format!("Could not prepare backups dir: {e}")))?;
-        let stamp = Utc::now().format("%Y-%m-%d-%H%M%S");
-        let suffix = unique_backup_suffix();
-        let dest = backups_dir.join(format!("Regents-Cloak-Zcash-{stamp}-{suffix}.cloakzcash"));
+        let dest =
+            Self::prepare_backup_dest(&self.data_dir(), "Regents-Cloak-Zcash", "cloakzcash")?;
         write_owner_only_atomically(&dest, &bytes)
             .map_err(|e| ServiceError::Worker(format!("Write Zcash backup: {e}")))?;
-        let sha_prefix = hex::encode(&Sha256::digest(&bytes)[..8]);
         Ok(VaultBackupResult {
             path: dest.display().to_string(),
             entry_count: 1,
-            sha256_prefix: sha_prefix,
+            sha256_prefix: hex::encode(&Sha256::digest(&bytes)[..8]),
             summary: format!("Saved encrypted 0600 Zcash backup to {}", dest.display()),
         })
     }
@@ -3452,19 +3450,18 @@ impl DesktopService {
         let exe = std::env::current_exe().ok();
         let manifest = locate_bundled_manifest(exe.as_deref());
         let ext = if cfg!(windows) { ".exe" } else { "" };
+        let sidecar_ok = |env: &str, stem: &str, subs: &[&str]| {
+            let name = format!("{stem}{ext}");
+            is_pinned_sidecar_present(env, &[name.as_str()], subs, manifest.as_deref())
+        };
         let gnosis_subs: &[&str] = &["gnosis-vpn", "binaries", ""];
         let gnosis_bins_ok = [
-            ("CLOAK_GNOSIS_VPN_CTL_BIN", format!("gnosis_vpn-ctl{ext}")),
-            ("CLOAK_GNOSIS_VPN_ROOT_BIN", format!("gnosis_vpn-root{ext}")),
-            (
-                "CLOAK_GNOSIS_VPN_WORKER_BIN",
-                format!("gnosis_vpn-worker{ext}"),
-            ),
+            ("CLOAK_GNOSIS_VPN_CTL_BIN", "gnosis_vpn-ctl"),
+            ("CLOAK_GNOSIS_VPN_ROOT_BIN", "gnosis_vpn-root"),
+            ("CLOAK_GNOSIS_VPN_WORKER_BIN", "gnosis_vpn-worker"),
         ]
         .iter()
-        .all(|(env, name)| {
-            is_pinned_sidecar_present(env, &[name.as_str()], gnosis_subs, manifest.as_deref())
-        });
+        .all(|(env, stem)| sidecar_ok(env, stem, gnosis_subs));
         let gnosis_daemon_running = probe_gnosis_vpn_daemon_socket(&data_dir);
 
         let seal_bkp_ok = ["seal-sepolia-dev", "seal-sepolia", "seal", ""]
@@ -3489,42 +3486,31 @@ impl DesktopService {
                     })
             });
 
-        let tacit_prover_ok = is_pinned_sidecar_present(
+        let tacit_prover_ok = sidecar_ok(
             "CLOAK_TACIT_PROVER_BIN",
-            &[if cfg!(windows) {
-                "tacit-prover.exe"
-            } else {
-                "tacit-prover"
-            }],
+            "tacit-prover",
             &["tacit", "binaries", ""],
-            manifest.as_deref(),
         );
-
-        let aztec_helper_ok = is_pinned_sidecar_present(
+        let aztec_helper_ok = sidecar_ok(
             "CLOAK_AZTEC_HELPER_BIN",
-            &[if cfg!(windows) {
-                "cloak-aztec-helper.exe"
-            } else {
-                "cloak-aztec-helper"
-            }],
+            "cloak-aztec-helper",
             &["packs/anon_funds_aztec", "binaries", ""],
-            manifest.as_deref(),
         );
 
-        let evm_conn = if wallet_opened.is_some() && wallet_st.running {
-            RailConnectionState::ConnectedSynced
-        } else if wallet_st.staged {
-            RailConnectionState::StagedDisconnected
-        } else {
-            RailConnectionState::NotConnected
+        let sidecar_conn = |connected: bool, staged: bool| {
+            if connected {
+                RailConnectionState::ConnectedSynced
+            } else if staged {
+                RailConnectionState::StagedDisconnected
+            } else {
+                RailConnectionState::NotConnected
+            }
         };
-        let zcash_conn = if zcash_opened.is_some() && zcash_st.running {
-            RailConnectionState::ConnectedSynced
-        } else if zcash_st.staged {
-            RailConnectionState::StagedDisconnected
-        } else {
-            RailConnectionState::NotConnected
-        };
+        let evm_conn = sidecar_conn(
+            wallet_opened.is_some() && wallet_st.running,
+            wallet_st.staged,
+        );
+        let zcash_conn = sidecar_conn(zcash_opened.is_some() && zcash_st.running, zcash_st.staged);
 
         let wallet_bal = wallet_opened.as_ref().map(|w| match &w.balance_summary {
             Some(bal) => format!("Chain {} · Block {} · {bal}", w.chain_id, w.synced_block),
@@ -3535,135 +3521,108 @@ impl DesktopService {
                 w.public_address.as_deref().unwrap_or(&w.private_address)
             ),
         });
-
+        let rail_row = |rail, connection, detail: String, balance_summary| RailRuntimeStatus {
+            rail,
+            connection,
+            detail,
+            balance_summary,
+        };
+        let staged_rail = |rail, ok: bool, yes: &str, no: &str| {
+            rail_row(
+                rail,
+                sidecar_conn(false, ok),
+                if ok { yes } else { no }.into(),
+                None,
+            )
+        };
+        let zama_detail = if zama_valid {
+            format!("Verified Sepolia wrapper in local journal ({zama_interrupted} pending).")
+        } else {
+            "Sidecar / daemon not connected (Sepolia wrapper unverified).".into()
+        };
+        let gnosis_detail = if gnosis_daemon_running {
+            "gnosis_vpn-ctl daemon socket responsive."
+        } else if gnosis_bins_ok {
+            "gnosis_vpn binaries present; daemon offline."
+        } else {
+            "Sidecar / daemon not connected (gnosis_vpn binaries not staged)."
+        };
+        let zcash_bal = zcash_opened.as_ref().map(|z| {
+            format!(
+                "{} zats · height {}/{}",
+                z.spendable_zatoshis, z.synced_height, z.tip_height
+            )
+        });
         let rails = vec![
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::PrivacyPoolsV2,
-                connection: evm_conn,
-                detail: wallet_st.detail.clone(),
-                balance_summary: wallet_bal.clone(),
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Railgun,
-                connection: evm_conn,
-                detail: wallet_st.detail.clone(),
-                balance_summary: wallet_bal.clone(),
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Zcash,
-                connection: zcash_conn,
-                detail: zcash_st.detail.clone(),
-                balance_summary: zcash_opened.as_ref().map(|z| {
-                    format!(
-                        "{} zats · height {}/{}",
-                        z.spendable_zatoshis, z.synced_height, z.tip_height
-                    )
-                }),
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::PqaiEthereum,
-                connection: if wallet_st.staged {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: "Offline hegota-devnet-0 structural policy ready (Mainnet locked off)."
-                    .into(),
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Tacit,
-                connection: if tacit_prover_ok {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: if tacit_prover_ok {
-                    "tacit-prover binary staged on disk.".into()
-                } else {
-                    "Sidecar / daemon not connected (tacit-prover not staged).".into()
-                },
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Seal,
-                connection: if seal_bkp_ok {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: if seal_bkp_ok {
-                    "Encrypted 0600 SEAL backup present; verify pinned seal-cli before live quote."
-                        .into()
-                } else {
-                    "Sidecar / daemon not connected (pinned seal-cli and 0600 backup required)."
-                        .into()
-                },
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Aztec,
-                connection: if aztec_helper_ok {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: if aztec_helper_ok {
-                    "cloak-aztec-helper staged on disk (preview only).".into()
-                } else {
-                    "Sidecar / daemon not connected (cloak-aztec-helper not staged).".into()
-                },
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Zama,
-                connection: if zama_valid && evm_conn == RailConnectionState::ConnectedSynced {
-                    RailConnectionState::ConnectedSynced
-                } else if zama_valid {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: if zama_valid {
-                    format!(
-                        "Verified Sepolia wrapper in local journal ({zama_interrupted} pending)."
-                    )
-                } else {
-                    "Sidecar / daemon not connected (Sepolia wrapper unverified).".into()
-                },
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::Monerium,
-                connection: RailConnectionState::NotConnected,
-                detail: "Sidecar / daemon not connected (OAuth PKCE + SIWE session inactive)."
-                    .into(),
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::GnosisVpn,
-                connection: if gnosis_daemon_running {
-                    RailConnectionState::ConnectedSynced
-                } else if gnosis_bins_ok {
-                    RailConnectionState::StagedDisconnected
-                } else {
-                    RailConnectionState::NotConnected
-                },
-                detail: if gnosis_daemon_running {
-                    "gnosis_vpn-ctl daemon socket responsive.".into()
-                } else if gnosis_bins_ok {
-                    "gnosis_vpn binaries present; daemon offline.".into()
-                } else {
-                    "Sidecar / daemon not connected (gnosis_vpn binaries not staged).".into()
-                },
-                balance_summary: None,
-            },
-            RailRuntimeStatus {
-                rail: PrivateFundsRailId::NativeSignerDefi,
-                connection: evm_conn,
-                detail: wallet_st.detail.clone(),
-                balance_summary: wallet_bal,
-            },
+            rail_row(
+                PrivateFundsRailId::PrivacyPoolsV2,
+                evm_conn,
+                wallet_st.detail.clone(),
+                wallet_bal.clone(),
+            ),
+            rail_row(
+                PrivateFundsRailId::Railgun,
+                evm_conn,
+                wallet_st.detail.clone(),
+                wallet_bal.clone(),
+            ),
+            rail_row(
+                PrivateFundsRailId::Zcash,
+                zcash_conn,
+                zcash_st.detail.clone(),
+                zcash_bal,
+            ),
+            rail_row(
+                PrivateFundsRailId::PqaiEthereum,
+                sidecar_conn(false, wallet_st.staged),
+                "Offline hegota-devnet-0 structural policy ready (Mainnet locked off).".into(),
+                None,
+            ),
+            staged_rail(
+                PrivateFundsRailId::Tacit,
+                tacit_prover_ok,
+                "tacit-prover binary staged on disk.",
+                "Sidecar / daemon not connected (tacit-prover not staged).",
+            ),
+            staged_rail(
+                PrivateFundsRailId::Seal,
+                seal_bkp_ok,
+                "Encrypted 0600 SEAL backup present; verify pinned seal-cli before live quote.",
+                "Sidecar / daemon not connected (pinned seal-cli and 0600 backup required).",
+            ),
+            staged_rail(
+                PrivateFundsRailId::Aztec,
+                aztec_helper_ok,
+                "cloak-aztec-helper staged on disk (preview only).",
+                "Sidecar / daemon not connected (cloak-aztec-helper not staged).",
+            ),
+            rail_row(
+                PrivateFundsRailId::Zama,
+                sidecar_conn(
+                    zama_valid && evm_conn == RailConnectionState::ConnectedSynced,
+                    zama_valid,
+                ),
+                zama_detail,
+                None,
+            ),
+            rail_row(
+                PrivateFundsRailId::Monerium,
+                RailConnectionState::NotConnected,
+                "Sidecar / daemon not connected (OAuth PKCE + SIWE session inactive).".into(),
+                None,
+            ),
+            rail_row(
+                PrivateFundsRailId::GnosisVpn,
+                sidecar_conn(gnosis_daemon_running, gnosis_bins_ok),
+                gnosis_detail.into(),
+                None,
+            ),
+            rail_row(
+                PrivateFundsRailId::NativeSignerDefi,
+                evm_conn,
+                wallet_st.detail.clone(),
+                wallet_bal,
+            ),
         ];
 
         AllRailsRuntimeStatus {

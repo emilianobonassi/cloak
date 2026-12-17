@@ -124,16 +124,6 @@ fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
     })
 }
 
-struct AtomicFlagResetGuard<'a> {
-    flag: &'a AtomicBool,
-}
-
-impl Drop for AtomicFlagResetGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-    }
-}
-
 // ============================================================================
 // 1. Encrypted KV Cache Runtime Owner
 // ============================================================================
@@ -1925,9 +1915,7 @@ impl DesktopService {
         {
             return Err("Encrypted KV cache shred is already in progress.".into());
         }
-        let _in_flight_guard = AtomicFlagResetGuard {
-            flag: &slot.shred_in_flight,
-        };
+        let _in_flight_guard = crate::service::AtomicFlagResetGuard(&slot.shred_in_flight);
         let _op_guard = slot.kv_op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data_dir = self.data_dir();
         let kv_dir = EncryptedKvCache::default_dir(&data_dir);

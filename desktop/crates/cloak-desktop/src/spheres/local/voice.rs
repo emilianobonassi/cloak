@@ -24,9 +24,9 @@ use cloak_desktop_service::domains::voice::{
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, WORST_CJK_RTL, WORST_NAME, act_btn,
-    adaptive_row, btn, card_box, col, end_truncate, format_bytes, grouped_rows, human_plural,
-    kv_sub, middle_truncate, notice_banner, page_header, pick, quiet_value, row_wrap,
-    section_header, status_pill, window_mount_hook, wrap_bar,
+    adaptive_row, btn, card_box, col, end_truncate, ensure_global_window_eviction, format_bytes,
+    grouped_rows, human_plural, kv_sub, middle_truncate, notice_banner, page_header, pick,
+    quiet_value, row_wrap, section_header, status_pill, window_mount_hook, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -36,7 +36,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -47,8 +46,6 @@ const SAMPLE_READ_ALOUD_TEXT: &str =
 /// Per-window Voice UI entity state stored cleanly inside `spheres/local/voice.rs`
 /// with automatic `on_window_closed` cleanup (zero edits to `local/state.rs`).
 struct VoiceUiState {
-    bound_window_id: Option<WindowId>,
-    _window_close_sub: Option<Subscription>,
     last_policy_epoch: u64,
     notes_loaded: bool,
     last_notes_revision: u64,
@@ -73,8 +70,6 @@ struct VoiceUiState {
 impl Default for VoiceUiState {
     fn default() -> Self {
         Self {
-            bound_window_id: None,
-            _window_close_sub: None,
             last_policy_epoch: 0,
             notes_loaded: false,
             last_notes_revision: 0,
@@ -98,22 +93,19 @@ impl Default for VoiceUiState {
     }
 }
 
-#[derive(Default)]
-struct VoiceUiGlobal {
-    windows: BTreeMap<String, Entity<VoiceUiState>>,
-}
-
-impl Global for VoiceUiGlobal {}
+cloak_ui_kit::impl_window_store_global!(VoiceUiGlobal, Entity<VoiceUiState>);
 
 fn voice_ui_entity(window_id: &str, cx: &mut App) -> Entity<VoiceUiState> {
-    if !cx.has_global::<VoiceUiGlobal>() {
-        cx.set_global(VoiceUiGlobal::default());
-    }
-    if let Some(existing) = cx.global::<VoiceUiGlobal>().windows.get(window_id).cloned() {
+    if let Some(existing) = cx
+        .try_global::<VoiceUiGlobal>()
+        .and_then(|g| g.inner.windows.get(window_id))
+        .cloned()
+    {
         return existing;
     }
     let created = cx.new(|_| VoiceUiState::default());
-    cx.global_mut::<VoiceUiGlobal>()
+    cx.default_global::<VoiceUiGlobal>()
+        .inner
         .windows
         .insert(window_id.to_owned(), created.clone());
     created
@@ -125,21 +117,9 @@ fn ensure_voice_ui_mounted(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let live_win_id = window.window_handle().window_id();
-    let mut ent = voice_ui_entity(window_id, cx);
-    let (rebound, uninit) = {
-        let st = ent.read(cx);
-        (
-            st.bound_window_id.is_some_and(|prev| prev != live_win_id),
-            st.note_title_input.is_none(),
-        )
-    };
-    if rebound {
-        ent = cx.new(|_| VoiceUiState::default());
-        cx.global_mut::<VoiceUiGlobal>()
-            .windows
-            .insert(window_id.to_owned(), ent.clone());
-    } else if !uninit {
+    ensure_global_window_eviction::<Entity<VoiceUiState>, VoiceUiGlobal>(window_id, window, cx);
+    let ent = voice_ui_entity(window_id, cx);
+    if ent.read(cx).note_title_input.is_some() {
         sync_voice_note_dictation_and_notes(&ent, service, window, cx);
         return;
     }
@@ -162,26 +142,10 @@ fn ensure_voice_ui_mounted(
     );
     let search_inp = mk("Filter encrypted voice notes...", 256, window, cx);
 
-    let win_key = window_id.to_owned();
-    let close_sub = cx.on_window_closed(move |cx, closed_id| {
-        if closed_id == live_win_id
-            && cx.has_global::<VoiceUiGlobal>()
-            && cx
-                .global::<VoiceUiGlobal>()
-                .windows
-                .get(&win_key)
-                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id))
-        {
-            cx.global_mut::<VoiceUiGlobal>().windows.remove(&win_key);
-        }
-    });
-
     let snap = service.voice_snapshot();
     let loaded_notes = service.voice_list_notes();
     ent.update(cx, |st, cx| {
         if st.note_title_input.is_none() {
-            st.bound_window_id = Some(live_win_id);
-            st._window_close_sub = Some(close_sub);
             st.note_title_input = Some(title_inp);
             st.note_transcript_input = Some(transcript_inp);
             st.note_wav_path_input = Some(wav_inp);
@@ -1733,7 +1697,7 @@ impl WorkspaceWindow {
     pub(crate) fn on_voice_ui_session_locked(&self, cx: &mut App) {
         let Some(ent) = cx
             .try_global::<VoiceUiGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id).cloned())
+            .and_then(|g| g.inner.windows.get(&self.window_id).cloned())
         else {
             return;
         };
