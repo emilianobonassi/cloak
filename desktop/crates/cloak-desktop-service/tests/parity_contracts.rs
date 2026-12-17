@@ -506,6 +506,30 @@ fn capability_manifest_contracts_match_matrix_and_runtime_gates() {
                 );
                 true
             }
+            "local_server_discovery_read_only" => {
+                let srv = MockLoopbackHttp::start();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio rt");
+                let custom = vec![srv.base_url.clone()];
+                let found = rt.block_on(cloak_door::discover_loopback_servers_with_custom(
+                    std::time::Duration::from_millis(500),
+                    &custom,
+                ));
+                assert!(
+                    found.iter().any(|s| s.base_url == srv.base_url),
+                    "expected mock loopback server {} in {found:?}",
+                    srv.base_url
+                );
+                let reqs = srv.recorded_requests();
+                assert!(!reqs.is_empty(), "expected at least one probe request");
+                assert!(
+                    reqs.iter().all(|(m, _)| m == "GET"),
+                    "discovery must be GET-only, saw {reqs:?}"
+                );
+                true
+            }
             _ => {
                 assert!(
                     cap.is_object() && cap.as_object().is_some_and(|o| o.len() >= 2),
@@ -5246,6 +5270,692 @@ fn wave6a_key_isolated_parity_contracts() {
             "tauri.command.regents_account::get_regents_account_state",
             "tauri.command.regents_account::disconnect_regents_account",
             "tauri.command.regents_account::cancel_regents_device_link",
+        ],
+        tid,
+    );
+}
+
+fn build_wave6b_gguf_bytes() -> Vec<u8> {
+    fn ps(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+    fn kv_s(b: &mut Vec<u8>, k: &str, v: &str) {
+        ps(b, k);
+        b.extend_from_slice(&8u32.to_le_bytes());
+        ps(b, v);
+    }
+    fn kv_u(b: &mut Vec<u8>, k: &str, v: u32) {
+        ps(b, k);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut raw = [
+        b"GGUF".as_slice(),
+        &3u32.to_le_bytes(),
+        &64u64.to_le_bytes(),
+        &4u64.to_le_bytes(),
+    ]
+    .concat();
+    kv_s(&mut raw, "general.architecture", "qwen3");
+    kv_s(&mut raw, "general.name", "Test-Qwen3-Wave6B");
+    kv_u(&mut raw, "qwen3.context_length", 32_768);
+    kv_u(&mut raw, "qwen3.block_count", 36);
+    raw.resize(raw.len() + 1024, 0);
+    raw
+}
+
+struct MockLoopbackHttp {
+    port: u16,
+    base_url: String,
+    gguf_bytes: Vec<u8>,
+    gguf_sha: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    requests: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockLoopbackHttp {
+    fn start() -> Self {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let gguf_bytes = build_wave6b_gguf_bytes();
+        let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let mlx_cfg = br#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"max_position_embeddings":8192,"hidden_size":1024,"num_hidden_layers":12,"num_key_value_heads":4}"#.to_vec();
+        let mlx_cfg_sha = hex::encode(Sha256::digest(&mlx_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let (stop_t, reqs_t, gguf_t, gsha_t, mcfg_t, msha_t) = (
+            Arc::clone(&stop),
+            Arc::clone(&requests),
+            Arc::new(gguf_bytes.clone()),
+            gguf_sha.clone(),
+            Arc::new(mlx_cfg),
+            mlx_cfg_sha,
+        );
+        let thread = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_t.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let (reqs_c, gguf_c, gsha_c, mcfg_c, msha_c) = (
+                    Arc::clone(&reqs_t),
+                    Arc::clone(&gguf_t),
+                    gsha_t.clone(),
+                    Arc::clone(&mcfg_t),
+                    msha_t.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 2048];
+                    let mut header_end = None;
+                    while buf.len() < 65_536 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some(hend) = header_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..hend]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_owned();
+                    let target = parts.next().unwrap_or("/").to_owned();
+                    let mut content_len = 0usize;
+                    let mut range_hdr: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0).min(1_048_576);
+                            } else if k.eq_ignore_ascii_case("range") {
+                                range_hdr = Some(v.trim().to_owned());
+                            }
+                        }
+                    }
+                    while buf.len() < hend.saturating_add(content_len) {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[hend..buf.len().min(hend + content_len)])
+                            .into_owned();
+                    if let Ok(mut g) = reqs_c.lock() {
+                        g.push((method.clone(), target.clone()));
+                    }
+                    let path_only = target.split('?').next().unwrap_or(&target);
+                    if method == "POST" && path_only == "/v1/chat/completions" {
+                        let wants_stream =
+                            body.contains("\"stream\":true") || body.contains("\"stream\": true");
+                        if wants_stream {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.write_all(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"Chain hashes \"}}]}\n\n",
+                            );
+                            let _ = stream.flush();
+                            std::thread::sleep(Duration::from_millis(5));
+                            let _ = stream.write_all(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n",
+                            );
+                            let _ = stream.write_all(
+                                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":8}}\n\n",
+                            );
+                            let _ = stream.write_all(b"data: [DONE]\n\n");
+                            let _ = stream.flush();
+                            return;
+                        }
+                        let resp = br#"{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":16,"completion_tokens":8}}"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(resp);
+                        return;
+                    }
+                    let sha40 = "a".repeat(40);
+                    let hex64 = "b".repeat(64);
+                    let (status, ctype, extra_hdr, payload): (
+                        &str,
+                        &str,
+                        String,
+                        Vec<u8>,
+                    ) = match (method.as_str(), path_only) {
+                        ("GET", "/health") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"status":"ok"}"#.to_vec(),
+                        ),
+                        ("GET", "/healthz") => {
+                            ("200 OK", "text/plain", String::new(), b"ok".to_vec())
+                        }
+                        ("GET", "/v1/models") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"data":[{"id":"demo"}]}"#.to_vec(),
+                        ),
+                        ("POST", "/api/v1/cloak/benchmarks") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"id":"sub-1","permalink":"https://regents.sh/b/1"}"#.to_vec(),
+                        ),
+                        ("GET", "/api/models") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"[{"id":"org/q-gguf","author":"org","downloads":10,"likes":1}]"#
+                                .to_vec(),
+                        ),
+                        ("GET", "/api/models/org/gguf-repo") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "sha": sha40,
+                                "siblings": [{
+                                    "rfilename": "f.gguf",
+                                    "size": gguf_c.len(),
+                                    "lfs": { "oid": gsha_c, "sha256": gsha_c, "size": gguf_c.len() }
+                                }]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", "/api/models/org/mlx-repo") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "sha": sha40,
+                                "siblings": [
+                                    { "rfilename": "config.json", "size": mcfg_c.len(), "lfs": { "oid": msha_c, "size": mcfg_c.len() } },
+                                    { "rfilename": "model.safetensors", "size": 16, "lfs": { "oid": hex64, "size": 16 } }
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", p) if p.starts_with("/org/gguf-repo/resolve/") => {
+                            let total = gguf_c.len();
+                            if let Some(rh) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes="))
+                                && let Some((a, b)) = rh.split_once('-')
+                            {
+                                let s = a.parse::<usize>().unwrap_or(0).min(total.saturating_sub(1));
+                                let e = b.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                                let slice = gguf_c[s..=e].to_vec();
+                                (
+                                    "206 Partial Content",
+                                    "application/octet-stream",
+                                    format!("Content-Range: bytes {s}-{e}/{total}\r\nETag: \"v1\"\r\n"),
+                                    slice,
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    "application/octet-stream",
+                                    "ETag: \"v1\"\r\n".into(),
+                                    gguf_c.as_ref().clone(),
+                                )
+                            }
+                        }
+                        ("GET", p) if p.starts_with("/org/mlx-repo/resolve/") && p.ends_with("/config.json") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            mcfg_c.as_ref().clone(),
+                        ),
+                        ("GET", "/api/v1/snapshot/catalog.jsonl") => {
+                            ("200 OK", "text/plain", String::new(), Vec::new())
+                        }
+                        ("GET", "/api/v1/preview/model/org/m") => {
+                            ("200 OK", "text/plain", String::new(), b"hello".to_vec())
+                        }
+                        ("GET", "/api/v1/swarm/endangered") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"items":[]}"#.to_vec(),
+                        ),
+                        ("GET", "/api/home") => {
+                            ("200 OK", "application/json", String::new(), b"{}".to_vec())
+                        }
+                        ("GET", "/api/torrents") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"repoId":"org/m","revision":"main"}"#.to_vec(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", String::new(), b"not found".to_vec()),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&payload);
+                });
+            }
+        });
+        Self {
+            port,
+            base_url: format!("http://127.0.0.1:{port}"),
+            gguf_bytes,
+            gguf_sha,
+            stop,
+            requests,
+            thread: Some(thread),
+        }
+    }
+
+    fn recorded_requests(&self) -> Vec<(String, String)> {
+        self.requests.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for MockLoopbackHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn wave6b_loopback_http_parity_contracts() {
+    use cloak_core::benchmarks::{
+        BenchRunConfig, BenchSuiteKind, run_benchmark, submit_envelope_with_agent,
+    };
+    use cloak_core::local_models_studio::{
+        ExecutionProfile, HfInspectConfig, SmokeCheckRequest, inspect_hf_gguf_repo,
+        inspect_hf_mlx_repo, run_loopback_smoke_check, search_hf_gguf_repos, search_hf_mlx_repos,
+    };
+    use cloak_core::local_models_workflows::{
+        CompareProfilesRequest, CompareTargetInput, ExtendedEvalRequest, compare_two_profiles,
+        run_extended_evaluation,
+    };
+    use cloak_core::models::{
+        InstalledModelStatus, check_model_updates, download_files_verified_with_cancel,
+        load_curated_catalog,
+    };
+    use cloak_model_share::openface::{
+        ControlPlaneContext, OpenFacePreviewRequest, fetch_openface_endangered_slim,
+        fetch_verified_file_preview,
+    };
+    use cloak_model_share::pirateface::{fetch_pirateface_home, lookup_pirateface_repo};
+    use cloak_model_share::snapshot::sync_openface_snapshot;
+    use std::time::Duration;
+
+    let tid = "parity_contracts::wave6b_loopback_http_parity_contracts";
+    let srv = MockLoopbackHttp::start();
+    let base = srv.base_url.as_str();
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canon tempdir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // 1. benchmarks.run_start + benchmarks.submit + ffi.namespace.benchmarks (3)
+    let bdir = root.join("bench");
+    fs::create_dir_all(&bdir).expect("bdir");
+    let bcfg = BenchRunConfig {
+        suite: BenchSuiteKind::SpeedMem,
+        endpoint: base.into(),
+        model_id: "demo".into(),
+        ..Default::default()
+    };
+    let stored = rt
+        .block_on(run_benchmark(&bdir, &bcfg))
+        .expect("run_benchmark");
+    assert!(
+        rt.block_on(submit_envelope_with_agent(
+            &stored.envelope,
+            SecurityProfile::LocalOnly,
+            base,
+            "Regents-Cloak-Test/1",
+        ))
+        .is_err()
+    );
+    let sub = rt
+        .block_on(submit_envelope_with_agent(
+            &stored.envelope,
+            SecurityProfile::PrivateCloud,
+            base,
+            "Regents-Cloak-Test/1",
+        ))
+        .expect("submit_envelope");
+    assert_eq!(sub.id, "sub-1");
+    emit_all_pass(
+        &[
+            "ffi.literal.benchmarks.run_start",
+            "ffi.literal.benchmarks.submit",
+            "ffi.namespace.benchmarks",
+        ],
+        tid,
+    );
+
+    // 2. smoke check, extended eval, compare profiles, speculative qualify (7)
+    let smoke = rt
+        .block_on(run_loopback_smoke_check(SmokeCheckRequest {
+            base_url: base.into(),
+            model_id: "demo".into(),
+            artifact_id: "art-1".into(),
+            profile: ExecutionProfile::default(),
+            hardware_summary: "test".into(),
+            cold_load: false,
+            timeout_secs: Some(5),
+            run_json_fixture: false,
+        }))
+        .expect("smoke_check");
+    assert_eq!(smoke.artifact_id, "art-1");
+    let ext = rt
+        .block_on(run_extended_evaluation(ExtendedEvalRequest {
+            base_url: base.into(),
+            model_id: "demo".into(),
+            artifact_id: "art-1".into(),
+            profile: ExecutionProfile::default(),
+            hardware_summary: "test".into(),
+            warmup_runs: 0,
+            sample_runs: 1,
+            timeout_secs: Some(5),
+            run_json_fixture: false,
+            run_tool_fixture: false,
+            personal_prompts: Vec::new(),
+        }))
+        .expect("extended_eval");
+    assert_eq!(ext.samples_collected, 1);
+    let mk_t = |lbl: &str| CompareTargetInput {
+        label: lbl.into(),
+        artifact_id: "art-1".into(),
+        base_url: base.into(),
+        model_id: "demo".into(),
+        profile_fingerprint: "fp-1".into(),
+    };
+    let cmp = rt
+        .block_on(compare_two_profiles(CompareProfilesRequest {
+            prompt: "hi".into(),
+            baseline: mk_t("base"),
+            candidate: mk_t("cand"),
+            max_tokens: Some(8),
+            timeout_secs: Some(5),
+            reference_usd_per_million_tokens: None,
+        }))
+        .expect("compare_profiles");
+    assert_eq!(cmp.baseline.reply, "OK");
+    let spec_q = rt
+        .block_on(cloak_core::qualify_speculative_loopback(
+            base, "demo", "draft",
+        ))
+        .expect("speculative_qualify");
+    assert!(spec_q.baseline_tok_per_sec > 0.0);
+    emit_all_pass(
+        &[
+            "ffi.literal.models.smoke_check_loopback",
+            "tauri.command.run_local_model_smoke_check",
+            "ffi.literal.models.extended_eval",
+            "tauri.command.run_local_model_extended_eval",
+            "ffi.literal.models.compare_profiles",
+            "tauri.command.compare_local_model_profiles",
+            "ffi.literal.local_ai.speculative_qualify",
+        ],
+        tid,
+    );
+
+    // 3. download_start + check_updates (4)
+    let mdir = root.join("models");
+    fs::create_dir_all(&mdir).expect("mdir");
+    let fspec = ModelFileSpec {
+        path: "f.gguf".into(),
+        remote_path: "f.gguf".into(),
+        source_repo: "org/gguf-repo".into(),
+        source_revision: "a".repeat(40),
+        size: srv.gguf_bytes.len() as u64,
+        sha256: srv.gguf_sha.clone(),
+    };
+    let rcpt = rt
+        .block_on(download_files_verified_with_cancel(
+            &mdir,
+            "w6b-model",
+            std::slice::from_ref(&fspec),
+            base,
+            &[],
+            32 << 20,
+            None,
+            |_| {},
+        ))
+        .expect("download_files_verified");
+    assert_eq!(rcpt.target_id, "w6b-model");
+    let mut cspec = load_curated_catalog(None)
+        .expect("catalog")
+        .into_iter()
+        .next()
+        .expect("nonempty catalog");
+    cspec.id = "w6b-model".into();
+    cspec.files = vec![fspec];
+    let installed = vec![InstalledModelStatus {
+        spec: cspec,
+        installed: true,
+        installed_bytes: srv.gguf_bytes.len() as u64,
+        partial_bytes: 0,
+        has_partials: false,
+        weights_path: None,
+        mmproj_path: None,
+        unfiltered: None,
+    }];
+    assert!(
+        rt.block_on(check_model_updates(
+            SecurityProfile::LocalOnly,
+            &installed,
+            base
+        ))
+        .is_err()
+    );
+    let upd = rt
+        .block_on(check_model_updates(
+            SecurityProfile::PrivateCloud,
+            &installed,
+            base,
+        ))
+        .expect("check_updates");
+    assert_eq!(upd.len(), 1);
+    assert!(!upd[0].update_available);
+    emit_all_pass(
+        &[
+            "ffi.literal.models.download_start",
+            "tauri.command.download_gguf_model",
+            "ffi.literal.models.check_updates",
+            "tauri.command.check_local_model_updates",
+        ],
+        tid,
+    );
+
+    // 4. HF inspect & search (gguf + mlx) (6)
+    let hf_cfg = HfInspectConfig {
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        base_url: base.into(),
+        ..Default::default()
+    };
+    let hf_gguf = rt
+        .block_on(inspect_hf_gguf_repo("org/gguf-repo", None, &hf_cfg))
+        .expect("inspect_hf_gguf");
+    assert!(!hf_gguf.candidates.is_empty());
+    let hf_mlx = rt
+        .block_on(inspect_hf_mlx_repo("org/mlx-repo", &hf_cfg))
+        .expect("inspect_hf_mlx");
+    assert!(hf_mlx.mlx_metadata.is_some());
+    let sg = rt
+        .block_on(search_hf_gguf_repos("q", 5, &hf_cfg))
+        .expect("search_hf_gguf");
+    assert_eq!(sg.hits.len(), 1);
+    let sm = rt
+        .block_on(search_hf_mlx_repos("q", 5, &hf_cfg))
+        .expect("search_hf_mlx");
+    assert_eq!(sm.hits.len(), 1);
+    emit_all_pass(
+        &[
+            "ffi.literal.models.inspect_hf_repo",
+            "tauri.command.inspect_hf_gguf_repo",
+            "ffi.literal.models.inspect_hf_mlx_repo",
+            "ffi.literal.models.search_hf_gguf",
+            "tauri.command.search_hf_gguf_repos",
+            "ffi.literal.models.search_hf_mlx",
+        ],
+        tid,
+    );
+
+    // 5. OpenFace & PirateFace loopback (10)
+    let of_dir = root.join("openface");
+    fs::create_dir_all(&of_dir).expect("of_dir");
+    let cp_ctx = ControlPlaneContext {
+        tor_socks_proxy: None,
+        via_tor: false,
+        profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+    };
+    let snap = rt
+        .block_on(sync_openface_snapshot(
+            &of_dir,
+            Some(base),
+            true,
+            false,
+            cp_ctx,
+        ))
+        .expect("openface_snapshot_sync");
+    assert_eq!(snap.rejected_entries, 0);
+    let hello_sha = hex::encode(Sha256::digest(b"hello"));
+    let prev = rt
+        .block_on(fetch_verified_file_preview(
+            OpenFacePreviewRequest {
+                data_dir: Some(&of_dir),
+                mirror_url: Some(base),
+                repo_type: "model",
+                repo_id: "org/m",
+                revision: "main",
+                subset: "",
+                rel_path: "README.md",
+                expected_sha256: &hello_sha,
+            },
+            cp_ctx,
+        ))
+        .expect("openface_preview_file");
+    assert_eq!(prev.sha256, hello_sha);
+    assert_eq!(prev.size_bytes, 5);
+    let endg = rt
+        .block_on(fetch_openface_endangered_slim(Some(base), Some(5), cp_ctx))
+        .expect("openface_endangered_slim");
+    assert!(endg.items.is_empty());
+    let _pf_home = rt
+        .block_on(fetch_pirateface_home(Some(&of_dir), Some(base), cp_ctx))
+        .expect("pirateface_home");
+    let pf_look = rt
+        .block_on(lookup_pirateface_repo(
+            Some(&of_dir),
+            Some(base),
+            "org/m",
+            None,
+            cp_ctx,
+        ))
+        .expect("pirateface_lookup");
+    assert_eq!(pf_look.repo_id, "org/m");
+    emit_all_pass(
+        &[
+            "ffi.literal.models.openface_snapshot_sync",
+            "tauri.command.sync_openface_snapshot",
+            "ffi.literal.models.openface_preview_file",
+            "tauri.command.preview_openface_file",
+            "ffi.literal.models.openface_endangered_slim",
+            "tauri.command.get_openface_endangered_slim",
+            "ffi.literal.models.pirateface_home",
+            "tauri.command.get_pirateface_home",
+            "ffi.literal.models.pirateface_lookup",
+            "tauri.command.lookup_pirateface_repo",
+        ],
+        tid,
+    );
+
+    // 6. local_server.discover + test_door_connection (4)
+    let custom = vec![base.to_owned()];
+    let found = rt.block_on(cloak_door::discover_loopback_servers_with_custom(
+        Duration::from_millis(500),
+        &custom,
+    ));
+    assert!(found.iter().any(|s| s.base_url == base));
+    let door_chk = rt.block_on(cloak_door::verify_door_connection(srv.port, None));
+    assert!(door_chk.ok && door_chk.status_code == 200, "{door_chk:?}");
+    emit_all_pass(
+        &[
+            "ffi.literal.local_server.discover",
+            "tauri.command.discover_local_servers",
+            "ffi.namespace.local_server",
+            "tauri.command.test_door_connection",
+        ],
+        tid,
+    );
+
+    // 7. Batch 11 new notebooks bulk-edit ops (2)
+    let nb_dir = root.join("nb_w6b");
+    fs::create_dir_all(&nb_dir).expect("nb_w6b");
+    let mut nbs = cloak_core::notebooks::NotebookService::open_live(&nb_dir).expect("nb open");
+    assert!(nbs.commit_all_cell_edits("missing-doc").is_err());
+    assert!(nbs.dismiss_all_cell_edits("missing-doc").is_err());
+    let nb = nbs
+        .create(
+            "W6B NB",
+            cloak_core::notebooks::NotebookConsumerOrigin::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("nb create");
+    assert!(nbs.commit_all_cell_edits(&nb.document_id).is_err());
+    assert!(nbs.dismiss_all_cell_edits(&nb.document_id).is_err());
+    nbs.propose_cell_edit(&nb.document_id, "cell-0", "x = 1\n", "commit", "w6b", false)
+        .expect("propose commit");
+    let committed = nbs
+        .commit_all_cell_edits(&nb.document_id)
+        .expect("commit_all_cell_edits");
+    assert!(committed.cells.iter().any(|c| c.code.contains("x = 1")));
+    nbs.propose_cell_edit(
+        &nb.document_id,
+        "cell-1",
+        "y = 2\n",
+        "dismiss",
+        "w6b",
+        false,
+    )
+    .expect("propose dismiss");
+    let dismissed = nbs
+        .dismiss_all_cell_edits(&nb.document_id)
+        .expect("dismiss_all_cell_edits");
+    assert!(dismissed.proposed_edits.iter().all(|p| p.committed));
+    emit_all_pass(
+        &[
+            "ffi.literal.notebooks.commit_all_edits",
+            "ffi.literal.notebooks.dismiss_all_edits",
         ],
         tid,
     );
