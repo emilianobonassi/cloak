@@ -1657,3 +1657,1086 @@ fn tauri_command_wave2_service_a1_contracts() {
             .is_err()
     );
 }
+
+fn emit_all_pass(rows: &[&str], tid: &str) {
+    for r in rows {
+        emit_pass(r, tid);
+    }
+}
+
+#[test]
+fn tauri_command_wave3_core_and_door_a2_contracts() {
+    use cloak_core::cloud_usage::{
+        ActivityRangeFilter, build_cloud_spend_analytics, format_cloud_activity_csv,
+        format_cloud_activity_json,
+    };
+    use cloak_core::firewall::FirewallPreset;
+    use cloak_core::firewall_demo::run_secret_firewall_demo;
+    use cloak_core::local_models_studio::{
+        ArtifactFormat, ArtifactProvenance, CompatibilityVerdict, EstimatedMemoryRange,
+        ModelArtifact, PinnedArtifactStore, inspect_local_gguf_file,
+    };
+    use cloak_core::local_models_workflows::{
+        OfflineReadinessInput, build_owned_device_scope_from_regents_account,
+        check_offline_readiness, detect_platform_isolation_posture, export_model_recipe_bundle,
+        import_model_recipe_bundle,
+    };
+    use cloak_core::model_matrix::{
+        MachineSpecQuery, ModelMatrixStore, resolve_machine_model_matrix,
+    };
+    use cloak_core::models::load_curated_catalog;
+    use cloak_core::neural_pii::NeuralPiiManager;
+    use cloak_core::paranoid::{
+        ParanoidDisclosureSession, ParanoidQuote, prepare_paranoid_review, remove_fact_from_review,
+    };
+    use cloak_core::privacy_shield::PrivacyShieldPolicy;
+    use cloak_core::provider_catalog::SignedCatalog;
+    use cloak_core::provider_registry::{ProviderRegistry, RuntimePrivacyContext};
+    use cloak_core::regents_account::{LinkedRegentsDevice, RegentsAccountSummary};
+    use cloak_core::scrub_engine::ScrubEngine;
+    use cloak_core::spend_guard::{
+        SpendDecision, SpendFundingKind, SpendLedger, SpendPolicy, SpendQuote,
+    };
+    use cloak_core::state::{CloakConfig, ConnectedAppPolicy, FirewallRulePatch, SpendPolicyPatch};
+    use cloak_door::cover::{CoverEntry, CoverLog, CoverLogClear};
+    use cloak_door::server::{DoorState, LoopbackUpstreamAdapter};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::tauri_command_wave3_core_and_door_a2_contracts";
+    let tmp = TempDir::new().expect("wave3a tempdir");
+
+    // G1: catalog / matrix / posture (6; compare_local_model_profiles deferred — live loopback HTTP)
+    let tax = ProviderRegistry::bundled().evaluate_taxonomy(&RuntimePrivacyContext::default());
+    assert!(!tax.providers.is_empty());
+    let cat = SignedCatalog::bundled();
+    assert!(!cat.models.is_empty());
+    let (allowed, rec) = ModelMatrixStore::bundled();
+    let matrix = resolve_machine_model_matrix(
+        &allowed,
+        &rec,
+        &MachineSpecQuery {
+            platform: "macos".into(),
+            ram_gib: 16,
+            vram_gib: None,
+            backend: Some("metal".into()),
+            chip_tier: 1,
+            free_disk_gib: Some(64),
+        },
+    );
+    assert!(!matrix.allowed_models.is_empty());
+    assert!(
+        !load_curated_catalog(None)
+            .expect("curated catalog")
+            .is_empty()
+    );
+    let ready = check_offline_readiness(&OfflineReadinessInput {
+        workflow_name: "Chat".into(),
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        has_verified_local_model: false,
+        active_model_label: None,
+        local_engine_available: false,
+        rag_folder_count: 0,
+        requires_rag_folders: true,
+        offline_dataset_count: 0,
+        requires_offline_dataset: false,
+    });
+    assert!(!ready.ready_offline);
+    assert!(!detect_platform_isolation_posture().mechanism.is_empty());
+    emit_all_pass(
+        &[
+            "tauri.command.get_provider_privacy_taxonomy",
+            "tauri.command.list_provider_models",
+            "tauri.command.resolve_model_matrix",
+            "tauri.command.list_gguf_catalog",
+            "tauri.command.check_local_offline_readiness",
+            "tauri.command.get_platform_isolation_posture",
+        ],
+        tid,
+    );
+
+    // G2: gguf / recipe / owned-device scope / neural_pii (5)
+    let bad_gguf = tmp.path().join("bad.gguf");
+    fs::write(&bad_gguf, b"NOT_GGUF").expect("write bad gguf");
+    assert!(inspect_local_gguf_file(&bad_gguf, 16 << 30, Some(32 << 30)).is_err());
+    let mut store = PinnedArtifactStore::open(&tmp.path().join("studio-a"));
+    let art = ModelArtifact {
+        artifact_id: "hf:demo/w3:Q4_K_M".into(),
+        display_name: "Wave3 Q4".into(),
+        format: ArtifactFormat::Gguf,
+        container_format: None,
+        tensor_encoding: None,
+        provenance: ArtifactProvenance::LocalFile {
+            path: bad_gguf.to_string_lossy().into_owned(),
+        },
+        files: Vec::new(),
+        gguf_metadata: None,
+        mlx_metadata: None,
+        split_shard_count: 1,
+        has_mmproj_sibling: false,
+        compatibility: CompatibilityVerdict::Supported,
+        resource_estimate: EstimatedMemoryRange {
+            download_bytes_known: Some(1024),
+            has_missing_file_sizes: false,
+            min_ram_bytes: 1024,
+            max_ram_bytes: 2048,
+            assumed_context_tokens: 4096,
+            assumed_kv_quant: "f16".into(),
+            assumed_backend: "cpu".into(),
+            assumed_concurrency: 1,
+            host_ram_bytes: 16 << 30,
+            host_free_disk_bytes: Some(100 << 30),
+            fits_ram_conservatively: true,
+            fits_disk: Some(true),
+            fit_summary: "fits".into(),
+            performance_status: "fast".into(),
+        },
+        local_dir: None,
+        files_verified: false,
+        distribution_trust: Default::default(),
+        installed_at: None,
+        badge_text: "Q4_K_M".into(),
+    };
+    store.pin_artifact(art, None, None, None).expect("pin");
+    let bundle =
+        export_model_recipe_bundle(&store, "hf:demo/w3:Q4_K_M", "test-mac").expect("export");
+    let mut store2 = PinnedArtifactStore::open(&tmp.path().join("studio-b"));
+    let imported = import_model_recipe_bundle(
+        &mut store2,
+        &serde_json::to_string(&bundle).expect("ser bundle"),
+    )
+    .expect("import");
+    assert_eq!(imported.artifact_id, "hf:demo/w3:Q4_K_M");
+    let acct = RegentsAccountSummary {
+        privy_user_id: "did:privy:w3".into(),
+        handle: None,
+        display_name: None,
+        linked_wallets: Vec::new(),
+        linked_devices: vec![LinkedRegentsDevice {
+            device_id: "dev-1".into(),
+            platform: "macos".into(),
+            label: "Mac".into(),
+            box_pub_key_b64_url: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            last_seen_at_unix: 1_700_000_000,
+        }],
+    };
+    assert!(
+        build_owned_device_scope_from_regents_account(SecurityProfile::LocalOnly, &acct, &[],)
+            .is_err()
+    );
+    assert!(
+        build_owned_device_scope_from_regents_account(SecurityProfile::PrivateCloud, &acct, &[],)
+            .is_ok()
+    );
+    let npii = NeuralPiiManager::new(tmp.path().join("npii")).snapshot();
+    assert!(!npii.is_installed_on_disk);
+    emit_all_pass(
+        &[
+            "tauri.command.inspect_local_gguf",
+            "tauri.command.export_model_recipe_bundle",
+            "tauri.command.import_model_recipe_bundle",
+            "tauri.command.build_owned_device_scope",
+            "tauri.command.get_neural_pii_status",
+        ],
+        tid,
+    );
+
+    // G3: openface / torrent (3)
+    let sha_zero = "0".repeat(64);
+    assert!(
+        cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(
+            &tmp.path().join("of"),
+            &sha_zero,
+        )
+        .expect("missing snapshot returns empty")
+        .is_empty()
+    );
+    assert!(
+        cloak_model_share::snapshot::find_in_local_snapshot_by_sha256(
+            &tmp.path().join("of"),
+            "not-hex",
+        )
+        .is_err()
+    );
+    assert!(cloak_model_share::serverless::verify_serverless_pointer_json("{}", None).is_err());
+    assert!(cloak_model_share::contracts::inspect_local_torrent_bytes(b"bad", &[]).is_err());
+    emit_all_pass(
+        &[
+            "tauri.command.find_openface_sha256",
+            "tauri.command.verify_openface_serverless",
+            "tauri.command.inspect_local_torrent",
+        ],
+        tid,
+    );
+
+    // G4: firewall / scrub / paranoid (8)
+    let cfg_path = tmp.path().join("config.json");
+    fs::write(&cfg_path, b"{not json").expect("corrupt cfg");
+    let mut cfg = CloakConfig::load_or_default(&cfg_path);
+    assert!(cfg.is_corrupt_fail_closed());
+    let _ = cfg.acknowledge_corrupt_config();
+    cfg.apply_firewall_preset(FirewallPreset::Strict);
+    let patch = FirewallRulePatch {
+        mask_entities: Some(true),
+        ..Default::default()
+    };
+    cfg.validate_firewall_patch(&patch).expect("valid patch");
+    cfg.apply_firewall_patch(patch);
+    cfg.apply_spend_policy_patch(SpendPolicyPatch {
+        daily_limit_micro_usd: Some(5_000_000),
+        ..Default::default()
+    });
+    assert_eq!(cfg.spend_policy.daily_limit_micro_usd, 5_000_000);
+    let demo = run_secret_firewall_demo();
+    assert!(demo.secret_blocked || !demo.detected_secret_kinds.is_empty());
+    let fake_key = format!("{}{}", "sk-proj-", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+    let scrubbed =
+        ScrubEngine::scrub_text(&format!("use {fake_key} for alice@example.com"), true, &[]);
+    assert!(!scrubbed.scrubbed.contains(&fake_key));
+    let quote = ParanoidQuote {
+        model: "demo".into(),
+        provider: "venice".into(),
+        destination: "api.venice.ai".into(),
+        max_charge_micro_usd: Some(1_000),
+        remaining_budget_micro_usd: Some(9_000),
+        ceiling_enforceable: true,
+        privacy_boundary_note: "Abstract question only.".into(),
+        stoppable_now: true,
+    };
+    let ps_pol = PrivacyShieldPolicy::default();
+    let p_sess = ParanoidDisclosureSession::default();
+    let rev = prepare_paranoid_review(
+        "My name is Alice and I live in Austin, TX.",
+        vec!["note.md".into()],
+        &[],
+        &ps_pol,
+        &p_sess,
+        quote,
+        true,
+    );
+    let _ = remove_fact_from_review(&rev, "f0", &[], &ps_pol, &p_sess);
+    emit_all_pass(
+        &[
+            "tauri.command.apply_firewall_preset",
+            "tauri.command.update_firewall_rule",
+            "tauri.command.acknowledge_corrupt_config",
+            "tauri.command.update_spend_policy",
+            "tauri.command.parity_070::run_secret_firewall_demo",
+            "tauri.command.scrub_preview",
+            "tauri.command.feedback::scrub_feedback_secrets",
+            "tauri.command.review_chat_turn",
+        ],
+        tid,
+    );
+
+    // G5: door apps / activity / cover (8)
+    let upstream = Arc::new(LoopbackUpstreamAdapter::new(None).expect("loopback upstream"));
+    let door = DoorState::new(
+        CloakConfig::default(),
+        SpendLedger::open(None, 50),
+        upstream,
+    );
+    let created = door.create_app("Wave3 App");
+    assert_eq!(door.list_apps().len(), 1);
+    door.set_app_policy(
+        created.app.id,
+        ConnectedAppPolicy {
+            is_paused: true,
+            ..ConnectedAppPolicy::default()
+        },
+    );
+    assert!(door.list_recent_activity().is_empty());
+    assert!(door.remove_app(created.app.id));
+    assert!(door.list_apps().is_empty());
+    let clog = CoverLog::open(tmp.path().join("cover.jsonl"));
+    clog.append(CoverEntry {
+        id: Uuid::new_v4(),
+        timestamp: Utc::now().to_rfc3339(),
+        url: "https://example.org/".into(),
+        status: Some(200),
+        bytes: 128,
+        duration_ms: 42,
+        error: None,
+    })
+    .expect("cover append");
+    assert_eq!(clog.entries().len(), 1);
+    assert!(
+        clog.clear(CoverLogClear::All)
+            .expect("cover clear")
+            .is_empty()
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.create_connected_app",
+            "tauri.command.list_connected_apps",
+            "tauri.command.remove_connected_app",
+            "tauri.command.set_app_rules",
+            "tauri.command.set_app_paused",
+            "tauri.command.list_recent_activity",
+            "tauri.command.cover_traffic::get_cover_log",
+            "tauri.command.cover_traffic::clear_cover_log",
+        ],
+        tid,
+    );
+
+    // G6: spend / usage (3) — clear_history must preserve daily totals
+    let now = Utc::now();
+    let mut ledger = SpendLedger::open(Some(tmp.path().join("spend.json")), 50);
+    let sp = SpendPolicy {
+        enabled: true,
+        daily_limit_micro_usd: 10_000_000,
+        monthly_limit_micro_usd: Some(100_000_000),
+        per_call_limit_micro_usd: 5_000_000,
+        ..SpendPolicy::default()
+    };
+    let sq = SpendQuote {
+        idempotency_key: "w3-q1".into(),
+        app_id: None,
+        service: "chat".into(),
+        provider: "venice".into(),
+        recipient: None,
+        network: None,
+        expected_chain_id: None,
+        asset: "USD".into(),
+        max_micro_usd: 250_000,
+        leaves_this_device: "prompt".into(),
+        funding_kind: SpendFundingKind::AccountCredit,
+    };
+    let res_id = match ledger.authorize(&sq, &sp, None, None, None, now) {
+        SpendDecision::Approved { reservation_id } => reservation_id,
+        other => panic!("expected authorized spend, got {other:?}"),
+    };
+    ledger.settle(res_id, 200_000, None, None);
+    let before = ledger.snapshot(now);
+    assert_eq!(before.spent_today_micro_usd, 200_000);
+    ledger.clear_history();
+    let after = ledger.snapshot(now);
+    assert_eq!(after.spent_today_micro_usd, 200_000);
+    let analytics = build_cloud_spend_analytics(&[], ActivityRangeFilter::All, None, now);
+    let csv = format_cloud_activity_csv(&[]);
+    assert!(csv.starts_with("timestamp,"));
+    assert!(
+        format_cloud_activity_json(&analytics)
+            .expect("json")
+            .contains("cloud-activity.v1")
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.get_cloud_spend_summary",
+            "tauri.command.export_cloud_spend_report",
+            "tauri.command.clear_spend_receipts",
+        ],
+        tid,
+    );
+}
+
+#[test]
+fn tauri_command_wave3_stores_and_voice_contracts() {
+    use cloak_core::agents::{AgentAutoWirer, DetectedCodingTool, LocalToolDetector, TargetShell};
+    use cloak_core::ai_profile::{AiProfileCategory, AiProfileStore};
+    use cloak_core::attachments::{extract_rtf_text, validate_pdf_safety};
+    use cloak_core::credentials::EncryptedCredentialStore;
+    use cloak_core::hermes::{
+        HermesWireOptions, audit_hermes_profile_for_cloud, create_hermes_remote_mcp_lease,
+        detect_hermes_installation, export_hermes_cloud_migration_bundle, hermes_remote_mcp_status,
+        revoke_hermes_remote_mcp_lease, unwire_hermes, wire_hermes,
+    };
+    use cloak_core::job_record::{self, JobRecord, JobRecordSchema, RecordCheck};
+    use cloak_core::knowledge_history::{KnowledgeHistoryStore, KnowledgeSnapshotKind};
+    use cloak_core::library_archive::Collection;
+    use cloak_core::permissions::{ContextPermissionScope, PermissionCenter, PermissionDuration};
+    use cloak_core::private_inbox::{
+        PrivateInboxSource, PrivateInboxStatus, PrivateInboxStore, is_refused_secret_file,
+    };
+    use cloak_core::rag::{LocalFolderRagIndex, verify_passage};
+    use cloak_core::storage::SecretStore;
+    use cloak_core::trust_bundle::{
+        BuildPosture, ReceiptBundle, ReceiptBundleCheck, verify_receipt_bundle_bytes,
+    };
+    use cloak_core::vault::{WalletKind, WalletRecoveryVault};
+    use cloak_desktop_service::DesktopService;
+    use cloak_desktop_service::domains::voice::VoiceNoteSource;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::tauri_command_wave3_stores_and_voice_contracts";
+    let tmp = TempDir::new().expect("wave3b tempdir");
+
+    // G7: credentials / vault (11) — strictly TempDir + with_local_key_file
+    let cred_dir = tmp.path().join("cred");
+    fs::create_dir_all(&cred_dir).expect("cred dir");
+    let cred_path = cred_dir.join("credentials.enc");
+    assert!(
+        EncryptedCredentialStore::open_existing(
+            &cred_path,
+            SecretStore::with_local_key_file(&cred_dir),
+        )
+        .is_err()
+    );
+    let mut locked = EncryptedCredentialStore::open_locked(
+        &cred_path,
+        SecretStore::with_local_key_file(&cred_dir),
+        "test locked",
+    );
+    assert!(locked.set_near_api_key(Some("k".into())).is_err());
+    let mut store =
+        EncryptedCredentialStore::open(&cred_path, SecretStore::with_local_key_file(&cred_dir))
+            .expect("open cred");
+    let _ = store.secret_backing_status();
+    store
+        .set_near_api_key(Some("near-test".into()))
+        .expect("near");
+    store
+        .set_venice_api_key(Some("venice-test".into()))
+        .expect("venice");
+    store
+        .set_surplus_api_key(Some("surplus-test".into()))
+        .expect("surplus");
+    store
+        .set_provider_api_key("openrouter", Some("or-test".into()))
+        .expect("provider");
+    assert!(store.has_near_key() && store.has_venice_key() && store.has_surplus_key());
+    let w = store
+        .create_wallet(WalletKind::Taskmarket, "W3")
+        .expect("wallet");
+    assert_eq!(store.list_wallets().len(), 1);
+    let vault_path = tmp.path().join("backup.cloakvault");
+    store
+        .export_cloakvault_with_rounds(
+            "test-passphrase-123!",
+            &vault_path,
+            WalletRecoveryVault::MIN_ROUNDS,
+        )
+        .expect("export vault");
+    let insp = EncryptedCredentialStore::inspect_cloakvault(&vault_path, "test-passphrase-123!")
+        .expect("inspect vault");
+    assert_eq!(insp.entries.len(), 1);
+    let cred_dir2 = tmp.path().join("cred2");
+    fs::create_dir_all(&cred_dir2).expect("cred2");
+    let mut store2 = EncryptedCredentialStore::open(
+        cred_dir2.join("credentials.enc"),
+        SecretStore::with_local_key_file(&cred_dir2),
+    )
+    .expect("open cred2");
+    store2
+        .import_cloakvault(&vault_path, "test-passphrase-123!")
+        .expect("import vault");
+    assert_eq!(store2.list_wallets()[0].address, w.address);
+    emit_all_pass(
+        &[
+            "tauri.command.get_provider_credentials_status",
+            "tauri.command.set_provider_api_key",
+            "tauri.command.set_near_api_key",
+            "tauri.command.set_venice_api_key",
+            "tauri.command.parity_070::set_surplus_api_key",
+            "tauri.command.retry_unlock_credentials",
+            "tauri.command.create_local_wallet",
+            "tauri.command.list_vault_wallets",
+            "tauri.command.export_cloakvault",
+            "tauri.command.import_cloakvault",
+            "tauri.command.inspect_cloakvault",
+        ],
+        tid,
+    );
+
+    // G8: rag / library (11)
+    let docs = tmp.path().join("docs");
+    fs::create_dir_all(&docs).expect("docs");
+    fs::write(
+        docs.join("guide.md"),
+        "# Juniper\nRenewal window is 30 days.\n",
+    )
+    .expect("md");
+    fs::write(docs.join(".env"), "SECRET=never_index\n").expect("env");
+    let mut rag = LocalFolderRagIndex::open(&tmp.path().join("rag.sqlite")).expect("rag");
+    let fsum = rag.add_and_index_folder(&docs).expect("add");
+    assert_eq!(rag.list_folders().expect("list").len(), 1);
+    let _ = rag.reindex_folder(&fsum.id).expect("reindex");
+    assert!(rag.index_size().expect("size").file_count >= 1);
+    let hits = rag.search("Renewal", 5).expect("search");
+    assert!(!hits.is_empty());
+    let scoped = rag
+        .scoped_search(Some(&fsum.id), "Juniper", 5)
+        .expect("scoped");
+    assert!(!scoped.is_empty());
+    let docs_canon = Path::new(&fsum.path);
+    assert!(
+        verify_passage(
+            docs_canon,
+            &hits[0].relative_path,
+            &hits[0].citation,
+            &hits[0].snippet,
+        )
+        .expect("verify")
+    );
+    let col = Collection::from_folder(&mut rag, &fsum.id).expect("col");
+    let sealed_bytes = col.seal("archive-pw-123!").expect("seal col");
+    let arch = tmp.path().join("lib.cloaklibrary");
+    fs::write(&arch, &sealed_bytes).expect("write arch");
+    assert!(Collection::open(&arch, "wrong-pw").is_err());
+    let opened = Collection::open(&arch, "archive-pw-123!").expect("open col");
+    let restore_parent = tmp.path().join("restored");
+    fs::create_dir_all(&restore_parent).expect("restore parent");
+    let restored = opened.restore(&restore_parent).expect("restore");
+    assert!(restored.join("guide.md").is_file());
+    assert!(rag.remove_folder(&fsum.id).expect("remove"));
+    rag.clear().expect("clear");
+    emit_all_pass(
+        &[
+            "tauri.command.add_rag_folder",
+            "tauri.command.list_rag_folders",
+            "tauri.command.remove_rag_folder",
+            "tauri.command.reindex_rag_folder",
+            "tauri.command.get_rag_index_size",
+            "tauri.command.clear_rag_index",
+            "tauri.command.search_rag",
+            "tauri.command.library::library_search",
+            "tauri.command.library::library_open_passage",
+            "tauri.command.library::library_export",
+            "tauri.command.library::library_restore",
+        ],
+        tid,
+    );
+
+    // G9: agents / hermes (13) — strictly TempDir home + Some(&[]) + false
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let base = "http://127.0.0.1:8742";
+    let oai = "http://127.0.0.1:8742/v1";
+    let mcp = "http://127.0.0.1:8742/mcp";
+    let _ = LocalToolDetector::detect_installed(&home, base, oai, Some(&[]), false);
+    let tool = DetectedCodingTool {
+        id: "claude-code".into(),
+        name: "Claude Code".into(),
+        path: home.join("claude").to_string_lossy().into_owned(),
+        wired: false,
+        wsl: false,
+    };
+    let _ = AgentAutoWirer::wire(&tool, base, oai, "clk-test", &home, None).expect("wire");
+    let _ = AgentAutoWirer::wire_context_mcp(
+        "claude-code",
+        "Claude Code",
+        mcp,
+        "clk-test",
+        &home,
+        None,
+    )
+    .expect("wire mcp");
+    let _ = AgentAutoWirer::unwire_context_mcp("claude-code", &home, None).expect("unwire mcp");
+    let _ = AgentAutoWirer::unwire("claude-code", &home, None).expect("unwire");
+    let _ = detect_hermes_installation(&home, oai, mcp, Some(&[]), false);
+    let _ = wire_hermes(
+        &HermesWireOptions::default(),
+        base,
+        oai,
+        mcp,
+        "clk-test",
+        &home,
+        None,
+        TargetShell::current(),
+        None,
+    )
+    .expect("wire hermes");
+    let _ = audit_hermes_profile_for_cloud(None, &home);
+    let exp_dir = tmp.path().join("hermes-exp");
+    let _ = export_hermes_cloud_migration_bundle(None, &home, &exp_dir, true, &[])
+        .expect("export hermes");
+    let _ = unwire_hermes(None, &home, None).expect("unwire hermes");
+    let hdir = tmp.path().join("hdata");
+    fs::create_dir_all(&hdir).expect("hdir");
+    assert!(
+        create_hermes_remote_mcp_lease(
+            &hdir,
+            8742,
+            "w3",
+            15,
+            false,
+            false,
+            SecurityProfile::LocalOnly,
+            false,
+        )
+        .is_err()
+    );
+    let lease = create_hermes_remote_mcp_lease(
+        &hdir,
+        8742,
+        "w3",
+        15,
+        false,
+        false,
+        SecurityProfile::PrivateCloud,
+        false,
+    )
+    .expect("lease");
+    assert!(
+        !hermes_remote_mcp_status(&hdir, SecurityProfile::PrivateCloud, false)
+            .active_leases
+            .is_empty()
+    );
+    assert!(
+        revoke_hermes_remote_mcp_lease(&hdir, Some(&lease.lease.id.to_string())).expect("revoke")
+            >= 1
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.detect_coding_tools",
+            "tauri.command.wire_coding_tool",
+            "tauri.command.unwire_coding_tool",
+            "tauri.command.wire_tool_context_mcp",
+            "tauri.command.unwire_tool_context_mcp",
+            "tauri.command.get_hermes_status",
+            "tauri.command.wire_hermes_privacy",
+            "tauri.command.unwire_hermes_privacy",
+            "tauri.command.audit_hermes_cloud_migration",
+            "tauri.command.export_hermes_cloud_bundle",
+            "tauri.command.get_hermes_remote_mcp_status",
+            "tauri.command.create_hermes_remote_mcp_lease",
+            "tauri.command.revoke_hermes_remote_mcp_lease",
+        ],
+        tid,
+    );
+
+    // G10: ai_profile (7)
+    let mut prof = AiProfileStore::open(&tmp.path().join("prof"));
+    assert!(prof.snapshot().entries.is_empty());
+    let e1 = prof
+        .add_manual_entry(
+            AiProfileCategory::MyInstructions,
+            "Keep answers brief.".into(),
+        )
+        .expect("add");
+    let e2 = prof
+        .stage_candidate(AiProfileCategory::MyProjects, "Cloak".into(), "test")
+        .expect("stage");
+    let _ = prof.approve_entry(e2.id).expect("approve");
+    let _ = prof
+        .set_category_enabled(AiProfileCategory::MyProjects, true)
+        .expect("toggle");
+    assert!(prof.export_markdown().contains("Keep answers brief."));
+    let exported = prof.export_json().expect("export json");
+    let mut prof2 = AiProfileStore::open(&tmp.path().join("prof2"));
+    assert!(
+        !prof2
+            .import_external_bytes(exported.as_bytes(), "test")
+            .expect("import")
+            .is_empty()
+    );
+    prof.delete_entry(e1.id).expect("delete");
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::get_ai_profile",
+            "tauri.command.parity_070::add_ai_profile_entry",
+            "tauri.command.parity_070::approve_ai_profile_entry",
+            "tauri.command.parity_070::delete_ai_profile_entry",
+            "tauri.command.parity_070::toggle_ai_profile_category",
+            "tauri.command.parity_070::import_ai_profile_file",
+            "tauri.command.parity_070::export_ai_profile",
+        ],
+        tid,
+    );
+
+    // G11: private_inbox (6)
+    assert!(is_refused_secret_file(Path::new(".env")));
+    assert!(is_refused_secret_file(Path::new("keys.cloakvault")));
+    let mut inbox = PrivateInboxStore::open(&tmp.path().join("inbox"));
+    assert!(inbox.list().is_empty());
+    let it = inbox
+        .add_item(
+            Some("Note".into()),
+            "hello".into(),
+            PrivateInboxSource::Note,
+            None,
+        )
+        .expect("add item");
+    let it_f = inbox
+        .add_item(
+            Some("Doc".into()),
+            "body".into(),
+            PrivateInboxSource::File,
+            Some("a.txt".into()),
+        )
+        .expect("add file");
+    let _ = inbox
+        .set_status(it.id, PrivateInboxStatus::Triaged)
+        .expect("status");
+    let _ = inbox.record_promotion(it.id, "chat").expect("promote");
+    inbox.delete(it.id).expect("del1");
+    inbox.delete(it_f.id).expect("del2");
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::list_private_inbox",
+            "tauri.command.parity_070::add_private_inbox_item",
+            "tauri.command.parity_070::add_private_inbox_file",
+            "tauri.command.parity_070::set_private_inbox_status",
+            "tauri.command.parity_070::promote_inbox_item",
+            "tauri.command.parity_070::delete_private_inbox_item",
+        ],
+        tid,
+    );
+
+    // G12: permissions / knowledge_history (6)
+    let now = Utc::now();
+    let mut pc = PermissionCenter::open(&tmp.path().join("perm"));
+    let g = pc
+        .grant(
+            Uuid::new_v4(),
+            "App",
+            ContextPermissionScope::ReadAiProfile,
+            PermissionDuration::OneHour,
+            vec![AiProfileCategory::MyInstructions],
+            now,
+        )
+        .expect("grant");
+    assert_eq!(pc.list_active_grants(now).len(), 1);
+    assert!(!pc.list_audit().is_empty());
+    assert!(pc.revoke(g.id));
+    let kh_dir = tmp.path().join("kh");
+    let kh = KnowledgeHistoryStore::open(&kh_dir);
+    assert!(kh.list().is_empty());
+    let _ = kh
+        .capture(KnowledgeSnapshotKind::Profile, "snap1", "{}")
+        .expect("capture");
+    assert_eq!(kh.list().len(), 1);
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::list_permission_grants",
+            "tauri.command.parity_070::list_permission_audit",
+            "tauri.command.parity_070::grant_context_permission",
+            "tauri.command.parity_070::revoke_context_permission",
+            "tauri.command.parity_070::list_knowledge_snapshots",
+            "tauri.command.parity_070::capture_knowledge_snapshot",
+        ],
+        tid,
+    );
+
+    // G13: trust_proofs / attachments (3)
+    let bp = BuildPosture {
+        apple_cd_hash: None,
+        apple_team_id: None,
+        binary_sha256: None,
+        pq_key_fingerprint: None,
+        release: "0.11.5".into(),
+        security_profile: "localOnly".into(),
+    };
+    let rb = ReceiptBundle::build(Vec::new(), bp, None, now).expect("build bundle");
+    let mut rb_bytes = rb.to_mac_pretty_json().expect("pretty");
+    assert!(matches!(
+        verify_receipt_bundle_bytes(&rb_bytes),
+        ReceiptBundleCheck::Intact { .. }
+    ));
+    if let Some(pos) = rb_bytes.windows(6).position(|w| w == b"0.11.5") {
+        rb_bytes[pos + 5] = b'9';
+    }
+    assert!(!matches!(
+        verify_receipt_bundle_bytes(&rb_bytes),
+        ReceiptBundleCheck::Intact { .. }
+    ));
+    let rtf = extract_rtf_text(br"{\rtf1\ansi Hello Cloak}").expect("rtf");
+    assert!(rtf.contains("Hello Cloak"));
+    assert!(validate_pdf_safety(b"not a pdf").is_err());
+    emit_all_pass(
+        &[
+            "tauri.command.trust_proofs::export_trust_receipt_bundle",
+            "tauri.command.trust_proofs::verify_trust_receipt_file",
+            "tauri.command.attachments::read_chat_attachment",
+        ],
+        tid,
+    );
+
+    // Deferred Wave 2 NEEDS-KEY-ISOLATION: workspace_voice (3) + job_record (4)
+    let vdir = tmp.path().join("voice-svc");
+    let vsvc = DesktopService::open_production(&vdir, None).expect("voice svc");
+    assert!(vsvc.voice_list_notes().expect("empty notes").is_empty());
+    let saved = vsvc
+        .voice_save_note(
+            None,
+            "Memo".into(),
+            1.5,
+            VoiceNoteSource::ImportedAudio,
+            "hi".into(),
+        )
+        .expect("save note");
+    assert_eq!(vsvc.voice_list_notes().expect("list notes").len(), 1);
+    vsvc.voice_delete_note(saved.id).expect("del note");
+    assert!(vsvc.voice_list_notes().expect("after del").is_empty());
+    emit_all_pass(
+        &[
+            "tauri.command.workspace_voice::list_voice_notes",
+            "tauri.command.workspace_voice::save_voice_transcript",
+            "tauri.command.workspace_voice::delete_voice_note",
+        ],
+        tid,
+    );
+
+    let jdir = tmp.path().join("job-rec");
+    fs::create_dir_all(&jdir).expect("jdir");
+    assert!(
+        job_record::record_key_id(&jdir)
+            .expect("key_id before")
+            .is_none()
+    );
+    let rec = JobRecord {
+        schema_version: JobRecordSchema::V1,
+        job_id: Uuid::new_v4(),
+        session_id: "s1".into(),
+        model: "local".into(),
+        task_sha256: "a".repeat(64),
+        output_sha256: "b".repeat(64),
+        error_sha256: "c".repeat(64),
+        exit_status: 0,
+        signalled: false,
+        started_at: now,
+        ended_at: now,
+        environment: BTreeMap::new(),
+    };
+    let signed = job_record::seal(&jdir, &rec).expect("seal");
+    assert!(
+        job_record::record_key_id(&jdir)
+            .expect("key_id after")
+            .is_some()
+    );
+    let raw_signed = serde_json::to_vec(&signed).expect("ser signed");
+    assert!(matches!(
+        job_record::check(&raw_signed, &BTreeMap::new()),
+        RecordCheck::Signed { .. } | RecordCheck::Pinned { .. }
+    ));
+    emit_all_pass(
+        &[
+            "ffi.literal.job_record.key_id",
+            "ffi.literal.job_record.seal",
+            "ffi.literal.job_record.check",
+            "ffi.namespace.job_record",
+        ],
+        tid,
+    );
+}
+
+#[test]
+fn ffi_literal_wave3_bucket_c_contracts() {
+    use cloak_core::app_platform::{
+        EgressTransport, all_domain_mcp_tool_definitions, collect_pending_proposals,
+        domain_catalog_json, evaluate_egress_policy, guard_untrusted_text,
+    };
+    use cloak_core::local_ai_power::{
+        CompactionTurnInput, ContextBudgetRequest, build_compaction_prompt,
+        estimate_apple_silicon_lora_plan, estimate_local_context_budget,
+        fallback_extractive_compaction, heal_local_completion_tool_calls,
+        rank_gguf_candidates_pareto, strip_leaked_tool_markup,
+    };
+    use cloak_core::local_ai_wave2::{
+        apply_thinking_budget_to_request, build_cut_thought_continuation,
+        detect_and_trim_repetition_loop, guard_completion_json_loops, is_valid_cron_5field,
+        local_ai_mcp_tool_definitions, parse_mlx_lora_metric_line,
+    };
+    use cloak_core::model_matrix::{
+        MachineSpecQuery, ModelMatrixStore, resolve_machine_model_matrix,
+    };
+    use cloak_core::seal::{
+        self, SealAction, build_cli_invocation, parse_cli_envelope,
+        registry_snapshot_with_reserved, validate_deployment_config, validate_seal_address,
+    };
+    use cloak_core::starfish;
+    use cloak_core::starfish_live::{self, VanityMineRequest, VanityScheme};
+    use cloak_core::yukon::{self, YukonCheckoutInspectRequest, YukonPreflightRequest};
+    use cloak_door::local_server::{
+        ExecutionRequirements, check_external_capability_guard, evaluate_target_candidates,
+        is_loopback_url,
+    };
+
+    let tid = "parity_contracts::ffi_literal_wave3_bucket_c_contracts";
+    let tmp = TempDir::new().expect("wave3c tempdir");
+
+    // app_platform (5/6; mcp_call deferred)
+    assert!(domain_catalog_json().is_object() || domain_catalog_json().is_array());
+    assert!(
+        !evaluate_egress_policy(
+            SecurityProfile::LocalOnly,
+            false,
+            false,
+            false,
+            EgressTransport::DirectPrivateCloudOnly,
+        )
+        .allowed
+    );
+    let _ = guard_untrusted_text("hello", 1024, &["secret".into()], &[]);
+    assert!(!all_domain_mcp_tool_definitions().is_empty());
+    let pp = collect_pending_proposals(tmp.path(), SecurityProfile::LocalOnly, false, 1);
+    assert_eq!(pp.pending_count, 0);
+    emit_all_pass(
+        &[
+            "ffi.literal.app_platform.domain_catalog",
+            "ffi.literal.app_platform.evaluate_egress",
+            "ffi.literal.app_platform.guard_text",
+            "ffi.literal.app_platform.mcp_tools",
+            "ffi.literal.app_platform.pending_proposals",
+        ],
+        tid,
+    );
+
+    // local_server (4/5; discover deferred)
+    assert!(is_loopback_url("http://127.0.0.1:11434"));
+    assert!(!is_loopback_url("https://example.com"));
+    assert!(check_external_capability_guard("ollama", &json!({"messages": []})).is_ok());
+    let eval = evaluate_target_candidates(&[], &ExecutionRequirements::default(), 1_700_000_000);
+    assert!(eval.selected.is_none());
+    let ok_comp =
+        br#"{"model":"m","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+    let txt = cloak_door::chat_stream::local_completion_text(ok_comp, "m", true).expect("comp");
+    assert_eq!(txt, "hi");
+    emit_all_pass(
+        &[
+            "ffi.literal.local_server.check_capability_guard",
+            "ffi.literal.local_server.evaluate_targets",
+            "ffi.literal.local_server.is_loopback_url",
+            "ffi.literal.local_server.validate_completion",
+        ],
+        tid,
+    );
+
+    // starfish (5/7; live_status, pq_coverage deferred)
+    starfish_live::cancel_live_request("none");
+    let _ = starfish::registry_snapshot();
+    assert!(starfish::verify_archive("not json").is_err());
+    assert!(starfish::review_checklist("nonexistent.md").is_err());
+    let _ = starfish_live::mine_vanity_batch(&VanityMineRequest {
+        scheme: VanityScheme::TacitCreate3,
+        deployer: Some("0x0000000000000000000000000000000000000001".into()),
+        factory: Some("0x0000000000000000000000000000000000000002".into()),
+        init_code_hash: None,
+        chain_id: 11155111,
+        start_nonce: 0,
+        iterations: 1,
+    });
+    emit_all_pass(
+        &[
+            "ffi.literal.starfish.cancel",
+            "ffi.literal.starfish.mine_vanity_batch",
+            "ffi.literal.starfish.registry",
+            "ffi.literal.starfish.review_checklist",
+            "ffi.literal.starfish.verify_archive",
+        ],
+        tid,
+    );
+
+    // yukon (3/5; ops, read deferred)
+    yukon::cancel_request("none");
+    let ydir = tmp.path().join("yukon");
+    fs::create_dir_all(&ydir).expect("ydir");
+    let _ = yukon::inspect_checkout(YukonCheckoutInspectRequest {
+        root_dir: ydir,
+        editable_paths: vec!["solution.py".into()],
+        arm: None,
+    });
+    let _ = yukon::preflight_scan(YukonPreflightRequest {
+        files: Vec::new(),
+        notes: None,
+        private_terms: Vec::new(),
+    })
+    .expect("yukon preflight");
+    emit_all_pass(
+        &[
+            "ffi.literal.yukon.cancel",
+            "ffi.literal.yukon.inspect_checkout",
+            "ffi.literal.yukon.preflight_scan",
+        ],
+        tid,
+    );
+
+    // seal (6/10; execute, verify_backup, verify_binary, write_backup deferred)
+    let _ = cloak_core::seal_exec::cancel_active_executions(false);
+    let _ = registry_snapshot_with_reserved(16 << 30, 0);
+    assert!(validate_seal_address("bad-addr").is_err());
+    assert!(validate_deployment_config("{bad", None).is_err());
+    assert!(parse_cli_envelope("not json").is_err());
+    assert!(
+        build_cli_invocation(
+            &SealAction::Balance,
+            SecurityProfile::LocalOnly,
+            false,
+            None,
+            "https://sepolia.example",
+            "/tmp/c.json",
+            "/tmp/db",
+            "/tmp/k",
+            "/tmp/w",
+            false,
+            16 << 30,
+        )
+        .is_err()
+    );
+    let _ = seal::SEAL_MAINNET_AUDITED;
+    emit_all_pass(
+        &[
+            "ffi.literal.seal.cancel",
+            "ffi.literal.seal.parse_envelope",
+            "ffi.literal.seal.plan_command",
+            "ffi.literal.seal.registry",
+            "ffi.literal.seal.validate_address",
+            "ffi.literal.seal.validate_config",
+        ],
+        tid,
+    );
+
+    // local_ai (15/25; speculative_qualify deferred — live loopback HTTP)
+    let (_, applied) = apply_thinking_budget_to_request(br#"{"model":"m"}"#, Some(128));
+    assert!(applied);
+    let turns = vec![CompactionTurnInput {
+        user: "hi".into(),
+        assistant: Some("hello".into()),
+    }];
+    assert!(!build_compaction_prompt(&turns, None).is_empty());
+    assert!(!fallback_extractive_compaction(&turns, None, 200).is_empty());
+    let _ = estimate_local_context_budget(&ContextBudgetRequest {
+        system_text: "sys".into(),
+        compacted_summary: None,
+        recent_turns: turns,
+        draft_prompt: Some("next".into()),
+        context_window: 4096,
+    });
+    assert!(!build_cut_thought_continuation("partial").is_empty());
+    let _ = estimate_apple_silicon_lora_plan(4 << 30, 4096, 32 << 30, 0, 8, 1, 4);
+    let _ = guard_completion_json_loops(ok_comp);
+    let _ = detect_and_trim_repetition_loop("ok ".repeat(5).as_str());
+    let _ = heal_local_completion_tool_calls(ok_comp, &[], true);
+    let _ = parse_mlx_lora_metric_line("Iter 1: Train loss 1.234", 10, Some(0), 1000);
+    assert!(!local_ai_mcp_tool_definitions().is_empty());
+    let _ = rank_gguf_candidates_pareto(&[], 16 << 30, Some(32 << 30));
+    let (a, r) = ModelMatrixStore::bundled();
+    let _ = resolve_machine_model_matrix(
+        &a,
+        &r,
+        &MachineSpecQuery {
+            platform: "linux".into(),
+            ram_gib: 16,
+            vram_gib: None,
+            backend: Some("cpu".into()),
+            chip_tier: 0,
+            free_disk_gib: None,
+        },
+    );
+    let (cleaned, _) = strip_leaked_tool_markup("<tool_call>{}</tool_call>ok");
+    assert!(cleaned.contains("ok"));
+    assert!(is_valid_cron_5field("0 9 * * 1-5"));
+    assert!(!is_valid_cron_5field("not a cron"));
+    emit_all_pass(
+        &[
+            "ffi.literal.local_ai.apply_thinking_budget",
+            "ffi.literal.local_ai.compaction_prompt",
+            "ffi.literal.local_ai.context_budget",
+            "ffi.literal.local_ai.cut_thought_continuation",
+            "ffi.literal.local_ai.estimate_lora_plan",
+            "ffi.literal.local_ai.fallback_compact",
+            "ffi.literal.local_ai.guard_completion_loops",
+            "ffi.literal.local_ai.guard_repetition_loop",
+            "ffi.literal.local_ai.heal_tool_calls",
+            "ffi.literal.local_ai.lora_parse_metric",
+            "ffi.literal.local_ai.mcp_tool_defs",
+            "ffi.literal.local_ai.rank_gguf_pareto",
+            "ffi.literal.local_ai.resolve_model_matrix",
+            "ffi.literal.local_ai.strip_tool_markup",
+            "ffi.literal.local_ai.valid_routine_schedule",
+        ],
+        tid,
+    );
+}

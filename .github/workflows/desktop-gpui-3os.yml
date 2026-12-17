@@ -74,13 +74,15 @@ jobs:
       - name: Run GPUI desktop workspace tests & record macOS parity evidence
         env:
           CARGO_TERM_COLOR: never
+          CLOAK_DISABLE_MACOS_KEYCHAIN: "1"
+          CLOAK_ALLOW_PLAINTEXT_KEYFILE: "1"
         run: |
           EV_DIR="$RUNNER_TEMP/parity-macos"
           mkdir -p "$EV_DIR"
           python3 scripts/gpui/check_offline_docs.py --all-platforms \
             --emit-evidence "$EV_DIR/evidence.jsonl" --platform macos --commit "${{ github.sha }}" \
             2>&1 | tee "$EV_DIR/test.log"
-          CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
+          env -u DBUS_SESSION_BUS_ADDRESS CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
             cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
             2>&1 | tee -a "$EV_DIR/test.log"
           python3 scripts/gpui/record_parity_evidence.py --platform macos \
@@ -238,7 +240,7 @@ jobs:
           python3 scripts/gpui/check_offline_docs.py --all-platforms \
             --emit-evidence "$EV_DIR/evidence.jsonl" --platform linux --commit "${{ github.sha }}" \
             2>&1 | tee "$EV_DIR/test.log"
-          CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
+          env -u DBUS_SESSION_BUS_ADDRESS CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
             cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
             2>&1 | tee -a "$EV_DIR/test.log"
           python3 scripts/gpui/record_parity_evidence.py --platform linux \
