@@ -58,7 +58,15 @@ fn main() {
         // `ort-sys` statically links CoreML ObjC objects referencing `___isPlatformVersionAtLeast`,
         // which lives in `libclang_rt.osx.a` (omitted by `rustc`'s `-nodefaultlibs` on release link).
         println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-        if let Ok(out) = std::process::Command::new("clang")
+        let clang = std::process::Command::new("/usr/bin/xcrun")
+            .args(["--find", "clang"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/bin/clang".to_owned());
+        if let Ok(out) = std::process::Command::new(clang)
             .arg("--print-resource-dir")
             .output()
             && out.status.success()
@@ -67,7 +75,7 @@ fn main() {
             let darwin_dir = PathBuf::from(&res_dir).join("lib/darwin");
             if !res_dir.is_empty() && darwin_dir.join("libclang_rt.osx.a").is_file() {
                 println!("cargo:rustc-link-search=native={}", darwin_dir.display());
-                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
             }
         }
     }

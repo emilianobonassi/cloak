@@ -292,6 +292,7 @@ pub(crate) fn spawn_model_download(
             .unwrap_or_else(Instant::now);
         let mut last_file_idx: Option<usize> = None;
 
+        let cancel_for_check = Arc::clone(&cancel_for_task);
         let res = download_files_verified_with_cancel(
             &models_dir_for_task,
             &spec_for_task.id,
@@ -324,6 +325,11 @@ pub(crate) fn spawn_model_download(
             Err(ModelError::Cancelled) => ModelDownloadOutcome::Cancelled {
                 status: disk_status,
             },
+            Err(ModelError::Download { .. }) if cancel_for_check.load(Ordering::SeqCst) => {
+                ModelDownloadOutcome::Cancelled {
+                    status: disk_status,
+                }
+            }
             Err(err) => ModelDownloadOutcome::Failed {
                 message: err.to_string(),
                 status: disk_status,

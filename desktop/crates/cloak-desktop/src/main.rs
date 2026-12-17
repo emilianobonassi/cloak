@@ -23,6 +23,7 @@ use cloak_desktop::workspace::{
     sync_native_tray_after_lock, take_pending_tray_action, teardown_native_tray,
 };
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
+use cloak_desktop_service::domains::wallet_review::custody_bridge::CustodySidecarKind;
 use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, LifecycleEvent, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
@@ -34,9 +35,19 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct HeldInstanceLock(Arc<SingleInstanceLock>);
+
+struct TempDirCleanup(Option<PathBuf>);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 impl Global for HeldInstanceLock {}
 
@@ -774,6 +785,10 @@ impl BundleContext {
                 probe_one("cloak-dictate", dictate_dirs),
                 probe_one("cloak-handoff", handoff_dirs),
                 probe_one("cloak-web", web_dirs),
+                probe_one(
+                    CustodySidecarKind::CloakWallet.binary_stem(),
+                    CustodySidecarKind::CloakWallet.install_rel_dirs(),
+                ),
             ],
         }
     }
@@ -781,6 +796,18 @@ impl BundleContext {
 
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
+}
+
+fn write_json_output(target: &Path, json: &str, label: &str) -> bool {
+    if target == Path::new("-") {
+        println!("{json}");
+        true
+    } else if let Err(err) = std::fs::write(target, json) {
+        eprintln!("cloak-desktop: failed writing {label} JSON: {err}");
+        false
+    } else {
+        true
+    }
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -850,10 +877,7 @@ fn main() {
         let report = bundle.build_probe_report(current_exe.as_deref());
         match serde_json::to_string_pretty(&report) {
             Ok(json) => {
-                if probe_target == "-" {
-                    println!("{json}");
-                } else if let Err(err) = std::fs::write(&probe_target, json) {
-                    eprintln!("cloak-desktop: failed writing bundle probe JSON: {err}");
+                if !write_json_output(Path::new(&probe_target), &json, "bundle probe") {
                     std::process::exit(1);
                 }
                 std::process::exit(0);
@@ -877,13 +901,28 @@ fn main() {
     let wait_activation_path = flag_value(&args, "--wait-for-activation-json").map(PathBuf::from);
     let bench_withhold_focus = args.iter().any(|a| a == "--bench-withhold-focus");
 
+    let ephemeral_kind = explicit_db_dir.is_none().then_some(if fixture_pilot {
+        Some("pilot")
+    } else if perf_bench_path.is_some() {
+        Some("bench")
+    } else if smoke_json_path.is_some() {
+        Some("smoke")
+    } else {
+        None
+    });
+    let ephemeral_kind = ephemeral_kind.flatten();
     let db_dir = explicit_db_dir.unwrap_or_else(|| {
-        if fixture_pilot {
-            std::env::temp_dir().join(format!("cloak-gpui-pilot-{}", std::process::id()))
+        if let Some(kind) = ephemeral_kind {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            std::env::temp_dir().join(format!("cloak-gpui-{kind}-{}-{nonce}", std::process::id()))
         } else {
             bundle.default_data_dir_for_bundle()
         }
     });
+    let ephemeral_db_dir = ephemeral_kind.map(|_| db_dir.clone());
+    let _temp_dir_cleanup = TempDirCleanup(ephemeral_db_dir.clone());
 
     let instance_lock = match SingleInstanceLock::acquire(&db_dir) {
         Ok(lock) => Arc::new(lock),
@@ -974,18 +1013,24 @@ fn main() {
     app.run(move |cx| {
         cx.set_global(app_identity);
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
-        cx.on_app_quit(|cx| {
-            if cx.has_global::<MainWindowRegistry>() {
-                cx.update_global::<MainWindowRegistry, _>(|g, _| {
-                    g.quitting = true;
-                    g.pending_urls.clear();
-                });
+        cx.on_app_quit({
+            let cleanup_dir = ephemeral_db_dir.clone();
+            move |cx| {
+                if cx.has_global::<MainWindowRegistry>() {
+                    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                        g.quitting = true;
+                        g.pending_urls.clear();
+                    });
+                }
+                set_pending_tray_action(None, cx);
+                set_closed_window_tray_handler(None, cx);
+                cancel_active_update(None, cx);
+                teardown_native_tray(cx);
+                if let Some(dir) = cleanup_dir.as_ref() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                async {}
             }
-            set_pending_tray_action(None, cx);
-            set_closed_window_tray_handler(None, cx);
-            cancel_active_update(None, cx);
-            teardown_native_tray(cx);
-            async {}
         })
         .detach();
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
@@ -1110,7 +1155,7 @@ fn main() {
                     clean_close: true,
                 };
                 if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = std::fs::write(&out_path, json);
+                    let _ = write_json_output(&out_path, &json, "activation");
                 }
                 cx.update(|cx| cx.quit());
                 return;
@@ -1134,6 +1179,8 @@ fn main() {
                 });
                 let _ = await_one_frame(win_handle, cx).await;
 
+                let before = cx.update(|cx| view_entity.read(cx).chat_input_value(cx));
+                let before_k = before.matches('k').count();
                 let _ = cx.update_window(win_handle, |_, window, cx| {
                     if let Ok(ks) = Keystroke::parse("k") {
                         let _ = window.dispatch_keystroke(ks, cx);
@@ -1141,18 +1188,20 @@ fn main() {
                 });
                 let (raw_input_ms, raw_post_draw_ms) =
                     measure_input_and_post_draw(win_handle, cx, process_start).await;
-                let char_observed =
-                    cx.update(|cx| view_entity.read(cx).chat_input_value(cx).contains('k'));
+                let after = cx.update(|cx| view_entity.read(cx).chat_input_value(cx));
+                let char_observed = after != before
+                    && after.len() == before.len() + 1
+                    && after.matches('k').count() == before_k + 1;
                 let input_accepted_ms = if char_observed { raw_input_ms } else { None };
                 let post_draw_present_ms = if char_observed {
                     raw_post_draw_ms
                 } else {
                     None
                 };
-                if char_observed {
+                if after != before {
                     let _ = cx.update_window(win_handle, |_, window, cx| {
                         let inp = view_entity.read(cx).chat_input_entity();
-                        inp.update(cx, |st, cx| st.set_value("", window, cx));
+                        inp.update(cx, |st, cx| st.set_value(before.clone(), window, cx));
                     });
                 }
 
@@ -1287,7 +1336,7 @@ fn main() {
                     clean_close: true,
                 };
                 if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = std::fs::write(&out_path, json);
+                    let _ = write_json_output(&out_path, &json, "perf bench");
                 }
                 cx.update(|cx| cx.quit());
                 return;
@@ -1319,7 +1368,7 @@ fn main() {
                     clean_close: true,
                 };
                 if let Ok(json) = serde_json::to_string_pretty(&report) {
-                    let _ = std::fs::write(&out_path, json);
+                    let _ = write_json_output(&out_path, &json, "smoke window");
                 }
                 cx.update(|cx| cx.quit());
             }
