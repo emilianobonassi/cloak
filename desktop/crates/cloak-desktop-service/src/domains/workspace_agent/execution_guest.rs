@@ -1579,6 +1579,7 @@ where
     if ready.kind != "ready" {
         return Err("The Linux helper could not open the private connection.".into());
     }
+    (ctx.on_step)("Isolated Linux is ready".into());
     let bytes =
         serde_json::to_vec(&job).map_err(|e| format!("Could not encode guest request: {e}"))?;
     if bytes.len() > GUEST_REQUEST_MAX_BYTES {
@@ -1596,6 +1597,7 @@ where
         .flush()
         .await
         .map_err(|e| format!("Could not flush guest snapshot: {e}"))?;
+    (ctx.on_step)("Sent files to isolated Linux".into());
     if ctx.shutdown_after_send {
         input
             .shutdown()
@@ -2310,10 +2312,11 @@ impl ExecutionGuestController {
     }
 
     pub(crate) fn apply_probe(&mut self, probe: GuestRuntimeProbe) -> Result<(), String> {
+        // Availability checks find files. A new probe cannot reuse a previous run's verification.
+        self.pack.signature_verified = false;
         let availability = probe.availability();
         self.pack.installed = availability.is_ready();
         if let Some(reason) = availability.unavailable_message() {
-            self.pack.signature_verified = false;
             return Err(format!(
                 "{reason} No Linux check ran — original files remain untouched. \
                  Reading, diff review, applying changes, and undo remain available."
@@ -2418,13 +2421,6 @@ impl ExecutionGuestController {
             requested_paths: staged_files.keys().cloned().collect(),
         });
         self.last_frames.clear();
-        for tag in [
-            "ready (v1, nic=off, vsock=41370)",
-            "stage_snapshot (sha256 verified)",
-            "running (uid=65534, /work)",
-        ] {
-            self.push_frame_tag(tag);
-        }
         Ok(GuestLaunchOutcome::Started {
             session_id,
             manifest_sha256: manifest_sha,
@@ -2487,8 +2483,12 @@ impl ExecutionGuestController {
             .chars()
             .take(EXECUTION_GUEST_MAX_OUTPUT_BYTES)
             .collect();
-        for tag in ["output", "exit", "collect (data-only)"] {
-            self.push_frame_tag(tag);
+        if !obs.stdout.is_empty() {
+            self.record_frame_tag("output");
+        }
+        self.record_frame_tag("exit");
+        if !obs.collected.is_empty() {
+            self.record_frame_tag("collect (data-only)");
         }
         self.destroy_active_session("completed");
         Ok((
@@ -2516,6 +2516,10 @@ impl ExecutionGuestController {
             self.push_frame_tag("destroy (writable layer wiped)");
             self.destroyed_sessions_count = self.destroyed_sessions_count.saturating_add(1);
         }
+    }
+
+    pub(crate) fn record_frame_tag(&mut self, tag: &str) {
+        self.push_frame_tag(tag);
     }
 
     fn push_frame_tag(&mut self, tag: &str) {

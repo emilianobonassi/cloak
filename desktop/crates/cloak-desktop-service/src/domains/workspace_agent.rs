@@ -5752,7 +5752,7 @@ impl DesktopService {
                             t.log_event(
                                 "guest-check",
                                 format!(
-                                    "Staged candidate {} into networkless Linux guest ({session_id}).",
+                                    "Preparing candidate {} for an isolated Linux check ({session_id}).",
                                     &current_digest[..12.min(current_digest.len())]
                                 ),
                             );
@@ -5822,8 +5822,9 @@ impl DesktopService {
         if let Some(run) = async_run {
             let weak_inner = Arc::downgrade(&self.inner);
             let step_weak = Weak::clone(&weak_inner);
-            let (step_tid, step_gen, step_flag) = (
+            let (step_tid, step_sid, step_gen, step_flag) = (
                 run.thread_id.clone(),
+                run.session_id.clone(),
                 run.run_gen,
                 Arc::clone(&run.cancel_flag),
             );
@@ -5831,14 +5832,31 @@ impl DesktopService {
                 if step_flag.load(Ordering::Relaxed) {
                     return;
                 }
+                let frame_tag = match activity.as_str() {
+                    "Isolated Linux is ready" => Some("ready"),
+                    "Sent files to isolated Linux" => Some("stage_snapshot (sent)"),
+                    s if s == "Running notebook in isolated Linux"
+                        || (s.starts_with("Checking ") && s.ends_with(" in isolated Linux")) =>
+                    {
+                        Some("running")
+                    }
+                    _ => None,
+                };
                 if let Some(arc) = step_weak.upgrade()
                     && let Ok(mut g) = arc.lock()
                     && !g.meta.locked
+                    && g.workspace_agent
+                        .active_guest_cancels
+                        .get(&step_tid)
+                        .is_some_and(|(sid, _, _)| sid == &step_sid)
                     && let Some(t) = g.workspace_agent.thread_mut_by_id(&step_tid)
                     && t.active_run_generation == step_gen
                     && matches!(t.run_state, AgentRunState::Running { .. })
                 {
                     t.run_state = AgentRunState::Running { activity, step: 2 };
+                    if let Some(tag) = frame_tag {
+                        g.workspace_agent.execution_guest.record_frame_tag(tag);
+                    }
                     broadcast_workspace_update(&mut g, Some(step_tid.clone()));
                 }
             });
