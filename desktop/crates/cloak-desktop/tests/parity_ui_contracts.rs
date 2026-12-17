@@ -20,6 +20,7 @@ use cloak_platform::chrome::{
     RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
 };
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, Window};
 use serde_json::{Value, json};
@@ -691,6 +692,164 @@ fn local_apps_and_regents_route_contracts(cx: &mut TestAppContext) {
         emit_pass(id, tid);
     }
     assert_eq!(seen_regents, tauri_regents);
+}
+
+#[gpui_kit::test]
+fn offline_phone_companion_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let tid = "parity_ui_contracts::offline_phone_companion_contracts";
+    svc.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(true))
+        .unwrap();
+    svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+        .unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    let files = [
+        "phone-handoff.key",
+        "phone-handoff.sealed",
+        "phone-handoff.sealed.tls.key",
+        "phone-handoff.sealed.tls.crt",
+        "phone-handoff-tailscale.txt",
+    ];
+    vcx.update(|window, cx| {
+        let url = "cloak://regents/mobile";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)));
+        window.render_frame(cx);
+        assert!(view.read(cx).session_state(cx).offline_session_enforced);
+        assert_eq!(window.find("phone-refresh-status").disabled(), Some(true));
+        assert_eq!(window.find("phone-create-qr").disabled(), Some(true));
+        assert!(window.try_find("phone-unpair-all").is_none());
+    });
+    // Even an interrupted removal with only the key left must offer local cleanup.
+    fs::write(dir.path().join(files[0]), files[0]).unwrap();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("phone-unpair-all").visible());
+        assert_eq!(window.find("phone-refresh-status").disabled(), Some(true));
+        assert_eq!(window.find("phone-create-qr").disabled(), Some(true));
+    });
+    for &file in &files[1..] {
+        fs::write(dir.path().join(file), file).unwrap();
+    }
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("phone-unpair-all").disabled(), Some(true));
+        // Deliver the click to the still-visible control before the workspace polls the lock.
+        svc.handle_lifecycle_event(LifecycleEvent::SessionLock)
+            .unwrap();
+        assert!(svc.snapshot().unwrap().locked);
+        window.click("phone-unpair-all", cx);
+        assert_ne!(window.find("phone-unpair-all").disabled(), Some(true));
+        view.update(cx, |v, cx| v.poll_service_and_chat(cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).session_state(cx).locked);
+        assert!(window.try_find("phone-unpair-all").is_none());
+    });
+    vcx.run_until_parked();
+    for file in files {
+        assert_eq!(fs::read_to_string(dir.path().join(file)).unwrap(), file);
+    }
+    svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+        .unwrap();
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.poll_service_and_chat(cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).session_state(cx).offline_session_enforced);
+        assert_ne!(window.find("phone-unpair-all").disabled(), Some(true));
+        window.click("phone-unpair-all", cx);
+        // Redraw before the removal task has had its first poll.
+        window.render_frame(cx);
+        assert_eq!(window.find("phone-unpair-all").disabled(), Some(true));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("phone-refresh-status").disabled(), Some(true));
+        assert!(window.try_find("phone-unpair-all").is_none());
+        assert!(window.find_all_by_label("Unpair").is_empty());
+        assert!(window.try_find("phone-approve-pending").is_none());
+    });
+    for file in files {
+        assert!(!dir.path().join(file).try_exists().unwrap(), "{file}");
+    }
+    let commands = matrix_ids_for_category("tauri.command");
+    for id in [
+        "tauri.command.regents_companion",
+        "tauri.command.phone_companion::revoke_phone_pairing",
+    ] {
+        assert!(commands.contains(id), "unknown {id}");
+        emit_pass(id, tid);
+    }
+}
+
+fn rendered_preview(window: &Window, id: &'static str) -> String {
+    let id = gpui::ElementId::from(id);
+    gpui_kit::base::test_support::texts(window)
+        .iter()
+        .filter(|run| run.path().contains(&id))
+        .map(|run| run.text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[gpui_kit::test]
+fn license_notices_contract(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let tid = "parity_ui_contracts::license_notices_contract";
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    vcx.update(|window, cx| {
+        let url = "cloak://settings/status";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)));
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        window.click("settings-credits", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let notices = rendered_preview(window, "settings-attribution");
+        assert!(notices.contains("Third-Party Notices & Attributions"));
+        assert!(notices.contains("The ggml authors"));
+        assert!(notices.contains("Permission is hereby granted, free of charge"));
+    });
+    let id = "tauri.command.diagnostics::read_license_notices";
+    assert!(matrix_ids_for_category("tauri.command").contains(id));
+    emit_pass(id, tid);
+}
+
+#[gpui_kit::test]
+fn session_log_contract(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let tid = "parity_ui_contracts::session_log_contract";
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    vcx.update(|window, cx| {
+        let activity = "cloak://regents/mobile?item=review-192.0.2.45";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(activity, window, cx)));
+        let url = "cloak://settings/developer";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)));
+        window.render_frame(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let session = view.read(cx).session_state(cx);
+        assert!(session.last_notice.unwrap().contains("review-192.0.2.45"));
+        let log = rendered_preview(window, "dev-session-log-preview");
+        assert!(log.contains(&format!(
+            "epoch={} gen={} rev={}",
+            session.policy_epoch, session.service_generation, session.accounting_revision
+        )));
+        assert!(log.contains("notice: Opened Regents (mobile) item review-<redacted-ip>"));
+        assert!(!log.contains("192.0.2.45"));
+        assert!(log.contains("deep_link: Deep link routed to Settings (developer)"));
+    });
+    let id = "tauri.command.session_log::read_session_log";
+    assert!(matrix_ids_for_category("tauri.command").contains(id));
+    emit_pass(id, tid);
 }
 
 fn open_websites(vcx: &mut VisualTestContext, view: &Entity<WorkspaceWindow>) {
