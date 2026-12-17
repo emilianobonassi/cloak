@@ -161,6 +161,7 @@ pub(crate) struct DoorGatewayRuntime {
     cred_reload_lock: Mutex<()>,
     composite: Arc<CompositeUpstreamAdapter>,
     door_state: DoorState,
+    surplus_gate: Arc<tokio::sync::Mutex<()>>,
     requests_handled: Arc<AtomicU64>,
     generation: AtomicU64,
     server_gen: AtomicU64,
@@ -824,6 +825,7 @@ impl DoorGatewayRuntime {
         let route_settings = Arc::new(Mutex::new(CloudRouteSettings::from_config(&cfg)));
         let composite_tor_holder: Arc<Mutex<Weak<Self>>> = Arc::new(Mutex::new(Weak::new()));
         let tor_ref = Arc::clone(&composite_tor_holder);
+        let surplus_gate = Arc::new(tokio::sync::Mutex::new(()));
         let composite = Arc::new(
             CompositeUpstreamAdapter::new(
                 Arc::clone(&local_adapter),
@@ -831,6 +833,7 @@ impl DoorGatewayRuntime {
                 route_settings,
             )
             .with_data_dir(data_dir.clone())
+            .with_surplus_gate(Arc::clone(&surplus_gate))
             .with_cloak_tor(Arc::new(move || {
                 let rt = lock_unpoison(&tor_ref).upgrade()?;
                 rt.resolve_live_tor_addr(false)
@@ -872,6 +875,7 @@ impl DoorGatewayRuntime {
             cred_reload_lock: Mutex::new(()),
             composite,
             door_state,
+            surplus_gate,
             requests_handled,
             generation: AtomicU64::new(1),
             server_gen: AtomicU64::new(1),
@@ -2090,6 +2094,35 @@ async fn run_cover_worker(
 }
 
 impl DesktopService {
+    pub(crate) fn door_spend_sink(&self) -> Option<DoorState> {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .door_gateway
+            .get()
+            .map(|rt| rt.door_state.clone())
+    }
+
+    pub(crate) fn door_surplus_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .door_gateway
+            .get()
+            .map(|rt| Arc::clone(&rt.surplus_gate))
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    pub fn door_route_settings(&self) -> cloak_door::CloudRouteSettings {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .door_gateway
+            .get()
+            .map(|rt| CloudRouteSettings::from_config(&rt.door_state.config()))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn init_door_gateway(&self) {
         let (
             data_dir,

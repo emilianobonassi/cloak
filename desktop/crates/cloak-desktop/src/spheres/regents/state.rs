@@ -313,20 +313,18 @@ pub(crate) struct CompanionUiState {
 impl CompanionUiState {
     fn new(data_dir: PathBuf) -> Self {
         let bridge = HandoffBridge::new(data_dir);
-        let tailscale_origin = bridge.saved_tailscale_origin();
-        let fingerprint = bridge.fingerprint(false).ok();
         Self {
             bridge,
             gen_id: 1,
             sidecar_path: HandoffBridge::locate_sidecar(),
-            fingerprint,
+            fingerprint: None,
             paired_device: None,
             devices: Vec::new(),
             pending_device: None,
             pending_request_id: None,
             invite: None,
             lan_origin: None,
-            tailscale_origin,
+            tailscale_origin: None,
             busy: None,
             error: None,
             task: None,
@@ -352,6 +350,8 @@ impl CompanionUiState {
         self.pending_device = None;
         self.pending_request_id = None;
         self.lan_origin = None;
+        self.fingerprint = None;
+        self.tailscale_origin = None;
         self.bridge.shutdown_async();
     }
 
@@ -689,7 +689,7 @@ impl RegentsWorkbenchView {
         &mut self,
         busy_label: &'static str,
         require_online: bool,
-        work: impl FnOnce(Arc<HandoffBridge>) -> T + Send + 'static,
+        work: impl FnOnce(Arc<HandoffBridge>, u64) -> T + Send + 'static,
         on_done: impl FnOnce(&mut Self, u64, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -698,21 +698,26 @@ impl RegentsWorkbenchView {
         self.companion.busy = Some(busy_label);
         self.companion.error = None;
         let bridge = Arc::clone(&self.companion.bridge);
+        let expected_epoch = bridge.current_epoch();
         self.companion.task = Some(cx.spawn(async move |weak, cx| {
             let out = cx
                 .background_executor()
-                .spawn(async move { work(bridge) })
+                .spawn(async move { work(bridge, expected_epoch) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.companion.gen_id != op_gen {
-                    return;
-                }
-                this.companion.busy = None;
                 let still_ok = if require_online {
                     this.is_companion_online_unlocked()
                 } else {
                     this.service.snapshot().is_ok_and(|s| !s.locked)
                 };
+                if this.companion.gen_id != op_gen {
+                    if !still_ok {
+                        this.companion.teardown();
+                        cx.notify();
+                    }
+                    return;
+                }
+                this.companion.busy = None;
                 if !still_ok {
                     this.companion.teardown();
                     return cx.notify();
@@ -735,14 +740,15 @@ impl RegentsWorkbenchView {
         self.spawn_companion_op(
             busy_label,
             true,
-            move |bridge| -> Result<CompanionStatusOutcome, String> {
+            move |bridge, expected_epoch| -> Result<CompanionStatusOutcome, String> {
                 if let Some(cmd) = pre_cmd {
-                    bridge.exchange(&cmd, spawn_if_missing)?;
+                    bridge.exchange_at_epoch(expected_epoch, &cmd, spawn_if_missing)?;
                 }
                 let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
                 let fp = bridge.fingerprint(false).ok();
                 let wire = if spawn_if_missing || bridge.is_running() {
-                    let raw = bridge.exchange(
+                    let raw = bridge.exchange_at_epoch(
+                        expected_epoch,
                         &json!({ "command": "status", "policyEpoch": policy_epoch }),
                         spawn_if_missing,
                     )?;
@@ -841,11 +847,14 @@ impl RegentsWorkbenchView {
         self.spawn_companion_op(
             "Starting cloak-handoff & generating 5m QR…",
             true,
-            move |bridge| -> Result<(CompanionInvite, String), String> {
+            move |bridge, expected_epoch| -> Result<(CompanionInvite, String), String> {
                 let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
                 let ts = saved_ts.or_else(|| bridge.saved_tailscale_origin());
                 if lan.is_none() && ts.is_none() {
                     return Err("Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR.".into());
+                }
+                if bridge.current_epoch() != expected_epoch {
+                    return Err("Phone Companion session changed before generating pairing QR.".into());
                 }
                 let fp = bridge.fingerprint(true)?;
                 let mut cmd = json!({ "command": "invite", "fingerprint": fp });
@@ -855,7 +864,7 @@ impl RegentsWorkbenchView {
                 if let Some(ref u) = ts {
                     cmd["server"] = Value::String(u.clone());
                 }
-                let raw = bridge.exchange(&cmd, true)?;
+                let raw = bridge.exchange_at_epoch(expected_epoch, &cmd, true)?;
                 let str_field = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
                 let url = str_field("url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
                     .ok_or_else(|| "Pairing URL missing from `cloak-handoff` response.".to_owned())?;
@@ -899,6 +908,7 @@ impl RegentsWorkbenchView {
 
     fn start_companion_invite_ticker(&mut self, op_gen: u64, cx: &mut Context<Self>) {
         let bridge = Arc::clone(&self.companion.bridge);
+        let expected_epoch = bridge.current_epoch();
         self.companion.poll_task = Some(cx.spawn(async move |weak, cx| {
             let mut ticks = 0u32;
             loop {
@@ -939,7 +949,8 @@ impl RegentsWorkbenchView {
                 let polled = cx
                     .background_executor()
                     .spawn(async move {
-                        let raw = b.exchange(
+                        let raw = b.exchange_at_epoch(
+                            expected_epoch,
                             &json!({ "command": "status", "policyEpoch": epoch }),
                             false,
                         )?;
@@ -993,17 +1004,27 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn cancel_companion_invite(&mut self, cx: &mut Context<Self>) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return self.fail("Unlock Cloak before cancelling a pairing QR.", cx);
+        }
         self.companion.poll_task = None;
         self.companion.invite = None;
         self.companion.error = None;
         if !self.companion.bridge.is_running() {
             self.companion.gen_id = self.companion.gen_id.saturating_add(1);
+            self.companion.bridge.shutdown_async();
             return self.ok_note("Cancelled pairing QR.", cx);
         }
         self.spawn_companion_op(
             "Cancelling invite…",
             false,
-            |bridge| bridge.exchange(&json!({ "command": "revoke", "id": "pending" }), false),
+            |bridge, ep| {
+                bridge.exchange_at_epoch(
+                    ep,
+                    &json!({ "command": "revoke", "id": "pending" }),
+                    false,
+                )
+            },
             |this, _, res, cx| match res {
                 Ok(_) => this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
                 Err(err) => {
@@ -1016,6 +1037,9 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn copy_companion_invite_url(&mut self, cx: &mut Context<Self>) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         if let Some(inv) = &self.companion.invite {
             if chrono::Utc::now().timestamp() >= inv.expires_at_unix {
                 return self.fail(
@@ -1075,18 +1099,30 @@ impl RegentsWorkbenchView {
         self.companion.invite = None;
         self.companion.error = None;
         if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
+            if device_id.is_some() {
+                return self.fail(
+                    "Connect online (Cloud allowed) to unpair a single device; offline unpair clears all local pairings.",
+                    cx,
+                );
+            }
             return self.spawn_companion_op(
                 "Clearing local pairing…",
                 false,
-                |bridge| bridge.clear_persisted_pairing_offline(),
-                |this, _, (), cx| {
-                    this.companion.devices.clear();
-                    this.companion.paired_device = None;
-                    this.companion.pending_device = None;
-                    this.companion.pending_request_id = None;
-                    this.companion.tailscale_origin = None;
-                    this.guardian_vault_staged = false;
-                    this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
+                |bridge, _| bridge.clear_persisted_pairing_offline_checked(),
+                |this, _, res, cx| match res {
+                    Ok(()) => {
+                        this.companion.devices.clear();
+                        this.companion.paired_device = None;
+                        this.companion.pending_device = None;
+                        this.companion.pending_request_id = None;
+                        this.companion.tailscale_origin = None;
+                        this.guardian_vault_staged = false;
+                        this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
+                    }
+                    Err(err) => {
+                        this.companion.error = Some(err);
+                        cx.notify();
+                    }
                 },
                 cx,
             );
@@ -1588,6 +1624,9 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return self.fail("DesktopService snapshot failed.", cx);
         };
+        if snap.locked {
+            return self.fail("Unlock Cloak before running Regents lookups.", cx);
+        }
         let slug = self.active_slug;
         let spec = slug.spec();
         if !spec.local_only_capable
@@ -2236,21 +2275,23 @@ impl RegentsWorkbenchView {
                 }
                 this.account_abort.disarm();
                 this.account_busy = false;
-                this.account_state = PkceDeviceLinkState::Disconnected;
-                this.orders_auto_synced = false;
-                if this.break_ui_mode(cx) == BreakUiMode::Normal {
-                    this.techtree_orders.clear();
-                }
                 match res {
-                    Ok(revoked) => this.ok_note(
-                        if revoked {
-                            "Disconnected Regents Account and revoked remote device token."
-                        } else {
-                            "Cleared local Regents Account session token."
-                        },
-                        cx,
-                    ),
-                    Err(err) => this.fail(format!("Disconnect notice: {err}"), cx),
+                    Ok(revoked) => {
+                        this.account_state = PkceDeviceLinkState::Disconnected;
+                        this.orders_auto_synced = false;
+                        if this.break_ui_mode(cx) == BreakUiMode::Normal {
+                            this.techtree_orders.clear();
+                        }
+                        this.ok_note(
+                            if revoked {
+                                "Disconnected Regents Account and revoked remote device token."
+                            } else {
+                                "Cleared local Regents Account session token."
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => this.fail(format!("Disconnect failed: {err}"), cx),
                 }
             });
         })
@@ -2350,6 +2391,9 @@ impl RegentsWorkbenchView {
         qr_url: &str,
         cx: &mut Context<Self>,
     ) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         if self
             .expanded_aztec_qr
             .as_ref()
@@ -3054,6 +3098,9 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn open_ask_in_local_chat(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         self.staged_ask_prompt = Some(prompt);
         self.ok_note(
             "Prompt staged for Local Chat (active Chat thread untouched).",

@@ -361,6 +361,7 @@ pub struct CloudUiState {
     pub bridge_pending_burns_count: usize,
     pub bridge_journal_note: Option<String>,
     pub csv_export_preview_open: bool,
+    pub hydrated_from_config: bool,
     pub token_tor: bool,
     pub orbio_tor: bool,
     pub prime_tor: bool,
@@ -460,6 +461,7 @@ impl Default for CloudUiState {
             bridge_pending_burns_count: 0,
             bridge_journal_note: None,
             csv_export_preview_open: false,
+            hydrated_from_config: false,
             token_tor: true,
             orbio_tor: false,
             prime_tor: false,
@@ -634,7 +636,25 @@ impl CloudUiState {
 
     /// Immediately drops masked secret inputs, clears ephemeral PKCE material, aborts in-flight
     /// remote tasks, and fences pending vault/key operations whenever Cloak locks.
+    pub fn hydrate_from_route_settings(&mut self, rs: &cloak_desktop_service::CloudRouteSettings) {
+        self.token_tor = rs.token_tor;
+        self.near_via_tor = rs.near_tor;
+        self.orbio_tor = rs.orbio_tor;
+        self.prime_tor = rs.prime_tor;
+        self.near_require_signature = rs.near_require_signature;
+        self.venice_all_tiers = rs.venice_all_tiers;
+        self.surplus_require_zdr = rs.surplus_require_zdr;
+        self.openrouter_require_zdr = rs.openrouter_require_zdr;
+        self.engy_require_zdr = rs.engy_require_zdr;
+        self.prime_show_gateway = rs.prime_show_gateway_models;
+        self.chutes_e2ee_enabled = rs.chutes_e2ee_enabled;
+        self.malibu_attribution = rs.malibu_attribution;
+        self.pearl_residency = rs.pearl_residency;
+        self.hydrated_from_config = true;
+    }
+
     pub fn on_session_locked(&mut self) {
+        self.hydrated_from_config = false;
         self.last_observed_locked = Some(true);
         self.abort_in_flight_network_ops();
         self.provider_key_inputs.clear();

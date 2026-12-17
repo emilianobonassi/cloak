@@ -548,28 +548,38 @@ pub struct SecretsBrokerRuntimeSnapshot {
 }
 
 fn broker_base_dir_for_data_dir(data_dir: &Path) -> PathBuf {
-    let preferred = data_dir.join("op-broker");
-    // Guard against Unix & Windows AF_UNIX `sockaddr_un.sun_path` (~104–108 byte) limits on deep paths.
-    let probe_len = preferred.join("secrets.sock.tmp.9999999").as_os_str().len();
-    if probe_len < 96 {
-        return preferred;
+    data_dir.join("op-broker")
+}
+
+fn broker_socket_dir_for_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    let preferred = broker_base_dir_for_data_dir(data_dir);
+    // Keep persistent policy/known_hosts/audit in `data_dir/op-broker`; shorten only the socket
+    // directory when `sun_path` (~104-108 bytes) would overflow.
+    if preferred.join("secrets.sock.tmp.9999999").as_os_str().len() < 96 {
+        return None;
     }
     let tag = &sha256_hex(data_dir.to_string_lossy().as_bytes())[..12];
-    let temp_cand = std::env::temp_dir().join(format!("ckb-{tag}"));
     #[cfg(unix)]
-    {
-        if temp_cand.join("secrets.sock.tmp.9999999").as_os_str().len() >= 96 {
-            return PathBuf::from("/tmp").join(format!("ckb-{tag}"));
-        }
+    let suffix = {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = std::fs::metadata(data_dir)
+            .or_else(|_| std::fs::metadata(std::env::temp_dir()))
+            .map(|m| m.uid())
+            .unwrap_or(0);
+        format!("ckb-{uid}-{tag}")
+    };
+    #[cfg(not(unix))]
+    let suffix = format!("ckb-{tag}");
+    let temp_cand = std::env::temp_dir().join(&suffix);
+    #[cfg(unix)]
+    if temp_cand.join("secrets.sock.tmp.9999999").as_os_str().len() >= 96 {
+        return Some(PathBuf::from("/tmp").join(suffix));
     }
-    temp_cand
+    Some(temp_cand)
 }
 
 fn user_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    cloak_core::storage::user_home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn policy_has_git_signing_only(policy: &SecretsBrokerPolicy) -> bool {
@@ -673,7 +683,7 @@ fn verify_broker_owner_presence(
     }
 }
 
-fn build_secrets_broker(svc: &DesktopService, base_dir: PathBuf) -> Arc<SecretsBroker> {
+fn build_secrets_broker(svc: &DesktopService, data_dir: &Path) -> Arc<SecretsBroker> {
     // Capture ONLY Weak<Mutex<ServiceInner>> (NEVER strong DesktopService!) to avoid Arc cycles
     // that would leak ServiceInner and live Unix sockets past DesktopService drop.
     let svc_weak = Arc::downgrade(&svc.inner);
@@ -691,7 +701,8 @@ fn build_secrets_broker(svc: &DesktopService, base_dir: PathBuf) -> Arc<SecretsB
     });
     let home = user_home_dir();
     let mut broker = SecretsBroker::new(&home, approver, None);
-    broker.base_dir = base_dir;
+    broker.base_dir = broker_base_dir_for_data_dir(data_dir);
+    broker.socket_dir = broker_socket_dir_for_data_dir(data_dir);
     Arc::new(broker)
 }
 
@@ -789,6 +800,7 @@ fn readonly_stopped_broker_snapshot(
     let dummy_approver: ApproverFn = Arc::new(|_, _| (false, "stopped".into()));
     let mut broker = SecretsBroker::new(&home, dummy_approver, None);
     broker.base_dir = base_dir;
+    broker.socket_dir = broker_socket_dir_for_data_dir(data_dir);
     snapshot_from_broker(&broker, last_error)
 }
 
@@ -2515,10 +2527,11 @@ impl DesktopService {
             .secrets_broker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let base_dir = broker_base_dir_for_data_dir(&self.data_dir());
+        let data_dir = self.data_dir();
+        let base_dir = broker_base_dir_for_data_dir(&data_dir);
         if guard.is_none() || guard.as_ref().is_some_and(|s| s.base_dir != base_dir) {
             *guard = Some(SecretsBrokerSlot {
-                broker: build_secrets_broker(self, base_dir.clone()),
+                broker: build_secrets_broker(self, &data_dir),
                 base_dir,
                 last_error: None,
             });
@@ -2605,10 +2618,11 @@ impl DesktopService {
             .secrets_broker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let base_dir = broker_base_dir_for_data_dir(&self.data_dir());
+        let data_dir = self.data_dir();
+        let base_dir = broker_base_dir_for_data_dir(&data_dir);
         if guard.is_none() || guard.as_ref().is_some_and(|s| s.base_dir != base_dir) {
             *guard = Some(SecretsBrokerSlot {
-                broker: build_secrets_broker(self, base_dir.clone()),
+                broker: build_secrets_broker(self, &data_dir),
                 base_dir,
                 last_error: None,
             });

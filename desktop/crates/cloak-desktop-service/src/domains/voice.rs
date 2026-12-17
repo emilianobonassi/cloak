@@ -1475,20 +1475,29 @@ impl DesktopService {
 
     /// Unconditionally cancels any active Supertonic download when posture disallows downloads.
     /// Already-installed offline TTS weights remain ready for 100% offline synthesis/playback.
+    fn is_voice_session_locked(&self) -> bool {
+        self.inner.lock().expect("service lock").meta.locked
+    }
+
     pub fn voice_enforce_policy_teardown(&self) -> bool {
+        let locked = self.is_voice_session_locked();
+        if locked {
+            let _ = self.voice_stop_dictation();
+            let _ = self.voice_stop_playback();
+        }
         let (profile, offline) = self.current_download_policy();
-        if check_provisioning_allowed(profile, offline, "Supertonic 3 offline voice download")
-            .is_ok()
+        if !locked
+            && check_provisioning_allowed(profile, offline, "Supertonic 3 offline voice download")
+                .is_ok()
         {
             return false;
         }
         let mgr = self.voice_manager();
         let was_downloading = matches!(mgr.lock_pack().state, VoicePackState::Downloading { .. });
-        if !was_downloading {
-            return false;
+        if was_downloading {
+            let _ = self.voice_cancel_supertonic_download();
         }
-        let _ = self.voice_cancel_supertonic_download();
-        true
+        locked || was_downloading
     }
 
     /// Starts or resumes a verified SHA-256 download of the 7-file Supertonic 3 voice pack.
@@ -1785,6 +1794,9 @@ impl DesktopService {
 
     /// Stops playback, releases Supertonic from RAM/MemoryGovernor, and removes installed files.
     pub fn voice_remove_supertonic_pack(&self) -> VoiceDomainSnapshot {
+        if self.is_voice_session_locked() {
+            return self.voice_snapshot();
+        }
         self.voice_stop_playback();
         let mgr = self.voice_manager();
         let remove_gen = {
@@ -1886,12 +1898,7 @@ impl DesktopService {
         };
         if unloaded {
             mgr.drop_loaded_engine();
-            if max_idle >= SUPERTONIC_IDLE_UNLOAD_TIMEOUT {
-                let svc_g = self.inner.lock().expect("service lock");
-                let _ = svc_g.governor.sweep_idle_all(now);
-            } else {
-                self.zero_supertonic_governor_bytes();
-            }
+            self.zero_supertonic_governor_bytes();
             self.notify_workspace_updated(None);
         }
         unloaded
@@ -1923,6 +1930,9 @@ impl DesktopService {
 
     /// Toggles offline Supertonic read-aloud for `(turn_id, text)`.
     pub fn voice_toggle_speak(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before using voice playback.".to_owned());
+        }
         let mgr = self.voice_manager();
         let same_active = matches!(
             &mgr.lock_playback().state,
@@ -1943,6 +1953,9 @@ impl DesktopService {
     /// 3. 1-to-1 `MemoryGovernor` auxiliary admission (`AuxiliaryRuntimeKind::SupertonicVoice`).
     /// 4. Immediate child termination on stop/remove/replace & 60-second idle unload.
     pub fn voice_speak_text(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before using voice playback.".to_owned());
+        }
         let spoken = spoken_text_from_markdown(text);
         if spoken.is_empty() {
             return Err("There is nothing to read aloud.".to_owned());
@@ -2258,6 +2271,9 @@ impl DesktopService {
 
     /// Starts on-device dictation while capturing `current_draft` as `initial_prefix`.
     pub fn voice_start_dictation(&self, current_draft: &str) -> Result<DictationState, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before starting dictation.".to_owned());
+        }
         let mgr = self.voice_manager();
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os_with_data_dir(os, Some(&mgr.data_dir));
@@ -2435,6 +2451,9 @@ impl DesktopService {
     /// Enters a generation-fenced on-device dictation session capturing `current_draft` as
     /// `initial_prefix` (refused honestly on platforms where dictation is unavailable).
     pub fn voice_begin_dictation_session(&self, current_draft: &str) -> Result<u64, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before starting dictation.".to_owned());
+        }
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os(os);
         if !cap.os_supported {
@@ -2648,6 +2667,9 @@ impl DesktopService {
         &self,
         wav_path: &Path,
     ) -> Result<TranscribedWav, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before importing a voice recording.".to_owned());
+        }
         let invalid = || "Choose a local PCM WAV recording under 32 MB.".to_owned();
         let Some((mut file, meta)) =
             open_regular_file_no_follow(wav_path, "voice WAV recording").map_err(|_| invalid())?
@@ -2749,6 +2771,9 @@ impl DesktopService {
 
     /// Lists all encrypted voice notes from `voice-inbox.sqlite3` (strictly read-only).
     pub fn voice_list_notes(&self) -> Result<Vec<VoiceNote>, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak to view encrypted voice notes.".to_owned());
+        }
         let root = self.data_dir();
         let Some(db) = open_voice_notes_db_readonly(&root)? else {
             return Ok(Vec::new());
@@ -2781,6 +2806,9 @@ impl DesktopService {
         source: VoiceNoteSource,
         transcript: String,
     ) -> Result<VoiceNote, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before saving a voice note.".to_owned());
+        }
         let title_trimmed = title.trim();
         if title_trimmed.is_empty() || title_trimmed.chars().count() > MAX_TITLE_CHARS {
             return Err("Give the voice note a title under 256 characters.".to_owned());
@@ -2839,6 +2867,9 @@ impl DesktopService {
 
     /// Reopens and decrypts a single voice note fresh from `voice-inbox.sqlite3`.
     pub fn voice_reopen_note(&self, id: Uuid) -> Result<VoiceNote, String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak to view encrypted voice notes.".to_owned());
+        }
         let root = self.data_dir();
         let Some(db) = open_voice_notes_db_readonly(&root)? else {
             return Err("This voice note is unavailable.".to_owned());
@@ -2848,6 +2879,9 @@ impl DesktopService {
 
     /// Permanently deletes a voice note from `voice-inbox.sqlite3` (`PRAGMA secure_delete = ON`).
     pub fn voice_delete_note(&self, id: Uuid) -> Result<(), String> {
+        if self.is_voice_session_locked() {
+            return Err("Unlock Cloak before deleting a voice note.".to_owned());
+        }
         let root = self.data_dir();
         if !root.join(VOICE_NOTES_DB_FILE).exists() {
             return Ok(());

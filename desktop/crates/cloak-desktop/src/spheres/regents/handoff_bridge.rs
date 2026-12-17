@@ -448,14 +448,6 @@ impl HandoffBridge {
         Ok(io)
     }
 
-    pub(crate) fn exchange(
-        self: &Arc<Self>,
-        req: &Value,
-        spawn_if_missing: bool,
-    ) -> Result<Value, String> {
-        self.exchange_at_epoch(self.current_epoch(), req, spawn_if_missing)
-    }
-
     pub(crate) fn exchange_at_epoch(
         self: &Arc<Self>,
         expected_epoch: u64,
@@ -534,10 +526,6 @@ impl HandoffBridge {
 
     pub(crate) fn shutdown_sync(&self) {
         drop(self.detach_child());
-    }
-
-    pub(crate) fn clear_persisted_pairing_offline(&self) {
-        let _ = self.clear_persisted_pairing_offline_checked();
     }
 
     pub(crate) fn clear_persisted_pairing_offline_checked(&self) -> Result<(), String> {

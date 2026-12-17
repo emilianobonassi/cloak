@@ -686,7 +686,8 @@ pub use trust_bundle::{
     ReceiptBundleCheck, ReceiptEntry as TrustReceiptEntry, ReceiptId, ReceiptTime,
     ReceiptUsageTotals, SignatureSummary as TrustSignatureSummary, UsageSummary as TrustUsageSummary,
     formal_verification_catalog, mac_pretty_json, read_capped, regents_account_trust_line,
-    sha256_file_hex, sha256_hex, verify_minisign_signature, verify_receipt_bundle_bytes,
+    sha256_file_hex, sha256_hex, verify_minisign_signature,
+    verify_minisign_signature_with_trusted_comment, verify_receipt_bundle_bytes,
     verify_receipt_bundle_file,
 };
 pub use paranoid::*;

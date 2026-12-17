@@ -241,6 +241,9 @@ impl DesktopService {
 
     /// Reads local SIWA identities strictly read-only while serialized against Agent Home writes.
     pub fn list_readonly_siwa_identities(&self, max_bytes: u64) -> Vec<SiwaAgentRecord> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Vec::new();
+        }
         self.with_agent_home_gate(|dir| list_readonly_siwa_identities_in(dir, max_bytes))
     }
 
@@ -249,6 +252,9 @@ impl DesktopService {
         &self,
         proposal_id: Uuid,
     ) -> Result<StagedHandoffPreview, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak to inspect staged handoff proposals.".into());
+        }
         self.with_agent_home_gate(|data_dir| {
             check_packs_store_safe(data_dir)?;
             let store = ProjectContextPackStore::open(data_dir).map_err(|e| e.to_string())?;
@@ -258,8 +264,11 @@ impl DesktopService {
         })
     }
 
-    fn emit_agent_home_updated(&self, announcement: String) {
+    fn emit_agent_home_updated(&self, expected_gen: u64, announcement: String) {
         let mut g = self.inner.lock().expect("service lock");
+        if g.meta.locked || g.meta.service_generation != expected_gen {
+            return;
+        }
         let seq = g.ledger.last_audit_seq().unwrap_or(0);
         let sgen = g.meta.service_generation;
         broadcast_event(
@@ -281,7 +290,21 @@ impl DesktopService {
         presence: &PresenceEvidence,
     ) -> Result<String, String> {
         let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
-        let (data_dir, live, owner_id) = {
+        if matches!(
+            &op,
+            VerifiedAgentHomeOp::ApproveHandoff {
+                expected_policy_epoch: 0,
+                ..
+            } | VerifiedAgentHomeOp::ApproveSiwaGrant {
+                expected_policy_epoch: 0,
+                ..
+            }
+        ) {
+            return Err(
+                "Approval requires a non-zero live PolicyEpoch. Re-stage and review again.".into(),
+            );
+        }
+        let (data_dir, live, owner_id, expected_gen) = {
             let mut g = self.inner.lock().expect("service lock");
             if g.meta.locked {
                 return Err("Cloak is locked; action was not executed.".into());
@@ -319,7 +342,8 @@ impl DesktopService {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
-            (dir, live, presence.owner_principal_id())
+            let sgen = g.meta.service_generation;
+            (dir, live, presence.owner_principal_id(), sgen)
         };
 
         let now = Utc::now();
@@ -436,14 +460,14 @@ impl DesktopService {
                 )
             }
         };
-        self.emit_agent_home_updated(msg.clone());
+        self.emit_agent_home_updated(expected_gen, msg.clone());
         Ok(msg)
     }
 
     /// Executes a non-approval Agent Home mutation serialized under `agent_home_gate`.
     pub fn execute_agent_home_op(&self, op: AgentHomeOp) -> Result<String, String> {
         let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
-        let (data_dir, live) = {
+        let (data_dir, live, expected_gen) = {
             let g = self.inner.lock().expect("service lock");
             if g.meta.locked {
                 return Err("Unlock Cloak before modifying Agent Home items.".into());
@@ -456,7 +480,8 @@ impl DesktopService {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
-            (dir, live_posture_from_meta(&g.meta))
+            let sgen = g.meta.service_generation;
+            (dir, live_posture_from_meta(&g.meta), sgen)
         };
         let now = Utc::now();
         let msg = match op {
@@ -522,7 +547,7 @@ impl DesktopService {
                 "Declined SIWA grant proposal.".into()
             }
         };
-        self.emit_agent_home_updated(msg.clone());
+        self.emit_agent_home_updated(expected_gen, msg.clone());
         Ok(msg)
     }
 }

@@ -589,9 +589,28 @@ impl OpenGradientService {
         spend_policy: &SpendPolicy,
         spend_sink: Option<&dyn OpenGradientSpendSink>,
     ) -> Result<OpenGradientChatResult, OpenGradientError> {
+        self.run_private_ohttp_with_api_key(profile, openai_body, via_tor, spend_policy, spend_sink, None).await
+    }
+
+    /// Track 1 (`opengradient_private`) with an optional in-memory API key fallback (never persisted to disk).
+    pub async fn run_private_ohttp_with_api_key(
+        &self,
+        profile: SecurityProfile,
+        openai_body: &Value,
+        via_tor: bool,
+        spend_policy: &SpendPolicy,
+        spend_sink: Option<&dyn OpenGradientSpendSink>,
+        api_key_override: Option<&str>,
+    ) -> Result<OpenGradientChatResult, OpenGradientError> {
         Self::require_private_cloud(profile, "OpenGradient Private")?;
         let call = prepare_chat_call(openai_body)?;
-        let (bearer, relay_url) = self.resolve_bearer_and_relay(via_tor).await?;
+        let (bearer, relay_url) = match api_key_override.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(key) if self.suite_status(profile, None).auth_kind == OpenGradientAuthKind::None => {
+                let s = self.settings();
+                (key.to_string(), validate_opengradient_relay_url(&s.relay_url)?.to_string())
+            }
+            _ => self.resolve_bearer_and_relay(via_tor).await?,
+        };
         let s = self.settings();
         let client = self.build_standard_http_client(via_tor)?;
 

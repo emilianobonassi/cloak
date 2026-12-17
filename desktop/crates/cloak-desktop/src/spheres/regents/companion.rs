@@ -90,10 +90,16 @@ impl RegentsWorkbenchView {
             "Optional Tor circuit for regents.sh public reads & SIWA RFC 9421 checks. \
              While on, direct-HTTPS Regents Account / Techtree order sync is blocked \
              (zero clearnet bypass).",
-            ("regents-tor-switch", self.regents_via_tor, false),
+            ("regents-tor-switch", self.regents_via_tor, sess.locked),
             cx.listener(|this, v: &bool, _, cx| {
+                if !this.service.snapshot().is_ok_and(|s| !s.locked) {
+                    return;
+                }
                 this.regents_via_tor = *v;
                 this.invalidate_in_flight();
+                this.siwa_abort.abort_now();
+                this.siwa_gen = this.siwa_gen.saturating_add(1);
+                this.siwa_busy = false;
                 if *v {
                     this.cancel_account_and_order_ops_for_tor();
                 }

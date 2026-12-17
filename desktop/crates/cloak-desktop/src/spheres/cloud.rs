@@ -212,6 +212,9 @@ impl WorkspaceWindow {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
+            if !st.hydrated_from_config && !sess.locked {
+                st.hydrate_from_route_settings(&self.service.door_route_settings());
+            }
             if let Some(sub) = pending_sub {
                 st.apply_sub_route(Some(sub), None);
             }

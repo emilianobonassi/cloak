@@ -437,6 +437,21 @@ fn decode_minisign_text(raw: &str) -> Result<Vec<String>, String> {
 /// Cryptographically verifies a Minisign Ed25519 signature (`"Ed"` pure or `"ED"` BLAKE2b-512 prehashed)
 /// over `data` against `pubkey_b64` (Tauri updater format or raw Minisign public key) (CRS-11).
 pub fn verify_minisign_signature(pubkey_b64: &str, sig_b64: &str, data: &[u8]) -> Result<(), String> {
+    let _ = verify_minisign_inner(pubkey_b64, sig_b64, data)?;
+    Ok(())
+}
+
+/// Verifies a full 4-line Minisign signature and returns its cryptographically verified `trusted comment:`.
+pub fn verify_minisign_signature_with_trusted_comment(
+    pubkey_b64: &str,
+    sig_b64: &str,
+    data: &[u8],
+) -> Result<String, String> {
+    verify_minisign_inner(pubkey_b64, sig_b64, data)?
+        .ok_or_else(|| "minisign signature is missing a verified trusted comment".to_string())
+}
+
+fn verify_minisign_inner(pubkey_b64: &str, sig_b64: &str, data: &[u8]) -> Result<Option<String>, String> {
     use base64::Engine as _;
     let b64 = |s: &str, lbl: &str| base64::engine::general_purpose::STANDARD.decode(s.trim()).map_err(|e| format!("invalid {lbl} base64: {e}"));
     let pk_lines = decode_minisign_text(pubkey_b64)?;
@@ -460,12 +475,14 @@ pub fn verify_minisign_signature(pubkey_b64: &str, sig_b64: &str, data: &[u8]) -
     }
     if sig_lines.len() >= 4 && let Some(tc) = sig_lines[2].strip_prefix("trusted comment:") {
         let gsig = b64(&sig_lines[3], "minisign global signature")?;
-        let mut msg = Vec::with_capacity(64 + tc.trim_start().len());
+        let trimmed = tc.trim_start();
+        let mut msg = Vec::with_capacity(64 + trimmed.len());
         msg.extend_from_slice(&sig[10..74]);
-        msg.extend_from_slice(tc.trim_start().as_bytes());
+        msg.extend_from_slice(trimmed.as_bytes());
         verifier.verify(&msg, &gsig).map_err(|_| "minisign trusted comment global signature verification failed".to_string())?;
+        return Ok(Some(trimmed.to_string()));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Computes lowercase hex SHA-256 of `bytes`.

@@ -19,7 +19,7 @@ use cloak_core::storage::{
 };
 use cloak_core::trust_bundle::{
     PINNED_TAURI_UPDATER_PUBKEY, read_capped, sha256_file_hex, sha256_hex,
-    verify_minisign_signature,
+    verify_minisign_signature, verify_minisign_signature_with_trusted_comment,
 };
 use cloak_platform::evaluate_signed_updater_gate;
 use cloak_ui_kit::format_bytes;
@@ -1176,6 +1176,9 @@ async fn download_and_verify_release(
     let sig_kind = release.signature_kind;
     let sig_c = release.signature.clone();
     let expected_sha = release.sha256.clone();
+    let expected_file = filename.clone();
+    let expected_ver = release.version.clone();
+    let expected_url = release.download_url.clone();
     let cancel_v = Arc::clone(cancel);
     let actual_sha = rt_bridge
         .handle()
@@ -1216,7 +1219,14 @@ async fn download_and_verify_release(
                         );
                     }
                 }
-                verify_release_signature(sig_kind, &sig_c, &bytes)?;
+                verify_release_signature_for_release(
+                    sig_kind,
+                    &sig_c,
+                    &bytes,
+                    &expected_file,
+                    &expected_ver,
+                    &expected_url,
+                )?;
                 Ok(digest)
             };
             let res = verify_inner();
@@ -1254,8 +1264,64 @@ pub fn verify_release_signature(
         return Err("Release entry is missing a cryptographic signature.".into());
     }
     match kind {
+        SignatureKind::TauriMinisign => verify_minisign_signature_with_trusted_comment(
+            PINNED_TAURI_UPDATER_PUBKEY,
+            signature_b64,
+            data,
+        )
+        .map(drop),
+        SignatureKind::SparkleEd25519 => {
+            verify_sparkle_ed25519_with_key(PINNED_MACOS_SPARKLE_PUBKEY, signature_b64, data)
+        }
+    }
+}
+
+fn verify_release_signature_for_release(
+    kind: SignatureKind,
+    signature_b64: &str,
+    data: &[u8],
+    expected_file: &str,
+    expected_version: &str,
+    download_url: &str,
+) -> Result<(), String> {
+    if signature_b64.trim().is_empty() {
+        return Err("Release entry is missing a cryptographic signature.".into());
+    }
+    let clean_ver = expected_version.trim().trim_start_matches('v');
+    if !clean_ver.is_empty()
+        && !download_url.contains(clean_ver)
+        && !expected_file.contains(clean_ver)
+    {
+        return Err("Release download URL does not match the declared version.".into());
+    }
+    match kind {
         SignatureKind::TauriMinisign => {
-            verify_minisign_signature(PINNED_TAURI_UPDATER_PUBKEY, signature_b64, data)
+            let tc = verify_minisign_signature_with_trusted_comment(
+                PINNED_TAURI_UPDATER_PUBKEY,
+                signature_b64,
+                data,
+            )?;
+            let mut saw_file = None;
+            let mut saw_version = None;
+            for tok in tc.split('\t') {
+                if let Some(f) = tok.strip_prefix("file:") {
+                    saw_file = Some(f.trim());
+                } else if let Some(v) = tok.strip_prefix("version:") {
+                    saw_version = Some(v.trim().trim_start_matches('v'));
+                }
+            }
+            if saw_file != Some(expected_file) {
+                return Err(
+                    "Minisign trusted comment filename does not match release file.".into(),
+                );
+            }
+            if let Some(v) = saw_version
+                && !clean_ver.is_empty()
+                && v != clean_ver
+            {
+                return Err("Minisign trusted comment version does not match release.".into());
+            }
+            Ok(())
         }
         SignatureKind::SparkleEd25519 => {
             verify_sparkle_ed25519_with_key(PINNED_MACOS_SPARKLE_PUBKEY, signature_b64, data)

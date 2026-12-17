@@ -118,6 +118,9 @@ fn ensure_voice_ui_mounted(
     cx: &mut App,
 ) {
     ensure_global_window_eviction::<Entity<VoiceUiState>, VoiceUiGlobal>(window_id, window, cx);
+    if service.snapshot().is_ok_and(|s| s.locked) {
+        return;
+    }
     let ent = voice_ui_entity(window_id, cx);
     if ent.read(cx).note_title_input.is_some() {
         sync_voice_note_dictation_and_notes(&ent, service, window, cx);
@@ -172,6 +175,9 @@ fn sync_voice_note_dictation_and_notes(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if service.snapshot().is_ok_and(|s| s.locked) {
+        return;
+    }
     let snap = service.voice_snapshot();
     let (needs_reload, active_gen, transcript_inp, last_synced) = {
         let st = ent.read(cx);
@@ -365,6 +371,9 @@ struct VoiceNotesSectionArgs<'a> {
 
 impl WorkspaceWindow {
     fn reload_voice_notes_state(&mut self, select_id: Option<Uuid>, cx: &mut Context<Self>) {
+        if self.service.snapshot().is_ok_and(|s| s.locked) {
+            return;
+        }
         let rev = self.service.voice_snapshot().notes_revision;
         let list_res = self.service.voice_list_notes();
         let reopened = select_id.and_then(|id| self.service.voice_reopen_note(id).ok());
@@ -1374,7 +1383,9 @@ impl WorkspaceWindow {
                             Btn::Ghost,
                             browse_disabled,
                             cx.listener(move |this, _, window, cx| {
-                                if this.session.read(cx).locked || this.is_any_break_ui_active(cx) {
+                                if this.service.snapshot().is_ok_and(|s| s.locked)
+                                    || this.is_any_break_ui_active(cx)
+                                {
                                     return;
                                 }
                                 let inp_c = wav_inp_browse.clone();
@@ -1426,6 +1437,11 @@ impl WorkspaceWindow {
                                 || self.session.read(cx).locked
                                 || self.is_any_break_ui_active(cx),
                             cx.listener(move |this, _, window, cx| {
+                                if this.service.snapshot().is_ok_and(|s| s.locked)
+                                    || this.is_any_break_ui_active(cx)
+                                {
+                                    return;
+                                }
                                 let raw_path = wav_inp_click.read(cx).value().trim().to_owned();
                                 if raw_path.is_empty() {
                                     return this.set_local_status_notice(
@@ -1455,6 +1471,11 @@ impl WorkspaceWindow {
                             "Save Encrypted Note",
                             Btn::Primary,
                             cx.listener(move |this, _, window, cx| {
+                                if this.service.snapshot().is_ok_and(|s| s.locked)
+                                    || this.is_any_break_ui_active(cx)
+                                {
+                                    return;
+                                }
                                 let title = t_save
                                     .as_ref()
                                     .map(|i| i.read(cx).value().trim().to_owned())
@@ -1481,6 +1502,7 @@ impl WorkspaceWindow {
                                     .voice_save_note(None, title, duration, source, transcript)
                                 {
                                     Ok(saved) => {
+                                        let _ = this.service.voice_stop_dictation();
                                         if let Some(i) = &t_save {
                                             i.update(cx, |s, cx| s.set_value("", window, cx));
                                         }
@@ -1492,6 +1514,8 @@ impl WorkspaceWindow {
                                             st.pending_duration_secs = 0.0;
                                             st.note_dictation_gen = None;
                                             st.last_synced_note_draft.clear();
+                                            st.wav_import_gen = st.wav_import_gen.saturating_add(1);
+                                            st.wav_importing = false;
                                         });
                                         let saved_title = saved.title.clone();
                                         this.reload_voice_notes_state(Some(saved.id), cx);
@@ -1640,6 +1664,11 @@ impl WorkspaceWindow {
                                 "Open in Chat",
                                 Btn::Ghost,
                                 cx.listener(move |this, _, window, cx| {
+                                if this.service.snapshot().is_ok_and(|s| s.locked)
+                                    || this.is_any_break_ui_active(cx)
+                                {
+                                    return;
+                                }
                                     let draft = note_for_chat.clone();
                                     this.set_chat_draft(draft, window, cx);
                                     this.select_sphere(CloakSphere::Chat, window, cx);
@@ -1706,6 +1735,16 @@ impl WorkspaceWindow {
             st.summary_gen = st.summary_gen.saturating_add(1);
             st.wav_importing = false;
             st.summarizing_note_id = None;
+            st.notes.clear();
+            st.selected_note = None;
+            st.notes_error = None;
+            st.last_synced_note_draft.clear();
+            st.note_dictation_gen = None;
+            st.notes_loaded = false;
+            st.note_title_input = None;
+            st.note_transcript_input = None;
+            st.note_wav_path_input = None;
+            st.note_search_input = None;
             cx.notify();
         });
     }

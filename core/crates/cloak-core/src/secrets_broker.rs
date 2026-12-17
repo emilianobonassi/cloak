@@ -81,7 +81,11 @@ struct ActiveApproval { id: String, scopes: HashSet<ApprovalScope>, hosts: Optio
 impl ActiveApproval { fn seconds_left(&self, w: f64, m: f64) -> f64 { if w < self.start_wall { 0.0 } else { (self.end_wall - w).min(self.end_mono - m).max(0.0) } } }
 
 pub struct SecretsBroker {
-    pub base_dir: PathBuf, pub upstream_agent_path: String, pub user_ssh_config_path: PathBuf, pub user_ssh_known_hosts_path: PathBuf,
+    pub base_dir: PathBuf,
+    pub socket_dir: Option<PathBuf>,
+    pub upstream_agent_path: String,
+    pub user_ssh_config_path: PathBuf,
+    pub user_ssh_known_hosts_path: PathBuf,
     pub max_audit_bytes: u64, approver: ApproverFn, op_read: OpReadFn, wall_clock: ClockFn, mono_clock: ClockFn,
     on_state_change: Option<StateChangeFn>, prompt_lock: Mutex<()>, approvals: Mutex<HashMap<String, ActiveApproval>>, audit_lock: Mutex<()>,
     lifecycle_lock: Mutex<()>, active_gen: Mutex<Option<Arc<AtomicBool>>>, stop_epoch: AtomicU64, revoke_epoch: AtomicU64, running: AtomicBool,
@@ -96,7 +100,7 @@ impl SecretsBroker {
     pub fn new(home: &Path, approver: ApproverFn, on_state_change: Option<StateChangeFn>) -> Self {
         let origin = Instant::now();
         Self {
-            base_dir: Self::default_base_dir(home), upstream_agent_path: Self::default_upstream_agent_path(home),
+            base_dir: Self::default_base_dir(home), socket_dir: None, upstream_agent_path: Self::default_upstream_agent_path(home),
             user_ssh_config_path: home.join(".ssh").join("config"), user_ssh_known_hosts_path: home.join(".ssh").join("known_hosts"),
             max_audit_bytes: DEFAULT_MAX_AUDIT_BYTES, approver, op_read: Arc::new(default_op_read),
             wall_clock: Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()),
@@ -110,8 +114,9 @@ impl SecretsBroker {
     pub fn policy_path(&self) -> PathBuf { self.base_dir.join("policy.json") }
     pub fn audit_path(&self) -> PathBuf { self.base_dir.join("audit.log") }
     pub fn known_hosts_path(&self) -> PathBuf { self.base_dir.join("known_hosts") }
-    pub fn secrets_socket_path(&self) -> PathBuf { self.base_dir.join("secrets.sock") }
-    pub fn agent_socket_path(&self) -> PathBuf { self.base_dir.join("agent.sock") }
+    pub fn socket_base_dir(&self) -> &Path { self.socket_dir.as_deref().unwrap_or(&self.base_dir) }
+    pub fn secrets_socket_path(&self) -> PathBuf { self.socket_base_dir().join("secrets.sock") }
+    pub fn agent_socket_path(&self) -> PathBuf { self.socket_base_dir().join("agent.sock") }
     pub fn is_running(&self) -> bool { self.running.load(Ordering::SeqCst) }
     fn notify(&self) { if let Some(cb) = &self.on_state_change { cb(); } }
     pub fn ensure_state_files(&self, host_label: &str) -> io::Result<()> {
@@ -125,6 +130,7 @@ impl SecretsBroker {
             let _life = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.running.load(Ordering::SeqCst) { return Ok(()); }
             self.ensure_state_files(starter_host_label).map_err(|e| e.to_string())?;
+            if let Some(sdir) = &self.socket_dir { make_owner_only_dir(sdir).map_err(|e| e.to_string())?; }
             let s_l = transport::bind_socket(&self.secrets_socket_path()).map_err(|e| format!("secrets.sock: {e}"))?;
             let a_l = transport::bind_socket(&self.agent_socket_path()).map_err(|e| { let _ = fs::remove_file(self.secrets_socket_path()); format!("agent.sock: {e}") })?;
             let gen_running = Arc::new(AtomicBool::new(true));
@@ -951,7 +957,7 @@ CMDS[sys.argv[1]](sys.argv[2:])
     #[test] fn policy_secrets_ssh_proxy_hostbound_git_signing_dual_clock_and_audit() {
         let dir = tempfile::tempdir().unwrap(); let (wall, mono, calls) = (Arc::new(Mutex::new(1000.0)), Arc::new(Mutex::new(100.0)), Arc::new(AtomicUsize::new(0)));
         let (c, w, m) = (Arc::clone(&calls), Arc::clone(&wall), Arc::clone(&mono));
-        let b = SecretsBroker { base_dir: dir.path().into(), upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(), user_ssh_config_path: dir.path().join("cfg"), user_ssh_known_hosts_path: dir.path().join("kh"), max_audit_bytes: 2048, approver: Arc::new(move |_, _| { c.fetch_add(1, Ordering::SeqCst); (true, "approved".into()) }), op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))), wall_clock: Arc::new(move || *w.lock().unwrap()), mono_clock: Arc::new(move || *m.lock().unwrap()), on_state_change: None, prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), lifecycle_lock: Mutex::new(()), active_gen: Mutex::new(None), stop_epoch: AtomicU64::new(0), revoke_epoch: AtomicU64::new(0), running: AtomicBool::new(false) };
+        let b = SecretsBroker { base_dir: dir.path().into(), socket_dir: None, upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(), user_ssh_config_path: dir.path().join("cfg"), user_ssh_known_hosts_path: dir.path().join("kh"), max_audit_bytes: 2048, approver: Arc::new(move |_, _| { c.fetch_add(1, Ordering::SeqCst); (true, "approved".into()) }), op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))), wall_clock: Arc::new(move || *w.lock().unwrap()), mono_clock: Arc::new(move || *m.lock().unwrap()), on_state_change: None, prompt_lock: Mutex::new(()), approvals: Mutex::new(HashMap::new()), audit_lock: Mutex::new(()), lifecycle_lock: Mutex::new(()), active_gen: Mutex::new(None), stop_epoch: AtomicU64::new(0), revoke_epoch: AtomicU64::new(0), running: AtomicBool::new(false) };
         fs::write(b.policy_path(), br#"{"allowed_vaults":[123],"ssh_approval_max_minutes":true}"#).unwrap();
         let bad = b.load_policy(); assert!(bad.error.is_some() && bad.allowed_vaults.is_empty() && bad.ssh_approval_max_minutes == 0);
         assert_eq!(b.process_secrets_request(&json!({"action":"read","refs":["op://Agents/A/k"]}), &|| false)["ok"], false);
@@ -994,6 +1000,7 @@ CMDS[sys.argv[1]](sys.argv[2:])
         let c = Arc::clone(&calls);
         let b = SecretsBroker {
             base_dir: dir.path().into(),
+            socket_dir: None,
             upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(),
             user_ssh_config_path: dir.path().join("cfg"),
             user_ssh_known_hosts_path: dir.path().join("kh"),
@@ -1047,6 +1054,7 @@ CMDS[sys.argv[1]](sys.argv[2:])
         let pp = policy_path.clone();
         let b_race = SecretsBroker {
             base_dir: dir.path().into(),
+            socket_dir: None,
             upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(),
             user_ssh_config_path: dir.path().join("cfg"),
             user_ssh_known_hosts_path: dir.path().join("kh"),

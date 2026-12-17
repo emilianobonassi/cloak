@@ -33,7 +33,7 @@ use cloak_core::provider_registry::{
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
 use cloak_core::state::CloakConfig;
 use cloak_core::storage::{
-    SecretStore, read_bounded_regular_file_if_present, reject_symlink_path,
+    SecretStore, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
     write_owner_only_atomically,
 };
 use cloak_core::task_grant::GrantCaller;
@@ -41,12 +41,13 @@ use cloak_core::task_grant::GrantCaller;
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::vault::WalletKind;
 use cloak_core::{
-    EncryptedCredentialStore, NormalizedTokenUsage, PrivacyShield, PrivacyShieldPolicy,
-    RedactionMap, SpendLedger, StreamingUnscrubber, SurplusPaymentGuard, TorSocksResolver,
-    VenicePays, is_strict_loopback_endpoint,
+    EncryptedCredentialStore, NormalizedTokenUsage, PrivacyShield, RedactionMap, SpendLedger,
+    StreamingUnscrubber, SurplusPaymentGuard, TorSocksResolver, VenicePays,
+    is_strict_loopback_endpoint,
 };
 use cloak_door::providers::{
     map_opengradient_error, parse_incognito_door_request, shared_opengradient_service,
+    shared_opengradient_service_existing_tor,
 };
 use cloak_door::{
     BoxFuture, CloudRouteSettings, CompatTransport, DEFAULT_NEAR_MODEL, DEFAULT_PHALA_MODEL,
@@ -827,28 +828,91 @@ fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
     normalize_strict_loopback_origin(&pref.approved_server_url?)
 }
 
+const SURPLUS_GUARD_SIDECAR: &str = "surplus-payment-guard.json";
+
+fn read_surplus_payment_guard(data_dir: &Path) -> Option<SurplusPaymentGuard> {
+    let sidecar = data_dir.join(SURPLUS_GUARD_SIDECAR);
+    if let Ok(Some(bytes)) =
+        read_bounded_regular_file_if_present(&sidecar, 64 * 1024, SURPLUS_GUARD_SIDECAR)
+        && let Ok(g) = serde_json::from_slice::<SurplusPaymentGuard>(&bytes)
+    {
+        return Some(g);
+    }
+    let cfg_path = data_dir.join("config.json");
+    if let Ok(Some(bytes)) =
+        read_bounded_regular_file_if_present(&cfg_path, 2 * 1024 * 1024, "config.json")
+        && let Ok(cfg) = serde_json::from_slice::<CloakConfig>(&bytes)
+    {
+        return cfg.surplus_uncertain_payment;
+    }
+    None
+}
+
 fn persist_surplus_payment_guard(
     data_dir: &Path,
     guard: Option<SurplusPaymentGuard>,
+    expected_clear: Option<&SurplusPaymentGuard>,
 ) -> Result<(), String> {
     let cfg_path = data_dir.join("config.json");
-    let mut cfg =
-        match read_bounded_regular_file_if_present(&cfg_path, 2 * 1024 * 1024, "config.json") {
-            Ok(Some(bytes)) => serde_json::from_slice::<CloakConfig>(&bytes).map_err(|e| {
-                format!("Could not parse config.json for Surplus payment guard: {e}")
-            })?,
-            Ok(None) => CloakConfig::default(),
-            Err(e) => {
-                return Err(format!(
-                    "Could not read config.json for Surplus payment guard: {e}"
-                ));
+    let sidecar = data_dir.join(SURPLUS_GUARD_SIDECAR);
+    let lock_target = if cfg_path.exists() {
+        &cfg_path
+    } else {
+        &sidecar
+    };
+    with_file_lock::<(), std::io::Error>(lock_target, || {
+        if cfg_path.exists() {
+            let Some(bytes) =
+                read_bounded_regular_file_if_present(&cfg_path, 2 * 1024 * 1024, "config.json")
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+            else {
+                return Err(std::io::Error::other("config.json vanished under lock"));
+            };
+            let mut cfg = serde_json::from_slice::<CloakConfig>(&bytes)
+                .map_err(|e| std::io::Error::other(format!("parse config.json: {e}")))?;
+            if guard.is_none()
+                && let Some(exp) = expected_clear
+                && cfg.surplus_uncertain_payment.as_ref() != Some(exp)
+            {
+                return Ok(());
             }
-        };
-    cfg.surplus_uncertain_payment = guard;
-    let bytes = serde_json::to_vec_pretty(&cfg)
-        .map_err(|e| format!("Could not encode config.json: {e}"))?;
-    write_owner_only_atomically(&cfg_path, &bytes)
-        .map_err(|e| format!("Could not persist Surplus payment guard: {e}"))
+            cfg.surplus_uncertain_payment = guard.clone();
+            let out = serde_json::to_vec_pretty(&cfg)
+                .map_err(|e| std::io::Error::other(format!("encode config.json: {e}")))?;
+            write_owner_only_atomically(&cfg_path, &out)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if guard.is_none() {
+                let _ = fs::remove_file(&sidecar);
+            }
+            return Ok(());
+        }
+        match guard {
+            Some(g) => {
+                let out = serde_json::to_vec_pretty(&g)
+                    .map_err(|e| std::io::Error::other(format!("encode guard: {e}")))?;
+                write_owner_only_atomically(&sidecar, &out)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            None => {
+                if let Some(exp) = expected_clear
+                    && let Ok(Some(bytes)) = read_bounded_regular_file_if_present(
+                        &sidecar,
+                        64 * 1024,
+                        SURPLUS_GUARD_SIDECAR,
+                    )
+                    && serde_json::from_slice::<SurplusPaymentGuard>(&bytes)
+                        .ok()
+                        .as_ref()
+                        != Some(exp)
+                {
+                    return Ok(());
+                }
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("Could not persist Surplus payment guard: {e}"))
 }
 
 fn with_readonly_credential_stores<T>(
@@ -1657,17 +1721,15 @@ pub(crate) fn prepare_ask_dispatch(
     }
     let raw_body =
         serde_json::to_vec(&payload_val).map_err(|e| format!("Could not encode request: {e}"))?;
-    let shield_policy = PrivacyShieldPolicy {
-        block_secrets: cfg.firewall_snapshot.block_secrets,
-        mask_entities: cfg.firewall_snapshot.mask_entities,
-        neural_pii: false,
-        private_terms: PrivacyShieldPolicy::parse_private_terms(&cfg.private_words),
-        ..PrivacyShieldPolicy::default()
-    };
+    let shield_policy = cfg.privacy_shield_policy();
     let mut redaction_map = RedactionMap::new();
-    let protected =
-        PrivacyShield::protect_request_json(&raw_body, &mut redaction_map, &shield_policy)
-            .map_err(|e| format!("{e} Your draft was preserved."))?;
+    let protected = PrivacyShield::protect_request_json_with_neural(
+        &raw_body,
+        &mut redaction_map,
+        &shield_policy,
+        None,
+    )
+    .map_err(|e| format!("{e} Your draft was preserved."))?;
     let cloud = Box::new(ProtectedCloudPayload {
         masked_body: protected.data,
         redaction_map,
@@ -1951,7 +2013,9 @@ pub(crate) fn prepare_ask_dispatch(
             )
             .into());
         }
-        if cfg.surplus_uncertain_payment.is_some() {
+        if cfg.surplus_uncertain_payment.is_some()
+            || read_surplus_payment_guard(input.workspace_root).is_some()
+        {
             return Err(concat!(
                 "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base ",
                 "USDC balance in Cloud & Credits and clear the alert before sending again. ",
@@ -2909,6 +2973,16 @@ async fn execute_ask_async(
         } => {
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "Surplus send");
+            let surplus_gate = service.door_surplus_gate();
+            let _surplus_lock = surplus_gate.lock().await;
+            if read_surplus_payment_guard(data_dir).is_some() {
+                return Err(AskFailure::NotSent(concat!(
+                    "An earlier Surplus x402 payment has an uncertain status. Check your Surplus ",
+                    "Base USDC balance in Cloud & Credits and clear the alert before sending ",
+                    "again. Your draft was preserved."
+                )
+                .into()));
+            }
             let sender =
                 spawn_sender_cancellable(sender_bin, data_dir.to_path_buf(), cancel).await?;
             set_thread_activity(
@@ -2918,7 +2992,7 @@ async fn execute_ask_async(
             );
             let surplus_client = SurplusClient::new(sender, fresh_64_hex_identity(), false);
             let wallet_ref = wallet.as_ref().map(|(a, k)| (a.as_str(), k));
-            let signed_guard = Arc::new(AtomicBool::new(false));
+            let signed_guard: Arc<Mutex<Option<SurplusPaymentGuard>>> = Arc::new(Mutex::new(None));
             let signed_settle = Arc::clone(&signed_guard);
             let dir_sign = data_dir.to_path_buf();
             let dir_settle = data_dir.to_path_buf();
@@ -2940,21 +3014,26 @@ async fn execute_ask_async(
                     Some(&cloud.settings.spend_policy),
                     Some(cloud.redaction_map),
                     |guard| {
-                        signed_guard.store(true, Ordering::SeqCst);
-                        persist_surplus_payment_guard(&dir_sign, Some(guard))
+                        persist_surplus_payment_guard(&dir_sign, Some(guard.clone()), None)?;
+                        if let Ok(mut slot) = signed_guard.lock() {
+                            *slot = Some(guard);
+                        }
+                        Ok(())
                     },
                     move |ok| {
-                        if ok && signed_settle.load(Ordering::SeqCst) {
-                            let _ = persist_surplus_payment_guard(&dir_settle, None);
+                        if ok
+                            && let Some(exp) = signed_settle.lock().ok().and_then(|s| s.clone())
+                        {
+                            let _ = persist_surplus_payment_guard(&dir_settle, None, Some(&exp));
                         }
                     },
                 ) => r,
             }
             .map_err(|e| {
-                if signed_guard.load(Ordering::SeqCst)
-                    && matches!(e.status.as_u16(), 400..=404 | 422 | 429)
+                if matches!(e.status.as_u16(), 400..=404 | 422 | 429)
+                    && let Some(exp) = signed_guard.lock().ok().and_then(|s| s.clone())
                 {
-                    let _ = persist_surplus_payment_guard(data_dir, None);
+                    let _ = persist_surplus_payment_guard(data_dir, None, Some(&exp));
                 }
                 AskFailure::NotSent(format!("{} Your draft was preserved.", e.message))
             })?;
@@ -2980,7 +3059,16 @@ async fn execute_ask_async(
             log_mask_if_any(target, cloud.masked_count, "Orbio Incognito send");
             let via_tor = tor_proxy.is_some();
             let orbio = OrbioService::shared(data_dir.to_path_buf());
-            orbio.set_tor_socks_proxy(tor_proxy);
+            if let Some(proxy) = tor_proxy {
+                orbio.set_tor_socks_proxy(Some(proxy));
+            }
+            let Some(spend_sink) = service.door_spend_sink() else {
+                return Err(AskFailure::NotSent(
+                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
+                     Your draft was preserved."
+                        .into(),
+                ));
+            };
             let op_id = Uuid::new_v4();
             let req = OrbioPrivateTextRequest {
                 provider,
@@ -2993,18 +3081,17 @@ async fn execute_ask_async(
                 grant_id: None,
                 caller: GrantCaller::NativeChat,
             };
-            let mut ledger = SpendLedger::in_memory();
             set_thread_activity(
                 target,
                 format!("Verifying Orbio Incognito ({})...", provider.display_name()),
                 2,
             );
             let target_stage = target.clone();
-            let fut = orbio.run_private_text(
+            let fut = orbio.run_private_text_with_sink(
                 profile,
                 &req,
                 &cloud.settings.spend_policy,
-                &mut ledger,
+                &spend_sink,
                 move |stage| {
                     set_thread_activity(
                         &target_stage,
@@ -3062,14 +3149,18 @@ async fn execute_ask_async(
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "OpenGradient Private send");
             let via_tor = tor_proxy.is_some();
-            let svc = shared_opengradient_service(data_dir.to_path_buf(), tor_proxy);
-            let mut injected_ro_key = false;
-            if let Some((key, from_ro)) = fallback_api_key
-                && svc.suite_status(profile, None).auth_kind == OpenGradientAuthKind::None
-            {
-                let _ = svc.set_api_key(Some(key));
-                injected_ro_key = from_ro;
-            }
+            let svc = match tor_proxy {
+                Some(proxy) => shared_opengradient_service(data_dir.to_path_buf(), Some(proxy)),
+                None => shared_opengradient_service_existing_tor(data_dir.to_path_buf()),
+            };
+            let Some(spend_sink) = service.door_spend_sink() else {
+                return Err(AskFailure::NotSent(
+                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
+                     Your draft was preserved."
+                        .into(),
+                ));
+            };
+            let key_override = fallback_api_key.as_ref().map(|(k, _)| k.as_str());
             let body_val: Value = serde_json::from_slice(&cloud.masked_body)
                 .map_err(|e| AskFailure::NotSent(format!("Invalid request JSON: {e}")))?;
             set_thread_activity(
@@ -3080,22 +3171,17 @@ async fn execute_ask_async(
             let run_res = tokio::select! {
                 biased;
                 () = cancel.wait_cancelled() => {
-                    if injected_ro_key {
-                        let _ = svc.set_api_key(None);
-                    }
                     return Err(AskFailure::NotSent("Stopped.".into()));
                 }
-                r = svc.run_private_ohttp(
+                r = svc.run_private_ohttp_with_api_key(
                     profile,
                     &body_val,
                     via_tor,
                     &cloud.settings.spend_policy,
-                    None,
+                    Some(&spend_sink),
+                    key_override,
                 ) => r,
             };
-            if injected_ro_key {
-                let _ = svc.set_api_key(None);
-            }
             let res = run_res.map_err(|e: OpenGradientError| {
                 let f = map_opengradient_error(e);
                 AskFailure::NotSent(format!("{} Your draft was preserved.", f.message))
@@ -3143,7 +3229,17 @@ async fn execute_ask_async(
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "OpenGradient Verified send");
             let via_tor = tor_proxy.is_some();
-            let svc = shared_opengradient_service(data_dir.to_path_buf(), tor_proxy);
+            let svc = match tor_proxy {
+                Some(proxy) => shared_opengradient_service(data_dir.to_path_buf(), Some(proxy)),
+                None => shared_opengradient_service_existing_tor(data_dir.to_path_buf()),
+            };
+            let Some(spend_sink) = service.door_spend_sink() else {
+                return Err(AskFailure::NotSent(
+                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
+                     Your draft was preserved."
+                        .into(),
+                ));
+            };
             let body_val: Value = serde_json::from_slice(&cloud.masked_body)
                 .map_err(|e| AskFailure::NotSent(format!("Invalid request JSON: {e}")))?;
             set_thread_activity(
@@ -3162,7 +3258,7 @@ async fn execute_ask_async(
                     None,
                     via_tor,
                     &cloud.settings.spend_policy,
-                    None,
+                    Some(&spend_sink),
                 ) => r,
             }
             .map_err(|e: OpenGradientError| {

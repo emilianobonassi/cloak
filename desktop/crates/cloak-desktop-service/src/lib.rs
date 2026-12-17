@@ -18,6 +18,7 @@ pub mod preferences;
 pub mod runtime_bridge;
 pub mod service;
 
+pub use cloak_door::CloudRouteSettings;
 pub use domains::agent_home::{
     AgentHomeOp, AgentHomePosture, PacksFileSnapshot, PolicyEpochFileView, VerifiedAgentHomeOp,
     list_readonly_siwa_identities_in, reject_store_and_lock_symlink,
