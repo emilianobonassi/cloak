@@ -693,6 +693,144 @@ fn local_apps_and_regents_route_contracts(cx: &mut TestAppContext) {
     assert_eq!(seen_regents, tauri_regents);
 }
 
+fn open_websites(vcx: &mut VisualTestContext, view: &Entity<WorkspaceWindow>) {
+    vcx.update(|window, cx| {
+        let url = "cloak://local/websites";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)));
+        window.render_frame(cx);
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn saved_website_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let tid = "parity_ui_contracts::saved_website_contracts";
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    open_websites(&mut vcx, &view);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("website-capture-btn").disabled(), Some(true));
+        assert!(window.try_find("website-open-guide").is_none());
+    });
+
+    // Seed an existing snapshot. Saving a new one requires a completed cloak-web preview.
+    let root = dir.path().join("websites");
+    let library = root.join("library.json");
+    let pages = root.join("pages/guide");
+    fs::create_dir_all(&pages).unwrap();
+    let records = json!([{
+        "id": "guide",
+        "url": "https://docs.invalid/",
+        "title": "Guide",
+        "page_count": 2,
+        "saved_at": "2026-01-01T00:00:00Z"
+    }]);
+    let contents = json!([
+        {"url": "https://docs.invalid/", "title": "Guide", "text": "First page only."},
+        {"url": "https://docs.invalid/map", "title": "Map", "text": "Take the north trail."}
+    ]);
+    fs::write(&library, records.to_string()).unwrap();
+    fs::write(pages.join("pages.json"), contents.to_string()).unwrap();
+
+    vcx.update(|window, cx| window.click("websites-reload-btn", cx));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("website-open-guide").visible());
+        assert!(window.find("website-remove-guide").visible());
+        assert!(window.try_find("website-ask-ai-btn").is_none());
+        window.click("website-open-guide", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("website-reader-next-page-btn", cx);
+        // The reader passes the selected page into a local draft without sending it.
+        window.click("website-ask-ai-btn", cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Chat);
+        let draft = view.read(cx).chat_input_value(cx);
+        assert!(draft.contains("Map (https://docs.invalid/map)"));
+        assert!(draft.contains("Take the north trail."));
+        assert!(!draft.contains("First page only."));
+    });
+
+    open_websites(&mut vcx, &view);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("website-reader-dismiss-btn", cx);
+        window.click("website-remove-guide", cx);
+    });
+    vcx.run_until_parked();
+    assert!(!pages.try_exists().unwrap());
+    let remaining: Value = serde_json::from_slice(&fs::read(library).unwrap()).unwrap();
+    assert_eq!(remaining, json!([]));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("website-open-guide").is_none());
+        assert!(window.try_find("website-remove-guide").is_none());
+    });
+    let commands = matrix_ids_for_category("tauri.command");
+    for id in [
+        "tauri.command.websites::list_websites",
+        "tauri.command.websites::read_website",
+        "tauri.command.websites::remove_website",
+    ] {
+        assert!(commands.contains(id), "unknown {id}");
+        emit_pass(id, tid);
+    }
+}
+
+#[gpui_kit::test]
+fn website_import_contracts(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let tid = "parity_ui_contracts::website_import_contracts";
+    svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+        SecurityProfile::PrivateCloud,
+    ))
+    .unwrap();
+    svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+        .unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc);
+    open_websites(&mut vcx, &view);
+    let url = "https://docs.invalid/guide";
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("website-capture-btn", cx);
+        assert_eq!(window.find("website-retry-btn").disabled(), Some(true));
+        window.click("website-failed-dismiss-btn", cx);
+        window.click("website-capture-url-input", cx);
+        window.input(url, cx);
+
+        // Cancel in the same GPUI update, before the executor can discover a helper or resolve DNS.
+        window.click("website-capture-btn", cx);
+        assert!(window.try_find("website-capture-btn").is_none());
+        assert!(window.find("website-cancel-btn").visible());
+        window.click("website-cancel-btn", cx);
+        assert!(window.try_find("website-cancel-btn").is_none());
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("website-capture-btn").visible());
+        assert_eq!(window.find("website-capture-url-input").value(), Some(url));
+        assert!(window.try_find("website-retry-btn").is_none());
+        assert!(window.try_find("website-save-preview-btn").is_none());
+    });
+    let library = dir.path().join("websites/library.json");
+    assert!(!library.try_exists().unwrap());
+    let commands = matrix_ids_for_category("tauri.command");
+    for id in [
+        "tauri.command.websites::start_website_import",
+        "tauri.command.websites::control_website_import",
+    ] {
+        assert!(commands.contains(id), "unknown {id}");
+        emit_pass(id, tid);
+    }
+}
+
 #[gpui_kit::test]
 fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
     let dir = TempDir::new().unwrap();
