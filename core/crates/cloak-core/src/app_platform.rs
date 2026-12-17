@@ -1748,15 +1748,36 @@ pub fn collect_pending_proposals(
             let actions: Vec<&str> = row.get("allowedActions").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let max_calls = row.get("maxCalls").and_then(Value::as_u64).unwrap_or(1);
+            let audience = row.get("serviceAudience").and_then(Value::as_str).unwrap_or("regents");
+            let origins: Vec<&str> = row
+                .get("allowedOrigins")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let target = if origins.is_empty() {
+                format!("audience {audience}")
+            } else {
+                format!("{audience} @ {}", origins.join(", "))
+            };
             let (status, stale_reason) = status_from_stale(epoch_drifted.then(|| {
                 "Security posture changed since this grant was proposed — re-propose it to review.".into()
             }));
             items.push(proposal_item(
-                pid.clone(), ("siwa", "SIWA Agents", "connectedApps", "agentHome"), Some(pid),
+                pid.clone(),
+                ("siwa", "SIWA Agents", "connectedApps", "agentHome"),
+                Some(pid),
                 format!("Grant access for {agent_name}"),
-                format!("Allow {} (up to {} calls) after OS owner verification.", actions.join(", "), max_calls),
-                "Cloak CLI (siwa grant)", status, row.get("createdAt").and_then(Value::as_str).unwrap_or(""),
-                None, stale_reason,
+                format!(
+                    "Allow {} on {} (up to {} calls) after OS owner verification.",
+                    actions.join(", "),
+                    target,
+                    max_calls,
+                ),
+                "SIWA grant request (CLI / local MCP)",
+                status,
+                row.get("createdAt").and_then(Value::as_str).unwrap_or(""),
+                None,
+                stale_reason,
             ));
         }
     }

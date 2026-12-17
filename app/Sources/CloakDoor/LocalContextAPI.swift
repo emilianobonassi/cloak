@@ -453,7 +453,8 @@ enum LocalContextAPI {
                 || sci.hasPrefix("cloak_yukon_")
                 || sci.hasPrefix("cloak_darkbloom_")
                 || sci.hasPrefix("cloak_swarm_")
-                || sci.hasPrefix("cloak_visa_"):
+                || sci.hasPrefix("cloak_visa_")
+                || sci.hasPrefix("cloak_siwa_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -772,7 +773,8 @@ enum LocalContextAPI {
             || name == "cloak_poidh_propose_tx"
             || name.hasPrefix("cloak_darkbloom_")
             || name.hasPrefix("cloak_swarm_")
-            || name.hasPrefix("cloak_visa_")) {
+            || name.hasPrefix("cloak_visa_")
+            || name.hasPrefix("cloak_siwa_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
@@ -787,7 +789,8 @@ enum LocalContextAPI {
              "cloak_imd_propose_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission",
              "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
              "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache",
-             "cloak_visa_draft_save", "cloak_visa_propose_submission": [.writeDrafts]
+             "cloak_visa_draft_save", "cloak_visa_propose_submission",
+             "cloak_siwa_propose_grant": [.writeDrafts]
         case "cloak_zama_propose_payment": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]

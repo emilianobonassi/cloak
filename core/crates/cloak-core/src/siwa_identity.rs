@@ -57,6 +57,7 @@ pub const DEFAULT_SIWA_BROKER_URL: &str = "https://siwa.regents.sh";
 pub const DEFAULT_REGENTS_SERVICE_URL: &str = "https://regents.sh";
 pub const DEFAULT_SIWA_CHAIN_ID: u64 = 8453;
 pub const DEFAULT_SIWA_AUDIENCE: &str = "regents";
+const SIWA_WALL_AUDIENCE: &str = "siwa-wall";
 pub const DEFAULT_REQUEST_LIFETIME_SECS: i64 = 120;
 
 const SIWA_KEY_ENTROPY: &[u8] = b"sh.regents.cloak.siwa-identity-key.v1";
@@ -218,7 +219,7 @@ impl SiwaServiceAction {
 
     pub const fn service_audience(self) -> &'static str {
         match self {
-            Self::SiwaWallCheckIn => "siwa-wall",
+            Self::SiwaWallCheckIn => SIWA_WALL_AUDIENCE,
             _ => DEFAULT_SIWA_AUDIENCE,
         }
     }
@@ -227,18 +228,21 @@ impl SiwaServiceAction {
     /// where the owner approves the explicit target `service_audience` in the grant proposal.
     pub const fn required_audience(self) -> Option<&'static str> {
         match self {
-            Self::SiwaWallCheckIn => Some("siwa-wall"),
+            Self::SiwaWallCheckIn => Some(SIWA_WALL_AUDIENCE),
             Self::McpToolCall => None,
             _ => Some(DEFAULT_SIWA_AUDIENCE),
         }
     }
 
     /// Default audience when a caller omits `--audience` for a proposed action slice.
-    pub fn default_audience(actions: &[Self]) -> &'static str {
-        if actions == [Self::SiwaWallCheckIn] {
-            "siwa-wall"
+    /// Returns `None` for `McpToolCall`, which requires an explicit non-reserved audience.
+    pub fn default_audience(actions: &[Self]) -> Option<&'static str> {
+        if actions.contains(&Self::McpToolCall) {
+            None
+        } else if actions == [Self::SiwaWallCheckIn] {
+            Some(SIWA_WALL_AUDIENCE)
         } else {
-            DEFAULT_SIWA_AUDIENCE
+            Some(DEFAULT_SIWA_AUDIENCE)
         }
     }
 
@@ -376,14 +380,23 @@ impl SiwaActionGrant {
                 "Grant is bound to a different authenticated local caller.",
             ),
             (
-                action
-                    .required_audience()
-                    .is_some_and(|req| !self.service_audience.eq_ignore_ascii_case(req)),
+                action.required_audience().map_or_else(
+                    || {
+                        !is_valid_audience_syntax(&self.service_audience)
+                            || is_reserved_first_party_audience(&self.service_audience)
+                    },
+                    |req| !self.service_audience.eq_ignore_ascii_case(req),
+                ),
                 "audience_mismatch",
                 "Action's target service audience is outside this grant.",
             ),
             (
-                !self.allowed_origins.iter().any(|a| normalize_origin(a) == norm_origin),
+                norm_origin.as_deref().is_none_or(|target| {
+                    !self
+                        .allowed_origins
+                        .iter()
+                        .any(|a| normalize_origin(a).as_deref() == Some(target))
+                }),
                 "origin_not_allowed",
                 "Target service origin is not in this grant's allowlist.",
             ),
@@ -762,6 +775,50 @@ impl SiwaIdentityManager {
     /// Issues a bounded [`SiwaActionGrant`] allowing `caller` to execute ONLY
     /// `allowed_actions` on `allowed_origins` for `agent_id`.
     #[allow(clippy::too_many_arguments)]
+    fn resolve_grant_origins(
+        &self,
+        allowed_origins: Vec<String>,
+        actions: &[SiwaServiceAction],
+    ) -> Result<Vec<String>, SiwaError> {
+        let mut origins = Vec::new();
+        for raw in allowed_origins {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let canon = validate_endpoint(&raw, self.endpoints.allow_loopback_http)?;
+            if !origins.contains(&canon) {
+                origins.push(canon);
+            }
+        }
+        if actions.contains(&SiwaServiceAction::McpToolCall) && origins.len() != 1 {
+            return Err(SiwaError::ActionRefused {
+                code: "invalid_origins".into(),
+                reason: "mcp_tool_call grants must specify exactly one explicit target origin.".into(),
+            });
+        }
+        if actions.contains(&SiwaServiceAction::SiwaWallCheckIn) {
+            let broker = validate_endpoint(&self.endpoints.broker_url, self.endpoints.allow_loopback_http)?;
+            if origins.is_empty() {
+                return Ok(vec![broker]);
+            }
+            if origins.iter().any(|o| o != &broker) {
+                return Err(SiwaError::ActionRefused {
+                    code: "invalid_origins".into(),
+                    reason: format!("siwa_wall_check_in grants may only target {broker}."),
+                });
+            }
+            return Ok(origins);
+        }
+        if origins.is_empty() {
+            Ok(vec![validate_endpoint(
+                &self.endpoints.regents_url,
+                self.endpoints.allow_loopback_http,
+            )?])
+        } else {
+            Ok(origins)
+        }
+    }
+
     pub fn create_action_grant(
         &self,
         agent_id: Uuid,
@@ -773,33 +830,23 @@ impl SiwaIdentityManager {
         ttl_minutes: Option<u64>,
         task_label: Option<String>,
     ) -> Result<SiwaActionGrant, SiwaError> {
-        if allowed_actions.is_empty() {
-            return Err(SiwaError::ActionRefused {
-                code: "empty_action_set".into(),
-                reason: "A SIWA action grant must allow at least one typed action.".into(),
-            });
-        }
+        let deduped = dedupe_actions(allowed_actions);
         let service_audience = service_audience.into();
+        let bounded_calls = max_calls.clamp(1, 10_000);
+        validate_siwa_grant_proposal_fields(&service_audience, &deduped, bounded_calls, ttl_minutes)?;
+        let origins = self.resolve_grant_origins(allowed_origins, &deduped)?;
         self.mutate_state(|state| {
             state.agent(agent_id)?.require_not_revoked("Cannot grant actions to a revoked agent identity.")?;
 
             let now = Utc::now();
-            let origins = if allowed_origins.is_empty() {
-                vec![normalize_origin(&self.endpoints.regents_url)]
-            } else {
-                allowed_origins
-                    .into_iter()
-                    .map(|o| normalize_origin(&o))
-                    .collect()
-            };
             let grant = SiwaActionGrant {
                 grant_id: Uuid::new_v4(),
                 agent_id,
                 authenticated_caller: caller,
                 service_audience,
                 allowed_origins: origins,
-                allowed_actions,
-                max_calls: max_calls.max(1),
+                allowed_actions: deduped,
+                max_calls: bounded_calls,
                 used_calls: 0,
                 task_label,
                 created_at: now,
@@ -825,13 +872,8 @@ impl SiwaIdentityManager {
         ttl_minutes: Option<u64>,
         task_label: Option<String>,
     ) -> Result<SiwaGrantProposal, SiwaError> {
-        let mut deduped = Vec::with_capacity(allowed_actions.len());
-        for act in allowed_actions {
-            if !deduped.contains(&act) {
-                deduped.push(act);
-            }
-        }
-        let service_audience = service_audience.into().trim().to_string();
+        let deduped = dedupe_actions(allowed_actions);
+        let service_audience = service_audience.into();
         let bounded_calls = max_calls.clamp(1, 10_000);
         validate_siwa_grant_proposal_fields(&service_audience, &deduped, bounded_calls, ttl_minutes)?;
         let now = Utc::now();
@@ -852,30 +894,7 @@ impl SiwaIdentityManager {
             let agent = state.agent(agent_id)?;
             agent.require_not_revoked("Cannot propose a grant for a revoked agent identity.")?;
             let agent_name = agent.name.clone();
-            let origins: Vec<String> = allowed_origins
-                .into_iter()
-                .map(|o| normalize_origin(&o))
-                .filter(|o| !o.is_empty())
-                .collect();
-            if deduped.contains(&SiwaServiceAction::McpToolCall) && origins.len() != 1 {
-                return Err(SiwaError::ActionRefused {
-                    code: "invalid_origins".into(),
-                    reason: "mcp_tool_call grants must specify exactly one explicit target origin.".into(),
-                });
-            }
-            let default_origin = if deduped == [SiwaServiceAction::SiwaWallCheckIn] {
-                &self.endpoints.broker_url
-            } else {
-                &self.endpoints.regents_url
-            };
-            let origins = if origins.is_empty() {
-                vec![normalize_origin(default_origin)]
-            } else {
-                origins
-            };
-            for origin in &origins {
-                validate_endpoint(origin, self.endpoints.allow_loopback_http)?;
-            }
+            let origins = self.resolve_grant_origins(allowed_origins, &deduped)?;
             let proposal_id = Uuid::new_v4();
             let proposal_hash = compute_siwa_proposal_hash(
                 proposal_id,
@@ -957,6 +976,8 @@ impl SiwaIdentityManager {
                     reason: "SIWA grant proposal must specify at least one valid origin.".into(),
                 });
             }
+            let validated_origins =
+                self.resolve_grant_origins(snapshot.allowed_origins.clone(), &snapshot.allowed_actions)?;
             let recomputed = compute_siwa_proposal_hash(
                 snapshot.proposal_id,
                 snapshot.agent_id,
@@ -991,7 +1012,7 @@ impl SiwaIdentityManager {
                 agent_id: snapshot.agent_id,
                 authenticated_caller: snapshot.authenticated_caller,
                 service_audience: snapshot.service_audience,
-                allowed_origins: snapshot.allowed_origins,
+                allowed_origins: validated_origins,
                 allowed_actions: snapshot.allowed_actions,
                 max_calls: snapshot.max_calls.max(1),
                 used_calls: 0,
@@ -1098,7 +1119,7 @@ impl SiwaIdentityManager {
             Some("not_paired") if data.get("pairing") == Some(&Value::Null) => "Not paired",
             _ => return Err(unconfirmed()),
         };
-        let origin = normalize_origin(&self.endpoints.regents_url);
+        let origin = validate_endpoint(&self.endpoints.regents_url, self.endpoints.allow_loopback_http)?;
         let pairing = if data["pairing"].is_null() {
             if expected.is_some() || status != "Not paired" { return Err(unconfirmed()); }
             None
@@ -1194,22 +1215,25 @@ impl SiwaIdentityManager {
             let agent = state.agent(agent_id)?.clone();
             let grant = state.grant_mut(grant_id)?;
 
-            let (origin, audience) = match action {
+            let (raw_origin, audience) = match action {
                 SiwaServiceAction::SiwaWallCheckIn => {
-                    (self.endpoints.broker_url.clone(), "siwa-wall".to_string())
+                    (self.endpoints.broker_url.clone(), SIWA_WALL_AUDIENCE.to_string())
                 }
-                SiwaServiceAction::McpToolCall => match grant.allowed_origins.as_slice() {
-                    [only] => (only.clone(), grant.service_audience.clone()),
-                    _ => {
-                        return Err(SiwaError::ActionRefused {
-                            code: "origin_not_permitted".into(),
-                            reason: "MCP tool-call grant must specify exactly one allowed origin.".into(),
-                        });
+                SiwaServiceAction::McpToolCall => {
+                    validate_siwa_grant_proposal_fields(&grant.service_audience, &[action], 1, None)?;
+                    match grant.allowed_origins.as_slice() {
+                        [only] => (only.clone(), grant.service_audience.clone()),
+                        _ => {
+                            return Err(SiwaError::ActionRefused {
+                                code: "origin_not_permitted".into(),
+                                reason: "MCP tool-call grant must specify exactly one allowed origin.".into(),
+                            });
+                        }
                     }
-                },
+                }
                 _ => (self.endpoints.regents_url.clone(), DEFAULT_SIWA_AUDIENCE.to_string()),
             };
-            validate_endpoint(&origin, self.endpoints.allow_loopback_http)?;
+            let origin = validate_endpoint(&raw_origin, self.endpoints.allow_loopback_http)?;
             let authority = extract_authority(&origin)?;
 
             // 1. Privacy profile gate (8C)
@@ -1256,7 +1280,7 @@ impl SiwaIdentityManager {
         };
 
         // 4. Record secret-free success audit entry
-        let url = format!("{}{}", target_origin.trim_end_matches('/'), action.http_path());
+        let url = format!("{target_origin}{}", action.http_path());
         self.record_audit(Utc::now(), &agent, Some(grant_id), caller, action, authority, "allowed", None, Some(status), format!("{} -> HTTP {status}", action.summary()));
 
         Ok(SiwaActionExecutionResult {
@@ -1307,9 +1331,8 @@ impl SiwaIdentityManager {
             return Ok(cached.clone());
         }
 
-        validate_endpoint(&self.endpoints.broker_url, self.endpoints.allow_loopback_http)?;
+        let base = validate_endpoint(&self.endpoints.broker_url, self.endpoints.allow_loopback_http)?;
         let client = self.build_http_client()?;
-        let base = self.endpoints.broker_url.trim_end_matches('/');
 
         // 1. Request sign-in nonce from SIWA broker
         let nonce_url = format!("{base}/api/shared/siwa/wallet/nonce");
@@ -1381,10 +1404,10 @@ impl SiwaIdentityManager {
         audience: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Value, Option<String>), SiwaError> {
-        validate_endpoint(target_origin, self.endpoints.allow_loopback_http)?;
+        let target_origin = validate_endpoint(target_origin, self.endpoints.allow_loopback_http)?;
         let receipt = self.ensure_receipt(agent, audience).await?;
         let signing_key = self.load_signing_key(agent.agent_id)?;
-        let authority = extract_authority(target_origin)?;
+        let authority = extract_authority(&target_origin)?;
         let created = Utc::now().timestamp();
         let signed_headers = build_rfc9421_signed_headers(
             &signing_key,
@@ -1401,7 +1424,7 @@ impl SiwaIdentityManager {
             None,
         )?;
 
-        let url = format!("{}{}", target_origin.trim_end_matches('/'), action.http_path());
+        let url = format!("{target_origin}{}", action.http_path());
         let client = self.build_http_client()?;
         let method = reqwest::Method::from_bytes(action.http_method().as_bytes())
             .map_err(|e| SiwaError::Protocol(url.clone(), e.to_string()))?;
@@ -1471,7 +1494,7 @@ pub fn siwa_mcp_tool_definitions() -> Vec<Value> {
                 },
                 "audience": {
                     "type": "string",
-                    "description": "Target SIWA audience (default: regents or siwa-wall)."
+                    "description": "Target SIWA audience (required for mcp_tool_call; default: regents or siwa-wall)."
                 },
                 "origins": {
                     "type": "array",
@@ -1552,8 +1575,13 @@ pub fn dispatch_siwa_mcp_tool(
                 Some(Value::Null) | None => Vec::new(),
                 Some(_) => return Err((400u16, "invalid_params", "origins must be an array of strings".into())),
             };
-            let default_aud = SiwaServiceAction::default_audience(&actions);
-            let audience = args.get("audience").and_then(Value::as_str).unwrap_or(default_aud);
+            let audience = match args.get("audience") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Null) | None => SiwaServiceAction::default_audience(&actions).ok_or_else(|| {
+                    (400u16, "invalid_params", "audience is required for mcp_tool_call grants".into())
+                })?,
+                Some(_) => return Err((400u16, "invalid_params", "audience must be a string".into())),
+            };
             let max_calls = args.get("maxCalls").and_then(Value::as_u64).unwrap_or(5).clamp(1, 10_000) as u32;
             let ttl_minutes = Some(args.get("ttlMinutes").and_then(Value::as_u64).unwrap_or(60));
             let task = args.get("taskLabel").and_then(Value::as_str).map(ToOwned::to_owned);
@@ -1605,14 +1633,82 @@ fn req_json_str<'a>(body: &'a Value, ptr: &str, url: &str) -> Result<&'a str, Si
     })
 }
 
-fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<Url, SiwaError> {
-    let url = Url::parse(raw.trim())
-        .map_err(|e| SiwaError::InvalidEndpoint(raw.to_string(), e.to_string()))?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if allow_loopback_http && url.host_str().is_some_and(crate::taskmarket_tempo::is_loopback_host) => {
-            Ok(url)
+fn dedupe_actions(allowed_actions: Vec<SiwaServiceAction>) -> Vec<SiwaServiceAction> {
+    let mut deduped = Vec::with_capacity(allowed_actions.len());
+    for act in allowed_actions {
+        if !deduped.contains(&act) {
+            deduped.push(act);
         }
+    }
+    deduped
+}
+
+fn is_valid_audience_syntax(audience: &str) -> bool {
+    !audience.is_empty()
+        && audience.len() <= 128
+        && !audience.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
+}
+
+fn is_reserved_first_party_audience(audience: &str) -> bool {
+    audience.eq_ignore_ascii_case(DEFAULT_SIWA_AUDIENCE)
+        || audience.eq_ignore_ascii_case(SIWA_WALL_AUDIENCE)
+}
+
+fn parse_bare_origin(raw: &str) -> Result<(Url, String), SiwaError> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed)
+        .map_err(|e| SiwaError::InvalidEndpoint(raw.to_string(), e.to_string()))?;
+    let has_at_in_auth = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .is_some_and(|auth| auth.contains('@'));
+    if has_at_in_auth
+        || url.cannot_be_a_base()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(SiwaError::InvalidEndpoint(
+            raw.to_string(),
+            "must be a bare origin without userinfo, path, query, or fragment".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| SiwaError::InvalidEndpoint(raw.to_string(), "missing host".into()))?
+        .to_ascii_lowercase();
+    let canon = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    Ok((url, canon))
+}
+
+fn validate_endpoint(raw: &str, allow_loopback_http: bool) -> Result<String, SiwaError> {
+    let (url, canon) = parse_bare_origin(raw)?;
+    let host = url.host_str().unwrap_or_default();
+    let trimmed_host = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_loopback = crate::taskmarket_tempo::is_loopback_host(host)
+        || trimmed_host == "localhost"
+        || trimmed_host.ends_with(".localhost");
+    let is_non_public = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(crate::taskmarket_tempo::is_non_public_ip);
+    match url.scheme() {
+        "https" if !allow_loopback_http && (is_loopback || is_non_public) => Err(SiwaError::InvalidEndpoint(
+            raw.to_string(),
+            "loopback and non-public IP origins are not allowed".into(),
+        )),
+        "https" if is_non_public && !is_loopback => Err(SiwaError::InvalidEndpoint(
+            raw.to_string(),
+            "non-public IP origins are not allowed".into(),
+        )),
+        "https" => Ok(canon),
+        "http" if allow_loopback_http && is_loopback => Ok(canon),
         _ => Err(SiwaError::HttpsRequired),
     }
 }
@@ -1660,10 +1756,23 @@ fn validate_siwa_grant_proposal_fields(
             reason: "Grant lifetime must be between 1 minute and 30 days.".into(),
         });
     }
-    if service_audience.trim().is_empty() {
+    if !is_valid_audience_syntax(service_audience) {
         return Err(SiwaError::ActionRefused {
             code: "invalid_audience".into(),
-            reason: "Service audience must not be empty.".into(),
+            reason: "Service audience must be non-empty without whitespace or control characters.".into(),
+        });
+    }
+    let has_mcp = allowed_actions.contains(&SiwaServiceAction::McpToolCall);
+    if has_mcp && allowed_actions.iter().any(|a| *a != SiwaServiceAction::McpToolCall) {
+        return Err(SiwaError::ActionRefused {
+            code: "mixed_action_scopes".into(),
+            reason: "mcp_tool_call cannot be combined with first-party Regents or SIWA Wall actions.".into(),
+        });
+    }
+    if has_mcp && is_reserved_first_party_audience(service_audience) {
+        return Err(SiwaError::ActionRefused {
+            code: "reserved_audience".into(),
+            reason: format!("mcp_tool_call cannot use reserved first-party audience '{service_audience}'."),
         });
     }
     for act in allowed_actions {
@@ -1708,8 +1817,8 @@ fn compute_siwa_proposal_hash(
         .map_err(|e| SiwaError::Crypto(format!("proposal hash: {e}")))
 }
 
-fn normalize_origin(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+fn normalize_origin(raw: &str) -> Option<String> {
+    parse_bare_origin(raw).ok().map(|(_, canon)| canon)
 }
 
 const MAX_SIWA_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -2296,5 +2405,179 @@ mod tests {
             &remote_ctx,
         )
         .is_err());
+
+        // Unified Proposals Inbox exposes target audience & origin and does not claim CLI-only source.
+        let inbox = crate::app_platform::collect_pending_proposals(dir.path(), SecurityProfile::PrivateCloud, false, 1);
+        let siwa_item = inbox.items.iter().find(|i| i.domain_id == "siwa").unwrap();
+        assert!(siwa_item.exact_effect.contains("siwa-wall"));
+        assert!(siwa_item.exact_effect.contains(DEFAULT_SIWA_BROKER_URL));
+        assert_ne!(siwa_item.proposed_by, "Cloak CLI (siwa grant)");
+    }
+
+    #[test]
+    fn mcp_tool_call_enforces_strict_origins_and_explicit_non_reserved_audiences() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SiwaIdentityManager::with_local_key_store(dir.path(), SiwaEndpointConfig::default());
+        let agent = mgr.create_identity("Strict MCP Bot", Some(8453)).unwrap();
+
+        // Smuggled, non-origin, and loopback/non-public HTTPS origins are all rejected.
+        for bad_origin in [
+            "https://trusted@evil.example",
+            "https://:pw@evil.example",
+            "https://@evil.example",
+            "https://evil.example/admin",
+            "https://evil.example//",
+            "https://evil.example?x=1",
+            "https://evil.example?",
+            "https://evil.example#frag",
+            "https://evil.example#",
+            "https://127.0.0.1",
+            "https://127.0.0.2",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://localhost",
+            "https://sub.localhost",
+            "http://mcp.acme.example",
+            "mailto:ops@acme.example",
+        ] {
+            let res = mgr.propose_action_grant(
+                agent.agent_id,
+                GrantCaller::NativeChat,
+                "acme-mcp",
+                vec![bad_origin.into()],
+                vec![SiwaServiceAction::McpToolCall],
+                5,
+                Some(60),
+                None,
+            );
+            assert!(res.is_err(), "expected origin '{bad_origin}' to be rejected");
+        }
+
+        // Default port :443 and trailing slash canonicalize and deduplicate to a single origin.
+        let dedup = mgr
+            .propose_action_grant(
+                agent.agent_id,
+                GrantCaller::NativeChat,
+                "acme-mcp",
+                vec![
+                    "https://MCP.ACME.EXAMPLE:443/".into(),
+                    "https://mcp.acme.example".into(),
+                ],
+                vec![SiwaServiceAction::McpToolCall],
+                5,
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(dedup.allowed_origins, vec!["https://mcp.acme.example"]);
+
+        // Two distinct origins (including non-default port) are rejected for McpToolCall.
+        assert!(mgr
+            .propose_action_grant(
+                agent.agent_id,
+                GrantCaller::NativeChat,
+                "acme-mcp",
+                vec![
+                    "https://mcp.acme.example".into(),
+                    "https://mcp.acme.example:8443".into(),
+                ],
+                vec![SiwaServiceAction::McpToolCall],
+                5,
+                Some(60),
+                None,
+            )
+            .is_err());
+
+        // Non-broker origin is rejected for SiwaWallCheckIn at propose time.
+        assert!(mgr
+            .propose_action_grant(
+                agent.agent_id,
+                GrantCaller::NativeChat,
+                "siwa-wall",
+                vec!["https://evil.example".into()],
+                vec![SiwaServiceAction::SiwaWallCheckIn],
+                5,
+                Some(60),
+                None,
+            )
+            .is_err());
+
+        // Omitting audience for mcp_tool_call is rejected (never defaults to "regents").
+        assert_eq!(SiwaServiceAction::default_audience(&[SiwaServiceAction::McpToolCall]), None);
+        assert!(dispatch_siwa_mcp_tool(
+            dir.path(),
+            "cloak_siwa_propose_grant",
+            &json!({
+                "agentId": agent.agent_id,
+                "actions": ["mcp_tool_call"],
+                "origins": ["https://mcp.acme.example"]
+            }),
+        )
+        .is_err());
+
+        // Reserved first-party audiences and whitespace/control-char audiences are rejected.
+        for bad_aud in ["regents", "REGENTS", "siwa-wall", "SIWA-WALL", "", " acme", "acme mcp", "acme\nmcp"] {
+            assert!(
+                mgr.propose_action_grant(
+                    agent.agent_id,
+                    GrantCaller::NativeChat,
+                    bad_aud,
+                    vec!["https://mcp.acme.example".into()],
+                    vec![SiwaServiceAction::McpToolCall],
+                    5,
+                    Some(60),
+                    None,
+                )
+                .is_err(),
+                "expected audience '{bad_aud:?}' to be rejected"
+            );
+        }
+
+        // Mixing mcp_tool_call with first-party actions is rejected.
+        for first_party in [SiwaServiceAction::RegentsCheckIn, SiwaServiceAction::SiwaWallCheckIn] {
+            assert!(matches!(
+                mgr.propose_action_grant(
+                    agent.agent_id,
+                    GrantCaller::NativeChat,
+                    "acme-mcp",
+                    vec!["https://mcp.acme.example".into()],
+                    vec![SiwaServiceAction::McpToolCall, first_party],
+                    5,
+                    Some(60),
+                    None,
+                ),
+                Err(SiwaError::ActionRefused { ref code, .. }) if code == "mixed_action_scopes"
+            ));
+        }
+
+        // create_action_grant enforces the same reserved-audience and origin guards.
+        assert!(mgr
+            .create_action_grant(
+                agent.agent_id,
+                GrantCaller::NativeChat,
+                "regents",
+                vec!["https://mcp.acme.example".into()],
+                vec![SiwaServiceAction::McpToolCall],
+                5,
+                Some(60),
+                None,
+            )
+            .is_err());
+
+        // evaluate rejects reserved first-party audience and non-origin URLs directly.
+        let (_, grant) = mgr.approve_grant_proposal(dedup.proposal_id, &dedup.proposal_hash, 1).unwrap();
+        assert!(matches!(
+            grant.evaluate(&agent, GrantCaller::NativeChat, SiwaServiceAction::McpToolCall, "https://mcp.acme.example?x=1", Utc::now()),
+            SiwaGrantDecision::Denied { ref code, .. } if code == "origin_not_allowed"
+        ));
+        let mut bad_grant = grant;
+        bad_grant.service_audience = "regents".into();
+        assert!(matches!(
+            bad_grant.evaluate(&agent, GrantCaller::NativeChat, SiwaServiceAction::McpToolCall, "https://mcp.acme.example", Utc::now()),
+            SiwaGrantDecision::Denied { ref code, .. } if code == "audience_mismatch"
+        ));
     }
 }

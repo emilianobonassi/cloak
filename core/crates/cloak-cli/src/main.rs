@@ -2391,7 +2391,11 @@ fn run_siwa(dir: Option<PathBuf>, action: SiwaAction, json: bool) -> CliRes {
             let parsed: Vec<SiwaServiceAction> = actions.split(',').map(str::trim).filter(|s| !s.is_empty())
                 .map(|p| SiwaServiceAction::parse(p).ok_or_else(|| CliErr::fail(format!("Unknown typed SIWA action '{p}'"))))
                 .collect::<Result<_, _>>()?;
-            let resolved_aud = audience.as_deref().unwrap_or_else(|| SiwaServiceAction::default_audience(&parsed));
+            let resolved_aud = match audience.as_deref() {
+                Some(aud) => aud,
+                None => SiwaServiceAction::default_audience(&parsed)
+                    .ok_or_else(|| CliErr::fail("--audience is required for mcp_tool_call grants"))?,
+            };
             let origins = origin.into_iter().collect();
             let proposal = default_mgr()
                 .propose_action_grant(id, caller, resolved_aud, origins, parsed, max_calls, Some(ttl_minutes), task)
