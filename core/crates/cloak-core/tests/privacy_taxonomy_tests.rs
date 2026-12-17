@@ -10,7 +10,7 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     let mut ctx = RuntimePrivacyContext::default();
     let tax = reg.evaluate_taxonomy(&ctx);
     assert_eq!(tax.tags.len(), 6);
-    assert_eq!(tax.providers.len(), 17);
+    assert_eq!(tax.providers.len(), 18);
     let modes_of = |id: &str| {
         tax.providers.iter().find(|p| p.provider_id == id).expect(id).modes.clone()
     };
