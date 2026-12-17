@@ -1341,7 +1341,8 @@ impl WorkspaceWindow {
                         if simulated {
                             s.run_simulated_migration_preview(&base);
                         } else {
-                            s.run_real_host_dry_run(&base);
+                            let legacy = cloak_core::storage::default_data_dir();
+                            s.run_real_host_dry_run(&legacy);
                         }
                     });
                 },

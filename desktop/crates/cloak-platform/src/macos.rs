@@ -1102,7 +1102,12 @@ impl MacOsAutomationBridge {
                     profile_wire: wire.into(),
                 })
             }
-            "ScrubSecretsIntent" => Ok(PlatformAutomationAction::ScrubClipboardSecrets),
+            "ScrubSecretsIntent" => match arg {
+                Some(text) => Ok(PlatformAutomationAction::ScrubText {
+                    text: text.to_owned(),
+                }),
+                None => Ok(PlatformAutomationAction::ScrubClipboardSecrets),
+            },
             "OpenQuickBarIntent" => Ok(PlatformAutomationAction::OpenQuickBar),
             "UnloadLocalModelsIntent" => Ok(PlatformAutomationAction::UnloadLocalModels),
             "OpenVoiceNotesIntent" => Ok(PlatformAutomationAction::OpenVoiceNotes),
@@ -1116,7 +1121,7 @@ impl MacOsAutomationBridge {
         match command.trim().to_ascii_lowercase().as_str() {
             "start" => Ok(PlatformAutomationAction::StartCloak),
             "pause" => Ok(PlatformAutomationAction::PauseCloak),
-            "show chat" => Ok(PlatformAutomationAction::OpenNewChat { mode_hint: None }),
+            "show chat" => Ok(PlatformAutomationAction::ShowChat),
             "show agents" => Ok(PlatformAutomationAction::ShowAgents),
             "show darkbloom" => Ok(PlatformAutomationAction::ShowDarkbloom),
             "show details" => Ok(PlatformAutomationAction::ShowDetails),

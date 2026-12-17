@@ -665,9 +665,11 @@ impl SecretStore { pub const DEFAULT_PASSPHRASE_ROUNDS: u32 = 600_000; pub const
                 let mut key = Self::derive_passphrase_key(passphrase.as_str(), &salt, rounds); let aad = Self::passphrase_aad(entropy, rounds, &salt);
                 Self::open_with_key(&mut key, &ciphertext[44..56], &ciphertext[56..], &aad) } _ => Err(invalid()), } } }
 #[cfg(not(windows))]
-fn key_dir_fingerprint(key_dir: &Path) -> String {
+fn key_dir_fingerprint(key_dir: &Path, create_or_chmod: bool) -> String {
     use sha2::{Digest, Sha256};
-    let _ = make_owner_only_dir(key_dir);
+    if create_or_chmod {
+        let _ = make_owner_only_dir(key_dir);
+    }
     let canonical = key_dir.canonicalize().unwrap_or_else(|_| key_dir.to_path_buf());
     hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))
 }
@@ -759,7 +761,7 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
     pub(super) fn migrate_legacy_key_in(key_dir: &Path, kc: Option<&PathBuf>) -> Result<Option<[u8; 32]>, StorageError> {
         let legacy_path = key_dir.join(".cloak-secret-key");
         if !legacy_path.is_file() { return Ok(None); }
-        let account = key_dir_fingerprint(key_dir);
+        let account = key_dir_fingerprint(key_dir, true);
         if let Some(existing) = find_keychain_key(&account, kc) {
             cleanup_matching_legacy_key(&legacy_path, &existing);
             return Ok(Some(existing));
@@ -783,7 +785,7 @@ mod macos_keychain_impl { use std::fs; use std::io::Write; use std::path::{Path,
         load_master_key_in(key_dir, create, custom_keychain().as_ref())
     }
     pub(super) fn load_master_key_in(key_dir: &Path, create: bool, kc: Option<&PathBuf>) -> Result<[u8; 32], StorageError> {
-        let account = key_dir_fingerprint(key_dir);
+        let account = key_dir_fingerprint(key_dir, create);
         if let Some(key) = find_keychain_key(&account, kc) {
             cleanup_matching_legacy_key(&key_dir.join(".cloak-secret-key"), &key);
             return Ok(key);
@@ -913,7 +915,7 @@ mod linux_secret_tool_impl {
             return Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring or use a passphrase.".into()));
         }
         let bin = secret_tool_bin().ok_or_else(|| StorageError::Crypto("secret-tool unavailable; install libsecret-tools or use a passphrase.".into()))?;
-        let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
+        let (id, legacy_path) = (key_dir_fingerprint(key_dir, create), key_dir.join(".cloak-secret-key"));
         if let Some(key) = lookup(&bin, &id)? { cleanup_matching_legacy_key(&legacy_path, &key); return Ok(key); }
         if !create {
             return Err(StorageError::Crypto(
@@ -979,7 +981,7 @@ mod linux_keyring_impl {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
             return Err(StorageError::Crypto("Freedesktop Secret Service (org.freedesktop.secrets) is unavailable in this session; unlock your keyring or use a passphrase.".into()));
         }
-        let (id, legacy_path) = (key_dir_fingerprint(key_dir), key_dir.join(".cloak-secret-key"));
+        let (id, legacy_path) = (key_dir_fingerprint(key_dir, create), key_dir.join(".cloak-secret-key"));
         run_async(OP_TIMEOUT, async move {
             let kr = open_unlocked_keyring().await?;
             let attrs: Vec<(String, String)> = vec![("application".into(), APP_ID.into()), ("purpose".into(), "master-key".into()), ("store_id".into(), id)];

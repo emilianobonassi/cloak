@@ -16,9 +16,11 @@
 use crate::{PlatformError, SecretVault, base64_encode, now_unix_secs, sha256_bytes, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
 
@@ -669,13 +671,46 @@ impl LegacyMigrator {
                                     note: "Keychain locked or denied; untouched.".into(),
                                 });
                             }
-                            Err(_) => {}
+                            Err(err) => {
+                                unreadable += 1;
+                                key_availability = KeyAvailability::LockedOrUnreadable;
+                                if blocking_reason.is_none() {
+                                    blocking_reason = Some(format!(
+                                        "macOS Keychain probe failed for '{}': {err}",
+                                        spec.id
+                                    ));
+                                }
+                                items.push(MigrationArtifactItem {
+                                    id: format!(
+                                        "macos.{}.{}",
+                                        if is_vault { "vault" } else { "keychain" },
+                                        spec.id
+                                    ),
+                                    rel_path: None,
+                                    source_sha256: None,
+                                    label: format!("Unreadable Keychain: {}", spec.id),
+                                    category: spec.category.into(),
+                                    action: MigrationUnitAction::HaltUnreadable,
+                                    record_count: 1,
+                                    unreadable_count: 1,
+                                    bytes: 0,
+                                    non_rollback_ledger: spec.sensitive_wallet,
+                                    note: format!("Keychain probe failed ({err}); untouched."),
+                                });
+                            }
                         }
                     }
                 }
 
-                let plist = source_dir.join("sh.regents.cloak.plist");
-                if plist.is_file() {
+                let fixture_plist = source_dir.join("sh.regents.cloak.plist");
+                let plist_opt = if is_regular_non_symlink(&fixture_plist) {
+                    Some(fixture_plist)
+                } else if cfg!(target_os = "macos") {
+                    macos_user_defaults_plist_path().filter(|p| is_regular_non_symlink(p))
+                } else {
+                    None
+                };
+                if let Some(plist) = plist_opt {
                     let b = file_len(&plist);
                     copy_bytes = copy_bytes.saturating_add(b);
                     items.push(MigrationArtifactItem {
@@ -942,17 +977,24 @@ impl LegacyMigrator {
                             item.id
                         )));
                     };
-                    let src = cfg.source_dir.join(rel);
+                    let src = if item.id == "macos.user_defaults"
+                        && !is_regular_non_symlink(&cfg.source_dir.join(rel))
+                    {
+                        macos_user_defaults_plist_path().unwrap_or_else(|| cfg.source_dir.join(rel))
+                    } else {
+                        cfg.source_dir.join(rel)
+                    };
                     let before_sha = sha256_file(&src).ok();
                     if before_sha.as_deref() != Some(expected_sha) || file_len(&src) != item.bytes {
                         cp.phase = MigrationPhase::FailedPreservingSource;
                         write_checkpoint_atomic(&cp_path, &cp)?;
+                        let ptr_exists = target_root.join("active-store-pointer.kv").is_file();
                         return Ok(MigrationRunReport {
                             phase: MigrationPhase::FailedPreservingSource,
                             verified_record_count: verified_records,
                             preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
                             source_preserved_untouched: true,
-                            rollback_available: true,
+                            rollback_available: cp.active_pointer_switched || ptr_exists,
                             summary: format!(
                                 "Source file '{rel}' changed during migration (SHA-256 mismatch); halted preserving source."
                             ),
@@ -991,12 +1033,13 @@ impl LegacyMigrator {
                     cp.preserved_unreadable_ids.push(item.id.clone());
                     cp.phase = MigrationPhase::FailedPreservingSource;
                     write_checkpoint_atomic(&cp_path, &cp)?;
+                    let ptr_exists = target_root.join("active-store-pointer.kv").is_file();
                     return Ok(MigrationRunReport {
                         phase: MigrationPhase::FailedPreservingSource,
                         verified_record_count: verified_records,
                         preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
                         source_preserved_untouched: true,
-                        rollback_available: true,
+                        rollback_available: cp.active_pointer_switched || ptr_exists,
                         summary: "Migration paused on unreadable item; source preserved.".into(),
                         inventory,
                         checkpoint: Some(cp),
@@ -1063,6 +1106,19 @@ impl LegacyMigrator {
     pub fn rollback_active_pointer(
         target_dir: &Path,
     ) -> Result<MigrationCheckpoint, PlatformError> {
+        Self::rollback_active_pointer_in(target_dir, false)
+    }
+
+    pub fn rollback_active_pointer_in(
+        target_dir: &Path,
+        dev_namespace: bool,
+    ) -> Result<MigrationCheckpoint, PlatformError> {
+        let target_root = if dev_namespace {
+            target_dir.join("dev-migration-trial")
+        } else {
+            target_dir.to_path_buf()
+        };
+        let target_dir = target_root.as_path();
         let _lock = MigrationLockGuard::acquire(target_dir)?;
         let cp_path = target_dir.join("migration-checkpoint.kv");
         let mut cp = read_checkpoint(&cp_path)
@@ -1217,7 +1273,7 @@ fn scan_subdir_ext_readonly(
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_file()
+        if is_regular_non_symlink(&p)
             && p.extension().and_then(|s| s.to_str()) == Some(ext)
             && let Some(fname) = p.file_name().and_then(|n| n.to_str())
         {
@@ -1246,31 +1302,110 @@ fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn macos_user_defaults_plist_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join("Library")
+            .join("Preferences")
+            .join("sh.regents.cloak.plist")
+    })
+}
+
+fn unique_part_path(dst: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = OsString::from(dst.as_os_str());
+    name.push(format!(".part.{}.{n}", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| PlatformError::Storage(format!("sync parent dir: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn sha256_file(path: &Path) -> Result<String, PlatformError> {
-    let bytes =
-        fs::read(path).map_err(|e| PlatformError::Storage(format!("read for SHA-256: {e}")))?;
-    Ok(sha256_hex(&bytes))
+    if !is_regular_non_symlink(path) {
+        return Err(PlatformError::Storage(format!(
+            "refusing non-regular file or symlink for SHA-256: {}",
+            path.display()
+        )));
+    }
+    let file =
+        File::open(path).map_err(|e| PlatformError::Storage(format!("read for SHA-256: {e}")))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = crate::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| PlatformError::Storage(format!("read for SHA-256: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(crate::sha256_hex_digest(hasher.finalize()))
 }
 
 fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+    if !is_regular_non_symlink(src) {
+        return Err(PlatformError::Storage(format!(
+            "refusing to migrate symlink or non-regular file: {}",
+            src.display()
+        )));
+    }
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PlatformError::Storage(format!(
+            "refusing to overwrite symlink destination: {}",
+            dst.display()
+        )));
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| PlatformError::Storage(format!("create staged parent dir: {e}")))?;
     }
-    let tmp = dst.with_extension("staged.part");
-    let data = fs::read(src).map_err(|e| PlatformError::Storage(format!("read source: {e}")))?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)
-        .map_err(|e| PlatformError::Storage(format!("open staged part: {e}")))?;
-    f.write_all(&data)
-        .map_err(|e| PlatformError::Storage(format!("write staged part: {e}")))?;
-    let _ = f.sync_all();
-    drop(f);
-    fs::rename(&tmp, dst)
-        .map_err(|e| PlatformError::Storage(format!("commit staged file rename: {e}")))
+    let tmp = unique_part_path(dst);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut reader = BufReader::with_capacity(64 * 1024, File::open(src)?);
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(PlatformError::Storage(format!("copy staged file: {err}")));
+    }
+    #[cfg(windows)]
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if let Err(err) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PlatformError::Storage(format!(
+            "commit staged file rename: {err}"
+        )));
+    }
+    sync_parent_dir(dst)
 }
 
 fn compute_inventory_digest(items: &[MigrationArtifactItem]) -> String {
@@ -1486,16 +1621,30 @@ fn format_inventory_snapshot(inv: &MigrationInventory) -> String {
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<(), PlatformError> {
-    let tmp = path.with_extension("kv.part");
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)
-        .map_err(|e| PlatformError::Storage(format!("open temp file: {e}")))?;
-    f.write_all(content.as_bytes())
-        .map_err(|e| PlatformError::Storage(format!("write temp file: {e}")))?;
-    let _ = f.sync_all();
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| PlatformError::Storage(format!("atomic rename failed: {e}")))
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| PlatformError::Storage(format!("create parent dir: {e}")))?;
+    }
+    let tmp = unique_part_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(PlatformError::Storage(format!("write temp file: {err}")));
+    }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PlatformError::Storage(format!(
+            "atomic rename failed: {err}"
+        )));
+    }
+    sync_parent_dir(path)
 }

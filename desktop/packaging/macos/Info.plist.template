@@ -47,8 +47,16 @@
 	<true/>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Cloak reads upcoming Calendar events strictly on this Mac when you enable Calendar in Local Access settings. Nothing is sent over the network.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Cloak reads upcoming Reminders strictly on this Mac when you enable Reminders in Local Access settings. Nothing is sent over the network.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Cloak looks up Contacts mentioned in your prompt strictly on this Mac when you enable Contacts in Local Access settings. Nothing is sent over the network.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Cloak discovers and pairs with your own Regents Phone Companion on your local Wi-Fi network when you start pairing. No data is sent to cloud servers.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_cloak-handoff._tcp</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Cloak uses your microphone for Local Voice dictation strictly on this Mac. Audio never leaves this Mac.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
