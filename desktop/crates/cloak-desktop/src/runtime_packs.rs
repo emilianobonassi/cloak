@@ -292,7 +292,7 @@ impl RuntimePackStatus {
 
     pub(crate) fn status_label(&self) -> String {
         match self {
-            Self::Refreshing(_) => "Checking…".into(),
+            Self::Refreshing(_) | Self::Checking => "Checking…".into(),
             Self::Unpublished => "Unavailable for this build".into(),
             Self::NotInstalled => "Not Installed".into(),
             Self::InstalledUnverified { bytes_on_disk } => {
@@ -308,7 +308,6 @@ impl RuntimePackStatus {
             Self::InstalledNeedsReinstall { bytes_on_disk, .. } => {
                 format!("Needs Reinstall ({})", format_bytes(*bytes_on_disk))
             }
-            Self::Checking => "Checking…".into(),
             Self::Removing => "Removing…".into(),
             Self::Downloading {
                 bytes_done,
@@ -449,8 +448,7 @@ pub(crate) fn pack_action_view_for_availability(
                 .and_then(HostIsolatedCheckAvailability::unavailable_message)
                 .unwrap_or_default()
         ),
-        RuntimePackStatus::InstalledVerified { .. }
-        | RuntimePackStatus::InstalledUnverified { .. } => pack.note.to_owned(),
+        _ if on_disk => pack.note.to_owned(),
         _ => format!("~{} · {}", format_bytes(pack.size_bytes), pack.note),
     };
     let detail = format!("{status_label} · {summary_note}");
@@ -520,6 +518,12 @@ struct WindowRuntimePacksState {
 cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRuntimePacksState);
 
 impl WindowRuntimePacksState {
+    fn finish_job(&mut self, id: &'static str, status: RuntimePackStatus, meta: PackCardMeta) {
+        self.active_jobs.remove(id);
+        self.statuses.insert(id, status);
+        self.card_meta.insert(id, meta);
+    }
+
     fn apply_scan(&mut self, fresh: PackDiskCatalogScan) {
         self.dataset_installed = fresh.dataset_installed;
         self.card_meta = fresh.card_meta;
@@ -683,28 +687,10 @@ impl RuntimePacksGlobal {
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
                 if let Some(st) = g.inner.windows.get_mut(window_id) {
-                    st.active_jobs.remove(pack_id);
-                    st.statuses.insert(pack_id, disk_st);
-                    st.card_meta.insert(pack_id, meta);
+                    st.finish_job(pack_id, disk_st, meta);
                 }
             });
         }
-    }
-
-    fn is_job_current(
-        window_id: &str,
-        pack_id: &'static str,
-        policy_gen: u64,
-        pack_gen: u64,
-        cx: &App,
-    ) -> bool {
-        Self::get_win(cx, window_id).is_some_and(|st| {
-            st.policy_gen == policy_gen
-                && st
-                    .active_jobs
-                    .get(pack_id)
-                    .is_some_and(|job| job.pack_gen == pack_gen)
-        })
     }
 }
 
@@ -715,11 +701,7 @@ enum PackRequest {
 }
 
 enum PackWorkerEvent {
-    Progress {
-        bytes_done: u64,
-        total_bytes: u64,
-        via_tor: bool,
-    },
+    Progress(RuntimePackStatus),
     Finished {
         status: RuntimePackStatus,
         meta: PackCardMeta,
@@ -796,27 +778,22 @@ pub(crate) fn is_safe_rel_path(rel: &str) -> bool {
 /// `data_dir/manifest.json` over the signed bundle; debug builds permit a `data_dir/manifest.json`
 /// fallback only when no bundled manifest exists.
 fn load_runtime_manifest_readonly(data_dir: &Path) -> Option<(PathBuf, RuntimeManifestDoc)> {
-    if let Some(raw) = locate_bundled_manifest(std::env::current_exe().ok().as_deref()) {
-        let clean = resolve_non_symlink_path(&raw).ok()?;
-        let doc = read_bounded_json::<RuntimeManifestDoc>(&clean, DEFAULT_JOURNAL_MAX_BYTES)
-            .ok()
-            .flatten()?;
-        return Some((clean, doc));
-    }
-    #[cfg(debug_assertions)]
-    {
-        let dev = data_dir.join("manifest.json");
-        reject_symlink_path(&dev).ok()?;
-        let doc = read_bounded_json::<RuntimeManifestDoc>(&dev, DEFAULT_JOURNAL_MAX_BYTES)
-            .ok()
-            .flatten()?;
-        Some((dev, doc))
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = data_dir;
-        None
-    }
+    let path = match locate_bundled_manifest(std::env::current_exe().ok().as_deref()) {
+        Some(raw) => resolve_non_symlink_path(&raw).ok()?,
+        #[cfg(debug_assertions)]
+        None => {
+            let dev = data_dir.join("manifest.json");
+            reject_symlink_path(&dev).ok()?;
+            dev
+        }
+        #[cfg(not(debug_assertions))]
+        None => {
+            let _ = data_dir;
+            return None;
+        }
+    };
+    let doc = read_bounded_json(&path, DEFAULT_JOURNAL_MAX_BYTES).ok()??;
+    Some((path, doc))
 }
 
 pub(crate) fn safe_regular_file_size(path: &Path) -> Option<u64> {
@@ -919,44 +896,32 @@ fn resolve_pack_part_specs(
     pack_id: &str,
     manifest: Option<&RuntimeManifestDoc>,
 ) -> Vec<(String, String, Option<String>)> {
-    if let Some(doc) = manifest {
-        let pack_entry = doc.runtime_packs.iter().find(|p| p.id == pack_id);
-        let entry_allowed =
-            pack_id != "linux_vm" || linux_vm_manifest_target_matches(doc, pack_entry);
-        if entry_allowed {
-            let part_names: Vec<String> = pack_entry
-                .map(|p| p.parts.clone())
-                .filter(|parts| !parts.is_empty())
-                .unwrap_or_else(|| {
-                    default_pack_parts(pack_id)
-                        .iter()
-                        .map(|(n, _)| (*n).to_owned())
-                        .collect()
-                });
-            let pinned: Vec<_> = part_names
+    let defaults = default_pack_parts(pack_id);
+    let entry = manifest.and_then(|doc| doc.runtime_packs.iter().find(|p| p.id == pack_id));
+    if let Some(doc) = manifest
+        && (pack_id != "linux_vm" || linux_vm_manifest_target_matches(doc, entry))
+    {
+        let names: Vec<_> = match entry.filter(|p| !p.parts.is_empty()) {
+            Some(p) => p.parts.iter().map(String::as_str).collect(),
+            None => defaults.iter().map(|&(name, _)| name).collect(),
+        };
+        let pins = names.into_iter().map(|name| {
+            let pin = doc
+                .pins
                 .iter()
-                .filter_map(|name| {
-                    doc.pins
-                        .iter()
-                        .find(|pin| pin.part == *name && is_safe_rel_path(&pin.path))
-                        .map(|pin| {
-                            let sha = is_valid_sha256_hex(&pin.sha256)
-                                .then(|| pin.sha256.trim().to_ascii_lowercase())
-                                .filter(|s| {
-                                    pack_id != "linux_vm" || !is_incompatible_macos_arm64_pin(s)
-                                });
-                            (pin.part.clone(), pin.path.clone(), sha)
-                        })
-                })
-                .collect();
-            if !pinned.is_empty() && pinned.len() == part_names.len() {
-                return pinned;
-            }
+                .find(|p| p.part == name && is_safe_rel_path(&p.path))?;
+            let sha = is_valid_sha256_hex(&pin.sha256)
+                .then(|| pin.sha256.trim().to_ascii_lowercase())
+                .filter(|s| pack_id != "linux_vm" || !is_incompatible_macos_arm64_pin(s));
+            Some((pin.part.clone(), pin.path.clone(), sha))
+        });
+        if let Some(parts) = pins.collect::<Option<Vec<_>>>() {
+            return parts;
         }
     }
-    default_pack_parts(pack_id)
+    defaults
         .iter()
-        .map(|(part, rel)| ((*part).to_owned(), (*rel).to_owned(), None))
+        .map(|&(part, rel)| (part.to_owned(), rel.to_owned(), None))
         .collect()
 }
 
@@ -1001,28 +966,23 @@ fn scan_pack_disk_parts(
     let parts = resolve_pack_part_specs(pack_id, manifest_pair.map(|(_, m)| m));
     let total_parts = parts.len();
     let mut mismatched_kernel_name = false;
-    let present_files: Vec<_> = parts
-        .iter()
-        .filter_map(|(part, rel, sha)| {
-            locate_existing_part_file(data_dir, bundle_dir, pack_id, rel)
-                .map(|(path, sz)| (path, sz, sha.clone()))
-                .or_else(|| {
-                    if pack_id != "linux_vm" || part != "kernel" {
-                        return None;
-                    }
-                    let alt = match rel.as_str() {
-                        "guest/vmlinux" => "guest/Image",
-                        "guest/Image" => "guest/vmlinux",
-                        _ => return None,
-                    };
-                    let (path, sz) = locate_existing_part_file(data_dir, bundle_dir, pack_id, alt)?;
-                    if sha.is_some() {
-                        mismatched_kernel_name = true;
-                    }
-                    Some((path, sz, None))
-                })
-        })
-        .collect();
+    let locate = |rel: &str| locate_existing_part_file(data_dir, bundle_dir, pack_id, rel);
+    let mut present_files = Vec::with_capacity(total_parts);
+    for (part, rel, sha) in parts {
+        if let Some((path, sz)) = locate(&rel) {
+            present_files.push((path, sz, sha));
+        } else if pack_id == "linux_vm" && part == "kernel" {
+            let alt = match rel.as_str() {
+                "guest/vmlinux" => "guest/Image",
+                "guest/Image" => "guest/vmlinux",
+                _ => continue,
+            };
+            if let Some((path, sz)) = locate(alt) {
+                mismatched_kernel_name |= sha.is_some();
+                present_files.push((path, sz, None));
+            }
+        }
+    }
     let dir_bytes = if is_directory_pack(pack_id) && present_files.len() == total_parts {
         walk_pack_tree(&data_dir.join("runtime-packs").join(pack_id), false).unwrap_or(0)
     } else {
@@ -1037,56 +997,48 @@ fn scan_pack_disk_parts(
     }
 }
 
-fn status_from_scan(
+fn inspect_pack(
+    data_dir: &Path,
     id: &str,
-    scan: &PackDiskScan,
     manifest: Option<&(PathBuf, RuntimeManifestDoc)>,
-) -> RuntimePackStatus {
-    if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
+) -> (RuntimePackStatus, PackCardMeta) {
+    let scan = scan_pack_disk_parts(data_dir, id, manifest);
+    let doc = manifest.map(|(_, doc)| doc);
+    let status = if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
         RuntimePackStatus::InstalledUnverified {
             bytes_on_disk: scan.total_bytes,
         }
-    } else if find_spec(id)
-        .is_some_and(|pack| published_archive(pack, manifest.map(|(_, doc)| doc)).is_err())
-    {
+    } else if find_spec(id).is_some_and(|pack| published_archive(pack, doc).is_err()) {
         RuntimePackStatus::Unpublished
     } else {
         RuntimePackStatus::NotInstalled
-    }
-}
-
-fn card_meta_from_scan(
-    pack_id: &str,
-    scan: &PackDiskScan,
-    manifest_pair: Option<&(PathBuf, RuntimeManifestDoc)>,
-) -> PackCardMeta {
-    let source_url = manifest_pair
-        .as_ref()
-        .and_then(|(_, doc)| {
+    };
+    let source_url = doc
+        .and_then(|doc| {
             doc.runtime_packs
                 .iter()
-                .find(|p| p.id == pack_id)
-                .filter(|p| pack_id != "linux_vm" || linux_vm_manifest_target_matches(doc, Some(p)))
+                .find(|p| p.id == id)
+                .filter(|p| id != "linux_vm" || linux_vm_manifest_target_matches(doc, Some(p)))
         })
-        .map(|p| p.archive_url.trim().to_owned())
+        .map(|p| p.archive_url.trim())
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| RELEASES_FALLBACK_URL.to_owned());
-    PackCardMeta {
+        .unwrap_or(RELEASES_FALLBACK_URL);
+    let meta = PackCardMeta {
         installed_files: scan.present_files.len(),
         total_files: scan.total_parts,
-        source_url,
-    }
+        source_url: source_url.to_owned(),
+    };
+    (status, meta)
 }
 
 fn inspect_single_pack_and_meta_readonly(
     data_dir: &Path,
-    pack_id: &str,
+    id: &str,
 ) -> (RuntimePackStatus, PackCardMeta) {
-    let manifest_pair = load_runtime_manifest_readonly(data_dir);
-    let scan = scan_pack_disk_parts(data_dir, pack_id, manifest_pair.as_ref());
-    (
-        status_from_scan(pack_id, &scan, manifest_pair.as_ref()),
-        card_meta_from_scan(pack_id, &scan, manifest_pair.as_ref()),
+    inspect_pack(
+        data_dir,
+        id,
+        load_runtime_manifest_readonly(data_dir).as_ref(),
     )
 }
 
@@ -1125,15 +1077,9 @@ pub(crate) fn scan_all_packs_and_datasets_readonly(data_dir: &Path) -> PackDiskC
     let manifest_pair = load_runtime_manifest_readonly(data_dir);
     let (mut statuses, mut card_meta) = (BTreeMap::new(), BTreeMap::new());
     for spec in catalog() {
-        let scan = scan_pack_disk_parts(data_dir, spec.id, manifest_pair.as_ref());
-        statuses.insert(
-            spec.id,
-            status_from_scan(spec.id, &scan, manifest_pair.as_ref()),
-        );
-        card_meta.insert(
-            spec.id,
-            card_meta_from_scan(spec.id, &scan, manifest_pair.as_ref()),
-        );
+        let (status, meta) = inspect_pack(data_dir, spec.id, manifest_pair.as_ref());
+        statuses.insert(spec.id, status);
+        card_meta.insert(spec.id, meta);
     }
     PackDiskCatalogScan {
         statuses,
@@ -1142,13 +1088,8 @@ pub(crate) fn scan_all_packs_and_datasets_readonly(data_dir: &Path) -> PackDiskC
     }
 }
 
-fn pack_err(msg: impl Into<String>) -> (RuntimePackStatus, String) {
-    let msg = msg.into();
+fn pack_err(msg: String) -> (RuntimePackStatus, String) {
     (RuntimePackStatus::Error(msg.clone()), msg)
-}
-
-fn live_tor_socks_proxy(data_dir: &Path) -> Option<String> {
-    cloak_desktop_service::discover_managed_tor_endpoint_in(data_dir, true)
 }
 
 /// Enforces Offline Session, Local-only, and mandatory Tor rules before ANY network egress.
@@ -1157,34 +1098,25 @@ fn check_pack_download_policy(
     data_dir: &Path,
     policy: PackPolicy,
 ) -> Result<(bool, Option<String>), (String, bool)> {
+    let title = pack.title;
+    let blocked = |msg| Err((msg, false));
     if policy.offline {
-        return Err((
-            format!(
-                "Offline Session is active — blocked download for '{}' (zero network traffic).",
-                pack.title
-            ),
-            false,
+        return blocked(format!(
+            "Offline Session is active — blocked download for '{title}' (zero network traffic)."
         ));
     }
     if policy.profile == SecurityProfile::LocalOnly {
-        return Err((
-            format!(
-                "Local only mode blocks downloading '{}'. Switch to Cloud allowed to install.",
-                pack.title
-            ),
-            false,
+        return blocked(format!(
+            "Local only mode blocks downloading '{title}'. Switch to Cloud allowed to install."
         ));
     }
     let must_use_tor = policy.requires_tor_for(pack);
-    let tor_proxy = live_tor_socks_proxy(data_dir);
+    let tor_proxy = cloak_desktop_service::discover_managed_tor_endpoint_in(data_dir, true);
     if must_use_tor && (!policy.tor_available || tor_proxy.is_none()) {
-        return Err((
-            format!(
-                "Start Tor before installing '{}'. Clearnet fallback is blocked for Private Money and Anonymous Cloud packs.",
-                pack.title
-            ),
-            true,
-        ));
+        let msg = format!(
+            "Start Tor before installing '{title}'. Clearnet fallback is blocked for Private Money and Anonymous Cloud packs."
+        );
+        return Err((msg, true));
     }
     Ok((must_use_tor, tor_proxy))
 }
@@ -1520,71 +1452,41 @@ fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
     Ok(())
 }
 
-enum PackOpOutcome {
-    Early(RuntimePackStatus, String),
-    Err(String),
-}
-
-impl From<String> for PackOpOutcome {
-    fn from(s: String) -> Self {
-        Self::Err(s)
-    }
-}
-
 async fn verify_installed_parts_offline(
     pack: RuntimePackSpec,
     scan: PackDiskScan,
     cancel: Arc<AtomicBool>,
 ) -> (RuntimePackStatus, String) {
-    let total_bytes = scan.total_bytes;
+    let title = pack.title;
+    let bytes_on_disk = scan.total_bytes;
+    let unverified = RuntimePackStatus::InstalledUnverified { bytes_on_disk };
+    let reinstall = move |reason: String| {
+        let status = RuntimePackStatus::InstalledNeedsReinstall {
+            bytes_on_disk,
+            reason: reason.clone(),
+        };
+        (status, reason)
+    };
     if scan.mismatched_kernel_name {
-        let reason = format!(
-            concat!(
-                "Installed kernel image for '{}' does not match the manifest-pinned filename ",
-                "for this host. Use Remove (or Reinstall when available)."
-            ),
-            pack.title
-        );
-        return (
-            RuntimePackStatus::InstalledNeedsReinstall {
-                bytes_on_disk: total_bytes,
-                reason: reason.clone(),
-            },
-            reason,
-        );
+        return reinstall(format!(
+            "Installed kernel image for '{title}' does not match the manifest-pinned filename \
+             for this host. Use Remove (or Reinstall when available)."
+        ));
     }
     if !scan.present_files.iter().all(|(_, _, sha)| sha.is_some()) {
         return (
-            RuntimePackStatus::InstalledUnverified {
-                bytes_on_disk: total_bytes,
-            },
+            unverified,
             format!(
-                "Found '{}' on disk ({}), but no pinned manifest SHA-256 digests are configured in this build.",
-                pack.title,
-                format_bytes(total_bytes)
+                "Found '{title}' on disk ({}), but no pinned manifest SHA-256 digests are configured in this build.",
+                format_bytes(bytes_on_disk)
             ),
         );
     }
-    let title = pack.title;
     run_blocking_io(move || {
-        let reinstall = |reason: String| {
-            (
-                RuntimePackStatus::InstalledNeedsReinstall {
-                    bytes_on_disk: total_bytes,
-                    reason: reason.clone(),
-                },
-                reason,
-            )
-        };
         let mut first_prefix = String::new();
         for (path, _, expected) in &scan.present_files {
             if cancel.load(Ordering::SeqCst) {
-                return (
-                    RuntimePackStatus::InstalledUnverified {
-                        bytes_on_disk: total_bytes,
-                    },
-                    format!("Cancelled verification for '{title}'."),
-                );
+                return (unverified, format!("Cancelled verification for '{title}'."));
             }
             if reject_symlink_path(path).is_err() {
                 return reinstall(format!("Refused symlink while verifying '{title}' on disk."));
@@ -1606,12 +1508,12 @@ async fn verify_installed_parts_offline(
         }
         (
             RuntimePackStatus::InstalledVerified {
-                bytes_on_disk: total_bytes,
+                bytes_on_disk,
                 sha_prefix: first_prefix.clone(),
             },
             format!(
                 "Verified '{title}' on disk ({} · sha256:{first_prefix}… matches pinned manifest).",
-                format_bytes(total_bytes)
+                format_bytes(bytes_on_disk)
             ),
         )
     })
@@ -1619,49 +1521,10 @@ async fn verify_installed_parts_offline(
     .unwrap_or_else(pack_err)
 }
 
-async fn run_pack_verify_or_install(
-    pack: RuntimePackSpec,
-    data_dir: PathBuf,
-    service: Weak<DesktopService>,
-    force_reinstall: bool,
-    download_policy: Option<PackPolicy>,
-    cancel: Arc<AtomicBool>,
-    tx: smol::channel::Sender<PackWorkerEvent>,
-) -> (RuntimePackStatus, String) {
-    let manifest_pair = load_runtime_manifest_readonly(&data_dir);
-    if !force_reinstall {
-        let scan = scan_pack_disk_parts(&data_dir, pack.id, manifest_pair.as_ref());
-        if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
-            return verify_installed_parts_offline(pack, scan, cancel).await;
-        }
-    }
-    let Some(policy) = download_policy else {
-        return (
-            RuntimePackStatus::NotInstalled,
-            format!("'{}' is not installed on disk.", pack.title),
-        );
-    };
-    match download_and_install_pack(
-        pack,
-        data_dir,
-        service,
-        manifest_pair.as_ref().map(|(_, m)| m),
-        policy,
-        cancel,
-        tx,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(PackOpOutcome::Early(st, msg)) => (st, msg),
-        Err(PackOpOutcome::Err(msg)) => pack_err(msg),
-    }
-}
-
 fn published_archive(
     pack: RuntimePackSpec,
     manifest: Option<&RuntimeManifestDoc>,
-) -> Result<(&RuntimeManifestPack, Vec<RuntimeManifestPin>), PackOpOutcome> {
+) -> Result<(&RuntimeManifestPack, Vec<RuntimeManifestPin>), String> {
     let title = pack.title;
     let doc = manifest.ok_or_else(|| {
         format!("No signed runtime manifest (`manifest.json`) is configured in this build to download '{title}'.")
@@ -1669,8 +1532,9 @@ fn published_archive(
     if pack.id == "linux_vm" && !pack_supported_on_host(pack.id) {
         return Err(static_linux_vm_pack_availability()
             .unavailable_message()
-            .unwrap_or_else(|| format!("Refused downloading '{title}': unsupported on this host."))
-            .into());
+            .unwrap_or_else(|| {
+                format!("Refused downloading '{title}': unsupported on this host.")
+            }));
     }
     let mpack = doc.runtime_packs.iter().find(|p| p.id == pack.id).ok_or_else(|| {
         format!("Release archive URL and pinned SHA-256 digest for '{title}' are not configured in this build's manifest yet.")
@@ -1680,23 +1544,21 @@ fn published_archive(
             "Refused downloading '{title}': manifest entry does not explicitly match {}/{}.",
             std::env::consts::OS,
             std::env::consts::ARCH
-        )
-        .into());
+        ));
     }
     let archive_url = mpack.archive_url.trim();
     let expected_archive_sha = mpack.archive_sha256.trim().to_ascii_lowercase();
     validate_pack_https_url(archive_url, title)?;
     if !is_valid_sha256_hex(&expected_archive_sha) {
-        return Err(
-            format!("Refused installing '{title}': manifest archive SHA-256 digest must be 64 hex characters.").into(),
-        );
+        return Err(format!(
+            "Refused installing '{title}': manifest archive SHA-256 digest must be 64 hex characters."
+        ));
     }
     if mpack.archive_size > MAX_PACK_ARCHIVE_BYTES {
         return Err(format!(
             "Refused installing '{title}': manifest archive size exceeds {} safety cap.",
             format_bytes(MAX_PACK_ARCHIVE_BYTES)
-        )
-        .into());
+        ));
     }
     let required_pins: Vec<RuntimeManifestPin> = mpack
         .parts
@@ -1713,9 +1575,9 @@ fn published_archive(
         })
         .collect();
     if mpack.parts.is_empty() || required_pins.len() != mpack.parts.len() {
-        return Err(
-            format!("Refused installing '{title}': manifest is missing valid SHA-256 pins for one or more pack files.").into(),
-        );
+        return Err(format!(
+            "Refused installing '{title}': manifest is missing valid SHA-256 pins for one or more pack files."
+        ));
     }
     if pack.id == "linux_vm"
         && required_pins
@@ -1725,25 +1587,37 @@ fn published_archive(
         return Err(format!(
             "Refused downloading '{title}': manifest pins match the macOS arm64 guest image, not {}.",
             std::env::consts::ARCH
-        )
-        .into());
+        ));
     }
 
     Ok((mpack, required_pins))
 }
 
-async fn download_and_install_pack(
+async fn run_pack_verify_or_install(
     pack: RuntimePackSpec,
     data_dir: PathBuf,
     service: Weak<DesktopService>,
-    manifest: Option<&RuntimeManifestDoc>,
-    policy: PackPolicy,
+    force_reinstall: bool,
+    download_policy: Option<PackPolicy>,
     cancel: Arc<AtomicBool>,
     tx: smol::channel::Sender<PackWorkerEvent>,
-) -> Result<(RuntimePackStatus, String), PackOpOutcome> {
+) -> Result<(RuntimePackStatus, String), String> {
+    let manifest_pair = load_runtime_manifest_readonly(&data_dir);
+    if !force_reinstall {
+        let scan = scan_pack_disk_parts(&data_dir, pack.id, manifest_pair.as_ref());
+        if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
+            return Ok(verify_installed_parts_offline(pack, scan, cancel).await);
+        }
+    }
+    let Some(policy) = download_policy else {
+        return Ok((
+            RuntimePackStatus::NotInstalled,
+            format!("'{}' is not installed on disk.", pack.title),
+        ));
+    };
+    let manifest = manifest_pair.as_ref().map(|(_, m)| m);
     let title = pack.title;
     let (mpack, required_pins) = published_archive(pack, manifest)?;
-    let archive_url = mpack.archive_url.trim();
     let expected_archive_sha = mpack.archive_sha256.trim().to_ascii_lowercase();
     let runtimes_dir = data_dir.join("runtimes");
     reject_symlink_path(&runtimes_dir).map_err(|e| e.to_string())?;
@@ -1778,13 +1652,15 @@ async fn download_and_install_pack(
     })
     .await?
     .map_err(str::to_owned)?;
-    let (must_use_tor, tor_proxy) = check_pack_download_policy(pack, &data_dir, policy)
-        .map_err(|(msg, _)| PackOpOutcome::Err(msg))?;
-    if cancel.load(Ordering::SeqCst) {
-        return Err(PackOpOutcome::Early(
+    let tor = check_pack_download_policy(pack, &data_dir, policy).map_err(|(msg, _)| msg)?;
+    let cancelled = |phase: &str| {
+        (
             inspect_single_pack_readonly(&data_dir, pack.id),
-            format!("Cancelled download for '{title}'."),
-        ));
+            format!("Cancelled {phase} for '{title}'."),
+        )
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(cancelled("download"));
     }
     reject_symlink_path(&part_path).map_err(|e| e.to_string())?;
     make_owner_only_dir(&runtimes_dir)
@@ -1794,15 +1670,10 @@ async fn download_and_install_pack(
     let part_guard = Arc::new(TempPathGuard(part_path, false));
     #[cfg(windows)]
     set_owner_only_file_permissions(&part_guard.0).map_err(|e| e.to_string())?;
-    let bytes_done = stream_pack_archive(
-        pack,
-        (&data_dir, part_file),
-        (archive_url, mpack.archive_size),
-        (must_use_tor, tor_proxy),
-        &cancel,
-        &tx,
-    )
-    .await?;
+    let Some(bytes_done) = stream_pack_archive(pack, part_file, mpack, tor, &cancel, &tx).await?
+    else {
+        return Ok(cancelled("download"));
+    };
 
     let staging_dir =
         runtimes_dir.join(format!(".staging-{}-{}", pack.id, Uuid::new_v4().simple()));
@@ -1826,13 +1697,8 @@ async fn download_and_install_pack(
     .await?;
     let first_part_sha = match io_res {
         Ok(prefix) => prefix,
-        Err(err) if err == "cancelled" => {
-            return Err(PackOpOutcome::Early(
-                inspect_single_pack_readonly(&data_dir, pack.id),
-                format!("Cancelled installation for '{title}'."),
-            ));
-        }
-        Err(err) => return Err(err.into()),
+        Err(err) if err == "cancelled" => return Ok(cancelled("installation")),
+        Err(err) => return Err(err),
     };
 
     let bytes_on_disk = inspect_single_pack_readonly(&data_dir, pack.id)
@@ -1857,20 +1723,14 @@ async fn download_and_install_pack(
 
 async fn stream_pack_archive(
     pack: RuntimePackSpec,
-    output: (&Path, fs::File),
-    archive: (&str, u64),
-    tor: (bool, Option<String>),
-    cancel: &Arc<AtomicBool>,
+    mut part_file: fs::File,
+    archive: &RuntimeManifestPack,
+    (must_use_tor, tor_proxy): (bool, Option<String>),
+    cancel: &AtomicBool,
     tx: &smol::channel::Sender<PackWorkerEvent>,
-) -> Result<u64, PackOpOutcome> {
-    let ((data_dir, mut part_file), (archive_url, archive_size), (must_use_tor, tor_proxy), title) =
-        (output, archive, tor, pack.title);
-    let cancelled = || {
-        PackOpOutcome::Early(
-            inspect_single_pack_readonly(data_dir, pack.id),
-            format!("Cancelled download for '{title}'."),
-        )
-    };
+) -> Result<Option<u64>, String> {
+    let title = pack.title;
+    let archive_size = archive.archive_size;
     let tor_resolver = TorSocksResolver::new(tor_proxy);
     let client = tor_resolver
         .build_http_client(
@@ -1883,10 +1743,10 @@ async fn stream_pack_archive(
         )
         .map_err(|err| format!("Could not initialize download transport for '{title}': {err}"))?;
 
-    let (mut current_url, mut resp) = (archive_url.to_owned(), None);
+    let (mut current_url, mut resp) = (archive.archive_url.trim().to_owned(), None);
     for _ in 0..6 {
         if cancel.load(Ordering::SeqCst) {
-            return Err(cancelled());
+            return Ok(None);
         }
         let r = client
             .get(&current_url)
@@ -1907,39 +1767,41 @@ async fn stream_pack_archive(
             continue;
         }
         if !(200..300).contains(&status) {
-            return Err(format!("Download server returned HTTP {status} for '{title}'.").into());
+            return Err(format!(
+                "Download server returned HTTP {status} for '{title}'."
+            ));
         }
         resp = Some(r);
         break;
     }
     let mut response =
         resp.ok_or_else(|| format!("Too many redirects while downloading '{title}'."))?;
-    let expected_total = if archive_size > 0 {
-        archive_size
+    let (total_bytes, size_limit) = if archive_size > 0 {
+        (archive_size, archive_size.min(MAX_PACK_ARCHIVE_BYTES))
     } else {
-        response.content_length().unwrap_or(pack.size_bytes)
-    };
-    let size_limit = if archive_size > 0 {
-        archive_size.min(MAX_PACK_ARCHIVE_BYTES)
-    } else {
-        MAX_PACK_ARCHIVE_BYTES
+        (
+            response.content_length().unwrap_or(pack.size_bytes),
+            MAX_PACK_ARCHIVE_BYTES,
+        )
     };
     if response.content_length().is_some_and(|n| n > size_limit) {
-        return Err(format!("Archive size for '{title}' exceeds manifest limit.").into());
+        return Err(format!(
+            "Archive size for '{title}' exceeds manifest limit."
+        ));
     }
     let mut written = 0u64;
-    let send_progress = |bytes_done| {
-        let _ = tx.try_send(PackWorkerEvent::Progress {
+    let progress = |bytes_done| {
+        PackWorkerEvent::Progress(RuntimePackStatus::Downloading {
             bytes_done,
-            total_bytes: expected_total,
+            total_bytes,
             via_tor: must_use_tor,
-        });
+        })
     };
-    send_progress(0);
+    let _ = tx.try_send(progress(0));
     let mut last_progress = Instant::now();
     while let Some(chunk) = {
         if cancel.load(Ordering::SeqCst) {
-            return Err(cancelled());
+            return Ok(None);
         }
         response
             .chunk()
@@ -1948,13 +1810,15 @@ async fn stream_pack_archive(
     } {
         written = written.saturating_add(chunk.len() as u64);
         if written > size_limit {
-            return Err(format!("Archive stream for '{title}' exceeded pinned size cap.").into());
+            return Err(format!(
+                "Archive stream for '{title}' exceeded pinned size cap."
+            ));
         }
         part_file
             .write_all(chunk.as_ref())
             .map_err(|e| format!("Failed writing staging archive for '{title}': {e}"))?;
         if last_progress.elapsed() >= Duration::from_millis(100) {
-            send_progress(written);
+            let _ = tx.try_send(progress(written));
             last_progress = Instant::now();
         }
     }
@@ -1966,17 +1830,10 @@ async fn stream_pack_archive(
             "Archive size mismatch for '{title}' (expected {}, got {}).",
             format_bytes(archive_size),
             format_bytes(written)
-        )
-        .into());
+        ));
     }
-    let _ = tx
-        .send(PackWorkerEvent::Progress {
-            bytes_done: written,
-            total_bytes: expected_total,
-            via_tor: must_use_tor,
-        })
-        .await;
-    Ok(written)
+    let _ = tx.send(progress(written)).await;
+    Ok(Some(written))
 }
 
 fn extract_verify_and_install_blocking(
@@ -2153,9 +2010,7 @@ impl WorkspaceWindow {
                     format!("{idle_id_prefix}-remove-{}", pack.id),
                     "Remove",
                     Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| {
-                        this.remove_runtime_pack_from_disk(pack, cx);
-                    }),
+                    cx.listener(move |this, _, _, cx| this.remove_runtime_pack_from_disk(pack, cx)),
                 ));
             }
             buttons.into_any_element()
@@ -2174,17 +2029,18 @@ impl WorkspaceWindow {
         let manifest_pair = load_runtime_manifest_readonly(data_dir);
         let mut removed_any = false;
         let mut refused_symlink = false;
-        let mut remove_err: Option<String> = None;
+        let mut remove_err = None;
+        let mut record = |result: io::Result<()>| match result {
+            Ok(()) => removed_any = true,
+            Err(err) => remove_err = Some(err),
+        };
         if is_directory_pack(pack.id) {
             let root = data_dir.join("runtime-packs");
             let dir = root.join(pack.id);
             if reject_symlink_path(&root).is_err() || reject_symlink_path(&dir).is_err() {
                 refused_symlink = true;
             } else if dir.is_dir() {
-                match fs::remove_dir_all(&dir) {
-                    Ok(()) => removed_any = true,
-                    Err(e) => remove_err = Some(e.to_string()),
-                }
+                record(fs::remove_dir_all(&dir));
             }
         } else {
             let runtimes_root = data_dir.join("runtimes");
@@ -2214,38 +2070,31 @@ impl WorkspaceWindow {
                         continue;
                     }
                     if path.is_file() {
-                        match fs::remove_file(&path) {
-                            Ok(()) => removed_any = true,
-                            Err(e) => remove_err = Some(e.to_string()),
-                        }
+                        record(fs::remove_file(&path));
                     }
                 }
             }
         }
-        if let Some(err) = remove_err {
-            format!("Could not remove '{}' from disk: {err}", pack.title)
-        } else if refused_symlink && removed_any {
-            format!(
-                "Removed some files for '{}', but refused to remove a path containing a symlink.",
-                pack.title
-            )
-        } else if refused_symlink {
-            format!(
-                "Refused to remove '{}' because the path contains a symlink.",
-                pack.title
-            )
-        } else if removed_any {
-            format!("Removed '{}' from user data directory.", pack.title)
-        } else {
-            format!(
-                "'{}' is bundled with the app or has no removable user files.",
-                pack.title
-            )
+        let title = pack.title;
+        match (remove_err, refused_symlink, removed_any) {
+            (Some(err), _, _) => format!("Could not remove '{title}' from disk: {err}"),
+            (_, true, true) => format!(
+                "Removed some files for '{title}', but refused to remove a path containing a symlink."
+            ),
+            (_, true, false) => {
+                format!("Refused to remove '{title}' because the path contains a symlink.")
+            }
+            (_, false, true) => format!("Removed '{title}' from user data directory."),
+            (_, false, false) => {
+                format!("'{title}' is bundled with the app or has no removable user files.")
+            }
         }
     }
 
-    fn emit_runtime_pack_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
-        RuntimePacksGlobal::update_win(cx, &self.window_id, |st| st.last_notice = notice);
+    fn emit_runtime_pack_notice(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
+        RuntimePacksGlobal::update_win(cx, &self.window_id, |st| {
+            st.last_notice = Some(notice.into())
+        });
         cx.notify();
     }
 
@@ -2256,10 +2105,7 @@ impl WorkspaceWindow {
         let d = self.service.data_dir();
         RuntimePacksGlobal::rescan_idle_packs(&self.window_id, &d, cx);
         let _ = self.service.workspace_refresh_execution_guest();
-        self.emit_runtime_pack_notice(
-            Some("Rescanned installed runtime packs on disk (read-only).".into()),
-            cx,
-        );
+        self.emit_runtime_pack_notice("Rescanned installed runtime packs on disk (read-only).", cx);
     }
 
     pub(crate) fn cancel_runtime_pack_operation(
@@ -2269,10 +2115,7 @@ impl WorkspaceWindow {
     ) {
         let d = self.service.data_dir();
         RuntimePacksGlobal::cancel_pack(&self.window_id, &d, pack.id, cx);
-        self.emit_runtime_pack_notice(
-            Some(format!("Cancelled operation for '{}'.", pack.title)),
-            cx,
-        );
+        self.emit_runtime_pack_notice(format!("Cancelled operation for '{}'.", pack.title), cx);
     }
 
     pub(crate) fn start_runtime_pack_check_or_install(
@@ -2293,34 +2136,26 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let Ok(snap) = self.service.snapshot() else {
-            return self.emit_runtime_pack_notice(
-                Some("Could not check workspace settings. Try again.".into()),
-                cx,
-            );
+            return self
+                .emit_runtime_pack_notice("Could not check workspace settings. Try again.", cx);
         };
         let policy = PackPolicy::from_snapshot(&snap);
         if self.is_any_break_ui_active(cx)
             || policy != PackPolicy::from_session(self.session.read(cx))
         {
             return self.emit_runtime_pack_notice(
-                Some("Check the current workspace before changing packs.".into()),
+                "Check the current workspace before changing packs.",
                 cx,
             );
         }
         if snap.locked {
-            return self.emit_runtime_pack_notice(
-                Some("Unlock Cloak to manage runtime packs.".into()),
-                cx,
-            );
+            return self.emit_runtime_pack_notice("Unlock Cloak to manage runtime packs.", cx);
         }
         let data_dir = self.service.data_dir();
         let win_id = self.window_id.clone();
         if RuntimePacksGlobal::pack_in_use(&data_dir, pack.id, cx) {
             return self.emit_runtime_pack_notice(
-                Some(format!(
-                    "An operation for '{}' is already in progress.",
-                    pack.title
-                )),
+                format!("An operation for '{}' is already in progress.", pack.title),
                 cx,
             );
         }
@@ -2331,10 +2166,8 @@ impl WorkspaceWindow {
         let is_network_download = !removing
             && (force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk());
         if (removing || is_network_download) && self.service.has_external_readonly_host() {
-            return self.emit_runtime_pack_notice(
-                Some("Runtime packs are read-only in this workspace.".into()),
-                cx,
-            );
+            return self
+                .emit_runtime_pack_notice("Runtime packs are read-only in this workspace.", cx);
         }
         if is_network_download && pack.id == "linux_vm" {
             let live_avail = host_isolated_check_availability(&data_dir);
@@ -2350,9 +2183,7 @@ impl WorkspaceWindow {
             };
             if let Some(reason) = blocked_reason {
                 return self.emit_runtime_pack_notice(
-                    Some(format!(
-                        "{reason} File review, apply, and undo stay available everywhere."
-                    )),
+                    format!("{reason} File review, apply, and undo stay available everywhere."),
                     cx,
                 );
             }
@@ -2366,7 +2197,7 @@ impl WorkspaceWindow {
                         .insert(pack.id, RuntimePackStatus::Error(msg.clone()));
                 });
             }
-            return self.emit_runtime_pack_notice(Some(msg), cx);
+            return self.emit_runtime_pack_notice(msg, cx);
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2403,7 +2234,8 @@ impl WorkspaceWindow {
                     cancel_worker,
                     tx,
                 )
-                .await;
+                .await
+                .unwrap_or_else(pack_err);
                 (Some(status), notice)
             };
             let (disk, meta) = inspect_single_pack_and_meta_readonly(&data_dir, pack.id);
@@ -2442,16 +2274,19 @@ impl WorkspaceWindow {
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
+            let is_current = |this: &Self, cx: &App| {
+                RuntimePacksGlobal::get_win(cx, &this.window_id).is_some_and(|st| {
+                    st.policy_gen == policy_gen
+                        && st
+                            .active_jobs
+                            .get(pack.id)
+                            .is_some_and(|job| job.pack_gen == pack_gen)
+                })
+            };
             let mut done = false;
             while let Ok(ev) = rx.recv().await {
                 let _ = weak.update(cx, |this, cx| {
-                    if !RuntimePacksGlobal::is_job_current(
-                        &this.window_id,
-                        pack.id,
-                        policy_gen,
-                        pack_gen,
-                        cx,
-                    ) {
+                    if !is_current(this, cx) {
                         done = true;
                         return;
                     }
@@ -2470,20 +2305,9 @@ impl WorkspaceWindow {
                     }
                     let wid = this.window_id.clone();
                     match ev {
-                        PackWorkerEvent::Progress {
-                            bytes_done,
-                            total_bytes,
-                            via_tor,
-                        } => {
+                        PackWorkerEvent::Progress(status) => {
                             RuntimePacksGlobal::update_win(cx, &wid, |st| {
-                                st.statuses.insert(
-                                    pack.id,
-                                    RuntimePackStatus::Downloading {
-                                        bytes_done,
-                                        total_bytes,
-                                        via_tor,
-                                    },
-                                );
+                                st.statuses.insert(pack.id, status);
                             });
                             cx.notify();
                         }
@@ -2494,14 +2318,12 @@ impl WorkspaceWindow {
                         } => {
                             done = true;
                             RuntimePacksGlobal::update_win(cx, &wid, |st| {
-                                st.active_jobs.remove(pack.id);
-                                st.statuses.insert(pack.id, status);
-                                st.card_meta.insert(pack.id, meta);
+                                st.finish_job(pack.id, status, meta);
                             });
                             if pack.id == "linux_vm" {
                                 let _ = this.service.workspace_refresh_execution_guest();
                             }
-                            this.emit_runtime_pack_notice(Some(notice), cx);
+                            this.emit_runtime_pack_notice(notice, cx);
                         }
                     }
                 });
@@ -2511,20 +2333,14 @@ impl WorkspaceWindow {
             }
             if !done {
                 let _ = weak.update(cx, |this, cx| {
-                    if RuntimePacksGlobal::is_job_current(
-                        &this.window_id,
-                        pack.id,
-                        policy_gen,
-                        pack_gen,
-                        cx,
-                    ) {
+                    if is_current(this, cx) {
                         let d = this.service.data_dir();
                         RuntimePacksGlobal::cancel_pack(&this.window_id, &d, pack.id, cx);
                         this.emit_runtime_pack_notice(
-                            Some(format!(
+                            format!(
                                 "Runtime pack worker stopped unexpectedly for '{}'.",
                                 pack.title
-                            )),
+                            ),
                             cx,
                         );
                     }

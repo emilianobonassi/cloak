@@ -33,7 +33,7 @@ use cloak_core::storage::{
 use cloak_desktop_service::domains::legacy_chat_import::{
     LegacyChatImportReport, LegacyChatSource, LegacyStoreKind,
 };
-use cloak_desktop_service::{LifecycleEvent, SecretsBrokerRuntimeSnapshot};
+use cloak_desktop_service::{DesktopService, LifecycleEvent, SecretsBrokerRuntimeSnapshot};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row, banner, btn,
     btn_pair, choice_btn, col, end_truncate, format_bytes, grouped_rows, header_bar, human_plural,
@@ -122,6 +122,48 @@ enum InboxMutation {
     Delete,
 }
 
+#[derive(Clone, Copy)]
+enum BrokerAction {
+    Refresh,
+    Start,
+    Stop,
+    RevokeAll,
+    GitSigningOnly(bool),
+}
+
+impl BrokerAction {
+    fn run(
+        self,
+        svc: &DesktopService,
+    ) -> Result<(SecretsBrokerRuntimeSnapshot, Option<String>), String> {
+        let (snap, notice) = match self {
+            Self::Refresh => return Ok((svc.secrets_broker_snapshot(), None)),
+            Self::Start => {
+                let snap = svc.secrets_broker_start()?;
+                let pid = snap.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+                let notice = format!(
+                    "Secrets & SSH Broker listening on owner-only sockets{pid}: {}",
+                    snap.secrets_socket_path
+                );
+                (snap, notice)
+            }
+            Self::Stop => (
+                svc.secrets_broker_stop(),
+                "Secrets & SSH Broker stopped. Timed approvals revoked.".into(),
+            ),
+            Self::RevokeAll => (
+                svc.secrets_broker_revoke_all(),
+                "Revoked all timed SSH and 1Password approvals.".into(),
+            ),
+            Self::GitSigningOnly(enabled) => (
+                svc.secrets_broker_set_git_signing_only(enabled)?,
+                format!("Saved git_signing_only={enabled} and revoked active approvals."),
+            ),
+        };
+        Ok((snap, Some(notice)))
+    }
+}
+
 impl WorkspaceWindow {
     fn local_unlocked_generation(&self, cx: &App) -> Option<u64> {
         if self.session.read(cx).locked {
@@ -129,6 +171,13 @@ impl WorkspaceWindow {
         }
         let live = self.service.snapshot().ok()?;
         (!live.locked).then_some(live.service_generation)
+    }
+
+    fn local_action_generation(&self, cx: &App) -> Option<u64> {
+        if self.is_any_break_ui_active(cx) {
+            return None;
+        }
+        self.local_unlocked_generation(cx)
     }
 
     fn copy_with_local_notice(&mut self, text: String, notice: String, cx: &mut Context<Self>) {
@@ -140,9 +189,7 @@ impl WorkspaceWindow {
     }
 
     fn guard_inbox_mutation_dir(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
-        if self.is_any_break_ui_active(cx) || self.local_unlocked_generation(cx).is_none() {
-            return None;
-        }
+        self.local_action_generation(cx)?;
         let data_dir = self.service.data_dir();
         if let Err(err) = reject_symlink_path(&data_dir.join("private-inbox").join("items.json")) {
             self.sync_private_inbox_from_disk(true, cx);
@@ -174,18 +221,14 @@ impl WorkspaceWindow {
             return;
         }
         let live_stamp = file_stamp(&items_path);
-        let (needs_load, same_corrupt) = {
-            let ui = ui_ent.read(cx);
-            let same = ui.inbox_file_stamp == live_stamp;
-            (
-                force || !ui.inbox_disk_loaded || !same,
-                ui.inbox_corrupt_notice.is_some() && same && live_stamp.is_some(),
-            )
-        };
-        if !needs_load {
+        let ui = ui_ent.read(cx);
+        let same = ui.inbox_file_stamp == live_stamp;
+        if !force && ui.inbox_disk_loaded && same {
             return;
         }
-        if same_corrupt
+        if same
+            && live_stamp.is_some()
+            && ui.inbox_corrupt_notice.is_some()
             && read_bounded_regular_file_if_present(&items_path, 4 * 1024 * 1024, "private inbox")
                 .ok()
                 .flatten()
@@ -291,16 +334,16 @@ impl WorkspaceWindow {
                 .delete(uid)
                 .map(|()| "Deleted item from Private Inbox.".into()),
         };
-        match res {
-            Ok(msg) => {
-                self.sync_private_inbox_from_disk(true, cx);
-                self.set_local_status_notice(msg, cx);
-            }
-            Err(err) => {
-                self.sync_private_inbox_from_disk(false, cx);
-                self.set_local_status_notice(err.to_string(), cx);
-            }
-        }
+        self.finish_inbox_mutation(res, cx);
+    }
+
+    fn finish_inbox_mutation(
+        &mut self,
+        result: Result<String, impl ToString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_private_inbox_from_disk(result.is_ok(), cx);
+        self.set_local_status_notice(result.unwrap_or_else(|err| err.to_string()), cx);
     }
 
     fn save_private_inbox_note(
@@ -327,22 +370,15 @@ impl WorkspaceWindow {
             );
         }
         let mut store = PrivateInboxStore::open(&data_dir);
-        match store.add_item(None, body, PrivateInboxSource::Note, None) {
-            Ok(added) => {
+        let result = store
+            .add_item(None, body, PrivateInboxSource::Note, None)
+            .map(|added| {
                 if let Some(inp) = note_input {
                     inp.update(cx, |s, cx| s.set_value("", window, cx));
                 }
-                self.sync_private_inbox_from_disk(true, cx);
-                self.set_local_status_notice(
-                    format!("Saved '{}' to Private Inbox.", added.title),
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.sync_private_inbox_from_disk(false, cx);
-                self.set_local_status_notice(err.to_string(), cx);
-            }
-        }
+                format!("Saved '{}' to Private Inbox.", added.title)
+            });
+        self.finish_inbox_mutation(result, cx);
     }
 
     pub(crate) fn render_local_inbox_page(
@@ -352,18 +388,13 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         self.sync_private_inbox_from_disk(false, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (items, refused_notice, corrupt_notice, inbox_scroll, selected_id, note_input) = {
-            let break_mode = self.break_ui_mode(cx);
-            let ui = ui_ent.read(cx);
-            (
-                inbox_items_for_mode(&ui.inbox_items, break_mode),
-                ui.inbox_refused_notice.clone(),
-                ui.inbox_corrupt_notice.clone(),
-                ui.inbox_scroll.clone(),
-                ui.inbox_selected_id.clone(),
-                ui.inbox_note_input.clone(),
-            )
-        };
+        let ui = ui_ent.read(cx);
+        let items = inbox_items_for_mode(&ui.inbox_items, self.break_ui_mode(cx));
+        let refused_notice = ui.inbox_refused_notice.clone();
+        let corrupt_notice = ui.inbox_corrupt_notice.clone();
+        let inbox_scroll = ui.inbox_scroll.clone();
+        let selected_id = ui.inbox_selected_id.clone();
+        let note_input = ui.inbox_note_input.clone();
         let selected_entry = selected_id
             .as_deref()
             .and_then(|sid| items.iter().find(|i| i.id == sid))
@@ -469,7 +500,7 @@ impl WorkspaceWindow {
     }
 
     fn capture_knowledge_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.is_any_break_ui_active(cx) || self.local_unlocked_generation(cx).is_none() {
+        if self.local_action_generation(cx).is_none() {
             return;
         }
         let store = match self.local_snapshot_store() {
@@ -481,20 +512,18 @@ impl WorkspaceWindow {
         };
         let payload = serde_json::to_string_pretty(&self.service.preferences_snapshot())
             .unwrap_or_else(|_| "{}".into());
-        match store.capture(
+        let notice = match store.capture(
             KnowledgeSnapshotKind::Combined,
             "Manual local workspace snapshot",
             &payload,
         ) {
             Ok(meta) => {
-                let sha: String = meta.sha256.chars().take(16).collect();
-                let existed = local_ui_entity(&self.window_id, cx)
-                    .read(cx)
-                    .snapshots
-                    .iter()
-                    .any(|e| e.id == meta.id.to_string());
+                let id = meta.id.to_string();
+                let ent = local_ui_entity(&self.window_id, cx);
+                let existed = ent.read(cx).snapshots.iter().any(|e| e.id == id);
                 self.sync_snapshots_from_disk(true, cx);
-                let msg = if existed {
+                if existed {
+                    let sha: String = meta.sha256.chars().take(16).collect();
                     format!(
                         "Workspace unchanged since latest snapshot (sha256:{sha} deduplicated)."
                     )
@@ -502,12 +531,11 @@ impl WorkspaceWindow {
                     "Captured owner-only 0600 Knowledge Snapshot \
                      (SHA-256 deduplicated, max 50 retained)."
                         .into()
-                };
-                self.set_local_status_notice(msg, cx);
+                }
             }
-            Err(e) => self
-                .set_local_status_notice(format!("Could not capture Knowledge Snapshot: {e}"), cx),
-        }
+            Err(e) => format!("Could not capture Knowledge Snapshot: {e}"),
+        };
+        self.set_local_status_notice(notice, cx);
     }
 
     pub(crate) fn render_local_memory_and_projects(
@@ -518,14 +546,9 @@ impl WorkspaceWindow {
         self.sync_snapshots_from_disk(false, cx);
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (snaps, snaps_scroll) = {
-            let break_mode = self.break_ui_mode(cx);
-            let ui = ui_ent.read(cx);
-            (
-                snapshots_for_mode(&ui.snapshots, break_mode),
-                ui.snapshots_scroll.clone(),
-            )
-        };
+        let ui = ui_ent.read(cx);
+        let snaps = snapshots_for_mode(&ui.snapshots, self.break_ui_mode(cx));
+        let snaps_scroll = ui.snapshots_scroll.clone();
         let blocked = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
         let actions = btn_pair(
             btn(
@@ -534,22 +557,14 @@ impl WorkspaceWindow {
                 Btn::Primary,
                 blocked,
                 cx.listener(|this, _, _, cx| {
-                    if this.is_any_break_ui_active(cx)
-                        || this.local_unlocked_generation(cx).is_none()
-                    {
+                    if this.local_action_generation(cx).is_none() {
                         return;
                     }
-                    match this.service.workspace_try_juniper_sample() {
-                        Ok(_) => this.set_local_status_notice(
-                            "Opened Juniper Pottery sample in a new local chat.".into(),
-                            cx,
-                        ),
-                        Err(e) => this.set_local_status_notice(
-                            format!("Could not open Juniper sample: {e}"),
-                            cx,
-                        ),
-                    }
-                    cx.notify();
+                    let notice = match this.service.workspace_try_juniper_sample() {
+                        Ok(_) => "Opened Juniper Pottery sample in a new local chat.".into(),
+                        Err(e) => format!("Could not open Juniper sample: {e}"),
+                    };
+                    this.set_local_status_notice(notice, cx);
                 }),
             ),
             btn(
@@ -613,9 +628,7 @@ impl WorkspaceWindow {
                                 Btn::Danger,
                                 blocked,
                                 cx.listener(move |this, _, _, cx| {
-                                    if this.is_any_break_ui_active(cx)
-                                        || this.local_unlocked_generation(cx).is_none()
-                                    {
+                                    if this.local_action_generation(cx).is_none() {
                                         return;
                                     }
                                     let _ = this.service.workspace_revoke_grant(&grant_id);
@@ -670,81 +683,50 @@ impl WorkspaceWindow {
             ))
     }
 
-    fn apply_secrets_broker_snapshot_to_ui(
-        s: &mut crate::spheres::local::state::LocalUiState,
-        snap: SecretsBrokerRuntimeSnapshot,
-    ) {
-        s.secrets_broker_running = snap.is_running;
-        s.git_signing_only = snap.git_signing_only;
-        s.secrets_broker_loaded = true;
-        s.secrets_broker_snapshot = Some(snap);
+    pub(crate) fn refresh_secrets_broker_snapshot_async(&self, cx: &mut Context<Self>) {
+        self.run_secrets_broker_action(BrokerAction::Refresh, cx);
     }
 
-    pub(crate) fn refresh_secrets_broker_snapshot_async(&self, cx: &mut Context<Self>) {
-        let Some(expected_svc_gen) = self.local_unlocked_generation(cx) else {
+    fn run_secrets_broker_action(&self, action: BrokerAction, cx: &mut Context<Self>) {
+        let pending = match action {
+            BrokerAction::Refresh => None,
+            BrokerAction::Start => Some("Starting Secrets & SSH Broker…"),
+            BrokerAction::Stop => Some("Stopping Secrets & SSH Broker…"),
+            BrokerAction::RevokeAll => Some("Revoking approvals…"),
+            BrokerAction::GitSigningOnly(_) => Some("Updating signing policy…"),
+        };
+        let refresh = matches!(action, BrokerAction::Refresh);
+        let generation = if refresh {
+            self.local_unlocked_generation(cx)
+        } else {
+            self.local_action_generation(cx)
+        };
+        let Some(expected_svc_gen) = generation else {
             return;
         };
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
-        if ent.read(cx).secrets_broker_busy {
+        if refresh && ent.read(cx).secrets_broker_busy {
             return;
         }
-        let captured_gen = ent.update(cx, |s, _| {
+        let captured_gen = ent.update(cx, |s, cx| {
             s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
-            s.secrets_broker_loaded = true;
-            s.secrets_broker_gen
-        });
-        cx.spawn(async move |weak, cx| {
-            let snap = cx
-                .background_executor()
-                .spawn(async move { svc.secrets_broker_snapshot() })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let allowed = this.local_unlocked_generation(cx) == Some(expected_svc_gen);
-                this.update_local_ui(cx, |s| {
-                    if s.secrets_broker_gen != captured_gen {
-                        return;
-                    }
-                    if allowed {
-                        Self::apply_secrets_broker_snapshot_to_ui(s, snap);
-                    } else {
-                        s.secrets_broker_loaded = false;
-                    }
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn change_secrets_broker(
-        &self,
-        pending: &'static str,
-        change: impl FnOnce(
-            &cloak_desktop_service::DesktopService,
-        ) -> Result<(SecretsBrokerRuntimeSnapshot, String), String>
-        + Send
-        + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_any_break_ui_active(cx) {
-            return;
-        }
-        let Some(expected_svc_gen) = self.local_unlocked_generation(cx) else {
-            return;
-        };
-        let svc = self.service.clone();
-        let captured_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
-            s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
-            s.secrets_broker_busy = true;
-            s.status_notice = Some(pending.into());
-            cx.notify();
+            if let Some(msg) = pending {
+                s.secrets_broker_busy = true;
+                s.status_notice = Some(msg.into());
+                cx.notify();
+            } else {
+                s.secrets_broker_loaded = true;
+            }
             s.secrets_broker_gen
         });
         cx.spawn(async move |weak, cx| {
             let (snap, notice) = cx
                 .background_executor()
                 .spawn(async move {
-                    change(&svc).unwrap_or_else(|err| (svc.secrets_broker_snapshot(), err))
+                    action
+                        .run(&svc)
+                        .unwrap_or_else(|err| (svc.secrets_broker_snapshot(), Some(err)))
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -753,72 +735,24 @@ impl WorkspaceWindow {
                     if s.secrets_broker_gen != captured_gen {
                         return;
                     }
-                    s.secrets_broker_busy = false;
+                    if !refresh {
+                        s.secrets_broker_busy = false;
+                    }
+                    s.secrets_broker_loaded = allowed;
                     if allowed {
-                        Self::apply_secrets_broker_snapshot_to_ui(s, snap);
-                        s.status_notice = Some(notice);
-                    } else {
-                        s.secrets_broker_loaded = false;
-                        if s.status_notice.as_deref() == Some(pending) {
-                            s.status_notice = None;
+                        s.secrets_broker_running = snap.is_running;
+                        s.git_signing_only = snap.git_signing_only;
+                        s.secrets_broker_snapshot = Some(snap);
+                        if notice.is_some() {
+                            s.status_notice = notice;
                         }
+                    } else if pending.is_some() && s.status_notice.as_deref() == pending {
+                        s.status_notice = None;
                     }
                 });
             });
         })
         .detach();
-    }
-
-    fn trigger_secrets_broker_toggle(&self, start: bool, cx: &mut Context<Self>) {
-        self.change_secrets_broker(
-            pick(
-                start,
-                "Starting Secrets & SSH Broker…",
-                "Stopping Secrets & SSH Broker…",
-            ),
-            move |svc| {
-                if !start {
-                    return Ok((
-                        svc.secrets_broker_stop(),
-                        "Secrets & SSH Broker stopped. Timed approvals revoked.".into(),
-                    ));
-                }
-                let snap = svc.secrets_broker_start()?;
-                let pid = snap.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
-                let notice = format!(
-                    "Secrets & SSH Broker listening on owner-only sockets{pid}: {}",
-                    snap.secrets_socket_path
-                );
-                Ok((snap, notice))
-            },
-            cx,
-        );
-    }
-
-    fn trigger_secrets_broker_revoke_all(&self, cx: &mut Context<Self>) {
-        self.change_secrets_broker(
-            "Revoking approvals…",
-            |svc| {
-                Ok((
-                    svc.secrets_broker_revoke_all(),
-                    "Revoked all timed SSH and 1Password approvals.".into(),
-                ))
-            },
-            cx,
-        );
-    }
-
-    fn trigger_secrets_broker_git_signing_only(&self, enabled: bool, cx: &mut Context<Self>) {
-        self.change_secrets_broker(
-            "Updating signing policy…",
-            move |svc| {
-                Ok((
-                    svc.secrets_broker_set_git_signing_only(enabled)?,
-                    format!("Saved git_signing_only={enabled} and revoked active approvals."),
-                ))
-            },
-            cx,
-        );
     }
 
     pub(crate) fn render_local_secrets_page(
@@ -833,20 +767,16 @@ impl WorkspaceWindow {
         if !sess.locked && !ui_ent.read(cx).secrets_broker_loaded {
             self.refresh_secrets_broker_snapshot_async(cx);
         }
-        let (busy, broker_snap, pqc_running, pqc_scroll, pqc_report) = {
-            let break_mode = self.break_ui_mode(cx);
-            let ui = ui_ent.read(cx);
-            (
-                ui.secrets_broker_busy,
-                ui.secrets_broker_snapshot.clone(),
-                ui.pqc_audit_running,
-                ui.pqc_scroll.clone(),
-                pqc_report_for_mode(ui.pqc_audit_report.clone(), break_mode),
-            )
-        };
-        let running = !sess.locked && broker_snap.as_ref().is_some_and(|s| s.is_running);
+        let ui = ui_ent.read(cx);
+        let busy = ui.secrets_broker_busy;
+        let pqc_running = ui.pqc_audit_running;
+        let pqc_scroll = ui.pqc_scroll.clone();
+        let pqc_report = pqc_report_for_mode(ui.pqc_audit_report.clone(), self.break_ui_mode(cx));
+        let snapshot = ui.secrets_broker_snapshot.clone();
+        let broker = snapshot.as_ref();
+        let running = !sess.locked && broker.is_some_and(|s| s.is_running);
         let preview = self.is_any_break_ui_active(cx);
-        let git_only = broker_snap.as_ref().is_some_and(|s| s.git_signing_only);
+        let git_only = broker.is_some_and(|s| s.git_signing_only);
         let blocked_start_reason = if sess.locked {
             Some("Session is locked. Broker sockets are stopped and approvals revoked.")
         } else if sess.offline_session_enforced {
@@ -859,45 +789,46 @@ impl WorkspaceWindow {
         } else {
             None
         };
-        let pid_badge = match broker_snap.as_ref().and_then(|s| s.pid) {
+        let pid_badge = match broker.and_then(|s| s.pid) {
             Some(pid) if running => format!("Running · PID {pid}"),
             _ => "Stopped".into(),
         };
-        let secrets_sock = broker_snap
-            .as_ref()
-            .map(|s| s.secrets_socket_path.as_str())
-            .unwrap_or("<data_dir>/op-broker/secrets.sock");
-        let agent_sock = broker_snap
-            .as_ref()
-            .map(|s| s.agent_socket_path.as_str())
-            .unwrap_or("<data_dir>/op-broker/agent.sock");
-        let upstream_sock = broker_snap
-            .as_ref()
-            .map(|s| s.upstream_agent_path.as_str())
-            .unwrap_or_else(|| match caps.os {
-                "macos" => "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
-                "windows" => r"\\.\pipe\openssh-ssh-agent",
-                _ => "~/.1password/agent.sock",
-            });
-        let upstream_avail = broker_snap
-            .as_ref()
-            .is_some_and(|s| s.upstream_agent_available);
-        let op_cli_path = broker_snap.as_ref().and_then(|s| s.op_cli_path.as_deref());
-        let configured_ssh_keys = broker_snap
-            .as_ref()
-            .map_or(0, |s| s.configured_ssh_keys_count);
-        let known_hosts_path = broker_snap
-            .as_ref()
-            .map(|s| s.known_hosts_path.as_str())
-            .unwrap_or("<data_dir>/op-broker/known_hosts");
-        let known_hosts_count = broker_snap.as_ref().map_or(0, |s| s.known_hosts_count);
-        let active_approvals_count = broker_snap.as_ref().map_or(0, |s| s.active_approvals.len());
-        let policy_error = broker_snap.as_ref().and_then(|s| s.policy_error.clone());
-        let last_error = broker_snap.as_ref().and_then(|s| s.last_error.clone());
-        let recent_audit = broker_snap
-            .as_ref()
-            .map(|s| s.recent_audit.clone())
+        let secrets_sock = broker.map_or("<data_dir>/op-broker/secrets.sock", |s| {
+            s.secrets_socket_path.as_str()
+        });
+        let agent_sock = broker.map_or("<data_dir>/op-broker/agent.sock", |s| {
+            s.agent_socket_path.as_str()
+        });
+        let default_upstream = match caps.os {
+            "macos" => "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "windows" => r"\\.\pipe\openssh-ssh-agent",
+            _ => "~/.1password/agent.sock",
+        };
+        let upstream_sock = broker.map_or(default_upstream, |s| s.upstream_agent_path.as_str());
+        let upstream_avail = broker.is_some_and(|s| s.upstream_agent_available);
+        let op_cli_path = broker.and_then(|s| s.op_cli_path.as_deref());
+        let upstream_label = match (upstream_avail, op_cli_path.is_some()) {
+            (true, true) => "Agent & op detected",
+            (true, false) => "SSH Agent detected",
+            (false, true) => "1Password CLI detected",
+            (false, false) => "Not detected",
+        };
+        let configured_ssh_keys = broker.map_or(0, |s| s.configured_ssh_keys_count);
+        let known_hosts_path = broker.map_or("<data_dir>/op-broker/known_hosts", |s| {
+            s.known_hosts_path.as_str()
+        });
+        let known_hosts_count = broker.map_or(0, |s| s.known_hosts_count);
+        let active_approvals_count = broker.map_or(0, |s| s.active_approvals.len());
+        let policy_error = broker.and_then(|s| s.policy_error.clone());
+        let last_error = broker.and_then(|s| s.last_error.clone());
+        let recent_audit = broker
+            .map(|s| s.recent_audit.as_slice())
             .unwrap_or_default();
+        let toggle = if running {
+            BrokerAction::Stop
+        } else {
+            BrokerAction::Start
+        };
 
         let broker_actions = row_wrap()
             .child(v_btn(
@@ -909,7 +840,7 @@ impl WorkspaceWindow {
                 ),
                 Btn::Primary,
                 busy || preview || (!running && blocked_start_reason.is_some()),
-                move |this, cx| this.trigger_secrets_broker_toggle(!running, cx),
+                move |this, cx| this.run_secrets_broker_action(toggle, cx),
                 cx,
             ))
             .child(v_btn(
@@ -917,7 +848,7 @@ impl WorkspaceWindow {
                 "Revoke Approvals",
                 Btn::Danger,
                 busy || preview || !running,
-                |this, cx| this.trigger_secrets_broker_revoke_all(cx),
+                |this, cx| this.run_secrets_broker_action(BrokerAction::RevokeAll, cx),
                 cx,
             ))
             .child(v_btn(
@@ -972,15 +903,7 @@ impl WorkspaceWindow {
                             active_approvals_count,
                             pick(active_approvals_count == 1, "approval", "approvals")
                         ),
-                        local_boundary_pill(
-                            &pid_badge,
-                            if running {
-                                PrivacyBadgeTone::LocalOnly
-                            } else {
-                                PrivacyBadgeTone::Neutral
-                            },
-                            cx,
-                        ),
+                        broker_pill(&pid_badge, running, cx),
                         cx,
                     ),
                     row_sub(
@@ -993,23 +916,7 @@ impl WorkspaceWindow {
                                 .map(|p| middle_truncate(p, 36))
                                 .unwrap_or_else(|| "Not detected".into())
                         ),
-                        local_boundary_pill(
-                            if upstream_avail && op_cli_path.is_some() {
-                                "Agent & op detected"
-                            } else if upstream_avail {
-                                "SSH Agent detected"
-                            } else if op_cli_path.is_some() {
-                                "1Password CLI detected"
-                            } else {
-                                "Not detected"
-                            },
-                            if upstream_avail || op_cli_path.is_some() {
-                                PrivacyBadgeTone::LocalOnly
-                            } else {
-                                PrivacyBadgeTone::Neutral
-                            },
-                            cx,
-                        ),
+                        broker_pill(upstream_label, upstream_avail || op_cli_path.is_some(), cx),
                         cx,
                     ),
                     row_sub(
@@ -1044,7 +951,7 @@ impl WorkspaceWindow {
                             if git_only { Btn::Primary } else { Btn::Ghost },
                             busy || preview || sess.locked || configured_ssh_keys == 0,
                             move |this, cx| {
-                                this.trigger_secrets_broker_git_signing_only(!git_only, cx)
+                                this.run_secrets_broker_action(BrokerAction::GitSigningOnly(!git_only), cx)
                             },
                             cx,
                         ),
@@ -1075,7 +982,7 @@ impl WorkspaceWindow {
                         Some("Secret-free rotating audit.log (owner-only 0600).".into()),
                         cx,
                     )
-                    .children(recent_audit.into_iter().take(6).enumerate().map(
+                    .children(recent_audit.iter().take(6).enumerate().map(
                         |(ix, entry)| {
                             selectable_mono(
                                 format!("secrets-audit-row-{ix}"),
@@ -1116,28 +1023,21 @@ impl WorkspaceWindow {
         narrow_320: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sess = self.session.read(cx).clone();
-        let policy = PackPolicy::from_session(&sess);
-        let host = self.host_readonly.read(cx).host.clone();
+        let policy = PackPolicy::from_session(self.session.read(cx));
         let data_dir = self.service.data_dir();
         let pack_snap =
             RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
         let pack_notice = RuntimePacksGlobal::notice(&self.window_id, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, pack_levels, packs_scroll, return_link) = {
-            let break_mode = self.break_ui_mode(cx);
-            let u = ui_ent.read(cx);
-            (
-                break_mode,
-                u.offline_pack_levels.clone(),
-                u.packs_scroll.clone(),
-                u.return_deep_link,
-            )
-        };
+        let ui = ui_ent.read(cx);
+        let break_mode = self.break_ui_mode(cx);
+        let pack_levels = ui.offline_pack_levels.clone();
+        let packs_scroll = ui.packs_scroll.clone();
+        let return_link = ui.return_deep_link;
         let tor_ready = policy.tor_available && !policy.offline;
         let packs = apply_packs_break_ui(
             build_categorized_offline_packs(
-                &host.offline_packs,
+                &self.host_readonly.read(cx).host.offline_packs,
                 &pack_snap.card_meta,
                 &pack_snap.dataset_installed,
                 &pack_snap.statuses,
@@ -1164,7 +1064,7 @@ impl WorkspaceWindow {
             ))
             .into_any_element();
 
-        local_page_shell("local-offline-packs-page")
+        let page = local_page_shell("local-offline-packs-page")
             .child(self.mount_runtime_packs_lifecycle_hook(cx))
             .when_some(return_link, |el, (ret_label, ret_url)| {
                 let ret_note = if ret_url == "cloak://chat" {
@@ -1192,10 +1092,7 @@ impl WorkspaceWindow {
                             format!("← Return to {ret_label}"),
                             Btn::Primary,
                             cx.listener(move |this, _, window, cx| {
-                                local_ui_entity(&this.window_id, cx).update(cx, |st, cx| {
-                                    st.return_deep_link = None;
-                                    cx.notify();
-                                });
+                                this.update_local_ui(cx, |st| st.return_deep_link = None);
                                 let _ = this.service.workspace_refresh_execution_guest();
                                 let _ = this.apply_deep_link(ret_url, window, cx);
                             }),
@@ -1222,13 +1119,13 @@ impl WorkspaceWindow {
                 el.child(render_inline_mode_switch_bar(
                     "offline-packs-mode-switch",
                     "Offline Pack installation",
-                    sess.security_profile,
-                    sess.offline_session_enforced,
+                    policy.profile,
+                    policy.offline,
                     cx,
                 ))
             })
             .when(
-                sess.security_profile == SecurityProfile::AnonCloud && !policy.offline,
+                policy.profile == SecurityProfile::AnonCloud && !policy.offline,
                 |el| {
                     let (tone, title, body) = if tor_ready {
                         (
@@ -1245,61 +1142,42 @@ impl WorkspaceWindow {
                     };
                     el.child(banner(tone, title, body, cx))
                 },
-            )
-            .when(packs.is_empty(), |el| {
-                el.child(render_empty_state(
+            );
+        if packs.is_empty() || break_mode == BreakUiMode::Huge {
+            return page.child(render_virtual_or_empty(
+                packs,
+                (
                     "offline-packs-empty",
                     "No Offline Packs listed",
                     "Optional packs stay hidden when empty or switch back to Live mode.",
                     None,
-                    cx,
-                ))
-            })
-            .when(break_mode == BreakUiMode::Huge && !packs.is_empty(), |el| {
-                let rows = Arc::new(packs.clone());
-                let count = rows.len();
-                el.child(render_virtual_rows(
-                    "offline-packs-huge-virtual",
-                    count,
-                    if narrow_320 { 118.0 } else { 86.0 },
-                    360.0,
-                    &packs_scroll,
-                    cx,
-                    move |_this, ix, _win, cx| {
-                        let p = &rows[ix];
-                        vrow_line(
-                            format!("pack-vrow-{}", p.id),
-                            format!(
-                                "{} · {}/{} files · {}",
-                                end_truncate(&p.name, 52),
-                                p.installed_files,
-                                p.total_files,
-                                p.size_label
-                            ),
-                            end_truncate(&p.summary, 110),
-                            quiet_value(pick(p.requires_tor, "Over Tor", "Direct HTTPS"), cx),
-                            cx,
-                        )
-                    },
-                ))
-            })
-            .when(break_mode != BreakUiMode::Huge && !packs.is_empty(), |el| {
-                el.children(OfflinePackGroup::ALL.iter().copied().filter_map(|group| {
-                    let group_packs: Vec<_> =
-                        packs.iter().filter(|p| p.group == group).cloned().collect();
-                    (!group_packs.is_empty()).then(|| {
-                        render_offline_pack_group(
-                            group,
-                            group_packs,
-                            &pack_levels,
-                            &pack_snap.statuses,
-                            policy,
-                            &data_dir,
-                            cx,
-                        )
-                    })
-                }))
-            })
+                ),
+                "offline-packs-huge-virtual",
+                (if narrow_320 { 118.0 } else { 86.0 }, 360.0),
+                &packs_scroll,
+                cx,
+                |_this, p, _ix, _win, cx| {
+                    vrow_line(
+                        format!("pack-vrow-{}", p.id),
+                        pack_title(p, &end_truncate(&p.name, 52), &p.size_label),
+                        end_truncate(&p.summary, 110),
+                        quiet_value(pick(p.requires_tor, "Over Tor", "Direct HTTPS"), cx),
+                        cx,
+                    )
+                },
+            ));
+        }
+        page.children(OfflinePackGroup::ALL.iter().filter_map(|&group| {
+            render_offline_pack_group(
+                group,
+                &packs,
+                &pack_levels,
+                &pack_snap.statuses,
+                policy,
+                &data_dir,
+                cx,
+            )
+        }))
     }
 
     fn trigger_legacy_chat_import(
@@ -1308,10 +1186,7 @@ impl WorkspaceWindow {
         kind_override: Option<LegacyStoreKind>,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked
-            || self.is_any_break_ui_active(cx)
-            || !self.service.snapshot().is_ok_and(|s| !s.locked)
-        {
+        if self.local_action_generation(cx).is_none() {
             return;
         }
         let dir_override =
@@ -1331,12 +1206,7 @@ impl WorkspaceWindow {
         }
         let source = LegacyChatSource::detect_for_dir(dir_override, kind_override, false);
         let service = self.service.clone();
-        let Some(expected_svc_gen) = service
-            .snapshot()
-            .ok()
-            .filter(|s| !s.locked)
-            .map(|s| s.service_generation)
-        else {
+        let Some(expected_svc_gen) = self.local_unlocked_generation(cx) else {
             return;
         };
         let db_path = service.db_path().to_path_buf();
@@ -1379,40 +1249,9 @@ impl WorkspaceWindow {
                         crate::spheres::settings::reload_persisted_settings_if_healthy(
                             &db_path, cx,
                         );
-                        let summary = if !rep.unreadable_entries.is_empty() {
-                            format!(
-                                "Preserved {} untouched; imported {} ({} visible after relaunch); \
-                                 {} key recovery.",
-                                format_bytes(rep.bytes_preserved),
-                                human_plural(rep.records_imported, "record", "records"),
-                                rep.transcripts_visible_after_relaunch,
-                                human_plural(
-                                    rep.unreadable_entries.len(),
-                                    "locked/unreadable entry needs",
-                                    "locked/unreadable entries need"
-                                )
-                            )
-                        } else if rep.bytes_preserved == 0
-                            && rep.records_imported == 0
-                            && rep.transcripts_visible_after_relaunch == 0
-                        {
-                            "No legacy chat history found at the selected folder.".into()
-                        } else {
-                            format!(
-                                "Legacy chat import complete: {} preserved, {} imported, \
-                                 {} verified visible after relaunch.",
-                                format_bytes(rep.bytes_preserved),
-                                human_plural(rep.records_imported, "record", "records"),
-                                human_plural(
-                                    rep.transcripts_visible_after_relaunch,
-                                    "transcript",
-                                    "transcripts"
-                                )
-                            )
-                        };
+                        s.status_notice = Some(legacy_import_summary(&rep));
                         s.legacy_import_report = Some(rep);
                         s.legacy_import_error = None;
-                        s.status_notice = Some(summary);
                     }
                     Err(err) => {
                         s.legacy_import_error = Some(err.to_string());
@@ -1430,16 +1269,12 @@ impl WorkspaceWindow {
         let prefs = self.prefs.read(cx).doc.clone();
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (import_running, import_kind, import_report, import_error, import_path_input) = {
-            let ui = ui_ent.read(cx);
-            (
-                ui.legacy_import_running,
-                ui.legacy_import_kind,
-                ui.legacy_import_report.clone(),
-                ui.legacy_import_error.clone(),
-                ui.legacy_import_path_input.clone(),
-            )
-        };
+        let ui = ui_ent.read(cx);
+        let import_running = ui.legacy_import_running;
+        let import_kind = ui.legacy_import_kind;
+        let import_report = ui.legacy_import_report.clone();
+        let import_error = ui.legacy_import_error.clone();
+        let import_path_input = ui.legacy_import_path_input.clone();
         let path_for_btn = import_path_input.clone();
 
         local_page_shell("local-archive-page")
@@ -1728,10 +1563,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn trigger_offline_pqc_audit(&mut self, cx: &mut Context<Self>) {
-        if self.is_any_break_ui_active(cx) {
-            return;
-        }
-        let Some(expected_svc_gen) = self.local_unlocked_generation(cx) else {
+        let Some(expected_svc_gen) = self.local_action_generation(cx) else {
             return;
         };
         let captured_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
@@ -1764,6 +1596,15 @@ impl WorkspaceWindow {
         })
         .detach();
     }
+}
+
+fn broker_pill(label: &str, available: bool, cx: &App) -> Div {
+    let tone = if available {
+        PrivacyBadgeTone::LocalOnly
+    } else {
+        PrivacyBadgeTone::Neutral
+    };
+    local_boundary_pill(label, tone, cx)
 }
 
 fn render_inbox_detail_card(
@@ -1818,30 +1659,24 @@ fn render_inbox_row(
     read_only: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
-    let (item_id, slug, promoted, status) = (
-        item.id.clone(),
-        safe_library_slug(&item.title),
-        item.promoted,
-        item.status,
-    );
-    let can_edit = item.is_live && !read_only;
+    let item_id = &item.id;
+    let status = item.status;
     let is_open = selected_id == Some(item_id.as_str());
-    let mk_mut = |prefix: &'static str,
-                  label: &'static str,
-                  kind: Btn,
-                  disabled: bool,
-                  op: InboxMutation,
-                  cx: &mut Context<WorkspaceWindow>| {
-        let id_c = item_id.clone();
+    let mutation_btn = |prefix: &str, label: &'static str, kind: Btn, op: InboxMutation| {
+        let id = item_id.clone();
+        let disabled = read_only
+            || !item.is_live
+            || (item.promoted && matches!(op, InboxMutation::Promote(_)));
         btn(
-            format!("{prefix}-{item_id}"),
+            format!("inbox-{prefix}-{id}"),
             label,
             kind,
             disabled,
-            cx.listener(move |this, _, _, cx| this.apply_inbox_mutation(&id_c, op.clone(), cx)),
+            cx.listener(move |this, _, _, cx| this.apply_inbox_mutation(&id, op.clone(), cx)),
         )
     };
-    let (id_open, body_copy) = (item_id.clone(), item.content.clone());
+    let id_open = item_id.clone();
+    let body_copy = item.content.clone();
     let next_st = if status == "Inbox" {
         PrivateInboxStatus::Triaged
     } else {
@@ -1884,39 +1719,31 @@ fn render_inbox_row(
                 );
             }),
         ))
-        .child(mk_mut(
-            "inbox-handle",
+        .child(mutation_btn(
+            "handle",
             pick(status == "Inbox", "Mark Handled", "Reopen"),
             Btn::Ghost,
-            !can_edit,
             InboxMutation::SetStatus(next_st),
-            cx,
         ))
         .when(status != "Archived", |row| {
-            row.child(mk_mut(
-                "inbox-archive",
+            row.child(mutation_btn(
+                "archive",
                 "Archive",
                 Btn::Ghost,
-                !can_edit,
                 InboxMutation::SetStatus(PrivateInboxStatus::Archived),
-                cx,
             ))
         })
-        .child(mk_mut(
-            "inbox-promote",
-            pick(promoted, "Promoted", "Promote"),
+        .child(mutation_btn(
+            "promote",
+            pick(item.promoted, "Promoted", "Promote"),
             Btn::Primary,
-            !can_edit || promoted,
-            InboxMutation::Promote(slug),
-            cx,
+            InboxMutation::Promote(safe_library_slug(&item.title)),
         ))
-        .child(mk_mut(
-            "inbox-delete",
+        .child(mutation_btn(
+            "delete",
             "Delete",
             Btn::Danger,
-            !can_edit,
             InboxMutation::Delete,
-            cx,
         ));
     if narrow_320 {
         return div()
@@ -2029,40 +1856,26 @@ fn render_pqc_report(
         .into_any_element()
 }
 
-fn render_pack_card_shell(
-    pid: &str,
-    title: String,
-    subtitle: String,
-    footnote: &'static str,
-    controls: AnyElement,
-    source_url: &str,
-    cx: &mut Context<WorkspaceWindow>,
-) -> Stateful<Div> {
-    section_card(format!("pack-card-{pid}"), title, Some(subtitle.into()), cx)
-        .child(
-            wrap_bar()
-                .justify_between()
-                .child(quiet_value(footnote, cx))
-                .child(controls),
-        )
-        .child(render_wrapped_url_row(
-            format!("pack-url-{pid}"),
-            "Verified source URL",
-            source_url,
-            cx,
-        ))
+fn pack_title(pack: &CategorizedOfflinePack, name: &str, detail: &str) -> String {
+    format!(
+        "{name} · {}/{} files · {detail}",
+        pack.installed_files, pack.total_files
+    )
 }
 
 fn render_offline_pack_group(
     group: OfflinePackGroup,
-    group_packs: Vec<CategorizedOfflinePack>,
+    packs: &[CategorizedOfflinePack],
     pack_levels: &BTreeMap<String, u8>,
     runtime_statuses: &BTreeMap<&'static str, RuntimePackStatus>,
     policy: PackPolicy,
     data_dir: &Path,
     cx: &mut Context<WorkspaceWindow>,
-) -> Div {
-    col()
+) -> Option<Div> {
+    let mut matching = packs.iter().filter(|p| p.group == group).peekable();
+    matching.peek()?;
+    let checking = RuntimePackStatus::Refreshing(BreakUiMode::Normal);
+    let section = col()
         .child(section_sub(group.title(), group.subtitle(), cx))
         .when(group == OfflinePackGroup::PrivateMoneyTor, |el| {
             el.child(banner(
@@ -2072,117 +1885,151 @@ fn render_offline_pack_group(
                  Tor must be running and Offline Session must be off.",
                 cx,
             ))
-        })
-        .children(group_packs.into_iter().map(|pack| {
-            let pid = pack.id.clone();
-            if let Some(spec) = find_runtime_pack_spec(&pack.id) {
-                let st = runtime_statuses
-                    .get(spec.id)
-                    .cloned()
-                    .unwrap_or(RuntimePackStatus::NotInstalled);
-                let view = pack_action_view(spec, &st, policy);
-                let action_el = WorkspaceWindow::render_runtime_pack_action_btn(
-                    spec,
-                    &view,
-                    "pack-install",
-                    Btn::Primary,
-                    cx,
-                );
-                return render_pack_card_shell(
-                    &pid,
-                    format!(
-                        "{} · {}/{} files · {}",
-                        spec.title, pack.installed_files, pack.total_files, view.status_label
-                    ),
-                    view.summary_note,
-                    pick(
-                        spec.requires_tor,
-                        "Transport: Over Tor only (opt-in · SHA-256 verified)",
-                        "Signed runtime bundle (SHA-256 verified before activation)",
-                    ),
-                    action_el,
-                    &pack.source_url,
-                    cx,
-                );
-            }
-
-            let active_level = pack_levels.get(&pid).copied().unwrap_or(1);
-            let has_tiers = matches!(pid.as_str(), "devdocs" | "kiwix" | "courtlistener");
-            let installed_all = pack.total_files > 0 && pack.installed_files >= pack.total_files;
-            let drop_dir = data_dir.join("offline-data").join(&pid);
-            let (pname, src_url) = (pack.name.clone(), pack.source_url.clone());
-            let action_el = if installed_all {
-                btn(
-                    format!("pack-install-{pid}"),
-                    "Installed",
-                    Btn::Ghost,
-                    true,
-                    cx.listener(|_, _, _, _| {}),
-                )
-            } else {
-                act_btn(
-                    format!("pack-install-{pid}"),
-                    "Copy Source URL",
-                    Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| {
-                        let tier_note = if has_tiers {
-                            format!(" (tier L{active_level})")
-                        } else {
-                            String::new()
-                        };
-                        this.copy_with_local_notice(
-                            src_url.clone(),
-                            format!(
-                                "Copied verified source URL for {pname}{tier_note}. \
-                                 Place offline files in {} and click Rescan Disk.",
-                                drop_dir.display()
-                            ),
-                            cx,
-                        );
-                    }),
-                )
-            };
-            let controls = row_wrap()
-                .max_w_full()
-                .min_w_0()
-                .gap_1()
-                .when(has_tiers, |el| {
-                    el.children([1u8, 2, 3, 4].into_iter().map(|lvl| {
-                        let pid_c = pid.clone();
-                        choice_btn(
-                            format!("pack-tier-{pid_c}-{lvl}"),
-                            format!("L{lvl}"),
-                            lvl == active_level,
-                            cx.listener(move |this, _, _, cx| {
-                                let p = pid_c.clone();
-                                this.update_local_ui(cx, |s| {
-                                    s.offline_pack_levels.insert(p, lvl);
-                                });
-                            }),
-                        )
-                    }))
-                })
-                .child(action_el)
-                .into_any_element();
-            render_pack_card_shell(
-                &pid,
-                format!(
-                    "{} · {}/{} files · {}",
-                    pack.name, pack.installed_files, pack.total_files, pack.size_label
-                ),
-                pack.summary,
-                if pack.requires_tor {
-                    "Transport: Over Tor only (opt-in)"
-                } else if pack.searchable {
-                    "Searchable in Local chats once installed"
-                } else {
-                    "Offline reference dataset"
-                },
+        });
+    let cards = matching.map(|pack| {
+        let pid = &pack.id;
+        let (title, summary, footnote, controls) = if let Some(spec) = find_runtime_pack_spec(pid) {
+            let status = runtime_statuses.get(spec.id).unwrap_or(&checking);
+            let view = pack_action_view(spec, status, policy);
+            let controls = WorkspaceWindow::render_runtime_pack_action_btn(
+                spec,
+                &view,
+                "pack-install",
+                Btn::Primary,
+                cx,
+            );
+            let note = pick(
+                spec.requires_tor,
+                "Transport: Over Tor only (opt-in · SHA-256 verified)",
+                "Signed runtime bundle (SHA-256 verified before activation)",
+            );
+            (
+                pack_title(pack, spec.title, &view.status_label),
+                view.summary_note,
+                note,
                 controls,
+            )
+        } else {
+            let note = if pack.requires_tor {
+                "Transport: Over Tor only (opt-in)"
+            } else if pack.searchable {
+                "Searchable in Local chats once installed"
+            } else {
+                "Offline reference dataset"
+            };
+            (
+                pack_title(pack, &pack.name, &pack.size_label),
+                pack.summary.clone(),
+                note,
+                dataset_controls(pack, pack_levels, data_dir, cx),
+            )
+        };
+        section_card(format!("pack-card-{pid}"), title, Some(summary.into()), cx)
+            .child(
+                wrap_bar()
+                    .justify_between()
+                    .child(quiet_value(footnote, cx))
+                    .child(controls),
+            )
+            .child(render_wrapped_url_row(
+                format!("pack-url-{pid}"),
+                "Verified source URL",
                 &pack.source_url,
                 cx,
-            )
-        }))
+            ))
+    });
+    Some(section.children(cards))
+}
+
+fn dataset_controls(
+    pack: &CategorizedOfflinePack,
+    pack_levels: &BTreeMap<String, u8>,
+    data_dir: &Path,
+    cx: &mut Context<WorkspaceWindow>,
+) -> AnyElement {
+    let pid = &pack.id;
+    let active_level = pack_levels.get(pid).copied().unwrap_or(1);
+    let has_tiers = matches!(pid.as_str(), "devdocs" | "kiwix" | "courtlistener");
+    let button_id = format!("pack-install-{pid}");
+    let action = if pack.total_files > 0 && pack.installed_files >= pack.total_files {
+        btn(button_id, "Installed", Btn::Ghost, true, |_, _, _| {})
+    } else {
+        let drop_dir = data_dir.join("offline-data").join(pid);
+        let (name, url) = (pack.name.clone(), pack.source_url.clone());
+        act_btn(
+            button_id,
+            "Copy Source URL",
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                let tier = if has_tiers {
+                    format!(" (tier L{active_level})")
+                } else {
+                    String::new()
+                };
+                let notice = format!(
+                    "Copied verified source URL for {name}{tier}. \
+                     Place offline files in {} and click Rescan Disk.",
+                    drop_dir.display()
+                );
+                this.copy_with_local_notice(url.clone(), notice, cx);
+            }),
+        )
+    };
+    row_wrap()
+        .max_w_full()
+        .min_w_0()
+        .gap_1()
+        .when(has_tiers, |el| {
+            el.children((1..=4).map(|lvl| {
+                let id = pid.clone();
+                choice_btn(
+                    format!("pack-tier-{id}-{lvl}"),
+                    format!("L{lvl}"),
+                    lvl == active_level,
+                    cx.listener(move |this, _, _, cx| {
+                        this.update_local_ui(cx, |s| {
+                            s.offline_pack_levels.insert(id.clone(), lvl);
+                        });
+                    }),
+                )
+            }))
+        })
+        .child(action)
+        .into_any_element()
+}
+
+fn legacy_import_empty(rep: &LegacyChatImportReport) -> bool {
+    rep.bytes_preserved == 0
+        && rep.records_imported == 0
+        && rep.transcripts_visible_after_relaunch == 0
+        && rep.unreadable_entries.is_empty()
+}
+
+fn legacy_import_summary(rep: &LegacyChatImportReport) -> String {
+    if legacy_import_empty(rep) {
+        return "No legacy chat history found at the selected folder.".into();
+    }
+    let bytes = format_bytes(rep.bytes_preserved);
+    let records = human_plural(rep.records_imported, "record", "records");
+    let visible = rep.transcripts_visible_after_relaunch;
+    let locked = rep.unreadable_entries.len();
+    if locked > 0 {
+        let entries = human_plural(
+            locked,
+            "locked/unreadable entry needs",
+            "locked/unreadable entries need",
+        );
+        format!(
+            "Preserved {bytes} untouched; imported {records} ({visible} visible after relaunch); \
+             {entries} key recovery."
+        )
+    } else {
+        let transcripts = human_plural(visible, "transcript", "transcripts");
+        format!(
+            "Legacy chat import complete: {bytes} preserved, {records} imported, \
+             {transcripts} verified visible after relaunch."
+        )
+    }
 }
 
 fn render_legacy_import_report(
@@ -2190,11 +2037,7 @@ fn render_legacy_import_report(
     active_save_history: bool,
     cx: &App,
 ) -> Div {
-    let is_truly_empty = rep.bytes_preserved == 0
-        && rep.records_imported == 0
-        && rep.transcripts_visible_after_relaunch == 0
-        && rep.unreadable_entries.is_empty();
-    if is_truly_empty {
+    if legacy_import_empty(&rep) {
         return col().child(banner(
             NoticeTone::Neutral,
             "No Legacy Chat History Found",
