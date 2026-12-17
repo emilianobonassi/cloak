@@ -901,12 +901,7 @@ impl DesktopService {
                 .ledger
                 .get_proposal(&att.proposal_id)?
                 .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
-            let count = match &rec.plan.semantics {
-                ReviewSemantics::PrivateMultiTx {
-                    expected_tx_count, ..
-                } => (*expected_tx_count).max(1) as usize,
-                _ => 1,
-            };
+            let count = planned_tx_count(&rec.plan);
             (att, rec.plan_digest, count)
         };
 
@@ -1167,8 +1162,12 @@ impl DesktopService {
             .get_attempt(attempt_id)?
             .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
         let mut positions = g.ledger.list_positions()?;
-        let proposal_opt = g.ledger.get_proposal(&att.proposal_id)?;
-        ensure_held_bindings_populated(&mut att, proposal_opt.as_ref().map(|p| &p.plan));
+        let rec = g
+            .ledger
+            .get_proposal(&att.proposal_id)?
+            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        let plan = &rec.plan;
+        ensure_held_bindings_populated(&mut att, Some(plan));
 
         let chain_instance_changed = observed_chain_instance
             .as_deref()
@@ -1177,147 +1176,98 @@ impl DesktopService {
             att.chain_instance_gen = inst;
         }
         let merged = merge_tx_observations(&att.tx_observations, &obs, chain_instance_changed);
-        for o in &merged {
-            if !o.tx_ref.is_empty()
-                && !att
-                    .expected_tx_refs
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(&o.tx_ref))
-            {
-                att.expected_tx_refs.push(o.tx_ref.clone());
+        let mut required_refs: BTreeSet<_> = att
+            .expected_tx_refs
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.to_ascii_lowercase())
+            .collect();
+        for tx in &merged {
+            if required_refs.insert(tx.tx_ref.to_ascii_lowercase()) {
+                att.expected_tx_refs.push(tx.tx_ref.clone());
             }
         }
-        let merged_by_ref: BTreeMap<String, &TxObservation> = merged
-            .iter()
-            .filter(|o| !o.tx_ref.is_empty())
-            .map(|o| (o.tx_ref.to_ascii_lowercase(), o))
-            .collect();
-        let required_refs: Vec<String> = if !att.expected_tx_refs.is_empty() {
-            att.expected_tx_refs
-                .iter()
-                .filter(|r| !r.is_empty())
-                .map(|r| r.to_ascii_lowercase())
-                .collect()
-        } else {
-            merged_by_ref.keys().cloned().collect()
-        };
-        let all_refs_present = !required_refs.is_empty()
-            && required_refs.iter().all(|r| merged_by_ref.contains_key(r));
-        let all_confirmed = all_refs_present
-            && required_refs
-                .iter()
-                .all(|r| merged_by_ref[r].status == TxStatus::Confirmed);
-        let all_expired = all_refs_present
-            && required_refs
-                .iter()
-                .all(|r| merged_by_ref[r].status == TxStatus::Expired);
-        let any_reorg = merged.iter().any(|t| t.status == TxStatus::ReorgedMissing);
+        // Merged receipts are unique by reference. A partial first poll must not
+        // redefine how many transactions the reviewed operation requires.
+        let all_refs_present =
+            merged.len() == required_refs.len() && merged.len() >= planned_tx_count(plan);
+        let all_final = all_refs_present
+            && merged.iter().all(|t| {
+                matches!(
+                    t.status,
+                    TxStatus::Confirmed | TxStatus::Expired | TxStatus::RevertedWithFees
+                )
+            });
+        let any_confirmed = merged.iter().any(|t| t.status == TxStatus::Confirmed);
         let any_reverted = merged
             .iter()
             .any(|t| t.status == TxStatus::RevertedWithFees);
-        let any_unknown = merged.iter().any(|t| t.status == TxStatus::OutcomeUnknown);
-
-        let actual_fees_by_asset = sum_observed_fees(&merged)?;
-        let prev_stage = att.stage.clone();
-
-        let new_stage = if all_confirmed {
-            "confirmed"
-        } else if all_expired {
-            "expired"
-        } else if any_reverted {
-            "reverted_with_fees"
-        } else if any_reorg {
+        let new_stage = if merged.iter().any(|t| t.status == TxStatus::ReorgedMissing) {
             "reorged_missing"
-        } else if any_unknown {
+        } else if merged.iter().any(|t| t.status == TxStatus::OutcomeUnknown) {
             "outcome_unknown"
-        } else if prev_stage == "confirmed" && all_refs_present {
-            "confirmed"
-        } else {
+        } else if !all_final {
             "submitted"
+        } else if merged.iter().all(|t| t.status == TxStatus::Confirmed) {
+            "confirmed"
+        } else if merged.iter().all(|t| t.status == TxStatus::Expired) {
+            "expired"
+        } else if any_reverted && !any_confirmed {
+            "reverted_with_fees"
+        } else {
+            // A mixed result cannot settle or release the operation's whole principal.
+            "outcome_unknown"
         };
 
+        let mut remaining_fees = if matches!(new_stage, "confirmed" | "reverted_with_fees") {
+            sum_observed_fees(&merged, plan)?
+        } else {
+            BTreeMap::new()
+        };
+        att.actual_fee = remaining_fees.values().next().cloned();
         let mut touched_indices = BTreeSet::new();
-        if new_stage == "confirmed" {
-            for binding in &mut att.held_positions {
-                match binding.role {
-                    HoldEffectRole::Principal => {
-                        let amt = binding.reserved_amount.clone();
-                        if let Some(idx) =
-                            apply_settled_deduction_exact(&mut positions, binding, &amt)?
-                        {
-                            touched_indices.insert(idx);
-                        }
-                    }
-                    HoldEffectRole::Fee => {
-                        let key = (binding.chain_ref.clone(), binding.asset_id.clone());
-                        if let Some(fee) = actual_fees_by_asset.get(&key) {
-                            if let Some(idx) =
-                                apply_settled_deduction_exact(&mut positions, binding, fee)?
-                            {
-                                touched_indices.insert(idx);
-                            }
-                        } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
-                            touched_indices.insert(idx);
-                        }
-                    }
-                }
-            }
-            if let Some(first_fee) = actual_fees_by_asset.values().next() {
-                att.actual_fee = Some(first_fee.clone());
-            }
-        } else if new_stage == "expired" {
-            for binding in &mut att.held_positions {
-                if binding.settled_amount.is_some()
-                    && let Some(idx) =
-                        restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?
-                {
-                    touched_indices.insert(idx);
-                }
-                if let Some(idx) = release_hold_exact(&mut positions, binding) {
-                    touched_indices.insert(idx);
-                }
-            }
-            att.actual_fee = None;
-        } else if new_stage == "reverted_with_fees" {
-            for binding in &mut att.held_positions {
-                match binding.role {
-                    HoldEffectRole::Principal => {
-                        if let Some(idx) = release_hold_exact(&mut positions, binding) {
-                            touched_indices.insert(idx);
-                        }
-                    }
-                    HoldEffectRole::Fee => {
-                        let key = (binding.chain_ref.clone(), binding.asset_id.clone());
-                        if let Some(fee) = actual_fees_by_asset.get(&key) {
-                            if let Some(idx) =
-                                apply_settled_deduction_exact(&mut positions, binding, fee)?
-                            {
-                                touched_indices.insert(idx);
-                            }
-                        } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
-                            touched_indices.insert(idx);
-                        }
-                    }
-                }
-            }
-            if let Some(first_fee) = actual_fees_by_asset.values().next() {
-                att.actual_fee = Some(first_fee.clone());
-            }
-        } else if new_stage == "reorged_missing" {
-            for binding in &mut att.held_positions {
-                if let Some(idx) =
+        for binding in &mut att.held_positions {
+            // Undo the old chain's deduction before applying a replacement receipt
+            // or holding the balance while we wait for the rest of the new receipts.
+            if chain_instance_changed
+                && let Some(idx) =
                     restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?
-                {
-                    touched_indices.insert(idx);
-                } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
-                    touched_indices.insert(idx);
-                }
+            {
+                touched_indices.insert(idx);
             }
-        } else if new_stage == "outcome_unknown" {
-            for binding in &att.held_positions {
-                if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
-                    touched_indices.insert(idx);
+            let changed = match (new_stage, binding.role) {
+                ("confirmed", HoldEffectRole::Principal) => {
+                    let amount = binding.reserved_amount.clone();
+                    apply_settled_deduction_exact(&mut positions, binding, &amount)?
                 }
+                ("confirmed" | "reverted_with_fees", HoldEffectRole::Fee) => {
+                    let key = (binding.chain_ref.clone(), binding.asset_id.clone());
+                    if let Some(fee) = remaining_fees.get_mut(&key) {
+                        // Spend each observed atomic unit once across same-asset holds.
+                        let remaining = fee.atomic_u256()?;
+                        let share = remaining.min(binding.reserved_amount.atomic_u256()?);
+                        let mut amount = fee.clone();
+                        amount.atomic_decimal = share.to_dec_string();
+                        fee.atomic_decimal = remaining.saturating_sub(share).to_dec_string();
+                        apply_settled_deduction_exact(&mut positions, binding, &amount)?
+                    } else {
+                        mark_hold_unknown_exact(&mut positions, binding)
+                    }
+                }
+                ("expired", _) | ("reverted_with_fees", HoldEffectRole::Principal) => {
+                    let restored =
+                        restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?;
+                    release_hold_exact(&mut positions, binding).or(restored)
+                }
+                ("reorged_missing", _) => {
+                    restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?
+                        .or_else(|| mark_hold_unknown_exact(&mut positions, binding))
+                }
+                ("outcome_unknown", _) => mark_hold_unknown_exact(&mut positions, binding),
+                _ => None,
+            };
+            if let Some(idx) = changed {
+                touched_indices.insert(idx);
             }
         }
 
@@ -1358,10 +1308,6 @@ impl DesktopService {
                 },
             },
         );
-        let rec = g
-            .ledger
-            .get_proposal(&att.proposal_id)?
-            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
         build_owner_projection_locked(&g, &rec)
     }
 
@@ -1535,6 +1481,15 @@ fn ensure_fixture_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceEr
     ))
 }
 
+fn planned_tx_count(plan: &ReviewPlanV1) -> usize {
+    match &plan.semantics {
+        ReviewSemantics::PrivateMultiTx {
+            expected_tx_count, ..
+        } => (*expected_tx_count).max(1) as usize,
+        _ => 1,
+    }
+}
+
 fn plan_fee_payer_account(plan: &ReviewPlanV1) -> &str {
     if let ReviewSemantics::SafeBatchV141(ref safe) = plan.semantics
         && !safe.fee_payer_account.trim().is_empty()
@@ -1546,6 +1501,29 @@ fn plan_fee_payer_account(plan: &ReviewPlanV1) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&plan.account_id)
+}
+
+fn principal_account(plan: &ReviewPlanV1) -> &str {
+    if let ReviewSemantics::SafeBatchV141(safe) = &plan.semantics
+        && !safe.safe_address.trim().is_empty()
+    {
+        return safe.safe_address.trim();
+    }
+    &plan.account_id
+}
+
+fn fee_position_account(plan: &ReviewPlanV1) -> &str {
+    let payer = plan_fee_payer_account(plan);
+    // The simulated sender's positions use its account ID. Its nonce still uses
+    // the submitting address, and a different fee payer always needs its own position.
+    if plan.execution_mode == ExecutionMode::SimulatedTestTransfer
+        && let ReviewSemantics::EvmTransfer { from_address, .. } = &plan.semantics
+        && payer.eq_ignore_ascii_case(from_address.trim())
+        && payer.eq_ignore_ascii_case(plan.signer_route.signer_address.trim())
+    {
+        return &plan.account_id;
+    }
+    payer
 }
 
 fn estimate_plan_micro_usd(plan: &ReviewPlanV1, positions: &[Position]) -> Option<(u64, u64)> {
@@ -1592,26 +1570,26 @@ fn reserve_holds_for_plan(
     let mut updated = positions.to_vec();
     let mut touched_indices = BTreeSet::new();
     let mut held_positions = Vec::new();
-    let mut principal_items: Vec<(&str, AssetAmount)> = Vec::new();
+    let acct = principal_account(plan);
+    let mut principal_items = Vec::new();
     match &plan.semantics {
         ReviewSemantics::EvmTransfer { amount, .. } => {
-            principal_items.push((&plan.account_id, amount.clone()));
+            principal_items.push(amount.clone());
         }
         ReviewSemantics::EvmUnknownCall { value_amount, .. } => {
             if !value_amount.atomic_u256()?.is_zero() {
-                principal_items.push((&plan.account_id, value_amount.clone()));
+                principal_items.push(value_amount.clone());
             }
         }
-        ReviewSemantics::SafeBatchV141(safe) => {
-            let safe_acct = if !safe.safe_address.trim().is_empty()
-                && updated
-                    .iter()
-                    .any(|p| p.account_id == safe.safe_address.trim())
-            {
-                safe.safe_address.trim()
-            } else {
-                &plan.account_id
-            };
+        ReviewSemantics::SafeBatchV141(safe)
+            if !safe.safe_address.trim().is_empty()
+                && !updated.iter().any(|p| p.account_id == acct) =>
+        {
+            return Err(ServiceError::AccountingInconsistency(format!(
+                "No position for the Safe account {acct}."
+            )));
+        }
+        ReviewSemantics::SafeBatchV141(_) | ReviewSemantics::PrivateMultiTx { .. } => {
             for eff in &plan.effects {
                 let act = eff.action.to_ascii_lowercase();
                 if act.contains("approve") || act.contains("allowance") {
@@ -1619,27 +1597,24 @@ fn reserve_holds_for_plan(
                 }
                 if let Some(ref amt) = eff.amount
                     && !amt.atomic_u256()?.is_zero()
-                    && updated
-                        .iter()
-                        .any(|p| p.account_id == safe_acct && p.observed.same_asset(amt))
                 {
-                    principal_items.push((safe_acct, amt.clone()));
+                    principal_items.push(amt.clone());
                 }
             }
         }
-        ReviewSemantics::EvmAllowanceChange { .. } | ReviewSemantics::PrivateMultiTx { .. } => {}
+        ReviewSemantics::EvmAllowanceChange { .. } => {}
     }
 
-    let principal = principal_items.first().map(|(_, a)| a.clone());
+    let principal = principal_items.first().cloned();
     let fee = plan.max_fees.first().cloned();
-    let fee_payer = plan_fee_payer_account(plan);
-    let resolved_fee_payer = if updated.iter().any(|p| p.account_id == fee_payer) {
-        fee_payer
-    } else {
-        &plan.account_id
-    };
+    let fee_payer = fee_position_account(plan);
+    if fee.is_some() && !updated.iter().any(|p| p.account_id == fee_payer) {
+        return Err(ServiceError::AccountingInconsistency(format!(
+            "No position for the fee payer {fee_payer}."
+        )));
+    }
 
-    for (idx, (acct, p_amt)) in principal_items.into_iter().enumerate() {
+    for (idx, p_amt) in principal_items.into_iter().enumerate() {
         let p_need = p_amt.atomic_u256()?;
         let pos_idx = updated
             .iter()
@@ -1680,7 +1655,7 @@ fn reserve_holds_for_plan(
         let f_need = f_amt.atomic_u256()?;
         let pos_idx = updated
             .iter()
-            .position(|p| p.account_id == resolved_fee_payer && p.observed.same_asset(f_amt))
+            .position(|p| p.account_id == fee_payer && p.observed.same_asset(f_amt))
             .ok_or_else(|| ServiceError::InsufficientBalance {
                 asset_id: f_amt.asset_id.clone(),
             })?;
@@ -1705,7 +1680,7 @@ fn reserve_holds_for_plan(
         touched_indices.insert(pos_idx);
         held_positions.push(HeldPositionBinding {
             hold_id,
-            account_id: resolved_fee_payer.to_owned(),
+            account_id: fee_payer.to_owned(),
             chain_ref: f_amt.chain_ref.clone(),
             asset_id: f_amt.asset_id.clone(),
             role: HoldEffectRole::Fee,
@@ -1735,7 +1710,7 @@ fn ensure_held_bindings_populated(att: &mut AttemptRecord, plan: Option<&ReviewP
     if let Some(ref p) = att.reserved_principal {
         att.held_positions.push(HeldPositionBinding {
             hold_id: format!("hold-principal-{}", att.attempt_id),
-            account_id: plan.account_id.clone(),
+            account_id: principal_account(plan).to_owned(),
             chain_ref: p.chain_ref.clone(),
             asset_id: p.asset_id.clone(),
             role: HoldEffectRole::Principal,
@@ -1746,7 +1721,7 @@ fn ensure_held_bindings_populated(att: &mut AttemptRecord, plan: Option<&ReviewP
     if let Some(ref f) = att.reserved_fee {
         att.held_positions.push(HeldPositionBinding {
             hold_id: format!("hold-fee-{}", att.attempt_id),
-            account_id: plan_fee_payer_account(plan).to_owned(),
+            account_id: fee_position_account(plan).to_owned(),
             chain_ref: f.chain_ref.clone(),
             asset_id: f.asset_id.clone(),
             role: HoldEffectRole::Fee,
@@ -1871,38 +1846,30 @@ fn merge_tx_observations(
 ) -> Vec<TxObservation> {
     let mut order: Vec<String> = Vec::new();
     let mut by_key: BTreeMap<String, TxObservation> = BTreeMap::new();
-    for item in existing {
-        if item.tx_ref.is_empty() {
-            continue;
-        }
-        let key = item.tx_ref.to_ascii_lowercase();
-        if !by_key.contains_key(&key) {
-            order.push(key.clone());
-        }
-        by_key.insert(key, item.clone());
-    }
-    for item in incoming {
+    // A replacement chain must supply its own receipts, including fee evidence.
+    let previous = if chain_instance_changed {
+        &[]
+    } else {
+        existing
+    };
+    for item in previous.iter().chain(incoming) {
         if item.tx_ref.is_empty() {
             continue;
         }
         let key = item.tx_ref.to_ascii_lowercase();
         if let Some(prev) = by_key.get_mut(&key) {
-            let allow_replace = chain_instance_changed
-                || matches!(
-                    (prev.status, item.status),
-                    (TxStatus::Confirmed, TxStatus::ReorgedMissing)
-                        | (TxStatus::ReorgedMissing, TxStatus::Confirmed)
-                )
-                || tx_status_rank(item.status) >= tx_status_rank(prev.status);
-            if allow_replace {
-                let kept_fee = item
-                    .fee_charged
-                    .clone()
-                    .or_else(|| prev.fee_charged.clone());
-                *prev = item.clone();
-                prev.fee_charged = kept_fee;
-            } else if prev.fee_charged.is_none() && item.fee_charged.is_some() {
-                prev.fee_charged = item.fee_charged.clone();
+            let same_status = item.status == prev.status;
+            let reorg =
+                prev.status == TxStatus::Confirmed && item.status == TxStatus::ReorgedMissing;
+            if same_status || reorg || tx_status_rank(item.status) > tx_status_rank(prev.status) {
+                let mut next = item.clone();
+                if same_status
+                    && next.fee_charged.is_none()
+                    && !matches!(item.status, TxStatus::ReorgedMissing | TxStatus::Expired)
+                {
+                    next.fee_charged = prev.fee_charged.take();
+                }
+                *prev = next;
             }
         } else {
             order.push(key.clone());
@@ -1917,10 +1884,24 @@ fn merge_tx_observations(
 
 fn sum_observed_fees(
     obs: &[TxObservation],
+    plan: &ReviewPlanV1,
 ) -> Result<BTreeMap<(String, String), AssetAmount>, ServiceError> {
+    // A single transfer can report its one fee on just one reference. Private
+    // multi-transaction and multi-fee plans need evidence for every charged leg.
+    let per_leg =
+        matches!(plan.semantics, ReviewSemantics::PrivateMultiTx { .. }) || plan.max_fees.len() > 1;
     let mut totals: BTreeMap<(String, String), (AssetAmount, U256)> = BTreeMap::new();
     for item in obs {
+        if !matches!(
+            item.status,
+            TxStatus::Confirmed | TxStatus::RevertedWithFees
+        ) {
+            continue;
+        }
         let Some(ref fee) = item.fee_charged else {
+            if per_leg {
+                return Ok(BTreeMap::new());
+            }
             continue;
         };
         let add = fee.atomic_u256()?;
