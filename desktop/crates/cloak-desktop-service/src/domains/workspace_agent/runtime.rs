@@ -2116,6 +2116,11 @@ fn confirm_run_stopped(
         && t.run_state == AgentRunState::Stopping
     {
         t.clear_streaming_flags();
+        if t.messages.last().is_some_and(|m| {
+            m.id == target.asst_msg_id && m.role == "assistant" && m.content.is_empty()
+        }) {
+            t.remove_messages_from(target.asst_msg_id);
+        }
         match outcome {
             Ok(detail) => {
                 t.run_state = AgentRunState::Stopped;
@@ -2137,8 +2142,7 @@ fn confirm_run_stopped(
             &target.thread_id,
             cancel.run_gen,
             Some(target.asst_msg_id),
-            true,
-            true,
+            saved_chat::RunTerminalKind::PreservePartial,
         );
         broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
     }
@@ -3377,8 +3381,9 @@ fn commit_ask_result(
                 &target.thread_id,
                 target.run_gen,
                 Some(target.asst_msg_id),
-                gate_ok,
-                false,
+                saved_chat::RunTerminalKind::Completed {
+                    transcript_persisted_ok: gate_ok,
+                },
             );
         }
         Err(AskFailure::NotSent(reason)) => {
@@ -3394,8 +3399,7 @@ fn commit_ask_result(
                 &target.thread_id,
                 target.run_gen,
                 None,
-                true,
-                false,
+                saved_chat::RunTerminalKind::NotSent,
             );
         }
         Err(AskFailure::MidStream { partial, reason }) => {
@@ -3419,8 +3423,7 @@ fn commit_ask_result(
                 &target.thread_id,
                 target.run_gen,
                 Some(target.asst_msg_id),
-                true,
-                has_partial,
+                saved_chat::RunTerminalKind::PreservePartial,
             );
         }
     }
@@ -3901,8 +3904,7 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                         &task.thread_id,
                         task.run_gen,
                         None,
-                        true,
-                        false,
+                        saved_chat::RunTerminalKind::NotSent,
                     );
                     broadcast_workspace_update(&mut g, Some(task.thread_id));
                 }
@@ -4124,8 +4126,9 @@ fn commit_agent_success(
         &task.thread_id,
         task.run_gen,
         Some(target.asst_msg_id),
-        gate_ok,
-        false,
+        saved_chat::RunTerminalKind::Completed {
+            transcript_persisted_ok: gate_ok,
+        },
     );
     broadcast_workspace_update(&mut g, Some(task.thread_id.clone()));
 }

@@ -8,10 +8,10 @@ use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -994,17 +994,50 @@ impl ProjectCommit {
     }
 }
 
+type UnresolvedIntentCache = Option<BTreeMap<String, BTreeSet<String>>>;
+
 /// Owner-only SQLite WAL intent journal for durable pre-write crash recovery.
 #[derive(Clone, Debug)]
 pub struct CommitIntentStore {
     db_path: PathBuf,
+    cached_unresolved: Arc<Mutex<UnresolvedIntentCache>>,
+    #[cfg(test)]
+    disk_list_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CommitIntentStore {
     pub fn new(workspace_root: &Path) -> Self {
+        let db_path = workspace_root.join("project_commit_intents.sqlite");
+        let initial_cache = (!db_path.exists()).then(BTreeMap::new);
         Self {
-            db_path: workspace_root.join("project_commit_intents.sqlite"),
+            db_path,
+            cached_unresolved: Arc::new(Mutex::new(initial_cache)),
+            #[cfg(test)]
+            disk_list_queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, UnresolvedIntentCache> {
+        self.cached_unresolved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns cached unresolved operation IDs for `thread_id` without touching disk.
+    /// Populated at startup and kept current across `record_in_progress`, `clear_intent`,
+    /// `clear_intents_for_thread`, and `list_unresolved_intents`.
+    pub fn cached_unresolved_ops_for_thread(&self, thread_id: &str) -> Vec<String> {
+        self.lock_cache()
+            .as_ref()
+            .and_then(|map| map.get(thread_id))
+            .map(|ops| ops.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_list_query_count(&self) -> usize {
+        self.disk_list_queries
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn open_conn(&self) -> Result<Connection, String> {
@@ -1064,6 +1097,11 @@ impl CommitIntentStore {
             ],
         )
         .map_err(|e| format!("Could not write commit intent: {e}"))?;
+        if let Some(map) = self.lock_cache().as_mut() {
+            map.entry(commit.thread_id.clone())
+                .or_default()
+                .insert(commit.operation.clone());
+        }
         Ok(())
     }
 
@@ -1089,11 +1127,20 @@ impl CommitIntentStore {
             params![operation_id],
         )
         .map_err(|e| format!("Could not clear commit intent: {e}"))?;
+        if let Some(map) = self.lock_cache().as_mut() {
+            for ops in map.values_mut() {
+                ops.remove(operation_id);
+            }
+            map.retain(|_, ops| !ops.is_empty());
+        }
         Ok(())
     }
 
     pub fn clear_intents_for_thread(&self, thread_id: &str) -> Result<(), String> {
         if !self.db_path.exists() {
+            if let Some(map) = self.lock_cache().as_mut() {
+                map.remove(thread_id);
+            }
             return Ok(());
         }
         let conn = self.open_conn()?;
@@ -1102,13 +1149,20 @@ impl CommitIntentStore {
             params![thread_id],
         )
         .map_err(|e| format!("Could not clear thread commit intents: {e}"))?;
+        if let Some(map) = self.lock_cache().as_mut() {
+            map.remove(thread_id);
+        }
         Ok(())
     }
 
     /// Reads unresolved intents strictly side-effect free (read-only SQLite open; never mutates
     /// project files, DB rows, schema, or WAL state).
     pub fn list_unresolved_intents(&self) -> Result<Vec<ProjectCommit>, String> {
+        #[cfg(test)]
+        self.disk_list_queries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !self.db_path.exists() {
+            *self.lock_cache() = Some(BTreeMap::new());
             return Ok(Vec::new());
         }
         let conn = Connection::open_with_flags(
@@ -1131,13 +1185,19 @@ impl CommitIntentStore {
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("Could not read commit intent rows: {e}"))?;
         let mut out = Vec::new();
+        let mut refreshed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for item in rows {
             if let Ok(raw) = item
                 && let Ok(commit) = serde_json::from_str::<ProjectCommit>(&raw)
             {
+                refreshed
+                    .entry(commit.thread_id.clone())
+                    .or_default()
+                    .insert(commit.operation.clone());
                 out.push(commit);
             }
         }
+        *self.lock_cache() = Some(refreshed);
         Ok(out)
     }
 }

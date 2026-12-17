@@ -21,7 +21,7 @@ use super::project_commit::{ProjectCommit, ReviewState};
 use super::{
     AgentRunState, ChatMode, ConversationThread, LocalModelChoice, TurnSubmissionOutcome,
     WorkspaceAgentSnapshot, WorkspaceAgentState, WorkspaceMessage, finish_ws_update,
-    new_empty_thread, sha256_hex, short_now,
+    new_empty_thread, reconstruct_thread_from_records, sha256_hex, short_now,
 };
 use crate::domains::types::{SaveAckScope, ServiceError, ThreadSaveAck};
 use crate::service::{
@@ -30,7 +30,28 @@ use crate::service::{
 
 pub(crate) const DRAFT_SIDECAR_SUFFIX: &str = "draft";
 const MAX_ACCEPTED_TURNS_PER_THREAD: usize = 64;
+const MAX_NOT_SENT_RUN_GENS: usize = 16;
 const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1_500);
+
+/// Terminal classification passed by runtime callbacks into [`on_run_terminal_locked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunTerminalKind {
+    Completed { transcript_persisted_ok: bool },
+    PreservePartial,
+    NotSent,
+}
+
+/// Snapshot of a waiting item currently being dispatched so `NotSent` can restore it into its
+/// anchored position without clobbering the user's independent draft or concurrent queue edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingWaitingSend {
+    pub item: WaitingItem,
+    pub original_index: usize,
+    pub prev_item_id: Option<String>,
+    pub next_item_id: Option<String>,
+    pub req_id: String,
+    pub consumed_from_queue: bool,
+}
 
 /// One persisted waiting question/follow-up item queued against a specific thread.
 /// Carries its own monotonic `rev` for atomic CAS edits/removals/sends across windows.
@@ -288,6 +309,12 @@ pub(crate) struct SavedChatThreadMeta {
     pub last_stream_checkpoint_at: Option<Instant>,
     #[serde(skip)]
     pub in_flight_req_ids: BTreeSet<String>,
+    #[serde(skip)]
+    pub in_flight_waiting_send: Option<PendingWaitingSend>,
+    #[serde(skip)]
+    pub pending_waiting_sends: BTreeMap<u64, PendingWaitingSend>,
+    #[serde(skip)]
+    pub not_sent_run_gens: BTreeSet<u64>,
 }
 
 impl SavedChatThreadMeta {
@@ -322,6 +349,9 @@ impl SavedChatThreadMeta {
             active_run_gen: t.active_run_generation,
             last_stream_checkpoint_at: None,
             in_flight_req_ids: BTreeSet::new(),
+            in_flight_waiting_send: None,
+            pending_waiting_sends: BTreeMap::new(),
+            not_sent_run_gens: BTreeSet::new(),
         }
     }
 
@@ -369,6 +399,172 @@ impl SavedChatThreadMeta {
             || self.partial_turn.is_some()
             || (!self.title.is_empty() && self.title != "New conversation")
     }
+}
+
+fn record_not_sent_run_gen(set: &mut BTreeSet<u64>, run_gen: u64) {
+    set.insert(run_gen);
+    while set.len() > MAX_NOT_SENT_RUN_GENS {
+        set.pop_first();
+    }
+}
+
+fn restore_waiting_item_anchored(items: &mut Vec<WaitingItem>, pending: PendingWaitingSend) {
+    if !pending.consumed_from_queue || items.iter().any(|w| w.id == pending.item.id) {
+        return;
+    }
+    let idx = pending
+        .prev_item_id
+        .as_deref()
+        .and_then(|pid| items.iter().position(|w| w.id == pid).map(|p| p + 1))
+        .or_else(|| {
+            pending
+                .next_item_id
+                .as_deref()
+                .and_then(|nid| items.iter().position(|w| w.id == nid))
+        })
+        .unwrap_or_else(|| pending.original_index.min(items.len()));
+    let mut restored = pending.item;
+    restored.rev = restored.rev.saturating_add(1);
+    items.insert(idx, restored);
+}
+
+fn advance_hydrated_run_gen(t: &mut ConversationThread, meta: &SavedChatThreadMeta) {
+    let partial_gen = meta.partial_turn.as_ref().map_or(0, |pt| pt.run_gen);
+    let accepted_gen = meta
+        .accepted_turns
+        .iter()
+        .map(|r| r.run_gen)
+        .max()
+        .unwrap_or(0);
+    t.active_run_generation = t.active_run_generation.max(partial_gen).max(accepted_gen);
+}
+
+fn ensure_partial_messages_on_thread(t: &mut ConversationThread, pt: &PersistedPartialTurn) {
+    t.clear_streaming_flags();
+    if !t.messages.iter().any(|m| m.id == pt.user_msg_id) {
+        t.push_message(WorkspaceMessage::new(
+            pt.user_msg_id,
+            "user",
+            pt.user_text.clone(),
+            pt.mode,
+            Vec::new(),
+            false,
+        ));
+    }
+    if !pt.asst_text.is_empty() && !t.messages.iter().any(|m| m.id == pt.asst_msg_id) {
+        t.push_message(WorkspaceMessage::new(
+            pt.asst_msg_id,
+            "assistant",
+            pt.asst_text.clone(),
+            pt.mode,
+            Vec::new(),
+            false,
+        ));
+    }
+}
+
+fn is_partial_committed_in_gate_store(
+    wa: &WorkspaceAgentState,
+    thread_id: &str,
+    pt: &PersistedPartialTurn,
+) -> bool {
+    if wa
+        .gate_store
+        .status_for(thread_id, true)
+        .last_error
+        .is_some()
+    {
+        return false;
+    }
+    wa.gate_store
+        .loaded_session(thread_id)
+        .and_then(|(sid, seq, epoch, recs)| reconstruct_thread_from_records(sid, seq, epoch, recs))
+        .is_some_and(|persisted| {
+            persisted
+                .messages
+                .iter()
+                .any(|m| m.id == pt.user_msg_id || m.id == pt.asst_msg_id)
+        })
+}
+
+/// Durably promotes any uncommitted `partial_turn` into `.gatestore.sealed` before reusing its
+/// slot for a subsequent turn. Leaves `partial_turn` intact and refuses dispatch if saving fails.
+fn promote_partial_turn_before_send_locked(
+    g: &mut ServiceInner,
+    thread_id: &str,
+) -> Result<(), StartTurnError> {
+    let Some(pt) = g
+        .workspace_agent
+        .saved_chat_meta
+        .get(thread_id)
+        .and_then(|m| m.partial_turn.clone())
+    else {
+        return Ok(());
+    };
+    let is_disk_saved = g
+        .workspace_agent
+        .thread_by_id(thread_id)
+        .is_some_and(|t| t.saved)
+        && !g.workspace_agent.paranoid_mode;
+    if !is_disk_saved || is_partial_committed_in_gate_store(&g.workspace_agent, thread_id, &pt) {
+        if let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id) {
+            meta.partial_turn = None;
+        }
+        return Ok(());
+    }
+    if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+        ensure_partial_messages_on_thread(t, &pt);
+    }
+    g.workspace_agent.persist_thread_snapshot(thread_id);
+    let gate_err = g
+        .workspace_agent
+        .gate_store
+        .status_for(thread_id, true)
+        .last_error;
+    if let Some(err) = gate_err {
+        if let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id) {
+            meta.last_save_error = Some(err.clone());
+            meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
+        }
+        let _ = persist_meta_and_ack_locked(g, thread_id);
+        broadcast_workspace_update(g, Some(thread_id.to_owned()));
+        return Err(StartTurnError::Storage(err));
+    }
+    if let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id) {
+        meta.partial_turn = None;
+        meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
+    }
+    let _ = persist_meta_and_ack_locked(g, thread_id);
+    Ok(())
+}
+
+/// Initializes M1 saved-chat metadata and persists a thread created with a seeded draft (such as
+/// Work handoffs or route-switch fresh chats) so it never masquerades as durably saved at rev 0.
+pub(crate) fn seed_initial_draft_locked(g: &mut ServiceInner, thread_id: &str) {
+    let Some((draft, saved)) = g
+        .workspace_agent
+        .thread_by_id(thread_id)
+        .map(|t| (t.draft.clone(), t.saved))
+    else {
+        return;
+    };
+    if draft.is_empty() {
+        return;
+    }
+    let paranoid = g.workspace_agent.paranoid_mode;
+    if let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) {
+        meta.draft = draft;
+        meta.draft_rev = meta.draft_rev.max(1);
+        meta.content_rev = meta.content_rev.max(1);
+        meta.latest_snapshot_seq = meta.latest_snapshot_seq.max(1);
+        if !saved || paranoid {
+            meta.acked_snapshot_seq = meta.latest_snapshot_seq;
+            meta.last_save_error = None;
+            return;
+        }
+    }
+    g.workspace_agent.persist_thread_meta(thread_id);
+    let _ = persist_meta_and_ack_locked(g, thread_id);
 }
 
 pub(crate) fn workspace_id_for_root(workspace_root: &Path) -> String {
@@ -450,6 +646,7 @@ pub(crate) fn hydrate_saved_chat_sidecars(
                 t.saved = true;
             }
             meta.title = t.title.clone();
+            advance_hydrated_run_gen(t, &meta);
             meta.active_run_gen = t.active_run_generation;
             restore_partial_turn_onto_thread(t, &mut meta.partial_turn);
         } else if meta.saved && meta.has_persistable_state(false) {
@@ -464,6 +661,7 @@ pub(crate) fn hydrate_saved_chat_sidecars(
             restored.draft = meta.draft.clone();
             restored.queued_followups = meta.waiting_items.iter().map(|w| w.text.clone()).collect();
             restored.sync_queued_summary();
+            advance_hydrated_run_gen(&mut restored, &meta);
             restore_partial_turn_onto_thread(&mut restored, &mut meta.partial_turn);
             meta.active_run_gen = restored.active_run_generation;
             threads.push(Arc::new(restored));
@@ -505,6 +703,23 @@ fn unresolved_op_ids_for_thread_locked(
     Ok((ids.into_iter().collect(), matching))
 }
 
+fn cached_unresolved_op_ids_for_thread_locked(
+    wa: &WorkspaceAgentState,
+    thread_id: &str,
+) -> Vec<String> {
+    let mut ids: BTreeSet<String> = wa
+        .commit_intents
+        .cached_unresolved_ops_for_thread(thread_id)
+        .into_iter()
+        .collect();
+    if let Some(ops) = wa.reconciled_intent_ops.get(thread_id) {
+        for op in ops {
+            ids.insert(op.clone());
+        }
+    }
+    ids.into_iter().collect()
+}
+
 /// Strictly side-effect-free projection of a thread's M1 saved-chat view.
 fn build_thread_view_locked(g: &ServiceInner, thread_id: &str) -> Option<SavedThreadView> {
     let thread_arc = g
@@ -522,15 +737,8 @@ fn build_thread_view_locked(g: &ServiceInner, thread_id: &str) -> Option<SavedTh
             &owned_meta
         }
     };
-    let unresolved_op_ids = unresolved_op_ids_for_thread_locked(&g.workspace_agent, thread_id)
-        .map(|(ids, _)| ids)
-        .unwrap_or_else(|_| {
-            g.workspace_agent
-                .reconciled_intent_ops
-                .get(thread_id)
-                .cloned()
-                .unwrap_or_default()
-        });
+    let unresolved_op_ids =
+        cached_unresolved_op_ids_for_thread_locked(&g.workspace_agent, thread_id);
     let is_disk_saved = thread_arc.saved && !g.workspace_agent.paranoid_mode;
     let has_pending_save = is_disk_saved
         && (meta.latest_snapshot_seq > meta.acked_snapshot_seq
@@ -600,18 +808,24 @@ fn capture_partial_turn_from_thread(
     asst_msg_id: u64,
     stream_seq: u64,
 ) -> Option<PersistedPartialTurn> {
-    let asst = t.messages.iter().rev().find(|m| m.id == asst_msg_id)?;
     let user = t
         .messages
         .iter()
         .rev()
         .find(|m| m.role == "user" && m.id < asst_msg_id)?;
+    let asst_text = t
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.id == asst_msg_id)
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
     Some(PersistedPartialTurn {
         run_gen,
         user_msg_id: user.id,
         user_text: user.content.clone(),
         asst_msg_id,
-        asst_text: asst.content.clone(),
+        asst_text,
         mode: t.mode,
         stream_seq,
     })
@@ -668,19 +882,20 @@ pub(crate) fn on_stream_delta_locked(
 }
 
 /// Finalizes run lifetime and transcript/sidecar acknowledgment when a turn completes, fails, or
-/// is confirmed stopped. Keeps `partial_turn` intact if the durable transcript flush failed or if
-/// `preserve_partial` is set with non-empty assistant output.
+/// is confirmed stopped. Keeps `partial_turn` intact (including user-only prompts stopped before
+/// the first token) when requested or if the durable transcript flush failed, and restores a
+/// `NotSent` waiting item into its anchored queue slot without disturbing the independent draft.
 pub(crate) fn on_run_terminal_locked(
     g: &mut ServiceInner,
     thread_id: &str,
     run_gen: u64,
     asst_msg_id: Option<u64>,
-    transcript_persisted_ok: bool,
-    preserve_partial: bool,
+    kind: RunTerminalKind,
 ) {
     let Some(t_clone) = g.workspace_agent.thread_by_id(thread_id).cloned() else {
         return;
     };
+    let (mut restore_thread_draft, mut queue_restored) = (None, false);
     {
         let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) else {
             return;
@@ -690,30 +905,66 @@ pub(crate) fn on_run_terminal_locked(
             meta.active_turn_id = None;
         }
         meta.last_stream_checkpoint_at = None;
-        if t_clone.draft != meta.draft {
+        let waiting_send = meta.pending_waiting_sends.remove(&run_gen);
+        let is_in_flight_waiting = waiting_send.is_none() && meta.in_flight_waiting_send.is_some();
+        if waiting_send.is_some() || is_in_flight_waiting {
+            restore_thread_draft = Some(meta.draft.clone());
+        } else if t_clone.draft != meta.draft {
             meta.draft = t_clone.draft.clone();
             meta.draft_rev = meta.draft_rev.saturating_add(1);
+        }
+        if kind == RunTerminalKind::NotSent {
+            meta.accepted_turns.retain(|r| r.run_gen != run_gen);
+            if is_in_flight_waiting {
+                record_not_sent_run_gen(&mut meta.not_sent_run_gens, run_gen);
+            }
+            if let Some(pending) = waiting_send {
+                meta.accepted_turns.retain(|r| r.req_id != pending.req_id);
+                let before_len = meta.waiting_items.len();
+                restore_waiting_item_anchored(&mut meta.waiting_items, pending);
+                queue_restored = meta.waiting_items.len() != before_len;
+            }
         }
         let matching_partial = meta
             .partial_turn
             .as_ref()
             .is_none_or(|pt| pt.run_gen == run_gen);
         if matching_partial {
-            if transcript_persisted_ok && !preserve_partial {
-                meta.partial_turn = None;
-            } else if preserve_partial {
-                meta.partial_turn = asst_msg_id
-                    .and_then(|aid| {
+            match kind {
+                RunTerminalKind::Completed {
+                    transcript_persisted_ok: true,
+                }
+                | RunTerminalKind::NotSent => {
+                    meta.partial_turn = None;
+                }
+                RunTerminalKind::PreservePartial => {
+                    meta.partial_turn = asst_msg_id.and_then(|aid| {
                         capture_partial_turn_from_thread(&t_clone, run_gen, aid, meta.stream_seq)
-                    })
-                    .filter(|pt| !pt.asst_text.is_empty());
-            } else if let Some(aid) = asst_msg_id {
-                meta.partial_turn =
-                    capture_partial_turn_from_thread(&t_clone, run_gen, aid, meta.stream_seq);
+                    });
+                }
+                RunTerminalKind::Completed {
+                    transcript_persisted_ok: false,
+                } => {
+                    if let Some(aid) = asst_msg_id {
+                        meta.partial_turn = capture_partial_turn_from_thread(
+                            &t_clone,
+                            run_gen,
+                            aid,
+                            meta.stream_seq,
+                        );
+                    }
+                }
             }
         }
         meta.content_rev = meta.content_rev.saturating_add(1);
         meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
+    }
+    if queue_restored {
+        sync_thread_from_meta_locked(&mut g.workspace_agent, thread_id);
+    } else if let Some(draft) = restore_thread_draft
+        && let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id)
+    {
+        t.draft = draft;
     }
     let _ = persist_meta_and_ack_locked(g, thread_id);
 }
@@ -752,7 +1003,12 @@ fn persist_meta_and_ack_locked(g: &mut ServiceInner, thread_id: &str) -> Result<
             copy,
         )
     };
-    let write_res = if to_write.has_persistable_state(has_messages) {
+    let has_persisted_session = g
+        .workspace_agent
+        .gate_store
+        .session_records(thread_id)
+        .is_some_and(|r| !r.is_empty());
+    let write_res = if to_write.has_persistable_state(has_messages || has_persisted_session) {
         g.workspace_agent
             .gate_store
             .save_sealed_sidecar(thread_id, DRAFT_SIDECAR_SUFFIX, &to_write)
@@ -1100,7 +1356,7 @@ impl DesktopService {
             if let Some(prior) = meta.find_accepted_turn(&req_id).cloned() {
                 return deduplicated_result(&g, thread_id, &prior);
             }
-            if meta.in_flight_req_ids.contains(&req_id) || busy {
+            if !meta.in_flight_req_ids.is_empty() || busy {
                 return Err(StartTurnError::Busy);
             }
             if meta.draft_rev != expected_draft_rev {
@@ -1112,7 +1368,10 @@ impl DesktopService {
             if trimmed.is_empty() {
                 return Err(StartTurnError::EmptyPrompt);
             }
-            meta.in_flight_req_ids.insert(req_id.clone());
+            promote_partial_turn_before_send_locked(&mut g, thread_id)?;
+            if let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) {
+                meta.in_flight_req_ids.insert(req_id.clone());
+            }
         }
 
         let outcome = dispatch(thread_id, trimmed, true);
@@ -1245,31 +1504,49 @@ impl DesktopService {
             if let Some(prior) = meta.find_accepted_turn(&req_id).cloned() {
                 return deduplicated_result(&g, thread_id, &prior);
             }
-            if meta.in_flight_req_ids.contains(&req_id) || busy {
+            if !meta.in_flight_req_ids.is_empty() || busy {
                 return Err(StartTurnError::Busy);
             }
-            let Some(item) = meta.waiting_items.iter().find(|w| w.id == item_id) else {
+            let Some(item_idx) = meta.waiting_items.iter().position(|w| w.id == item_id) else {
                 return Err(StartTurnError::WaitingConflict(WaitingItemConflict {
                     current: None,
                 }));
             };
+            let item = meta.waiting_items[item_idx].clone();
             if item.rev != expected_rev {
                 return Err(StartTurnError::WaitingConflict(WaitingItemConflict {
-                    current: Some(item.clone()),
+                    current: Some(item),
                 }));
             }
             let text = item.text.trim().to_owned();
             if text.is_empty() {
                 return Err(StartTurnError::EmptyPrompt);
             }
-            meta.in_flight_req_ids.insert(req_id.clone());
+            let pending = PendingWaitingSend {
+                item,
+                original_index: item_idx,
+                prev_item_id: item_idx
+                    .checked_sub(1)
+                    .and_then(|i| meta.waiting_items.get(i))
+                    .map(|w| w.id.clone()),
+                next_item_id: meta.waiting_items.get(item_idx + 1).map(|w| w.id.clone()),
+                req_id: req_id.clone(),
+                consumed_from_queue: false,
+            };
+            promote_partial_turn_before_send_locked(&mut g, thread_id)?;
+            if let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) {
+                meta.in_flight_req_ids.insert(req_id.clone());
+                meta.in_flight_waiting_send = Some(pending);
+            }
             text
         };
 
         let outcome = dispatch(thread_id, &item_text, false);
         let mut g = self.lock_inner();
+        let mut pending_send = None;
         if let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id) {
             meta.in_flight_req_ids.remove(&req_id);
+            pending_send = meta.in_flight_waiting_send.take();
         }
         // Always restore the independent draft from `SavedChatThreadMeta` so sending a waiting
         // item never clears or overwrites the user's unsent draft.
@@ -1297,11 +1574,40 @@ impl DesktopService {
                     (turn_id, asst_id, active, t_opt)
                 };
                 if let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) {
-                    meta.waiting_items
-                        .retain(|w| !(w.id == item_id && w.rev == expected_rev));
+                    let fast_not_sent = meta.not_sent_run_gens.remove(&run_gen);
+                    if fast_not_sent {
+                        if let Some(w) = meta
+                            .waiting_items
+                            .iter_mut()
+                            .find(|w| w.id == item_id && w.rev == expected_rev)
+                        {
+                            w.rev = w.rev.saturating_add(1);
+                        }
+                        meta.accepted_turns.retain(|r| r.req_id != req_id);
+                    } else {
+                        let mut consumed = false;
+                        if let Some(pos) = meta
+                            .waiting_items
+                            .iter()
+                            .position(|w| w.id == item_id && w.rev == expected_rev)
+                        {
+                            meta.waiting_items.remove(pos);
+                            consumed = true;
+                        }
+                        if still_active && let Some(mut pending) = pending_send {
+                            pending.consumed_from_queue = consumed;
+                            meta.pending_waiting_sends.insert(run_gen, pending);
+                        }
+                        meta.record_accepted_turn(AcceptedTurnRecord {
+                            req_id,
+                            run_id: run_id.clone(),
+                            turn_id,
+                            run_gen,
+                        });
+                    }
                     meta.content_rev = meta.content_rev.saturating_add(1);
                     meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
-                    if still_active {
+                    if still_active && !fast_not_sent {
                         meta.active_run_id = Some(run_id.clone());
                         meta.active_turn_id = Some(turn_id);
                         meta.active_run_gen = run_gen;
@@ -1311,12 +1617,6 @@ impl DesktopService {
                                 capture_partial_turn_from_thread(ts, run_gen, aid, meta.stream_seq);
                         }
                     }
-                    meta.record_accepted_turn(AcceptedTurnRecord {
-                        req_id,
-                        run_id: run_id.clone(),
-                        turn_id,
-                        run_gen,
-                    });
                 }
                 sync_thread_from_meta_locked(&mut g.workspace_agent, thread_id);
                 if let Some(draft) = preserved_draft
@@ -1411,6 +1711,18 @@ impl DesktopService {
         };
         if saved && has_gate_err {
             g.workspace_agent.persist_thread_snapshot(thread_id);
+            let cleared = g
+                .workspace_agent
+                .gate_store
+                .status_for(thread_id, true)
+                .last_error
+                .is_none()
+                && g.workspace_agent
+                    .thread_by_id(thread_id)
+                    .is_some_and(|t| t.run_state == AgentRunState::Ready);
+            if cleared && let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id) {
+                meta.partial_turn = None;
+            }
         }
         let _ = persist_meta_and_ack_locked(&mut g, thread_id);
         broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
@@ -2046,7 +2358,15 @@ mod saved_chat_rev1_1_tests {
                 .last_error
                 .is_none();
             assert!(!gate_ok);
-            on_run_terminal_locked(&mut g, &tid, started.run_gen, Some(asst_id), gate_ok, false);
+            on_run_terminal_locked(
+                &mut g,
+                &tid,
+                started.run_gen,
+                Some(asst_id),
+                RunTerminalKind::Completed {
+                    transcript_persisted_ok: gate_ok,
+                },
+            );
         }
         let after_fail = svc.chat_get_thread(&tid).unwrap();
         assert!(after_fail.active_run_id.is_none());
@@ -2160,5 +2480,328 @@ mod saved_chat_rev1_1_tests {
                 .iter()
                 .any(|m| m.role == "user" && m.content == "tell a story")
         );
+    }
+
+    #[test]
+    fn partial_turn_a_promoted_before_send_b_with_failure_user_only_and_ids() {
+        let (dir, svc, tid) = open_test_service();
+        let v1 = svc.chat_edit_draft(&tid, 0, "turn A prompt").unwrap();
+        let s_a = svc
+            .chat_start_turn_impl(&tid, v1.draft_rev, "req-a", "turn A prompt", |t, p, _| {
+                simulate_local_dispatch(&svc, t, p)
+            })
+            .unwrap();
+        let asst_a = s_a
+            .thread
+            .thread
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .unwrap()
+            .id;
+        {
+            let mut g = svc.lock_inner();
+            g.workspace_agent
+                .thread_mut_by_id(&tid)
+                .unwrap()
+                .append_streaming_delta(asst_a, "partial A text");
+            on_stream_delta_locked(&mut g, &tid, s_a.run_gen, asst_a);
+            g.workspace_agent.thread_mut_by_id(&tid).unwrap().run_state = AgentRunState::Stopped;
+            on_run_terminal_locked(
+                &mut g,
+                &tid,
+                s_a.run_gen,
+                Some(asst_a),
+                RunTerminalKind::PreservePartial,
+            );
+        }
+        drop(svc);
+
+        // Restart 1: A is hydrated; block `.gatestore.sealed` so promoting A fails on send B.
+        let svc2 = DesktopService::open_production(dir.path(), None).unwrap();
+        let v_after = svc2.chat_get_thread(&tid).unwrap();
+        let v_q = svc2
+            .chat_edit_draft(&tid, v_after.draft_rev, "turn B waiting")
+            .unwrap();
+        let v_q = svc2.chat_queue_draft(&tid, v_q.draft_rev).unwrap();
+        let wi_b = v_q.waiting_items[0].clone();
+        let gate_file = dir
+            .path()
+            .join("gate_store")
+            .join(format!("{tid}.gatestore.sealed"));
+        fs::create_dir_all(&gate_file).unwrap();
+        fs::write(gate_file.join("blocker"), b"x").unwrap();
+        let err = svc2
+            .chat_send_waiting_item_impl(&tid, &wi_b.id, wi_b.rev, "req-b", |t, p, _| {
+                simulate_local_dispatch(&svc2, t, p)
+            })
+            .unwrap_err();
+        assert!(matches!(err, StartTurnError::Storage(_)));
+        assert_eq!(svc2.chat_get_thread(&tid).unwrap().waiting_items.len(), 1);
+        assert!(
+            svc2.lock_inner()
+                .workspace_agent
+                .saved_chat_meta
+                .get(&tid)
+                .is_some_and(|m| m.partial_turn.is_some()),
+            "partial A must NOT be dropped on failed promotion"
+        );
+
+        // Unblock disk, send B via waiting item, stop B before first token (user-only).
+        fs::remove_dir_all(&gate_file).unwrap();
+        let s_b = svc2
+            .chat_send_waiting_item_impl(&tid, &wi_b.id, wi_b.rev, "req-b", |t, p, _| {
+                simulate_local_dispatch(&svc2, t, p)
+            })
+            .unwrap();
+        assert!(s_b.run_gen > s_a.run_gen, "run_gen must advance past A");
+        let asst_b = s_b
+            .thread
+            .thread
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .unwrap()
+            .id;
+        assert!(s_b.turn_id > asst_a, "B user_msg_id must exceed A asst_id");
+        {
+            let mut g = svc2.lock_inner();
+            let t = g.workspace_agent.thread_mut_by_id(&tid).unwrap();
+            t.remove_messages_from(asst_b);
+            t.run_state = AgentRunState::Stopped;
+            on_run_terminal_locked(
+                &mut g,
+                &tid,
+                s_b.run_gen,
+                Some(asst_b),
+                RunTerminalKind::PreservePartial,
+            );
+        }
+        drop(svc2);
+
+        // Restart 2: both A (promoted to gate_store) and user-only B survive with monotonic IDs.
+        let svc3 = DesktopService::open_production(dir.path(), None).unwrap();
+        let view3 = svc3.chat_get_thread(&tid).unwrap();
+        assert!(
+            view3
+                .thread
+                .messages
+                .iter()
+                .any(|m| m.content == "partial A text")
+        );
+        assert!(
+            view3
+                .thread
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content == "turn B waiting")
+        );
+        assert!(
+            !view3
+                .thread
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.is_empty()),
+            "must not synthesize an empty assistant message for user-only stopped turn"
+        );
+        assert!(svc3.lock_inner().workspace_agent.next_msg_id > asst_b);
+        assert!(view3.thread.active_run_generation >= s_b.run_gen);
+    }
+
+    #[test]
+    fn waiting_item_not_sent_restores_position_bumps_rev_preserves_draft_and_races() {
+        let (_dir, svc, tid) = open_test_service();
+        let v = svc.chat_edit_draft(&tid, 0, "Q1").unwrap();
+        let v = svc.chat_queue_draft(&tid, v.draft_rev).unwrap();
+        let v = svc.chat_edit_draft(&tid, v.draft_rev, "Q2").unwrap();
+        let v = svc.chat_queue_draft(&tid, v.draft_rev).unwrap();
+        let v = svc.chat_edit_draft(&tid, v.draft_rev, "Q3").unwrap();
+        let v = svc.chat_queue_draft(&tid, v.draft_rev).unwrap();
+        let v = svc.chat_edit_draft(&tid, v.draft_rev, "Draft D").unwrap();
+        let q1 = v.waiting_items[0].clone();
+        let q2 = v.waiting_items[1].clone();
+
+        // 1. Async NotSent restores Q2 between edited Q1 and Q3, bumps rev, preserves D.
+        let s1 = svc
+            .chat_send_waiting_item_impl(&tid, &q2.id, q2.rev, "req-q2", |t, p, _| {
+                simulate_local_dispatch(&svc, t, p)
+            })
+            .unwrap();
+        assert_eq!(s1.thread.draft, "Draft D");
+        assert_eq!(s1.thread.waiting_items.len(), 2);
+        let _ = svc
+            .chat_edit_waiting_item(&tid, &q1.id, q1.rev, "Q1 edited")
+            .unwrap();
+        {
+            let mut g = svc.lock_inner();
+            let t = g.workspace_agent.thread_mut_by_id(&tid).unwrap();
+            t.remove_messages_from(s1.turn_id);
+            t.run_state = AgentRunState::NeedsReview {
+                reason: "server down".into(),
+            };
+            on_run_terminal_locked(&mut g, &tid, s1.run_gen, None, RunTerminalKind::NotSent);
+        }
+        let after_ns = svc.chat_get_thread(&tid).unwrap();
+        assert_eq!(after_ns.draft, "Draft D");
+        assert_eq!(after_ns.waiting_items.len(), 3);
+        assert_eq!(after_ns.waiting_items[0].text, "Q1 edited");
+        assert_eq!(after_ns.waiting_items[1].id, q2.id);
+        assert_eq!(after_ns.waiting_items[1].text, "Q2");
+        assert_eq!(after_ns.waiting_items[1].rev, q2.rev + 1);
+        assert_eq!(after_ns.waiting_items[2].text, "Q3");
+
+        // 2. Fast-completion NotSent inside dispatch closure keeps Q2 with bumped rev & D intact,
+        //    and reusing the old failed req_id is allowed (not deduplicated to the failed run).
+        let q2_rev2 = after_ns.waiting_items[1].rev;
+        let _ = svc
+            .chat_send_waiting_item_impl(&tid, &q2.id, q2_rev2, "req-q2", |t, p, _| {
+                let res = simulate_local_dispatch(&svc, t, p)?;
+                if let TurnSubmissionOutcome::Dispatched { run_gen, .. } = &res {
+                    let mut g = svc.lock_inner();
+                    let th = g.workspace_agent.thread_mut_by_id(t).unwrap();
+                    th.run_state = AgentRunState::NeedsReview {
+                        reason: "fast down".into(),
+                    };
+                    on_run_terminal_locked(&mut g, t, *run_gen, None, RunTerminalKind::NotSent);
+                }
+                Ok(res)
+            })
+            .unwrap();
+        let after_fast = svc.chat_get_thread(&tid).unwrap();
+        assert_eq!(after_fast.draft, "Draft D");
+        assert_eq!(after_fast.waiting_items.len(), 3);
+        assert_eq!(after_fast.waiting_items[1].rev, q2_rev2 + 1);
+
+        // 3. Concurrent edit to Q2 during unlocked dispatch preserves the newer edit.
+        let q2_rev3 = after_fast.waiting_items[1].rev;
+        let _ = svc
+            .chat_send_waiting_item_impl(&tid, &q2.id, q2_rev3, "req-q2-edit", |t, p, _| {
+                let _ = svc
+                    .chat_edit_waiting_item(t, &q2.id, q2_rev3, "Q2 concurrent edit")
+                    .unwrap();
+                simulate_local_dispatch(&svc, t, p)
+            })
+            .unwrap();
+        let after_race = svc.chat_get_thread(&tid).unwrap();
+        assert_eq!(after_race.draft, "Draft D");
+        assert_eq!(after_race.waiting_items[1].text, "Q2 concurrent edit");
+    }
+
+    #[test]
+    fn work_and_route_change_seeded_drafts_persist_and_advance_rev() {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_production(dir.path(), None).unwrap();
+        let _ = svc.workspace_set_save_history(true);
+        let work_snap =
+            svc.workspace_open_isolated_work_thread("taskmarket", "tm-9", "Seeded work draft");
+        let work_id = work_snap.active_thread_id.clone();
+        let work_view = svc.chat_get_thread(&work_id).unwrap();
+        assert_eq!(work_view.draft, "Seeded work draft");
+        assert!(work_view.draft_rev >= 1);
+        assert!(work_view.acked_snapshot_seq >= 1);
+        assert!(!work_view.has_pending_save);
+
+        let route_snap =
+            svc.workspace_start_new_chat_for_route("local", "", Some("Seeded route excerpt"));
+        let route_id = route_snap.active_thread_id.clone();
+        let route_view = svc.chat_get_thread(&route_id).unwrap();
+        assert_eq!(route_view.draft, "Seeded route excerpt");
+        assert!(route_view.draft_rev >= 1);
+        assert!(route_view.acked_snapshot_seq >= 1);
+        drop(svc);
+
+        let reopened = DesktopService::open_production(dir.path(), None).unwrap();
+        assert_eq!(
+            reopened.chat_get_thread(&work_id).unwrap().draft,
+            "Seeded work draft"
+        );
+        assert_eq!(
+            reopened.chat_get_thread(&route_id).unwrap().draft,
+            "Seeded route excerpt"
+        );
+
+        // Unsaved seeded thread keeps draft in RAM at rev >= 1 without spilling to disk.
+        let _ = reopened.workspace_set_save_history(false);
+        let tmp_snap = reopened.workspace_open_isolated_work_thread("pearl", "p-1", "Temp seed");
+        let tmp_id = tmp_snap.active_thread_id;
+        assert_eq!(reopened.chat_get_thread(&tmp_id).unwrap().draft_rev, 1);
+        assert!(
+            !dir.path()
+                .join("gate_store")
+                .join(format!("{tmp_id}.draft.sealed"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn projections_use_cached_intents_while_delete_confirms_live_disk() {
+        let (dir, svc, tid) = open_test_service();
+        let store_clone = svc.lock_inner().workspace_agent.commit_intents.clone();
+        let before = store_clone.disk_list_query_count();
+        for _ in 0..5 {
+            let v = svc.chat_get_thread(&tid).unwrap();
+            assert!(v.unresolved_op_ids.is_empty());
+        }
+        assert_eq!(
+            store_clone.disk_list_query_count(),
+            before,
+            "chat_get_thread must not hit SQLite on disk"
+        );
+
+        let proj_dir = dir.path().join("cache_proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let project = ProjectRoot::open(proj_dir).expect("open root");
+        let commit = ProjectCommit {
+            operation: "op-cache-1".into(),
+            thread_id: tid.clone(),
+            patch_id: "patch-1".into(),
+            project,
+            changes: vec![FileChange {
+                path: "a.txt".into(),
+                destination: None,
+                before: None,
+                after: Some(FileContent {
+                    text: "hi".into(),
+                    mode: 0o644,
+                }),
+                selected: true,
+            }],
+            undo: false,
+        };
+        store_clone.record_in_progress(&commit).unwrap();
+        let after_rec = store_clone.disk_list_query_count();
+        assert_eq!(after_rec, before);
+        assert_eq!(
+            svc.chat_get_thread(&tid).unwrap().unresolved_op_ids,
+            vec!["op-cache-1".to_owned()]
+        );
+        assert_eq!(store_clone.disk_list_query_count(), before);
+
+        // Delete MUST query live SQLite to confirm actual unresolved operations.
+        let del_err = svc
+            .chat_delete_thread(
+                &tid,
+                DeleteThreadPolicy {
+                    action: DeleteThreadAction::DiscardRecoveryRecord,
+                    reviewed_op_ids: vec![],
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            del_err,
+            DeleteThreadError::UnreviewedOperations { .. }
+        ));
+        assert_eq!(store_clone.disk_list_query_count(), before + 1);
+
+        store_clone.clear_intent("op-cache-1").unwrap();
+        assert!(
+            svc.chat_get_thread(&tid)
+                .unwrap()
+                .unresolved_op_ids
+                .is_empty()
+        );
+        assert_eq!(store_clone.disk_list_query_count(), before + 1);
     }
 }

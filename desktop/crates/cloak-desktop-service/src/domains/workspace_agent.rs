@@ -1331,6 +1331,12 @@ impl WorkspaceAgentState {
         let next_msg_id = threads
             .iter()
             .flat_map(|t| t.messages.iter().map(|m| m.id))
+            .chain(
+                saved_chat_meta
+                    .values()
+                    .filter_map(|m| m.partial_turn.as_ref())
+                    .map(|pt| pt.user_msg_id.max(pt.asst_msg_id)),
+            )
             .max()
             .map_or(1, |id| id.saturating_add(1));
         let initial_save = read_persisted_save_chat_history(&workspace_root).unwrap_or(false);
@@ -1692,6 +1698,10 @@ impl WorkspaceAgentState {
             Vec::new(),
             true,
         );
+        let preserve_independent_draft = self
+            .saved_chat_meta
+            .get(thread_id)
+            .is_some_and(|m| m.in_flight_waiting_send.is_some());
         let t = self
             .thread_mut_by_id(thread_id)
             .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
@@ -1713,7 +1723,9 @@ impl WorkspaceAgentState {
         t.pending_mode_upgrade_prompt = upgrade_prompt;
         t.cloud_inspector = None;
         t.pending_cloud_prompt = None;
-        t.draft.clear();
+        if !preserve_independent_draft {
+            t.draft.clear();
+        }
         t.last_submission_rejected = None;
         t.run_state = AgentRunState::Preparing;
         t.push_message(user_msg.clone());
@@ -2982,6 +2994,7 @@ impl DesktopService {
             .take_while(|existing| existing.pinned)
             .count();
         let id = g.workspace_agent.insert_and_activate_thread(t, insert_ix);
+        saved_chat::seed_initial_draft_locked(&mut g, &id);
         g.workspace_agent.sync_worker_contract_for_active();
         finish_ws_update(&mut g, Some(id))
     }
@@ -3649,6 +3662,7 @@ impl DesktopService {
             ),
         );
         let id = g.workspace_agent.insert_and_activate_thread(fresh, 0);
+        saved_chat::seed_initial_draft_locked(&mut g, &id);
         g.workspace_agent.sync_worker_contract_for_active();
         finish_ws_update(&mut g, Some(id))
     }
@@ -4442,7 +4456,9 @@ impl DesktopService {
                 &policy_snap,
             );
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
-                t.draft.clear();
+                if restore_draft_on_fail {
+                    t.draft.clear();
+                }
                 t.last_submission_rejected = None;
                 t.pending_cloud_prompt = Some(trimmed.to_owned());
                 t.cloud_inspector = Some(CloudRequestPreview {
