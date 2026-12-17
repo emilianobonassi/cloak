@@ -31,13 +31,14 @@ use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     OWNED_CLIPBOARD_MARKER, random_clipboard_salt, salted_clipboard_digest,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, banner, btn, btn_pair, card_box, choice_btn, end_truncate,
-    grouped_rows, header_bar, human_plural, input_bar, middle_truncate, page_header, pick,
-    quiet_value, row_sub, row_wrap, section_heading_xs, section_sub, selectable_mono,
-    selectable_row, status_pill, v_btn, v_choice, v_primary, window_mount_hook, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, card_box, choice_btn,
+    end_truncate, grouped_rows, header_bar, human_plural, input_bar, middle_truncate, page_header,
+    pick, quiet_value, row_sub, row_wrap, section_heading_xs, section_sub, selectable_mono,
+    selectable_row, status_pill, v_btn, v_primary, window_mount_hook, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _,
+    button::Button,
     diff::{Diff, DiffChangeIndicator, DiffMode},
     h_flex,
     input::{Textarea, TextareaState},
@@ -154,7 +155,7 @@ impl Drop for EphemeralSessionToken {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 struct RuntimeProbeSnapshot {
     marimo_bin: Option<PathBuf>,
     python_bin: Option<PathBuf>,
@@ -164,7 +165,7 @@ struct RuntimeProbeSnapshot {
     checked_at_utc: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 enum MarimoSessionPhase {
     #[default]
     Idle,
@@ -191,14 +192,17 @@ enum MarimoSessionPhase {
     },
 }
 
-struct ManagedMarimoHandle {
+struct ManagedMarimoHandle(Arc<MarimoSpawnSlots>);
+
+#[derive(Default)]
+struct MarimoSpawnSlots {
     cancel: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    job: Arc<Mutex<Option<ProcessJobObject>>>,
+    child: Mutex<Option<Child>>,
+    job: Mutex<Option<ProcessJobObject>>,
 }
 
-impl ManagedMarimoHandle {
-    fn take_for_shutdown(&mut self) -> (Option<Child>, Option<ProcessJobObject>) {
+impl MarimoSpawnSlots {
+    fn take_for_shutdown(&self) -> (Option<Child>, Option<ProcessJobObject>) {
         self.cancel.store(true, Ordering::SeqCst);
         let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let mut job_guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,7 +212,7 @@ impl ManagedMarimoHandle {
 
 impl Drop for ManagedMarimoHandle {
     fn drop(&mut self) {
-        let (child, job) = self.take_for_shutdown();
+        let (child, job) = self.0.take_for_shutdown();
         terminate_child_async(child, job);
     }
 }
@@ -256,6 +260,7 @@ fn terminate_child_blocking(mut child: Option<Child>, job: Option<ProcessJobObje
     }
 }
 
+#[derive(Default)]
 struct NotebookRuntimeState {
     bound_window_id: Option<WindowId>,
     observers_attached: bool,
@@ -285,8 +290,7 @@ struct NotebookRuntimeState {
     session_notice: Option<String>,
     token_copied_at: Option<String>,
 
-    edit_doc_id: Option<String>,
-    edit_cell_id: Option<String>,
+    edit_key: Option<(String, String)>,
     edit_saved_code: Option<String>,
     edit_drafts: BTreeMap<(String, String), String>,
     edit_cell_textarea: Option<Entity<TextareaState>>,
@@ -294,50 +298,6 @@ struct NotebookRuntimeState {
     edit_pending_sync: Option<String>,
     edit_save_gen: u64,
     edit_status: Option<String>,
-}
-
-impl Default for NotebookRuntimeState {
-    fn default() -> Self {
-        Self {
-            bound_window_id: None,
-            observers_attached: false,
-            last_service_gen: None,
-            last_policy_epoch: None,
-            _subs: Vec::new(),
-            _window_subs: Vec::new(),
-            probe_gen: 1,
-            probe_busy: false,
-            probe_loaded: false,
-            probe_cancel: None,
-            probe_task: None,
-            probe: RuntimeProbeSnapshot {
-                configured_port: DEFAULT_MARIMO_LOOPBACK_PORT,
-                ..RuntimeProbeSnapshot::default()
-            },
-            session_gen: 1,
-            session_gen_atomic: Arc::new(AtomicU64::new(1)),
-            session_read_only: false,
-            session_phase: MarimoSessionPhase::Idle,
-            session_handle: None,
-            session_token: None,
-            token_clipboard_digest: None,
-            token_clipboard_seq: 0,
-            token_clipboard_task: None,
-            session_logs: VecDeque::new(),
-            session_task: None,
-            session_notice: None,
-            token_copied_at: None,
-            edit_doc_id: None,
-            edit_cell_id: None,
-            edit_saved_code: None,
-            edit_drafts: BTreeMap::new(),
-            edit_cell_textarea: None,
-            edit_cell_cap_guard: None,
-            edit_pending_sync: None,
-            edit_save_gen: 1,
-            edit_status: None,
-        }
-    }
 }
 
 impl Drop for NotebookRuntimeState {
@@ -350,6 +310,15 @@ impl Drop for NotebookRuntimeState {
 }
 
 impl NotebookRuntimeState {
+    fn new() -> Self {
+        let mut state = Self::default();
+        state.bump_session_gen();
+        state.probe_gen = 1;
+        state.edit_save_gen = 1;
+        state.probe.configured_port = DEFAULT_MARIMO_LOOPBACK_PORT;
+        state
+    }
+
     fn cancel_probe(&mut self) -> bool {
         let was_busy = self.probe_busy || self.probe_task.is_some();
         if let Some(flag) = self.probe_cancel.take() {
@@ -368,10 +337,13 @@ impl NotebookRuntimeState {
         self.session_gen
     }
 
+    fn editing_cell(&self, doc_id: &str) -> Option<&str> {
+        let (document, cell) = self.edit_key.as_ref()?;
+        (document == doc_id).then_some(cell.as_str())
+    }
+
     fn stash_active_editor_draft(&mut self, cx: &App) {
-        let (Some(prev_doc), Some(prev_cid)) =
-            (self.edit_doc_id.clone(), self.edit_cell_id.clone())
-        else {
+        let Some(key) = self.edit_key.clone() else {
             return;
         };
         let prev_text = self
@@ -380,7 +352,6 @@ impl NotebookRuntimeState {
             .map(|ta| ta.read(cx).value().to_string())
             .or_else(|| self.edit_pending_sync.clone());
         if let Some(mut text) = prev_text {
-            let key = (prev_doc, prev_cid);
             if self.edit_saved_code.as_deref() == Some(text.as_str()) {
                 wipe_secret_string(&mut text);
                 self.discard_draft(&key);
@@ -397,8 +368,7 @@ impl NotebookRuntimeState {
     }
 
     fn clear_editor(&mut self) {
-        self.edit_doc_id = None;
-        self.edit_cell_id = None;
+        self.edit_key = None;
         self.edit_cell_textarea = None;
         if let Some(mut saved) = self.edit_saved_code.take() {
             wipe_secret_string(&mut saved);
@@ -440,7 +410,7 @@ impl NotebookRuntimeState {
         self.bump_session_gen();
         self.session_task = None;
         let (child, job) = match self.session_handle.take() {
-            Some(mut h) => h.take_for_shutdown(),
+            Some(handle) => handle.0.take_for_shutdown(),
             None => (None, None),
         };
         self.session_token = None;
@@ -470,8 +440,7 @@ impl NotebookRuntimeState {
                 || self.probe.marimo_bin.is_some()
                 || self.probe.python_bin.is_some()
                 || self.probe.uv_bin.is_some()
-                || self.edit_cell_id.is_some()
-                || self.edit_doc_id.is_some()
+                || self.edit_key.is_some()
                 || !self.edit_drafts.is_empty();
             self.session_phase = MarimoSessionPhase::Idle;
             self.session_logs.clear();
@@ -535,41 +504,6 @@ impl NotebookRuntimeState {
             _ => None,
         }
     }
-
-    fn view_snapshot(&self) -> NotebookRuntimeView {
-        NotebookRuntimeView {
-            probe_busy: self.probe_busy,
-            probe_loaded: self.probe_loaded,
-            probe: self.probe.clone(),
-            session_read_only: self.session_read_only,
-            session_phase: self.session_phase.clone(),
-            has_token: self.session_token.is_some(),
-            session_logs: self.session_logs.iter().cloned().collect(),
-            session_notice: self.session_notice.clone(),
-            token_copied_at: self.token_copied_at.clone(),
-            edit_doc_id: self.edit_doc_id.clone(),
-            edit_cell_id: self.edit_cell_id.clone(),
-            edit_cell_textarea: self.edit_cell_textarea.clone(),
-            edit_status: self.edit_status.clone(),
-        }
-    }
-}
-
-/// Read-only render snapshot of [`NotebookRuntimeState`] (never holds the session token).
-struct NotebookRuntimeView {
-    probe_busy: bool,
-    probe_loaded: bool,
-    probe: RuntimeProbeSnapshot,
-    session_read_only: bool,
-    session_phase: MarimoSessionPhase,
-    has_token: bool,
-    session_logs: Vec<String>,
-    session_notice: Option<String>,
-    token_copied_at: Option<String>,
-    edit_doc_id: Option<String>,
-    edit_cell_id: Option<String>,
-    edit_cell_textarea: Option<Entity<TextareaState>>,
-    edit_status: Option<String>,
 }
 
 #[derive(Default)]
@@ -591,7 +525,7 @@ fn notebook_rt_entity(window_id: &str, cx: &mut App) -> Entity<NotebookRuntimeSt
     {
         return existing;
     }
-    let created = cx.new(|_| NotebookRuntimeState::default());
+    let created = cx.new(|_| NotebookRuntimeState::new());
     cx.global_mut::<NotebookRuntimeGlobal>()
         .windows
         .insert(window_id.to_owned(), created.clone());
@@ -739,41 +673,29 @@ fn apply_notebook_snapshot(
     select_doc_id: Option<String>,
     cx: &mut App,
 ) {
-    let pending_target = state.notebook_pending_target_doc_id.take();
-    let target = if let Some(req_id) = select_doc_id.or(pending_target) {
-        if snap.notebooks.iter().any(|d| d.document_id == req_id) {
-            Some(req_id)
-        } else {
+    let document = |id: &str| snap.notebooks.iter().find(|doc| doc.document_id == id);
+    let pending = state.notebook_pending_target_doc_id.take();
+    let selected = if let Some(req_id) = select_doc_id.or(pending) {
+        document(&req_id).or_else(|| {
             state.notebook_error_notice = Some(format!(
                 "Notebook '{req_id}' is no longer available in the local library."
             ));
             None
-        }
+        })
     } else {
-        state
-            .notebook_selected_doc_id
-            .as_ref()
-            .filter(|id| snap.notebooks.iter().any(|d| d.document_id == **id))
-            .cloned()
+        state.notebook_selected_doc_id.as_deref().and_then(document)
     };
-    state.notebook_selected_revision = target
-        .as_deref()
-        .and_then(|id| snap.notebooks.iter().find(|d| d.document_id == id))
-        .map_or(0, |d| d.local_document_revision);
-    state.notebook_selected_doc_id = target;
+    state.notebook_selected_revision = selected.map_or(0, |doc| doc.local_document_revision);
+    state.notebook_selected_doc_id = selected.map(|doc| doc.document_id.clone());
     if let Some(rt_map) = cx
         .try_global::<NotebookRuntimeGlobal>()
         .map(|g| g.windows.values().cloned().collect::<Vec<_>>())
     {
         for rt_ent in rt_map {
             rt_ent.update(cx, |rt, _| {
-                if let (Some(ed_doc), Some(ed_cell)) =
-                    (rt.edit_doc_id.as_deref(), rt.edit_cell_id.as_deref())
-                    && let Some(cell) = snap
-                        .notebooks
-                        .iter()
-                        .find(|d| d.document_id == ed_doc)
-                        .and_then(|d| d.cells.iter().find(|c| c.cell_id == ed_cell))
+                if let Some((doc_id, cell_id)) = &rt.edit_key
+                    && let Some(doc) = document(doc_id)
+                    && let Some(cell) = doc.cells.iter().find(|cell| &cell.cell_id == cell_id)
                 {
                     rt.edit_saved_code = Some(cell.code.clone());
                 }
@@ -1086,27 +1008,18 @@ fn has_non_symlink_pack(path: &Path) -> bool {
 }
 
 fn build_clean_child_path(marimo_bin: &Path) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut dirs = Vec::new();
     if let Some(parent) = marimo_bin.parent() {
         dirs.push(parent.to_path_buf());
     }
     #[cfg(windows)]
     {
-        if let Some(sys) = std::env::var_os("SYSTEMROOT") {
-            let root = PathBuf::from(sys);
-            dirs.push(root.join("System32"));
-            dirs.push(root);
-        } else {
-            dirs.push(PathBuf::from(r"C:\Windows\System32"));
-            dirs.push(PathBuf::from(r"C:\Windows"));
-        }
+        let root = std::env::var_os("SYSTEMROOT")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        dirs.extend([root.join("System32"), root]);
     }
     #[cfg(not(windows))]
-    {
-        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            dirs.push(PathBuf::from(d));
-        }
-    }
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
@@ -1324,26 +1237,18 @@ fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> (S
     (out, unterminated)
 }
 
-fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+fn replace_ascii_case_insensitive(input: String, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
-        return input.to_owned();
+        return input;
     }
-    let needle_low = needle.to_ascii_lowercase();
     let input_low = input.to_ascii_lowercase();
-    if !input_low.contains(&needle_low) {
-        return input.to_owned();
-    }
+    let needle_low = needle.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut last = 0usize;
-    let mut search = input_low.as_str();
-    let mut offset = 0usize;
-    while let Some(pos) = search.find(&needle_low) {
-        let abs = offset + pos;
-        out.push_str(&input[last..abs]);
+    let mut last = 0;
+    for (offset, _) in input_low.match_indices(&needle_low) {
+        out.push_str(&input[last..offset]);
         out.push_str(replacement);
-        last = abs + needle.len();
-        offset = last;
-        search = &input_low[offset..];
+        last = offset + needle.len();
     }
     out.push_str(&input[last..]);
     out
@@ -1361,16 +1266,11 @@ fn redact_session_log_raw(raw: &str, token: &str) -> (String, Option<u8>) {
         ("token=", true),
         ("bearer ", true),
     ] {
-        let (next, u) = redact_query_secret(&cleaned, key, delim);
+        let (next, open_quote) = redact_query_secret(&cleaned, key, delim);
         cleaned = next;
-        if u.is_some() {
-            unterminated = u;
-        }
+        unterminated = open_quote.or(unterminated);
     }
-    if !token.is_empty() {
-        cleaned = replace_ascii_case_insensitive(&cleaned, token, "[REDACTED]");
-    }
-    let safe: String = cleaned
+    let safe: String = replace_ascii_case_insensitive(cleaned, token, "[REDACTED]")
         .chars()
         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
         .collect();
@@ -1590,19 +1490,13 @@ struct SpawnedMarimo {
     doc_title: String,
 }
 
-struct MarimoSpawnSlots<'a> {
-    cancel: &'a AtomicBool,
-    child: &'a Mutex<Option<Child>>,
-    job: &'a Mutex<Option<ProcessJobObject>>,
-}
-
 fn spawn_managed_marimo_blocking(
     data_dir: &Path,
     doc_id: &str,
     profile: SecurityProfile,
     offline: bool,
     read_only: bool,
-    slots: MarimoSpawnSlots<'_>,
+    slots: &MarimoSpawnSlots,
 ) -> Result<SpawnedMarimo, String> {
     let MarimoSpawnSlots {
         cancel,
@@ -1701,7 +1595,7 @@ fn spawn_managed_marimo_blocking(
     let stderr = child.stderr.take();
     let job = ProcessJobObject::attach_pid(pid).ok();
     // Publish `child` and `job` atomically (same `child_slot` -> `job_slot` lock order as
-    // `ManagedMarimoHandle::take_for_shutdown`) and re-check `cancel` so dropping `session_task`
+    // `MarimoSpawnSlots::take_for_shutdown`) and re-check `cancel` so dropping `session_task`
     // mid-spawn cannot leave an orphan child process behind.
     {
         let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1901,13 +1795,26 @@ impl WorkspaceWindow {
         rt_ent.update(cx, |st, _| st.probe_task = Some(task));
     }
 
-    fn update_notebook_diff_ui(&self, f: impl FnOnce(&mut LocalUiState), cx: &mut Context<Self>) {
-        local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
-            f(s);
-            s.rebuild_notebook_diff(cx);
-            cx.notify();
-        });
-        cx.notify();
+    fn diff_choice(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        select: impl Fn(&mut LocalUiState) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        choice_btn(
+            id,
+            label,
+            active,
+            cx.listener(move |this, _, _, cx| {
+                local_ui_entity(&this.window_id, cx).update(cx, |state, cx| {
+                    select(state);
+                    state.rebuild_notebook_diff(cx);
+                    cx.notify();
+                });
+                cx.notify();
+            }),
+        )
     }
 
     /// Records a requested notebook document ID from cross-domain navigation (e.g. Agent Home)
@@ -1959,19 +1866,23 @@ impl WorkspaceWindow {
         );
     }
 
+    fn notebook_error(&self, message: &str, cx: &mut Context<Self>) {
+        self.update_local_ui(cx, |state| {
+            state.notebook_error_notice = Some(message.into())
+        });
+    }
+
     fn run_notebook_mutation(
         &self,
         locked_msg: &'static str,
         cx: &mut Context<Self>,
         work: impl FnOnce(PathBuf) -> NotebookMutation + Send + 'static,
     ) {
-        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
-            let msg = if self.is_any_break_ui_active(cx) {
-                "Exit preview mode before modifying notebooks."
-            } else {
-                locked_msg
-            };
-            return self.update_local_ui(cx, |s| s.notebook_error_notice = Some(msg.into()));
+        if self.is_any_break_ui_active(cx) {
+            return self.notebook_error("Exit preview mode before modifying notebooks.", cx);
+        }
+        if self.session.read(cx).locked {
+            return self.notebook_error(locked_msg, cx);
         }
         self.bump_and_spawn_local_bg(
             true,
@@ -2008,10 +1919,7 @@ impl WorkspaceWindow {
 
     fn import_notebook_path(&self, path: PathBuf, cx: &mut Context<Self>) {
         if path.as_os_str().is_empty() {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice =
-                    Some("Enter a local .ipynb or .py file path to import.".into())
-            });
+            return self.notebook_error("Enter a local .ipynb or .py file path to import.", cx);
         }
         self.run_notebook_mutation(
             "Unlock Cloak before importing a local notebook.",
@@ -2183,19 +2091,16 @@ impl WorkspaceWindow {
     ) {
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
         let switched = rt_ent.update(cx, |st, rt_cx| {
-            if st.edit_doc_id.as_deref() == Some(doc_id.as_str())
-                && st.edit_cell_id.as_deref() == Some(cell_id.as_str())
-            {
+            let key = (doc_id, cell_id);
+            if st.edit_key.as_ref() == Some(&key) {
                 return false;
             }
             st.stash_active_editor_draft(rt_cx);
-            let key = (doc_id.clone(), cell_id.clone());
             if st.edit_drafts.get(&key) == Some(&initial_code) {
                 st.discard_draft(&key);
             }
             st.edit_pending_sync = Some(st.edit_drafts.get(&key).unwrap_or(&initial_code).clone());
-            st.edit_doc_id = Some(doc_id);
-            st.edit_cell_id = Some(cell_id);
+            st.edit_key = Some(key);
             st.edit_saved_code = Some(initial_code);
             st.edit_status = None;
             rt_cx.notify();
@@ -2215,10 +2120,7 @@ impl WorkspaceWindow {
     ) {
         let sess = self.session.read(cx);
         if sess.locked {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice =
-                    Some("Unlock Cloak before saving notebook cell edits.".into());
-            });
+            return self.notebook_error("Unlock Cloak before saving notebook cell edits.", cx);
         }
         let expected_svc_gen = sess.service_generation;
         let ui_ent = local_ui_entity(&self.window_id, cx);
@@ -2228,10 +2130,7 @@ impl WorkspaceWindow {
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
         let (cell_id, code, running_here) = {
             let st = rt_ent.read(cx);
-            if st.edit_doc_id.as_deref() != Some(doc_id.as_str()) {
-                return;
-            }
-            let Some(cid) = st.edit_cell_id.clone() else {
+            let Some(cid) = st.editing_cell(&doc_id) else {
                 return;
             };
             let code = st
@@ -2239,11 +2138,10 @@ impl WorkspaceWindow {
                 .as_ref()
                 .map(|ta| ta.read(cx).value().to_string())
                 .unwrap_or_default();
-            (cid, code, st.running_port_for(&doc_id).is_some())
+            (cid.to_owned(), code, st.running_port_for(&doc_id).is_some())
         };
         let rt_done = rt_ent.downgrade();
-        let saved_doc = doc_id.clone();
-        let saved_cell = cell_id.clone();
+        let saved_key = (doc_id.clone(), cell_id.clone());
         let saved_code = code.clone();
         let save_gen = rt_ent.update(cx, |st, rt_cx| {
             st.edit_save_gen = st.edit_save_gen.saturating_add(1);
@@ -2321,11 +2219,9 @@ impl WorkspaceWindow {
                     && same_session
                     && st.last_service_gen.is_none_or(|g| g == expected_svc_gen)
                 {
-                    let key = (saved_doc, saved_cell);
-                    let is_active = st.edit_doc_id.as_deref() == Some(key.0.as_str())
-                        && st.edit_cell_id.as_deref() == Some(key.1.as_str());
-                    if is_active || st.edit_drafts.get(&key) == Some(&saved_code) {
-                        st.discard_draft(&key);
+                    let is_active = st.edit_key.as_ref() == Some(&saved_key);
+                    if is_active || st.edit_drafts.get(&saved_key) == Some(&saved_code) {
+                        st.discard_draft(&saved_key);
                     }
                     if is_active && commit_now && st.edit_save_gen == save_gen {
                         st.edit_saved_code = Some(saved_code);
@@ -2359,19 +2255,15 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         if self.service.is_fixture_mode() {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice = Some(
-                    "Managed marimo sessions are disabled in offline fixture mode (zero live \
-                     subprocesses or loopback probes)."
-                        .into(),
-                );
-            });
+            return self.notebook_error(
+                "Managed marimo sessions are disabled in offline fixture mode (zero live \
+                     subprocesses or loopback probes).",
+                cx,
+            );
         }
         if sess.locked {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice =
-                    Some("Unlock Cloak before starting a managed marimo session.".into());
-            });
+            return self
+                .notebook_error("Unlock Cloak before starting a managed marimo session.", cx);
         }
         let mode = self.break_ui_mode(cx);
         let sel_doc = ui_ent.read(cx).selected_notebook_doc().cloned();
@@ -2379,18 +2271,16 @@ impl WorkspaceWindow {
             return;
         }
         let Some(doc) = sel_doc else {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice = Some(
-                    "Select a saved local notebook first (templates are unsaved previews).".into(),
-                );
-            });
+            return self.notebook_error(
+                "Select a saved local notebook first (templates are unsaved previews).",
+                cx,
+            );
         };
         self.update_local_ui(cx, |s| s.notebook_error_notice = None);
 
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let job_slot: Arc<Mutex<Option<ProcessJobObject>>> = Arc::new(Mutex::new(None));
+        let slots = Arc::new(MarimoSpawnSlots::default());
+        let cancel = Arc::clone(&slots.cancel);
         let (captured_gen, session_gen_atomic, read_only, prev_digest) =
             rt_ent.update(cx, |st, rt_cx| {
                 let (_, _, d) = st.stop_all(false, None);
@@ -2407,11 +2297,7 @@ impl WorkspaceWindow {
                     network_policy: doc.network_policy.clone(),
                     stage: "Checking marimo runtime and launch policy…".into(),
                 };
-                st.session_handle = Some(ManagedMarimoHandle {
-                    cancel: Arc::clone(&cancel),
-                    child: Arc::clone(&child_slot),
-                    job: Arc::clone(&job_slot),
-                });
+                st.session_handle = Some(ManagedMarimoHandle(Arc::clone(&slots)));
                 rt_cx.notify();
                 (st.session_gen, Arc::clone(&st.session_gen_atomic), ro, d)
             });
@@ -2428,12 +2314,24 @@ impl WorkspaceWindow {
         );
         let weak_rt = rt_ent.downgrade();
         let weak_ui = ui_ent.downgrade();
-        let cancel_spawn = Arc::clone(&cancel);
-        let child_slot_spawn = Arc::clone(&child_slot);
-        let job_slot_spawn = Arc::clone(&job_slot);
+        let spawn_slots = Arc::clone(&slots);
         let data_dir_spawn = data_dir.clone();
 
         let task = cx.spawn(async move |weak, cx| {
+            let finish_startup = |phase, cx: &mut AsyncApp| {
+                weak_rt
+                    .update(cx, |state, cx| {
+                        if state.session_gen != captured_gen {
+                            return false;
+                        }
+                        state.session_handle = None;
+                        state.session_token = None;
+                        state.session_phase = phase;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+            };
             let doc_id_bg = doc_id.clone();
             let spawned = cx
                 .background_executor()
@@ -2444,39 +2342,28 @@ impl WorkspaceWindow {
                         profile,
                         offline,
                         read_only,
-                        MarimoSpawnSlots {
-                            cancel: &cancel_spawn,
-                            child: &child_slot_spawn,
-                            job: &job_slot_spawn,
-                        },
+                        &spawn_slots,
                     )
                 })
                 .await;
-            let spawned = match spawned {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = weak_rt.update(cx, |st, rt_cx| {
-                        if st.session_gen == captured_gen {
-                            st.session_handle = None;
-                            st.session_token = None;
-                            st.session_phase = MarimoSessionPhase::Failed { reason: err };
-                            rt_cx.notify();
-                        }
-                    });
+            let SpawnedMarimo {
+                stdout,
+                stderr,
+                port,
+                pid,
+                doc_title,
+                binary_label,
+                network_policy: net_policy,
+                token,
+            } = match spawned {
+                Ok(spawned) => spawned,
+                Err(reason) => {
+                    finish_startup(MarimoSessionPhase::Failed { reason }, cx);
                     return;
                 }
             };
-
-            let stdout = spawned.stdout;
-            let stderr = spawned.stderr;
-            let port = spawned.port;
-            let pid = spawned.pid;
-            let doc_title = spawned.doc_title;
-            let binary_label = spawned.binary_label;
-            let net_policy = spawned.network_policy;
-            let tok_out = EphemeralSessionToken(spawned.token.as_str().to_owned());
-            let tok_err = EphemeralSessionToken(spawned.token.as_str().to_owned());
-            let tok_store = spawned.token;
+            let tok_out = EphemeralSessionToken(token.as_str().to_owned());
+            let tok_err = EphemeralSessionToken(token.as_str().to_owned());
 
             let posture_ok = |policy: &NotebookNetworkPolicy, cx: &mut AsyncApp| -> bool {
                 !cancel.load(Ordering::Acquire)
@@ -2498,27 +2385,10 @@ impl WorkspaceWindow {
                         .unwrap_or(false)
                     && weak_ui.upgrade().is_some()
             };
-            let abort_spawned = |cx: &mut AsyncApp| -> bool {
-                cancel.store(true, Ordering::SeqCst);
-                let (c, j) = {
-                    let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut jg = job_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    (cg.take(), jg.take())
-                };
-                terminate_child_async(c, j);
-                weak_rt
-                    .update(cx, |st, rt_cx| {
-                        if st.session_gen == captured_gen {
-                            st.session_handle = None;
-                            st.session_token = None;
-                            st.session_phase = MarimoSessionPhase::Idle;
-                            rt_cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false)
+            let abort_spawned = |cx: &mut AsyncApp| {
+                let (child, job) = slots.take_for_shutdown();
+                terminate_child_async(child, job);
+                finish_startup(MarimoSessionPhase::Idle, cx)
             };
 
             let still_ok = posture_ok(&net_policy, cx)
@@ -2527,7 +2397,7 @@ impl WorkspaceWindow {
                         if st.session_gen != captured_gen || st.session_handle.is_none() {
                             return false;
                         }
-                        st.session_token = Some(tok_store);
+                        st.session_token = Some(token);
                         st.session_phase = MarimoSessionPhase::Starting {
                             doc_id: doc_id.clone(),
                             doc_title: doc_title.clone(),
@@ -2548,29 +2418,17 @@ impl WorkspaceWindow {
 
             let (log_tx, log_rx) = smol::channel::bounded::<String>(256);
             if let Some(out) = stdout {
-                spawn_log_reader(
-                    Box::new(out),
-                    "",
-                    tok_out,
-                    Arc::clone(&cancel),
-                    log_tx.clone(),
-                );
+                spawn_log_reader(Box::new(out), "", tok_out, cancel.clone(), log_tx.clone());
             }
             if let Some(err) = stderr {
-                spawn_log_reader(
-                    Box::new(err),
-                    "[err] ",
-                    tok_err,
-                    Arc::clone(&cancel),
-                    log_tx,
-                );
+                spawn_log_reader(Box::new(err), "[err] ", tok_err, cancel.clone(), log_tx);
             }
 
             let poll_session = |check_health: bool, cx: &mut AsyncApp| {
-                let child = Arc::clone(&child_slot);
+                let slots = Arc::clone(&slots);
                 cx.background_executor().spawn(async move {
                     let exited = {
-                        let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = slots.child.lock().unwrap_or_else(|e| e.into_inner());
                         let status = guard.as_mut().and_then(|c| c.try_wait().ok().flatten());
                         if status.is_some() {
                             *guard = None;
@@ -2593,8 +2451,15 @@ impl WorkspaceWindow {
                 }
             };
             let deadline = Instant::now() + MARIMO_START_TIMEOUT;
-            let mut ready = false;
-            while Instant::now() < deadline {
+            loop {
+                if Instant::now() >= deadline {
+                    let reason = format!(
+                        "Timed out waiting for http://127.0.0.1:{port}/health after {} s.",
+                        MARIMO_START_TIMEOUT.as_secs()
+                    );
+                    finish_startup(MarimoSessionPhase::Failed { reason }, cx);
+                    return;
+                }
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -2621,27 +2486,9 @@ impl WorkspaceWindow {
                     return;
                 }
                 if healthy {
-                    ready = true;
                     break;
                 }
                 cx.background_executor().timer(MARIMO_POLL_INTERVAL).await;
-            }
-
-            if !ready {
-                let _ = weak_rt.update(cx, |st, rt_cx| {
-                    if st.session_gen == captured_gen {
-                        st.session_handle = None;
-                        st.session_token = None;
-                        st.session_phase = MarimoSessionPhase::Failed {
-                            reason: format!(
-                                "Timed out waiting for http://127.0.0.1:{port}/health after {} s.",
-                                MARIMO_START_TIMEOUT.as_secs()
-                            ),
-                        };
-                        rt_cx.notify();
-                    }
-                });
-                return;
             }
 
             if !posture_ok(&net_policy, cx) {
@@ -2764,8 +2611,7 @@ impl WorkspaceWindow {
                     })
                     .unwrap_or(false);
                 if exit_digest.is_some() {
-                    let svc_ref = &svc_clip;
-                    cx.update(|cx| scrub_clipboard_if_matching(exit_digest.take(), svc_ref, cx));
+                    cx.update(|cx| scrub_clipboard_if_matching(exit_digest.take(), &svc_clip, cx));
                 }
                 if !keep_going {
                     if exited.is_some() && should_interrupt {
@@ -2908,18 +2754,11 @@ impl WorkspaceWindow {
 
     fn open_notebook_in_external_browser_checked(&self, cx: &mut Context<Self>) {
         if self.service.is_fixture_mode() {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice = Some(
-                    "External browser launch and loopback probing are disabled in offline fixture mode."
-                        .into(),
-                );
-            });
+            return self.notebook_error("External browser launch and loopback probing are disabled in offline fixture mode.", cx);
         }
         if self.session.read(cx).locked {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_error_notice =
-                    Some("Unlock Cloak before opening a local notebook session.".into())
-            });
+            return self
+                .notebook_error("Unlock Cloak before opening a local notebook session.", cx);
         }
         let ui_ent = local_ui_entity(&self.window_id, cx);
         if self.is_any_break_ui_active(cx) {
@@ -2993,11 +2832,11 @@ impl WorkspaceWindow {
 
     fn render_managed_session_card(
         &self,
-        rt: &NotebookRuntimeView,
+        rt: &NotebookRuntimeState,
         sel_doc: Option<&NotebookDocument>,
         locked: bool,
         mode: BreakUiMode,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let fixture = self.service.is_fixture_mode();
         let is_normal = mode == BreakUiMode::Normal;
@@ -3086,10 +2925,8 @@ impl WorkspaceWindow {
 
         let is_starting = matches!(rt.session_phase, MarimoSessionPhase::Starting { .. });
         let is_running = matches!(rt.session_phase, MarimoSessionPhase::Running { .. });
-        let can_start =
-            !locked && !fixture && is_normal && !is_starting && !is_running && sel_doc.is_some();
-
         let mode_locked = is_starting || is_running;
+        let can_start = !locked && !fixture && is_normal && !mode_locked && sel_doc.is_some();
         let modes = [
             ("nb-session-mode-edit", "Edit", false),
             ("nb-session-mode-run", "Run (Read-Only)", true),
@@ -3102,38 +2939,37 @@ impl WorkspaceWindow {
                 } else {
                     Btn::Ghost
                 };
-                v_btn(
+                btn(
                     id,
                     label,
                     kind,
                     mode_locked,
-                    move |t, cx| {
-                        notebook_rt_entity(&t.window_id, cx).update(cx, |s, cx| {
+                    cx.listener(move |this, _, _, cx| {
+                        notebook_rt_entity(&this.window_id, cx).update(cx, |s, cx| {
                             s.session_read_only = read_only;
                             cx.notify();
                         });
-                    },
-                    cx,
+                    }),
                 )
             }));
 
         let actions = row_wrap()
             .child(mode_toggle)
-            .child(v_primary(
+            .child(btn(
                 "nb-session-start-btn",
                 "Start Session",
+                Btn::Primary,
                 !can_start,
-                |t, cx| t.start_managed_marimo_session(cx),
-                cx,
+                cx.listener(|this, _, _, cx| this.start_managed_marimo_session(cx)),
             ))
             .when(mode_locked, |bar| {
-                bar.child(v_btn(
+                bar.child(act_btn(
                     "nb-session-stop-btn",
                     "Stop Session",
                     Btn::Danger,
-                    false,
-                    |t, cx| t.stop_managed_marimo_session("Stopped managed marimo session.", cx),
-                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        this.stop_managed_marimo_session("Stopped managed marimo session.", cx)
+                    }),
                 ))
             })
             .when(is_running, |bar| {
@@ -3141,30 +2977,27 @@ impl WorkspaceWindow {
                     Some(ts) => format!("Copy Token (copied {ts})"),
                     None => "Copy Token".to_owned(),
                 };
-                bar.child(v_btn(
+                bar.child(btn(
                     "nb-session-open-btn",
                     "Open Session",
                     Btn::Primary,
                     locked,
-                    |t, cx| t.open_managed_marimo_session(cx),
-                    cx,
+                    cx.listener(|this, _, _, cx| this.open_managed_marimo_session(cx)),
                 ))
-                .child(v_btn(
+                .child(btn(
                     "nb-session-copy-token-btn",
                     copy_lbl,
                     Btn::Ghost,
-                    locked || !rt.has_token,
-                    |t, cx| t.copy_managed_session_token(cx),
-                    cx,
+                    locked || rt.session_token.is_none(),
+                    cx.listener(|this, _, _, cx| this.copy_managed_session_token(cx)),
                 ))
             })
-            .child(v_btn(
+            .child(btn(
                 "nb-runtime-recheck-btn",
                 "Recheck Runtime",
                 Btn::Ghost,
                 locked || fixture || !is_normal || rt.probe_busy,
-                |t, cx| t.refresh_notebook_runtime_probe(true, cx),
-                cx,
+                cx.listener(|this, _, _, cx| this.refresh_notebook_runtime_probe(true, cx)),
             ));
 
         let mut card = card_box("notebooks-managed-session-card", cx)
@@ -3199,7 +3032,12 @@ impl WorkspaceWindow {
         }
 
         if !rt.session_logs.is_empty() && !locked {
-            let tail = rt.session_logs.join("\n");
+            let tail = rt
+                .session_logs
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
             card = card.child(
                 v_flex()
                     .id("nb-session-log-tail-box")
@@ -3225,15 +3063,14 @@ impl WorkspaceWindow {
 
     fn render_inline_cell_editor(
         &self,
-        rt: &NotebookRuntimeView,
+        rt: &NotebookRuntimeState,
         doc: &NotebookDocument,
         locked: bool,
         is_normal: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let edit_disabled = locked || !is_normal;
-        let editing_here = rt.edit_doc_id.as_deref() == Some(doc.document_id.as_str());
-        let active_cid = editing_here.then_some(rt.edit_cell_id.as_deref()).flatten();
+        let active_cid = rt.editing_cell(&doc.document_id);
         let open_cell = |cell_id: String, code: String| {
             let doc_id = doc.document_id.clone();
             cx.listener(move |this, _, w, cx| {
@@ -3272,44 +3109,33 @@ impl WorkspaceWindow {
         if let (Some(cid), Some(ta)) = (active_cid, rt.edit_cell_textarea.as_ref()) {
             let rev = doc.local_document_revision;
             let saves = [
-                (
-                    "nb-edit-cell-stage-btn",
-                    "Stage Edit in Diff",
-                    Btn::Ghost,
-                    false,
-                ),
-                (
-                    "nb-edit-cell-save-btn",
-                    "Save Cell to Disk",
-                    Btn::Primary,
-                    true,
-                ),
+                ("nb-edit-cell-stage-btn", "Stage Edit in Diff", false),
+                ("nb-edit-cell-save-btn", "Save Cell to Disk", true),
             ];
             let acts = row_wrap()
-                .children(saves.map(|(id, label, kind, commit)| {
+                .children(saves.map(|(id, label, commit)| {
                     let did = doc.document_id.clone();
-                    v_btn(
+                    btn(
                         id,
                         label,
-                        kind,
+                        if commit { Btn::Primary } else { Btn::Ghost },
                         edit_disabled,
-                        move |t, cx| t.save_inline_cell_edit(did.clone(), rev, commit, cx),
-                        cx,
+                        cx.listener(move |this, _, _, cx| {
+                            this.save_inline_cell_edit(did.clone(), rev, commit, cx)
+                        }),
                     )
                 }))
-                .child(v_btn(
+                .child(act_btn(
                     "nb-edit-cell-close-btn",
                     "Close Editor",
                     Btn::Ghost,
-                    false,
-                    |t, cx| {
-                        notebook_rt_entity(&t.window_id, cx).update(cx, |s, cx| {
+                    cx.listener(|this, _, _, cx| {
+                        notebook_rt_entity(&this.window_id, cx).update(cx, |s, cx| {
                             s.stash_active_editor_draft(cx);
                             s.clear_editor();
                             cx.notify();
                         });
-                    },
-                    cx,
+                    }),
                 ));
             card = card
                 .child(
@@ -3336,7 +3162,7 @@ impl WorkspaceWindow {
         &self,
         doc: &NotebookDocument,
         locked: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let rev = doc.local_document_revision;
         let rts = [
@@ -3350,12 +3176,13 @@ impl WorkspaceWindow {
         let rt_btns = row_wrap().children(rts.into_iter().enumerate().map(|(ix, (rk, trust))| {
             let id_c = doc.document_id.clone();
             let active = doc.runtime_kind == rk && trust_allows_runtime(doc.trust_state, rk);
-            v_choice(
+            choice_btn(
                 format!("nb-runtime-opt-{ix}"),
                 runtime_kind_label(rk),
                 active,
-                move |t, cx| t.update_selected_notebook_runtime(id_c.clone(), rev, rk, trust, cx),
-                cx,
+                cx.listener(move |this, _, _, cx| {
+                    this.update_selected_notebook_runtime(id_c.clone(), rev, rk, trust, cx)
+                }),
             )
         }));
         let mut rows = vec![
@@ -3390,15 +3217,14 @@ impl WorkspaceWindow {
             let acts = row_wrap().children(choices.map(|(id, label, kind, commit)| {
                 let did = doc.document_id.clone();
                 let pid = prop.proposal_id.clone();
-                v_btn(
+                btn(
                     id,
                     label,
                     kind,
                     locked,
-                    move |t, cx| {
-                        t.resolve_notebook_proposal(did.clone(), rev, pid.clone(), commit, cx)
-                    },
-                    cx,
+                    cx.listener(move |this, _, _, cx| {
+                        this.resolve_notebook_proposal(did.clone(), rev, pid.clone(), commit, cx)
+                    }),
                 )
             }));
             rows.push(row_sub(
@@ -3430,62 +3256,13 @@ impl WorkspaceWindow {
             }
         }
         let diff_state = ui_ent.update(cx, |st, cx| st.ensure_notebook_diff(cx));
-        let st = ui_ent.read(cx);
-        let saved_docs = if mode == BreakUiMode::Empty {
-            Vec::new()
-        } else {
-            st.notebook_library_snapshot
-                .as_ref()
-                .map(|s| s.notebooks.clone())
-                .unwrap_or_default()
-        };
-        let sel_doc = (mode != BreakUiMode::Empty)
-            .then(|| st.selected_notebook_doc().cloned())
-            .flatten();
-        let (sel_tpl, diff_mode, diff_label, launch_note, err_note, import_in) = (
-            st.notebook_selected_id.clone(),
-            st.notebook_diff_mode,
-            st.notebook_diff_label.clone(),
-            st.notebook_launch_notice.clone(),
-            st.notebook_error_notice.clone(),
-            st.notebook_import_path_input.clone(),
-        );
-        let rt_view = notebook_rt_entity(&self.window_id, cx)
-            .read(cx)
-            .view_snapshot();
-        let session_card =
-            self.render_managed_session_card(&rt_view, sel_doc.as_ref(), locked, mode, cx);
-        let cell_editor = sel_doc
-            .as_ref()
-            .map(|doc| self.render_inline_cell_editor(&rt_view, doc, locked, is_normal, cx));
-
-        let diff_toggle = h_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .children(
-                [
-                    (DiffMode::Unified, "nb-diff-unified", "Unified"),
-                    (DiffMode::Split, "nb-diff-split", "Split"),
-                ]
-                .into_iter()
-                .map(|(m, id, lbl)| {
-                    v_choice(
-                        id,
-                        lbl,
-                        diff_mode == m,
-                        move |t, cx| t.update_notebook_diff_ui(|s| s.notebook_diff_mode = m, cx),
-                        cx,
-                    )
-                }),
-            )
-            .into_any_element();
         let hdr_actions = row_wrap()
             .child(v_btn(
                 "notebook-reload-btn",
                 "Reload Library",
                 Btn::Ghost,
                 locked,
-                |t, cx| t.sync_notebooks_readonly(true, cx),
+                |this, cx| this.sync_notebooks_readonly(true, cx),
                 cx,
             ))
             .child(v_btn(
@@ -3493,14 +3270,14 @@ impl WorkspaceWindow {
                 "Save Template to Library",
                 Btn::Ghost,
                 locked,
-                |t, cx| t.create_notebook_from_selected_template(cx),
+                |this, cx| this.create_notebook_from_selected_template(cx),
                 cx,
             ))
             .child(v_primary(
                 "notebook-launch-external-btn",
                 "Open in External Browser",
                 locked,
-                |t, cx| t.open_notebook_in_external_browser_checked(cx),
+                |this, cx| this.open_notebook_in_external_browser_checked(cx),
                 cx,
             ))
             .into_any_element();
@@ -3510,7 +3287,7 @@ impl WorkspaceWindow {
                 "notebook-browse-btn",
                 "Browse Notebook (.py / .ipynb)…",
                 Btn::Ghost,
-                locked || mode != BreakUiMode::Normal,
+                locked || !is_normal,
                 cx.listener(|this, _, w, cx| this.browse_notebook_file(w, cx)),
             ),
             v_btn(
@@ -3518,11 +3295,42 @@ impl WorkspaceWindow {
                 "Import .ipynb / .py",
                 Btn::Ghost,
                 locked,
-                |t, cx| t.import_notebook_from_input(cx),
+                |this, cx| this.import_notebook_from_input(cx),
                 cx,
             ),
         );
 
+        let runtime = notebook_rt_entity(&self.window_id, cx);
+        let runtime = runtime.read(cx);
+        let state = ui_ent.read(cx);
+        let (saved_docs, sel_doc) = match &state.notebook_library_snapshot {
+            Some(library) if mode != BreakUiMode::Empty => {
+                (library.notebooks.as_slice(), state.selected_notebook_doc())
+            }
+            _ => (&[][..], None),
+        };
+        let sel_tpl = state.notebook_selected_id.as_str();
+        let session_card = self.render_managed_session_card(runtime, sel_doc, locked, mode, cx);
+        let cell_editor =
+            sel_doc.map(|doc| self.render_inline_cell_editor(runtime, doc, locked, is_normal, cx));
+
+        let modes = [
+            (DiffMode::Unified, "nb-diff-unified", "Unified"),
+            (DiffMode::Split, "nb-diff-split", "Split"),
+        ];
+        let diff_toggle = h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .children(modes.map(|(mode, id, label)| {
+                Self::diff_choice(
+                    id,
+                    label,
+                    state.notebook_diff_mode == mode,
+                    move |state| state.notebook_diff_mode = mode,
+                    cx,
+                )
+            }))
+            .into_any_element();
         let saved_list = if saved_docs.is_empty() {
             render_empty_state(
                 "notebooks-saved-empty",
@@ -3533,49 +3341,41 @@ impl WorkspaceWindow {
             )
             .into_any_element()
         } else {
-            let active_id = sel_doc.as_ref().map(|d| d.document_id.as_str());
-            let rows: Vec<AnyElement> = saved_docs
-                .iter()
-                .map(|doc| {
-                    let is_sel = active_id == Some(doc.document_id.as_str());
-                    let (did, rev) = (doc.document_id.clone(), doc.local_document_revision);
-                    let pend = doc.proposed_edits.iter().filter(|p| !p.committed).count();
-                    let p_tag = if pend > 0 {
-                        format!(" · {} pending", human_plural(pend, "edit", "edits"))
-                    } else {
-                        String::new()
-                    };
-                    let sel_b = v_choice(
-                        format!("nb-select-doc-{}", doc.document_id),
-                        pick(is_sel, "Selected", "Inspect"),
-                        is_sel,
-                        move |t, cx| {
-                            t.update_notebook_diff_ui(
-                                |s| {
-                                    s.notebook_selected_doc_id = Some(did.clone());
-                                    s.notebook_selected_revision = rev;
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    );
-                    selectable_row(
-                        format!("nb-doc-meta-{}", doc.document_id),
-                        format!("{} (rev {rev}{p_tag})", doc.title),
-                        format!(
-                            "{} · {} · {} · {}",
-                            doc.document_id,
-                            notebook_trust_label(doc.trust_state),
-                            runtime_kind_label(doc.runtime_kind),
-                            cloak_ui_kit::human_plural(doc.cells.len(), "cell", "cells")
-                        ),
-                        true,
-                        sel_b,
-                        cx,
-                    )
-                })
-                .collect();
+            let active_id = sel_doc.map(|doc| doc.document_id.as_str());
+            let rows = saved_docs.iter().map(|doc| {
+                let is_sel = active_id == Some(doc.document_id.as_str());
+                let (did, rev) = (doc.document_id.clone(), doc.local_document_revision);
+                let pend = doc.proposed_edits.iter().filter(|p| !p.committed).count();
+                let p_tag = if pend > 0 {
+                    format!(" · {} pending", human_plural(pend, "edit", "edits"))
+                } else {
+                    String::new()
+                };
+                let select = Self::diff_choice(
+                    format!("nb-select-doc-{}", doc.document_id),
+                    pick(is_sel, "Selected", "Inspect"),
+                    is_sel,
+                    move |state| {
+                        state.notebook_selected_doc_id = Some(did.clone());
+                        state.notebook_selected_revision = rev;
+                    },
+                    cx,
+                );
+                selectable_row(
+                    format!("nb-doc-meta-{}", doc.document_id),
+                    format!("{} (rev {rev}{p_tag})", doc.title),
+                    format!(
+                        "{} · {} · {} · {}",
+                        doc.document_id,
+                        notebook_trust_label(doc.trust_state),
+                        runtime_kind_label(doc.runtime_kind),
+                        human_plural(doc.cells.len(), "cell", "cells")
+                    ),
+                    true,
+                    select,
+                    cx,
+                )
+            });
             grouped_rows("notebooks-saved-group", rows, cx).into_any_element()
         };
 
@@ -3600,7 +3400,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(session_card)
-            .when_some(err_note, |el, msg| {
+            .when_some(state.notebook_error_notice.clone(), |el, msg| {
                 el.child(bordered_alert_card(
                     None,
                     NoticeTone::SecurityOrange,
@@ -3611,12 +3411,12 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when_some(launch_note, |el, msg| {
+            .when_some(state.notebook_launch_notice.clone(), |el, msg| {
                 el.child(banner(NoticeTone::InfoBlue, "Notebook Library", msg, cx))
             })
             .child(input_bar(
                 "notebook-import-path-input",
-                import_in.as_ref(),
+                state.notebook_import_path_input.as_ref(),
                 import_actions,
             ))
             .child(section_sub(
@@ -3628,7 +3428,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(saved_list)
-            .when_some(sel_doc.as_ref(), |el, doc| {
+            .when_some(sel_doc, |el, doc| {
                 el.child(self.render_selected_notebook_panel(doc, locked, cx))
             })
             .when_some(cell_editor, |el, ed| el.child(ed))
@@ -3642,29 +3442,23 @@ impl WorkspaceWindow {
                 notebook_template_catalog().into_iter().map(|tpl| {
                     let slug = tpl.id.to_ascii_lowercase();
                     let active = sel_doc.is_none() && sel_tpl == slug;
-                    let slug_c = slug.clone();
-                    v_choice(
+                    Self::diff_choice(
                         format!("notebook-tpl-{slug}"),
                         tpl.title,
                         active,
-                        move |t, cx| {
-                            t.update_notebook_diff_ui(
-                                |s| {
-                                    s.notebook_selected_doc_id = None;
-                                    s.notebook_selected_id = slug_c.clone();
-                                },
-                                cx,
-                            );
+                        move |state| {
+                            state.notebook_selected_doc_id = None;
+                            state.notebook_selected_id = slug.clone();
                         },
                         cx,
                     )
                 }),
             ))
             .child(header_bar(
-                if diff_label.is_empty() {
+                if state.notebook_diff_label.is_empty() {
                     format!("Template Preview (unsaved) · {sel_tpl}.py")
                 } else {
-                    diff_label
+                    state.notebook_diff_label.clone()
                 },
                 Some(
                     "Authoritative marimo source & cell-edit diff powered by cloak_core::notebooks."

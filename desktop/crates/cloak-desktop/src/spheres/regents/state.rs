@@ -29,7 +29,7 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_core::siwa_identity::SiwaAgentStatus;
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
-use cloak_ui_kit::{BreakUiMode, QrMatrix, capped_input, encode_qr, human_plural};
+use cloak_ui_kit::{BreakUiMode, QrMatrix, capped_input, encode_qr, human_plural, pick};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -57,22 +57,32 @@ fn account_manager(dir: &Path) -> Result<RegentsAccountManager, String> {
         .map_err(|e| redact_diagnostic_text(&e.to_string()))
 }
 
+fn nonblank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
 fn format_account_label(account: &RegentsAccountSummary) -> String {
-    account
-        .handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|h| format!("@{h}"))
-        .or_else(|| {
-            account
-                .display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| account.privy_user_id.clone())
+    if let Some(handle) = nonblank(account.handle.as_deref()) {
+        return format!("@{handle}");
+    }
+    nonblank(account.display_name.as_deref())
+        .unwrap_or(&account.privy_user_id)
+        .to_owned()
+}
+
+fn connected_account(
+    device_id: String,
+    account: &RegentsAccountSummary,
+    account_label: String,
+    session_expires_at_unix: i64,
+) -> PkceDeviceLinkState {
+    PkceDeviceLinkState::Connected {
+        device_id,
+        account_label,
+        linked_wallet_count: account.linked_wallets.len(),
+        linked_device_count: account.linked_devices.len(),
+        session_expires_at_unix,
+    }
 }
 
 /// Strictly side-effect-free read of an existing sealed Regents Account session.
@@ -87,25 +97,22 @@ fn load_readonly_account_state(data_dir: &Path, profile: SecurityProfile) -> Pkc
     {
         return PkceDeviceLinkState::Disconnected;
     }
-    let Ok(mgr) = account_manager(data_dir) else {
+    let Some(status) = account_manager(data_dir)
+        .ok()
+        .and_then(|manager| manager.status(profile).ok())
+        .filter(|status| status.connected)
+    else {
         return PkceDeviceLinkState::Disconnected;
     };
-    let Ok(status) = mgr.status(profile) else {
-        return PkceDeviceLinkState::Disconnected;
-    };
-    if !status.connected {
-        return PkceDeviceLinkState::Disconnected;
-    }
     let Some(account) = status.account else {
         return PkceDeviceLinkState::Disconnected;
     };
-    PkceDeviceLinkState::Connected {
-        device_id: status.device_id.unwrap_or_else(|| "desktop".into()),
-        account_label: format_account_label(&account),
-        linked_wallet_count: account.linked_wallets.len(),
-        linked_device_count: account.linked_devices.len(),
-        session_expires_at_unix: status.session_expires_at_unix.unwrap_or(0),
-    }
+    connected_account(
+        status.device_id.unwrap_or_else(|| "desktop".into()),
+        &account,
+        format_account_label(&account),
+        status.session_expires_at_unix.unwrap_or(0),
+    )
 }
 
 fn map_techtree_order(order: RegentsTechtreeOrder) -> TechtreeOrderItem {
@@ -213,6 +220,16 @@ pub(crate) struct CompanionUiState {
     pub poll_task: Option<Task<()>>,
 }
 
+impl CompanionInvite {
+    fn refresh_expiry(&mut self, now: i64) -> bool {
+        let live = now < self.expires_at_unix;
+        if !live {
+            self.qr_matrix = None;
+        }
+        live
+    }
+}
+
 impl CompanionUiState {
     fn new(data_dir: PathBuf) -> Self {
         let bridge = HandoffBridge::new(data_dir);
@@ -244,11 +261,15 @@ impl CompanionUiState {
             || self.bridge.is_running()
     }
 
-    fn teardown(&mut self) {
+    fn pause(&mut self) {
         self.gen_id = self.gen_id.saturating_add(1);
         self.task = None;
         self.poll_task = None;
         self.busy = None;
+    }
+
+    fn teardown(&mut self) {
+        self.pause();
         self.invite = None;
         self.pending_device = None;
         self.pending_request_id = None;
@@ -565,9 +586,11 @@ impl RegentsWorkbenchView {
         true
     }
 
-    fn is_online_unlocked(&self) -> bool {
-        self.service.snapshot().is_ok_and(|s| {
-            !s.locked && regents_online_allowed(s.security_profile, s.offline_session_enforced)
+    fn session_allows_request(&self, require_online: bool) -> bool {
+        self.service.snapshot().is_ok_and(|snap| {
+            !snap.locked
+                && (!require_online
+                    || regents_online_allowed(snap.security_profile, snap.offline_session_enforced))
         })
     }
 
@@ -575,7 +598,7 @@ impl RegentsWorkbenchView {
         &mut self,
         busy_label: &'static str,
         require_online: bool,
-        work: impl FnOnce(Arc<HandoffBridge>, u64) -> T + Send + 'static,
+        work: impl FnOnce(Arc<HandoffBridge>, u64) -> Result<T, String> + Send + 'static,
         on_done: impl FnOnce(&mut Self, u64, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -591,24 +614,21 @@ impl RegentsWorkbenchView {
                 .spawn(async move { work(bridge, expected_epoch) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let still_ok = if require_online {
-                    this.is_online_unlocked()
-                } else {
-                    this.service.snapshot().is_ok_and(|s| !s.locked)
-                };
-                if this.companion.gen_id != op_gen {
-                    if !still_ok {
-                        this.companion.teardown();
-                        cx.notify();
-                    }
-                    return;
-                }
-                this.companion.busy = None;
-                if !still_ok {
+                if !this.session_allows_request(require_online) {
                     this.companion.teardown();
                     return cx.notify();
                 }
-                on_done(this, op_gen, out, cx);
+                if this.companion.gen_id != op_gen {
+                    return;
+                }
+                this.companion.busy = None;
+                match out {
+                    Ok(value) => on_done(this, op_gen, value, cx),
+                    Err(err) => {
+                        this.companion.error = Some(err);
+                        cx.notify();
+                    }
+                }
             });
         }));
         cx.notify();
@@ -650,26 +670,20 @@ impl RegentsWorkbenchView {
                     wire,
                 })
             },
-            move |this, _, res, cx| match res {
-                Ok(out) => {
-                    this.companion.sidecar_path = out.sidecar_path;
-                    this.companion.lan_origin = out.lan_origin;
-                    if out.fingerprint.is_some() {
-                        this.companion.fingerprint = out.fingerprint;
-                    }
-                    let inviting = out.wire.inviting;
-                    this.guardian_vault_staged = this.companion.apply_wire(out.wire);
-                    if this.companion.pending_device.is_some() || !inviting {
-                        this.companion.invite = None;
-                        this.companion.poll_task = None;
-                    }
-                    this.companion.error = None;
-                    this.ok_note(ok_msg, cx);
+            move |this, _, out, cx| {
+                this.companion.sidecar_path = out.sidecar_path;
+                this.companion.lan_origin = out.lan_origin;
+                if out.fingerprint.is_some() {
+                    this.companion.fingerprint = out.fingerprint;
                 }
-                Err(err) => {
-                    this.companion.error = Some(err);
-                    cx.notify();
+                let inviting = out.wire.inviting;
+                this.guardian_vault_staged = this.companion.apply_wire(out.wire);
+                if this.companion.pending_device.is_some() || !inviting {
+                    this.companion.invite = None;
+                    this.companion.poll_task = None;
                 }
+                this.companion.error = None;
+                this.ok_note(ok_msg, cx);
             },
             cx,
         );
@@ -694,9 +708,8 @@ impl RegentsWorkbenchView {
             });
             return cx.notify();
         }
-        let sidecar = HandoffBridge::locate_sidecar();
-        self.companion.sidecar_path = sidecar.clone();
-        if sidecar.is_none() {
+        self.companion.sidecar_path = HandoffBridge::locate_sidecar();
+        if self.companion.sidecar_path.is_none() {
             self.companion.busy = None;
             self.companion.error = None;
             return cx.notify();
@@ -720,9 +733,8 @@ impl RegentsWorkbenchView {
         ) {
             return;
         }
-        let sidecar = HandoffBridge::locate_sidecar();
-        self.companion.sidecar_path = sidecar.clone();
-        if sidecar.is_none() {
+        self.companion.sidecar_path = HandoffBridge::locate_sidecar();
+        if self.companion.sidecar_path.is_none() {
             self.companion.error =
                 Some("Bundled `cloak-handoff` sidecar is not installed in this build.".into());
             return cx.notify();
@@ -752,7 +764,7 @@ impl RegentsWorkbenchView {
                 }
                 let raw = bridge.exchange_at_epoch(expected_epoch, &cmd, true)?;
                 let str_field = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
-                let url = str_field("url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+                let url = nonblank(raw.get("url").and_then(Value::as_str)).map(str::to_owned)
                     .ok_or_else(|| "Pairing URL missing from `cloak-handoff` response.".to_owned())?;
                 let qr = encode_qr(url.as_bytes())
                     .ok_or_else(|| "Pairing URL from `cloak-handoff` exceeded scannable QR capacity.".to_owned())?;
@@ -774,19 +786,13 @@ impl RegentsWorkbenchView {
                     fp,
                 ))
             },
-            |this, op_gen, res, cx| match res {
-                Ok((inv, fp)) => {
-                    this.companion.lan_origin = inv.lan_origin.clone();
-                    this.companion.fingerprint = Some(fp);
-                    this.companion.invite = Some(inv);
-                    this.companion.error = None;
-                    this.start_companion_invite_ticker(op_gen, cx);
-                    this.ok_note("Prepared live 5-minute pairing QR from `cloak-handoff`.", cx);
-                }
-                Err(err) => {
-                    this.companion.error = Some(err);
-                    cx.notify();
-                }
+            |this, op_gen, (inv, fp), cx| {
+                this.companion.lan_origin = inv.lan_origin.clone();
+                this.companion.fingerprint = Some(fp);
+                this.companion.invite = Some(inv);
+                this.companion.error = None;
+                this.start_companion_invite_ticker(op_gen, cx);
+                this.ok_note("Prepared live 5-minute pairing QR from `cloak-handoff`.", cx);
             },
             cx,
         );
@@ -800,42 +806,34 @@ impl RegentsWorkbenchView {
             loop {
                 smol::Timer::after(Duration::from_secs(1)).await;
                 ticks = ticks.wrapping_add(1);
-                let (mut cont, mut poll, mut epoch) = (false, false, 0u64);
-                let _ = weak.update(cx, |this, cx| {
+                let Ok(Some(epoch)) = weak.update(cx, |this, cx| {
                     if this.companion.gen_id != op_gen || !this.is_visible {
-                        return;
+                        return None;
                     }
-                    let Some(inv) = this.companion.invite.as_mut() else {
-                        return;
-                    };
+                    let invite = this.companion.invite.as_mut()?;
                     cx.notify();
-                    if chrono::Utc::now().timestamp() >= inv.expires_at_unix {
-                        inv.qr_matrix = None;
-                        return;
+                    if !invite.refresh_expiry(chrono::Utc::now().timestamp()) {
+                        return None;
                     }
-                    if let Ok(snap) = this.service.snapshot()
-                        && !snap.locked
+                    let snap = this.service.snapshot().ok()?;
+                    (!snap.locked
                         && regents_online_allowed(
                             snap.security_profile,
                             snap.offline_session_enforced,
-                        )
-                    {
-                        cont = true;
-                        poll = (ticks == 1 || ticks.is_multiple_of(3)) && bridge.is_running();
-                        epoch = snap.policy_epoch;
-                    }
-                });
-                if !cont {
+                        ))
+                    .then_some(snap.policy_epoch)
+                }) else {
                     break;
-                }
-                if !poll {
+                };
+                let poll_due = ticks == 1 || ticks.is_multiple_of(3);
+                if !poll_due || !bridge.is_running() {
                     continue;
                 }
-                let b = Arc::clone(&bridge);
+                let poll_bridge = Arc::clone(&bridge);
                 let polled = cx
                     .background_executor()
                     .spawn(async move {
-                        let raw = b.exchange_at_epoch(
+                        let raw = poll_bridge.exchange_at_epoch(
                             expected_epoch,
                             &json!({ "command": "status", "policyEpoch": epoch }),
                             false,
@@ -843,45 +841,41 @@ impl RegentsWorkbenchView {
                         serde_json::from_value::<HandoffWireStatus>(raw).map_err(|e| e.to_string())
                     })
                     .await;
-                let mut stop = false;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.companion.gen_id != op_gen {
-                        stop = true;
-                        return;
-                    }
-                    if !this.is_online_unlocked() {
-                        this.companion.teardown();
-                        cx.notify();
-                        stop = true;
-                        return;
-                    }
-                    match polled {
-                        Ok(wire) => {
-                            let inviting = wire.inviting;
-                            this.guardian_vault_staged = this.companion.apply_wire(wire);
-                            if this.companion.pending_device.is_some() {
-                                this.companion.invite = None;
-                                this.ok_note(
-                                    "Phone pairing request received — approve or deny below.",
-                                    cx,
-                                );
-                                stop = true;
-                            } else if !inviting {
-                                if let Some(inv) = this.companion.invite.as_mut() {
-                                    inv.expires_at_unix = 0;
-                                    inv.qr_matrix = None;
-                                }
-                                stop = true;
+                let stop = weak
+                    .update(cx, |this, cx| {
+                        if this.companion.gen_id != op_gen {
+                            return true;
+                        }
+                        if !this.session_allows_request(true) {
+                            this.companion.teardown();
+                            cx.notify();
+                            return true;
+                        }
+                        let wire = match polled {
+                            Ok(wire) => wire,
+                            Err(err) => {
+                                this.companion.error = Some(err);
+                                cx.notify();
+                                return true;
                             }
-                            cx.notify();
+                        };
+                        let inviting = wire.inviting;
+                        this.guardian_vault_staged = this.companion.apply_wire(wire);
+                        let pending = this.companion.pending_device.is_some();
+                        if pending {
+                            this.companion.invite = None;
+                            this.ok_note(
+                                "Phone pairing request received — approve or deny below.",
+                                cx,
+                            );
+                        } else if !inviting && let Some(invite) = this.companion.invite.as_mut() {
+                            invite.expires_at_unix = 0;
+                            invite.qr_matrix = None;
                         }
-                        Err(err) => {
-                            this.companion.error = Some(err);
-                            stop = true;
-                            cx.notify();
-                        }
-                    }
-                });
+                        cx.notify();
+                        pending || !inviting
+                    })
+                    .unwrap_or(false);
                 if stop {
                     break;
                 }
@@ -890,7 +884,7 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn cancel_companion_invite(&mut self, cx: &mut Context<Self>) {
-        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+        if !self.session_allows_request(false) {
             return self.fail("Unlock Cloak before cancelling a pairing QR.", cx);
         }
         self.companion.poll_task = None;
@@ -911,19 +905,13 @@ impl RegentsWorkbenchView {
                     false,
                 )
             },
-            |this, _, res, cx| match res {
-                Ok(_) => this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
-                Err(err) => {
-                    this.companion.error = Some(err);
-                    cx.notify();
-                }
-            },
+            |this, _, _, cx| this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
             cx,
         );
     }
 
     pub(crate) fn copy_companion_invite_url(&mut self, cx: &mut Context<Self>) {
-        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+        if !self.session_allows_request(false) {
             return;
         }
         if let Some(inv) = &self.companion.invite {
@@ -995,20 +983,14 @@ impl RegentsWorkbenchView {
                 "Clearing local pairing…",
                 false,
                 |bridge, _| bridge.clear_persisted_pairing_offline_checked(),
-                |this, _, res, cx| match res {
-                    Ok(()) => {
-                        this.companion.devices.clear();
-                        this.companion.paired_device = None;
-                        this.companion.pending_device = None;
-                        this.companion.pending_request_id = None;
-                        this.companion.tailscale_origin = None;
-                        this.guardian_vault_staged = false;
-                        this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
-                    }
-                    Err(err) => {
-                        this.companion.error = Some(err);
-                        cx.notify();
-                    }
+                |this, _, (), cx| {
+                    this.companion.devices.clear();
+                    this.companion.paired_device = None;
+                    this.companion.pending_device = None;
+                    this.companion.pending_request_id = None;
+                    this.companion.tailscale_origin = None;
+                    this.guardian_vault_staged = false;
+                    this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
                 },
                 cx,
             );
@@ -1053,62 +1035,53 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn ensure_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_input.is_none() {
-            let mk = |ph: &'static str, max: usize, w: &mut Window, cx: &mut Context<Self>| {
-                cx.new(|cx| capped_input(w, cx, ph, max))
+            let mut input = |placeholder: &'static str, limit, masked| {
+                cx.new(|cx| capped_input(window, cx, placeholder, limit).masked(masked))
             };
-            let (search, d_title, d_body, s_name, s_code, g_pass) = (
-                mk("Filter Regents results...", 256, window, cx),
-                mk("Session draft title...", 256, window, cx),
-                mk(
-                    "Local draft notes (never sent automatically)...",
-                    8_192,
-                    window,
-                    cx,
-                ),
-                mk("New local agent name...", 128, window, cx),
-                cx.new(|cx| {
-                    capped_input(window, cx, "One-time pairing code from Regents Web", 128)
-                        .masked(true)
-                }),
-                cx.new(|cx| {
-                    capped_input(window, cx, "Recovery passphrase (12+ characters)", 256)
-                        .masked(true)
-                }),
+            let search = input("Filter Regents results...", 256, false);
+            let title = input("Session draft title...", 256, false);
+            let body = input(
+                "Local draft notes (never sent automatically)...",
+                8_192,
+                false,
             );
-            let sub = |inp: &Entity<InputState>,
-                       w: &mut Window,
-                       cx: &mut Context<Self>,
-                       f: fn(&mut Self, String)| {
-                cx.subscribe_in(inp, w, move |this, st, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        f(this, st.read(cx).value().to_string());
-                        cx.notify();
-                    }
-                })
+            self.siwa_name_input = Some(input("New local agent name...", 128, false));
+            let pairing_code = input("One-time pairing code from Regents Web", 128, true);
+            self.guardian_pass_input =
+                Some(input("Recovery passphrase (12+ characters)", 256, true));
+            let mut subscribe = |field: &Entity<InputState>, update: fn(&mut Self, String)| {
+                cx.subscribe_in(
+                    field,
+                    window,
+                    move |this, state, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            update(this, state.read(cx).value().to_string());
+                            cx.notify();
+                        }
+                    },
+                )
             };
             self._subscriptions.extend([
-                sub(&search, window, cx, |t, v| {
-                    t.filter_query = v;
-                    t.reset_scroll();
+                subscribe(&search, |view, query| {
+                    view.filter_query = query;
+                    view.reset_scroll();
                 }),
-                sub(&d_title, window, cx, |t, v| {
-                    if let Some(d) = t.drafts.get_mut(&t.active_slug) {
-                        d.title = v;
+                subscribe(&title, |view, value| {
+                    if let Some(draft) = view.drafts.get_mut(&view.active_slug) {
+                        draft.title = value;
                     }
                 }),
-                sub(&d_body, window, cx, |t, v| {
-                    if let Some(d) = t.drafts.get_mut(&t.active_slug) {
-                        d.body = v;
+                subscribe(&body, |view, value| {
+                    if let Some(draft) = view.drafts.get_mut(&view.active_slug) {
+                        draft.body = value;
                     }
                 }),
-                sub(&s_code, window, cx, |_, _| {}),
+                subscribe(&pairing_code, |_, _| {}),
             ]);
             self.search_input = Some(search);
-            self.draft_title_input = Some(d_title);
-            self.draft_body_input = Some(d_body);
-            self.siwa_name_input = Some(s_name);
-            self.siwa_code_input = Some(s_code);
-            self.guardian_pass_input = Some(g_pass);
+            self.draft_title_input = Some(title);
+            self.draft_body_input = Some(body);
+            self.siwa_code_input = Some(pairing_code);
         }
         if self.pending_clear_secrets {
             self.clear_secret_inputs(window, cx);
@@ -1127,9 +1100,7 @@ impl RegentsWorkbenchView {
                     }
                 }));
         }
-        if !self.session.read(cx).locked && !self.account_loaded && !self.account_loading {
-            self.trigger_account_state_hydration(false, cx);
-        }
+        self.trigger_account_state_hydration(false, cx);
     }
 
     pub(crate) fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1206,6 +1177,10 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn cancel_account_and_order_ops_for_tor(&mut self) {
         self.abort_account_and_orders();
+        self.clear_pending_link();
+    }
+
+    fn clear_pending_link(&mut self) {
         self.pending_device_link = None;
         self.pkce_qr_matrix = None;
         if matches!(self.account_state, PkceDeviceLinkState::Pending { .. }) {
@@ -1214,7 +1189,7 @@ impl RegentsWorkbenchView {
     }
 
     fn trigger_account_state_hydration(&mut self, force: bool, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx).clone();
+        let sess = self.session.read(cx);
         if sess.locked || (!force && (self.account_loaded || self.account_loading)) {
             return;
         }
@@ -1237,13 +1212,14 @@ impl RegentsWorkbenchView {
                     return;
                 }
                 this.account_loading = false;
-                let now_sess = this.session.read(cx).clone();
+                let now_sess = this.session.read(cx);
                 if now_sess.locked {
                     return;
                 }
                 this.account_loaded = true;
                 this.account_state = acct_state;
-                if this.break_ui_mode(cx) == BreakUiMode::Normal {
+                let live_mode = this.break_ui_mode(cx) == BreakUiMode::Normal;
+                if live_mode {
                     this.siwa_agents = agents;
                     this.selected_siwa_id = this.siwa_agents.first().map(|a| a.agent_id.clone());
                 }
@@ -1252,7 +1228,7 @@ impl RegentsWorkbenchView {
                     && !this.orders_auto_synced
                     && this.is_visible
                     && !this.regents_via_tor
-                    && this.break_ui_mode(cx) == BreakUiMode::Normal
+                    && live_mode
                     && regents_online_allowed(
                         now_sess.security_profile,
                         now_sess.offline_session_enforced,
@@ -1281,27 +1257,19 @@ impl RegentsWorkbenchView {
         if !now_visible {
             self.abort_all_remote_ops();
             self.pending_external_url = None;
-            self.companion.gen_id = self.companion.gen_id.saturating_add(1);
-            self.companion.task = None;
-            self.companion.poll_task = None;
-            self.companion.busy = None;
+            self.companion.pause();
         } else {
             self.on_session_changed(sess, cx);
             let now = chrono::Utc::now().timestamp();
-            if let Some(inv) = self.companion.invite.as_mut()
-                && now >= inv.expires_at_unix
-            {
-                inv.qr_matrix = None;
-            }
+            let inviting = self
+                .companion
+                .invite
+                .as_mut()
+                .is_some_and(|invite| invite.refresh_expiry(now));
             if !sess.locked
                 && regents_online_allowed(sess.security_profile, sess.offline_session_enforced)
             {
-                if self
-                    .companion
-                    .invite
-                    .as_ref()
-                    .is_some_and(|i| now < i.expires_at_unix)
-                {
+                if inviting {
                     self.start_companion_invite_ticker(self.companion.gen_id, cx);
                 }
                 if !self.regents_via_tor
@@ -1350,12 +1318,8 @@ impl RegentsWorkbenchView {
             self.pending_external_url = None;
             self.pending_clear_secrets = true;
             self.expanded_aztec_qr = None;
-            self.pkce_qr_matrix = None;
-            self.pending_device_link = None;
+            self.clear_pending_link();
             self.companion.teardown();
-            if pkce_pending {
-                self.account_state = PkceDeviceLinkState::Disconnected;
-            }
             if sess.locked {
                 self.guardian_modal_open = false;
                 self.agents_modal_open = false;
@@ -1590,11 +1554,7 @@ impl RegentsWorkbenchView {
                             cx,
                         );
                     }
-                    let op = if op_label == "Search threads" {
-                        "threads"
-                    } else {
-                        "fixes"
-                    };
+                    let op = pick(op_label == "Search threads", "threads", "fixes");
                     (op.into(), q)
                 }
                 RegentsSlug::Autolaunch if op_label == "Browse stocks" => browse("stocks"),
@@ -1753,14 +1713,7 @@ impl RegentsWorkbenchView {
                 this.lookup_abort.disarm();
                 this.active_lookup_request_id = None;
                 this.busy_label = None;
-                if !this.service.snapshot().is_ok_and(|s| {
-                    !s.locked
-                        && (is_local_op
-                            || regents_online_allowed(
-                                s.security_profile,
-                                s.offline_session_enforced,
-                            ))
-                }) {
+                if !this.session_allows_request(!is_local_op) {
                     return cx.notify();
                 }
                 match res {
@@ -1843,7 +1796,7 @@ impl RegentsWorkbenchView {
                 }
                 this.orders_abort.disarm();
                 this.orders_busy = false;
-                if this.regents_via_tor || !this.is_online_unlocked() {
+                if this.regents_via_tor || !this.session_allows_request(true) {
                     return cx.notify();
                 }
                 match res {
@@ -1903,7 +1856,7 @@ impl RegentsWorkbenchView {
                 }
                 this.account_abort.disarm();
                 this.account_busy = false;
-                if this.regents_via_tor || !this.is_online_unlocked() {
+                if this.regents_via_tor || !this.session_allows_request(true) {
                     return cx.notify();
                 }
                 match res {
@@ -1980,7 +1933,7 @@ impl RegentsWorkbenchView {
                         if this.account_gen != op_gen
                             || !this.is_visible
                             || this.regents_via_tor
-                            || !this.is_online_unlocked()
+                            || !this.session_allows_request(true)
                         {
                             return false;
                         }
@@ -2017,79 +1970,60 @@ impl RegentsWorkbenchView {
                 });
                 let ah = join.abort_handle();
                 abort_slot.arm(move || ah.abort());
-                let Ok(res) = join.await else {
-                    abort_slot.disarm();
+                let result = join.await;
+                abort_slot.disarm();
+                let Ok(res) = result else {
                     break;
                 };
-                abort_slot.disarm();
                 let stop = weak
                     .update(cx, |this, cx| {
                         if this.account_gen != op_gen
                             || this.regents_via_tor
-                            || !this.is_online_unlocked()
+                            || !this.session_allows_request(true)
                         {
                             return true;
                         }
-                        match res {
+                        let error = match res {
                             Ok((DeviceLinkPollStatus::Pending { .. }, _)) => {
                                 consecutive_errors = 0;
-                                false
+                                return false;
                             }
                             Ok((DeviceLinkPollStatus::Approved { device_id, account }, exp)) => {
                                 let label = format_account_label(&account);
+                                let expires = exp.unwrap_or_else(|| {
+                                    chrono::Utc::now().timestamp() + 30 * 86_400
+                                });
                                 this.pending_device_link = None;
                                 this.pkce_qr_matrix = None;
-                                this.account_state = PkceDeviceLinkState::Connected {
-                                    device_id,
-                                    account_label: label.clone(),
-                                    linked_wallet_count: account.linked_wallets.len(),
-                                    linked_device_count: account.linked_devices.len(),
-                                    session_expires_at_unix: exp.unwrap_or_else(|| {
-                                        chrono::Utc::now().timestamp() + 30 * 86_400
-                                    }),
-                                };
+                                this.account_state =
+                                    connected_account(device_id, &account, label.clone(), expires);
                                 this.account_loaded = true;
                                 this.orders_auto_synced = true;
                                 this.ok_note(format!("Connected Regents Account ({label})."), cx);
                                 this.refresh_techtree_orders(cx);
-                                true
+                                return true;
                             }
                             Ok((DeviceLinkPollStatus::Denied, _)) => {
-                                this.fail_device_link(
-                                    "Regents Account link request was denied.",
-                                    cx,
-                                );
-                                true
+                                "Regents Account link request was denied.".to_owned()
                             }
                             Ok((
                                 DeviceLinkPollStatus::Expired | DeviceLinkPollStatus::Consumed,
                                 _,
-                            )) => {
-                                this.fail_device_link(
-                                    "Regents Account link expired or was already used.",
-                                    cx,
-                                );
-                                true
-                            }
+                            )) => "Regents Account link expired or was already used.".to_owned(),
                             Err(err) => {
                                 consecutive_errors = consecutive_errors.saturating_add(1);
                                 if consecutive_errors < 3 {
-                                    this.fail(
-                                        format!(
-                                            "Account poll retry ({consecutive_errors}/3): {err}"
-                                        ),
-                                        cx,
+                                    let retry = format!(
+                                        "Account poll retry ({consecutive_errors}/3): {err}"
                                     );
-                                    false
-                                } else {
-                                    this.fail_device_link(
-                                        format!("Account poll stopped after 3 errors: {err}"),
-                                        cx,
-                                    );
-                                    true
+                                    this.fail(retry, cx);
+                                    return false;
                                 }
+                                format!("Account poll stopped after 3 errors: {err}")
                             }
-                        }
+                        };
+                        this.fail_device_link(error, cx);
+                        true
                     })
                     .unwrap_or(true);
                 if stop {
@@ -2230,7 +2164,7 @@ impl RegentsWorkbenchView {
         qr_url: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+        if !self.session_allows_request(false) {
             return;
         }
         if self
@@ -2404,19 +2338,19 @@ impl RegentsWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.selected_siwa_id.as_deref() else {
-            let msg = if code.is_some() {
-                "Select a local SIWA identity first."
-            } else {
-                "Select a SIWA identity first."
-            };
+            let msg = pick(
+                code.is_some(),
+                "Select a local SIWA identity first.",
+                "Select a SIWA identity first.",
+            );
             return self.fail(msg, cx);
         };
         let Ok(input) = uuid::Uuid::parse_str(id) else {
-            let msg = if code.is_some() {
-                "Selected SIWA identity is a preview item; create or select a persisted local identity."
-            } else {
-                "Selected SIWA identity is a preview item; select a persisted local identity."
-            };
+            let msg = pick(
+                code.is_some(),
+                "Selected SIWA identity is a preview item; create or select a persisted local identity.",
+                "Selected SIWA identity is a preview item; select a persisted local identity.",
+            );
             return self.fail(msg, cx);
         };
         let request = match code {
@@ -2448,7 +2382,7 @@ impl RegentsWorkbenchView {
             AgentRequest::Pair { .. } => (None, "SIWA pairing failed"),
             AgentRequest::Status { .. } => (None, "SIWA status check failed"),
         };
-        let local = matches!(request, AgentRequest::Create { .. });
+        let local = created_name.is_some();
         let status = matches!(request, AgentRequest::Status { .. });
         let via_tor = !local && self.regents_via_tor;
         let tor_proxy = if local {
@@ -2457,11 +2391,7 @@ impl RegentsWorkbenchView {
             discover_regents_tor_proxy(&data_dir, tor_available)
         };
         if via_tor && tor_proxy.is_none() {
-            let action = if status {
-                "status check"
-            } else {
-                "SIWA pairing"
-            };
+            let action = pick(status, "status check", "SIWA pairing");
             return self.fail(
                 format!("Regents Tor routing is enabled, but Tor is stopped; {action} blocked."),
                 cx,
@@ -2503,7 +2433,7 @@ impl RegentsWorkbenchView {
                 let allowed = if local {
                     !this.session.read(cx).locked
                 } else {
-                    this.is_online_unlocked()
+                    this.session_allows_request(true)
                 };
                 if !allowed {
                     return cx.notify();
@@ -2560,11 +2490,7 @@ impl RegentsWorkbenchView {
             network: "aztec-testnet",
             is_preview_network: true,
             pxe_ready,
-            tor_posture: if sess.tor_available {
-                "running"
-            } else {
-                "offline"
-            },
+            tor_posture: pick(sess.tor_available, "running", "offline"),
             shielded_balance_text: None,
             revolut_rail_enabled: pxe_ready,
             pending_handoff_count: pending,
@@ -2579,26 +2505,19 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return false;
         };
-        let err = if snap.locked {
-            Some(format!("Unlock Cloak before {action}."))
+        let error = if snap.locked {
+            format!("Unlock Cloak before {action}.")
         } else if snap.offline_session_enforced
             || snap.security_profile == SecurityProfile::LocalOnly
         {
-            Some(format!(
-                "Aztec zkTLS is blocked under Local only or Offline Session ({action})."
-            ))
+            format!("Aztec zkTLS is blocked under Local only or Offline Session ({action}).")
         } else if !snap.tor_available {
-            Some(format!(
-                "Start Tor before {action} (clearnet fallback blocked)."
-            ))
+            format!("Start Tor before {action} (clearnet fallback blocked).")
         } else {
-            None
+            return true;
         };
-        if let Some(msg) = err {
-            self.fail(msg, cx);
-            return false;
-        }
-        true
+        self.fail(error, cx);
+        false
     }
 
     pub(crate) fn create_aztec_zktls_handoff(&mut self, cx: &mut Context<Self>) {
@@ -2649,20 +2568,20 @@ impl RegentsWorkbenchView {
             return;
         }
         let now = chrono::Utc::now();
-        let Some(existing) = self
+        let Some(entry) = self
             .aztec_handoffs
-            .iter()
+            .iter_mut()
             .find(|s| s.session_id == session_id)
         else {
             return;
         };
-        if existing.effective_status(now.timestamp()) != AztecZkTlsStatus::IntentReady {
+        if entry.effective_status(now.timestamp()) != AztecZkTlsStatus::IntentReady {
             return self.fail(
                 "Proof intake requires an active IntentReady handoff session.",
                 cx,
             );
         }
-        let (cur, minor) = (existing.fiat_currency.code(), existing.fiat_amount_minor);
+        let (cur, minor) = (entry.fiat_currency.code(), entry.fiat_amount_minor);
         let proof_commitment =
             sha256_prefixed(&format!("{session_id}:cHJldmlldy16a3Rscy1wcm9vZg=="));
         let nullifier_hash = format!(
@@ -2674,26 +2593,20 @@ impl RegentsWorkbenchView {
         if self.spent_nullifiers.contains(&nullifier_hash) {
             return self.fail("Replay refused: zkTLS nullifier already spent.", cx);
         }
-        if let Some(entry) = self
-            .aztec_handoffs
-            .iter_mut()
-            .find(|s| s.session_id == session_id)
-        {
-            entry.proof_commitment = Some(proof_commitment);
-            entry.nullifier_hash = Some(nullifier_hash);
-            entry.local_proof_verified = true;
-            entry.status = AztecZkTlsStatus::AwaitingDesktopApproval;
-            entry.approval_id = Some(format!(
-                "apv-aztec-{}",
-                &entry.session_id[..8.min(entry.session_id.len())]
-            ));
-            entry.revision = entry.revision.saturating_add(1);
-            entry.updated_at = now_rfc3339(now);
-            self.ok_note(
-                format!("Preview proof staged for {cur} {minor} minor units."),
-                cx,
-            );
-        }
+        entry.proof_commitment = Some(proof_commitment);
+        entry.nullifier_hash = Some(nullifier_hash);
+        entry.local_proof_verified = true;
+        entry.status = AztecZkTlsStatus::AwaitingDesktopApproval;
+        entry.approval_id = Some(format!(
+            "apv-aztec-{}",
+            &entry.session_id[..8.min(entry.session_id.len())]
+        ));
+        entry.revision = entry.revision.saturating_add(1);
+        entry.updated_at = now_rfc3339(now);
+        self.ok_note(
+            format!("Preview proof staged for {cur} {minor} minor units."),
+            cx,
+        );
     }
 
     pub(crate) fn unpair_mesh_peer(&mut self, peer_id: &str, cx: &mut Context<Self>) {
@@ -2828,7 +2741,7 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn open_ask_in_local_chat(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+        if !self.session_allows_request(false) {
             return;
         }
         self.staged_ask_prompt = Some(prompt);

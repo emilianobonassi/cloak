@@ -260,21 +260,16 @@ impl SpeechOutputCapability {
             "Supertonic 3 ONNX (in-process · CPU · offline · 60s idle unload)"
         };
         let audio_backend = audio_player(os).map(|(_, name)| name.to_owned());
-        let synthesis_runtime_ready = true;
-        let unavailable_reason = if audio_backend.is_none() {
-            Some(
-                "No local audio output backend was detected on this host \
+        let unavailable_reason = audio_backend.is_none().then(|| {
+            "No local audio output backend was detected on this host \
                  (macOS afplay, Windows SoundPlayer, or Linux paplay/aplay required)."
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
+                .to_owned()
+        });
         Self {
             os: os.to_owned(),
             engine_label: engine_label.to_owned(),
             audio_backend,
-            synthesis_runtime_ready,
+            synthesis_runtime_ready: true,
             unavailable_reason,
         }
     }
@@ -304,71 +299,50 @@ impl DictationCapability {
 
     pub fn for_os_with_data_dir(os: &str, data_dir: Option<&Path>) -> Self {
         let helper_staged = locate_dictation_helper(data_dir).is_some();
-        match os {
-            "macos" => {
-                let unavailable_reason = (!helper_staged).then(|| {
-                    "On-device Apple Speech dictation helper (`cloak-dictate`) is not bundled in \
-                     this GPUI build yet. Your active draft stays untouched."
-                        .to_owned()
-                });
-                Self {
-                    os: os.to_owned(),
-                    os_supported: true,
-                    live_mic_available: helper_staged,
-                    local_wav_import_available: helper_staged,
-                    engine_name: "Apple Speech (on-device)".to_owned(),
-                    detail: if helper_staged {
-                        "On-device macOS dictation via Apple Speech (`cloak-dictate` · \
-                         zero cloud audio upload)."
-                    } else {
-                        "On-device macOS Apple Speech helper (`cloak-dictate`) not bundled yet \
-                         (zero cloud speech)."
-                    }
-                    .to_owned(),
-                    unavailable_reason,
-                    helper_staged,
-                }
-            }
-            "windows" => {
-                let unavailable_reason = (!helper_staged).then(|| {
-                    "Live microphone dictation runtime is not bundled in this GPUI build yet \
-                     (offline local WAV import via Windows Speech is available in Local -> Voice)."
-                        .to_owned()
-                });
-                Self {
-                    os: os.to_owned(),
-                    os_supported: true,
-                    live_mic_available: helper_staged,
-                    local_wav_import_available: true,
-                    engine_name: "Windows Speech (local helper)".to_owned(),
-                    detail: if helper_staged {
-                        "On-device Windows Speech live mic + local WAV transcription \
-                         (voice-transcribe.ps1 · zero cloud audio upload)."
-                    } else {
-                        "Offline local WAV transcription via Windows Speech (voice-transcribe.ps1) \
-                         is ready; live microphone dictation runtime is not bundled yet."
-                    }
-                    .to_owned(),
-                    unavailable_reason,
-                    helper_staged,
-                }
-            }
-            _ => Self {
-                os: os.to_owned(),
-                os_supported: false,
-                live_mic_available: false,
-                local_wav_import_available: false,
-                engine_name: "Unavailable on Linux".to_owned(),
-                detail: "On-device offline speech-to-text is not yet available on Linux \
-                    (no local offline STT worker is staged)."
-                    .to_owned(),
-                unavailable_reason: Some(
-                    "On-device dictation is not yet available on Linux. Cloak waits for a local \
-                     offline STT worker and never uses cloud speech."
-                        .to_owned(),
-                ),
-                helper_staged: false,
-            },
+        let os_supported = matches!(os, "macos" | "windows");
+        let live = os_supported && helper_staged;
+        let (engine_name, detail, unavailable) = match os {
+            "macos" => (
+                "Apple Speech (on-device)",
+                if live {
+                    "On-device macOS dictation via Apple Speech (`cloak-dictate` · \
+                     zero cloud audio upload)."
+                } else {
+                    "On-device macOS Apple Speech helper (`cloak-dictate`) not bundled yet \
+                     (zero cloud speech)."
+                },
+                "On-device Apple Speech dictation helper (`cloak-dictate`) is not bundled in \
+                 this GPUI build yet. Your active draft stays untouched.",
+            ),
+            "windows" => (
+                "Windows Speech (local helper)",
+                if live {
+                    "On-device Windows Speech live mic + local WAV transcription \
+                     (voice-transcribe.ps1 · zero cloud audio upload)."
+                } else {
+                    "Offline local WAV transcription via Windows Speech (voice-transcribe.ps1) \
+                     is ready; live microphone dictation runtime is not bundled yet."
+                },
+                "Live microphone dictation runtime is not bundled in this GPUI build yet \
+                 (offline local WAV import via Windows Speech is available in Local -> Voice).",
+            ),
+            _ => (
+                "Unavailable on Linux",
+                "On-device offline speech-to-text is not yet available on Linux \
+                 (no local offline STT worker is staged).",
+                "On-device dictation is not yet available on Linux. Cloak waits for a local \
+                 offline STT worker and never uses cloud speech.",
+            ),
+        };
+        Self {
+            os: os.to_owned(),
+            os_supported,
+            live_mic_available: live,
+            local_wav_import_available: live || os == "windows",
+            engine_name: engine_name.to_owned(),
+            detail: detail.to_owned(),
+            unavailable_reason: (!live).then(|| unavailable.to_owned()),
+            helper_staged: live,
         }
     }
 }
@@ -465,14 +439,7 @@ pub fn compose_dictated_draft(initial_prefix: &str, transcript: &str) -> String 
     if cleaned.is_empty() {
         return initial_prefix.to_owned();
     }
-    if initial_prefix.is_empty() {
-        return cleaned.to_owned();
-    }
-    if initial_prefix
-        .chars()
-        .last()
-        .is_some_and(char::is_whitespace)
-    {
+    if initial_prefix.is_empty() || initial_prefix.ends_with(char::is_whitespace) {
         format!("{initial_prefix}{cleaned}")
     } else {
         format!("{initial_prefix} {cleaned}")
@@ -481,16 +448,29 @@ pub fn compose_dictated_draft(initial_prefix: &str, transcript: &str) -> String 
 
 /// Strips markdown, fenced code blocks, and `<think>` blocks for natural offline read-aloud.
 pub fn spoken_text_from_markdown(markdown: &str) -> String {
-    let trimmed = markdown.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    let mut visible = String::new();
+    let mut rest = markdown.trim();
+    while let Some((before, hidden)) = rest.split_once("<think>") {
+        visible.push_str(before);
+        let Some((_, after)) = hidden.split_once("</think>") else {
+            rest = "";
+            break;
+        };
+        visible.push(' ');
+        rest = after;
     }
-    let no_think = strip_delimited_blocks(trimmed, "<think>", "</think>", " ");
-    let no_fences = strip_fenced_code_blocks(&no_think);
+    visible.push_str(rest);
     let mut lines_out = Vec::new();
-    for raw_line in no_fences.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || is_horizontal_rule(line) {
+    let mut in_fence = false;
+    for line in visible.lines().map(str::trim) {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            if in_fence {
+                lines_out.push("Code block omitted.".to_owned());
+            }
+            continue;
+        }
+        if in_fence || line.is_empty() || is_horizontal_rule(line) {
             continue;
         }
         let inline = clean_inline_markdown(strip_heading_or_quote_or_bullet(line));
@@ -508,42 +488,6 @@ pub fn spoken_text_from_markdown(markdown: &str) -> String {
     }
 }
 
-fn strip_delimited_blocks(input: &str, open: &str, close: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find(open) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + open.len()..];
-        if let Some(end) = after.find(close) {
-            out.push_str(replacement);
-            rest = &after[end + close.len()..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn strip_fenced_code_blocks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_fence = false;
-    for line in input.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            if in_fence {
-                out.push_str("\nCode block omitted.\n");
-            }
-            continue;
-        }
-        if !in_fence {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 fn is_horizontal_rule(line: &str) -> bool {
     let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     compact.len() >= 3 && compact.chars().all(|c| matches!(c, '-' | '*' | '_'))
@@ -551,93 +495,68 @@ fn is_horizontal_rule(line: &str) -> bool {
 
 fn strip_heading_or_quote_or_bullet(mut line: &str) -> &str {
     loop {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('>') {
-            line = rest.trim_start();
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            line = trimmed[hashes + 1..].trim_start();
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
-        {
-            line = rest.trim_start();
-            continue;
-        }
-        return line;
+        let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
+        let rest = if (1..=6).contains(&hashes) {
+            line[hashes..].strip_prefix(' ')
+        } else {
+            [">", "- ", "* ", "+ "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+        };
+        let Some(rest) = rest else {
+            return line;
+        };
+        line = rest.trim_start();
     }
 }
 
 fn clean_inline_markdown(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '!' && chars.get(i + 1) == Some(&'[') {
-            i += 1;
-        }
-        if chars[i] == '['
-            && let Some((label, next_i)) = parse_md_link(&chars, i)
+    let mut rest = line;
+    while let Some(ch) = rest.chars().next() {
+        let after = &rest[ch.len_utf8()..];
+        if ch == '['
+            && let Some((label, target)) = after.split_once(']')
+            && let Some((_, tail)) = target.strip_prefix('(').and_then(|url| url.split_once(')'))
         {
-            out.push_str(&label);
-            i = next_i;
+            out.push_str(label);
+            rest = tail;
             continue;
         }
-        if matches!(chars[i], 'h' | 'H')
-            && let Some(next_i) = parse_http_url(&chars, i)
+        if matches!(ch, 'h' | 'H')
+            && ["http://", "https://"].iter().any(|scheme| {
+                rest.get(..scheme.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            })
         {
             out.push_str("link");
-            i = next_i;
+            rest = rest.trim_start_matches(|ch: char| !ch.is_whitespace());
             continue;
         }
-        if matches!(chars[i], '`' | '*' | '~')
-            || (chars[i] == '_'
-                && (chars.get(i + 1) == Some(&'_')
-                    || i == 0
-                    || chars
-                        .get(i.saturating_sub(1))
-                        .is_some_and(|c| !c.is_alphanumeric())
-                    || chars.get(i + 1).is_none_or(|c| !c.is_alphanumeric())))
-        {
-            i += 1;
-            continue;
+        let skip = match ch {
+            '`' | '*' | '~' => true,
+            '!' => after.starts_with('['),
+            '_' => {
+                !line[..line.len() - rest.len()].ends_with(char::is_alphanumeric)
+                    || !after.starts_with(char::is_alphanumeric)
+            }
+            _ => false,
+        };
+        if !skip {
+            out.push(ch);
         }
-        out.push(chars[i]);
-        i += 1;
+        rest = after;
     }
     out
 }
 
-fn parse_md_link(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let j = (start + 1..chars.len()).find(|&idx| chars[idx] == ']')?;
-    if chars.get(j + 1) != Some(&'(') {
-        return None;
-    }
-    let k = (j + 2..chars.len()).find(|&idx| chars[idx] == ')')?;
-    Some((chars[start + 1..j].iter().collect(), k + 1))
-}
-
-fn parse_http_url(chars: &[char], start: usize) -> Option<usize> {
-    let rem: String = chars[start..chars.len().min(start + 8)].iter().collect();
-    let lower = rem.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return None;
-    }
-    Some(
-        (start..chars.len())
-            .find(|&idx| chars[idx].is_whitespace())
-            .unwrap_or(chars.len()),
-    )
+fn has_wav_header(data: &[u8]) -> bool {
+    data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE")
 }
 
 /// Parses duration in seconds from a validated RIFF/WAVE PCM buffer.
 pub fn parse_pcm_wav_duration_secs(data: &[u8]) -> Option<f64> {
-    if data.len() < 44 || !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
+    if data.len() < 44 || !has_wav_header(data) {
         return None;
     }
     let mut pos = 12usize;
@@ -754,6 +673,28 @@ struct DictationRuntime {
     child: Option<Child>,
     child_job: Option<ProcessJobObject>,
     task_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl DictationRuntime {
+    fn listening(&self, generation: u64) -> bool {
+        self.dictation_gen == generation && matches!(self.state, DictationState::Listening { .. })
+    }
+
+    fn reset_prefix(&mut self, draft: &str) {
+        self.prefix_text = draft.to_owned();
+        self.finalized_text.clear();
+        self.publish_draft(String::new(), draft.to_owned());
+    }
+
+    fn publish_draft(&mut self, live_transcript: String, composed_draft: String) {
+        self.last_emitted_draft = composed_draft.clone();
+        self.state = DictationState::Listening {
+            initial_prefix: self.original_prefix.clone(),
+            live_transcript,
+            composed_draft,
+            generation: self.dictation_gen,
+        };
+    }
 }
 
 struct VoiceDomainManager {
@@ -1123,6 +1064,12 @@ fn read_pipe(pipe: Option<impl Read>, limit: u64) -> Vec<u8> {
     buf
 }
 
+fn read_stderr(pipe: Option<impl Read>, limit: u64) -> String {
+    String::from_utf8_lossy(&read_pipe(pipe, limit))
+        .trim()
+        .to_owned()
+}
+
 #[cfg(windows)]
 fn powershell_script(cmd: &mut Command, script: &str) {
     cmd.args([
@@ -1332,14 +1279,11 @@ pub fn voice_note_summary_prompt(transcript: &str, title: &str) -> String {
 /// Parses structured summary and action items matching `workspace_voice.rs::parse_summary`.
 pub fn parse_voice_note_summary(response: &str) -> (String, Vec<String>) {
     let trimmed = response.trim();
-    if trimmed.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let clean_bullet = |l: &str| {
+    let clean_bullet = |line: &str| {
         ["- [ ] ", "- [x] ", "- ", "* ", "• "]
             .iter()
-            .find_map(|p| l.trim().strip_prefix(p))
-            .unwrap_or(l.trim())
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .unwrap_or(line)
             .trim()
             .to_owned()
     };
@@ -1377,12 +1321,12 @@ pub fn parse_voice_note_summary(response: &str) -> (String, Vec<String>) {
         }
     }
     let joined = summary.join(" ");
-    let summary_text = if joined.trim().is_empty() {
-        trimmed
+    let summary_text = if joined.is_empty() {
+        trimmed.to_owned()
     } else {
-        joined.trim()
+        joined
     };
-    (summary_text.to_owned(), items)
+    (summary_text, items)
 }
 
 impl DesktopService {
@@ -1482,12 +1426,19 @@ impl DesktopService {
         verified
     }
 
-    /// Unconditionally cancels any active Supertonic download when posture disallows downloads.
-    /// Already-installed offline TTS weights remain ready for 100% offline synthesis/playback.
     fn is_voice_session_locked(&self) -> bool {
         self.inner.lock().expect("service lock").meta.locked
     }
 
+    fn require_voice_unlocked(&self, message: &str) -> Result<(), String> {
+        if self.is_voice_session_locked() {
+            return Err(message.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Unconditionally cancels any active Supertonic download when posture disallows downloads.
+    /// Already-installed offline TTS weights remain ready for 100% offline synthesis/playback.
     pub fn voice_enforce_policy_teardown(&self) -> bool {
         let locked = self.is_voice_session_locked();
         if locked {
@@ -1609,25 +1560,21 @@ impl DesktopService {
                 parallel_threshold,
                 Some(Arc::clone(&cancel_bg)),
                 |prog| {
-                    let mut should_notify = false;
-                    {
-                        let mut g = mgr_bg.lock_pack();
-                        if g.download_gen == next_gen && g.pending_stop.is_none() {
-                            g.state = VoicePackState::Downloading {
-                                downloaded_bytes: prog.overall_bytes_downloaded.min(total_bytes),
-                                total_bytes,
-                                current_file: Some(prog.file_path.clone()),
-                            };
-                            let boundary = prog.file_bytes_downloaded == 0
-                                || prog.file_bytes_downloaded >= prog.file_total_bytes
-                                || prog.overall_bytes_downloaded >= total_bytes;
-                            if boundary || last_emit.elapsed() >= Duration::from_millis(120) {
-                                last_emit = Instant::now();
-                                should_notify = true;
-                            }
-                        }
+                    let mut pack = mgr_bg.lock_pack();
+                    if pack.download_gen != next_gen || pack.pending_stop.is_some() {
+                        return;
                     }
-                    if should_notify {
+                    pack.state = VoicePackState::Downloading {
+                        downloaded_bytes: prog.overall_bytes_downloaded.min(total_bytes),
+                        total_bytes,
+                        current_file: Some(prog.file_path.clone()),
+                    };
+                    let boundary = prog.file_bytes_downloaded == 0
+                        || prog.file_bytes_downloaded >= prog.file_total_bytes
+                        || prog.overall_bytes_downloaded >= total_bytes;
+                    if boundary || last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        drop(pack);
                         svc_bg.get().notify_workspace_updated(None);
                     }
                 },
@@ -1672,17 +1619,14 @@ impl DesktopService {
                     }
                     other => other,
                 };
-                match effective {
+                let root = &mgr_bg.supertonic_root;
+                g.state = match effective {
                     Err(stop) => {
                         if stop == VoiceDownloadStop::Cancel {
-                            remove_incomplete_download_files(&mgr_bg.supertonic_root, &g.pins);
+                            remove_incomplete_download_files(root, &g.pins);
                         }
-                        let disk = scan_disk_state_with_pins(
-                            &mgr_bg.supertonic_root,
-                            &g.pins,
-                            g.last_used.is_some(),
-                        );
-                        g.state = match (stop, disk) {
+                        let disk = scan_disk_state_with_pins(root, &g.pins, g.last_used.is_some());
+                        match (stop, disk) {
                             (VoiceDownloadStop::Pause, VoicePackState::NotInstalled) => {
                                 VoicePackState::Paused {
                                     downloaded_bytes: 0,
@@ -1690,26 +1634,18 @@ impl DesktopService {
                                 }
                             }
                             (_, state) => state,
-                        };
+                        }
                     }
-                    Ok(Ok(())) => {
-                        g.state = if verify_supertonic_pins_in_dir(&mgr_bg.supertonic_root, &g.pins)
-                        {
-                            g.ready_state()
-                        } else {
-                            VoicePackState::Failed {
-                                reason: "Downloaded Supertonic 3 files did not match pinned \
-                                         SHA-256 checksums."
-                                    .to_owned(),
-                            }
-                        };
-                    }
-                    Ok(Err(err)) => {
-                        g.state = VoicePackState::Failed {
-                            reason: err.to_string(),
-                        };
-                    }
-                }
+                    Ok(Ok(())) if verify_supertonic_pins_in_dir(root, &g.pins) => g.ready_state(),
+                    Ok(Ok(())) => VoicePackState::Failed {
+                        reason:
+                            "Downloaded Supertonic 3 files did not match pinned SHA-256 checksums."
+                                .to_owned(),
+                    },
+                    Ok(Err(err)) => VoicePackState::Failed {
+                        reason: err.to_string(),
+                    },
+                };
             }
             svc_bg.get().notify_workspace_updated(None);
         });
@@ -1890,9 +1826,7 @@ impl DesktopService {
 
     /// Toggles offline Supertonic read-aloud for `(turn_id, text)`.
     pub fn voice_toggle_speak(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before using voice playback.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before using voice playback.")?;
         let mgr = self.voice_manager();
         let same_active = matches!(
             &mgr.lock_playback().state,
@@ -1913,9 +1847,7 @@ impl DesktopService {
     /// 3. 1-to-1 `MemoryGovernor` auxiliary admission (`AuxiliaryRuntimeKind::SupertonicVoice`).
     /// 4. Immediate child termination on stop/remove/replace & 60-second idle unload.
     pub fn voice_speak_text(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before using voice playback.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before using voice playback.")?;
         let spoken = spoken_text_from_markdown(text);
         if spoken.is_empty() {
             return Err("There is nothing to read aloud.".to_owned());
@@ -1927,8 +1859,7 @@ impl DesktopService {
             .all(|p| file_matches_size_no_symlink(&mgr.supertonic_root, p))
         {
             let msg = "Download Supertonic 3 in Local -> Voice to use offline read-aloud.";
-            self.set_playback_error(msg);
-            return Err(msg.to_owned());
+            return self.playback_error(msg);
         }
         if !verify_supertonic_pins_in_dir(&mgr.supertonic_root, &pins) {
             {
@@ -1940,8 +1871,7 @@ impl DesktopService {
             }
             mgr.drop_loaded_engine();
             self.zero_supertonic_governor_bytes();
-            self.set_playback_error(TAMPERED_PACK_MSG);
-            return Err(TAMPERED_PACK_MSG.to_owned());
+            return self.playback_error(TAMPERED_PACK_MSG);
         }
 
         {
@@ -1958,17 +1888,14 @@ impl DesktopService {
         if audio_player(os).is_none() {
             let msg = "No local audio playback backend is available on this system \
                 (macOS afplay, Windows SoundPlayer, or Linux paplay/aplay required).";
-            self.set_playback_error(msg);
-            return Err(msg.to_owned());
+            return self.playback_error(msg);
         }
         let override_bin = explicit_supertonic_override_bin();
 
         // Cancel any prior active playback and release its in-flight lease BEFORE acquiring the
         // new turn's lease so MemoryGovernor `in_flight` never leaks across turn replacement.
-        let prev_held_lease = {
-            let mut pb = mgr.lock_playback();
-            VoiceDomainManager::cancel_active_playback_locked(&mut pb)
-        };
+        let prev_held_lease =
+            VoiceDomainManager::cancel_active_playback_locked(&mut mgr.lock_playback());
         if prev_held_lease {
             self.release_governor_in_flight(Instant::now());
         }
@@ -1984,8 +1911,7 @@ impl DesktopService {
             ) {
                 let msg = format!("Insufficient memory for Supertonic 3: {}", denied.reason);
                 drop(svc_g);
-                self.set_playback_error(&msg);
-                return Err(msg);
+                return self.playback_error(msg);
             }
         }
 
@@ -2011,35 +1937,28 @@ impl DesktopService {
 
         let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
-        let root_dir = mgr.supertonic_root.clone();
         let turn_bg = turn_owned.clone();
         let handle = self.runtime_bridge().spawn(async move {
             let tmp_dir = mgr_bg.data_dir.join("tmp");
             let _ = make_owner_only_dir(&tmp_dir);
             let wav_path = tmp_dir.join(format!("supertonic-{}.wav", Uuid::new_v4()));
 
-            // Run built-in in-process ONNX synthesis by default (or explicit env override binary).
-            let synth_res = if let Some(runtime_bin) = override_bin {
-                run_cancellable_external_synthesis(
-                    Arc::clone(&mgr_bg),
+            let worker = Arc::clone(&mgr_bg);
+            let output = wav_path.clone();
+            let synth_res = tokio::task::spawn_blocking(move || match override_bin {
+                Some(binary) => {
+                    run_cancellable_external_synthesis(&worker, next_gen, &binary, &output, &spoken)
+                }
+                None => run_cancellable_in_process_synthesis(
+                    &worker,
                     next_gen,
-                    runtime_bin,
-                    root_dir,
-                    wav_path.clone(),
-                    spoken,
-                )
-                .await
-            } else {
-                run_cancellable_in_process_synthesis(
-                    Arc::clone(&mgr_bg),
-                    next_gen,
-                    Arc::clone(&synth_cancel),
-                    root_dir,
-                    wav_path.clone(),
-                    spoken,
-                )
-                .await
-            };
+                    &synth_cancel,
+                    &output,
+                    &spoken,
+                ),
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Supertonic synthesis task interrupted: {e}")));
 
             let wait_res = async {
                 // Verify generation AND that pack was not removed during synthesis.
@@ -2063,25 +1982,7 @@ impl DesktopService {
             }
             .await;
             let _ = fs::remove_file(&wav_path);
-            match wait_res {
-                Ok(true) => {
-                    let held = {
-                        let mut pb = mgr_bg.lock_playback();
-                        if pb.playback_gen != next_gen {
-                            return;
-                        }
-                        pb.state = PlaybackState::Idle;
-                        pb.task_abort = None;
-                        std::mem::take(&mut pb.governor_in_flight)
-                    };
-                    svc_bg.get().finish_playback_release(held, false);
-                    svc_bg.get().notify_workspace_updated(None);
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    svc_bg.get().finish_playback_with_error(next_gen, err);
-                }
-            }
+            svc_bg.get().finish_playback(&mgr_bg, next_gen, wait_res);
         });
 
         {
@@ -2095,37 +1996,50 @@ impl DesktopService {
         })
     }
 
-    fn set_playback_error(&self, reason: &str) {
-        let mgr = self.voice_manager();
-        mgr.lock_playback().state = PlaybackState::Error {
-            reason: reason.to_owned(),
+    fn playback_error(&self, reason: impl Into<String>) -> Result<PlaybackState, String> {
+        let reason = reason.into();
+        self.voice_manager().lock_playback().state = PlaybackState::Error {
+            reason: reason.clone(),
         };
         self.notify_workspace_updated(None);
+        Err(reason)
     }
 
-    fn finish_playback_with_error(&self, expected_gen: u64, reason: String) {
-        let mgr = self.voice_manager();
+    fn finish_playback(
+        &self,
+        mgr: &VoiceDomainManager,
+        expected_gen: u64,
+        result: Result<bool, String>,
+    ) {
+        let state = match result {
+            Ok(true) => PlaybackState::Idle,
+            Ok(false) => return,
+            Err(reason) => PlaybackState::Error { reason },
+        };
+        let failed = matches!(state, PlaybackState::Error { .. });
         let held = {
             let mut pb = mgr.lock_playback();
             if pb.playback_gen != expected_gen {
                 return;
             }
-            pb.state = PlaybackState::Error { reason };
+            pb.state = state;
             pb.task_abort = None;
             std::mem::take(&mut pb.governor_in_flight)
         };
-        let (is_loaded, pack_ready) = {
-            let mut pk = mgr.lock_pack();
-            let ready = matches!(pk.state, VoicePackState::Ready { .. });
-            if !ready {
-                pk.last_used = None;
+        let zero_bytes = if failed {
+            let mut pack = mgr.lock_pack();
+            if matches!(pack.state, VoicePackState::Ready { .. }) {
+                pack.last_used.is_none()
+            } else {
+                pack.last_used = None;
+                drop(pack);
+                mgr.drop_loaded_engine();
+                true
             }
-            (pk.last_used.is_some(), ready)
+        } else {
+            false
         };
-        if !pack_ready {
-            mgr.drop_loaded_engine();
-        }
-        self.finish_playback_release(held, !is_loaded);
+        self.finish_playback_release(held, zero_bytes);
         self.notify_workspace_updated(None);
     }
 
@@ -2183,9 +2097,7 @@ impl DesktopService {
 
     /// Starts on-device dictation while capturing `current_draft` as `initial_prefix`.
     pub fn voice_start_dictation(&self, current_draft: &str) -> Result<DictationState, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before starting dictation.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before starting dictation.")?;
         let mgr = self.voice_manager();
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os_with_data_dir(os, Some(&mgr.data_dir));
@@ -2250,11 +2162,7 @@ impl DesktopService {
                 dc.child_job = job;
             }
 
-            let stderr_task = tokio::task::spawn_blocking(move || {
-                String::from_utf8_lossy(&read_pipe(stderr, 8 * 1024))
-                    .trim()
-                    .to_owned()
-            });
+            let stderr_task = tokio::task::spawn_blocking(move || read_stderr(stderr, 8 * 1024));
 
             if let Some(out) = stdout {
                 let svc_stream = svc_bg.clone();
@@ -2271,10 +2179,9 @@ impl DesktopService {
                         } else {
                             (true, cleaned)
                         };
-                        if svc_stream
+                        if !svc_stream
                             .get()
                             .voice_apply_dictation_stream_chunk(dict_gen, text, is_final)
-                            .is_none()
                         {
                             break;
                         }
@@ -2341,9 +2248,7 @@ impl DesktopService {
     /// Enters a generation-fenced on-device dictation session capturing `current_draft` as
     /// `initial_prefix` (refused honestly on platforms where dictation is unavailable).
     pub fn voice_begin_dictation_session(&self, current_draft: &str) -> Result<u64, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before starting dictation.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before starting dictation.")?;
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os(os);
         if !cap.os_supported {
@@ -2357,19 +2262,10 @@ impl DesktopService {
         let dict_gen = {
             let mut dc = mgr.lock_dictation();
             VoiceDomainManager::cancel_active_dictation_locked(&mut dc);
-            let next_gen = dc.dictation_gen;
             dc.original_prefix = current_draft.to_owned();
-            dc.prefix_text = current_draft.to_owned();
-            dc.finalized_text.clear();
-            dc.last_emitted_draft = current_draft.to_owned();
+            dc.reset_prefix(current_draft);
             dc.last_completed = None;
-            dc.state = DictationState::Listening {
-                initial_prefix: current_draft.to_owned(),
-                live_transcript: String::new(),
-                composed_draft: current_draft.to_owned(),
-                generation: next_gen,
-            };
-            next_gen
+            dc.dictation_gen
         };
         self.notify_workspace_updated(None);
         Ok(dict_gen)
@@ -2380,21 +2276,9 @@ impl DesktopService {
     pub fn voice_sync_live_draft(&self, generation: u64, live_draft_now: &str) {
         let mgr = self.voice_manager();
         let mut dc = mgr.lock_dictation();
-        if dc.dictation_gen != generation || !matches!(dc.state, DictationState::Listening { .. }) {
-            return;
+        if dc.listening(generation) && live_draft_now != dc.last_emitted_draft {
+            dc.reset_prefix(live_draft_now);
         }
-        if live_draft_now == dc.last_emitted_draft {
-            return;
-        }
-        dc.prefix_text = live_draft_now.to_owned();
-        dc.finalized_text.clear();
-        dc.last_emitted_draft = live_draft_now.to_owned();
-        dc.state = DictationState::Listening {
-            initial_prefix: dc.original_prefix.clone(),
-            live_transcript: String::new(),
-            composed_draft: live_draft_now.to_owned(),
-            generation,
-        };
     }
 
     /// Applies a streamed helper chunk under a single lock so concurrent `voice_sync_live_draft`
@@ -2404,31 +2288,21 @@ impl DesktopService {
         generation: u64,
         chunk: &str,
         is_final: bool,
-    ) -> Option<String> {
+    ) -> bool {
         let mgr = self.voice_manager();
-        let merged = {
-            let mut dc = mgr.lock_dictation();
-            if dc.dictation_gen != generation
-                || !matches!(dc.state, DictationState::Listening { .. })
-            {
-                return None;
-            }
-            let combined = compose_dictated_draft(&dc.finalized_text, chunk);
-            if is_final {
-                dc.finalized_text = combined.clone();
-            }
-            let merged = compose_dictated_draft(&dc.prefix_text, &combined);
-            dc.last_emitted_draft = merged.clone();
-            dc.state = DictationState::Listening {
-                initial_prefix: dc.original_prefix.clone(),
-                live_transcript: combined,
-                composed_draft: merged.clone(),
-                generation,
-            };
-            merged
-        };
+        let mut dc = mgr.lock_dictation();
+        if !dc.listening(generation) {
+            return false;
+        }
+        let combined = compose_dictated_draft(&dc.finalized_text, chunk);
+        if is_final {
+            dc.finalized_text = combined.clone();
+        }
+        let merged = compose_dictated_draft(&dc.prefix_text, &combined);
+        dc.publish_draft(combined, merged);
+        drop(dc);
         self.notify_workspace_updated(None);
-        Some(merged)
+        true
     }
 
     /// Stops dictation cleanly, giving any active helper a brief EOF/SIGTERM grace window to flush
@@ -2438,8 +2312,9 @@ impl DesktopService {
         let (active_gen, wait_for_flush) = {
             let mut dc = mgr.lock_dictation();
             let active_gen = dc.dictation_gen;
-            let has_helper = dc.child.is_some() || dc.child_stdin.is_some();
-            if has_helper && matches!(dc.state, DictationState::Listening { .. }) {
+            let flush = (dc.child.is_some() || dc.child_stdin.is_some())
+                && matches!(dc.state, DictationState::Listening { .. });
+            if flush {
                 dc.stopping = true;
                 drop(dc.child_stdin.take());
                 #[cfg(unix)]
@@ -2449,10 +2324,8 @@ impl DesktopService {
                         let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
                     }
                 }
-                (active_gen, true)
-            } else {
-                (active_gen, false)
             }
+            (active_gen, flush)
         };
 
         if wait_for_flush {
@@ -2471,10 +2344,7 @@ impl DesktopService {
             if dc.dictation_gen != active_gen {
                 return dc.last_emitted_draft.clone();
             }
-            let draft = match &dc.state {
-                DictationState::Listening { composed_draft, .. } => composed_draft.clone(),
-                _ => dc.last_emitted_draft.clone(),
-            };
+            let draft = dc.last_emitted_draft.clone();
             VoiceDomainManager::cancel_active_dictation_locked(&mut dc);
             dc.last_completed = Some((active_gen, draft.clone()));
             dc.state = DictationState::Idle;
@@ -2536,9 +2406,7 @@ impl DesktopService {
         &self,
         wav_path: &Path,
     ) -> Result<TranscribedWav, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before importing a voice recording.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before importing a voice recording.")?;
         let invalid = || "Choose a local PCM WAV recording under 32 MB.".to_owned();
         let Some((mut file, meta)) =
             open_regular_file_no_follow(wav_path, "voice WAV recording").map_err(|_| invalid())?
@@ -2550,7 +2418,7 @@ impl DesktopService {
         }
         let mut data = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut data).map_err(|_| invalid())?;
-        if !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
+        if !has_wav_header(&data) {
             return Err(invalid());
         }
         let duration_seconds = parse_pcm_wav_duration_secs(&data).unwrap_or(0.0);
@@ -2639,9 +2507,7 @@ impl DesktopService {
 
     /// Lists all encrypted voice notes from `voice-inbox.sqlite3` (strictly read-only).
     pub fn voice_list_notes(&self) -> Result<Vec<VoiceNote>, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak to view encrypted voice notes.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak to view encrypted voice notes.")?;
         let root = self.data_dir();
         let Some(db) = open_voice_notes_db_readonly(&root)? else {
             return Ok(Vec::new());
@@ -2674,9 +2540,7 @@ impl DesktopService {
         source: VoiceNoteSource,
         transcript: String,
     ) -> Result<VoiceNote, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before saving a voice note.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before saving a voice note.")?;
         let title_trimmed = title.trim();
         if title_trimmed.is_empty() || title_trimmed.chars().count() > MAX_TITLE_CHARS {
             return Err("Give the voice note a title under 256 characters.".to_owned());
@@ -2732,17 +2596,13 @@ impl DesktopService {
 
     /// Reopens and decrypts a single voice note fresh from `voice-inbox.sqlite3`.
     pub fn voice_reopen_note(&self, id: Uuid) -> Result<VoiceNote, String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak to view encrypted voice notes.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak to view encrypted voice notes.")?;
         reopen_note(&self.data_dir(), id)
     }
 
     /// Permanently deletes a voice note from `voice-inbox.sqlite3` (`PRAGMA secure_delete = ON`).
     pub fn voice_delete_note(&self, id: Uuid) -> Result<(), String> {
-        if self.is_voice_session_locked() {
-            return Err("Unlock Cloak before deleting a voice note.".to_owned());
-        }
+        self.require_voice_unlocked("Unlock Cloak before deleting a voice note.")?;
         let root = self.data_dir();
         if !root.join(VOICE_NOTES_DB_FILE).exists() {
             return Ok(());
@@ -3287,53 +3147,28 @@ impl LoadedSupertonicEngine {
 pub fn supertonic_preprocess_text(raw: &str, lang: &str) -> String {
     let mut text: String = raw
         .nfkd()
-        .filter(|&ch| {
-            !matches!(
-                ch as u32,
-                0x1F600..=0x1F64F
-                    | 0x1F300..=0x1F5FF
-                    | 0x1F680..=0x1F6FF
-                    | 0x1F700..=0x1F7FF
-                    | 0x1F800..=0x1FAFF
-                    | 0x2600..=0x26FF
-                    | 0x2700..=0x27BF
-                    | 0x1F1E6..=0x1F1FF
-            )
+        .filter_map(|ch| match ch {
+            '\u{1F300}'..='\u{1F64F}'
+            | '\u{1F680}'..='\u{1FAFF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{1F1E6}'..='\u{1F1FF}'
+            | '©'
+            | '\\' => None,
+            '–' | '‑' | '—' => Some('-'),
+            '“' | '”' => Some('"'),
+            '‘' | '’' | '´' | '`' => Some('\''),
+            '_' | '[' | ']' | '|' | '/' | '#' | '→' | '←' => Some(' '),
+            _ => Some(ch),
         })
         .collect();
-    for (old, new) in [
-        ("\u{2013}", "-"),
-        ("\u{2011}", "-"),
-        ("\u{2014}", "-"),
-        ("_", " "),
-        ("\u{201C}", "\""),
-        ("\u{201D}", "\""),
-        ("\u{2018}", "'"),
-        ("\u{2019}", "'"),
-        ("\u{00B4}", "'"),
-        ("`", "'"),
-        ("[", " "),
-        ("]", " "),
-        ("|", " "),
-        ("/", " "),
-        ("#", " "),
-        ("\u{2192}", " "),
-        ("\u{2190}", " "),
-        ("\u{2665}", ""),
-        ("\u{2606}", ""),
-        ("\u{2661}", ""),
-        ("\u{00A9}", ""),
-        ("\\", ""),
-        ("@", " at "),
-        ("e.g.,", "for example, "),
-        ("i.e.,", "that is, "),
-    ] {
-        text = text.replace(old, new);
-    }
+    text = text
+        .replace('@', " at ")
+        .replace("e.g.,", "for example, ")
+        .replace("i.e.,", "that is, ");
     for spaced in [" ,", " .", " !", " ?", " ;", " :", " '"] {
         text = text.replace(spaced, &spaced[1..]);
     }
-    for (dup, single) in [("\"\"", "\""), ("''", "'"), ("``", "`")] {
+    for (dup, single) in [("\"\"", "\""), ("''", "'")] {
         while text.contains(dup) {
             text = text.replace(dup, single);
         }
@@ -3342,34 +3177,8 @@ pub fn supertonic_preprocess_text(raw: &str, lang: &str) -> String {
     if out.is_empty() {
         return String::new();
     }
-    if !out.chars().last().is_some_and(|c| {
-        matches!(
-            c,
-            '.' | '!'
-                | '?'
-                | ';'
-                | ':'
-                | ','
-                | '\''
-                | '"'
-                | '\u{201C}'
-                | '\u{201D}'
-                | '\u{2018}'
-                | '\u{2019}'
-                | ')'
-                | ']'
-                | '}'
-                | '…'
-                | '。'
-                | '」'
-                | '』'
-                | '】'
-                | '〉'
-                | '》'
-                | '›'
-                | '»'
-        )
-    }) {
+    const END_PUNCTUATION: &str = ".!?;:,'\"“”‘’)]}…。」』】〉》›»";
+    if !out.ends_with(|ch| END_PUNCTUATION.contains(ch)) {
         out.push('.');
     }
     format!("<{lang}>{out}</{lang}>")
@@ -3378,65 +3187,44 @@ pub fn supertonic_preprocess_text(raw: &str, lang: &str) -> String {
 /// Splits text into natural sentence/clause chunks bounded by `max_len` characters.
 pub fn supertonic_chunk_text(raw: &str, max_len: usize) -> Vec<String> {
     let mut chunks = Vec::new();
-    let mut cur = Vec::new();
-    let flush = |lines: &mut Vec<&str>, out: &mut Vec<String>| {
-        if lines.is_empty() {
-            return;
-        }
-        let joined = lines.join("\n");
-        lines.clear();
-        let p = joined.trim();
-        if p.chars().count() <= max_len {
-            out.push(p.into());
+    let lines: Vec<_> = raw.trim().lines().collect();
+    for group in lines
+        .split(|line| line.trim().is_empty())
+        .filter(|group| !group.is_empty())
+    {
+        let joined = group.join("\n");
+        let paragraph = joined.trim();
+        if paragraph.chars().count() <= max_len {
+            chunks.push(paragraph.to_owned());
         } else {
-            pack_sentences(p, max_len, out);
-        }
-    };
-    for line in raw.trim().lines() {
-        if line.trim().is_empty() {
-            flush(&mut cur, &mut chunks);
-        } else {
-            cur.push(line);
+            pack_sentences(paragraph, max_len, &mut chunks);
         }
     }
-    flush(&mut cur, &mut chunks);
     chunks
 }
 
-fn split_sentences(text: &str) -> Vec<String> {
+fn split_sentences(text: &str) -> Vec<&str> {
     const ABBRS: [&str; 21] = [
         "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.", "Sr.", "Jr.", "St.", "Ave.", "Rd.", "Blvd.", "Dept.",
         "Inc.", "Ltd.", "Co.", "Corp.", "etc.", "vs.", "i.e.", "e.g.", "Ph.D.",
     ];
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let (mut out, mut start, mut i) = (Vec::new(), 0usize, 0usize);
-    while i < chars.len() {
-        let (idx, ch) = chars[i];
-        if matches!(ch, '.' | '!' | '?')
-            && chars.get(i + 1).is_some_and(|(_, c)| c.is_whitespace())
-            && !ABBRS
-                .iter()
-                .any(|a| text[start..idx + ch.len_utf8()].trim().ends_with(a))
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    for (index, mark) in text.match_indices(['.', '!', '?']) {
+        let end = index + mark.len();
+        let sentence = text[start..end].trim();
+        if text[end..].starts_with(char::is_whitespace)
+            && !ABBRS.iter().any(|abbr| sentence.ends_with(abbr))
         {
-            let next = (i + 1..chars.len())
-                .find(|&k| !chars[k].1.is_whitespace())
-                .unwrap_or(chars.len());
-            let split = chars.get(next).map_or(text.len(), |&(b, _)| b);
-            out.push(text[start..split].trim().into());
-            start = split;
-            i = next;
-            continue;
+            sentences.push(sentence);
+            start = end;
         }
-        i += 1;
     }
-    if start < text.len() && !text[start..].trim().is_empty() {
-        out.push(text[start..].trim().into());
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
     }
-    if out.is_empty() {
-        vec![text.into()]
-    } else {
-        out
-    }
+    sentences
 }
 
 fn pack_with<'a>(
@@ -3448,11 +3236,9 @@ fn pack_with<'a>(
 ) {
     let mut cur = String::new();
     let flush = |buf: &mut String, dest: &mut Vec<String>| {
-        let t = buf.trim();
-        if !t.is_empty() {
-            dest.push(t.into());
+        if !buf.is_empty() {
+            dest.push(std::mem::take(buf));
         }
-        buf.clear();
     };
     for s in items.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
         if s.chars().count() > max_len {
@@ -3472,16 +3258,15 @@ fn pack_with<'a>(
 }
 
 fn pack_sentences(paragraph: &str, max_len: usize, out: &mut Vec<String>) {
-    let sents = split_sentences(paragraph);
     pack_with(
-        sents.iter().map(String::as_str),
+        split_sentences(paragraph),
         " ",
         max_len,
         out,
-        |s, o| {
-            pack_with(s.split(','), ", ", max_len, o, |p, o2| {
-                pack_with(p.split_whitespace(), " ", max_len, o2, |w, o3| {
-                    o3.push(w.into())
+        |sentence, out| {
+            pack_with(sentence.split(','), ", ", max_len, out, |clause, out| {
+                pack_with(clause.split_whitespace(), " ", max_len, out, |word, out| {
+                    out.push(word.into())
                 })
             });
         },
@@ -3547,189 +3332,172 @@ pub fn encode_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-async fn run_cancellable_in_process_synthesis(
-    mgr: Arc<VoiceDomainManager>,
+fn run_cancellable_in_process_synthesis(
+    mgr: &VoiceDomainManager,
     expected_gen: u64,
-    synth_cancel: Arc<AtomicBool>,
-    root_dir: PathBuf,
-    wav_path: PathBuf,
-    spoken: String,
+    synth_cancel: &AtomicBool,
+    wav_path: &Path,
+    spoken: &str,
 ) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
-        let is_cancelled = || {
-            synth_cancel.load(Ordering::SeqCst) || mgr.lock_playback().playback_gen != expected_gen
-        };
-        if is_cancelled() {
+    let is_cancelled =
+        || synth_cancel.load(Ordering::SeqCst) || mgr.lock_playback().playback_gen != expected_gen;
+    if is_cancelled() {
+        return Ok(false);
+    }
+    {
+        let mut pb = mgr.lock_playback();
+        if pb.playback_gen != expected_gen {
             return Ok(false);
         }
-        {
-            let mut pb = mgr.lock_playback();
-            if pb.playback_gen != expected_gen {
-                return Ok(false);
-            }
-            pb.temp_wav = Some(wav_path.clone());
-        }
+        pb.temp_wav = Some(wav_path.to_owned());
+    }
 
-        let mut eng_guard = mgr.lock_engine();
-        if is_cancelled() {
-            return Ok(false);
-        }
-        if eng_guard.is_none() {
-            let Some(loaded) = LoadedSupertonicEngine::load_cancellable(&root_dir, &is_cancelled)?
-            else {
-                return Ok(false);
-            };
-            {
-                let mut pk = mgr.lock_pack();
-                // Re-check `synth_cancel` INSIDE `lock_pack()` for a strict happens-before total
-                // order with `voice_stop_playback` (which sets `synth_cancel` before checking `pk.last_used`).
-                if synth_cancel.load(Ordering::SeqCst) {
-                    drop(pk);
-                    drop(loaded);
-                    return Ok(false);
-                }
-                pk.mark_loaded()?;
-            }
-            *eng_guard = Some(loaded);
-        }
-
-        let params = SynthesisParams {
-            lang: "en",
-            total_steps: SUPERTONIC_DEFAULT_STEPS,
-            speed: SUPERTONIC_READ_ALOUD_SPEED,
-            silence_seconds: SUPERTONIC_SILENCE_SECONDS,
-            deadline: Instant::now() + SYNTH_TIMEOUT,
-        };
-        let engine = eng_guard
-            .as_mut()
-            .ok_or_else(|| "Supertonic 3 engine unavailable.".to_owned())?;
-        let Some((samples, sample_rate)) =
-            engine.synthesize_cancellable(&spoken, &params, &is_cancelled)?
+    let mut eng_guard = mgr.lock_engine();
+    if is_cancelled() {
+        return Ok(false);
+    }
+    if eng_guard.is_none() {
+        let Some(loaded) =
+            LoadedSupertonicEngine::load_cancellable(&mgr.supertonic_root, &is_cancelled)?
         else {
             return Ok(false);
         };
-        drop(eng_guard);
-
-        if is_cancelled() {
-            return Ok(false);
-        }
-        let wav_bytes = encode_pcm16_wav(&samples, sample_rate);
-        if wav_bytes.len() < 44
-            || !wav_bytes.starts_with(b"RIFF")
-            || wav_bytes.get(8..12) != Some(b"WAVE")
         {
-            return Err("Supertonic 3 produced invalid WAV output.".to_owned());
+            let mut pk = mgr.lock_pack();
+            // Re-check `synth_cancel` INSIDE `lock_pack()` for a strict happens-before total
+            // order with `voice_stop_playback` (which sets `synth_cancel` before checking `pk.last_used`).
+            if synth_cancel.load(Ordering::SeqCst) {
+                drop(pk);
+                drop(loaded);
+                return Ok(false);
+            }
+            pk.mark_loaded()?;
         }
-        fs::write(&wav_path, &wav_bytes)
-            .map_err(|e| format!("Failed writing synthesized WAV audio: {e}"))?;
-        let _ = set_owner_only_file_permissions(&wav_path);
-        Ok(true)
-    })
-    .await
-    .map_err(|e| format!("Supertonic synthesis task interrupted: {e}"))?
+        *eng_guard = Some(loaded);
+    }
+
+    let params = SynthesisParams {
+        lang: "en",
+        total_steps: SUPERTONIC_DEFAULT_STEPS,
+        speed: SUPERTONIC_READ_ALOUD_SPEED,
+        silence_seconds: SUPERTONIC_SILENCE_SECONDS,
+        deadline: Instant::now() + SYNTH_TIMEOUT,
+    };
+    let engine = eng_guard
+        .as_mut()
+        .ok_or_else(|| "Supertonic 3 engine unavailable.".to_owned())?;
+    let Some((samples, sample_rate)) =
+        engine.synthesize_cancellable(spoken, &params, &is_cancelled)?
+    else {
+        return Ok(false);
+    };
+    drop(eng_guard);
+
+    if is_cancelled() {
+        return Ok(false);
+    }
+    let wav_bytes = encode_pcm16_wav(&samples, sample_rate);
+    if wav_bytes.len() < 44 || !has_wav_header(&wav_bytes) {
+        return Err("Supertonic 3 produced invalid WAV output.".to_owned());
+    }
+    fs::write(wav_path, &wav_bytes)
+        .map_err(|e| format!("Failed writing synthesized WAV audio: {e}"))?;
+    let _ = set_owner_only_file_permissions(wav_path);
+    Ok(true)
 }
 
-async fn run_cancellable_external_synthesis(
-    mgr: Arc<VoiceDomainManager>,
+fn run_cancellable_external_synthesis(
+    mgr: &VoiceDomainManager,
     expected_gen: u64,
-    runtime_bin: PathBuf,
-    root_dir: PathBuf,
-    wav_path: PathBuf,
-    spoken: String,
+    runtime_bin: &Path,
+    wav_path: &Path,
+    spoken: &str,
 ) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
-        cloak_core::storage::reject_symlink_path(&runtime_bin)
-            .map_err(|e| format!("Supertonic runtime rejected: {e}"))?;
-        if !is_executable_file(&runtime_bin) {
-            return Err("Supertonic runtime is missing or not a regular executable.".into());
-        }
-        cloak_core::verify_sidecar_before_spawn(&runtime_bin)
-            .map_err(|e| format!("Supertonic runtime integrity check failed: {e}"))?;
-        let mut cmd = Command::new(&runtime_bin);
-        cmd.args([
-            "--model-dir",
-            &root_dir.to_string_lossy(),
-            "--voice",
-            SUPERTONIC_VOICE_NAME,
-            "--out",
-            &wav_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-        let (mut child, job) = spawn_voice_child(cmd, "Failed to start Supertonic runtime")?;
-        let stderr_pipe = child.stderr.take();
-        let stdin_pipe = child.stdin.take();
+    cloak_core::storage::reject_symlink_path(runtime_bin)
+        .map_err(|e| format!("Supertonic runtime rejected: {e}"))?;
+    if !is_executable_file(runtime_bin) {
+        return Err("Supertonic runtime is missing or not a regular executable.".into());
+    }
+    cloak_core::verify_sidecar_before_spawn(runtime_bin)
+        .map_err(|e| format!("Supertonic runtime integrity check failed: {e}"))?;
+    let mut cmd = Command::new(runtime_bin);
+    cmd.args([
+        "--model-dir",
+        &mgr.supertonic_root.to_string_lossy(),
+        "--voice",
+        SUPERTONIC_VOICE_NAME,
+        "--out",
+        &wav_path.to_string_lossy(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let (mut child, job) = spawn_voice_child(cmd, "Failed to start Supertonic runtime")?;
+    let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
 
+    {
+        let mut pb = mgr.lock_playback();
+        if pb.playback_gen != expected_gen {
+            terminate_voice_child(Some(child), job);
+            return Ok(false);
+        }
+        pb.child = Some(child);
+        pb.child_job = job;
+        pb.temp_wav = Some(wav_path.to_owned());
+    }
+
+    let stderr_thr = std::thread::spawn(move || read_stderr(stderr_pipe, 16 * 1024));
+    if let Some(mut stdin) = stdin_pipe {
+        let _ = stdin.write_all(spoken.as_bytes());
+    }
+
+    let deadline = Instant::now() + SYNTH_TIMEOUT;
+    let status = loop {
         {
             let mut pb = mgr.lock_playback();
             if pb.playback_gen != expected_gen {
-                terminate_voice_child(Some(child), job);
                 return Ok(false);
             }
-            pb.child = Some(child);
-            pb.child_job = job;
-            pb.temp_wav = Some(wav_path.clone());
-        }
-
-        let stderr_thr = std::thread::spawn(move || {
-            String::from_utf8_lossy(&read_pipe(stderr_pipe, 16 * 1024))
-                .trim()
-                .to_owned()
-        });
-        if let Some(mut stdin) = stdin_pipe {
-            let _ = stdin.write_all(spoken.as_bytes());
-        }
-
-        let deadline = Instant::now() + SYNTH_TIMEOUT;
-        let status = loop {
-            {
-                let mut pb = mgr.lock_playback();
-                if pb.playback_gen != expected_gen {
-                    return Ok(false);
+            let Some(child) = pb.child.as_mut() else {
+                return Ok(false);
+            };
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    pb.child = None;
+                    pb.child_job = None;
+                    break st;
                 }
-                let Some(child) = pb.child.as_mut() else {
-                    return Ok(false);
-                };
-                match child.try_wait() {
-                    Ok(Some(st)) => {
-                        pb.child = None;
-                        pb.child_job = None;
-                        break st;
-                    }
-                    Ok(None) if Instant::now() >= deadline => {
-                        terminate_voice_child(pb.child.take(), pb.child_job.take());
-                        return Err("Supertonic synthesis timed out.".to_owned());
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        pb.child = None;
-                        pb.child_job = None;
-                        return Err(format!("Supertonic runtime failed: {e}"));
-                    }
+                Ok(None) if Instant::now() >= deadline => {
+                    terminate_voice_child(pb.child.take(), pb.child_job.take());
+                    return Err("Supertonic synthesis timed out.".to_owned());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    pb.child = None;
+                    pb.child_job = None;
+                    return Err(format!("Supertonic runtime failed: {e}"));
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
 
-        let stderr = stderr_thr.join().unwrap_or_default();
-        if !status.success() {
-            let detail = if stderr.is_empty() {
-                format!("exit status {status}")
-            } else {
-                stderr
-            };
-            return Err(format!("Supertonic synthesis failed: {detail}"));
-        }
-        let header = fs::read(&wav_path)
-            .map_err(|e| format!("Supertonic did not produce WAV audio: {e}"))?;
-        if header.len() < 44 || !header.starts_with(b"RIFF") || header.get(8..12) != Some(b"WAVE") {
-            return Err("Supertonic runtime produced invalid WAV output.".to_owned());
-        }
-        Ok(true)
-    })
-    .await
-    .map_err(|e| format!("Supertonic synthesis task interrupted: {e}"))?
+    let stderr = stderr_thr.join().unwrap_or_default();
+    if !status.success() {
+        let detail = if stderr.is_empty() {
+            format!("exit status {status}")
+        } else {
+            stderr
+        };
+        return Err(format!("Supertonic synthesis failed: {detail}"));
+    }
+    let header =
+        fs::read(wav_path).map_err(|e| format!("Supertonic did not produce WAV audio: {e}"))?;
+    if header.len() < 44 || !has_wav_header(&header) {
+        return Err("Supertonic runtime produced invalid WAV output.".to_owned());
+    }
+    Ok(true)
 }
 
 async fn wait_playback_child(
@@ -3746,28 +3514,21 @@ async fn wait_playback_child(
                 let Some(child) = pb.child.as_mut() else {
                     return Ok(true);
                 };
-                match child.try_wait() {
+                let status = child.try_wait();
+                if !matches!(status, Ok(None)) {
+                    pb.child = None;
+                    pb.child_job = None;
+                    if let Some(wav) = pb.temp_wav.take() {
+                        let _ = fs::remove_file(wav);
+                    }
+                }
+                match status {
+                    Ok(Some(status)) if status.success() => return Ok(true),
                     Ok(Some(status)) => {
-                        pb.child = None;
-                        pb.child_job = None;
-                        if let Some(wav) = pb.temp_wav.take() {
-                            let _ = fs::remove_file(wav);
-                        }
-                        return if status.success() {
-                            Ok(true)
-                        } else {
-                            Err(format!("Local audio playback stopped ({status})."))
-                        };
+                        return Err(format!("Local audio playback stopped ({status})."));
                     }
+                    Err(e) => return Err(format!("Audio playback failed: {e}")),
                     Ok(None) => {}
-                    Err(e) => {
-                        pb.child = None;
-                        pb.child_job = None;
-                        if let Some(wav) = pb.temp_wav.take() {
-                            let _ = fs::remove_file(wav);
-                        }
-                        return Err(format!("Audio playback failed: {e}"));
-                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(25));
