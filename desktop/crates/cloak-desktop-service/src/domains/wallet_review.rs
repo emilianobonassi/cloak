@@ -36,6 +36,101 @@ use crate::service::{
 
 use self::custody_bridge::LiveAttemptDispatchResult;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustodyRoute {
+    Live,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    Fixture,
+}
+
+impl DispatchFaultInjector {
+    fn interrupt_at(&self, point: HostInterruptionPoint) -> Result<(), ServiceError> {
+        if self.host_interrupt == Some(point) {
+            return Err(ServiceError::InjectedHostInterruption(point));
+        }
+        Ok(())
+    }
+}
+
+impl ServiceInner {
+    fn require_wallet_unlocked(&self) -> Result<(), ServiceError> {
+        if self.meta.locked {
+            return Err(ServiceError::Locked(
+                self.meta
+                    .lock_reason
+                    .clone()
+                    .unwrap_or_else(|| "Locked".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_custody_network(&self) -> Result<(), ServiceError> {
+        if self.meta.offline_session_enforced
+            || wire_to_profile(&self.meta.security_profile) == SecurityProfile::LocalOnly
+        {
+            return Err(ServiceError::ExecutionBlocked(
+                "Custody dispatch blocked in Local only or Offline Session.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn wallet_proposal(&self, id: &str) -> Result<ProposalRecord, ServiceError> {
+        self.ledger
+            .get_proposal(id)?
+            .ok_or_else(|| ServiceError::NotFound(id.to_owned()))
+    }
+
+    fn wallet_attempt(&self, id: &str) -> Result<AttemptRecord, ServiceError> {
+        self.ledger
+            .get_attempt(id)?
+            .ok_or_else(|| ServiceError::NotFound(id.to_owned()))
+    }
+
+    fn notify_wallet(&mut self, seq: u64, kind: ServiceEventKind) {
+        let service_generation = self.meta.service_generation;
+        broadcast_event(
+            self,
+            ServiceEvent {
+                seq,
+                service_generation,
+                kind,
+            },
+        );
+    }
+
+    fn notify_operation(&mut self, seq: u64, att: &AttemptRecord) {
+        self.notify_wallet(
+            seq,
+            ServiceEventKind::OperationUpdated {
+                proposal_id: att.proposal_id.clone(),
+                attempt_id: att.attempt_id.clone(),
+                stage: att.stage.clone(),
+                announcement: project_for_accessibility(&att.proposal_id, &att.stage).text,
+            },
+        );
+    }
+}
+
+fn inbox_item(rec: &ProposalRecord) -> InboxProposalRef {
+    project_for_inbox(&rec.plan, &rec.review_state, &rec.updated_at)
+}
+
+fn pending_observations(refs: &[String], status: TxStatus, message: &str) -> Vec<TxObservation> {
+    refs.iter()
+        .map(|r| TxObservation {
+            tx_ref: r.clone(),
+            status,
+            status_message: message.to_owned(),
+            block_ref: None,
+            fee_charged: None,
+            principal_settled: false,
+            receipt_verified: false,
+        })
+        .collect()
+}
+
 impl DesktopService {
     /// Step 1: Admit and prepare proposal with strict idempotency key checking.
     pub fn admit_proposal(
@@ -52,15 +147,7 @@ impl DesktopService {
             .lookup_idempotency(caller_id, idempotency_key, &plan_digest)?
         {
             IdempotencyLookup::ExactMatch { proposal_id, .. } => {
-                let existing = g
-                    .ledger
-                    .get_proposal(&proposal_id)?
-                    .ok_or_else(|| ServiceError::NotFound(proposal_id.clone()))?;
-                return Ok(project_for_inbox(
-                    &existing.plan,
-                    existing.review_state,
-                    existing.updated_at,
-                ));
+                return Ok(inbox_item(&g.wallet_proposal(&proposal_id)?));
             }
             IdempotencyLookup::Conflict {
                 existing_proposal_id,
@@ -100,16 +187,11 @@ impl DesktopService {
                 rec.proposal_id, rec.revision
             ),
         )?;
-        let inbox = project_for_inbox(&rec.plan, &rec.review_state, &rec.updated_at);
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq: ev.sequence,
-                service_generation: sgen,
-                kind: ServiceEventKind::InboxUpdated {
-                    item: inbox.clone(),
-                },
+        let inbox = inbox_item(&rec);
+        g.notify_wallet(
+            ev.sequence,
+            ServiceEventKind::InboxUpdated {
+                item: inbox.clone(),
             },
         );
         Ok(inbox)
@@ -136,17 +218,12 @@ impl DesktopService {
             &new_challenge,
         )?;
         let a11y = project_for_accessibility(&rec.proposal_id, "mutated_review_required");
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq: ev.sequence,
-                service_generation: sgen,
-                kind: ServiceEventKind::ProposalMutated {
-                    proposal_id: rec.proposal_id.clone(),
-                    new_revision: rec.revision,
-                    announcement: a11y.text,
-                },
+        g.notify_wallet(
+            ev.sequence,
+            ServiceEventKind::ProposalMutated {
+                proposal_id: rec.proposal_id.clone(),
+                new_revision: rec.revision,
+                announcement: a11y.text,
             },
         );
         build_owner_projection_locked(&g, &rec)
@@ -158,18 +235,8 @@ impl DesktopService {
         proposal_id: &str,
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let g = self.inner.lock().expect("service lock");
-        if g.meta.locked {
-            return Err(ServiceError::Locked(
-                g.meta
-                    .lock_reason
-                    .clone()
-                    .unwrap_or_else(|| "Locked".into()),
-            ));
-        }
-        let rec = g
-            .ledger
-            .get_proposal(proposal_id)?
-            .ok_or_else(|| ServiceError::NotFound(proposal_id.to_owned()))?;
+        g.require_wallet_unlocked()?;
+        let rec = g.wallet_proposal(proposal_id)?;
         build_owner_projection_locked(&g, &rec)
     }
 
@@ -198,17 +265,11 @@ impl DesktopService {
     }
 
     fn ensure_custody_ready_for_rail(&self, rail: RailKind) -> Result<(), ServiceError> {
-        let is_fixture = {
+        {
             let g = self.inner.lock().expect("service lock");
             if g.fixture_mode {
-                ensure_fixture_custody_ready_locked(&g)?;
-                true
-            } else {
-                false
+                return ensure_fixture_custody_ready_locked(&g);
             }
-        };
-        if is_fixture {
-            return Ok(());
         }
         self.check_production_custody_ready_for_rail(rail)
     }
@@ -225,18 +286,8 @@ impl DesktopService {
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let (rec, live_policy, meta_snap, positions_snap, fixture_mode, live_lock_epoch, has_nonce) = {
             let mut g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err(ServiceError::Locked(
-                    g.meta
-                        .lock_reason
-                        .clone()
-                        .unwrap_or_else(|| "Locked".into()),
-                ));
-            }
-            let rec = g
-                .ledger
-                .get_proposal(&req.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(req.proposal_id.clone()))?;
+            g.require_wallet_unlocked()?;
+            let rec = g.wallet_proposal(&req.proposal_id)?;
 
             if rec.revision != req.expected_revision
                 || g.meta.service_generation != req.expected_generation
@@ -305,19 +356,11 @@ impl DesktopService {
             else {
                 return Err(ServiceError::DecisionAlreadyRecorded);
             };
-            let updated = g
-                .ledger
-                .get_proposal(&rec.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(rec.proposal_id.clone()))?;
-            let inbox =
-                project_for_inbox(&updated.plan, &updated.review_state, &updated.updated_at);
-            let sgen = g.meta.service_generation;
-            broadcast_event(
-                &mut g,
-                ServiceEvent {
-                    seq: ev.sequence,
-                    service_generation: sgen,
-                    kind: ServiceEventKind::InboxUpdated { item: inbox },
+            let updated = g.wallet_proposal(&rec.proposal_id)?;
+            g.notify_wallet(
+                ev.sequence,
+                ServiceEventKind::InboxUpdated {
+                    item: inbox_item(&updated),
                 },
             );
             return build_owner_projection_locked(&g, &updated);
@@ -367,11 +410,7 @@ impl DesktopService {
                     .unwrap_or_else(|| "stale, replayed, or denied presence".into()),
             ));
         }
-        if faults.host_interrupt == Some(HostInterruptionPoint::BeforeHostDecisionCommit) {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::BeforeHostDecisionCommit,
-            ));
-        }
+        faults.interrupt_at(HostInterruptionPoint::BeforeHostDecisionCommit)?;
         // Verify custody readiness BEFORE reserving SQLite balance holds or committing authorization.
         self.ensure_custody_ready_for_rail(rec.plan.chain_context.rail_kind)?;
 
@@ -429,14 +468,7 @@ impl DesktopService {
 
         let attempt = {
             let mut g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err(ServiceError::Locked(
-                    g.meta
-                        .lock_reason
-                        .clone()
-                        .unwrap_or_else(|| "Locked".into()),
-                ));
-            }
+            g.require_wallet_unlocked()?;
             if g.meta.service_generation != meta_snap.service_generation {
                 return Err(ServiceError::StaleRevisionOrGeneration {
                     expected_rev: rec.revision,
@@ -452,16 +484,14 @@ impl DesktopService {
             }
             if g.fixture_mode {
                 ensure_fixture_custody_ready_locked(&g)?;
-            } else if g.meta.offline_session_enforced
-                || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
-            {
-                return Err(ServiceError::ExecutionBlocked(
-                    "Custody dispatch blocked in Local only or Offline Session.".into(),
-                ));
-            } else if !g.meta.tor_available {
-                return Err(ServiceError::Worker(
-                    "Private Funds Tor circuit is unavailable; refusing clearnet fallback.".into(),
-                ));
+            } else {
+                g.require_custody_network()?;
+                if !g.meta.tor_available {
+                    return Err(ServiceError::Worker(
+                        "Private Funds Tor circuit is unavailable; refusing clearnet fallback."
+                            .into(),
+                    ));
+                }
             }
             let still_authorized = presence.is_authorized_for(
                 self.owner_principal_id,
@@ -556,13 +586,7 @@ impl DesktopService {
             })?
         };
 
-        if faults.host_interrupt
-            == Some(HostInterruptionPoint::AfterHostDecisionCommitBeforeWorkerPrep)
-        {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::AfterHostDecisionCommitBeforeWorkerPrep,
-            ));
-        }
+        faults.interrupt_at(HostInterruptionPoint::AfterHostDecisionCommitBeforeWorkerPrep)?;
 
         self.execute_attempt_from_authorized(&attempt.attempt_id, faults)
     }
@@ -586,90 +610,31 @@ impl DesktopService {
         self.execute_attempt_via_live_custody(attempt_id, faults)
     }
 
-    fn execute_attempt_via_live_custody(
+    fn claim_dispatch(
         &self,
         attempt_id: &str,
+        proposal_id: &str,
+        route: CustodyRoute,
         faults: &DispatchFaultInjector,
-    ) -> Result<OwnerReviewProjection, ServiceError> {
-        let (attempt, rec) = {
-            let g = self.inner.lock().expect("service lock");
-            let att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            let rec = g
-                .ledger
-                .get_proposal(&att.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
-            (att, rec)
-        };
-
-        if faults.host_interrupt == Some(HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord) {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord,
-            ));
-        }
-
-        {
-            let mut g = self.inner.lock().expect("service lock");
-            let mut att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            att.stage = "prepared_in_custody".into();
-            att.worker_opaque_ref = Some(format!("custody-sidecar-{}", att.attempt_id));
-            att.updated_at = Utc::now().to_rfc3339();
-            g.ledger.upsert_attempt_and_positions(
-                &att,
-                &[],
-                None,
-                "worker_prepared",
-                &format!(
-                    "Prepared live custody dispatch for attempt {}.",
-                    att.attempt_id
-                ),
-            )?;
-        }
-
+    ) -> Result<AttemptRecord, ServiceError> {
         if faults.disconnect_rpc_before_claim {
             let _ = self.handle_lifecycle_event(LifecycleEvent::RpcCallerDisconnected {
-                proposal_id: attempt.proposal_id.clone(),
+                proposal_id: proposal_id.to_owned(),
             });
             return Err(ServiceError::CallerDisconnectedBeforeDispatch);
         }
 
-        if faults.host_interrupt == Some(HostInterruptionPoint::BeforeDispatchClaimCommit) {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::BeforeDispatchClaimCommit,
-            ));
-        }
+        faults.interrupt_at(HostInterruptionPoint::BeforeDispatchClaimCommit)?;
 
         let claimed_att = {
             let _gate = self.dispatch_invalidation_gate.lock().expect("gate");
             let mut g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err(ServiceError::Locked(
-                    g.meta
-                        .lock_reason
-                        .clone()
-                        .unwrap_or_else(|| "Locked".into()),
-                ));
+            g.require_wallet_unlocked()?;
+            if route == CustodyRoute::Live {
+                g.require_custody_network()?;
             }
-            if g.meta.offline_session_enforced
-                || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
-            {
-                return Err(ServiceError::ExecutionBlocked(
-                    "Custody dispatch blocked in Local only or Offline Session.".into(),
-                ));
-            }
-            let live_rec = g
-                .ledger
-                .get_proposal(&attempt.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt.proposal_id.clone()))?;
-            let mut att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+            let live_rec = g.wallet_proposal(proposal_id)?;
+            let mut att = g.wallet_attempt(attempt_id)?;
             if live_rec.grant_revoked
                 || att.rpc_caller_disconnected
                 || att.stage == "cancelled_before_dispatch"
@@ -685,11 +650,23 @@ impl DesktopService {
                 });
             }
             if !g.meta.tor_available {
-                return Err(ServiceError::Worker(
+                let reason = if route == CustodyRoute::Live {
                     "Private Funds Tor route unavailable; dispatch paused without clearnet fallback."
-                        .into(),
+                } else {
+                    "Tor route unavailable; dispatch claim paused without changing route."
+                };
+                return Err(ServiceError::Worker(reason.into()));
+            }
+            if route != CustodyRoute::Live && att.worker_opaque_ref.is_none() {
+                return Err(ServiceError::Worker(
+                    "Missing durable worker preparation proof before dispatch claim.".into(),
                 ));
             }
+            let action = if route == CustodyRoute::Live {
+                "Claimed live custody dispatch"
+            } else {
+                "Claimed dispatch"
+            };
             att.stage = "dispatch_claimed".into();
             att.updated_at = Utc::now().to_rfc3339();
             g.ledger.upsert_attempt_and_positions(
@@ -697,21 +674,49 @@ impl DesktopService {
                 &[],
                 None,
                 "dispatch_claimed",
-                &format!(
-                    "Claimed live custody dispatch for attempt {}.",
-                    att.attempt_id
-                ),
+                &format!("{action} for attempt {}.", att.attempt_id),
             )?;
             att
         };
 
-        if faults.host_interrupt == Some(HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend)
+        faults.interrupt_at(HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend)?;
+        Ok(claimed_att)
+    }
+
+    fn execute_attempt_via_live_custody(
+        &self,
+        attempt_id: &str,
+        faults: &DispatchFaultInjector,
+    ) -> Result<OwnerReviewProjection, ServiceError> {
+        let (attempt, rec) = {
+            let g = self.inner.lock().expect("service lock");
+            let att = g.wallet_attempt(attempt_id)?;
+            let rec = g.wallet_proposal(&att.proposal_id)?;
+            (att, rec)
+        };
+
+        faults.interrupt_at(HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord)?;
+
         {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend,
-            ));
+            let mut g = self.inner.lock().expect("service lock");
+            let mut att = g.wallet_attempt(attempt_id)?;
+            att.stage = "prepared_in_custody".into();
+            att.worker_opaque_ref = Some(format!("custody-sidecar-{}", att.attempt_id));
+            att.updated_at = Utc::now().to_rfc3339();
+            g.ledger.upsert_attempt_and_positions(
+                &att,
+                &[],
+                None,
+                "worker_prepared",
+                &format!(
+                    "Prepared live custody dispatch for attempt {}.",
+                    att.attempt_id
+                ),
+            )?;
         }
 
+        let claimed_att =
+            self.claim_dispatch(attempt_id, &attempt.proposal_id, CustodyRoute::Live, faults)?;
         let dispatch_res = self.dispatch_attempt_to_live_custody(&claimed_att, &rec);
 
         if faults.disconnect_rpc_after_claim {
@@ -729,14 +734,11 @@ impl DesktopService {
                 self.record_attempt_failed_pre_broadcast(attempt_id, &reason)
             }
             LiveAttemptDispatchResult::OutcomeUnknown(reason) => {
-                self.record_attempt_outcome_unknown(attempt_id, &reason)
+                self.record_attempt_outcome_unknown(attempt_id, &reason, CustodyRoute::Live)
             }
             LiveAttemptDispatchResult::TorUnavailable(reason) => {
                 let mut g = self.inner.lock().expect("service lock");
-                let mut att = g
-                    .ledger
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+                let mut att = g.wallet_attempt(attempt_id)?;
                 att.stage = "blocked_tor_unavailable".into();
                 att.last_error = Some(reason.clone());
                 att.updated_at = Utc::now().to_rfc3339();
@@ -758,10 +760,7 @@ impl DesktopService {
         reason: &str,
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
-        let mut att = g
-            .ledger
-            .get_attempt(attempt_id)?
-            .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+        let mut att = g.wallet_attempt(attempt_id)?;
         let mut positions = g.ledger.list_positions()?;
         let p_hold = format!("hold-principal-{}", att.attempt_id);
         let f_hold = format!("hold-fee-{}", att.attempt_id);
@@ -782,25 +781,8 @@ impl DesktopService {
                 att.attempt_id
             ),
         )?;
-        let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq: ev.sequence,
-                service_generation: sgen,
-                kind: ServiceEventKind::OperationUpdated {
-                    proposal_id: att.proposal_id.clone(),
-                    attempt_id: att.attempt_id.clone(),
-                    stage: att.stage.clone(),
-                    announcement: a11y.text,
-                },
-            },
-        );
-        let rec = g
-            .ledger
-            .get_proposal(&att.proposal_id)?
-            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        g.notify_operation(ev.sequence, &att);
+        let rec = g.wallet_proposal(&att.proposal_id)?;
         build_owner_projection_locked(&g, &rec)
     }
 
@@ -808,15 +790,14 @@ impl DesktopService {
         &self,
         attempt_id: &str,
         reason: &str,
+        route: CustodyRoute,
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
-        let mut att = g
-            .ledger
-            .get_attempt(attempt_id)?
-            .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+        let mut att = g.wallet_attempt(attempt_id)?;
         att.stage = "outcome_unknown".into();
         att.last_error = Some(reason.to_owned());
-        if let Some(tx_hash) = custody_bridge::extract_tx_hash_from_text(reason)
+        if route == CustodyRoute::Live
+            && let Some(tx_hash) = custody_bridge::extract_tx_hash_from_text(reason)
             && !att
                 .expected_tx_refs
                 .iter()
@@ -824,20 +805,9 @@ impl DesktopService {
         {
             att.expected_tx_refs.push(tx_hash);
         }
-        if att.tx_observations.is_empty() {
-            att.tx_observations = att
-                .expected_tx_refs
-                .iter()
-                .map(|r| TxObservation {
-                    tx_ref: r.clone(),
-                    status: TxStatus::OutcomeUnknown,
-                    status_message: reason.to_owned(),
-                    block_ref: None,
-                    fee_charged: None,
-                    principal_settled: false,
-                    receipt_verified: false,
-                })
-                .collect();
+        if route != CustodyRoute::Live || att.tx_observations.is_empty() {
+            att.tx_observations =
+                pending_observations(&att.expected_tx_refs, TxStatus::OutcomeUnknown, reason);
         }
         att.updated_at = Utc::now().to_rfc3339();
         let mut positions = g.ledger.list_positions()?;
@@ -848,35 +818,25 @@ impl DesktopService {
                 }
             }
         }
+        let action = if route == CustodyRoute::Live {
+            "Custody sidecar outcome unknown"
+        } else {
+            "Dispatch reply lost"
+        };
         let ev = g.ledger.upsert_attempt_and_positions(
             &att,
             &positions,
             None,
             "dispatch_outcome_unknown",
             &format!(
-                "Custody sidecar outcome unknown for {}; holds retained for reconciliation.",
+                "{action} for {}; holds retained for reconciliation.",
                 att.attempt_id
             ),
         )?;
-        let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq: ev.sequence,
-                service_generation: sgen,
-                kind: ServiceEventKind::OperationUpdated {
-                    proposal_id: att.proposal_id.clone(),
-                    attempt_id: att.attempt_id.clone(),
-                    stage: att.stage.clone(),
-                    announcement: a11y.text,
-                },
-            },
-        );
-        let rec = g
-            .ledger
-            .get_proposal(&att.proposal_id)?
-            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        if route == CustodyRoute::Live {
+            g.notify_operation(ev.sequence, &att);
+        }
+        let rec = g.wallet_proposal(&att.proposal_id)?;
         build_owner_projection_locked(&g, &rec)
     }
 
@@ -893,14 +853,8 @@ impl DesktopService {
                     "Production custody sidecar is not attached.".into(),
                 ));
             }
-            let att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            let rec = g
-                .ledger
-                .get_proposal(&att.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+            let att = g.wallet_attempt(attempt_id)?;
+            let rec = g.wallet_proposal(&att.proposal_id)?;
             let count = planned_tx_count(&rec.plan);
             (att, rec.plan_digest, count)
         };
@@ -930,34 +884,19 @@ impl DesktopService {
             Err(e) => return Err(ServiceError::Worker(e.to_string())),
         };
 
-        if faults.host_interrupt == Some(HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord) {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord,
-            ));
-        }
+        faults.interrupt_at(HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord)?;
 
         {
             let mut g = self.inner.lock().expect("service lock");
-            let mut att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+            let mut att = g.wallet_attempt(attempt_id)?;
             att.stage = "prepared_in_custody".into();
             att.worker_opaque_ref = Some(prep_ack.opaque_ref);
-            att.expected_tx_refs = prep_ack.expected_tx_refs.clone();
-            att.tx_observations = prep_ack
-                .expected_tx_refs
-                .iter()
-                .map(|r| TxObservation {
-                    tx_ref: r.clone(),
-                    status: TxStatus::PreparedNotSent,
-                    status_message: "Prepared in custody; awaiting dispatch claim.".into(),
-                    block_ref: None,
-                    fee_charged: None,
-                    principal_settled: false,
-                    receipt_verified: false,
-                })
-                .collect();
+            att.expected_tx_refs = prep_ack.expected_tx_refs;
+            att.tx_observations = pending_observations(
+                &att.expected_tx_refs,
+                TxStatus::PreparedNotSent,
+                "Prepared in custody; awaiting dispatch claim.",
+            );
             att.updated_at = Utc::now().to_rfc3339();
             g.ledger.upsert_attempt_and_positions(
                 &att,
@@ -968,87 +907,22 @@ impl DesktopService {
             )?;
         }
 
-        if faults.disconnect_rpc_before_claim {
-            let _ = self.handle_lifecycle_event(LifecycleEvent::RpcCallerDisconnected {
-                proposal_id: attempt.proposal_id.clone(),
-            });
-            return Err(ServiceError::CallerDisconnectedBeforeDispatch);
-        }
-
-        if faults.host_interrupt == Some(HostInterruptionPoint::BeforeDispatchClaimCommit) {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::BeforeDispatchClaimCommit,
-            ));
-        }
-
-        let claimed_session_gen = {
-            let _gate = self.dispatch_invalidation_gate.lock().expect("gate");
-            let mut g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err(ServiceError::Locked(
-                    g.meta
-                        .lock_reason
-                        .clone()
-                        .unwrap_or_else(|| "Locked".into()),
-                ));
-            }
-            let rec = g
-                .ledger
-                .get_proposal(&attempt.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt.proposal_id.clone()))?;
-            let mut att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            if rec.grant_revoked
-                || att.rpc_caller_disconnected
-                || att.stage == "cancelled_before_dispatch"
-            {
-                return Err(ServiceError::CallerDisconnectedBeforeDispatch);
-            }
-            if att.worker_session_gen != g.meta.service_generation {
-                return Err(ServiceError::StaleRevisionOrGeneration {
-                    expected_rev: rec.revision,
-                    got_rev: att.revision,
-                    expected_gen: g.meta.service_generation,
-                    got_gen: att.worker_session_gen,
-                });
-            }
-            if !g.meta.tor_available {
-                return Err(ServiceError::Worker(
-                    "Tor route unavailable; dispatch claim paused without changing route.".into(),
-                ));
-            }
-            if att.worker_opaque_ref.is_none() {
-                return Err(ServiceError::Worker(
-                    "Missing durable worker preparation proof before dispatch claim.".into(),
-                ));
-            }
-            att.stage = "dispatch_claimed".into();
-            att.updated_at = Utc::now().to_rfc3339();
-            g.ledger.upsert_attempt_and_positions(
-                &att,
-                &[],
-                None,
-                "dispatch_claimed",
-                &format!("Claimed dispatch for attempt {}.", att.attempt_id),
-            )?;
-            att.worker_session_gen
-        };
-
-        if faults.host_interrupt == Some(HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend)
-        {
-            return Err(ServiceError::InjectedHostInterruption(
-                HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend,
-            ));
-        }
-
+        let claimed = self.claim_dispatch(
+            attempt_id,
+            &attempt.proposal_id,
+            CustodyRoute::Fixture,
+            faults,
+        )?;
         let dispatch_res = {
             let mut g = self.inner.lock().expect("service lock");
             let worker = g.worker.as_mut().ok_or_else(|| {
                 ServiceError::ExecutionBlocked("Production custody sidecar is not attached.".into())
             })?;
-            worker.dispatch_prepared(attempt_id, claimed_session_gen, &faults.worker_dispatch)
+            worker.dispatch_prepared(
+                attempt_id,
+                claimed.worker_session_gen,
+                &faults.worker_dispatch,
+            )
         };
 
         if faults.disconnect_rpc_after_claim {
@@ -1059,58 +933,14 @@ impl DesktopService {
 
         match dispatch_res {
             Ok(obs) => self.apply_observations_and_reconcile(attempt_id, obs, None),
-            Err(WorkerError::DispatchReplyLost { .. }) => {
-                let mut g = self.inner.lock().expect("service lock");
-                let mut att = g
-                    .ledger
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-                att.stage = "outcome_unknown".into();
-                att.last_error = Some(UNCERTAIN_DISPATCH_MESSAGE.into());
-                att.tx_observations = att
-                    .expected_tx_refs
-                    .iter()
-                    .map(|r| TxObservation {
-                        tx_ref: r.clone(),
-                        status: TxStatus::OutcomeUnknown,
-                        status_message: UNCERTAIN_DISPATCH_MESSAGE.into(),
-                        block_ref: None,
-                        fee_charged: None,
-                        principal_settled: false,
-                        receipt_verified: false,
-                    })
-                    .collect();
-                att.updated_at = Utc::now().to_rfc3339();
-                let mut positions = g.ledger.list_positions()?;
-                for pos in &mut positions {
-                    for h in &mut pos.holds {
-                        if h.operation_id == att.attempt_id {
-                            h.kind = HoldKind::UnknownOutcome;
-                        }
-                    }
-                }
-                g.ledger.upsert_attempt_and_positions(
-                    &att,
-                    &positions,
-                    None,
-                    "dispatch_outcome_unknown",
-                    &format!(
-                        "Dispatch reply lost for {}; holds retained for reconciliation.",
-                        att.attempt_id
-                    ),
-                )?;
-                let rec = g
-                    .ledger
-                    .get_proposal(&att.proposal_id)?
-                    .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
-                build_owner_projection_locked(&g, &rec)
-            }
+            Err(WorkerError::DispatchReplyLost { .. }) => self.record_attempt_outcome_unknown(
+                attempt_id,
+                UNCERTAIN_DISPATCH_MESSAGE,
+                CustodyRoute::Fixture,
+            ),
             Err(WorkerError::TorUnavailable) => {
                 let mut g = self.inner.lock().expect("service lock");
-                let mut att = g
-                    .ledger
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+                let mut att = g.wallet_attempt(attempt_id)?;
                 att.stage = "blocked_tor_unavailable".into();
                 att.last_error = Some("Tor route unavailable; no fallback used.".into());
                 att.updated_at = Utc::now().to_rfc3339();
@@ -1127,10 +957,7 @@ impl DesktopService {
             }
             Err(WorkerError::DispatchFailedBeforeSend(msg)) => {
                 let mut g = self.inner.lock().expect("service lock");
-                let mut att = g
-                    .ledger
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+                let mut att = g.wallet_attempt(attempt_id)?;
                 att.stage = "outcome_unknown".into();
                 att.last_error = Some(msg.clone());
                 att.updated_at = Utc::now().to_rfc3339();
@@ -1157,17 +984,11 @@ impl DesktopService {
         observed_chain_instance: Option<String>,
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
-        let mut att = g
-            .ledger
-            .get_attempt(attempt_id)?
-            .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+        let mut att = g.wallet_attempt(attempt_id)?;
         let mut positions = g.ledger.list_positions()?;
-        let rec = g
-            .ledger
-            .get_proposal(&att.proposal_id)?
-            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        let rec = g.wallet_proposal(&att.proposal_id)?;
         let plan = &rec.plan;
-        ensure_held_bindings_populated(&mut att, Some(plan));
+        ensure_held_bindings_populated(&mut att, plan);
 
         let chain_instance_changed = observed_chain_instance
             .as_deref()
@@ -1293,21 +1114,7 @@ impl DesktopService {
         {
             g.meta.accounting_revision = live_meta.accounting_revision;
         }
-        let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq: ev.sequence,
-                service_generation: sgen,
-                kind: ServiceEventKind::OperationUpdated {
-                    proposal_id: att.proposal_id.clone(),
-                    attempt_id: att.attempt_id.clone(),
-                    stage: att.stage.clone(),
-                    announcement: a11y.text,
-                },
-            },
-        );
+        g.notify_operation(ev.sequence, &att);
         build_owner_projection_locked(&g, &rec)
     }
 
@@ -1354,10 +1161,7 @@ impl DesktopService {
                 }
                 Some(ws) => {
                     let mut g = self.inner.lock().expect("service lock");
-                    let mut cur = g
-                        .ledger
-                        .get_attempt(&att.attempt_id)?
-                        .ok_or_else(|| ServiceError::NotFound(att.attempt_id.clone()))?;
+                    let mut cur = g.wallet_attempt(&att.attempt_id)?;
                     cur.stage = "prepared_not_sent_recovered".into();
                     cur.worker_opaque_ref = Some(ws.opaque_ref);
                     cur.expected_tx_refs = ws.expected_tx_refs;
@@ -1377,10 +1181,7 @@ impl DesktopService {
                 }
                 None => {
                     let mut g = self.inner.lock().expect("service lock");
-                    let mut cur = g
-                        .ledger
-                        .get_attempt(&att.attempt_id)?
-                        .ok_or_else(|| ServiceError::NotFound(att.attempt_id.clone()))?;
+                    let mut cur = g.wallet_attempt(&att.attempt_id)?;
                     if cur.stage == "authorized" {
                         cur.stage = "authorized_interrupted".into();
                         cur.last_error = Some(
@@ -1410,14 +1211,8 @@ impl DesktopService {
     ) -> Result<OwnerReviewProjection, ServiceError> {
         let (is_fixture, att, rec) = {
             let g = self.inner.lock().expect("service lock");
-            let att = g
-                .ledger
-                .get_attempt(attempt_id)?
-                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            let rec = g
-                .ledger
-                .get_proposal(&att.proposal_id)?
-                .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+            let att = g.wallet_attempt(attempt_id)?;
+            let rec = g.wallet_proposal(&att.proposal_id)?;
             (g.fixture_mode, att, rec)
         };
         if is_fixture {
@@ -1614,79 +1409,50 @@ fn reserve_holds_for_plan(
         )));
     }
 
-    for (idx, p_amt) in principal_items.into_iter().enumerate() {
-        let p_need = p_amt.atomic_u256()?;
-        let pos_idx = updated
-            .iter()
-            .position(|p| p.account_id == acct && p.observed.same_asset(&p_amt))
-            .ok_or_else(|| ServiceError::InsufficientBalance {
-                asset_id: p_amt.asset_id.clone(),
+    for (role, account, amounts) in [
+        (HoldEffectRole::Principal, acct, principal_items.as_slice()),
+        (HoldEffectRole::Fee, fee_payer, plan.max_fees.as_slice()),
+    ] {
+        let label = match role {
+            HoldEffectRole::Principal => "principal",
+            HoldEffectRole::Fee => "fee",
+        };
+        for (idx, amount) in amounts.iter().enumerate() {
+            let need = amount.atomic_u256()?;
+            let insufficient = || ServiceError::InsufficientBalance {
+                asset_id: amount.asset_id.clone(),
+            };
+            let pos_idx = updated
+                .iter()
+                .position(|p| p.account_id == account && p.observed.same_asset(amount))
+                .ok_or_else(insufficient)?;
+            let pos = &mut updated[pos_idx];
+            if pos.available_spendable()? < need {
+                return Err(insufficient());
+            }
+            let hold_id = if idx == 0 {
+                format!("hold-{label}-{attempt_id}")
+            } else {
+                format!("hold-{label}-{attempt_id}-{idx}")
+            };
+            pos.upsert_hold(PositionHold {
+                hold_id: hold_id.clone(),
+                operation_id: attempt_id.to_owned(),
+                kind: HoldKind::Reserved,
+                amount: amount.clone(),
+                reflected_in_observed: false,
             })?;
-        let pos = &mut updated[pos_idx];
-        if pos.available_spendable()? < p_need {
-            return Err(ServiceError::InsufficientBalance {
-                asset_id: p_amt.asset_id.clone(),
+            touched_indices.insert(pos_idx);
+            held_positions.push(HeldPositionBinding {
+                hold_id,
+                account_id: account.to_owned(),
+                chain_ref: amount.chain_ref.clone(),
+                asset_id: amount.asset_id.clone(),
+                role,
+                reserved_amount: amount.clone(),
+                settled_amount: None,
             });
         }
-        let hold_id = if idx == 0 {
-            format!("hold-principal-{attempt_id}")
-        } else {
-            format!("hold-principal-{attempt_id}-{idx}")
-        };
-        pos.upsert_hold(PositionHold {
-            hold_id: hold_id.clone(),
-            operation_id: attempt_id.to_owned(),
-            kind: HoldKind::Reserved,
-            amount: p_amt.clone(),
-            reflected_in_observed: false,
-        })?;
-        touched_indices.insert(pos_idx);
-        held_positions.push(HeldPositionBinding {
-            hold_id,
-            account_id: acct.to_owned(),
-            chain_ref: p_amt.chain_ref.clone(),
-            asset_id: p_amt.asset_id.clone(),
-            role: HoldEffectRole::Principal,
-            reserved_amount: p_amt,
-            settled_amount: None,
-        });
-    }
-    for (idx, f_amt) in plan.max_fees.iter().enumerate() {
-        let f_need = f_amt.atomic_u256()?;
-        let pos_idx = updated
-            .iter()
-            .position(|p| p.account_id == fee_payer && p.observed.same_asset(f_amt))
-            .ok_or_else(|| ServiceError::InsufficientBalance {
-                asset_id: f_amt.asset_id.clone(),
-            })?;
-        let pos = &mut updated[pos_idx];
-        if pos.available_spendable()? < f_need {
-            return Err(ServiceError::InsufficientBalance {
-                asset_id: f_amt.asset_id.clone(),
-            });
-        }
-        let hold_id = if idx == 0 {
-            format!("hold-fee-{attempt_id}")
-        } else {
-            format!("hold-fee-{attempt_id}-{idx}")
-        };
-        pos.upsert_hold(PositionHold {
-            hold_id: hold_id.clone(),
-            operation_id: attempt_id.to_owned(),
-            kind: HoldKind::Reserved,
-            amount: f_amt.clone(),
-            reflected_in_observed: false,
-        })?;
-        touched_indices.insert(pos_idx);
-        held_positions.push(HeldPositionBinding {
-            hold_id,
-            account_id: fee_payer.to_owned(),
-            chain_ref: f_amt.chain_ref.clone(),
-            asset_id: f_amt.asset_id.clone(),
-            role: HoldEffectRole::Fee,
-            reserved_amount: f_amt.clone(),
-            settled_amount: None,
-        });
     }
     let touched_positions = touched_indices
         .into_iter()
@@ -1700,13 +1466,10 @@ fn reserve_holds_for_plan(
     })
 }
 
-fn ensure_held_bindings_populated(att: &mut AttemptRecord, plan: Option<&ReviewPlanV1>) {
+fn ensure_held_bindings_populated(att: &mut AttemptRecord, plan: &ReviewPlanV1) {
     if !att.held_positions.is_empty() {
         return;
     }
-    let Some(plan) = plan else {
-        return;
-    };
     if let Some(ref p) = att.reserved_principal {
         att.held_positions.push(HeldPositionBinding {
             hold_id: format!("hold-principal-{}", att.attempt_id),
@@ -2606,12 +2369,15 @@ pub mod private_funds_policy {
         })
     }
 
-    pub fn validate_iban_mod97(raw: &str) -> Result<String, String> {
-        let compact: String = raw
-            .chars()
+    fn compact_iban(raw: &str) -> String {
+        raw.chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
-            .collect();
+            .collect()
+    }
+
+    pub fn validate_iban_mod97(raw: &str) -> Result<String, String> {
+        let compact = compact_iban(raw);
         let bytes = compact.as_bytes();
         if !(15..=34).contains(&bytes.len())
             || !bytes[0].is_ascii_uppercase()
@@ -2654,11 +2420,7 @@ pub mod private_funds_policy {
 
     pub fn format_iban_display(raw: &str) -> String {
         let clean = UntrustedText::new(UntrustedSource::CallerNote, raw).sanitized_display();
-        let compact: String = clean
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        let compact = compact_iban(&clean);
         let mut out = String::with_capacity(compact.len() + compact.len() / 4);
         for (i, ch) in compact.chars().enumerate() {
             if i > 0 && i % 4 == 0 {

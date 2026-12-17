@@ -28,7 +28,7 @@ use cloak_core::regents_work::{self, AgentRequest};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::siwa_identity::SiwaAgentStatus;
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
-use cloak_desktop_service::DesktopService;
+use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_ui_kit::{BreakUiMode, QrMatrix, capped_input, encode_qr, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
@@ -51,6 +51,11 @@ const REGENTS_ACCOUNT_TOR_BLOCK_MSG: &str = "Regents Account & Techtree order sy
 pub(crate) type RegentsAbortSlot = crate::state::AbortSlot;
 
 use cloak_desktop_service::discover_managed_tor_endpoint_in as discover_regents_tor_proxy;
+
+fn account_manager(dir: &Path) -> Result<RegentsAccountManager, String> {
+    RegentsAccountManager::new(dir, SecretStore::new(dir))
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+}
 
 fn format_account_label(account: &RegentsAccountSummary) -> String {
     account
@@ -82,7 +87,7 @@ fn load_readonly_account_state(data_dir: &Path, profile: SecurityProfile) -> Pkc
     {
         return PkceDeviceLinkState::Disconnected;
     }
-    let Ok(mgr) = RegentsAccountManager::new(data_dir, SecretStore::new(data_dir)) else {
+    let Ok(mgr) = account_manager(data_dir) else {
         return PkceDeviceLinkState::Disconnected;
     };
     let Ok(status) = mgr.status(profile) else {
@@ -104,15 +109,12 @@ fn load_readonly_account_state(data_dir: &Path, profile: SecurityProfile) -> Pkc
 }
 
 fn map_techtree_order(order: RegentsTechtreeOrder) -> TechtreeOrderItem {
-    let rail = order
-        .payment_rail
-        .as_deref()
-        .map(|r| match r {
-            "tempo_mpp" => "Tempo MPP".to_owned(),
-            "base_x402" => "Base x402".to_owned(),
-            other => other.to_owned(),
-        })
-        .unwrap_or_else(|| "Regents Order".into());
+    let rail = match order.payment_rail.as_deref() {
+        Some("tempo_mpp") => "Tempo MPP",
+        Some("base_x402") => "Base x402",
+        Some(other) => other,
+        None => "Regents Order",
+    };
     let verdict = match (&order.verdict, &order.stage, order.progress_percent) {
         (Some(v), _, _) if !v.trim().is_empty() => format!("{} · {}", order.state, v),
         (_, Some(st), Some(pct)) => format!("{st} ({pct}%)"),
@@ -122,7 +124,7 @@ fn map_techtree_order(order: RegentsTechtreeOrder) -> TechtreeOrderItem {
     TechtreeOrderItem {
         id: order.id,
         title: order.title,
-        payment_rail: rail,
+        payment_rail: rail.to_owned(),
         verdict,
         package_ready: order.package_ready,
         package_filename: order.package_filename,
@@ -148,25 +150,23 @@ fn map_reply_to_items(
     reply: &regents_work::Reply,
 ) -> Result<(Vec<RegentsResultItem>, String), String> {
     let val = serde_json::to_value(reply).map_err(|e| format!("Failed encoding reply: {e}"))?;
-    let updated = val
-        .get("updated")
-        .and_then(Value::as_str)
-        .unwrap_or("Live")
-        .to_owned();
-    let short_ts = chrono::DateTime::parse_from_rfc3339(&updated)
+    let updated = val.get("updated").and_then(Value::as_str).unwrap_or("Live");
+    let short_ts = chrono::DateTime::parse_from_rfc3339(updated)
         .map(|dt| dt.format("%H:%M UTC").to_string())
         .unwrap_or_else(|_| "Live".into());
     let arr = val
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| "Regents reply missing items array.".to_owned())?;
+    let lane =
+        if slug == RegentsSlug::Techtree && op_wire == "experiments" && lane_hint != "All lanes" {
+            lane_hint
+        } else {
+            ""
+        };
     let mut out = Vec::with_capacity(arr.len());
     for (idx, row) in arr.iter().enumerate() {
         let s = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").trim();
-        let kind = s("kind").to_owned();
-        let title = s("title").to_owned();
-        let detail = s("detail").to_owned();
-        let url = s("url").to_owned();
         let op = s("op");
         let input = s("input");
         let id = if !input.is_empty() {
@@ -174,21 +174,13 @@ fn map_reply_to_items(
         } else {
             format!("{}-live-{}", slug.slug(), idx + 1)
         };
-        let lane = if slug == RegentsSlug::Techtree
-            && op_wire == "experiments"
-            && lane_hint != "All lanes"
-        {
-            lane_hint.to_owned()
-        } else {
-            String::new()
-        };
         out.push(RegentsResultItem {
             id,
-            kind,
-            lane,
-            title,
-            detail,
-            url,
+            kind: s("kind").to_owned(),
+            lane: lane.to_owned(),
+            title: s("title").to_owned(),
+            detail: s("detail").to_owned(),
+            url: s("url").to_owned(),
             drill_op: (!op.is_empty()).then(|| op.to_owned()),
             drill_input: (!input.is_empty()).then(|| input.to_owned()),
             updated_label: short_ts.clone(),
@@ -352,14 +344,7 @@ pub struct RegentsWorkbenchView {
 
 impl Drop for RegentsWorkbenchView {
     fn drop(&mut self) {
-        if let Some(req_id) = self.active_lookup_request_id.take() {
-            regents_work::cancel_request(&req_id);
-        }
-        self.lookup_abort.abort_now();
-        self.account_abort.abort_now();
-        self.orders_abort.abort_now();
-        self.siwa_abort.abort_now();
-        self.account_poll_task = None;
+        self.abort_all_remote_ops();
         self.pending_device_link = None;
         self.companion.bridge.shutdown_sync();
     }
@@ -396,20 +381,6 @@ fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
 
 fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity> {
     map_siwa_records(service.list_readonly_siwa_identities(MAX_REGENTS_STATE_BYTES))
-}
-
-fn matches_filter_tokens(query: &str, title: &str, detail: &str, kind: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let hay_title = title.to_ascii_lowercase();
-    let hay_detail = detail.to_ascii_lowercase();
-    let hay_kind = kind.to_ascii_lowercase();
-    trimmed.split_whitespace().all(|tok| {
-        let needle = tok.to_ascii_lowercase();
-        hay_title.contains(&needle) || hay_detail.contains(&needle) || hay_kind.contains(&needle)
-    })
 }
 
 fn now_rfc3339(dt: chrono::DateTime<chrono::Utc>) -> String {
@@ -594,7 +565,7 @@ impl RegentsWorkbenchView {
         true
     }
 
-    fn is_companion_online_unlocked(&self) -> bool {
+    fn is_online_unlocked(&self) -> bool {
         self.service.snapshot().is_ok_and(|s| {
             !s.locked && regents_online_allowed(s.security_profile, s.offline_session_enforced)
         })
@@ -621,7 +592,7 @@ impl RegentsWorkbenchView {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let still_ok = if require_online {
-                    this.is_companion_online_unlocked()
+                    this.is_online_unlocked()
                 } else {
                     this.service.snapshot().is_ok_and(|s| !s.locked)
                 };
@@ -878,7 +849,7 @@ impl RegentsWorkbenchView {
                         stop = true;
                         return;
                     }
-                    if !this.is_companion_online_unlocked() {
+                    if !this.is_online_unlocked() {
                         this.companion.teardown();
                         cx.notify();
                         stop = true;
@@ -1215,21 +1186,14 @@ impl RegentsWorkbenchView {
 
     fn abort_all_remote_ops(&mut self) {
         self.invalidate_in_flight();
-        self.account_abort.abort_now();
-        self.orders_abort.abort_now();
+        self.abort_account_and_orders();
         self.siwa_abort.abort_now();
-        self.account_poll_task = None;
-        self.account_gen = self.account_gen.saturating_add(1);
-        self.orders_gen = self.orders_gen.saturating_add(1);
         self.siwa_gen = self.siwa_gen.saturating_add(1);
         self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
-        self.account_busy = false;
-        self.account_loading = false;
-        self.orders_busy = false;
         self.siwa_busy = false;
     }
 
-    pub(crate) fn cancel_account_and_order_ops_for_tor(&mut self) {
+    fn abort_account_and_orders(&mut self) {
         self.account_abort.abort_now();
         self.orders_abort.abort_now();
         self.account_poll_task = None;
@@ -1238,6 +1202,10 @@ impl RegentsWorkbenchView {
         self.account_busy = false;
         self.account_loading = false;
         self.orders_busy = false;
+    }
+
+    pub(crate) fn cancel_account_and_order_ops_for_tor(&mut self) {
+        self.abort_account_and_orders();
         self.pending_device_link = None;
         self.pkce_qr_matrix = None;
         if matches!(self.account_state, PkceDeviceLinkState::Pending { .. }) {
@@ -1494,27 +1462,29 @@ impl RegentsWorkbenchView {
     pub(crate) fn filtered_results(&self, mode: BreakUiMode) -> Vec<RegentsResultItem> {
         let by_lane =
             self.active_slug == RegentsSlug::Techtree && self.techtree_lane != "All lanes";
+        let query = self.filter_query.to_ascii_lowercase();
+        let tokens: Vec<_> = query.split_whitespace().collect();
         self.results_by_slug
             .get(&self.active_slug)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|i| {
-                        let lane_ok = !by_lane
-                            || i.lane.eq_ignore_ascii_case(self.techtree_lane)
-                            || (mode == BreakUiMode::Normal && i.lane.is_empty());
-                        lane_ok
-                            && matches_filter_tokens(
-                                &self.filter_query,
-                                &i.title,
-                                &i.detail,
-                                &i.kind,
-                            )
-                    })
-                    .cloned()
-                    .collect()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                !by_lane
+                    || item.lane.eq_ignore_ascii_case(self.techtree_lane)
+                    || (mode == BreakUiMode::Normal && item.lane.is_empty())
             })
-            .unwrap_or_default()
+            .filter(|item| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let fields =
+                    [&item.title, &item.detail, &item.kind].map(|s| s.to_ascii_lowercase());
+                tokens
+                    .iter()
+                    .all(|&token| fields.iter().any(|s| s.contains(token)))
+            })
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn total_slug_results(&self) -> usize {
@@ -1584,43 +1554,34 @@ impl RegentsWorkbenchView {
             }
             (op, inp)
         } else {
+            let browse = |op: &str| (op.to_owned(), String::new());
             match slug {
-                RegentsSlug::Techtree => {
-                    if op_label == "Browse publications" {
-                        ("publications".into(), String::new())
-                    } else {
-                        (
-                            "experiments".into(),
-                            techtree_lane_wire(self.techtree_lane).into(),
-                        )
-                    }
+                RegentsSlug::Techtree if op_label == "Browse publications" => {
+                    browse("publications")
                 }
-                RegentsSlug::Keyfleet => {
-                    if op_label == "Read activity" {
-                        let fleet_id = self
-                            .selected_result()
-                            .filter(|r| r.drill_op.as_deref() == Some("pulse"))
-                            .and_then(|r| r.drill_input)
-                            .or_else(|| {
-                                self.results_by_slug
-                                    .get(&RegentsSlug::Keyfleet)
-                                    .and_then(|list| {
-                                        list.iter()
-                                            .find(|r| r.drill_op.as_deref() == Some("pulse"))
-                                            .and_then(|r| r.drill_input.clone())
-                                    })
-                            });
-                        let Some(fid) = fleet_id else {
-                            return self.fail(
-                                "Browse fleets first, then select a live fleet to read workspace activity.",
-                                cx,
-                            );
-                        };
-                        ("pulse".into(), fid)
-                    } else {
-                        ("fleets".into(), String::new())
-                    }
+                RegentsSlug::Techtree => (
+                    "experiments".into(),
+                    techtree_lane_wire(self.techtree_lane).into(),
+                ),
+                RegentsSlug::Keyfleet if op_label == "Read activity" => {
+                    let is_fleet = |r: &RegentsResultItem| r.drill_op.as_deref() == Some("pulse");
+                    let id = self
+                        .selected_result()
+                        .filter(is_fleet)
+                        .and_then(|r| r.drill_input)
+                        .or_else(|| {
+                            let fleets = self.results_by_slug.get(&slug)?;
+                            fleets.iter().find(|r| is_fleet(r))?.drill_input.clone()
+                        });
+                    let Some(id) = id else {
+                        return self.fail(
+                            "Browse fleets first, then select a live fleet to read workspace activity.",
+                            cx,
+                        );
+                    };
+                    ("pulse".into(), id)
                 }
+                RegentsSlug::Keyfleet => browse("fleets"),
                 RegentsSlug::Patchbay => {
                     let q = self.filter_query.trim().to_owned();
                     if q.is_empty() {
@@ -1636,17 +1597,11 @@ impl RegentsWorkbenchView {
                     };
                     (op.into(), q)
                 }
-                RegentsSlug::Autolaunch => {
-                    let op = if op_label == "Browse stocks" {
-                        "stocks"
-                    } else {
-                        "auctions"
-                    };
-                    (op.into(), String::new())
-                }
-                RegentsSlug::Chainagent => ("chains".into(), String::new()),
-                RegentsSlug::Protocol => ("staking".into(), String::new()),
-                RegentsSlug::Siwa => ("identities".into(), String::new()),
+                RegentsSlug::Autolaunch if op_label == "Browse stocks" => browse("stocks"),
+                RegentsSlug::Autolaunch => browse("auctions"),
+                RegentsSlug::Chainagent => browse("chains"),
+                RegentsSlug::Protocol => browse("staking"),
+                RegentsSlug::Siwa => browse("identities"),
                 RegentsSlug::Defend => {
                     let draft_body = self
                         .drafts
@@ -1663,17 +1618,7 @@ impl RegentsWorkbenchView {
             }
         };
 
-        self.dispatch_regents_lookup(
-            slug,
-            op_label,
-            (op_wire, input_wire),
-            (
-                snap.security_profile,
-                snap.offline_session_enforced,
-                snap.tor_available,
-            ),
-            cx,
-        );
+        self.dispatch_regents_lookup(slug, op_label, (op_wire, input_wire), &snap, cx);
     }
 
     fn pick_and_validate_defend_record(&mut self, op_label: &'static str, cx: &mut Context<Self>) {
@@ -1730,11 +1675,7 @@ impl RegentsWorkbenchView {
                             RegentsSlug::Defend,
                             op_label,
                             ("defend".into(), json_text),
-                            (
-                                snap.security_profile,
-                                snap.offline_session_enforced,
-                                snap.tor_available,
-                            ),
+                            &snap,
                             cx,
                         );
                     }
@@ -1750,16 +1691,16 @@ impl RegentsWorkbenchView {
         slug: RegentsSlug,
         op_label: &'static str,
         wire: (String, String),
-        posture: (SecurityProfile, bool, bool),
+        snap: &ServiceSnapshot,
         cx: &mut Context<Self>,
     ) {
         let (op_wire, input_wire) = wire;
-        let (profile, offline, tor_available) = posture;
+        let (profile, offline) = (snap.security_profile, snap.offline_session_enforced);
         let spec = slug.spec();
         let is_local_op = matches!(op_wire.as_str(), "identities" | "defend");
         let data_dir = self.service.data_dir();
         let via_tor = !is_local_op && self.regents_via_tor;
-        let tor_proxy = discover_regents_tor_proxy(&data_dir, tor_available);
+        let tor_proxy = discover_regents_tor_proxy(&data_dir, snap.tor_available);
         if via_tor && tor_proxy.is_none() {
             return self.fail(
                 "Regents Tor routing is enabled, but no live managed Tor proxy is available \
@@ -1782,13 +1723,9 @@ impl RegentsWorkbenchView {
         self.active_lookup_request_id = Some(req_id.clone());
         self.busy_label = Some(format!("Loading {op_label}…"));
         self.error_notice = None;
-        let abort_slot = self.lookup_abort.clone();
         cx.notify();
-
-        let (tx, rx) = smol::channel::bounded(1);
-        let op_for_map = op_wire;
         let join = self.service.runtime_bridge().spawn(async move {
-            let out = regents_work::run(
+            regents_work::run(
                 profile,
                 offline,
                 via_tor,
@@ -1797,18 +1734,16 @@ impl RegentsWorkbenchView {
                 &data_dir,
             )
             .await
-            .and_then(|reply| map_reply_to_items(slug, &op_for_map, lane_hint, &reply));
-            let _ = tx.send(out).await;
+            .and_then(|reply| map_reply_to_items(slug, &op_wire, lane_hint, &reply))
         });
         let ah = join.abort_handle();
-        let req_cancel = req_id.clone();
-        abort_slot.arm(move || {
-            regents_work::cancel_request(&req_cancel);
+        self.lookup_abort.arm(move || {
+            regents_work::cancel_request(&req_id);
             ah.abort();
         });
 
         cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
+            let Ok(res) = join.await else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
@@ -1868,6 +1803,66 @@ impl RegentsWorkbenchView {
         .detach();
     }
 
+    // Each completion checks its own generation before disarming the slot.
+    fn spawn_request<T: Send + 'static>(
+        &self,
+        slot: &RegentsAbortSlot,
+        work: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let join = self.service.runtime_bridge().spawn(work);
+        let abort = join.abort_handle();
+        slot.arm(move || abort.abort());
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            if let Ok(result) = join.await {
+                let _ = weak.update(cx, |this, cx| apply(this, result, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_order_request<T: Send + 'static>(
+        &mut self,
+        work: impl Future<Output = Result<T, String>> + Send + 'static,
+        failure: &'static str,
+        on_success: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.orders_abort.abort_now();
+        self.orders_gen = self.orders_gen.saturating_add(1);
+        let op_gen = self.orders_gen;
+        self.orders_busy = true;
+        self.spawn_request(
+            &self.orders_abort,
+            work,
+            move |this, res, cx| {
+                if this.orders_gen != op_gen {
+                    return;
+                }
+                this.orders_abort.disarm();
+                this.orders_busy = false;
+                if this.regents_via_tor || !this.is_online_unlocked() {
+                    return cx.notify();
+                }
+                match res {
+                    Ok(value) => on_success(this, value, cx),
+                    Err(err) => {
+                        let lower = err.to_ascii_lowercase();
+                        if lower.contains("revoked") || lower.contains("expired") {
+                            this.account_state = PkceDeviceLinkState::Disconnected;
+                            this.techtree_orders.clear();
+                            this.orders_auto_synced = false;
+                        }
+                        this.fail(format!("{failure}: {err}"), cx);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn start_pkce_device_link(&mut self, cx: &mut Context<Self>) {
         if !self.require_online_unlocked(
             "Unlock Cloak before linking a Regents Account.",
@@ -1886,45 +1881,29 @@ impl RegentsWorkbenchView {
         let op_gen = self.account_gen;
         self.account_busy = true;
         self.error_notice = None;
-        let abort_slot = self.account_abort.clone();
         let data_dir = self.service.data_dir();
-        let caps = self.service.platform_capabilities();
-        let device_label = format!("Cloak Desktop ({})", caps.os);
-        let platform = caps.os;
-        let cloak_version = env!("CARGO_PKG_VERSION").to_owned();
-        cx.notify();
-
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res: Result<PendingDeviceLink, String> = async {
-                let mgr = RegentsAccountManager::new(&data_dir, SecretStore::new(&data_dir))
-                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                mgr.start_device_link(
-                    SecurityProfile::PrivateCloud,
-                    &device_label,
-                    platform,
-                    &cloak_version,
-                )
-                .await
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))
-            }
-            .await;
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
+        let platform = self.service.platform_capabilities().os;
+        let device_label = format!("Cloak Desktop ({platform})");
+        self.spawn_request(
+            &self.account_abort,
+            async move {
+                account_manager(&data_dir)?
+                    .start_device_link(
+                        SecurityProfile::PrivateCloud,
+                        &device_label,
+                        platform,
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .await
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            },
+            move |this, res, cx| {
                 if this.account_gen != op_gen {
                     return;
                 }
                 this.account_abort.disarm();
                 this.account_busy = false;
-                if this.regents_via_tor || !this.is_companion_online_unlocked() {
+                if this.regents_via_tor || !this.is_online_unlocked() {
                     return cx.notify();
                 }
                 match res {
@@ -1953,9 +1932,16 @@ impl RegentsWorkbenchView {
                         this.fail(format!("Could not start Regents Account link: {err}"), cx);
                     }
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+    }
+
+    fn fail_device_link(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.pending_device_link = None;
+        self.pkce_qr_matrix = None;
+        self.account_state = PkceDeviceLinkState::Disconnected;
+        self.fail(msg, cx);
     }
 
     fn start_pkce_poll_loop(&mut self, op_gen: u64, cx: &mut Context<Self>) {
@@ -1970,20 +1956,14 @@ impl RegentsWorkbenchView {
         let bridge = self.service.runtime_bridge().clone();
         let abort_slot = self.account_abort.clone();
         self.account_poll_task = Some(cx.spawn(async move |weak, cx| {
-            let mgr_dir = data_dir.clone();
             let Ok(mgr_raw) = cx
                 .background_executor()
-                .spawn(
-                    async move { RegentsAccountManager::new(&mgr_dir, SecretStore::new(&mgr_dir)) },
-                )
+                .spawn(async move { account_manager(&data_dir) })
                 .await
             else {
                 let _ = weak.update(cx, |this, cx| {
                     if this.account_gen == op_gen {
-                        this.pending_device_link = None;
-                        this.pkce_qr_matrix = None;
-                        this.account_state = PkceDeviceLinkState::Disconnected;
-                        this.fail(
+                        this.fail_device_link(
                             "Could not initialize Regents Account client for polling.",
                             cx,
                         );
@@ -2000,15 +1980,15 @@ impl RegentsWorkbenchView {
                         if this.account_gen != op_gen
                             || !this.is_visible
                             || this.regents_via_tor
-                            || !this.is_companion_online_unlocked()
+                            || !this.is_online_unlocked()
                         {
                             return false;
                         }
                         if chrono::Utc::now().timestamp() >= pending.expires_at_unix {
-                            this.pending_device_link = None;
-                            this.pkce_qr_matrix = None;
-                            this.account_state = PkceDeviceLinkState::Disconnected;
-                            this.fail("PKCE device link expired — prepare a new link.", cx);
+                            this.fail_device_link(
+                                "PKCE device link expired — prepare a new link.",
+                                cx,
+                            );
                             return false;
                         }
                         cx.notify();
@@ -2018,32 +1998,26 @@ impl RegentsWorkbenchView {
                 if !keep {
                     break;
                 }
-                let (tx, rx) = smol::channel::bounded(1);
                 let mgr_req = Arc::clone(&mgr);
                 let pend = pending.clone();
                 let join = bridge.spawn(async move {
-                    let out: Result<(DeviceLinkPollStatus, Option<i64>), String> = match mgr_req
+                    let status = mgr_req
                         .poll_device_link(SecurityProfile::PrivateCloud, &pend)
                         .await
-                    {
-                        Ok(status) => {
-                            let exp = if matches!(status, DeviceLinkPollStatus::Approved { .. }) {
-                                mgr_req
-                                    .status(SecurityProfile::PrivateCloud)
-                                    .ok()
-                                    .and_then(|s| s.session_expires_at_unix)
-                            } else {
-                                None
-                            };
-                            Ok((status, exp))
-                        }
-                        Err(e) => Err(redact_diagnostic_text(&e.to_string())),
+                        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+                    let exp = if matches!(status, DeviceLinkPollStatus::Approved { .. }) {
+                        mgr_req
+                            .status(SecurityProfile::PrivateCloud)
+                            .ok()
+                            .and_then(|s| s.session_expires_at_unix)
+                    } else {
+                        None
                     };
-                    let _ = tx.send(out).await;
+                    Ok::<_, String>((status, exp))
                 });
                 let ah = join.abort_handle();
                 abort_slot.arm(move || ah.abort());
-                let Ok(res) = rx.recv().await else {
+                let Ok(res) = join.await else {
                     abort_slot.disarm();
                     break;
                 };
@@ -2052,7 +2026,7 @@ impl RegentsWorkbenchView {
                     .update(cx, |this, cx| {
                         if this.account_gen != op_gen
                             || this.regents_via_tor
-                            || !this.is_companion_online_unlocked()
+                            || !this.is_online_unlocked()
                         {
                             return true;
                         }
@@ -2081,20 +2055,20 @@ impl RegentsWorkbenchView {
                                 true
                             }
                             Ok((DeviceLinkPollStatus::Denied, _)) => {
-                                this.pending_device_link = None;
-                                this.pkce_qr_matrix = None;
-                                this.account_state = PkceDeviceLinkState::Disconnected;
-                                this.fail("Regents Account link request was denied.", cx);
+                                this.fail_device_link(
+                                    "Regents Account link request was denied.",
+                                    cx,
+                                );
                                 true
                             }
                             Ok((
                                 DeviceLinkPollStatus::Expired | DeviceLinkPollStatus::Consumed,
                                 _,
                             )) => {
-                                this.pending_device_link = None;
-                                this.pkce_qr_matrix = None;
-                                this.account_state = PkceDeviceLinkState::Disconnected;
-                                this.fail("Regents Account link expired or was already used.", cx);
+                                this.fail_device_link(
+                                    "Regents Account link expired or was already used.",
+                                    cx,
+                                );
                                 true
                             }
                             Err(err) => {
@@ -2108,10 +2082,7 @@ impl RegentsWorkbenchView {
                                     );
                                     false
                                 } else {
-                                    this.pending_device_link = None;
-                                    this.pkce_qr_matrix = None;
-                                    this.account_state = PkceDeviceLinkState::Disconnected;
-                                    this.fail(
+                                    this.fail_device_link(
                                         format!("Account poll stopped after 3 errors: {err}"),
                                         cx,
                                     );
@@ -2164,27 +2135,15 @@ impl RegentsWorkbenchView {
         } else {
             snap.security_profile
         };
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let out: Result<bool, String> = async {
-                let mgr = RegentsAccountManager::new(&data_dir, SecretStore::new(&data_dir))
-                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                mgr.disconnect(profile)
+        self.spawn_request(
+            &self.account_abort,
+            async move {
+                account_manager(&data_dir)?
+                    .disconnect(profile)
                     .await
                     .map_err(|e| redact_diagnostic_text(&e.to_string()))
-            }
-            .await;
-            let _ = tx.send(out).await;
-        });
-        let ah = join.abort_handle();
-        self.account_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
+            },
+            move |this, res, cx| {
                 if this.account_gen != op_gen {
                     return;
                 }
@@ -2208,9 +2167,9 @@ impl RegentsWorkbenchView {
                     }
                     Err(err) => this.fail(format!("Disconnect failed: {err}"), cx),
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn refresh_techtree_orders(&mut self, cx: &mut Context<Self>) {
@@ -2236,68 +2195,33 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
-        self.orders_abort.abort_now();
-        self.orders_gen = self.orders_gen.saturating_add(1);
-        let op_gen = self.orders_gen;
-        self.orders_busy = true;
         let data_dir = self.service.data_dir();
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let out: Result<Vec<TechtreeOrderItem>, String> = async {
-                let mgr = RegentsAccountManager::new(&data_dir, SecretStore::new(&data_dir))
-                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                let orders = mgr
+        self.spawn_order_request(
+            async move {
+                let orders = account_manager(&data_dir)?
                     .fetch_techtree_orders(SecurityProfile::PrivateCloud)
                     .await
                     .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                Ok(orders.into_iter().map(map_techtree_order).collect())
-            }
-            .await;
-            let _ = tx.send(out).await;
-        });
-        let ah = join.abort_handle();
-        self.orders_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.orders_gen != op_gen {
-                    return;
-                }
-                this.orders_abort.disarm();
-                this.orders_busy = false;
-                if this.regents_via_tor || !this.is_companion_online_unlocked() {
-                    return cx.notify();
-                }
-                match res {
-                    Ok(orders) => {
-                        let count = orders.len();
-                        this.techtree_orders = orders;
-                        this.orders_auto_synced = true;
-                        this.ok_note(
-                            format!(
-                                "Synced {} from Regents Techtree.",
-                                human_plural(count, "order", "orders")
-                            ),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        let lower = err.to_ascii_lowercase();
-                        if lower.contains("revoked") || lower.contains("expired") {
-                            this.account_state = PkceDeviceLinkState::Disconnected;
-                            this.techtree_orders.clear();
-                            this.orders_auto_synced = false;
-                        }
-                        this.fail(format!("Could not fetch Techtree orders: {err}"), cx);
-                    }
-                }
-            });
-        })
-        .detach();
+                Ok(orders
+                    .into_iter()
+                    .map(map_techtree_order)
+                    .collect::<Vec<_>>())
+            },
+            "Could not fetch Techtree orders",
+            |this, orders, cx| {
+                let count = orders.len();
+                this.techtree_orders = orders;
+                this.orders_auto_synced = true;
+                this.ok_note(
+                    format!(
+                        "Synced {} from Regents Techtree.",
+                        human_plural(count, "order", "orders")
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        );
     }
 
     pub(crate) fn toggle_aztec_qr(
@@ -2361,8 +2285,6 @@ impl RegentsWorkbenchView {
             return self.fail("Connect a Regents Account before downloading packages.", cx);
         }
         let oid = order.id.clone();
-        let expected_sha = order.package_sha256.clone();
-        let preferred_name = order.package_filename.clone();
         let data_dir = self.service.data_dir();
         let dest_dir = data_dir.join("techtree-downloads");
         if let Err(err) = reject_symlink_path(&dest_dir) {
@@ -2375,76 +2297,38 @@ impl RegentsWorkbenchView {
             );
         }
 
-        self.orders_abort.abort_now();
-        self.orders_gen = self.orders_gen.saturating_add(1);
-        let op_gen = self.orders_gen;
-        self.orders_busy = true;
-        let (tx, rx) = smol::channel::bounded(1);
-        let oid_req = oid.clone();
-        let join = self.service.runtime_bridge().spawn(async move {
-            let out = async {
-                let mgr = RegentsAccountManager::new(&data_dir, SecretStore::new(&data_dir))
-                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                mgr.download_techtree_order_package(
-                    SecurityProfile::PrivateCloud,
-                    &oid_req,
-                    expected_sha.as_deref(),
-                    preferred_name.as_deref(),
-                    &dest_dir,
-                )
-                .await
-                .map_err(|e| redact_diagnostic_text(&e.to_string()))
-            }
-            .await;
-            let _ = tx.send(out).await;
-        });
-        let ah = join.abort_handle();
-        self.orders_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.orders_gen != op_gen {
-                    return;
+        self.spawn_order_request(
+            async move {
+                account_manager(&data_dir)?
+                    .download_techtree_order_package(
+                        SecurityProfile::PrivateCloud,
+                        &order.id,
+                        order.package_sha256.as_deref(),
+                        order.package_filename.as_deref(),
+                        &dest_dir,
+                    )
+                    .await
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            },
+            "Techtree package download failed",
+            move |this, dl, cx| {
+                if let Some(item) = this.techtree_orders.iter_mut().find(|o| o.id == oid) {
+                    item.verified_saved_path = Some(dl.saved_path.clone());
+                    item.package_sha256 = Some(dl.sha256.clone());
                 }
-                this.orders_abort.disarm();
-                this.orders_busy = false;
-                if this.regents_via_tor || !this.is_companion_online_unlocked() {
-                    return cx.notify();
-                }
-                match res {
-                    Ok(dl) => {
-                        if let Some(item) = this.techtree_orders.iter_mut().find(|o| o.id == oid) {
-                            item.verified_saved_path = Some(dl.saved_path.clone());
-                            item.package_sha256 = Some(dl.sha256.clone());
-                        }
-                        this.ok_note(
-                            format!(
-                                "Downloaded & SHA-256 verified {} ({}, {}…) -> {}",
-                                dl.filename,
-                                human_plural(dl.size_bytes, "byte", "bytes"),
-                                &dl.sha256[..12.min(dl.sha256.len())],
-                                dl.saved_path
-                            ),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        let lower = err.to_ascii_lowercase();
-                        if lower.contains("revoked") || lower.contains("expired") {
-                            this.account_state = PkceDeviceLinkState::Disconnected;
-                            this.techtree_orders.clear();
-                            this.orders_auto_synced = false;
-                        }
-                        this.fail(format!("Techtree package download failed: {err}"), cx);
-                    }
-                }
-            });
-        })
-        .detach();
+                this.ok_note(
+                    format!(
+                        "Downloaded & SHA-256 verified {} ({}, {}…) -> {}",
+                        dl.filename,
+                        human_plural(dl.size_bytes, "byte", "bytes"),
+                        &dl.sha256[..12.min(dl.sha256.len())],
+                        dl.saved_path
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        );
     }
 
     pub(crate) fn create_local_siwa_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2465,69 +2349,11 @@ impl RegentsWorkbenchView {
         }
         Self::set_input(&self.siwa_name_input, String::new(), window, cx);
 
-        self.siwa_abort.abort_now();
-        self.siwa_gen = self.siwa_gen.saturating_add(1);
-        let op_gen = self.siwa_gen;
-        self.siwa_busy = true;
-        let data_dir = self.service.data_dir();
-        let name_for_note = clean.clone();
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = regents_work::agent(
-                SecurityProfile::LocalOnly,
-                true,
-                false,
-                None,
-                AgentRequest::Create { input: clean },
-                &data_dir,
-            )
-            .await;
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        self.siwa_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.siwa_gen != op_gen {
-                    return;
-                }
-                this.siwa_abort.disarm();
-                this.siwa_busy = false;
-                if this.session.read(cx).locked {
-                    return cx.notify();
-                }
-                match res {
-                    Ok(_) => {
-                        this.siwa_agents = load_readonly_siwa_agents(&this.service);
-                        this.selected_siwa_id = this
-                            .siwa_agents
-                            .iter()
-                            .rev()
-                            .find(|a| a.name == name_for_note)
-                            .or_else(|| this.siwa_agents.first())
-                            .map(|a| a.agent_id.clone());
-                        this.ok_note(
-                            format!(
-                                "Created & persisted local SIWA identity '{name_for_note}' in SecretStore."
-                            ),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        this.fail(
-                            format!("Could not create SIWA identity: {}", redact_diagnostic_text(&err)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+        self.run_siwa_request(
+            AgentRequest::Create { input: clean },
+            (SecurityProfile::LocalOnly, true, false),
+            cx,
+        );
     }
 
     pub(crate) fn pair_selected_siwa_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2554,80 +2380,7 @@ impl RegentsWorkbenchView {
             return self.fail("Enter a one-time pairing code from Regents Web.", cx);
         }
         Self::set_input(&self.siwa_code_input, String::new(), window, cx);
-        let Some(sel_id) = self.selected_siwa_id.clone() else {
-            return self.fail("Select a local SIWA identity first.", cx);
-        };
-        let Ok(agent_uuid) = uuid::Uuid::parse_str(&sel_id) else {
-            return self.fail(
-                "Selected SIWA identity is a preview item; create or select a persisted local identity.",
-                cx,
-            );
-        };
-        let data_dir = self.service.data_dir();
-        let via_tor = self.regents_via_tor;
-        let tor_proxy = discover_regents_tor_proxy(&data_dir, snap.tor_available);
-        if via_tor && tor_proxy.is_none() {
-            return self.fail(
-                "Regents Tor routing is enabled, but Tor is stopped; SIWA pairing blocked.",
-                cx,
-            );
-        }
-
-        self.siwa_abort.abort_now();
-        self.siwa_gen = self.siwa_gen.saturating_add(1);
-        let op_gen = self.siwa_gen;
-        self.siwa_busy = true;
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = regents_work::agent(
-                snap.security_profile,
-                snap.offline_session_enforced,
-                via_tor,
-                tor_proxy.as_deref(),
-                AgentRequest::Pair {
-                    input: agent_uuid,
-                    code,
-                },
-                &data_dir,
-            )
-            .await;
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        self.siwa_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.siwa_gen != op_gen {
-                    return;
-                }
-                this.siwa_abort.disarm();
-                this.siwa_busy = false;
-                if !this.is_companion_online_unlocked() {
-                    return cx.notify();
-                }
-                match res {
-                    Ok(_) => {
-                        this.siwa_agents = load_readonly_siwa_agents(&this.service);
-                        this.ok_note(
-                            "Paired SIWA identity with Regents via RFC 9421 signed handshake (one-time code cleared).",
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        this.fail(
-                            format!("SIWA pairing failed: {}", redact_diagnostic_text(&err)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+        self.run_selected_siwa(&snap, Some(code), cx);
     }
 
     pub(crate) fn check_selected_siwa_status(&mut self, cx: &mut Context<Self>) {
@@ -2641,90 +2394,148 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return;
         };
-        let Some(sel_id) = self.selected_siwa_id.clone() else {
-            return self.fail("Select a SIWA identity first.", cx);
+        self.run_selected_siwa(&snap, None, cx);
+    }
+
+    fn run_selected_siwa(
+        &mut self,
+        snap: &ServiceSnapshot,
+        code: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected_siwa_id.as_deref() else {
+            let msg = if code.is_some() {
+                "Select a local SIWA identity first."
+            } else {
+                "Select a SIWA identity first."
+            };
+            return self.fail(msg, cx);
         };
-        let Ok(agent_uuid) = uuid::Uuid::parse_str(&sel_id) else {
-            return self.fail(
-                "Selected SIWA identity is a preview item; select a persisted local identity.",
-                cx,
-            );
+        let Ok(input) = uuid::Uuid::parse_str(id) else {
+            let msg = if code.is_some() {
+                "Selected SIWA identity is a preview item; create or select a persisted local identity."
+            } else {
+                "Selected SIWA identity is a preview item; select a persisted local identity."
+            };
+            return self.fail(msg, cx);
         };
+        let request = match code {
+            Some(code) => AgentRequest::Pair { input, code },
+            None => AgentRequest::Status { input },
+        };
+        self.run_siwa_request(
+            request,
+            (
+                snap.security_profile,
+                snap.offline_session_enforced,
+                snap.tor_available,
+            ),
+            cx,
+        );
+    }
+
+    fn run_siwa_request(
+        &mut self,
+        request: AgentRequest,
+        (profile, offline, tor_available): (SecurityProfile, bool, bool),
+        cx: &mut Context<Self>,
+    ) {
         let data_dir = self.service.data_dir();
-        let via_tor = self.regents_via_tor;
-        let tor_proxy = discover_regents_tor_proxy(&data_dir, snap.tor_available);
+        let (created_name, failure) = match &request {
+            AgentRequest::Create { input } => {
+                (Some(input.clone()), "Could not create SIWA identity")
+            }
+            AgentRequest::Pair { .. } => (None, "SIWA pairing failed"),
+            AgentRequest::Status { .. } => (None, "SIWA status check failed"),
+        };
+        let local = matches!(request, AgentRequest::Create { .. });
+        let status = matches!(request, AgentRequest::Status { .. });
+        let via_tor = !local && self.regents_via_tor;
+        let tor_proxy = if local {
+            None
+        } else {
+            discover_regents_tor_proxy(&data_dir, tor_available)
+        };
         if via_tor && tor_proxy.is_none() {
+            let action = if status {
+                "status check"
+            } else {
+                "SIWA pairing"
+            };
             return self.fail(
-                "Regents Tor routing is enabled, but Tor is stopped; status check blocked.",
+                format!("Regents Tor routing is enabled, but Tor is stopped; {action} blocked."),
                 cx,
             );
         }
-
         self.siwa_abort.abort_now();
         self.siwa_gen = self.siwa_gen.saturating_add(1);
         let op_gen = self.siwa_gen;
         self.siwa_busy = true;
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = regents_work::agent(
-                snap.security_profile,
-                snap.offline_session_enforced,
-                via_tor,
-                tor_proxy.as_deref(),
-                AgentRequest::Status { input: agent_uuid },
-                &data_dir,
-            )
-            .await
-            .and_then(|reply| {
+        self.spawn_request(
+            &self.siwa_abort,
+            async move {
+                let reply = regents_work::agent(
+                    profile,
+                    offline,
+                    via_tor,
+                    tor_proxy.as_deref(),
+                    request,
+                    &data_dir,
+                )
+                .await?;
+                if !status {
+                    return Ok::<_, String>(None);
+                }
                 let val = serde_json::to_value(&reply).map_err(|e| e.to_string())?;
-                let kind = val
-                    .pointer("/items/0/kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Checked")
-                    .to_owned();
-                let title = val
-                    .pointer("/items/0/title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("SIWA identity")
-                    .to_owned();
-                Ok(format!(
+                let field = |key: &str| val.pointer(key).and_then(Value::as_str);
+                let kind = field("/items/0/kind").unwrap_or("Checked");
+                let title = field("/items/0/title").unwrap_or("SIWA identity");
+                Ok(Some(format!(
                     "{title}: {kind} (RFC 9421 verified against regents.sh)."
-                ))
-            });
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        self.siwa_abort.arm(move || ah.abort());
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
+                )))
+            },
+            move |this, res, cx| {
                 if this.siwa_gen != op_gen {
                     return;
                 }
                 this.siwa_abort.disarm();
                 this.siwa_busy = false;
-                if !this.is_companion_online_unlocked() {
+                let allowed = if local {
+                    !this.session.read(cx).locked
+                } else {
+                    this.is_online_unlocked()
+                };
+                if !allowed {
                     return cx.notify();
                 }
-                match res {
-                    Ok(msg) => {
-                        this.siwa_agents = load_readonly_siwa_agents(&this.service);
-                        this.ok_note(msg, cx);
-                    }
+                let status_note = match res {
+                    Ok(note) => note,
                     Err(err) => {
-                        this.fail(
-                            format!("SIWA status check failed: {}", redact_diagnostic_text(&err)),
-                            cx,
-                        );
+                        let detail = redact_diagnostic_text(&err);
+                        return this.fail(format!("{failure}: {detail}"), cx);
                     }
-                }
-            });
-        })
-        .detach();
+                };
+                this.siwa_agents = load_readonly_siwa_agents(&this.service);
+                let note = if let Some(name) = created_name {
+                    this.selected_siwa_id = this
+                        .siwa_agents
+                        .iter()
+                        .rev()
+                        .find(|a| a.name == name)
+                        .or_else(|| this.siwa_agents.first())
+                        .map(|a| a.agent_id.clone());
+                    format!("Created & persisted local SIWA identity '{name}' in SecretStore.")
+                } else if let Some(msg) = status_note {
+                    msg
+                } else {
+                    "Paired SIWA identity with Regents via RFC 9421 signed handshake \
+                     (one-time code cleared)."
+                        .into()
+                };
+                this.ok_note(note, cx);
+            },
+            cx,
+        );
     }
 
     pub(crate) fn aztec_companion_summary(&self, sess: &AppSession) -> AztecCompanionSummary {
