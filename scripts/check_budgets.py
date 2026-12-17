@@ -35,9 +35,12 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# 0.11.6 split budget during the GPUI Kit desktop rebuild:
-#   - MAX_LEGACY_PROD_LOC includes the approved Visa integration allowance for
-#     app/core/windows/wallet/guest/handoff/workers.
+# 0.11.6 Co-Chief-reviewed split budget during the GPUI Kit desktop rebuild:
+#   - MAX_LEGACY_PROD_LOC includes the combined 0.11.6 Visa + Taskmarket TAP
+#     allowance (+500 over 440_000 for Taskmarket TAP's +386 net diff atop Visa)
+#     across app/core/windows/wallet/guest/handoff/workers, avoiding artificial
+#     LOC compression. MAX_DESKTOP_PROD_LOC, MAX_PROD_LOC, MIN_TLA_MODELS, and
+#     MIN_TLA_CONFIGS remain unchanged.
 #   - MAX_DESKTOP_PROD_LOC provides a dedicated 65,000 LOC runway for `desktop/`
 #     and `desktop-gpui/` during the GPUI rebuild before legacy deletion ratchets
 #     total production LOC <= 200,000.
@@ -45,7 +48,7 @@ BASELINE_PROD_LOC = 324_016
 # Discipline remains strict: zero LOC gaming / line compression is enforced by
 # scripts/check_cloak_guards.py. Tests, formal specs, and Dev harnesses remain
 # uncapped; MIN_TLA_MODELS and MIN_TLA_CONFIGS remain strict.
-MAX_LEGACY_PROD_LOC = 440_000
+MAX_LEGACY_PROD_LOC = 440_500
 MAX_DESKTOP_PROD_LOC = 65_000
 MAX_PROD_LOC = 498_000
 
