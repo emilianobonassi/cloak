@@ -19,7 +19,7 @@ use cloak_agent_client::{
 use cloak_core::agent_home::{JobState, PolicySnapshot};
 use cloak_core::credentials::WalletSigningKey;
 use cloak_core::models::{CatalogModelSpec, scan_all_installed_models};
-use cloak_core::opengradient::{OpenGradientAuthKind, OpenGradientError};
+use cloak_core::opengradient::{OpenGradientAuthKind, OpenGradientChatResult};
 use cloak_core::orbio::oauth::OrbioOAuthManager;
 use cloak_core::orbio::service::OrbioService;
 use cloak_core::orbio::{
@@ -213,25 +213,17 @@ fn wire_model_id(route_id: &str, selected_model_id: Option<&str>, selected_model
     {
         return id.to_owned();
     }
-    if let Some(m) = route_by_id(route_id).models.iter().find(|m| {
+    let entry = route_by_id(route_id).models.iter().find(|m| {
         trimmed_id.is_some_and(|id| m.id == id) || m.display_name == trimmed || m.id == trimmed
-    }) {
-        let pfx = format!("{route_id}:");
-        let stripped =
-            m.id.strip_prefix(&pfx)
-                .or_else(|| {
-                    (route_id == "external_local")
-                        .then(|| m.id.strip_prefix("ollama:"))
-                        .flatten()
-                })
-                .unwrap_or(m.id);
-        return stripped.to_owned();
-    }
-    let source = trimmed_id.unwrap_or(trimmed);
-    let clean = source
-        .trim_end_matches("(Local import)")
-        .trim_end_matches("(Local)")
-        .trim();
+    });
+    let clean = match entry {
+        Some(model) => model.id,
+        None => trimmed_id
+            .unwrap_or(trimmed)
+            .trim_end_matches("(Local import)")
+            .trim_end_matches("(Local)")
+            .trim(),
+    };
     let pfx = format!("{route_id}:");
     clean
         .strip_prefix(&pfx)
@@ -497,36 +489,40 @@ pub(crate) fn collect_live_local_models(
     let mut entries: Vec<ResolvedLocalModel> = Vec::new();
     let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
 
-    for spec in curated_catalog() {
-        let runnable = spec_runnable_on_host(spec);
-        let engram = spec.requires_engram_ssd_streaming();
-        let running = running_matches_entry(
-            running_id,
-            running_name,
-            &spec.id,
-            &spec.manifest_name,
-            &spec.display_name,
-        );
+    let catalog_entry = |spec: &CatalogModelSpec| ResolvedLocalModel {
+        picker: LocalPickerModel {
+            model_id: spec.id.clone(),
+            manifest_name: spec.manifest_name.clone(),
+            display_name: spec.display_name.clone(),
+            engine: spec.engine.clone(),
+            total_bytes: spec.total_bytes,
+            context_tokens: spec.context_tokens,
+            installed: false,
+            runnable_on_host: spec_runnable_on_host(spec),
+            running: running_matches_entry(
+                running_id,
+                running_name,
+                &spec.id,
+                &spec.manifest_name,
+                &spec.display_name,
+            ),
+            imported: false,
+        },
+        weights_path: None,
+        mmproj_path: None,
+        engram_ssd_streaming: spec.requires_engram_ssd_streaming(),
+    };
+    let add_spec = |spec: &CatalogModelSpec,
+                    entries: &mut Vec<ResolvedLocalModel>,
+                    key_to_idx: &mut BTreeMap<String, usize>| {
         let idx = entries.len();
         key_to_idx.insert(spec.id.clone(), idx);
         key_to_idx.insert(spec.manifest_name.clone(), idx);
-        entries.push(ResolvedLocalModel {
-            picker: LocalPickerModel {
-                model_id: spec.id.clone(),
-                manifest_name: spec.manifest_name.clone(),
-                display_name: spec.display_name.clone(),
-                engine: spec.engine.clone(),
-                total_bytes: spec.total_bytes,
-                context_tokens: spec.context_tokens,
-                installed: false,
-                runnable_on_host: runnable,
-                running,
-                imported: false,
-            },
-            weights_path: None,
-            mmproj_path: None,
-            engram_ssd_streaming: engram,
-        });
+        entries.push(catalog_entry(spec));
+        idx
+    };
+    for spec in curated_catalog() {
+        add_spec(spec, &mut entries, &mut key_to_idx);
     }
 
     let ro_dedup = readonly_host_dir.filter(|ro| *ro != workspace_root);
@@ -538,46 +534,17 @@ pub(crate) fn collect_live_local_models(
         let Ok(scanned) = scan_all_installed_models(&mdir, None) else {
             continue;
         };
-        for item in scanned {
-            if let Some(&idx) = key_to_idx
+        for item in scanned.into_iter().filter(|item| item.installed) {
+            let idx = key_to_idx
                 .get(&item.spec.id)
                 .or_else(|| key_to_idx.get(&item.spec.manifest_name))
-            {
-                if !entries[idx].picker.installed && item.installed {
-                    entries[idx].picker.installed = true;
-                    entries[idx].weights_path = item.weights_path;
-                    entries[idx].mmproj_path = item.mmproj_path;
-                }
-            } else if item.installed {
-                let runnable = spec_runnable_on_host(&item.spec);
-                let engram = item.spec.requires_engram_ssd_streaming();
-                let running = running_matches_entry(
-                    running_id,
-                    running_name,
-                    &item.spec.id,
-                    &item.spec.manifest_name,
-                    &item.spec.display_name,
-                );
-                let idx = entries.len();
-                key_to_idx.insert(item.spec.id.clone(), idx);
-                key_to_idx.insert(item.spec.manifest_name.clone(), idx);
-                entries.push(ResolvedLocalModel {
-                    picker: LocalPickerModel {
-                        model_id: item.spec.id,
-                        manifest_name: item.spec.manifest_name,
-                        display_name: item.spec.display_name,
-                        engine: item.spec.engine,
-                        total_bytes: item.spec.total_bytes,
-                        context_tokens: item.spec.context_tokens,
-                        installed: true,
-                        runnable_on_host: runnable,
-                        running,
-                        imported: false,
-                    },
-                    weights_path: item.weights_path,
-                    mmproj_path: item.mmproj_path,
-                    engram_ssd_streaming: engram,
-                });
+                .copied()
+                .unwrap_or_else(|| add_spec(&item.spec, &mut entries, &mut key_to_idx));
+            let entry = &mut entries[idx];
+            if !entry.picker.installed {
+                entry.picker.installed = true;
+                entry.weights_path = item.weights_path;
+                entry.mmproj_path = item.mmproj_path;
             }
         }
     }
@@ -666,37 +633,22 @@ pub(crate) fn collect_live_local_models(
 ///    then any other host-runnable installed model).
 /// 3. Honest unselected state (`None` / `""`) when zero runnable local models are installed.
 pub(crate) fn resolve_default_local_model_choice(models: &[LocalPickerModel]) -> LocalModelChoice {
-    if let Some(m) = models.iter().find(|m| m.running) {
-        return LocalModelChoice {
-            model_id: Some(m.model_id.clone()),
-            display_name: m.display_name.clone(),
-        };
-    }
-    if let Some(m) = models
+    models
         .iter()
-        .find(|m| m.installed && m.runnable_on_host && !m.imported && is_gguf_engine(&m.engine))
-    {
-        return LocalModelChoice {
+        .filter(|m| m.running || (m.installed && m.runnable_on_host))
+        .min_by_key(|m| {
+            if m.running {
+                0
+            } else if is_gguf_engine(&m.engine) {
+                if m.imported { 2 } else { 1 }
+            } else {
+                3
+            }
+        })
+        .map_or_else(LocalModelChoice::unselected, |m| LocalModelChoice {
             model_id: Some(m.model_id.clone()),
             display_name: m.display_name.clone(),
-        };
-    }
-    if let Some(m) = models
-        .iter()
-        .find(|m| m.installed && m.runnable_on_host && m.imported && is_gguf_engine(&m.engine))
-    {
-        return LocalModelChoice {
-            model_id: Some(m.model_id.clone()),
-            display_name: m.display_name.clone(),
-        };
-    }
-    if let Some(m) = models.iter().find(|m| m.installed && m.runnable_on_host) {
-        return LocalModelChoice {
-            model_id: Some(m.model_id.clone()),
-            display_name: m.display_name.clone(),
-        };
-    }
-    LocalModelChoice::unselected()
+        })
 }
 
 /// Exact-first model matcher preferring stable `model_id` and `manifest_name` aliases before
@@ -742,6 +694,14 @@ pub(crate) fn local_model_matches(
             && models_match(requested_display, requested_wire, candidate_manifest))
         || (!candidate_display.is_empty()
             && models_match(requested_display, requested_wire, candidate_display))
+}
+
+fn external_loopback_url(workspace_root: &Path, cfg: CloakConfig) -> Option<String> {
+    load_approved_local_engine_url(workspace_root).or_else(|| {
+        cfg.local_server_url
+            .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
+            .and_then(|url| normalize_strict_loopback_origin(&url))
+    })
 }
 
 fn load_readonly_config(workspace_root: &Path, readonly_host_dir: Option<&Path>) -> CloakConfig {
@@ -1511,40 +1471,48 @@ pub(crate) fn prepare_ask_dispatch(
     let cfg = load_readonly_config(input.workspace_root, input.readonly_host_dir);
     let raw_route = input.route_id.trim();
 
-    if raw_route.eq_ignore_ascii_case("external_local") {
-        let def = route_by_id("external_local");
-        if !def.is_allowed(input.profile, input.offline) {
-            return Err(format!(
+    let local_dispatch =
+        |base_url: Option<String>, auto_start_model, model_id, is_external: bool| {
+            PreparedAskDispatch::LocalLoopback {
+                external_discover: is_external && base_url.is_none(),
+                base_url,
+                auto_start_model,
+                model_id,
+                requested_display: input.selected_model.to_owned(),
+                messages: build_openai_messages(
+                    input.included_prefs,
+                    input.compacted_summary,
+                    input.history,
+                    input.prompt,
+                    input.attachments,
+                ),
+                is_external,
+            }
+        };
+    let check_local = |id: &str| {
+        let def = route_by_id(id);
+        if def.is_allowed(input.profile, input.offline) {
+            Ok(())
+        } else {
+            Err(format!(
                 "{} is blocked under the current privacy posture. Your draft was preserved.",
                 def.display_name
-            ));
+            ))
         }
+    };
+    if raw_route.eq_ignore_ascii_case("external_local") {
+        check_local("external_local")?;
         let model_id = wire_model_id(
             "external_local",
             input.selected_model_id,
             input.selected_model,
         );
-        let configured = load_approved_local_engine_url(input.workspace_root).or_else(|| {
-            cfg.local_server_url
-                .clone()
-                .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-                .and_then(|u| normalize_strict_loopback_origin(&u))
-        });
-        return Ok(PreparedAskDispatch::LocalLoopback {
-            base_url: configured.clone(),
-            auto_start_model: None,
-            external_discover: configured.is_none(),
+        return Ok(local_dispatch(
+            external_loopback_url(input.workspace_root, cfg),
+            None,
             model_id,
-            requested_display: input.selected_model.to_owned(),
-            messages: build_openai_messages(
-                input.included_prefs,
-                input.compacted_summary,
-                input.history,
-                input.prompt,
-                input.attachments,
-            ),
-            is_external: true,
-        });
+            true,
+        ));
     }
 
     let Some(provider_def) = ProviderRegistry::bundled().get(raw_route) else {
@@ -1560,13 +1528,7 @@ pub(crate) fn prepare_ask_dispatch(
     let mut model_id = wire_model_id(canonical_id, input.selected_model_id, input.selected_model);
 
     if canonical_id == "local" {
-        let def = route_by_id("local");
-        if !def.is_allowed(input.profile, input.offline) {
-            return Err(format!(
-                "{} is blocked under the current privacy posture. Your draft was preserved.",
-                def.display_name
-            ));
-        }
+        check_local("local")?;
         let allow_external = route_by_id("external_local").is_allowed(input.profile, input.offline);
         let plan = resolve_builtin_local_endpoint(
             input.selected_model_id,
@@ -1586,21 +1548,12 @@ pub(crate) fn prepare_ask_dispatch(
             LocalEndpointPlan::ApprovedExternal { url, model_id: m } => (Some(url), None, m, true),
             LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id, false),
         };
-        return Ok(PreparedAskDispatch::LocalLoopback {
+        return Ok(local_dispatch(
             base_url,
             auto_start_model,
-            external_discover: false,
-            model_id: resolved_model,
-            requested_display: input.selected_model.to_owned(),
-            messages: build_openai_messages(
-                input.included_prefs,
-                input.compacted_summary,
-                input.history,
-                input.prompt,
-                input.attachments,
-            ),
+            resolved_model,
             is_external,
-        });
+        ));
     }
 
     let Some(door_route) = provider_def
@@ -1718,9 +1671,14 @@ pub(crate) fn prepare_ask_dispatch(
         model_id,
         settings,
     });
+    let lookup_key = |id: &str| {
+        load_provider_api_key_readonly(id, input.workspace_root, input.readonly_host_dir)
+    };
+    let api_key = |id: &str| lookup_key(id).map(|key| key.map(|(value, _)| value));
+    let lookup_wallet =
+        |kind| load_provider_wallet_readonly(kind, input.workspace_root, input.readonly_host_dir);
     let require_key = |id: &str, name: &str| -> Result<String, String> {
-        load_provider_api_key_readonly(id, input.workspace_root, input.readonly_host_dir)?
-            .map(|(k, _)| k)
+        api_key(id)?
             .ok_or_else(|| {
                 format!(
                     "Add your {name} API key in Cloud & Credits before sending. Your draft was preserved."
@@ -1752,21 +1710,9 @@ pub(crate) fn prepare_ask_dispatch(
         } else if door_route == DoorRoute::Blackthorn {
             cloak_core::validate_blackthorn_port(cloud.settings.blackthorn_port)
                 .map_err(|e| format!("{e} Your draft was preserved."))?;
-            load_provider_api_key_readonly(
-                canonical_id,
-                input.workspace_root,
-                input.readonly_host_dir,
-            )?
-            .map_or(CloudCompatAuth::None, |(key, _)| {
-                CloudCompatAuth::ApiKey(key)
-            })
+            api_key(canonical_id)?.map_or(CloudCompatAuth::None, CloudCompatAuth::ApiKey)
         } else if door_route == DoorRoute::OrbioGateway {
-            let fallback_api_key = load_provider_api_key_readonly(
-                "orbio_gateway",
-                input.workspace_root,
-                input.readonly_host_dir,
-            )?
-            .map(|(k, _)| k);
+            let fallback_api_key = api_key("orbio_gateway")?;
             let oauth_path = input.workspace_root.join("orbio-oauth.sealed");
             if oauth_path.is_file() {
                 let status = OrbioOAuthManager::new(input.workspace_root.to_path_buf())
@@ -1874,38 +1820,36 @@ pub(crate) fn prepare_ask_dispatch(
         });
     }
     if door_route == DoorRoute::OpenGradientPrivate {
-        let fallback_api_key = load_provider_api_key_readonly(
-            "opengradient_private",
-            input.workspace_root,
-            input.readonly_host_dir,
-        )?;
-        let auth_path = input.workspace_root.join("opengradient-auth.sealed");
-        if auth_path.is_file() {
-            let svc = shared_opengradient_service(input.workspace_root.to_path_buf(), None);
-            let suite = svc.suite_status(input.profile, None);
-            match suite.auth_kind {
-                OpenGradientAuthKind::DeveloperApiKey | OpenGradientAuthKind::ChatSession => {}
-                OpenGradientAuthKind::RefreshUncertain => {
-                    return Err(concat!(
-                        "OpenGradient Private session refresh was interrupted. ",
-                        "Reconnect OpenGradient in Cloud & Credits — your draft was preserved."
-                    )
-                    .into());
-                }
-                OpenGradientAuthKind::None if fallback_api_key.is_none() => {
-                    return Err(concat!(
-                        "Configure an OpenGradient Private API key or CLI-auth session ",
-                        "in Cloud & Credits before sending. Your draft was preserved."
-                    )
-                    .into());
-                }
-                OpenGradientAuthKind::None => {}
+        let fallback_api_key = lookup_key("opengradient_private")?;
+        let auth_kind = if input
+            .workspace_root
+            .join("opengradient-auth.sealed")
+            .is_file()
+        {
+            shared_opengradient_service(input.workspace_root.to_path_buf(), None)
+                .suite_status(input.profile, None)
+                .auth_kind
+        } else {
+            OpenGradientAuthKind::None
+        };
+        match auth_kind {
+            OpenGradientAuthKind::RefreshUncertain => {
+                return Err(concat!(
+                    "OpenGradient Private session refresh was interrupted. ",
+                    "Reconnect OpenGradient in Cloud & Credits — your draft was preserved."
+                )
+                .into());
             }
-        } else if fallback_api_key.is_none() {
-            return Err(
-                "Configure an OpenGradient Private API key or CLI-auth session in Cloud & Credits before sending. Your draft was preserved."
-                    .into(),
-            );
+            OpenGradientAuthKind::None if fallback_api_key.is_none() => {
+                return Err(concat!(
+                    "Configure an OpenGradient Private API key or CLI-auth session ",
+                    "in Cloud & Credits before sending. Your draft was preserved."
+                )
+                .into());
+            }
+            OpenGradientAuthKind::DeveloperApiKey
+            | OpenGradientAuthKind::ChatSession
+            | OpenGradientAuthKind::None => {}
         }
         return Ok(PreparedAskDispatch::CloudOpenGradientPrivate {
             profile: input.profile,
@@ -1915,12 +1859,7 @@ pub(crate) fn prepare_ask_dispatch(
         });
     }
     if door_route == DoorRoute::OpenGradientVerified {
-        let Some((wallet_address, wallet_key)) = load_provider_wallet_readonly(
-            WalletKind::OpenGradient,
-            input.workspace_root,
-            input.readonly_host_dir,
-        )?
-        else {
+        let Some((wallet_address, wallet_key)) = lookup_wallet(WalletKind::OpenGradient)? else {
             return Err(
                 "Create or fund an OpenGradient ($OPG) Base wallet in Cloud & Credits before sending. Your draft was preserved."
                     .into(),
@@ -1958,25 +1897,32 @@ pub(crate) fn prepare_ask_dispatch(
             }
         });
     }
-    if door_route == DoorRoute::Venice {
-        // Host-spawned `cloak-sender` uses direct clearnet; never silently downgrade Tor-required Venice!
-        if wants_tor {
-            return Err(concat!(
-                "Venice requires Tor routing under your current privacy settings, which needs ",
-                "the Sealed VM sender transport. Start the Sealed VM or turn off Tor for cloud ",
-                "providers in Settings — nothing was sent and your draft was preserved."
+    // The host sender uses clearnet. Never downgrade a Tor-required request.
+    if wants_tor && matches!(door_route, DoorRoute::Venice | DoorRoute::Surplus) {
+        let name = if door_route == DoorRoute::Venice {
+            "Venice"
+        } else {
+            "Surplus"
+        };
+        return Err(format!(
+            "{name} requires Tor routing under your current privacy settings, which needs \
+             the Sealed VM sender transport. Start the Sealed VM or turn off Tor for cloud \
+             providers in Settings — nothing was sent and your draft was preserved."
+        ));
+    }
+    let sender_bin = |name: &str| {
+        locate_sender_sidecar().ok_or_else(|| {
+            format!(
+                "{name} requires the `cloak-sender` helper, which is not installed here. \
+                 Your draft was preserved."
             )
-            .into());
-        }
+        })
+    };
+    if door_route == DoorRoute::Venice {
         let auth = match cloud.settings.venice_pays {
             VenicePays::Key => VeniceAskAuth::Key(require_key("venice", "Venice")?),
             VenicePays::Wallet => {
-                let (address, key) = load_provider_wallet_readonly(
-                    WalletKind::Venice,
-                    input.workspace_root,
-                    input.readonly_host_dir,
-                )?
-                .ok_or_else(|| {
+                let (address, key) = lookup_wallet(WalletKind::Venice)?.ok_or_else(|| {
                     concat!(
                         "Create or fund a Venice wallet in Cloud & Credits ",
                         "(or switch Venice billing to API key) before sending. ",
@@ -1987,26 +1933,13 @@ pub(crate) fn prepare_ask_dispatch(
                 VeniceAskAuth::Wallet { address, key }
             }
         };
-        let bin = locate_sender_sidecar().ok_or_else(|| {
-            "Venice requires the `cloak-sender` helper, which is not installed here. Your draft was preserved."
-                .to_owned()
-        })?;
         return Ok(PreparedAskDispatch::CloudVenice {
             auth,
-            sender_bin: bin,
+            sender_bin: sender_bin("Venice")?,
             cloud,
         });
     }
     if door_route == DoorRoute::Surplus {
-        // Host-spawned `cloak-sender` uses direct clearnet; never silently downgrade Tor-required Surplus!
-        if wants_tor {
-            return Err(concat!(
-                "Surplus requires Tor routing under your current privacy settings, which needs ",
-                "the Sealed VM sender transport. Start the Sealed VM or turn off Tor for cloud ",
-                "providers in Settings — nothing was sent and your draft was preserved."
-            )
-            .into());
-        }
         if cfg.surplus_uncertain_payment.is_some()
             || read_surplus_payment_guard(input.workspace_root).is_some()
         {
@@ -2017,41 +1950,23 @@ pub(crate) fn prepare_ask_dispatch(
             )
             .into());
         }
-        let api_key = load_provider_api_key_readonly(
-            "surplus",
-            input.workspace_root,
-            input.readonly_host_dir,
-        )?
-        .map(|(k, _)| k);
-        let wallet = load_provider_wallet_readonly(
-            WalletKind::Surplus,
-            input.workspace_root,
-            input.readonly_host_dir,
-        )?;
+        let api_key = api_key("surplus")?;
+        let wallet = lookup_wallet(WalletKind::Surplus)?;
         if api_key.is_none() && wallet.is_none() {
             return Err(
                 "Add a Surplus API key or create/fund a Surplus Base wallet in Cloud & Credits before sending. Your draft was preserved."
                     .into(),
             );
         }
-        let bin = locate_sender_sidecar().ok_or_else(|| {
-            "Surplus requires the `cloak-sender` helper, which is not installed here. Your draft was preserved."
-                .to_owned()
-        })?;
         return Ok(PreparedAskDispatch::CloudSurplus {
             api_key,
             wallet,
-            sender_bin: bin,
+            sender_bin: sender_bin("Surplus")?,
             cloud,
         });
     }
     if door_route == DoorRoute::Tempo {
-        let has_wallet = load_provider_wallet_readonly(
-            WalletKind::Tempo,
-            input.workspace_root,
-            input.readonly_host_dir,
-        )?
-        .is_some();
+        let has_wallet = lookup_wallet(WalletKind::Tempo)?.is_some();
         if !has_wallet {
             return Err(concat!(
                 "Boundless (Tempo) requires a Tempo wallet with USDC.e. ",
@@ -2175,6 +2090,30 @@ struct AskCompletion {
 enum AskFailure {
     NotSent(String),
     MidStream { partial: String, reason: String },
+}
+
+impl AskFailure {
+    fn preserved(reason: impl std::fmt::Display) -> Self {
+        Self::NotSent(format!("{reason} Your draft was preserved."))
+    }
+
+    fn stream(partial: String, reason: String) -> Self {
+        if partial.is_empty() {
+            Self::preserved(reason)
+        } else {
+            Self::MidStream { partial, reason }
+        }
+    }
+}
+
+impl ActiveRunCancel {
+    async fn until_stopped<T>(&self, request: impl Future<Output = T>) -> Result<T, AskFailure> {
+        tokio::select! {
+            biased;
+            () = self.wait_cancelled() => Err(AskFailure::NotSent("Stopped.".into())),
+            result = request => Ok(result),
+        }
+    }
 }
 
 fn remove_cancel_if_matching(ws: &mut WorkspaceAgentState, thread_id: &str, run_gen: u64) {
@@ -2311,10 +2250,32 @@ async fn spawn_sender_cancellable(
         }
         res = &mut handle => match res {
             Ok(Ok(client)) => Ok(Arc::new(client)),
-            Ok(Err(e)) => Err(AskFailure::NotSent(format!("{} Your draft was preserved.", e.message))),
+            Ok(Err(e)) => Err(AskFailure::preserved(e.message)),
             Err(e) => Err(AskFailure::NotSent(format!("Sender helper startup failed ({e}). Your draft was preserved."))),
         }
     }
+}
+
+async fn start_local_model(
+    target: &StreamTarget,
+    runtime: &ManagedLlamaRuntime,
+    auto: AutoStartGguf,
+) -> Result<(String, String), String> {
+    let mut cfg = ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
+    cfg.mmproj_path = auto.mmproj_path;
+    if auto.context_tokens > 0 {
+        cfg.ctx_size = auto.context_tokens;
+    }
+    cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
+    let st = runtime
+        .start(cfg)
+        .await
+        .map_err(|e| format!("{e} Your draft was preserved."))?;
+    refresh_local_models_from_weak(&target.inner);
+    let url = st
+        .base_url
+        .ok_or("Local engine started without a loopback URL. Your draft was preserved.")?;
+    Ok((url, st.model_name.unwrap_or(auto.display_name)))
 }
 
 async fn discover_matching_external_loopback(
@@ -2360,7 +2321,7 @@ async fn drain_stream_events(
     target: &StreamTarget,
     mut rx: mpsc::Receiver<StreamEvent>,
     cancel: &ActiveRunCancel,
-    empty_msg: &str,
+    provider: &str,
     is_local: bool,
 ) -> Result<AskCompletion, AskFailure> {
     let (mut full, mut usage, mut cost, mut host, mut obs_model) =
@@ -2410,23 +2371,14 @@ async fn drain_stream_events(
                 }
             }
             StreamEvent::Failed { message, .. } => {
-                return if full.is_empty() {
-                    Err(AskFailure::NotSent(format!(
-                        "{message} Your draft was preserved."
-                    )))
-                } else {
-                    Err(AskFailure::MidStream {
-                        partial: full,
-                        reason: message,
-                    })
-                };
+                return Err(AskFailure::stream(full, message));
             }
             _ => {}
         }
     }
     if full.trim().is_empty() {
-        return Err(AskFailure::NotSent(format!(
-            "{empty_msg} Your draft was preserved."
+        return Err(AskFailure::preserved(format!(
+            "{provider} returned an empty reply."
         )));
     }
     Ok(AskCompletion {
@@ -2440,6 +2392,101 @@ async fn drain_stream_events(
     })
 }
 
+fn attestation_route(
+    proxy: Option<String>,
+) -> Result<(Option<TorSocksResolver>, NearRoute, &'static str), AskFailure> {
+    let Some(proxy) = proxy else {
+        return Ok((None, NearRoute::Direct, ""));
+    };
+    let (resolver, addr) = resolve_tor_socket_addr(&proxy).map_err(AskFailure::preserved)?;
+    Ok((Some(resolver), NearRoute::Tor(addr), " via Tor"))
+}
+
+fn reply_usage(usage: &Value) -> NormalizedTokenUsage {
+    NormalizedTokenUsage {
+        prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64),
+        completion_tokens: usage.get("completion_tokens").and_then(Value::as_u64),
+        total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
+        ..Default::default()
+    }
+}
+
+impl ProtectedCloudPayload {
+    fn restored_text(self, provider: &str, raw: &str) -> Result<String, AskFailure> {
+        let mut unscrubber = StreamingUnscrubber::new(self.redaction_map);
+        let mut text = unscrubber.push(raw);
+        text.push_str(&unscrubber.finish());
+        if text.trim().is_empty() {
+            return Err(AskFailure::preserved(format!(
+                "{provider} returned an empty reply."
+            )));
+        }
+        Ok(text)
+    }
+
+    fn attested_reply(
+        self,
+        provider: &str,
+        host: &str,
+        bytes: &[u8],
+        summary: String,
+    ) -> Result<AskCompletion, AskFailure> {
+        let parsed: Value = serde_json::from_slice(bytes)
+            .map_err(|_| AskFailure::preserved(format!("{provider} returned unreadable JSON.")))?;
+        let raw = parsed
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(AskCompletion {
+            text: self.restored_text(provider, raw)?,
+            observed_model: parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
+            observed_usage: parsed.get("usage").map(reply_usage),
+            observed_cost_micros: None,
+            served_host: Some(host.into()),
+            verification_override: Some(summary),
+            is_local: false,
+        })
+    }
+
+    fn opengradient_reply(
+        self,
+        res: OpenGradientChatResult,
+        via_tor: bool,
+        private: bool,
+    ) -> Result<AskCompletion, AskFailure> {
+        let (provider, protocol, host) = if private {
+            (
+                "OpenGradient Private",
+                "OHTTP",
+                "chat-api.opengradient.ai".into(),
+            )
+        } else {
+            ("OpenGradient Verified", "x402", res.receipt.tee_endpoint)
+        };
+        let tor_note = if via_tor { " · Tor" } else { "" };
+        Ok(AskCompletion {
+            text: self.restored_text(provider, &res.text)?,
+            observed_model: Some(res.receipt.model),
+            observed_usage: res
+                .body
+                .get("usage")
+                .filter(|u| u.is_object())
+                .map(reply_usage),
+            observed_cost_micros: None,
+            served_host: Some(host),
+            verification_override: Some(format!(
+                "OpenGradient {protocol} TEE verified ({}){tor_note}",
+                res.receipt.tee_id
+            )),
+            is_local: false,
+        })
+    }
+}
+
 async fn execute_ask_async(
     service: &DesktopService,
     target: &StreamTarget,
@@ -2448,6 +2495,25 @@ async fn execute_ask_async(
     cancel: &ActiveRunCancel,
     managed_llama: &Arc<ManagedLlamaRuntime>,
 ) -> Result<AskCompletion, AskFailure> {
+    let activity = |message: String| set_thread_activity(target, message, 2);
+    let spend_sink = || {
+        service.door_spend_sink().ok_or_else(|| {
+            AskFailure::preserved(
+                "Spend ledger is unavailable; retry once Cloak finishes initializing.",
+            )
+        })
+    };
+    let opengradient_request = |tor_proxy: Option<String>, body: &[u8]| {
+        let via_tor = tor_proxy.is_some();
+        let svc = match tor_proxy {
+            Some(proxy) => shared_opengradient_service(data_dir.to_path_buf(), Some(proxy)),
+            None => shared_opengradient_service_existing_tor(data_dir.to_path_buf()),
+        };
+        let sink = spend_sink()?;
+        let body: Value = serde_json::from_slice(body)
+            .map_err(|e| AskFailure::NotSent(format!("Invalid request JSON: {e}")))?;
+        Ok::<_, AskFailure>((svc, via_tor, sink, body))
+    };
     match prepared {
         PreparedAskDispatch::LocalLoopback {
             base_url,
@@ -2462,27 +2528,12 @@ async fn execute_ask_async(
                 url
             } else if let Some(auto) = auto_start_model {
                 set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
-                let mut cfg =
-                    ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
-                cfg.mmproj_path = auto.mmproj_path;
-                if auto.context_tokens > 0 {
-                    cfg.ctx_size = auto.context_tokens;
-                }
-                cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
-                let st = tokio::select! {
-                    biased;
-                    () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                    r = managed_llama.start(cfg) => r,
-                }
-                .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
-                refresh_local_models_from_weak(&target.inner);
-                model_id = st.model_name.unwrap_or(auto.display_name);
-                st.base_url.ok_or_else(|| {
-                    AskFailure::NotSent(
-                        "Local engine started without a loopback URL. Your draft was preserved."
-                            .into(),
-                    )
-                })?
+                let (url, exact_model) = cancel
+                    .until_stopped(start_local_model(target, managed_llama, auto))
+                    .await?
+                    .map_err(AskFailure::NotSent)?;
+                model_id = exact_model;
+                url
             } else if external_discover {
                 set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
                 let (url, exact_model) =
@@ -2498,7 +2549,7 @@ async fn execute_ask_async(
             };
 
             let upstream = LoopbackUpstreamAdapter::new(Some(resolved_url.clone()))
-                .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
+                .map_err(AskFailure::preserved)?;
             let raw_body = serde_json::to_vec(&json!({
                 "model": model_id,
                 "messages": messages,
@@ -2509,25 +2560,14 @@ async fn execute_ask_async(
             let (body, _) = service.apply_local_inference_request_policy(&raw_body);
 
             set_thread_activity(target, format!("Streaming from {model_id}..."), 2);
-            let rx = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = upstream.complete_stream(DoorRoute::Local, body, "", None) => r,
-            }
-            .map_err(|e| {
-                AskFailure::NotSent(format!(
-                    "Local server at {resolved_url} could not answer ({}). Your draft was preserved.",
+            let request = upstream.complete_stream(DoorRoute::Local, body, "", None);
+            let rx = cancel.until_stopped(request).await?.map_err(|e| {
+                AskFailure::preserved(format!(
+                    "Local server at {resolved_url} could not answer ({}).",
                     e.message
                 ))
             })?;
-            let mut done = drain_stream_events(
-                target,
-                rx,
-                cancel,
-                "The local model returned an empty reply.",
-                true,
-            )
-            .await?;
+            let mut done = drain_stream_events(target, rx, cancel, "The local model", true).await?;
             let guarded = service.guard_local_completion_text(&done.text);
             if guarded.loop_detected {
                 if !guarded.cleaned_text.trim().is_empty() {
@@ -2560,27 +2600,21 @@ async fn execute_ask_async(
                 } => {
                     let orbio = OrbioService::shared(data_dir.to_path_buf());
                     orbio.set_tor_socks_proxy(tor_proxy.clone());
-                    let tok_res = tokio::select! {
-                        biased;
-                        () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                        r = orbio.oauth().access_token(profile, via_tor, chrono::Utc::now()) => r,
-                    };
+                    let tok_res = cancel
+                        .until_stopped(orbio.oauth().access_token(
+                            profile,
+                            via_tor,
+                            chrono::Utc::now(),
+                        ))
+                        .await?;
                     match tok_res {
                         Ok(tok) => tok.to_string(),
-                        Err(e @ OrbioError::TorNotQualified(_))
-                        | Err(e @ OrbioError::ProfileBlocked(_)) => {
-                            return Err(AskFailure::NotSent(format!(
-                                "{e} Your draft was preserved."
-                            )));
+                        Err(
+                            e @ (OrbioError::TorNotQualified(_) | OrbioError::ProfileBlocked(_)),
+                        ) => {
+                            return Err(AskFailure::preserved(e));
                         }
-                        Err(e) => match fallback_api_key {
-                            Some(k) => k,
-                            None => {
-                                return Err(AskFailure::NotSent(format!(
-                                    "{e} Your draft was preserved."
-                                )));
-                            }
-                        },
+                        Err(e) => fallback_api_key.ok_or_else(|| AskFailure::preserved(e))?,
                     }
                 }
             };
@@ -2613,32 +2647,19 @@ async fn execute_ask_async(
                 )
             };
             let route_note = if via_tor { " via Tor" } else { "" };
-            set_thread_activity(
-                target,
-                format!("Streaming from {}{route_note}...", cloud.model_id),
-                2,
-            );
-            let rx = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = compat_stream(
+            activity(format!("Streaming from {}{route_note}...", cloud.model_id));
+            let rx = cancel
+                .until_stopped(compat_stream(
                     door_route,
                     &cloud.settings,
                     &api_key,
                     cloud.masked_body,
                     Some(cloud.redaction_map),
                     transport,
-                ) => r,
-            }
-            .map_err(|e| AskFailure::NotSent(format!("{} Your draft was preserved.", e.message)))?;
-            let mut done = drain_stream_events(
-                target,
-                rx,
-                cancel,
-                "Cloud provider returned an empty reply.",
-                false,
-            )
-            .await?;
+                ))
+                .await?
+                .map_err(|e| AskFailure::preserved(e.message))?;
+            let mut done = drain_stream_events(target, rx, cancel, "Cloud provider", false).await?;
             if via_tor {
                 let host = done
                     .served_host
@@ -2666,11 +2687,7 @@ async fn execute_ask_async(
                 target.clone(),
                 Arc::clone(&cancel.cancelled),
             );
-            set_thread_activity(
-                target,
-                format!("Streaming from Venice ({})...", cloud.model_id),
-                2,
-            );
+            activity(format!("Streaming from Venice ({})...", cloud.model_id));
             let on_chunk = move |d: &str| {
                 if c_cb.load(Ordering::Acquire) {
                     return;
@@ -2686,6 +2703,10 @@ async fn execute_ask_async(
                     append_stream_delta(&t_cb, &clean);
                 }
             };
+            let stream_error = |message| {
+                let partial = streamed.lock().map(|s| s.clone()).unwrap_or_default();
+                AskFailure::stream(partial, message)
+            };
             let reply = match auth {
                 VeniceAskAuth::Key(api_key) => {
                     let fut = client.stream_chat_completions(
@@ -2694,59 +2715,27 @@ async fn execute_ask_async(
                         &cloud.masked_body,
                         on_chunk,
                     );
-                    tokio::select! {
-                        biased;
-                        () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                        r = fut => r,
-                    }
-                    .map_err(|e| {
-                        let partial = streamed.lock().map(|s| s.clone()).unwrap_or_default();
-                        if partial.is_empty() {
-                            AskFailure::NotSent(format!("{} Your draft was preserved.", e.message))
-                        } else {
-                            AskFailure::MidStream {
-                                partial,
-                                reason: e.message,
-                            }
-                        }
-                    })?
+                    cancel
+                        .until_stopped(fut)
+                        .await?
+                        .map_err(|e| stream_error(e.message))?
                 }
                 VeniceAskAuth::Wallet { address, key } => {
                     let chat_url = client.chat_url();
-                    let sign_in = tokio::select! {
-                        biased;
-                        () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                        r = sender.venice_sign_in(&key, &address, &chat_url) => r,
-                    }
-                    .map_err(|st| {
-                        AskFailure::NotSent(format!(
-                            "{} Your draft was preserved.",
-                            st.kind.words(false)
-                        ))
-                    })?;
+                    let sign_in = cancel
+                        .until_stopped(sender.venice_sign_in(&key, &address, &chat_url))
+                        .await?
+                        .map_err(|st| AskFailure::preserved(st.kind.words(false)))?;
                     let fut = client.stream_wallet_chat_completions(
                         &sign_in,
                         &cloud.model_id,
                         &cloud.masked_body,
                         on_chunk,
                     );
-                    tokio::select! {
-                        biased;
-                        () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                        r = fut => r,
-                    }
-                    .map_err(|st| {
-                        let msg = st.kind.words(false).to_owned();
-                        let partial = streamed.lock().map(|s| s.clone()).unwrap_or_default();
-                        if partial.is_empty() {
-                            AskFailure::NotSent(format!("{msg} Your draft was preserved."))
-                        } else {
-                            AskFailure::MidStream {
-                                partial,
-                                reason: msg,
-                            }
-                        }
-                    })?
+                    cancel
+                        .until_stopped(fut)
+                        .await?
+                        .map_err(|st| stream_error(st.kind.words(false).to_owned()))?
                 }
             };
             let tail = unscrubber
@@ -2784,31 +2773,16 @@ async fn execute_ask_async(
         } => {
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "NEAR TEE send");
-            let (_tor_guard, near_route) = match tor_proxy {
-                Some(proxy) => {
-                    let (resolver, addr) = resolve_tor_socket_addr(&proxy).map_err(|m| {
-                        AskFailure::NotSent(format!("{m} Your draft was preserved."))
-                    })?;
-                    (Some(resolver), NearRoute::Tor(addr))
-                }
-                None => (None, NearRoute::Direct),
-            };
-            let route_note = if near_route.via_tor() { " via Tor" } else { "" };
-            set_thread_activity(
-                target,
-                format!(
-                    "Verifying NEAR TEE & streaming {}{route_note}...",
-                    cloud.model_id
-                ),
-                2,
-            );
+            let (_tor_guard, near_route, route_note) = attestation_route(tor_proxy)?;
+            activity(format!(
+                "Verifying NEAR TEE & streaming {}{route_note}...",
+                cloud.model_id
+            ));
             let near_client = NearSidecarClient::new(sidecar_path);
             if cloud.settings.near_require_signature {
                 // Withhold unverified tokens until `/v1/signature/{id}` succeeds (`cloak-door` parity).
-                let res = tokio::select! {
-                    biased;
-                    () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                    r = near_client.ask(
+                let res = cancel
+                    .until_stopped(near_client.ask(
                         &cloud.model_id,
                         &api_key,
                         &cloud.masked_body,
@@ -2816,57 +2790,23 @@ async fn execute_ask_async(
                         cloud.settings.proof_age_secs,
                         cloud.settings.near_require_pq,
                         true,
-                    ) => r,
-                }
-                .map_err(|s| {
-                    AskFailure::NotSent(format!("{} Your draft was preserved.", s.failure.message))
-                })?;
-                let parsed: Value = serde_json::from_slice(&res.reply_bytes).map_err(|_| {
-                    AskFailure::NotSent(
-                        "NEAR returned unreadable JSON. Your draft was preserved.".into(),
-                    )
-                })?;
-                let raw = parsed
-                    .pointer("/choices/0/message/content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let mut unsc = StreamingUnscrubber::new(cloud.redaction_map);
-                let mut text = unsc.push(raw);
-                text.push_str(&unsc.finish());
-                if text.trim().is_empty() {
-                    return Err(AskFailure::NotSent(
-                        "NEAR returned an empty reply. Your draft was preserved.".into(),
-                    ));
-                }
-                let usage = parsed.get("usage").map(|u| NormalizedTokenUsage {
-                    prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64),
-                    completion_tokens: u.get("completion_tokens").and_then(Value::as_u64),
-                    total_tokens: u.get("total_tokens").and_then(Value::as_u64),
-                    ..Default::default()
-                });
+                    ))
+                    .await?
+                    .map_err(|s| AskFailure::preserved(s.failure.message))?;
                 let mut summary = res.proof.summary();
                 if near_route.via_tor() {
                     summary.push_str(" · Tor");
                 }
                 summary.push_str(" · Signed");
-                return Ok(AskCompletion {
-                    text,
-                    observed_model: parsed
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned),
-                    observed_usage: usage,
-                    observed_cost_micros: None,
-                    served_host: Some("cloud-api.near.ai".into()),
-                    verification_override: Some(summary),
-                    is_local: false,
-                });
+                return cloud.attested_reply(
+                    "NEAR",
+                    "cloud-api.near.ai",
+                    &res.reply_bytes,
+                    summary,
+                );
             }
-            let handle = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = near_client.ask_stream(
+            let handle = cancel
+                .until_stopped(near_client.ask_stream(
                     &cloud.model_id,
                     &api_key,
                     &cloud.masked_body,
@@ -2875,19 +2815,10 @@ async fn execute_ask_async(
                     cloud.settings.near_require_pq,
                     false,
                     Some(cloud.redaction_map),
-                ) => r,
-            }
-            .map_err(|s| {
-                AskFailure::NotSent(format!("{} Your draft was preserved.", s.failure.message))
-            })?;
-            let mut done = drain_stream_events(
-                target,
-                handle.rx,
-                cancel,
-                "NEAR returned an empty reply.",
-                false,
-            )
-            .await?;
+                ))
+                .await?
+                .map_err(|s| AskFailure::preserved(s.failure.message))?;
+            let mut done = drain_stream_events(target, handle.rx, cancel, "NEAR", false).await?;
             match handle.outcome.await {
                 Ok(Ok(meta)) => {
                     let mut summary = meta.proof.summary();
@@ -2914,21 +2845,11 @@ async fn execute_ask_async(
         } => {
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "Phala TEE send");
-            let (_tor_guard, near_route) = match tor_proxy {
-                Some(proxy) => {
-                    let (resolver, addr) = resolve_tor_socket_addr(&proxy).map_err(|m| {
-                        AskFailure::NotSent(format!("{m} Your draft was preserved."))
-                    })?;
-                    (Some(resolver), NearRoute::Tor(addr))
-                }
-                None => (None, NearRoute::Direct),
-            };
-            let route_note = if near_route.via_tor() { " via Tor" } else { "" };
-            set_thread_activity(
-                target,
-                format!("Verifying Phala TEE for {}{route_note}...", cloud.model_id),
-                2,
-            );
+            let (_tor_guard, near_route, route_note) = attestation_route(tor_proxy)?;
+            activity(format!(
+                "Verifying Phala TEE for {}{route_note}...",
+                cloud.model_id
+            ));
             let client = NearSidecarClient::new(sidecar_path);
             let fut = client.phala_ask(
                 &api_key,
@@ -2936,54 +2857,20 @@ async fn execute_ask_async(
                 near_route,
                 cloud.settings.proof_age_secs,
             );
-            let res = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = fut => r,
-            }
-            .map_err(|s| {
-                AskFailure::NotSent(format!("{} Your draft was preserved.", s.failure.message))
-            })?;
-            let parsed: Value = serde_json::from_slice(&res.reply_bytes).map_err(|_| {
-                AskFailure::NotSent(
-                    "Phala returned unreadable JSON. Your draft was preserved.".into(),
-                )
-            })?;
-            let raw = parsed
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut unsc = StreamingUnscrubber::new(cloud.redaction_map);
-            let mut text = unsc.push(raw);
-            text.push_str(&unsc.finish());
-            if text.trim().is_empty() {
-                return Err(AskFailure::NotSent(
-                    "Phala returned an empty reply. Your draft was preserved.".into(),
-                ));
-            }
-            let usage = parsed.get("usage").map(|u| NormalizedTokenUsage {
-                prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64),
-                completion_tokens: u.get("completion_tokens").and_then(Value::as_u64),
-                total_tokens: u.get("total_tokens").and_then(Value::as_u64),
-                ..Default::default()
-            });
+            let res = cancel
+                .until_stopped(fut)
+                .await?
+                .map_err(|s| AskFailure::preserved(s.failure.message))?;
             let mut proof_summary = res.proof.summary();
             if near_route.via_tor() {
                 proof_summary.push_str(" · Tor");
             }
-            Ok(AskCompletion {
-                text,
-                observed_model: parsed
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned),
-                observed_usage: usage,
-                observed_cost_micros: None,
-                served_host: Some("inference.phala.com".into()),
-                verification_override: Some(proof_summary),
-                is_local: false,
-            })
+            cloud.attested_reply(
+                "Phala",
+                "inference.phala.com",
+                &res.reply_bytes,
+                proof_summary,
+            )
         }
         PreparedAskDispatch::CloudSurplus {
             api_key,
@@ -3005,21 +2892,15 @@ async fn execute_ask_async(
             }
             let sender =
                 spawn_sender_cancellable(sender_bin, data_dir.to_path_buf(), cancel).await?;
-            set_thread_activity(
-                target,
-                format!("Streaming from Surplus ({})...", cloud.model_id),
-                2,
-            );
+            activity(format!("Streaming from Surplus ({})...", cloud.model_id));
             let surplus_client = SurplusClient::new(sender, fresh_64_hex_identity(), false);
             let wallet_ref = wallet.as_ref().map(|(a, k)| (a.as_str(), k));
             let signed_guard: Arc<Mutex<Option<SurplusPaymentGuard>>> = Arc::new(Mutex::new(None));
             let signed_settle = Arc::clone(&signed_guard);
             let dir_sign = data_dir.to_path_buf();
             let dir_settle = data_dir.to_path_buf();
-            let handle = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = surplus_client.chat_completions_stream(
+            let handle = cancel
+                .until_stopped(surplus_client.chat_completions_stream(
                     &cloud.masked_body,
                     Some(&cloud.model_id),
                     cloud.settings.surplus_require_zdr,
@@ -3041,30 +2922,21 @@ async fn execute_ask_async(
                         Ok(())
                     },
                     move |ok| {
-                        if ok
-                            && let Some(exp) = signed_settle.lock().ok().and_then(|s| s.clone())
-                        {
+                        if ok && let Some(exp) = signed_settle.lock().ok().and_then(|s| s.clone()) {
                             let _ = persist_surplus_payment_guard(&dir_settle, None, Some(&exp));
                         }
                     },
-                ) => r,
-            }
-            .map_err(|e| {
-                if matches!(e.status.as_u16(), 400..=404 | 422 | 429)
-                    && let Some(exp) = signed_guard.lock().ok().and_then(|s| s.clone())
-                {
-                    let _ = persist_surplus_payment_guard(data_dir, None, Some(&exp));
-                }
-                AskFailure::NotSent(format!("{} Your draft was preserved.", e.message))
-            })?;
-            drain_stream_events(
-                target,
-                handle.rx,
-                cancel,
-                "Surplus returned an empty reply.",
-                false,
-            )
-            .await
+                ))
+                .await?
+                .map_err(|e| {
+                    if matches!(e.status.as_u16(), 400..=404 | 422 | 429)
+                        && let Some(exp) = signed_guard.lock().ok().and_then(|s| s.clone())
+                    {
+                        let _ = persist_surplus_payment_guard(data_dir, None, Some(&exp));
+                    }
+                    AskFailure::preserved(e.message)
+                })?;
+            drain_stream_events(target, handle.rx, cancel, "Surplus", false).await
         }
         PreparedAskDispatch::CloudOrbioIncognito {
             profile,
@@ -3082,13 +2954,7 @@ async fn execute_ask_async(
             if let Some(proxy) = tor_proxy {
                 orbio.set_tor_socks_proxy(Some(proxy));
             }
-            let Some(spend_sink) = service.door_spend_sink() else {
-                return Err(AskFailure::NotSent(
-                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
-                     Your draft was preserved."
-                        .into(),
-                ));
-            };
+            let spend_sink = spend_sink()?;
             let op_id = Uuid::new_v4();
             let req = OrbioPrivateTextRequest {
                 provider,
@@ -3101,11 +2967,10 @@ async fn execute_ask_async(
                 grant_id: None,
                 caller: GrantCaller::NativeChat,
             };
-            set_thread_activity(
-                target,
-                format!("Verifying Orbio Incognito ({})...", provider.display_name()),
-                2,
-            );
+            activity(format!(
+                "Verifying Orbio Incognito ({})...",
+                provider.display_name()
+            ));
             let target_stage = target.clone();
             let fut = orbio.run_private_text_with_sink(
                 profile,
@@ -3128,15 +2993,8 @@ async fn execute_ask_async(
                 }
                 r = fut => r,
             }
-            .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
-            let mut unsc = StreamingUnscrubber::new(cloud.redaction_map);
-            let mut text = unsc.push(&res.text);
-            text.push_str(&unsc.finish());
-            if text.trim().is_empty() {
-                return Err(AskFailure::NotSent(
-                    "Orbio Incognito returned an empty reply. Your draft was preserved.".into(),
-                ));
-            }
+            .map_err(AskFailure::preserved)?;
+            let text = cloud.restored_text("Orbio Incognito", &res.text)?;
             let usage = (res.receipt.prompt_tokens.is_some()
                 || res.receipt.completion_tokens.is_some())
             .then(|| NormalizedTokenUsage {
@@ -3168,76 +3026,25 @@ async fn execute_ask_async(
         } => {
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "OpenGradient Private send");
-            let via_tor = tor_proxy.is_some();
-            let svc = match tor_proxy {
-                Some(proxy) => shared_opengradient_service(data_dir.to_path_buf(), Some(proxy)),
-                None => shared_opengradient_service_existing_tor(data_dir.to_path_buf()),
-            };
-            let Some(spend_sink) = service.door_spend_sink() else {
-                return Err(AskFailure::NotSent(
-                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
-                     Your draft was preserved."
-                        .into(),
-                ));
-            };
-            let key_override = fallback_api_key.as_ref().map(|(k, _)| k.as_str());
-            let body_val: Value = serde_json::from_slice(&cloud.masked_body)
-                .map_err(|e| AskFailure::NotSent(format!("Invalid request JSON: {e}")))?;
-            set_thread_activity(
-                target,
-                format!("Sealing OpenGradient OHTTP request ({})...", cloud.model_id),
-                2,
+            let (svc, via_tor, spend_sink, body_val) =
+                opengradient_request(tor_proxy, &cloud.masked_body)?;
+            activity(format!(
+                "Sealing OpenGradient OHTTP request ({})...",
+                cloud.model_id
+            ));
+            let request = svc.run_private_ohttp_with_api_key(
+                profile,
+                &body_val,
+                via_tor,
+                &cloud.settings.spend_policy,
+                Some(&spend_sink),
+                fallback_api_key.as_ref().map(|(key, _)| key.as_str()),
             );
-            let run_res = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => {
-                    return Err(AskFailure::NotSent("Stopped.".into()));
-                }
-                r = svc.run_private_ohttp_with_api_key(
-                    profile,
-                    &body_val,
-                    via_tor,
-                    &cloud.settings.spend_policy,
-                    Some(&spend_sink),
-                    key_override,
-                ) => r,
-            };
-            let res = run_res.map_err(|e: OpenGradientError| {
-                let f = map_opengradient_error(e);
-                AskFailure::NotSent(format!("{} Your draft was preserved.", f.message))
-            })?;
-            let mut unsc = StreamingUnscrubber::new(cloud.redaction_map);
-            let mut text = unsc.push(&res.text);
-            text.push_str(&unsc.finish());
-            if text.trim().is_empty() {
-                return Err(AskFailure::NotSent(
-                    "OpenGradient Private returned an empty reply. Your draft was preserved."
-                        .into(),
-                ));
-            }
-            let usage =
-                res.body
-                    .get("usage")
-                    .and_then(Value::as_object)
-                    .map(|u| NormalizedTokenUsage {
-                        prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64),
-                        completion_tokens: u.get("completion_tokens").and_then(Value::as_u64),
-                        total_tokens: u.get("total_tokens").and_then(Value::as_u64),
-                        ..Default::default()
-                    });
-            let tor_note = if via_tor { " · Tor" } else { "" };
-            Ok(AskCompletion {
-                text,
-                observed_model: Some(res.receipt.model),
-                observed_usage: usage,
-                observed_cost_micros: None,
-                served_host: Some("chat-api.opengradient.ai".into()),
-                verification_override: Some(format!(
-                    "OpenGradient OHTTP TEE verified ({}){tor_note}",
-                    res.receipt.tee_id
-                )),
-                is_local: false,
-            })
+            let res = cancel
+                .until_stopped(request)
+                .await?
+                .map_err(|e| AskFailure::preserved(map_opengradient_error(e).message))?;
+            cloud.opengradient_reply(res, via_tor, true)
         }
         PreparedAskDispatch::CloudOpenGradientVerified {
             profile,
@@ -3248,75 +3055,27 @@ async fn execute_ask_async(
         } => {
             let cloud = *cloud;
             log_mask_if_any(target, cloud.masked_count, "OpenGradient Verified send");
-            let via_tor = tor_proxy.is_some();
-            let svc = match tor_proxy {
-                Some(proxy) => shared_opengradient_service(data_dir.to_path_buf(), Some(proxy)),
-                None => shared_opengradient_service_existing_tor(data_dir.to_path_buf()),
-            };
-            let Some(spend_sink) = service.door_spend_sink() else {
-                return Err(AskFailure::NotSent(
-                    "Spend ledger is unavailable; retry once Cloak finishes initializing. \
-                     Your draft was preserved."
-                        .into(),
-                ));
-            };
-            let body_val: Value = serde_json::from_slice(&cloud.masked_body)
-                .map_err(|e| AskFailure::NotSent(format!("Invalid request JSON: {e}")))?;
-            set_thread_activity(
-                target,
-                format!("Verifying OpenGradient x402 TEE ({})...", cloud.model_id),
-                2,
+            let (svc, via_tor, spend_sink, body_val) =
+                opengradient_request(tor_proxy, &cloud.masked_body)?;
+            activity(format!(
+                "Verifying OpenGradient x402 TEE ({})...",
+                cloud.model_id
+            ));
+            let request = svc.run_verified_x402(
+                profile,
+                &body_val,
+                &wallet_key,
+                &wallet_address,
+                None,
+                via_tor,
+                &cloud.settings.spend_policy,
+                Some(&spend_sink),
             );
-            let res = tokio::select! {
-                biased;
-                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = svc.run_verified_x402(
-                    profile,
-                    &body_val,
-                    &wallet_key,
-                    &wallet_address,
-                    None,
-                    via_tor,
-                    &cloud.settings.spend_policy,
-                    Some(&spend_sink),
-                ) => r,
-            }
-            .map_err(|e: OpenGradientError| {
-                let f = map_opengradient_error(e);
-                AskFailure::NotSent(format!("{} Your draft was preserved.", f.message))
-            })?;
-            let mut unsc = StreamingUnscrubber::new(cloud.redaction_map);
-            let mut text = unsc.push(&res.text);
-            text.push_str(&unsc.finish());
-            if text.trim().is_empty() {
-                return Err(AskFailure::NotSent(
-                    "OpenGradient Verified returned an empty reply. Your draft was preserved."
-                        .into(),
-                ));
-            }
-            let usage =
-                res.body
-                    .get("usage")
-                    .and_then(Value::as_object)
-                    .map(|u| NormalizedTokenUsage {
-                        prompt_tokens: u.get("prompt_tokens").and_then(Value::as_u64),
-                        completion_tokens: u.get("completion_tokens").and_then(Value::as_u64),
-                        total_tokens: u.get("total_tokens").and_then(Value::as_u64),
-                        ..Default::default()
-                    });
-            let tor_note = if via_tor { " · Tor" } else { "" };
-            Ok(AskCompletion {
-                text,
-                observed_model: Some(res.receipt.model),
-                observed_usage: usage,
-                observed_cost_micros: None,
-                served_host: Some(res.receipt.tee_endpoint),
-                verification_override: Some(format!(
-                    "OpenGradient x402 TEE verified ({}){tor_note}",
-                    res.receipt.tee_id
-                )),
-                is_local: false,
-            })
+            let res = cancel
+                .until_stopped(request)
+                .await?
+                .map_err(|e| AskFailure::preserved(map_opengradient_error(e).message))?;
+            cloud.opengradient_reply(res, via_tor, false)
         }
     }
 }
@@ -3364,39 +3123,25 @@ fn build_honest_receipt(r: ReceiptBuildInput<'_>) -> TurnReceipt {
         .served_host
         .clone()
         .unwrap_or_else(|| def.destination_host.to_owned());
-    let (usage_kind, input_tokens, output_tokens, default_status) = if let Some(u) = r.obs_usage {
-        let has_any = u.prompt_tokens.is_some() || u.completion_tokens.is_some();
-        if has_any {
-            (
-                UsageKind::Observed,
-                u.prompt_tokens,
-                u.completion_tokens,
-                format!("Observed via {host}"),
-            )
-        } else {
-            (
-                UsageKind::Unavailable,
-                None,
-                None,
-                format!("Usage omitted by {host}"),
-            )
-        }
-    } else if r.is_local {
-        let est_in = ((r.text_lens.0 as u64).div_ceil(4)).max(1);
-        let est_out = ((r.text_lens.1 as u64).div_ceil(4)).max(1);
-        (
+    let (usage_kind, input_tokens, output_tokens, default_status) = match r.obs_usage {
+        Some(u) if u.prompt_tokens.is_some() || u.completion_tokens.is_some() => (
+            UsageKind::Observed,
+            u.prompt_tokens,
+            u.completion_tokens,
+            format!("Observed via {host}"),
+        ),
+        None if r.is_local => (
             UsageKind::Estimated,
-            Some(est_in),
-            Some(est_out),
+            Some((r.text_lens.0 as u64).div_ceil(4).max(1)),
+            Some((r.text_lens.1 as u64).div_ceil(4).max(1)),
             format!("Estimated via {host} (backend omitted usage)"),
-        )
-    } else {
-        (
+        ),
+        _ => (
             UsageKind::Unavailable,
             None,
             None,
             format!("Usage omitted by {host}"),
-        )
+        ),
     };
     let answering_model = r
         .observed_model
@@ -3545,7 +3290,7 @@ fn commit_ask_result(
     broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ObservedAgentMeta {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -3601,14 +3346,7 @@ impl ObservingLocalUpstream {
     }
 
     fn take_meta(&self) -> ObservedAgentMeta {
-        self.meta
-            .lock()
-            .map(|m| ObservedAgentMeta {
-                input_tokens: m.input_tokens,
-                output_tokens: m.output_tokens,
-                observed_model: m.observed_model.clone(),
-            })
-            .unwrap_or_default()
+        self.meta.lock().map(|m| m.clone()).unwrap_or_default()
     }
 }
 
@@ -3694,11 +3432,7 @@ pub(crate) fn prepare_agent_dispatch(
             ));
         }
         let cfg = load_readonly_config(workspace_root, readonly_host_dir);
-        let configured = load_approved_local_engine_url(workspace_root).or_else(|| {
-            cfg.local_server_url
-                .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-                .and_then(|u| normalize_strict_loopback_origin(&u))
-        });
+        let configured = external_loopback_url(workspace_root, cfg);
         return Ok(PreparedAgentDispatch {
             worker_bin,
             upstream_url: configured.clone(),
@@ -3775,32 +3509,19 @@ async fn execute_agent_inner(
         url
     } else if let Some(auto) = task.prepared.auto_start_model.clone() {
         set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
-        let mut cfg =
-            ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
-        cfg.mmproj_path = auto.mmproj_path;
-        if auto.context_tokens > 0 {
-            cfg.ctx_size = auto.context_tokens;
-        }
-        cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
-        let st_res = tokio::select! {
+        match tokio::select! {
             biased;
             () = task.cancel.wait_cancelled() => {
                 return AgentExecOutcome::Stopped(Ok("Local model startup stopped cleanly."));
             }
-            r = task.managed_llama.start(cfg) => r,
-        };
-        let st = match st_res {
-            Ok(s) => s,
-            Err(e) => return AgentExecOutcome::Failed(format!("{e} Your draft was preserved.")),
-        };
-        refresh_local_models_from_weak(&target.inner);
-        pinned_model = st.model_name.unwrap_or(auto.display_name);
-        let Some(url) = st.base_url else {
-            return AgentExecOutcome::Failed(
-                "Local engine started without a loopback URL. Your draft was preserved.".into(),
-            );
-        };
-        url
+            result = start_local_model(target, &task.managed_llama, auto) => result,
+        } {
+            Ok((url, model)) => {
+                pinned_model = model;
+                url
+            }
+            Err(e) => return AgentExecOutcome::Failed(e),
+        }
     } else if task.prepared.external_discover {
         set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
         match discover_matching_external_loopback(
