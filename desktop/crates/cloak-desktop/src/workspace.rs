@@ -1436,6 +1436,8 @@ impl WorkspaceWindow {
                     self.purge_shell_overlays_on_lock_event(cx);
                     if !prev_locked {
                         self.last_locked_title_cleared = true;
+                        let _ = self.service.voice_stop_dictation();
+                        self.teardown_private_funds_on_leave(cx);
                         self.on_settings_hard_lock(cx);
                         crate::spheres::chat::popout::flush_all_locked_windows(
                             self.service.clone(),
@@ -1537,6 +1539,7 @@ impl WorkspaceWindow {
                         self.purge_shell_overlays_on_lock_event(cx);
                         if !prev_locked {
                             self.last_locked_title_cleared = true;
+                            let _ = self.service.voice_stop_dictation();
                             self.on_settings_hard_lock(cx);
                             crate::spheres::chat::popout::flush_all_locked_windows(
                                 self.service.clone(),
@@ -3292,7 +3295,50 @@ impl Render for WorkspaceWindow {
                             .when_some(breadcrumb, |col, b| col.child(b))
                             .when_some(tour_strip, |col, t| col.child(t))
                             .child(div().flex_1().overflow_hidden().map(|el| {
-                                if self.help_open {
+                                let sess_now = self.session.read(cx);
+                                if sess_now.locked {
+                                    let reason =
+                                        sess_now.lock_reason.clone().unwrap_or_else(|| {
+                                            "Locked. Re-authenticate to continue.".into()
+                                        });
+                                    let auth_busy = sess_now.os_auth_in_progress;
+                                    el.child(
+                                        v_flex()
+                                            .id("workspace-lock-curtain")
+                                            .size_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .p_6()
+                                            .bg(cx.theme().background)
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child("Cloak is locked"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(reason),
+                                            )
+                                            .child(
+                                                Button::new("wallet-unlock-btn")
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(auth_busy)
+                                                    .label(if auth_busy {
+                                                        "Authenticating…"
+                                                    } else {
+                                                        "Re-authenticate (Fresh Snapshot)"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.request_verified_unlock(cx);
+                                                    })),
+                                            ),
+                                    )
+                                } else if self.help_open {
                                     el.child(self.render_help_guide_surface(cx))
                                 } else {
                                     match self.active_sphere {

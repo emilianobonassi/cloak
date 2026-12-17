@@ -107,8 +107,8 @@ pub(crate) fn render_thread_sidebar(
                             sw.update(cx, |e, cx| e.sync(window, cx));
                             let next = svc.workspace_new_thread(ChatMode::Ask, None);
                             let next_id = next.active_thread_id.clone();
-                            ui_c.update(cx, |u, _| {
-                                u.active_draft_thread_id = next_id.clone();
+                            ui_c.update(cx, |u, cx| {
+                                u.on_thread_changed(next_id.clone(), &svc, window, cx);
                                 if full_width {
                                     u.sidebar_open = false;
                                 }
@@ -267,8 +267,12 @@ pub(crate) fn render_thread_sidebar(
                                             let next = svc.workspace_select_thread(&tid);
                                             let next_id = next.active_thread_id.clone();
                                             ui_c.update(cx, |u, cx| {
-                                                u.renaming_thread_id = None;
-                                                u.active_draft_thread_id = next_id.clone();
+                                                u.on_thread_changed(
+                                                    next_id.clone(),
+                                                    &svc,
+                                                    window,
+                                                    cx,
+                                                );
                                                 if full_width {
                                                     u.sidebar_open = false;
                                                 }
@@ -420,8 +424,13 @@ pub(crate) fn render_thread_sidebar(
                                                 let next =
                                                     svc_f.workspace_fork_thread(&tid_fork, None);
                                                 let next_id = next.active_thread_id.clone();
-                                                ui_f.update(cx, |u, _| {
-                                                    u.active_draft_thread_id = next_id.clone();
+                                                ui_f.update(cx, |u, cx| {
+                                                    u.on_thread_changed(
+                                                        next_id.clone(),
+                                                        &svc_f,
+                                                        window,
+                                                        cx,
+                                                    );
                                                     if full_width {
                                                         u.sidebar_open = false;
                                                     }

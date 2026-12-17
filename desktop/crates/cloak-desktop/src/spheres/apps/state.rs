@@ -669,6 +669,10 @@ impl AppsUiState {
         self.next_perm_gen();
         self.next_agent_home_inspect_gen();
         self.next_agent_home_action_gen();
+        self.next_agent_home_gen();
+        let _ = self.cancel_neural_pii_download();
+        self.neural_pii_busy = false;
+        self.next_neural_pii_gen();
         banner
     }
 
@@ -975,7 +979,7 @@ impl AppsSphereGlobal {
                 cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
                 let _ = this.service.set_owned_clipboard_secret(None);
             }
-            if unlocked_now || epoch_changed {
+            if !stamp.locked && (unlocked_now || epoch_changed) {
                 this.refresh_apps_disk_state(false, cx);
             }
             if should_notify {

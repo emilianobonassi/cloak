@@ -454,6 +454,7 @@ impl YukonPanelView {
         if !now_visible {
             // Unconditionally cancel background fetches on leave; preserve selected track & tab!
             self.cancel_active_fetch();
+            self.confirm_clear_armed = false;
         } else {
             self.reload_offline_readonly();
         }
@@ -506,8 +507,14 @@ impl YukonPanelView {
                 .into(),
             );
         }
+        if drifted || tightened {
+            self.confirm_clear_armed = false;
+        }
         if sess.locked {
             self.owner_confirmed_ops.clear();
+            self.last_inspection = None;
+            self.last_preflight = None;
+            self.trace_verdict = None;
         }
         self.reclassify();
         true
@@ -929,7 +936,7 @@ impl YukonPanelView {
                 self.notice = Some(format!(
                     "Staged candidate {} (SHA-256 {}…). Add attribution & confirm in Submissions.",
                     op.op_id,
-                    &op.candidate_sha256[..18.min(op.candidate_sha256.len())]
+                    end_truncate(&op.candidate_sha256, 18)
                 ));
             }
             Err(err) => self.error = Some(err.message),
@@ -1191,8 +1198,8 @@ impl YukonPanelView {
                 let digest = op
                     .approval_digest
                     .as_deref()
-                    .map(|d| &d[..18.min(d.len())])
-                    .unwrap_or("minted");
+                    .map(|d| end_truncate(d, 18))
+                    .unwrap_or_else(|| "minted".into());
                 self.notice = Some(format!(
                     "ApprovalBindingV3 minted locally ({digest}…). Native CLI dispatch remains off unless verified."
                 ));
@@ -1265,6 +1272,11 @@ impl YukonPanelView {
             return;
         }
         self.confirm_clear_armed = false;
+        self.cancel_active_fetch();
+        self.owner_confirmed_ops.clear();
+        self.last_inspection = None;
+        self.last_preflight = None;
+        self.trace_verdict = None;
         match self.service.yukon_clear_offline_data(false) {
             Ok(cleared_ops) => {
                 self.cache = YukonOfflineCache::default();
@@ -2245,11 +2257,15 @@ impl YukonPanelView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let online = self.is_online_allowed(sess);
-        let matching_ops: Vec<&YukonSubmissionOp> = self
-            .ops
-            .iter()
-            .filter(|o| selected.is_none_or(|t| o.track_id == t.id))
-            .collect();
+        let matching_ops: Vec<&YukonSubmissionOp> = if self.break_ui_mode(cx) == BreakUiMode::Empty
+        {
+            Vec::new()
+        } else {
+            self.ops
+                .iter()
+                .filter(|o| selected.is_none_or(|t| o.track_id == t.id))
+                .collect()
+        };
 
         let mut body = col().child(notice_banner(
             NoticeTone::SecurityOrange,
@@ -2344,7 +2360,7 @@ impl YukonPanelView {
             let subs_owned = submissions.to_vec();
             for (ix, op) in matching_ops.iter().take(12).enumerate() {
                 let op_id = op.op_id;
-                let sha_short = &op.candidate_sha256[..18.min(op.candidate_sha256.len())];
+                let sha_short = end_truncate(&op.candidate_sha256, 18);
                 let attr = match (&op.model, &op.harness) {
                     (Some(m), Some(h)) => format!("{m} / {h}"),
                     _ => "Attribution pending".into(),
@@ -2374,7 +2390,7 @@ impl YukonPanelView {
                             )),
                     )
                     .when_some(op.approval_digest.as_deref(), |c, digest| {
-                        let short_d = &digest[..18.min(digest.len())];
+                        let short_d = end_truncate(digest, 18);
                         let gate = if expired {
                             "Approval EXPIRED — re-approve required"
                         } else if trace_ok {

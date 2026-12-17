@@ -282,11 +282,13 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
         });
         set_pending_tray_action(None, cx);
         cancel_active_update(None, cx);
+        let svc_for_flush = service.clone();
         cx.spawn(async move |cx| {
             let state = cx
                 .background_executor()
                 .spawn(async move {
                     let _ = service.handle_lifecycle_event(LifecycleEvent::SessionLock);
+                    let _ = service.voice_stop_dictation();
                     let door = service.door_gateway_snapshot();
                     let snap = service.snapshot().ok();
                     (door, snap)
@@ -303,6 +305,10 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
                 let quitting = cx
                     .try_global::<MainWindowRegistry>()
                     .is_none_or(|g| g.quitting);
+                if locked {
+                    cloak_desktop::spheres::chat::close_all_popouts_for_lock(cx);
+                    cloak_desktop::spheres::chat::flush_all_locked_windows(svc_for_flush, cx);
+                }
                 if !quitting && !has_live_workspace_window(cx) {
                     sync_native_tray_after_lock(&door, locked, offline, profile, cx);
                 }

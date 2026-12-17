@@ -248,6 +248,7 @@ pub(crate) struct ChatUiState {
     pub model_import_session_sub: Option<Subscription>,
 
     pub ui_generation: u64,
+    pub last_service_generation: u64,
     pub status_toast: Option<(u64, String)>,
     pub active_draft_thread_id: String,
     pub dictation_generation: Option<u64>,
@@ -317,11 +318,74 @@ impl ChatUiState {
             model_import_gen: 0,
             model_import_session_sub: None,
             ui_generation: 1,
+            last_service_generation: 0,
             status_toast: None,
             active_draft_thread_id: String::new(),
             dictation_generation: None,
             last_synced_dictated_draft: String::new(),
             last_playback_error: None,
+        }
+    }
+
+    pub fn on_thread_changed(
+        &mut self,
+        next_id: String,
+        svc: &DesktopService,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_draft_thread_id != next_id {
+            if self.dictation_generation.take().is_some() {
+                let _ = svc.voice_stop_dictation();
+            }
+            self.last_synced_dictated_draft.clear();
+            self.excerpt_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.folder_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.folder_picker_open = false;
+            self.renaming_thread_id = None;
+            self.before_after_path = None;
+            self.active_draft_thread_id = next_id;
+        }
+    }
+
+    pub fn reset_for_lock(
+        &mut self,
+        svc: &DesktopService,
+        find_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dictation_generation.take().is_some() {
+            let _ = svc.voice_stop_dictation();
+        }
+        self.last_synced_dictated_draft.clear();
+        self.last_playback_error = None;
+        self.search_cache_query.clear();
+        self.search_cache_live_draft.clear();
+        self.search_cache_active_thread_id.clear();
+        self.search_cache_matched_ids = None;
+        self.saved_scroll_tops.clear();
+        self.before_after_path = None;
+        self.renaming_thread_id = None;
+        self.folder_picker_open = false;
+        self.picker_open = false;
+        self.show_model_import = false;
+        self.model_import_gen = self.model_import_gen.saturating_add(1);
+        self.status_toast = None;
+        self.diff_cache_key = None;
+        self.diff_state
+            .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
+        for inp in [
+            &self.search_input,
+            &self.rename_input,
+            &self.folder_input,
+            &self.excerpt_input,
+            &self.model_import_input,
+            find_input,
+        ] {
+            inp.update(cx, |i, cx| i.set_value("", window, cx));
         }
     }
 

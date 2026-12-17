@@ -412,9 +412,8 @@ pub(crate) fn render_route_lock_banner(
                                     );
                                     if next.active_thread_id != prev_id {
                                         let next_tid = next.active_thread_id.clone();
-                                        e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
-                                        ui_c.update(cx, |u, _| {
-                                            u.active_draft_thread_id = next_tid.clone();
+                                        ui_c.update(cx, |u, cx| {
+                                            u.on_thread_changed(next_tid.clone(), &svc, window, cx);
                                         });
                                         par.update(cx, |w, cx| {
                                             w.bind_chat_thread(&next_tid, window, cx);

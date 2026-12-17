@@ -573,15 +573,28 @@ pub fn start_yukon_fetch_with_base_in(
 }
 
 impl DesktopService {
+    fn require_yukon_unlocked(&self, action: &str) -> Result<(), YukonError> {
+        let locked = self.inner.lock().expect("service lock").meta.locked;
+        if locked {
+            return Err(YukonError::new(
+                "yukon_locked",
+                format!("Unlock Cloak before {action}."),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn yukon_load_offline_state(&self, selected_track_id: Option<Uuid>) -> YukonOfflineState {
         load_offline_state_in(&self.data_dir(), selected_track_id)
     }
 
     pub fn yukon_save_offline_cache(&self, cache: &YukonOfflineCache) -> Result<(), YukonError> {
+        self.require_yukon_unlocked("saving Yukon offline cache")?;
         save_offline_cache_in(&self.data_dir(), cache)
     }
 
     pub fn yukon_clear_offline_data(&self, clear_ledger: bool) -> Result<usize, YukonError> {
+        self.require_yukon_unlocked("clearing Yukon offline data")?;
         clear_offline_data_in(&self.data_dir(), clear_ledger)
     }
 
@@ -644,6 +657,7 @@ impl DesktopService {
         &self,
         req: YukonCheckoutInspectRequest,
     ) -> Result<YukonCheckoutInspectReply, YukonError> {
+        self.require_yukon_unlocked("inspecting a Yukon checkout")?;
         inspect_checkout(req)
     }
 
@@ -686,6 +700,7 @@ impl DesktopService {
         &self,
         mut req: YukonPreflightRequest,
     ) -> Result<YukonPreflightReply, YukonError> {
+        self.require_yukon_unlocked("running a Yukon preflight scan")?;
         for term in self.yukon_configured_private_terms() {
             if !req
                 .private_terms
@@ -709,10 +724,12 @@ impl DesktopService {
         &self,
         entry: YukonLedgerEntry,
     ) -> Result<YukonLedgerEntry, YukonError> {
+        self.require_yukon_unlocked("updating the Yukon ledger")?;
         upsert_shared_ledger(&self.data_dir(), entry)
     }
 
     pub fn yukon_delete_shared_ledger(&self, entry_id: Uuid) -> Result<bool, YukonError> {
+        self.require_yukon_unlocked("deleting a Yukon ledger entry")?;
         delete_shared_ledger(&self.data_dir(), entry_id)
     }
 
@@ -728,6 +745,7 @@ impl DesktopService {
         req: YukonStageCandidateInput,
         proposed_by: Option<String>,
     ) -> Result<YukonSubmissionOp, YukonError> {
+        self.require_yukon_unlocked("staging a Yukon candidate")?;
         stage_candidate(&self.data_dir(), req, proposed_by)
     }
 
@@ -737,6 +755,7 @@ impl DesktopService {
         private_terms: &[String],
         proposed_by: Option<String>,
     ) -> Result<YukonSubmissionOp, YukonError> {
+        self.require_yukon_unlocked("proposing a Yukon submission")?;
         let mut merged = private_terms.to_vec();
         for term in self.yukon_configured_private_terms() {
             if !merged.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
@@ -820,10 +839,12 @@ impl DesktopService {
         receipts: &[YukonReceipt],
         solver_account_id: Option<Uuid>,
     ) -> Result<YukonSubmissionOp, YukonError> {
+        self.require_yukon_unlocked("reconciling a Yukon submission")?;
         reconcile_submission(&self.data_dir(), op_id, receipts, solver_account_id)
     }
 
     pub fn yukon_withdraw_proposal(&self, op_id: Uuid) -> Result<YukonSubmissionOp, YukonError> {
+        self.require_yukon_unlocked("withdrawing a Yukon proposal")?;
         withdraw_proposal(&self.data_dir(), op_id)
     }
 
@@ -833,6 +854,7 @@ impl DesktopService {
         remote_submission_id: Option<Uuid>,
         resolution_note: &str,
     ) -> Result<YukonSubmissionOp, YukonError> {
+        self.require_yukon_unlocked("resolving a Yukon submission")?;
         resolve_needs_attention(
             &self.data_dir(),
             op_id,

@@ -4,7 +4,9 @@ mod break_ui;
 mod details;
 mod picker;
 pub(crate) mod popout;
-pub use popout::has_pending_dock_for_window;
+pub use popout::{
+    close_all_popouts_for_lock, flush_all_locked_windows, has_pending_dock_for_window,
+};
 mod review;
 pub mod saved_work;
 mod sidebar;
@@ -172,6 +174,17 @@ impl RenderOnce for ChatSphereSurface {
         let ws = self.service.workspace_agent_snapshot();
         let voice_snap = self.service.voice_snapshot();
         let sess = self.session.read(cx).clone();
+        let prev_svc_gen = ui.read(cx).last_service_generation;
+        if sess.locked || (prev_svc_gen != 0 && prev_svc_gen != sess.service_generation) {
+            ui.update(cx, |u, cx| {
+                u.reset_for_lock(&self.service, &find_input, window, cx);
+                u.last_service_generation = sess.service_generation;
+            });
+        } else if prev_svc_gen == 0 {
+            ui.update(cx, |u, _| {
+                u.last_service_generation = sess.service_generation;
+            });
+        }
         if sess.locked {
             return v_flex()
                 .id("chat-sphere-locked")
@@ -250,18 +263,12 @@ impl RenderOnce for ChatSphereSurface {
         if break_mode == BreakUiMode::Normal {
             let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
             if prev_draft_tid != ws.active_thread_id {
-                if ui.read(cx).dictation_generation.is_some() {
-                    let _ = self.service.voice_stop_dictation();
-                    ui.update(cx, |u, _| {
-                        u.dictation_generation = None;
-                        u.last_synced_dictated_draft.clear();
-                    });
-                }
+                let next_tid = ws.active_thread_id.clone();
+                ui.update(cx, |u, cx| {
+                    u.on_thread_changed(next_tid, &self.service, window, cx);
+                });
                 self.saved_work
                     .update(cx, |e, cx| e.bind(&ws.active_thread_id, window, cx));
-                ui.update(cx, |u, _| {
-                    u.active_draft_thread_id = ws.active_thread_id.clone();
-                });
             }
             // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
             // active thread ID, pop-out ownership, or live active composer draft changes (off-lock
@@ -1496,8 +1503,13 @@ fn render_center_column(
                                                 pending_txt.as_deref(),
                                             );
                                             let next_id = next.active_thread_id.clone();
-                                            ui_loc.update(cx, |u, _| {
-                                                u.active_draft_thread_id = next_id.clone();
+                                            ui_loc.update(cx, |u, cx| {
+                                                u.on_thread_changed(
+                                                    next_id.clone(),
+                                                    &svc_loc,
+                                                    window,
+                                                    cx,
+                                                );
                                             });
                                             par_loc.update(cx, |w, cx| {
                                                 w.bind_chat_thread(&next_id, window, cx);

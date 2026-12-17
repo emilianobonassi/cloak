@@ -36,6 +36,7 @@ use cloak_core::models::{detect_gpu_backend, detect_system_memory_gib};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::{
     locate_bundled_manifest, resolve_sidecar_path, verify_sidecar_against_manifest,
+    verify_sidecar_before_spawn,
 };
 use cloak_core::storage::{
     ProcessJobObject, make_owner_only_dir, open_regular_file_no_follow,
@@ -1729,23 +1730,21 @@ mod mlx_arm64 {
             match parsed {
                 Err(err) => {
                     manifest_blocks_unpinned_pack = true;
+                    seen_kinds.insert(ManagedMlxKind::MlxServe);
                     let fallback = data_dir.join("runtime-packs/mlx_serve/mlx-serve");
-                    if let Some(found) = bundle_dir
+                    let found = bundle_dir
                         .map(|d| d.join("mlx_serve/mlx-serve"))
                         .filter(|p| p.exists())
-                        .or_else(|| fallback.exists().then_some(fallback))
-                    {
-                        seen_kinds.insert(ManagedMlxKind::MlxServe);
-                        report.binaries.push(DetectedMlxBinary {
-                            kind: ManagedMlxKind::MlxServe,
-                            path: found,
-                            source_label: "Cloak runtime pack".into(),
-                            pin_verified: false,
-                            pin_error: Some(err),
-                            expected_bin_sha256: None,
-                            expected_metallib: None,
-                        });
-                    }
+                        .unwrap_or(fallback);
+                    report.binaries.push(DetectedMlxBinary {
+                        kind: ManagedMlxKind::MlxServe,
+                        path: found,
+                        source_label: "Cloak runtime pack".into(),
+                        pin_verified: false,
+                        pin_error: Some(err),
+                        expected_bin_sha256: None,
+                        expected_metallib: None,
+                    });
                 }
                 Ok(doc) => {
                     let bin_pin = doc
@@ -1786,9 +1785,25 @@ mod mlx_arm64 {
                                     });
                                     break;
                                 }
-                                Err(true) => report
-                                    .skipped_symlinks
-                                    .push(candidate.display().to_string()),
+                                Err(true) => {
+                                    report
+                                        .skipped_symlinks
+                                        .push(candidate.display().to_string());
+                                    seen_kinds.insert(ManagedMlxKind::MlxServe);
+                                    report.binaries.push(DetectedMlxBinary {
+                                        kind: ManagedMlxKind::MlxServe,
+                                        path: candidate.clone(),
+                                        source_label: base_lbl.into(),
+                                        pin_verified: false,
+                                        pin_error: Some(
+                                            "Pinned mlx-serve binary is a symlink and was refused."
+                                                .into(),
+                                        ),
+                                        expected_bin_sha256: None,
+                                        expected_metallib: None,
+                                    });
+                                    break;
+                                }
                                 Ok(false) | Err(false) => {}
                             }
                         }
@@ -1806,14 +1821,14 @@ mod mlx_arm64 {
                 "Cloak runtime pack (unpinned)",
                 false,
             ));
-        }
-        candidates.extend([
-            (
+            candidates.push((
                 ManagedMlxKind::MlxServe,
                 data_dir.join("runtimes/mlx-serve"),
                 "Cloak runtimes dir",
                 false,
-            ),
+            ));
+        }
+        candidates.extend([
             (
                 ManagedMlxKind::MlxServe,
                 PathBuf::from("/opt/homebrew/bin/mlx-serve"),
@@ -2479,7 +2494,17 @@ fn verify_lora_sidecar(bin: &Path) -> Result<(), String> {
     if let Some(mp) = locate_bundled_manifest(std::env::current_exe().ok().as_deref()) {
         verify_sidecar_against_manifest(bin, &mp)
             .map_err(|e| format!("cloak-lora-runner integrity check failed: {e}"))?;
+        verify_sidecar_before_spawn(bin)
+            .map_err(|e| format!("cloak-lora-runner signature check failed: {e}"))?;
+        return Ok(());
     }
+    #[cfg(not(debug_assertions))]
+    {
+        return Err(
+            "Bundled manifest.json is missing; refusing unverified cloak-lora-runner.".into(),
+        );
+    }
+    #[cfg(debug_assertions)]
     Ok(())
 }
 

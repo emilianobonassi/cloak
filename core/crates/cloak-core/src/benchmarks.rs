@@ -30,7 +30,10 @@ use crate::jcs::{canonical_jcs_string, parse_strict_json_no_dups};
 use crate::models::detect_linux_vram_bytes;
 use crate::models::detect_system_memory_gib;
 use crate::security_profile::SecurityProfile;
-use crate::storage::{make_owner_only_dir, with_file_lock, write_owner_only_atomically};
+use crate::storage::{
+    make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
+    write_owner_only_atomically,
+};
 
 pub const BENCH_SCHEMA: &str = "cloak-bench/1";
 pub const BENCH_SIGNING_DOMAIN_PREFIX: &str = "cloak-bench/1:";
@@ -1356,7 +1359,7 @@ impl BenchStore {
         let path = self.receipt_file_path(&envelope.payload_sha256);
         let bytes = serde_json::to_vec_pretty(envelope)?;
         write_owner_only_atomically(&path, &bytes)?;
-        let subs = self.load_submissions();
+        let subs = self.load_submissions()?;
         Ok(StoredBenchReceipt {
             path,
             envelope: envelope.clone(),
@@ -1384,10 +1387,19 @@ impl BenchStore {
                 }
             }
         }
-        let mut subs = self.load_submissions();
-        if subs.remove(payload_sha256).is_some() {
-            let bytes = serde_json::to_vec_pretty(&subs)?;
-            let _ = write_owner_only_atomically(&self.submissions_index_path(), &bytes);
+        let idx_path = self.submissions_index_path();
+        if idx_path.exists() && reject_symlink_path(&idx_path).is_ok() {
+            let _ = with_file_lock(&idx_path, || -> io::Result<()> {
+                let Ok(mut subs) = self.load_submissions() else {
+                    return Ok(());
+                };
+                if subs.remove(payload_sha256).is_some()
+                    && let Ok(bytes) = serde_json::to_vec_pretty(&subs)
+                {
+                    let _ = write_owner_only_atomically(&idx_path, &bytes);
+                }
+                Ok(())
+            });
         }
         Ok(())
     }
@@ -1411,14 +1423,20 @@ impl BenchStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(BenchError::Storage(e)),
         };
-        let subs = self.load_submissions();
+        let subs = self.load_submissions()?;
         let mut items = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || reject_symlink_path(&path).is_err()
+            {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(Some(bytes)) =
+                read_bounded_regular_file_if_present(&path, 512 * 1024, "bench receipt")
+            else {
+                continue;
+            };
             let Ok(envelope) = serde_json::from_slice::<BenchEnvelope>(&bytes) else { continue };
             let Ok(verification) = verify_envelope(&envelope) else { continue };
             let submission = subs.get(&envelope.payload_sha256).cloned();
@@ -1445,18 +1463,34 @@ impl BenchStore {
         if receipt.submitted_at.is_none() {
             receipt.submitted_at = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         }
-        let mut subs = self.load_submissions();
-        subs.insert(payload_sha256.to_string(), receipt);
-        let bytes = serde_json::to_vec_pretty(&subs)?;
-        write_owner_only_atomically(&self.submissions_index_path(), &bytes)?;
+        let idx_path = self.submissions_index_path();
+        reject_symlink_path(&idx_path).map_err(BenchError::Storage)?;
+        with_file_lock(&idx_path, || {
+            let mut subs = self.load_submissions_io()?;
+            subs.insert(payload_sha256.to_string(), receipt);
+            let bytes = serde_json::to_vec_pretty(&subs)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_owner_only_atomically(&idx_path, &bytes)
+        })
+        .map_err(BenchError::Storage)?;
         Ok(())
     }
 
-    fn load_submissions(&self) -> HashMap<String, BenchSubmissionReceipt> {
-        fs::read(self.submissions_index_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn load_submissions_io(&self) -> io::Result<HashMap<String, BenchSubmissionReceipt>> {
+        let path = self.submissions_index_path();
+        match read_bounded_regular_file_if_present(
+            &path,
+            MAX_NON_STREAMING_RESPONSE_BYTES as u64,
+            "bench submissions",
+        )? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    fn load_submissions(&self) -> Result<HashMap<String, BenchSubmissionReceipt>, BenchError> {
+        self.load_submissions_io().map_err(BenchError::Storage)
     }
 }
 

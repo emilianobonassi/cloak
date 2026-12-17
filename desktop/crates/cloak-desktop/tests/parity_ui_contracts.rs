@@ -114,19 +114,16 @@ fn open_test_workspace(
     (vcx, view_holder.expect("view initialized"))
 }
 
-fn switch_to_unlocked_private_cloud(
+fn unlock_if_locked(
     svc: &DesktopService,
     vcx: &mut VisualTestContext,
     view: &Entity<WorkspaceWindow>,
 ) {
-    let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
-        SecurityProfile::PrivateCloud,
-    ));
+    if !svc.snapshot().expect("snap").locked {
+        return;
+    }
     vcx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.poll_service_and_chat(cx);
-            v.select_sphere(CloakSphere::Apps, window, cx);
-        });
+        view.update(cx, |v, cx| v.poll_service_and_chat(cx));
         window.render_frame(cx);
         if window.try_find("wallet-unlock-btn").is_some() {
             window.click("wallet-unlock-btn", cx);
@@ -136,11 +133,30 @@ fn switch_to_unlocked_private_cloud(
     assert!(!svc.snapshot().expect("snap").locked);
 }
 
+fn switch_to_unlocked_private_cloud(
+    svc: &DesktopService,
+    vcx: &mut VisualTestContext,
+    view: &Entity<WorkspaceWindow>,
+) {
+    unlock_if_locked(svc, vcx, view);
+    let _ = svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+        SecurityProfile::PrivateCloud,
+    ));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.poll_service_and_chat(cx);
+            v.select_sphere(CloakSphere::Apps, window, cx);
+        });
+        window.render_frame(cx);
+    });
+    unlock_if_locked(svc, vcx, view);
+}
+
 #[gpui_kit::test]
 fn sphere_and_settings_route_contracts(cx: &mut TestAppContext) {
     let dir = TempDir::new().unwrap();
     let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
-    let (mut vcx, view) = open_test_workspace(cx, svc);
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
     let tid = "parity_ui_contracts::sphere_and_settings_route_contracts";
 
     for cmd in [
@@ -305,6 +321,15 @@ fn sphere_and_settings_route_contracts(cx: &mut TestAppContext) {
             "settings-tab-feedback",
         ),
     ];
+    // Leaving PrivateFunds (visited last in `sphere_rows`) locks the session.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.select_sphere(CloakSphere::Settings, window, cx)
+        });
+        window.render_frame(cx);
+    });
+    unlock_if_locked(&svc, &mut vcx, &view);
+
     let mut seen_settings = BTreeSet::new();
     for &(ids, sub, url, dom_id) in settings_rows {
         assert_eq!(
@@ -339,7 +364,7 @@ fn sphere_and_settings_route_contracts(cx: &mut TestAppContext) {
 fn local_apps_and_regents_route_contracts(cx: &mut TestAppContext) {
     let dir = TempDir::new().unwrap();
     let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
-    let (mut vcx, view) = open_test_workspace(cx, svc);
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
     let tid = "parity_ui_contracts::local_apps_and_regents_route_contracts";
 
     let mac_local = matrix_ids_for_category("mac.local");
@@ -1071,6 +1096,10 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
                 view.read(cx).last_routed_destination(cx),
                 Some(CloakDestination::PrivateFunds { sub })
             );
+            if window.try_find("wallet-unlock-btn").is_some() {
+                window.click("wallet-unlock-btn", cx);
+                window.render_frame(cx);
+            }
             assert!(window.find(dom_id).visible(), "{dom_id}");
         });
         for &id in ids {

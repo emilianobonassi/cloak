@@ -213,8 +213,14 @@ pub(crate) fn dock_focused_popout_if_active(cx: &mut App) -> bool {
         let docked = cx
             .update_window(handle, |_, win, cx| {
                 if win.is_window_active() {
-                    let _ = view.update(cx, |v, cx| v.dock_self(win, cx));
-                    true
+                    view.update(cx, |v, cx| {
+                        if !v.service.snapshot().is_ok_and(|s| !s.locked) {
+                            return false;
+                        }
+                        v.dock_self(win, cx);
+                        true
+                    })
+                    .unwrap_or(false)
                 } else {
                     false
                 }
@@ -271,7 +277,7 @@ pub(crate) fn flush_locked_window_surface(window: &mut Window, cx: &mut App) {
 
 /// Defers a synchronous lock-surface flush across every open window while `service` is locked
 /// (call only on an unlocked -> locked transition so later locked Quit dialogs stay open).
-pub(crate) fn flush_all_locked_windows(service: DesktopService, cx: &mut App) {
+pub fn flush_all_locked_windows(service: DesktopService, cx: &mut App) {
     cx.defer(move |cx| {
         if service.snapshot().is_ok_and(|s| !s.locked) {
             return;
@@ -304,7 +310,7 @@ pub(crate) fn flush_all_locked_windows(service: DesktopService, cx: &mut App) {
 }
 
 /// Hides pop-out windows that still hold unsaved local work and closes the rest on lock.
-pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
+pub fn close_all_popouts_for_lock(cx: &mut App) {
     if !cx.has_global::<PopOutChatGlobal>() {
         return;
     }
@@ -339,6 +345,9 @@ pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
             let _ = cx.update_window(handle, |_, window, cx| {
                 let mut should_flush = false;
                 let _ = view.update(cx, |v, cx| {
+                    if v.service.snapshot().is_ok_and(|s| !s.locked) {
+                        return;
+                    }
                     if !v.locked_flushed || v.last_title != "Cloak" {
                         v.last_title = "Cloak".into();
                         v.locked_flushed = true;
@@ -355,6 +364,7 @@ pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
             if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame) {
                 save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
             }
+            let _ = entry.view.update(cx, |v, _| v.closed_cleanly = true);
             let _ = cx.update_window(entry.handle, |_, window, _| {
                 window.remove_window();
             });
@@ -795,6 +805,11 @@ impl PopOutChatWindow {
         window.on_window_should_close(cx, move |window, cx| {
             weak_should_close
                 .update(cx, |this, cx| {
+                    if !this.service.snapshot().is_ok_and(|s| !s.locked)
+                        && this.editor.read(cx).has_local_work(cx)
+                    {
+                        return false;
+                    }
                     set_pending_dock(&this.thread_id, false, cx);
                     let allow = this.editor.update(cx, |e, cx| e.close(window, cx));
                     if allow {
@@ -820,6 +835,13 @@ impl PopOutChatWindow {
                             this._stream_task = None;
                             window.remove_window();
                             return false;
+                        }
+                        if locked && !this.locked_flushed {
+                            this.last_title = "Cloak".into();
+                            this.locked_flushed = true;
+                            cx.defer_in(window, |_, win, cx| {
+                                flush_locked_window_surface(win, cx);
+                            });
                         }
                         cx.notify();
                         true
@@ -912,7 +934,7 @@ impl PopOutChatWindow {
     }
 
     fn dock_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closed_cleanly {
+        if self.closed_cleanly || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
         }
         if !self.editor.update(cx, |e, cx| e.close_for_dock(window, cx)) {
@@ -1018,10 +1040,16 @@ impl Render for PopOutChatWindow {
             if self.editor.read(cx).has_local_work(cx) {
                 if !self.locked_flushed || self.last_title != "Cloak" {
                     self.last_title = "Cloak".into();
-                    self.locked_flushed = true;
                     window.set_window_title("Cloak");
-                    window.close_all_dialogs(cx);
-                    window.blur(cx);
+                    cx.defer_in(window, |this, win, cx| {
+                        if this.service.snapshot().is_ok_and(|s| !s.locked) {
+                            return;
+                        }
+                        if !this.locked_flushed {
+                            this.locked_flushed = true;
+                            flush_locked_window_surface(win, cx);
+                        }
+                    });
                 }
                 return div()
                     .id("popout-chat-locked")

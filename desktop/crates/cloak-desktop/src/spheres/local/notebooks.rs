@@ -395,6 +395,8 @@ impl NotebookRuntimeState {
     fn clear_editor(&mut self) {
         self.edit_doc_id = None;
         self.edit_cell_id = None;
+        self.edit_cell_textarea = None;
+        self.edit_pending_sync = None;
         if let Some(mut saved) = self.edit_saved_code.take() {
             wipe_secret_string(&mut saved);
         }
@@ -754,6 +756,25 @@ fn apply_notebook_snapshot(
         .and_then(|id| snap.notebooks.iter().find(|d| d.document_id == id))
         .map_or(0, |d| d.local_document_revision);
     state.notebook_selected_doc_id = target;
+    if let Some(rt_map) = cx
+        .try_global::<NotebookRuntimeGlobal>()
+        .map(|g| g.windows.values().cloned().collect::<Vec<_>>())
+    {
+        for rt_ent in rt_map {
+            rt_ent.update(cx, |rt, _| {
+                if let (Some(ed_doc), Some(ed_cell)) =
+                    (rt.edit_doc_id.as_deref(), rt.edit_cell_id.as_deref())
+                    && let Some(cell) = snap
+                        .notebooks
+                        .iter()
+                        .find(|d| d.document_id == ed_doc)
+                        .and_then(|d| d.cells.iter().find(|c| c.cell_id == ed_cell))
+                {
+                    rt.edit_saved_code = Some(cell.code.clone());
+                }
+            });
+        }
+    }
     state.notebook_library_snapshot = Some(snap);
     state.rebuild_notebook_diff(cx);
 }

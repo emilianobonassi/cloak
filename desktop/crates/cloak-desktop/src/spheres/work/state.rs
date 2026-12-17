@@ -418,13 +418,6 @@ impl PostureCache {
             locked: s.locked,
         }
     }
-    fn update_from_snap(&mut self, s: &ServiceSnapshot) {
-        self.policy_epoch = s.policy_epoch;
-        self.service_generation = s.service_generation;
-        self.profile = s.security_profile;
-        self.offline = s.offline_session_enforced;
-        self.tor_available = s.tor_available;
-    }
 }
 
 #[derive(Default)]
@@ -1350,7 +1343,7 @@ impl WorkWorkbenchView {
                 if !exp
                     && let Some(dir) = self.service.db_path().parent()
                     && let Ok(fresh) =
-                        ArkhaiJournal::open(dir).and_then(|j| j.snapshot(pos.clone(), now))
+                        ArkhaiJournal::open(dir).and_then(|j| j.snapshot_readonly(pos.clone(), now))
                 {
                     *snap = fresh;
                 } else {
@@ -1834,9 +1827,13 @@ impl WorkWorkbenchView {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        let is_locked = self.session.read(cx).locked;
         if row.tab != WorkTabId::Taskmarket || self.break_ui_mode(cx) != BreakUiMode::Normal {
             self.select_row_id(row.id.clone(), cx);
-            if intent == TaskDetailIntent::IsolatedChat {
+            if intent == TaskDetailIntent::IsolatedChat
+                && !is_locked
+                && self.break_ui_mode(cx) == BreakUiMode::Normal
+            {
                 self.launch_isolated_taskmarket_draft_ready(&row, w, cx);
             }
             return;
@@ -1846,7 +1843,7 @@ impl WorkWorkbenchView {
             self.cache_resolved_taskmarket_detail(&res, cx);
             self.selected_item_id = Some(res.id.clone());
             self.tm.last_selected_id = Some(res.id.clone());
-            if intent == TaskDetailIntent::IsolatedChat {
+            if intent == TaskDetailIntent::IsolatedChat && !is_locked {
                 self.launch_isolated_taskmarket_draft_ready(&res, w, cx);
             } else {
                 self.error_notice = None;
@@ -2340,6 +2337,10 @@ impl WorkWorkbenchView {
         let Some(snap) = self.snapshot_or_fail(cx) else {
             return;
         };
+        if snap.locked {
+            self.sync_session_posture(&AppSession::from_snapshot(&snap), cx);
+            return;
+        }
         let online = !snap.offline_session_enforced
             && snap.security_profile == SecurityProfile::PrivateCloud;
         if spec.requires_private_cloud_online && !online {
@@ -2349,8 +2350,8 @@ impl WorkWorkbenchView {
             );
             return self.fail(m, cx);
         }
+        self.sync_session_posture(&AppSession::from_snapshot(&snap), cx);
         self.invalidate_in_flight();
-        self.last_posture.update_from_snap(&snap);
         let pos = self.posture_from_snap(&snap);
         if let Some(d) = self.proposal_drawer.as_mut() {
             d.revalidate(pos);
@@ -2695,10 +2696,13 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn load_arkhai_snapshot(&mut self, cx: &mut Cx) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let pos = Self::arkhai_posture_sess(&self.session.read(cx).clone());
         let build = move |dir: &Path, _: &Path| {
             let snap = ArkhaiJournal::open(dir)
-                .and_then(|j| j.snapshot(pos, chrono::Utc::now()))
+                .and_then(|j| j.snapshot_readonly(pos, chrono::Utc::now()))
                 .map_err(|e| e.to_string())?;
             let n = human_plural(snap.deals.len(), "deal", "deals");
             let m = format!(
@@ -3160,7 +3164,7 @@ impl WorkWorkbenchView {
             return self.fail(blk, cx);
         }
         let pos = Self::arkhai_posture_sess(&self.session.read(cx).clone());
-        match ArkhaiJournal::open(&dir).and_then(|j| j.snapshot(pos, chrono::Utc::now())) {
+        match ArkhaiJournal::open(&dir).and_then(|j| j.snapshot_readonly(pos, chrono::Utc::now())) {
             Ok(live) if live.action_graph.in_flight_tx_count > 0 => {
                 self.arkhai.snapshot = LiveLoadState::Loaded(live);
                 self.sync_tab_rows(WorkTabId::Arkhai, cx);

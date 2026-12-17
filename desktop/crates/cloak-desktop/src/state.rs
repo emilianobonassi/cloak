@@ -378,12 +378,27 @@ impl ReviewSession {
             || self.service_generation != live_service_generation;
         if key_changed {
             self.checked_acks.clear();
+            self.amount_check_result = match &new_projection.plan.semantics {
+                wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
+                    amount.atomic_u256()
+                }
+                _ => Ok(U256::ZERO),
+            };
         }
         self.proposal_id = new_projection.plan.proposal_id.clone();
         self.revision = new_projection.plan.revision;
         self.service_generation = live_service_generation;
         self.projection = new_projection;
         self.stale_banner = reason;
+    }
+
+    pub fn amount_matches_plan(&self) -> bool {
+        match &self.projection.plan.semantics {
+            wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
+                amount.atomic_u256() == self.amount_check_result
+            }
+            _ => true,
+        }
     }
 
     pub fn all_required_acks_checked(&self) -> bool {

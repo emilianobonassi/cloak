@@ -20,7 +20,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -72,9 +72,40 @@ pub fn env_override_binary(env_var: &str) -> Option<PathBuf> {
     }
 }
 
-fn find_in_rel_dirs(base: &Path, rel_dirs: &[&str], bin_names: &[&str], name_outer: bool) -> Option<PathBuf> {
+fn normalize_lexical_join(base: &Path, rel: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in base.components().chain(Path::new(rel).components()) {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                } else if out.as_os_str().is_empty() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn find_in_rel_dirs(
+    base: &Path,
+    rel_dirs: &[&str],
+    bin_names: &[&str],
+    name_outer: bool,
+) -> Option<PathBuf> {
     let check = |rel: &str, name: &str| {
-        let c = if rel.is_empty() { base.join(name) } else { base.join(rel).join(name) };
+        let dir = if rel.is_empty() {
+            base.to_path_buf()
+        } else {
+            normalize_lexical_join(base, rel)
+        };
+        let c = dir.join(name);
         c.is_file().then_some(c)
     };
     if name_outer {
@@ -212,7 +243,7 @@ pub fn locate_bundled_manifest(exe_path: Option<&Path>) -> Option<PathBuf> {
     let rels: &[&str] = &["manifest.json"];
 
     for rel in rels {
-        let p = parent.join(rel);
+        let p = normalize_lexical_join(parent, rel);
         if p.is_file() {
             return Some(p);
         }

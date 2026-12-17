@@ -68,6 +68,10 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_sphere(CloakSphere::Apps, window, cx);
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         match self.service.open_owner_review(proposal_id) {
             Ok(proj) => {
                 self.cancel_pending_presence_task(Some(cx));
@@ -81,7 +85,6 @@ impl WorkspaceWindow {
                 };
                 self.amount_input
                     .update(cx, |inp, cx| inp.set_value(default_qty, window, cx));
-                self.select_sphere(CloakSphere::Apps, window, cx);
                 let live_gen = self.session.read(cx).service_generation;
                 self.active_review = Some(ReviewSession::new(proj, live_gen));
                 window.focus(&self.review_heading_focus, cx);
@@ -105,6 +108,8 @@ impl WorkspaceWindow {
         let pgen = self.presence_request_gen;
         self.update_apps_ui(cx, |st| st.clear_stale_agent_home_presence(pgen, false));
         self.active_review = None;
+        self.amount_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         window.focus(&self.window_focus, cx);
         cx.notify();
     }
@@ -120,11 +125,17 @@ impl WorkspaceWindow {
     ) {
         match res {
             Ok(proj) => {
+                let notice = proj
+                    .operation
+                    .as_ref()
+                    .map(|op| op.status_summary.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| success_notice.to_owned());
                 let live_gen = self.session.read(cx).service_generation;
                 if let Some(r) = self.active_review.as_mut() {
                     r.replace_on_update(proj, live_gen, None);
                 }
-                self.set_session_notice(success_notice.into(), cx);
+                self.set_session_notice(notice, cx);
                 self.refresh_all_stores(cx);
             }
             Err(err) => {
@@ -140,11 +151,16 @@ impl WorkspaceWindow {
         success_notice: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         let Some(review) = self.active_review.as_ref() else {
             return;
         };
         if matches!(choice, OwnerChoice::Confirm)
-            && (!review.projection.can_execute || !review.all_required_acks_checked())
+            && (!review.projection.can_execute
+                || !review.all_required_acks_checked()
+                || !review.amount_matches_plan())
         {
             return;
         }
@@ -363,8 +379,11 @@ impl WorkspaceWindow {
         self.refresh_all_stores(cx);
     }
 
-    pub fn check_active_attempt_status(&mut self, _cx: &mut Context<Self>) {
-        let Some(_att_id) = self
+    pub fn check_active_attempt_status(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
+        let Some(att_id) = self
             .active_review
             .as_ref()
             .and_then(|r| r.projection.operation.as_ref())
@@ -372,14 +391,19 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        #[cfg(any(test, feature = "fixture-pilot"))]
-        if let Ok(proj) = self.service.check_attempt_status(&_att_id) {
-            let live_gen = self.session.read(_cx).service_generation;
-            if let Some(r) = self.active_review.as_mut() {
-                r.replace_on_update(proj, live_gen, None);
+        match self.service.check_attempt_status(&att_id) {
+            Ok(proj) => {
+                let live_gen = self.session.read(cx).service_generation;
+                if let Some(r) = self.active_review.as_mut() {
+                    r.replace_on_update(proj, live_gen, None);
+                }
+                self.refresh_all_stores(cx);
+                cx.notify();
             }
-            self.refresh_all_stores(_cx);
-            _cx.notify();
+            Err(err) => {
+                self.set_session_notice(format!("Could not check status: {err}"), cx);
+                self.refresh_all_stores(cx);
+            }
         }
     }
 
@@ -954,8 +978,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let proj = &review.projection;
         let plan = &proj.plan;
-        let confirm_enabled =
-            proj.can_execute && review.all_required_acks_checked() && !os_auth_in_progress;
+        let confirm_enabled = proj.can_execute
+            && review.all_required_acks_checked()
+            && review.amount_matches_plan()
+            && !os_auth_in_progress;
         let primary_qty = plan
             .formatted_primary_amount(locale)
             .unwrap_or_else(|| "See ordered effects below".into());

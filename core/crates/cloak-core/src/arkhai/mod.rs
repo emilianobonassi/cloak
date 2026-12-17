@@ -1177,8 +1177,32 @@ impl ArkhaiJournal {
         self.mutate(|s| Ok(Self::reconcile_st(s, now)))
     }
 
-    pub fn snapshot(&self, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
-        let (s, _) = self.journal.read_or_reconcile(|st| Self::reconcile_st(st, now) > 0).map_err(Self::map_io)?;
+    pub fn snapshot(
+        &self,
+        posture: ArkhaiNetworkPosture,
+        now: DateTime<Utc>,
+    ) -> Result<ArkhaiSnapshot, ArkhaiError> {
+        let (s, _) = self
+            .journal
+            .read_or_reconcile(|st| Self::reconcile_st(st, now) > 0)
+            .map_err(Self::map_io)?;
+        Ok(Self::build_snapshot(s, posture, now))
+    }
+
+    pub fn snapshot_readonly(
+        &self,
+        posture: ArkhaiNetworkPosture,
+        now: DateTime<Utc>,
+    ) -> Result<ArkhaiSnapshot, ArkhaiError> {
+        let s = self.journal.load_read_only().map_err(Self::map_io)?;
+        Ok(Self::build_snapshot(s, posture, now))
+    }
+
+    fn build_snapshot(
+        s: JournalState,
+        posture: ArkhaiNetworkPosture,
+        now: DateTime<Utc>,
+    ) -> ArkhaiSnapshot {
         let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
         let live_ready = s.config.live_mode && s.config.network.live_escrow_supported();
         let honesty_notice = if live_ready {
@@ -1196,7 +1220,7 @@ impl ArkhaiJournal {
         };
         let has_confirmed_live = s.deals.iter().any(|d| d.evidence_state == ArkhaiEvidenceState::LiveVerified);
         let action_graph = build_action_graph(&s, &posture, now);
-        Ok(ArkhaiSnapshot {
+        ArkhaiSnapshot {
             evidence_state: if has_confirmed_live {
                 ArkhaiEvidenceState::LiveVerified
             } else if live_ready {
@@ -1214,7 +1238,7 @@ impl ArkhaiJournal {
             deals: s.deals,
             proposals: s.proposals,
             action_graph,
-        })
+        }
     }
 
     pub fn update_config(

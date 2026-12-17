@@ -1423,6 +1423,18 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let break_mode = self.break_ui_mode(cx);
         let (offline, incognito_on) = (stamp.offline, !apps_paused);
+        let door_snap = self.service.door_gateway_snapshot();
+        let conduit_status = if stamp.locked || door_snap.suspended {
+            "Locked — suspended until unlock"
+        } else if offline {
+            "Offline — all network requests blocked"
+        } else if door_snap.running {
+            "Listening on loopback"
+        } else if apps_paused {
+            "Paused — all app requests blocked"
+        } else {
+            "Stopped"
+        };
         let worst_case = break_mode == BreakUiMode::WorstCase;
         let can_mutate = !stamp.locked && break_mode == BreakUiMode::Normal;
         let effective_hermes_wired = worst_case || ui.hermes_provider_wired;
@@ -1454,12 +1466,7 @@ impl WorkspaceWindow {
                         "Cloak Incognito Conduit",
                         Some(
                             format!(
-                                "http://127.0.0.1:{door_port} · {} · {} wired",
-                                pick(
-                                    incognito_on,
-                                    "Listening on loopback",
-                                    "Paused — all app requests blocked"
-                                ),
+                                "http://127.0.0.1:{door_port} · {conduit_status} · {} wired",
                                 human_plural(wired_count, "app", "apps")
                             )
                             .into(),
@@ -1472,7 +1479,17 @@ impl WorkspaceWindow {
                                 Switch::new("apps-incognito-hero-switch")
                                     .accessibility_label("Toggle Cloak Incognito Conduit")
                                     .checked(incognito_on)
+                                    .disabled(!can_mutate)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if this
+                                            .guard_can_mutate_apps(
+                                                "toggling Cloak Incognito Conduit",
+                                                cx,
+                                            )
+                                            .is_none()
+                                        {
+                                            return;
+                                        }
                                         let _ = this.service.handle_lifecycle_event(
                                             LifecycleEvent::DoorPaused(!*checked),
                                         );

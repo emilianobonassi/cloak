@@ -368,6 +368,11 @@ impl DesktopService {
                 message = "Unlocked with verified owner presence.".into();
             }
             LifecycleEvent::DoorPaused(paused) => {
+                if g.meta.locked {
+                    return Err(ServiceError::Locked(
+                        "Unlock Cloak before changing Connected Apps pause state.".into(),
+                    ));
+                }
                 g.meta.apps_paused = paused;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
