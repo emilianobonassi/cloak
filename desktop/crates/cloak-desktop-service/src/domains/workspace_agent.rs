@@ -266,21 +266,6 @@ pub enum GuestCheckState {
     },
 }
 
-impl GuestCheckState {
-    pub fn short_status(&self) -> &'static str {
-        match self {
-            Self::NotRun => "Not run",
-            Self::AwaitingApproval { .. } => "Approval required",
-            Self::Running { .. } => "Running in Linux guest...",
-            Self::Passed { .. } => "Passed (Linux guest)",
-            Self::Failed { .. } => "Failed",
-            Self::Cancelled => "Cancelled",
-            Self::Stale { .. } => "Stale (patch changed)",
-            Self::Unavailable { .. } => "Linux checks unavailable",
-        }
-    }
-}
-
 /// Complete host-staged patch proposal bound to a project grant generation and candidate digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedPatch {

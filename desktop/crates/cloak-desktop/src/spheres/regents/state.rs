@@ -38,7 +38,7 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_INVITE_TTL_SECS: i64 = 300;
@@ -48,46 +48,7 @@ const REGENTS_ACCOUNT_TOR_BLOCK_MSG: &str = "Regents Account & Techtree order sy
     HTTPS and does not support Tor yet. Turn off 'Route Regents lookups & SIWA over Tor' to \
     continue (zero clearnet bypass).";
 
-type RegentsAbortFn = Box<dyn FnOnce() + Send>;
-
-#[derive(Default)]
-struct RegentsAbortInner(Mutex<Option<RegentsAbortFn>>);
-
-impl Drop for RegentsAbortInner {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            cancel();
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct RegentsAbortSlot(Arc<RegentsAbortInner>);
-
-impl RegentsAbortSlot {
-    pub(crate) fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
-        let prev = self
-            .0
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(Box::new(cancel));
-        if let Some(old) = prev {
-            old();
-        }
-    }
-
-    pub(crate) fn abort_now(&self) {
-        let prev = self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(old) = prev {
-            old();
-        }
-    }
-
-    pub(crate) fn disarm(&self) {
-        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-    }
-}
+pub(crate) type RegentsAbortSlot = crate::state::AbortSlot;
 
 use cloak_desktop_service::discover_managed_tor_endpoint_in as discover_regents_tor_proxy;
 

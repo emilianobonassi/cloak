@@ -735,6 +735,10 @@ pub fn input_bar(
 }
 
 pub fn progress_bar(pct: u64, cx: &App) -> Div {
+    progress_bar_toned(pct, NoticeTone::InfoBlue, cx)
+}
+
+pub fn progress_bar_toned(pct: u64, tone: NoticeTone, cx: &App) -> Div {
     div()
         .w_full()
         .h(px(4.))
@@ -746,7 +750,7 @@ pub fn progress_bar(pct: u64, cx: &App) -> Div {
                 .h_full()
                 .w(relative((pct.min(100) as f32) / 100.0))
                 .rounded_full()
-                .bg(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()))),
+                .bg(rgb(tone.border_hex(cx.theme().is_dark()))),
         )
 }
 

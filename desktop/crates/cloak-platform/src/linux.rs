@@ -4,14 +4,13 @@
 //! and logind sleep/lock D-Bus hooks.
 
 use crate::{
-    ClipboardGuard, ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
+    ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
     GlobalHotkeyBackendStatus, GlobalHotkeyScope, GlobalHotkeySpec, OwnerPresenceAuth,
     OwnerPresenceResult, PlatformError, SandboxBackend, SecretVault, SystemLifecycleTrigger,
     normalize_hotkey_key_name,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 
 pub const LINUX_POLKIT_ACTION_AUTHORIZE_TX: &str = "sh.regents.cloak.authorize-tx";
 pub const LINUX_POLKIT_ACTION_REVEAL_KEY: &str = "sh.regents.cloak.reveal-key";
@@ -34,66 +33,6 @@ impl Default for LinuxOo7SecretVault {
         Self {
             collection_label: "default".into(),
             read_only: false,
-        }
-    }
-}
-
-impl LinuxOo7SecretVault {
-    pub fn probe_keyring_unlocked(&self) -> Result<bool, PlatformError> {
-        #[cfg(target_os = "linux")]
-        {
-            if self.collection_label.is_empty()
-                || !self
-                    .collection_label
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(PlatformError::InvalidInput(
-                    "invalid Linux Secret Service collection label".into(),
-                ));
-            }
-            let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| {
-                    PlatformError::Unavailable("D-Bus session bus unavailable".into())
-                })?;
-            if !Path::new("/usr/bin/gdbus").is_file() {
-                return Err(PlatformError::Unavailable(
-                    "gdbus unavailable to probe Freedesktop Secret Service lock state".into(),
-                ));
-            }
-            let obj_path = format!("/org/freedesktop/secrets/aliases/{}", self.collection_label);
-            let out = std::process::Command::new("/usr/bin/gdbus")
-                .env_clear()
-                .env("DBUS_SESSION_BUS_ADDRESS", bus)
-                .args([
-                    "call",
-                    "--session",
-                    "--timeout",
-                    "5",
-                    "--dest",
-                    "org.freedesktop.secrets",
-                    "--object-path",
-                    &obj_path,
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.freedesktop.Secret.Collection",
-                    "Locked",
-                ])
-                .output()
-                .map_err(|e| PlatformError::Unavailable(format!("gdbus probe failed: {e}")))?;
-            if !out.status.success() {
-                return Err(PlatformError::Unavailable(
-                    "Freedesktop Secret Service collection not reachable".into(),
-                ));
-            }
-            let text = String::from_utf8_lossy(&out.stdout);
-            Ok(text.trim() == "(<false>,)")
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(PlatformError::Unsupported("non-Linux host"))
         }
     }
 }
@@ -508,25 +447,13 @@ impl LinuxKsniTrayModel {
     }
 }
 
-#[derive(Default)]
-pub struct LinuxClipboardGuard {
-    owned_sha256: Mutex<Option<[u8; 32]>>,
-}
+crate::impl_owned_clipboard_guard!(LinuxClipboardGuard);
 
 impl LinuxClipboardGuard {
     pub fn is_wayland_session() -> bool {
         std::env::var("WAYLAND_DISPLAY")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false)
-    }
-
-    pub fn matches_owned_secret(&self, candidate: &str) -> bool {
-        let digest = crate::sha256_bytes(candidate.as_bytes());
-        self.owned_sha256
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|saved| saved == digest)
     }
 
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
@@ -548,26 +475,6 @@ impl LinuxClipboardGuard {
             }
             .into(),
         }
-    }
-}
-
-impl ClipboardGuard for LinuxClipboardGuard {
-    fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
-        *self
-            .owned_sha256
-            .lock()
-            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? =
-            Some(crate::sha256_bytes(secret.as_bytes()));
-        Ok(())
-    }
-
-    fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
-        Ok(self
-            .owned_sha256
-            .lock()
-            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
-            .take()
-            .is_some())
     }
 }
 

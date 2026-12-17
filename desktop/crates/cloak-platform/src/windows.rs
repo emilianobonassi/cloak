@@ -3,13 +3,12 @@
 //! and Win32 power/session lock hooks.
 
 use crate::{
-    ClipboardGuard, ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
+    ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
     GlobalHotkeySpec, OwnerPresenceAuth, OwnerPresenceResult, PlatformError, SandboxBackend,
     SecretVault, SystemLifecycleTrigger, normalize_hotkey_key_name,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 pub const WINDOWS_APP_USER_MODEL_ID: &str = "sh.regents.cloak";
 pub const WINDOWS_CONTROL_PIPE_NAME: &str = r"\\.\pipe\regents-cloak-control";
@@ -892,10 +891,7 @@ impl Default for WindowsTrayAdapter {
     }
 }
 
-#[derive(Default)]
-pub struct WindowsClipboardGuard {
-    owned_sha256: Mutex<Option<[u8; 32]>>,
-}
+crate::impl_owned_clipboard_guard!(WindowsClipboardGuard);
 
 impl WindowsClipboardGuard {
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
@@ -906,35 +902,6 @@ impl WindowsClipboardGuard {
             wayland_data_control_restricted: false,
             summary: "Excludes secrets from Windows Clipboard History and Cloud Sync.".into(),
         }
-    }
-
-    pub fn matches_owned_secret(&self, candidate: &str) -> bool {
-        let digest = crate::sha256_bytes(candidate.as_bytes());
-        self.owned_sha256
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|saved| saved == digest)
-    }
-}
-
-impl ClipboardGuard for WindowsClipboardGuard {
-    fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
-        *self
-            .owned_sha256
-            .lock()
-            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? =
-            Some(crate::sha256_bytes(secret.as_bytes()));
-        Ok(())
-    }
-
-    fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
-        Ok(self
-            .owned_sha256
-            .lock()
-            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
-            .take()
-            .is_some())
     }
 }
 

@@ -235,30 +235,7 @@ pub fn validate_https_endpoint(raw: &str, allow_loopback_http: bool) -> Result<U
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-                || (a == 192 && b == 0)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
+    crate::taskmarket_tempo::is_non_public_ip(ip)
 }
 
 pub fn keccak256_bytes(data: &[u8]) -> [u8; 32] {

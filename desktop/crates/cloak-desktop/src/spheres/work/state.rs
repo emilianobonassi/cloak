@@ -64,7 +64,6 @@ use cloak_core::taskmarket::{
     RichTaskDetail, RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx,
     TaskmarketDispatchError, dispatch_taskmarket_action, task_link_target,
 };
-#[cfg(unix)]
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
 #[cfg(any(debug_assertions, feature = "fixture-pilot"))]

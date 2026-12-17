@@ -672,32 +672,7 @@ struct LoopbackHttpResponse {
 }
 
 fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let rel_end = raw.get(pos..)?.windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(raw.get(pos..pos + rel_end)?).ok()?;
-        let hex_part = size_line.split(';').next()?.trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            let tail = raw.get(pos..)?;
-            if tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Some(out);
-            }
-            return None;
-        }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return None;
-        }
-        let chunk = raw.get(pos..pos.checked_add(chunk_len)?)?;
-        out.extend_from_slice(chunk);
-        pos += chunk_len;
-        if raw.get(pos..pos + 2) != Some(b"\r\n") {
-            return None;
-        }
-        pos += 2;
-    }
+    cloak_core::darkbloom_mcp::decode_chunked_body_bounded(raw, max_bytes).ok()
 }
 
 struct ParsedHttpHeaders {

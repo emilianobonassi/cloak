@@ -72,6 +72,23 @@ pub enum ShellCommand {
     Quit,
 }
 
+fn strip_and_validate_cloak_url(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > crate::MAX_DEEP_LINK_BYTES
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.contains("..")
+    {
+        return Err("Invalid or oversized deep link URL.".into());
+    }
+    crate::split_cloak_url_scheme(trimmed)
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| {
+            "Only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted."
+                .to_owned()
+        })
+}
+
 impl ShellCommand {
     /// Parses any `0.11.5` Command Wheel action ID or legacy alias into a typed `ShellCommand`.
     pub fn from_wheel_action(action_id: &str) -> Option<Self> {
@@ -126,18 +143,7 @@ impl ShellCommand {
     /// non-navigation command routes (`wheel`, `quick-bar`, `scrub-clipboard`) without collapsing
     /// them into `CloakDestination::Chat`, and rejecting privileged policy/lifecycle mutations.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > crate::MAX_DEEP_LINK_BYTES
-            || trimmed.chars().any(|c| c.is_control())
-            || trimmed.contains("..")
-        {
-            return Err("Invalid or oversized deep link URL.".into());
-        }
-        let (_, rest) = crate::split_cloak_url_scheme(trimmed).ok_or_else(|| {
-            "Only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted."
-                .to_owned()
-        })?;
+        let rest = strip_and_validate_cloak_url(raw)?;
         let route = rest
             .split('#')
             .next()
@@ -186,7 +192,7 @@ impl ShellCommand {
             },
             "quick-bar" | "quickbar" | "quick_bar" => Ok(Self::ToggleQuickBar),
             "scrub-clipboard" | "scrubclipboard" | "scrub_clipboard" => Ok(Self::ScrubClipboard),
-            _ => CloakDestination::parse_cloak_url(trimmed).map(Self::Navigate),
+            _ => CloakDestination::parse_cloak_url(raw).map(Self::Navigate),
         }
     }
 }
@@ -577,18 +583,7 @@ impl CloakDestination {
     /// Parses a `cloak://` or `cloak-dev://` URL into a lossless typed destination without
     /// echoing query secrets.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > crate::MAX_DEEP_LINK_BYTES
-            || trimmed.chars().any(|c| c.is_control())
-            || trimmed.contains("..")
-        {
-            return Err("Invalid or oversized deep link URL.".into());
-        }
-        let (_, rest) = crate::split_cloak_url_scheme(trimmed).ok_or_else(|| {
-            "Only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes are accepted."
-                .to_owned()
-        })?;
+        let rest = strip_and_validate_cloak_url(raw)?;
         let (before_frag, anchor) = match rest.split_once('#') {
             Some((head, frag)) => {
                 let a = frag.trim();

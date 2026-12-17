@@ -79,62 +79,7 @@ impl StampedNote {
     }
 }
 
-type CloudAbortFn = Box<dyn FnOnce() + Send>;
-
-struct CloudAbortInner(Mutex<Option<CloudAbortFn>>);
-
-impl Drop for CloudAbortInner {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            cancel();
-        }
-    }
-}
-
-/// Cloneable RAII-style abort slot for cancelling in-flight background Tokio HTTP tasks
-/// immediately on privacy downgrade, lock, Tor drop, route change, or window eviction.
-#[derive(Clone, Default)]
-pub struct CloudAbortSlot(Arc<CloudAbortInner>);
-
-impl Default for CloudAbortInner {
-    fn default() -> Self {
-        Self(Mutex::new(None))
-    }
-}
-
-impl fmt::Debug for CloudAbortSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let active = self.0.0.lock().map(|g| g.is_some()).unwrap_or(false);
-        f.debug_struct("CloudAbortSlot")
-            .field("active", &active)
-            .finish()
-    }
-}
-
-impl CloudAbortSlot {
-    pub fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
-        let prev = self
-            .0
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(Box::new(cancel));
-        if let Some(old) = prev {
-            old();
-        }
-    }
-
-    pub fn abort_now(&self) {
-        let prev = self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(old) = prev {
-            old();
-        }
-    }
-
-    pub fn disarm(&self) {
-        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-    }
-}
+pub type CloudAbortSlot = crate::state::AbortSlot;
 
 /// In-memory single-use OpenRouter PKCE session with redacted Debug and explicit clear.
 #[derive(Clone)]

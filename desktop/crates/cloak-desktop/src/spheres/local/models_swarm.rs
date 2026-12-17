@@ -3130,14 +3130,14 @@ async fn finish_aborted_download_inspect(
 fn bridge_tokio_oneshot<T, F>(
     bridge: &cloak_desktop_service::RuntimeBridge,
     fut: F,
-) -> std::sync::mpsc::Receiver<T>
+) -> smol::channel::Receiver<T>
 where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = smol::channel::bounded(1);
     drop(bridge.spawn(async move {
-        let _ = tx.send(fut.await);
+        let _ = tx.send(fut.await).await;
     }));
     rx
 }
@@ -3145,32 +3145,23 @@ where
 fn bridge_tokio_oneshot_abortable<T, F>(
     bridge: &cloak_desktop_service::RuntimeBridge,
     fut: F,
-) -> (std::sync::mpsc::Receiver<T>, StudioTaskAbort)
+) -> (smol::channel::Receiver<T>, StudioTaskAbort)
 where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = smol::channel::bounded(1);
     let handle = bridge.spawn(async move {
-        let _ = tx.send(fut.await);
+        let _ = tx.send(fut.await).await;
     });
-    let abort = StudioTaskAbort::new(move || handle.abort());
-    (rx, abort)
+    (rx, StudioTaskAbort::new(move || handle.abort()))
 }
 
 async fn recv_tokio_oneshot<T>(
-    rx: std::sync::mpsc::Receiver<T>,
-    bg: &BackgroundExecutor,
+    rx: smol::channel::Receiver<T>,
+    _bg: &BackgroundExecutor,
 ) -> Option<T> {
-    loop {
-        match rx.try_recv() {
-            Ok(v) => return Some(v),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                bg.timer(Duration::from_millis(25)).await;
-            }
-        }
-    }
+    rx.recv().await.ok()
 }
 
 fn percent_u64(done: u64, total: u64) -> u64 {
@@ -4688,7 +4679,7 @@ impl WorkspaceWindow {
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(mut ab) = s.studio_inspect_abort.take() {
+            if let Some(ab) = s.studio_inspect_abort.take() {
                 ab.abort_now();
             }
             s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
@@ -4973,7 +4964,7 @@ impl WorkspaceWindow {
             });
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(mut prev) = s.studio_inspect_abort.take() {
+            if let Some(prev) = s.studio_inspect_abort.take() {
                 prev.abort_now();
             }
             s.studio_inspect_abort = Some(abort);
@@ -4998,7 +4989,7 @@ impl WorkspaceWindow {
                 if s.studio_inspect_gen != captured_gen {
                     return;
                 }
-                if let Some(mut ab) = s.studio_inspect_abort.take() {
+                if let Some(ab) = s.studio_inspect_abort.take() {
                     ab.disarm();
                 }
                 s.studio_inspecting = false;
@@ -5050,7 +5041,7 @@ impl WorkspaceWindow {
             });
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
-            if let Some(mut prev) = s.studio_search_abort.take() {
+            if let Some(prev) = s.studio_search_abort.take() {
                 prev.abort_now();
             }
             s.studio_search_abort = Some(abort);
@@ -5069,7 +5060,7 @@ impl WorkspaceWindow {
                 if s.studio_search_gen != captured_gen {
                     return;
                 }
-                if let Some(mut ab) = s.studio_search_abort.take() {
+                if let Some(ab) = s.studio_search_abort.take() {
                     ab.disarm();
                 }
                 s.studio_searching = false;
@@ -5093,10 +5084,10 @@ impl WorkspaceWindow {
                 return;
             }
             s.studio_format_mlx = is_mlx;
-            if let Some(mut ab) = s.studio_inspect_abort.take() {
+            if let Some(ab) = s.studio_inspect_abort.take() {
                 ab.abort_now();
             }
-            if let Some(mut ab) = s.studio_search_abort.take() {
+            if let Some(ab) = s.studio_search_abort.take() {
                 ab.abort_now();
             }
             s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);

@@ -1365,20 +1365,6 @@ impl ConsultationTracker {
         self.status_message = "Settling payment and verifying response.".into();
         Ok(())
     }
-    pub fn mark_complete(&mut self, actual: u64, pending: u64) -> Result<(), String> {
-        if !matches!(
-            self.state,
-            ConsultationLifecycleState::Submitted | ConsultationLifecycleState::Settling
-        ) {
-            return Err("Can only complete from Submitted or Settling.".into());
-        }
-        self.state = ConsultationLifecycleState::Complete {
-            actual_charge_micro_usd: actual,
-            pending_charge_micro_usd: pending,
-        };
-        self.status_message = "Consultation complete.".into();
-        Ok(())
-    }
     pub fn cancel(&mut self) -> Result<(), String> {
         match &self.state {
             ConsultationLifecycleState::Preparing => {

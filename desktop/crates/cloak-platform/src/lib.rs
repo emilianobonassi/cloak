@@ -274,6 +274,42 @@ pub trait ClipboardGuard: Send + Sync {
     fn clear_owned_secret(&self) -> Result<bool, PlatformError>;
 }
 
+macro_rules! impl_owned_clipboard_guard {
+    ($name:ident) => {
+        #[derive(Default)]
+        pub struct $name {
+            owned_sha256: std::sync::Mutex<Option<[u8; 32]>>,
+        }
+        impl $name {
+            pub fn matches_owned_secret(&self, candidate: &str) -> bool {
+                let digest = crate::sha256_bytes(candidate.as_bytes());
+                self.owned_sha256
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|saved| saved == digest)
+            }
+        }
+        impl crate::ClipboardGuard for $name {
+            fn write_owned_secret(&self, secret: &str) -> Result<(), crate::PlatformError> {
+                *self.owned_sha256.lock().map_err(|_| {
+                    crate::PlatformError::Storage("clipboard guard poisoned".into())
+                })? = Some(crate::sha256_bytes(secret.as_bytes()));
+                Ok(())
+            }
+            fn clear_owned_secret(&self) -> Result<bool, crate::PlatformError> {
+                Ok(self
+                    .owned_sha256
+                    .lock()
+                    .map_err(|_| crate::PlatformError::Storage("clipboard guard poisoned".into()))?
+                    .take()
+                    .is_some())
+            }
+        }
+    };
+}
+pub(crate) use impl_owned_clipboard_guard;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardSafetyPosture {

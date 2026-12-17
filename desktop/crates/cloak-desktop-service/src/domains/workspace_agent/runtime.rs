@@ -37,7 +37,6 @@ use cloak_core::storage::{
     write_owner_only_atomically,
 };
 use cloak_core::task_grant::GrantCaller;
-#[cfg(unix)]
 use cloak_core::vault::WalletKind;
 use cloak_core::{
     EncryptedCredentialStore, NormalizedTokenUsage, PrivacyShield, RedactionMap, SpendLedger,

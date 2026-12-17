@@ -18,8 +18,6 @@ use crate::state::{AppSession, CloakSphere};
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Duration, Utc};
 use cloak_core::security_profile::SecurityProfile;
-#[cfg(unix)]
-#[cfg(unix)]
 use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::yukon::{
     ActiveYukonFetch, YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonFetchEvent,

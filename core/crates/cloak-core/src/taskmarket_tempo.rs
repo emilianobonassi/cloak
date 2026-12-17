@@ -133,7 +133,7 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 }
 
 #[allow(deprecated)]
-pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_private()
@@ -144,6 +144,7 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64) // CGNAT 100.64/10
+                || (v4.octets()[0] == 192 && v4.octets()[1] == 0) // RFC 6890 IETF protocol assignments
                 || v4 == Ipv4Addr::new(169, 254, 169, 254)
         }
         IpAddr::V6(v6) => {

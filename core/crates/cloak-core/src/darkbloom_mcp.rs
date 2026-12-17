@@ -42,13 +42,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// (and `DarkbloomControl.discover()` in Swift):
 /// `{"version": 1, "port": <u16>, "token": "<>=32 chars>", "pid": <u32>, "instance": "<opt>"}`.
 #[derive(Debug, Clone, Deserialize)]
-struct ConnectionFile {
-    version: u32,
-    port: u16,
-    token: String,
-    pid: u32,
+pub struct ConnectionFile {
+    pub version: u32,
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
     #[serde(default)]
-    instance: Option<String>,
+    pub instance: Option<String>,
 }
 
 pub fn darkbloom_mcp_tool_definitions() -> Vec<Value> {
@@ -538,7 +538,7 @@ fn build_action_graph(
     })
 }
 
-fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str, String)> {
+pub fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str, String)> {
     let path = connection_file_path(home_dir);
     let Some((file, meta)) = crate::storage::open_regular_file_no_follow(
         &path,
@@ -640,6 +640,10 @@ pub fn validate_model_id(raw: &str) -> Result<String, (u16, &'static str, String
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    decode_chunked_body_bounded(raw, MAX_HTTP_RESPONSE_BYTES)
+}
+
+pub fn decode_chunked_body_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut saw_terminator = false;
@@ -652,10 +656,14 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let size = usize::from_str_radix(hex_part, 16).map_err(|_| "Invalid hex chunk size")?;
         i += rel_end + 2;
         if size == 0 {
+            let tail = &raw[i..];
+            if !tail.starts_with(b"\r\n") && !tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Err("Missing terminating chunk CRLF".into());
+            }
             saw_terminator = true;
             break;
         }
-        if i.saturating_add(size) > raw.len() || out.len().saturating_add(size) > MAX_HTTP_RESPONSE_BYTES {
+        if i.saturating_add(size) > raw.len() || out.len().saturating_add(size) > max_bytes {
             return Err("Chunk exceeds response bounds".into());
         }
         out.extend_from_slice(&raw[i..i + size]);

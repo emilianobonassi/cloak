@@ -205,24 +205,6 @@ impl ImdTokenSpendPolicy {
         Ok(policy)
     }
 
-    pub fn check_spend(
-        &self,
-        chain_id: u64,
-        token_address: &str,
-        recipient: &str,
-        amount_atomic: &str,
-        mainnet_opt_in: bool,
-    ) -> Result<String, ImdJournalError> {
-        self.check_spend_with_pending(
-            chain_id,
-            token_address,
-            recipient,
-            amount_atomic,
-            [0u8; 32],
-            mainnet_opt_in,
-        )
-    }
-
     pub fn check_spend_with_pending(
         &self,
         chain_id: u64,

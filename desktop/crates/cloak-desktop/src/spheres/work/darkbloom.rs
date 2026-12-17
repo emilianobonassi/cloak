@@ -10,9 +10,7 @@ use cloak_core::app_platform::{DomainMcpCallContext, read_bounded_json};
 use cloak_core::darkbloom_mcp::dispatch_darkbloom_mcp_tool;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::storage::{
-    open_regular_file_no_follow, reject_symlink_path, write_owner_only_atomically,
-};
+use cloak_core::storage::{reject_symlink_path, write_owner_only_atomically};
 use cloak_desktop_service::ServiceSnapshot;
 use cloak_platform::PlatformCapabilities;
 use cloak_ui_kit::{
@@ -33,7 +31,6 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -41,7 +38,6 @@ use uuid::Uuid;
 const DOCS_URL: &str = "https://darkbloom.dev";
 const CONSOLE_URL: &str = "https://console.darkbloom.dev/";
 const SETTINGS_FILE: &str = "darkbloom_ui_settings.json";
-const MAX_CONN_JSON_BYTES: u64 = 4096;
 const MAX_LOOPBACK_HTTP_BYTES: usize = 2 * 1024 * 1024;
 const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -616,13 +612,7 @@ impl DarkbloomDaemonSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct DbLoopbackConn {
-    version: u32,
-    port: u16,
-    token: String,
-    pid: u32,
-}
+type DbLoopbackConn = cloak_core::darkbloom_mcp::ConnectionFile;
 
 pub(crate) struct DarkbloomProbeOutcome {
     pub telemetry: DarkbloomTelemetry,
@@ -1553,7 +1543,7 @@ fn parse_daemon_settings(state: &Value) -> Option<DarkbloomDaemonSettings> {
 fn load_verified_loopback_conn(
     home: &Path,
     expected_pid: u32,
-) -> Result<DbLoopbackConn, (u16, &'static str, String)> {
+) -> Result<cloak_core::darkbloom_mcp::ConnectionFile, (u16, &'static str, String)> {
     if expected_pid == 0 {
         return Err((
             502,
@@ -1561,101 +1551,7 @@ fn load_verified_loopback_conn(
             "Missing verified Darkbloom daemon PID.".into(),
         ));
     }
-    let path = home
-        .join(".darkbloom")
-        .join("desktop")
-        .join("connection.json");
-    let Some((file, meta)) = open_regular_file_no_follow(&path, "Darkbloom connection file")
-        .map_err(|e| {
-            (
-                403,
-                "darkbloom_connection_unsafe",
-                format!("Refusing Darkbloom connection file: {e}"),
-            )
-        })?
-    else {
-        return Err((
-            503,
-            "darkbloom_not_running",
-            "Darkbloom desktop control service is not running on this Mac.".into(),
-        ));
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let read_lmeta = || {
-            std::fs::symlink_metadata(&path).map_err(|e| {
-                (
-                    403,
-                    "darkbloom_connection_unsafe",
-                    format!("Could not verify Darkbloom connection file: {e}"),
-                )
-            })
-        };
-        let same_inode = |m: &std::fs::Metadata| {
-            !m.file_type().is_symlink()
-                && m.dev() == meta.dev()
-                && m.ino() == meta.ino()
-                && m.uid() == meta.uid()
-        };
-        let before = read_lmeta()?;
-        let owned = cloak_core::storage::unix_socket_owned_by_self(&path);
-        let after = read_lmeta()?;
-        if !owned || !same_inode(&before) || !same_inode(&after) {
-            return Err((
-                403,
-                "darkbloom_connection_unsafe",
-                "Darkbloom connection file is not owned by the current user.".into(),
-            ));
-        }
-        if (meta.mode() & 0o077) != 0 {
-            return Err((
-                403,
-                "darkbloom_connection_unsafe",
-                "Darkbloom connection file permissions must be 0600.".into(),
-            ));
-        }
-    }
-    if meta.len() > MAX_CONN_JSON_BYTES {
-        return Err((
-            403,
-            "darkbloom_connection_unsafe",
-            "Darkbloom connection file exceeds 4 KiB cap.".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CONN_JSON_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            (
-                500,
-                "darkbloom_connection_read_failed",
-                format!("Could not read Darkbloom connection file: {e}"),
-            )
-        })?;
-    if bytes.len() as u64 > MAX_CONN_JSON_BYTES {
-        return Err((
-            403,
-            "darkbloom_connection_unsafe",
-            "Darkbloom connection file exceeded size limit.".into(),
-        ));
-    }
-    let conn: DbLoopbackConn = serde_json::from_slice(&bytes).map_err(|_| {
-        (
-            502,
-            "darkbloom_connection_invalid",
-            "Darkbloom connection metadata is malformed.".into(),
-        )
-    })?;
-    let bad_tok =
-        conn.token.len() < 32 || conn.token.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
-    if conn.version != 1 || conn.port == 0 || conn.pid == 0 || bad_tok {
-        return Err((
-            502,
-            "darkbloom_connection_invalid",
-            "Invalid Darkbloom control connection metadata.".into(),
-        ));
-    }
+    let conn = cloak_core::darkbloom_mcp::load_connection(home)?;
     if conn.pid != expected_pid {
         return Err((
             409,
@@ -1667,37 +1563,7 @@ fn load_verified_loopback_conn(
 }
 
 fn decode_chunked_http(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut saw_end = false;
-    while i < raw.len() {
-        let Some(rel) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("Truncated chunk header".into());
-        };
-        let line = std::str::from_utf8(&raw[i..i + rel]).map_err(|_| "Invalid chunk header")?;
-        let hex = line.split(';').next().unwrap_or("").trim();
-        let sz = usize::from_str_radix(hex, 16).map_err(|_| "Invalid chunk size")?;
-        i += rel + 2;
-        if sz == 0 {
-            saw_end = true;
-            break;
-        }
-        if i.saturating_add(sz) > raw.len()
-            || out.len().saturating_add(sz) > MAX_LOOPBACK_HTTP_BYTES
-        {
-            return Err("Chunk exceeds response bounds".into());
-        }
-        out.extend_from_slice(&raw[i..i + sz]);
-        i += sz;
-        if i + 2 > raw.len() || &raw[i..i + 2] != b"\r\n" {
-            return Err("Missing chunk CRLF terminator".into());
-        }
-        i += 2;
-    }
-    if !saw_end {
-        return Err("Missing zero-length terminating chunk".into());
-    }
-    Ok(out)
+    cloak_core::darkbloom_mcp::decode_chunked_body_bounded(raw, MAX_LOOPBACK_HTTP_BYTES)
 }
 
 fn scrub_conn_text(raw: &str, token: &str) -> String {
@@ -2736,23 +2602,14 @@ impl WorkWorkbenchView {
             snap.security_profile,
             snap.offline_session_enforced,
         );
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = smol::channel::bounded(1);
         let join = self
             .service
             .runtime_bridge()
             .handle()
-            .spawn_blocking(move || _ = tx.send(work()));
+            .spawn_blocking(move || _ = tx.send_blocking(work()));
         let task = cx.spawn(async move |weak, cx| {
-            let out = loop {
-                match rx.try_recv() {
-                    Ok(v) => break Some(v),
-                    Err(TryRecvError::Disconnected) => break None,
-                    Err(TryRecvError::Empty) => {
-                        let t = Duration::from_millis(12);
-                        cx.background_executor().timer(t).await;
-                    }
-                }
-            };
+            let out = rx.recv().await.ok();
             let _ = weak.update(cx, |this, cx| {
                 let slot = this.darkbloom.slot(ctrl);
                 if slot.gen_id != g {

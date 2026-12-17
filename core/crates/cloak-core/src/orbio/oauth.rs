@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use rand::RngCore;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -578,35 +578,6 @@ impl OrbioOAuthManager {
         Ok(revoked)
     }
 
-    /// RFC 7591 dynamic public-client registration fallback (when a custom issuer requires registration).
-    pub async fn register_dynamic_client(
-        &self,
-        profile: SecurityProfile,
-        client_name: &str,
-        via_tor: bool,
-    ) -> Result<String, OrbioError> {
-        require_private_cloud(profile, "Orbio")?;
-        let client = self.http_client(via_tor)?;
-        let (status, body) = send_oauth_json(
-            client.post(format!("{}/api/oauth/register", self.issuer_base)).json(&json!({
-                "client_name": client_name,
-                "redirect_uris": ORBIO_ALLOWED_REDIRECT_URIS,
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "none",
-            })),
-            "RFC 7591 registration failed",
-            "RFC 7591 parse failed",
-        )
-        .await?;
-        if !(200..300).contains(&status) {
-            return Err(OrbioError::OAuthFailed(format!("RFC 7591 HTTP {status}: {body}")));
-        }
-        body.get("client_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| OrbioError::OAuthFailed("RFC 7591 response missing client_id".into()))
-    }
     /// Binds `127.0.0.1:17659` synchronously BEFORE launching the user's browser so fast redirects
     /// never race ahead of listener setup.
     pub async fn bind_loopback_callback() -> Result<TcpListener, OrbioError> {

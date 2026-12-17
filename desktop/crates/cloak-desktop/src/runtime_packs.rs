@@ -14,10 +14,6 @@ use cloak_core::storage::set_owner_only_file_permissions;
 use cloak_core::storage::{
     create_new_owner_only_file, make_owner_only_dir, reject_symlink_path, spawn_managed_child,
 };
-#[cfg(unix)]
-use cloak_core::storage::{default_runtime_dir, unix_socket_owned_by_self};
-#[cfg(unix)]
-use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::trust_bundle::sha256_file_hex;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::{
     bundled_manifest_has_matching_linux_vm_pack, is_macos_arm64_pin, is_valid_sha256_hex,
@@ -1113,46 +1109,8 @@ fn pack_err(msg: impl Into<String>) -> (RuntimePackStatus, String) {
     (RuntimePackStatus::Error(msg.clone()), msg)
 }
 
-#[cfg(unix)]
-fn is_valid_owned_unix_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    unix_socket_owned_by_self(path)
-        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
-}
-
 fn live_tor_socks_proxy(data_dir: &Path) -> Option<String> {
-    if let Ok(raw) = std::env::var("CLOAK_TOR_SOCKS_PORT")
-        && let Ok(port) = raw.trim().parse::<u16>()
-        && port > 0
-    {
-        return Some(format!("socks5h://127.0.0.1:{port}"));
-    }
-    if let Ok(raw) = std::env::var("CLOAK_TOR_SOCKS_UNIX") {
-        let trimmed = raw.trim();
-        let sock = Path::new(trimmed);
-        #[cfg(unix)]
-        let valid = !trimmed.is_empty() && is_valid_owned_unix_socket(sock);
-        #[cfg(not(unix))]
-        let valid = !trimmed.is_empty() && sock.exists();
-        if valid {
-            return Some(trimmed.to_owned());
-        }
-    }
-    #[cfg(unix)]
-    for sock in [
-        default_tor_unix_socket_path(&data_dir.join("run")),
-        default_tor_unix_socket_path(data_dir),
-        default_tor_unix_socket_path(&default_runtime_dir()),
-    ] {
-        if is_valid_owned_unix_socket(&sock)
-            && let Some(s) = sock.to_str()
-        {
-            return Some(s.to_owned());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = data_dir;
-    None
+    cloak_desktop_service::discover_managed_tor_endpoint_in(data_dir, true)
 }
 
 /// Enforces Offline Session, Local-only, and mandatory Tor rules before ANY network egress.
@@ -1455,31 +1413,6 @@ fn install_verified_staging_files(
     Ok(())
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
-        }
-    }
-}
-
 fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("Refused download URL for '{title}': {why}."));
     let trimmed = raw.trim();
@@ -1532,7 +1465,7 @@ fn validate_pack_https_url(raw: &str, title: &str) -> Result<(), String> {
         ));
     }
     if let Ok(ip) = host_low.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
+        if cloak_core::is_non_public_ip(ip) {
             return Err(format!(
                 "Refused non-public IP download host for '{title}'."
             ));

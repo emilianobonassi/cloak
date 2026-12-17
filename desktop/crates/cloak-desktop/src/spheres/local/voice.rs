@@ -305,20 +305,7 @@ fn notes_for_break_mode(live: &[VoiceNote], mode: BreakUiMode) -> Vec<VoiceNote>
 }
 
 fn progress_bar(percent: u64, tone: NoticeTone, cx: &App) -> Div {
-    let pct_f = (percent.min(100) as f32) / 100.0;
-    div()
-        .w_full()
-        .h(px(4.))
-        .rounded_full()
-        .bg(cx.theme().secondary)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(relative(pct_f))
-                .rounded_full()
-                .bg(rgb(tone.border_hex(cx.theme().is_dark()))),
-        )
+    cloak_ui_kit::progress_bar_toned(percent, tone, cx)
 }
 
 fn dismissible_notice_row(

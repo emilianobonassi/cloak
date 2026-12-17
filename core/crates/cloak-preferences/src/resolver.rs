@@ -100,20 +100,6 @@ impl ResolvedPreferences {
             text: self.composed_text.clone(),
         })
     }
-
-    pub fn compact_summary(&self) -> String {
-        if !self.personalization_active {
-            return "Preferences off".into();
-        }
-        let n = self.selected_items.len();
-        if n == 0 {
-            "On this device · 0 preferences".into()
-        } else if n == 1 {
-            "On this device · 1 preference".into()
-        } else {
-            format!("On this device · {n} preferences")
-        }
-    }
 }
 
 /// Strictly read-only preview returning eligible/omitted preferences, reasons, and byte budget.

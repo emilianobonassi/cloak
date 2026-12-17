@@ -247,31 +247,7 @@ impl RecipesSubTab {
     }
 }
 
-/// Aborts an in-flight Tokio background HTTP task (e.g., Hugging Face inspection/search)
-/// immediately on policy downgrade, session lock, format switch, or window close (Invariant #5).
-pub(crate) struct StudioTaskAbort(Option<Box<dyn FnOnce() + Send>>);
-
-impl StudioTaskAbort {
-    pub(crate) fn new(abort: impl FnOnce() + Send + 'static) -> Self {
-        Self(Some(Box::new(abort)))
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-
-    pub(crate) fn abort_now(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
-}
-
-impl Drop for StudioTaskAbort {
-    fn drop(&mut self) {
-        self.abort_now();
-    }
-}
+pub(crate) type StudioTaskAbort = crate::state::AbortSlot;
 
 /// Verified fresh passage opened from a `Local -> Recipes` match or comparison finding.
 #[derive(Debug, Clone)]
@@ -744,10 +720,10 @@ impl LocalUiState {
             self.website_import_phase = WebsiteImportPhase::Idle;
         }
         self.website_import_gen = self.website_import_gen.saturating_add(1);
-        if let Some(mut ab) = self.studio_inspect_abort.take() {
+        if let Some(ab) = self.studio_inspect_abort.take() {
             ab.abort_now();
         }
-        if let Some(mut ab) = self.studio_search_abort.take() {
+        if let Some(ab) = self.studio_search_abort.take() {
             ab.abort_now();
         }
         self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
@@ -922,10 +898,10 @@ impl LocalUiState {
                 self.website_import_phase = WebsiteImportPhase::Idle;
             }
             self.website_import_gen = self.website_import_gen.saturating_add(1);
-            if let Some(mut ab) = self.studio_inspect_abort.take() {
+            if let Some(ab) = self.studio_inspect_abort.take() {
                 ab.abort_now();
             }
-            if let Some(mut ab) = self.studio_search_abort.take() {
+            if let Some(ab) = self.studio_search_abort.take() {
                 ab.abort_now();
             }
             if self.studio_searching || self.studio_inspecting {

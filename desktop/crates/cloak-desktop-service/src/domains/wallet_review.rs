@@ -2098,10 +2098,7 @@ pub mod private_funds_policy {
     use cloak_core::security_profile::SecurityProfile;
     use cloak_core::zama::ZAMA_MAINNET_AUDITED;
     use serde::{Deserialize, Serialize};
-    use sha2::{Digest as _, Sha256};
     use std::collections::BTreeSet;
-    use std::fs;
-    use std::path::Path;
     use uuid::Uuid;
     use wallet_clear_sign_core::{
         DecodedEvmCall, SAFE_MULTISEND_CALL_ONLY_V141_HEX, SafeTxHashesCore, SafeTxInputCore, U256,
@@ -2810,21 +2807,6 @@ pub mod private_funds_policy {
             }
             Ok(())
         }
-
-        pub fn check_and_reserve(&mut self, idem: &str, amount_cents: u64) -> Result<(), String> {
-            let today = Self::today_utc();
-            if self.day_key_utc != today {
-                self.day_key_utc = today;
-                self.spent_cents = 0;
-            }
-            self.check_would_fit(idem, amount_cents)?;
-            self.spent_cents = self
-                .spent_cents
-                .checked_add(amount_cents)
-                .ok_or("Daily EUR cap overflow.")?;
-            self.seen_idempotency_keys.insert(idem.to_owned());
-            Ok(())
-        }
     }
 
     fn looks_like_iban_candidate(raw: &str) -> bool {
@@ -3000,47 +2982,6 @@ pub mod private_funds_policy {
                 backup_sha256_prefix: format!("sha256:{}…", &k[..12]),
                 binary_sha256_prefix: format!("sha256:{}…", &b[..12]),
             })
-        }
-
-        /// Verifies an actual pinned SEAL binary and 0600 encrypted backup file on disk using
-        /// SHA-256 (refusing symlinks, missing files, digest mismatches, and wide Unix modes).
-        pub fn verify_files_on_disk(
-            binary_path: &Path,
-            expected_binary_sha256: &str,
-            backup_path: &Path,
-        ) -> Result<Self, String> {
-            let hash_regular =
-                |p: &Path, require_0600: bool, label: &str| -> Result<String, String> {
-                    let meta = fs::symlink_metadata(p)
-                        .map_err(|_| format!("{label} not found on disk ({}).", p.display()))?;
-                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                        return Err(format!("{label} must be a regular non-symlink file."));
-                    }
-                    if meta.len() == 0 {
-                        return Err(format!("{label} is empty."));
-                    }
-                    #[cfg(unix)]
-                    if require_0600 {
-                        use std::os::unix::fs::PermissionsExt;
-                        if (meta.permissions().mode() & 0o077) != 0 {
-                            return Err(format!("{label} must have owner-only 0600 permissions."));
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    let _ = require_0600;
-                    let bytes = fs::read(p).map_err(|e| format!("Failed reading {label}: {e}"))?;
-                    Ok(hex::encode(Sha256::digest(&bytes)))
-                };
-            let bin_digest = hash_regular(binary_path, false, "Pinned SEAL binary")?;
-            let exp = expected_binary_sha256
-                .trim()
-                .strip_prefix("sha256:")
-                .unwrap_or(expected_binary_sha256.trim());
-            if !bin_digest.eq_ignore_ascii_case(exp) {
-                return Err("Pinned SEAL binary SHA-256 mismatch; refusing backup check.".into());
-            }
-            let bkp_digest = hash_regular(backup_path, true, "Encrypted SEAL backup")?;
-            Self::verify_with_binary(&bin_digest, &bkp_digest)
         }
     }
 

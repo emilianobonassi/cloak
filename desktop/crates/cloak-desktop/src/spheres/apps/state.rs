@@ -125,42 +125,7 @@ impl Default for DoorGatewayPolicy {
 }
 
 /// Shared one-shot cancellation handle backed by `Drop` on the last clone.
-struct CancelOnDrop(Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.lock()
-            && let Some(cancel_fn) = guard.take()
-        {
-            cancel_fn();
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CancelHandle(Arc<CancelOnDrop>);
-
-impl fmt::Debug for CancelHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CancelHandle(..)")
-    }
-}
-
-impl CancelHandle {
-    pub fn new(cancel_fn: impl FnOnce() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CancelOnDrop(Mutex::new(Some(Box::new(
-            cancel_fn,
-        ))))))
-    }
-
-    pub fn cancel(&self) {
-        if let Ok(mut guard) = self.0.0.lock()
-            && let Some(cancel_fn) = guard.take()
-        {
-            cancel_fn();
-        }
-    }
-}
+pub type CancelHandle = crate::state::AbortSlot;
 
 #[derive(Default)]
 struct OneTimeLeaseSecretInner {

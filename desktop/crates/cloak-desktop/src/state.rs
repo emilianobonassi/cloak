@@ -412,3 +412,62 @@ impl ReviewSession {
         self.amount_check_result = parse_checked_decimal(text, decimals);
     }
 }
+
+#[derive(Default)]
+struct AbortSlotInner(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl Drop for AbortSlotInner {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cancel();
+        }
+    }
+}
+
+/// Cloneable, `Send + Sync` RAII abort slot cancelling any armed callback on replace or final drop.
+#[derive(Clone, Default)]
+pub struct AbortSlot(std::sync::Arc<AbortSlotInner>);
+
+impl std::fmt::Debug for AbortSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active = self.0.0.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_struct("AbortSlot")
+            .field("active", &active)
+            .finish()
+    }
+}
+
+impl AbortSlot {
+    pub fn new(cancel: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(AbortSlotInner(std::sync::Mutex::new(
+            Some(Box::new(cancel)),
+        ))))
+    }
+
+    pub fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
+        let prev = self
+            .0
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Box::new(cancel));
+        if let Some(old) = prev {
+            old();
+        }
+    }
+
+    pub fn abort_now(&self) {
+        let prev = self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = prev {
+            old();
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.abort_now();
+    }
+
+    pub fn disarm(&self) {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
