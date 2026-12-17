@@ -1303,20 +1303,35 @@ struct AztecWalletTests {
         let fp = "0123456789abcdef"
         let now = Date(timeIntervalSince1970: 1_797_411_000)
 
-        // Mainnet create is strictly blocked with 403
+        // Mainnet, status action, all-zero fingerprint, and testnet clearnet are strictly blocked
         #expect(throws: AztecZkTlsStoreError.self) {
             _ = try store.createSession(
                 AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-mainnet"),
                 recipientAddress: nil, desktopFingerprint: fp, torRouted: true, now: now
             )
         }
-        // Testnet clearnet create is strictly blocked with 403
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.createSession(
+                AztecZkTlsCreateRequest(action: .status, fiatAmountMinor: 4_000, network: "aztec-sandbox"),
+                recipientAddress: nil, desktopFingerprint: fp, torRouted: false, now: now
+            )
+        }
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.createSession(
+                AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-sandbox"),
+                recipientAddress: nil, desktopFingerprint: "0000000000000000", torRouted: false, now: now
+            )
+        }
         #expect(throws: AztecZkTlsStoreError.self) {
             _ = try store.createSession(
                 AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-testnet"),
                 recipientAddress: nil, desktopFingerprint: fp, torRouted: false, now: now
             )
         }
+        #expect(AztecZkTlsPrivacyGuard.normalizeRevtag("...") == nil)
+        #expect(AztecZkTlsPrivacyGuard.normalizeRevtag(".alice") == nil)
+        #expect(AztecZkTlsPrivacyGuard.normalizeRevtag("alice.") == nil)
+        #expect(AztecZkTlsPrivacyGuard.normalizeRevtag("al..ice") == nil)
 
         // Create valid sandbox session & verify QR round-trips across all 4 canonical formats
         let l2Addr = "0x1a2b3c4d5e6f708192a3b4c5d6e7f809102132435465768798a9bacbdcedfe01"
@@ -1325,9 +1340,10 @@ struct AztecWalletTests {
                 action: .fund, fiatCurrency: .eur, fiatAmountMinor: 4_000, targetAsset: .oxdai,
                 network: "aztec-sandbox", zkTlsScheme: .peerTeeNitroV3, revolutRevtag: "@Alice.Pay", memoTag: "Dinner"
             ),
-            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: true, now: now
+            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: false, now: now
         )
         #expect(session.status == .intentReady)
+        #expect(!session.torRouted)
         #expect(session.aztecRecipientShort == "0x1a2b..fe01")
         #expect(session.revolutPayUrl == "https://revolut.me/alice.pay")
         #expect(AztecZkTlsPrivacyGuard.isValidSha256Digest(session.intentHash))
@@ -1336,9 +1352,25 @@ struct AztecWalletTests {
         let ptr = try #require(AztecHandoffQRCodec.parse(qrUrl))
         #expect(ptr.sessionId == session.sessionId && ptr.fingerprint == fp && ptr.network == "aztec-sandbox")
         #expect(AztecHandoffQRCodec.parse(qrUrl.replacingOccurrences(of: "regentsmobile://", with: "cloak://")) == ptr)
-        #expect(AztecHandoffQRCodec.parse(qrUrl.replacingOccurrences(of: "regentsmobile://aztec-handoff", with: "https://regents.sh/mobile/aztec-handoff")) == ptr)
+        let universalQR = qrUrl.replacingOccurrences(
+            of: "regentsmobile://aztec-handoff",
+            with: "https://regents.sh/mobile/aztec-handoff"
+        )
+        #expect(AztecHandoffQRCodec.parse(universalQR) == ptr)
         let jsonQR = try #require(AztecHandoffQRCodec.encodeJSON(pointer: ptr))
         #expect(AztecHandoffQRCodec.parse(jsonQR) == ptr)
+        #expect(AztecHandoffQRCodec.parse(qrUrl.replacingOccurrences(of: fp, with: "0000000000000000")) == nil)
+        #expect(AztecHandoffQRCodec.parse(universalQR + "#frag") == nil)
+        #expect(
+            AztecHandoffQRCodec.parse(
+                universalQR.replacingOccurrences(of: "https://regents.sh", with: "https://u:p@regents.sh")
+            ) == nil
+        )
+        #expect(
+            AztecHandoffQRCodec.parse(
+                universalQR.replacingOccurrences(of: "https://regents.sh", with: "https://regents.sh:8443")
+            ) == nil
+        )
 
         // Bank PII / cookie / IBAN / HTML / 64-hex private key leak guard
         #expect(AztecZkTlsPrivacyGuard.containsSensitiveBankOrSecretLeak("Cookie: revolut_session=abc"))
@@ -1359,8 +1391,12 @@ struct AztecWalletTests {
             ),
             proofPayloadBase64: badProofData.base64EncodedString(), localProofVerified: true, networkMode: "tor_only"
         )
+        let posture = "sha256:" + String(repeating: "9", count: 64)
         #expect(throws: AztecZkTlsStoreError.self) {
-            _ = try store.submitProof(sessionId: session.sessionId, badSub, policyEpoch: 5, postureHash: "sha256:" + String(repeating: "9", count: 64), now: now)
+            _ = try store.submitProof(
+                sessionId: session.sessionId, badSub, policyEpoch: 5,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
         }
 
         // Valid proof succeeds, persists durably at 0o600, mints ApprovalBindingV3, and blocks nullifier replay
@@ -1374,24 +1410,67 @@ struct AztecWalletTests {
                 fiatCurrency: "EUR", fiatAmountMinor: 4_000, timestampBucket: 1_797_411_000,
                 recipientCommitment: session.recipientCommitment
             ),
-            proofPayloadBase64: goodProofData.base64EncodedString(), localProofVerified: true, networkMode: "tor_only"
+            proofPayloadBase64: goodProofData.base64EncodedString(), localProofVerified: true, networkMode: "sandbox_loopback"
         )
+        // Reject policyEpoch 0, invalid postureHash, scheme mismatch, and stale timestampBucket
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.prepareProof(
+                sessionId: session.sessionId, goodSub, policyEpoch: 0,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
+        }
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.prepareProof(
+                sessionId: session.sessionId, goodSub, policyEpoch: 5,
+                postureHash: "preview-not-authoritative", desktopTorRouted: false, now: now
+            )
+        }
+        let wrongScheme = AztecZkTlsProofSubmission(
+            sessionId: session.sessionId, proofScheme: .zkTlsNotaryV1, notaryLabel: "Notary",
+            proofCommitment: goodSub.proofCommitment, nullifierHash: nullifier,
+            publicSignals: goodSub.publicSignals, proofPayloadBase64: goodSub.proofPayloadBase64,
+            localProofVerified: true, networkMode: "sandbox_loopback"
+        )
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.prepareProof(
+                sessionId: session.sessionId, wrongScheme, policyEpoch: 5,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
+        }
+        let staleTs = AztecZkTlsProofSubmission(
+            sessionId: session.sessionId, proofScheme: .peerTeeNitroV3, notaryLabel: "Notary",
+            proofCommitment: goodSub.proofCommitment, nullifierHash: nullifier,
+            publicSignals: AztecZkTlsPublicSignals(
+                fiatCurrency: "EUR", fiatAmountMinor: 4_000, timestampBucket: 1_700_000_000,
+                recipientCommitment: session.recipientCommitment
+            ),
+            proofPayloadBase64: goodSub.proofPayloadBase64, localProofVerified: true, networkMode: "sandbox_loopback"
+        )
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try store.prepareProof(
+                sessionId: session.sessionId, staleTs, policyEpoch: 5,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
+        }
+
         let (updated, approval) = try store.submitProof(
             sessionId: session.sessionId, goodSub, policyEpoch: 5,
-            postureHash: "sha256:" + String(repeating: "9", count: 64), now: now
+            postureHash: posture, desktopTorRouted: false, now: now
         )
         #expect(updated.status == .awaitingDesktopApproval)
         #expect(updated.revision == 2)
+        #expect(!updated.localProofVerified && !updated.torRouted)
         #expect(approval.schemaVersion == 3 && approval.stage == "claimOrFund" && approval.kind == .aztecZkTlsFund)
         #expect(approval.aztecZkTlsMetadata?.proofCommitment == goodSub.proofCommitment)
+        #expect(approval.aztecZkTlsMetadata?.localProofVerified == false)
         #expect(approval.artifactOrArgsSha256.map(AztecZkTlsPrivacyGuard.isValidSha256Digest) == true)
 
-        // Fresh store instance reads persisted state & rejects nullifier replay on a second session
+        // Fresh store instance reads persisted state & rejects nullifier replay on same network
         let reloaded = AztecZkTlsHandoffStore(fileURL: fileURL)
         #expect(reloaded.session(id: session.sessionId, now: now)?.status == .awaitingDesktopApproval)
         let session2 = try reloaded.createSession(
             AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-sandbox"),
-            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: true, now: now
+            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: false, now: now
         )
         let replaySub = AztecZkTlsProofSubmission(
             sessionId: session2.sessionId, proofScheme: .peerTeeNitroV3, notaryLabel: "Peer Nitro Attester",
@@ -1400,18 +1479,92 @@ struct AztecWalletTests {
                 fiatCurrency: "EUR", fiatAmountMinor: 4_000, timestampBucket: 1_797_411_000,
                 recipientCommitment: session2.recipientCommitment
             ),
+            proofPayloadBase64: goodProofData.base64EncodedString(), localProofVerified: true, networkMode: "sandbox_loopback"
+        )
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try reloaded.submitProof(
+                sessionId: session2.sessionId, replaySub, policyEpoch: 5,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
+        }
+
+        // Same nullifier is isolated across networks (testnet accepts when desktopTorRouted == true; rejects when false)
+        let testnetSession = try reloaded.createSession(
+            AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-testnet"),
+            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: true, now: now
+        )
+        let testnetSub = AztecZkTlsProofSubmission(
+            sessionId: testnetSession.sessionId, proofScheme: .peerTeeNitroV3, notaryLabel: "Peer Nitro Attester",
+            proofCommitment: goodSub.proofCommitment, nullifierHash: nullifier,
+            publicSignals: AztecZkTlsPublicSignals(
+                fiatCurrency: "EUR", fiatAmountMinor: 4_000, timestampBucket: 1_797_411_000,
+                recipientCommitment: testnetSession.recipientCommitment
+            ),
             proofPayloadBase64: goodProofData.base64EncodedString(), localProofVerified: true, networkMode: "tor_only"
         )
         #expect(throws: AztecZkTlsStoreError.self) {
-            _ = try reloaded.submitProof(sessionId: session2.sessionId, replaySub, policyEpoch: 5, postureHash: "sha256:" + String(repeating: "9", count: 64), now: now)
+            _ = try reloaded.submitProof(
+                sessionId: testnetSession.sessionId, testnetSub, policyEpoch: 5,
+                postureHash: posture, desktopTorRouted: false, now: now
+            )
         }
+        let (tnUpdated, _) = try reloaded.submitProof(
+            sessionId: testnetSession.sessionId, testnetSub, policyEpoch: 5,
+            postureHash: posture, desktopTorRouted: true, now: now
+        )
+        #expect(tnUpdated.status == .awaitingDesktopApproval && tnUpdated.torRouted)
 
-        // Approval reconciliation settles preview note and bumps revision
+        // Approval reconciliation without real noteCommitment records honest approvedPreviewStub (no synthetic note)
         let approvalId = try #require(updated.approvalId)
         let reconciled = try reloaded.reconcileApproval(approvalId: approvalId, approved: true, now: now)
         let settled = try #require(reconciled)
-        #expect(settled.status == .settledShielded && settled.revision == 3)
-        #expect(settled.noteCommitment.map(AztecZkTlsPrivacyGuard.isValidSha256Digest) == true)
+        #expect(settled.status == .approvedPreviewStub && settled.revision == 3)
+        #expect(settled.noteCommitment == nil && settled.txHash == nil)
+
+        // Corrupt store file refuses writes rather than wiping spent nullifiers
+        let corruptURL = dir.appending(path: "corrupt.json")
+        try Data("{not-json".utf8).write(to: corruptURL)
+        let corruptStore = AztecZkTlsHandoffStore(fileURL: corruptURL)
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try corruptStore.createSession(
+                AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-sandbox"),
+                recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: false, now: now
+            )
+        }
+
+        // Nullifier log never FIFO-evicts when full
+        let cappedURL = dir.appending(path: "capped.json")
+        let cappedStore = AztecZkTlsHandoffStore(fileURL: cappedURL, maxNullifiersPerNetwork: 1)
+        let c1 = try cappedStore.createSession(
+            AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-sandbox"),
+            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: false, now: now
+        )
+        _ = try cappedStore.submitProof(
+            sessionId: c1.sessionId,
+            AztecZkTlsProofSubmission(
+                sessionId: c1.sessionId, proofScheme: .peerTeeNitroV3, notaryLabel: "Notary",
+                proofCommitment: goodSub.proofCommitment, nullifierHash: "sha256:" + String(repeating: "3", count: 64),
+                publicSignals: goodSub.publicSignals, proofPayloadBase64: goodSub.proofPayloadBase64,
+                localProofVerified: true, networkMode: "sandbox_loopback"
+            ),
+            policyEpoch: 5, postureHash: posture, desktopTorRouted: false, now: now
+        )
+        let c2 = try cappedStore.createSession(
+            AztecZkTlsCreateRequest(fiatAmountMinor: 4_000, network: "aztec-sandbox"),
+            recipientAddress: l2Addr, desktopFingerprint: fp, torRouted: false, now: now
+        )
+        #expect(throws: AztecZkTlsStoreError.self) {
+            _ = try cappedStore.submitProof(
+                sessionId: c2.sessionId,
+                AztecZkTlsProofSubmission(
+                    sessionId: c2.sessionId, proofScheme: .peerTeeNitroV3, notaryLabel: "Notary",
+                    proofCommitment: goodSub.proofCommitment, nullifierHash: "sha256:" + String(repeating: "4", count: 64),
+                    publicSignals: goodSub.publicSignals, proofPayloadBase64: goodSub.proofPayloadBase64,
+                    localProofVerified: true, networkMode: "sandbox_loopback"
+                ),
+                policyEpoch: 5, postureHash: posture, desktopTorRouted: false, now: now
+            )
+        }
     }
 }
 

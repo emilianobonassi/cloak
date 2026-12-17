@@ -523,8 +523,8 @@ func TestAztecZkTlsHandoffRoutesSummaryAndApprovalBindingV3(t *testing.T) {
 			IsPreviewNetwork: true, FiatRail: "revolut", FiatAmountDisplay: "EUR 40.00",
 			ZkTlsScheme: "peer_tee_nitro_v3", NotaryLabel: "Peer Nitro Attester",
 			ProofCommitment: digestHex, NullifierHash: nullifierHex,
-			AztecRecipientShort: &shortAddr, TorRouted: true, LocalProofVerified: true,
-			Warnings: []string{"Preview network"},
+			AztecRecipientShort: &shortAddr, TorRouted: false, LocalProofVerified: false,
+			Warnings: []string{"Unverified preview handoff stub"},
 		},
 	}
 	rec := mustControl(t, srv, command{Command: "approval-create", Approval: good}).(*approvalRecord)
@@ -552,6 +552,27 @@ func TestAztecZkTlsHandoffRoutesSummaryAndApprovalBindingV3(t *testing.T) {
 		t.Fatal("expected clearnet aztec-testnet approval to be rejected")
 	}
 
+	badMissingMeta := *good
+	badMissingMeta.ID = "11111111-2222-4333-8444-555555555558"
+	badMissingMeta.AztecZkTlsMetadata = nil
+	if _, err := srv.control(command{Command: "approval-create", Approval: &badMissingMeta}); err == nil {
+		t.Fatal("expected aztec zkTLS approval without metadata to be rejected")
+	}
+
+	badSchema := *good
+	badSchema.ID = "11111111-2222-4333-8444-555555555559"
+	badSchema.SchemaVersion = 2
+	if _, err := srv.control(command{Command: "approval-create", Approval: &badSchema}); err == nil {
+		t.Fatal("expected aztec zkTLS approval without schemaVersion 3 to be rejected")
+	}
+
+	badEpoch := *good
+	badEpoch.ID = "11111111-2222-4333-8444-55555555555a"
+	badEpoch.PolicyEpoch = 0
+	if _, err := srv.control(command{Command: "approval-create", Approval: &badEpoch}); err == nil {
+		t.Fatal("expected aztec zkTLS approval with policyEpoch 0 to be rejected")
+	}
+
 	// Route /v1/wallets/aztec/handoffs* through companion broker + enforce 256 KiB proof limit
 	sid := "550e8400-e29b-41d4-a716-446655440000"
 	done := make(chan struct{})
@@ -572,7 +593,8 @@ func TestAztecZkTlsHandoffRoutesSummaryAndApprovalBindingV3(t *testing.T) {
 				code := 200
 				switch del.Request.Operation {
 				case "aztec-handoffs-list":
-					body = []byte(`{"handoffs":[],"network":"aztec-sandbox","isPreviewNetwork":true,"pxeReady":false,"torPosture":"connected","revolutRailEnabled":true}`)
+					body = []byte(`{"handoffs":[],"network":"aztec-sandbox","isPreviewNetwork":true,` +
+						`"pxeReady":false,"torPosture":"offline","revolutRailEnabled":true}`)
 				case "aztec-handoff-create":
 					code = 201
 					body = []byte(`{"sessionId":"` + sid + `","status":"intent_ready"}`)
@@ -610,8 +632,13 @@ func TestAztecZkTlsHandoffRoutesSummaryAndApprovalBindingV3(t *testing.T) {
 	verifySignature(t, tok, proofW.Body.Bytes(), proofW.Header().Get("X-Cloak-Signature"))
 	<-done
 
-	// Oversized (>256 KiB) proof rejected with 413 before reaching desktop
+	// Unauthenticated requests MUST fail with 401 before body read (no 413) or UUID routing (no 404)
 	big := map[string]any{"sessionId": sid, "proofPayloadBase64": strings.Repeat("A", (260 << 10))}
+	wantStatus(t, doReq(srv, "", "POST", "/v1/wallets/aztec/handoffs/"+sid+"/proof", big), 401)
+	wantStatus(t, doReq(srv, "", "GET", "/v1/wallets/aztec/handoffs/not-a-uuid", nil), 401)
+	wantStatus(t, doReq(srv, "wrong-token", "POST", "/v1/wallets/aztec/handoffs", "{bad"), 401)
+
+	// Authenticated oversized (>256 KiB) proof rejected with 413 before reaching desktop
 	wantStatus(t, doReq(srv, tok, "POST", "/v1/wallets/aztec/handoffs/"+sid+"/proof", big), 413)
 	// Invalid session UUID returns 404
 	wantStatus(t, doReq(srv, tok, "GET", "/v1/wallets/aztec/handoffs/not-a-uuid", nil), 404)

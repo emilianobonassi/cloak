@@ -53,7 +53,7 @@ function QrSvg({ payload }: { payload: string }) {
 
 export function AztecWalletView({
   isVisible = true,
-  desktopFingerprint = "0000000000000000",
+  desktopFingerprint,
   onOpenEvm,
   onAnnounce,
 }: {
@@ -98,6 +98,10 @@ export function AztecWalletView({
 
   const handleCreateHandoff = () => {
     setHandoffError(null);
+    if (!desktopFingerprint) {
+      setHandoffError("Revolut zkTLS handoffs are unavailable on Windows/Linux until the runtime pack ships.");
+      return;
+    }
     const sid = crypto.randomUUID().toLowerCase();
     const res = createPreviewRevolutHandoff({
       sessionId: sid,
@@ -146,10 +150,14 @@ export function AztecWalletView({
       </SectionCard>
 
       <SectionCard
-        title="Revolut -> Private Aztec (zkTLS + Mobile Handoff)"
-        subtitle="Generate a minimal-info QR for Regents Mobile (iOS or Android) without exposing banking credentials."
+        title="Revolut -> Private Aztec (Unavailable on Windows/Linux)"
+        subtitle="Preview stub requires macOS desktop companion and the Aztec runtime pack."
         className="p-5 space-y-4"
       >
+        <AlertBanner tone="info" title="Runtime Pack Pending">
+          Local QR creation is disabled on Windows &amp; Linux while the companion backend returns{" "}
+          <code>501 aztec_pack_pending</code>. Use macOS dev preview once the runtime pack is installed.
+        </AlertBanner>
         {handoffError && <AlertBanner tone="warn" title="Handoff Validation">{handoffError}</AlertBanner>}
         <div className="grid gap-3 sm:grid-cols-2">
           <FormRow label="Fiat Currency">
@@ -216,8 +224,14 @@ export function AztecWalletView({
           </FormRow>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className="cloak-btn-primary" onClick={handleCreateHandoff}>
-            Create Mobile Handoff QR
+          <button
+            type="button"
+            className="cloak-btn-primary opacity-60 cursor-not-allowed"
+            disabled
+            title="Disabled until the Windows/Linux Aztec runtime pack ships"
+            onClick={handleCreateHandoff}
+          >
+            Create Mobile Handoff QR (macOS Dev Only)
           </button>
         </div>
 

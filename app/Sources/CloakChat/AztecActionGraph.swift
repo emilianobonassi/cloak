@@ -365,10 +365,16 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
                 readyHint: "Quotes DAI/USDC/USDT (< $2,500 guidance) and jumps to Cloak EVM Wallet."
             ),
             node(
-                .zkMoneyRevolutHandoff, surface: "zkmoney", "Revolut zkTLS -> Private Aztec mobile handoff",
-                readyState: .needsHumanApproval,
-                blockers: s.network == .testnet && !s.online ? [offlineMsg] : [],
-                readyHint: "Create a minimal-info QR for Regents Mobile to verify a Revolut zkTLS payment proof."
+                .zkMoneyRevolutHandoff, surface: "zkmoney",
+                "Revolut zkTLS -> Private Aztec mobile handoff (preview stub)",
+                readyState: AztecZkTlsPrivacyGuard.isPreviewStubEnabled
+                    ? (s.network == .testnet && !s.online ? .blocked : .needsHumanApproval)
+                    : .blocked,
+                blockers: AztecZkTlsPrivacyGuard.isPreviewStubEnabled
+                    ? (s.network == .testnet && !s.online ? [offlineMsg] : [])
+                    : ["Unverified preview handoff stub is disabled in production builds."],
+                readyHint: "Dev preview stub: creates a minimal-info QR for Regents Mobile; "
+                    + "desktop checks SHA-256 commitment only (no live verifier or PXE settlement yet)."
             ),
         ]
 
@@ -512,6 +518,8 @@ public struct AztecActionGraph: Codable, Equatable, Sendable {
             ],
             "revolutZkTls": [
                 "capability": "aztec-zktls",
+                "enabled": AztecZkTlsPrivacyGuard.isPreviewStubEnabled && (input.network == .sandbox || input.online),
+                "isPreviewStub": true,
                 "wireNetwork": AztecZkTlsPrivacyGuard.wireNetwork(for: input.network),
                 "isPreviewNetwork": input.network != .mainnet,
                 "supportedCurrencies": AztecFiatCurrency.allCases.map(\.rawValue),

@@ -739,7 +739,11 @@ func validSha256Prefixed(raw string) bool {
 }
 
 func validateOptionalAztecZkTlsMetadata(kind string, meta *aztecZkTlsApprovalMetadata) error {
+	isAztecKind := kind == "aztec_zktls_fund" || kind == "aztec_zktls_claim"
 	if meta == nil {
+		if isAztecKind {
+			return errors.New("aztec zkTLS approval requires aztecZkTlsMetadata")
+		}
 		return nil
 	}
 	if !allowedAztecNetworks[meta.Network] || !meta.IsPreviewNetwork {
@@ -758,9 +762,6 @@ func validateOptionalAztecZkTlsMetadata(kind string, meta *aztecZkTlsApprovalMet
 		!nonEmptyBounded(meta.FiatRail, 32) || !nonEmptyBounded(meta.FiatAmountDisplay, 48) ||
 		!nonEmptyBounded(meta.ZkTlsScheme, 48) || !nonEmptyBounded(meta.NotaryLabel, 128) {
 		return errors.New("invalid aztec zkTLS metadata fields")
-	}
-	if (kind == "aztec_zktls_fund" || kind == "aztec_zktls_claim") && !meta.LocalProofVerified {
-		return errors.New("aztec zkTLS approval requires verified proof")
 	}
 	return nil
 }
@@ -933,6 +934,10 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 	}
 	if err := validateOptionalAztecZkTlsMetadata(in.Kind, in.AztecZkTlsMetadata); err != nil {
 		return nil, err
+	}
+	if (in.Kind == "aztec_zktls_fund" || in.Kind == "aztec_zktls_claim") &&
+		(in.SchemaVersion != 3 || in.PolicyEpoch == 0) {
+		return nil, errors.New("aztec zkTLS approval requires ApprovalBindingV3 (schemaVersion 3) and live policyEpoch")
 	}
 	ttl := in.TTLSeconds
 	if ttl == 0 {
@@ -1804,6 +1809,20 @@ func validateControlStatus(body []byte) ([]byte, error) {
 }
 
 func (s *server) serveAztecHandoffs(w http.ResponseWriter, r *http.Request, subpath string) {
+	if !s.requirePaired(w, r) {
+		return
+	}
+	s.mu.Lock()
+	locked := s.meshLocked
+	s.mu.Unlock()
+	if locked {
+		writeMeshLockedError(w)
+		return
+	}
+	if desktopPlatform() != "macos" {
+		http.Error(w, `{"error":"aztec_pack_pending","message":"Aztec handoffs require macOS desktop."}`, 501)
+		return
+	}
 	const maxProofBytes = 256 << 10
 	var req companionRequest
 	switch {
@@ -1811,7 +1830,16 @@ func (s *server) serveAztecHandoffs(w http.ResponseWriter, r *http.Request, subp
 		req.Operation = "aztec-handoffs-list"
 	case r.Method == "POST" && subpath == "handoffs":
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
-		if err != nil || !json.Valid(raw) {
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "aztec handoff request exceeds 16 KiB limit", 413)
+				return
+			}
+			http.Error(w, "invalid aztec handoff request", 400)
+			return
+		}
+		if !json.Valid(raw) {
 			http.Error(w, "invalid aztec handoff request", 400)
 			return
 		}
@@ -1831,7 +1859,12 @@ func (s *server) serveAztecHandoffs(w http.ResponseWriter, r *http.Request, subp
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxProofBytes))
 		if err != nil {
-			http.Error(w, "proof payload exceeds 256 KiB limit", 413)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "proof payload exceeds 256 KiB limit", 413)
+				return
+			}
+			http.Error(w, "invalid aztec proof payload", 400)
 			return
 		}
 		if !json.Valid(raw) {

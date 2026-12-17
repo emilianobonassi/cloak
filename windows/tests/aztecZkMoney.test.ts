@@ -44,15 +44,25 @@ test("Aztec Revolut zkTLS QR codec round-trips all 4 canonical formats and block
   assert.ok(url?.startsWith("regentsmobile://aztec-handoff?"));
   assert.deepEqual(parseAztecHandoffQr(url!), ptr);
   assert.deepEqual(parseAztecHandoffQr(url!.replace("regentsmobile://", "cloak://")), ptr);
-  assert.deepEqual(parseAztecHandoffQr(url!.replace("regentsmobile://aztec-handoff", "https://regents.sh/mobile/aztec-handoff")), ptr);
+  const universal = url!.replace("regentsmobile://aztec-handoff", "https://regents.sh/mobile/aztec-handoff");
+  assert.deepEqual(parseAztecHandoffQr(universal), ptr);
   assert.deepEqual(parseAztecHandoffQr(JSON.stringify({ ...ptr, type: "aztec_handoff" })), ptr);
   assert.deepEqual(parseAztecHandoffQr(JSON.stringify({ ...ptr, type: "aztec-handoff" })), ptr);
   assert.equal(parseAztecHandoffQr(url!.replace("aztec-sandbox", "aztec-mainnet")), null);
+  assert.equal(buildAztecHandoffQrUrl({ ...ptr, fp: "0000000000000000" }), null);
+  assert.equal(parseAztecHandoffQr(url!.replace(ptr.fp, "0000000000000000")), null);
+  assert.equal(parseAztecHandoffQr(universal.replace("https://regents.sh", "https://u:p@regents.sh")), null);
+  assert.equal(parseAztecHandoffQr(universal.replace("https://regents.sh", "https://regents.sh:8443")), null);
+  assert.equal(parseAztecHandoffQr(`${universal}#frag`), null);
 
   assert.equal(isValidSha256Digest(`sha256:${"a".repeat(64)}`), true);
   assert.equal(isValidSha256Digest(`0x${"a".repeat(64)}`), false);
   assert.equal(normalizeRevolutRevtag("@Alice.Pay_1"), "alice.pay_1");
   assert.equal(normalizeRevolutRevtag("ab"), null);
+  assert.equal(normalizeRevolutRevtag("..."), null);
+  assert.equal(normalizeRevolutRevtag(".alice"), null);
+  assert.equal(normalizeRevolutRevtag("alice."), null);
+  assert.equal(normalizeRevolutRevtag("al..ice"), null);
 
   assert.equal(containsAztecSensitiveBankOrSecretLeak("Cookie: revolut_session=secret"), true);
   assert.equal(containsAztecSensitiveBankOrSecretLeak("GB29NWBK60161331926819"), true);
@@ -101,4 +111,15 @@ test("createPreviewRevolutHandoff enforces amount bounds and privacy leak guard"
     memoTag: "IBAN DE89370400440532013000",
   });
   assert.equal(badLeak.ok, false);
+
+  const badZeroFp = createPreviewRevolutHandoff({
+    sessionId: "550e8400-e29b-41d4-a716-446655440000",
+    network: "aztec-sandbox",
+    fiatCurrency: "EUR",
+    amountDecimal: "25.00",
+    targetAsset: "OXDAI",
+    zkTlsScheme: "peer_tee_nitro_v3",
+    fingerprint: "0000000000000000",
+  });
+  assert.equal(badZeroFp.ok, false);
 });

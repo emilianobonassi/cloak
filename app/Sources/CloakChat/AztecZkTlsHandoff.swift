@@ -12,22 +12,24 @@ public enum AztecZkTlsStatus: String, Codable, CaseIterable, Sendable {
     case proofVerifiedLocally = "proof_verified_locally"
     case awaitingDesktopApproval = "awaiting_desktop_approval"
     case provingAztecNote = "proving_aztec_note"
+    case approvedPreviewStub = "approved_preview_stub"
     case settledShielded = "settled_shielded"
     case rejected
     case expired
 
     public var isTerminal: Bool {
-        self == .settledShielded || self == .rejected || self == .expired
+        self == .settledShielded || self == .approvedPreviewStub || self == .rejected || self == .expired
     }
 
     public var displayLabel: String {
         switch self {
         case .intentReady: "Intent Ready"
         case .paymentInitiated: "Payment Initiated"
-        case .proofVerifiedLocally: "Proof Verified"
+        case .proofVerifiedLocally: "Proof Received (Unverified)"
         case .awaitingDesktopApproval: "Awaiting Approval"
         case .provingAztecNote: "Proving Note"
-        case .settledShielded: "Shielded (Preview)"
+        case .approvedPreviewStub: "Approved (Preview Stub)"
+        case .settledShielded: "Shielded"
         case .rejected: "Rejected"
         case .expired: "Expired"
         }
@@ -402,7 +404,7 @@ public enum AztecHandoffQRCodec {
     ) -> String? {
         guard UUID(uuidString: sessionId) != nil,
               AztecZkTlsPrivacyGuard.isPreviewNetworkWire(network),
-              CloakPairingPayload.isValidFingerprint(fingerprint),
+              AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(fingerprint),
               CloakCompanionUX.parseRFC3339(expiresAt) != nil else { return nil }
         var comps = URLComponents()
         comps.scheme = "regentsmobile"
@@ -419,6 +421,10 @@ public enum AztecHandoffQRCodec {
     }
 
     public static func encodeJSON(pointer: AztecHandoffQRPointer) -> String? {
+        guard UUID(uuidString: pointer.sessionId) != nil,
+              AztecZkTlsPrivacyGuard.isPreviewNetworkWire(pointer.network),
+              AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(pointer.fingerprint),
+              CloakCompanionUX.parseRFC3339(pointer.expiresAt) != nil else { return nil }
         let obj: [String: Any] = [
             "v": pointer.version,
             "type": "aztec_handoff",
@@ -451,6 +457,10 @@ public enum AztecHandoffQRCodec {
             return validatedPointer(v: v, sid: sid, act: act, net: net, fp: fp, exp: exp)
         }
         guard let comps = URLComponents(string: trimmed),
+              comps.user == nil,
+              comps.password == nil,
+              comps.port == nil,
+              comps.fragment == nil,
               let scheme = comps.scheme?.lowercased(),
               let host = comps.host?.lowercased() else { return nil }
         let isCustom = (scheme == "regentsmobile" || scheme == "cloak") && host == "aztec-handoff"
@@ -470,17 +480,30 @@ public enum AztecHandoffQRCodec {
         guard v == 1, UUID(uuidString: lowerSid) != nil,
               let action = AztecZkTlsAction(rawValue: act),
               AztecZkTlsPrivacyGuard.isPreviewNetworkWire(net),
-              CloakPairingPayload.isValidFingerprint(fp),
+              AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(fp),
               CloakCompanionUX.parseRFC3339(exp) != nil else { return nil }
         return AztecHandoffQRPointer(version: 1, sessionId: lowerSid, action: action, network: net, fingerprint: fp, expiresAt: exp)
     }
 }
 
 public enum AztecZkTlsPrivacyGuard {
+    #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
+    public static let isPreviewStubEnabled = true
+    #else
+    public static let isPreviewStubEnabled = false
+    #endif
+    /// 256 KiB ceiling matching the HTTP JSON envelope cap (~192 KiB raw decoded bytes).
     public static let maxProofPayloadBytes = 256 * 1024
     public static let minFiatAmountMinor = 100
     public static let earlyLaunchCapMinor = 250_000
     public static let maxFiatAmountMinor = 500_000
+    public static let maxTimestampPastDriftSecs: Int64 = 86_400
+    public static let maxTimestampFutureDriftSecs: Int64 = 300
+    public static let zeroFingerprint = "0000000000000000"
+
+    public static func isValidNonZeroFingerprint(_ raw: String) -> Bool {
+        CloakPairingPayload.isValidFingerprint(raw) && raw.lowercased() != zeroFingerprint
+    }
     private static let bankSensitiveSubstrings = [
         "cookie:", "set-cookie:", "authorization:", "bearer ", "<!doctype", "<html", "<script",
         "revolut_session", "x-device-id", "iban", "cvv", "sort_code",
@@ -510,7 +533,10 @@ public enum AztecZkTlsPrivacyGuard {
     public static func normalizeRevtag(_ raw: String?) -> String? {
         guard var t = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !t.isEmpty else { return nil }
         if t.hasPrefix("@") { t.removeFirst() }
-        guard (3...32).contains(t.count) else { return nil }
+        guard (3...32).contains(t.count),
+              !t.hasPrefix("."),
+              !t.hasSuffix("."),
+              !t.contains("..") else { return nil }
         let ok = t.unicodeScalars.allSatisfy {
             ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "." || $0 == "-"
         }
@@ -552,21 +578,44 @@ public struct AztecZkTlsStoreError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Durable owner-only (`0o600`) store and verifier for Revolut/zkTLS -> Aztec/zk.money Desktop<->Mobile handoffs.
-/// Reads are strictly side-effect-free; expiration and anti-replay persistence occur only on explicit writes.
+public struct PreparedAztecProof: Sendable {
+    public let sessionId: String
+    public let network: String
+    public let expectedRevision: UInt64
+    public let updatedSession: AztecZkTlsHandoffSession
+    public let nullifierHash: String
+    public let approval: CloakRemoteApprovalCreateInput
+}
+
+/// Durable owner-only (`0o600`) store for Revolut/zkTLS -> Aztec/zk.money dev preview handoffs.
+/// Reads are strictly side-effect-free; corrupt files refuse writes to preserve anti-replay history.
 public final class AztecZkTlsHandoffStore {
     private struct DiskEnvelope: Codable {
-        var version: Int = 1
+        var version: Int = 2
         var sessions: [AztecZkTlsHandoffSession] = []
+        /// Legacy un-scoped nullifiers preserved read-only so upgrades never weaken anti-replay.
         var spentNullifiers: [String] = []
+        var spentNullifiersByNetwork: [String: [String]] = [:]
+
+        init() {}
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            sessions = try c.decodeIfPresent([AztecZkTlsHandoffSession].self, forKey: .sessions) ?? []
+            spentNullifiers = try c.decodeIfPresent([String].self, forKey: .spentNullifiers) ?? []
+            spentNullifiersByNetwork =
+                try c.decodeIfPresent([String: [String]].self, forKey: .spentNullifiersByNetwork) ?? [:]
+        }
     }
 
     private let fileURL: URL
     private let maxSessions = 64
-    private let maxNullifiers = 512
+    private let maxNullifiersPerNetwork: Int
 
-    public init(fileURL: URL) {
+    public init(fileURL: URL, maxNullifiersPerNetwork: Int = 4096) {
         self.fileURL = fileURL
+        self.maxNullifiersPerNetwork = max(1, maxNullifiersPerNetwork)
     }
 
     public func listSessions(now: Date = .now) -> [AztecZkTlsHandoffSession] {
@@ -596,6 +645,16 @@ public final class AztecZkTlsHandoffStore {
                 message: "Aztec Mainnet remains locked until security audit completes; use aztec-sandbox or aztec-testnet."
             )
         }
+        guard req.action == .fund || req.action == .claim else {
+            throw .init(statusCode: 422, code: "invalid_action", message: "Handoff action must be fund or claim.")
+        }
+        guard AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(desktopFingerprint) else {
+            throw .init(
+                statusCode: 400,
+                code: "pairing_required",
+                message: "Pair Regents Mobile in Settings before creating a handoff QR."
+            )
+        }
         guard (AztecZkTlsPrivacyGuard.minFiatAmountMinor...AztecZkTlsPrivacyGuard.maxFiatAmountMinor).contains(req.fiatAmountMinor) else {
             throw .init(statusCode: 422, code: "amount_out_of_bounds", message: "Amount must be between 1.00 and 5,000.00.")
         }
@@ -620,7 +679,8 @@ public final class AztecZkTlsHandoffStore {
         let scheme = req.zkTlsScheme ?? .peerTeeNitroV3
         let createdAt = Self.rfc3339(now)
         let expiresAt = Self.rfc3339(now.addingTimeInterval(900))
-        let recipientSeed = recipientAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "preview:\(sid)"
+        let trimmedRecipient = recipientAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let recipientSeed = trimmedRecipient.isEmpty ? "preview:\(sid)" : trimmedRecipient.lowercased()
         let recipientCommitment = AztecZkTlsPrivacyGuard.sha256Digest(Data("aztec-recipient-v1:\(recipientSeed)".utf8))
         let intentCanonical = Self.canonicalJSON([
             "action": req.action.rawValue,
@@ -673,28 +733,54 @@ public final class AztecZkTlsHandoffStore {
             updatedAt: createdAt,
             errorMessage: nil
         )
-        var disk = loadEnvelope()
+        var disk = try loadEnvelopeStrict()
         sweepExpiredOnWrite(&disk, now: now)
+        try enforceSessionCap(&disk)
         disk.sessions.insert(session, at: 0)
-        if disk.sessions.count > maxSessions { disk.sessions = Array(disk.sessions.prefix(maxSessions)) }
         try saveEnvelope(disk)
         return session
     }
 
-    public func submitProof(
+    private func enforceSessionCap(_ disk: inout DiskEnvelope) throws(AztecZkTlsStoreError) {
+        while disk.sessions.count >= maxSessions {
+            if let terminalIdx = disk.sessions.lastIndex(where: { $0.status.isTerminal }) {
+                disk.sessions.remove(at: terminalIdx)
+            } else {
+                throw .init(
+                    statusCode: 429,
+                    code: "too_many_sessions",
+                    message: "Maximum active handoff sessions (\(maxSessions)) reached; cancel or wait for expiry."
+                )
+            }
+        }
+    }
+
+    /// Validates a proof submission and constructs an `ApprovalBindingV3` payload without mutating disk.
+    /// Desktop checks SHA-256 commitment binding and policy invariants only (no cryptographic verifier yet).
+    public func prepareProof(
         sessionId: String,
         _ sub: AztecZkTlsProofSubmission,
         policyEpoch: UInt64,
         postureHash: String,
+        desktopTorRouted: Bool,
         approvingPrincipalId: String? = nil,
         now: Date = .now
-    ) throws(AztecZkTlsStoreError) -> (session: AztecZkTlsHandoffSession, approval: CloakRemoteApprovalCreateInput) {
+    ) throws(AztecZkTlsStoreError) -> PreparedAztecProof {
         let sid = sessionId.lowercased()
         guard sub.sessionId.lowercased() == sid else {
             throw .init(statusCode: 422, code: "session_mismatch", message: "Proof sessionId does not match route.")
         }
         guard sub.localProofVerified else {
-            throw .init(statusCode: 422, code: "proof_unverified", message: "Local zkTLS proof verification must succeed before handoff.")
+            throw .init(statusCode: 422, code: "proof_unverified", message: "Mobile client must mark proof locally verified.")
+        }
+        guard policyEpoch > 0,
+              let authHash = try? AuthoritativePolicyHash(fromRustWire: postureHash),
+              AztecZkTlsPrivacyGuard.isValidSha256Digest(authHash.rawValue) else {
+            throw .init(
+                statusCode: 409,
+                code: "invalid_policy_snapshot",
+                message: "Live policy snapshot with policyEpoch > 0 and authoritative postureHash is required."
+            )
         }
         guard AztecZkTlsPrivacyGuard.isValidSha256Digest(sub.proofCommitment),
               AztecZkTlsPrivacyGuard.isValidSha256Digest(sub.nullifierHash),
@@ -729,8 +815,18 @@ public final class AztecZkTlsHandoffStore {
         guard sub.networkMode == "tor_only" || sub.networkMode == "sandbox_loopback" else {
             throw .init(statusCode: 422, code: "invalid_network_mode", message: "networkMode must be tor_only or sandbox_loopback.")
         }
+        let nowEpoch = Int64(now.timeIntervalSince1970)
+        let minTs = nowEpoch - AztecZkTlsPrivacyGuard.maxTimestampPastDriftSecs
+        let maxTs = nowEpoch + AztecZkTlsPrivacyGuard.maxTimestampFutureDriftSecs
+        guard (minTs...maxTs).contains(sub.publicSignals.timestampBucket) else {
+            throw .init(
+                statusCode: 422,
+                code: "timestamp_out_of_window",
+                message: "Proof timestampBucket is outside the allowed clock window."
+            )
+        }
 
-        var disk = loadEnvelope()
+        var disk = try loadEnvelopeStrict()
         sweepExpiredOnWrite(&disk, now: now)
         guard let idx = disk.sessions.firstIndex(where: { $0.sessionId.lowercased() == sid }) else {
             throw .init(statusCode: 404, code: "session_not_found", message: "Aztec handoff session not found.")
@@ -739,14 +835,30 @@ public final class AztecZkTlsHandoffStore {
         guard current.isPreviewNetwork && AztecZkTlsPrivacyGuard.isPreviewNetworkWire(current.network) else {
             throw .init(statusCode: 403, code: "mainnet_locked", message: "Mainnet remains locked.")
         }
+        guard current.action == .fund || current.action == .claim else {
+            throw .init(statusCode: 422, code: "invalid_action", message: "Handoff action must be fund or claim.")
+        }
+        guard sub.proofScheme == current.zkTlsScheme else {
+            throw .init(
+                statusCode: 422,
+                code: "scheme_mismatch",
+                message: "Proof scheme \(sub.proofScheme.rawValue) does not match \(current.zkTlsScheme.rawValue)."
+            )
+        }
         guard !current.status.isTerminal, current.status != .awaitingDesktopApproval, current.status != .provingAztecNote else {
             throw .init(statusCode: 409, code: "invalid_state", message: "Handoff session is already \(current.status.rawValue).")
         }
-        if current.network == "aztec-testnet" && sub.networkMode != "tor_only" {
-            throw .init(statusCode: 403, code: "tor_required", message: "Aztec Testnet proofs require tor_only routing.")
+        if current.network == "aztec-testnet" && (!desktopTorRouted || sub.networkMode != "tor_only") {
+            throw .init(statusCode: 403, code: "tor_required", message: "Aztec Testnet proofs require active desktop Tor routing.")
         }
-        guard !disk.spentNullifiers.contains(sub.nullifierHash) else {
-            throw .init(statusCode: 409, code: "nullifier_replayed", message: "This Revolut payment nullifier has already been used.")
+        try checkNullifierAvailable(disk: disk, network: current.network, nullifier: sub.nullifierHash)
+        guard (AztecZkTlsPrivacyGuard.minFiatAmountMinor...AztecZkTlsPrivacyGuard.maxFiatAmountMinor)
+            .contains(current.fiatAmountMinor) else {
+            throw .init(statusCode: 422, code: "amount_out_of_bounds", message: "Amount must be between 1.00 and 5,000.00.")
+        }
+        let (amountMicroUSD, overflow) = UInt64(current.fiatAmountMinor).multipliedReportingOverflow(by: 10_000)
+        guard !overflow else {
+            throw .init(statusCode: 422, code: "amount_out_of_bounds", message: "Amount overflows micro-USD bounds.")
         }
         guard sub.publicSignals.fiatCurrency.uppercased() == current.fiatCurrency.rawValue,
               sub.publicSignals.fiatAmountMinor == current.fiatAmountMinor,
@@ -754,6 +866,7 @@ public final class AztecZkTlsHandoffStore {
             throw .init(statusCode: 422, code: "signal_mismatch", message: "Proof public signals do not match this handoff intent.")
         }
 
+        let expectedRevision = current.revision
         let approvalUUID = UUID()
         let artifactBytes = Self.canonicalJSON([
             "action": current.action.rawValue,
@@ -765,17 +878,19 @@ public final class AztecZkTlsHandoffStore {
             "targetAsset": current.targetAsset.rawValue,
         ])
         let artifactSha = AztecZkTlsPrivacyGuard.sha256Digest(artifactBytes)
-        let safePosture = AztecZkTlsPrivacyGuard.isValidSha256Digest(postureHash)
-            ? postureHash
-            : AztecZkTlsPrivacyGuard.sha256Digest(Data("aztec-posture-v1:\(current.network):\(sub.networkMode)".utf8))
         let isClaim = current.action == .claim
-        var warnings = ["Preview network (\(current.network)). Aztec Mainnet remains locked until audit completes."]
+        var warnings = [
+            "Unverified preview handoff stub: desktop checked SHA-256 commitment only (no cryptographic verifier yet).",
+            "Preview network (\(current.network)). Aztec Mainnet remains locked until audit completes.",
+        ]
+        if current.fiatCurrency != .usd {
+            warnings.append("Nominal 1:1 USD micro-amount used for approval preview (no live FX conversion).")
+        }
         if current.fiatAmountMinor >= AztecZkTlsPrivacyGuard.earlyLaunchCapMinor {
             warnings.append("Exceeds zk.money early-launch < $2,500 guidance.")
         }
-        let torRouted = sub.networkMode == "tor_only"
         let aztecMeta = AztecZkTlsApprovalMetadata(
-            protocolBadge: "Aztec + zk.money · Revolut zkTLS",
+            protocolBadge: "Aztec + zk.money · Revolut zkTLS (Preview Stub)",
             network: current.network,
             isPreviewNetwork: true,
             fiatRail: "revolut",
@@ -785,22 +900,22 @@ public final class AztecZkTlsHandoffStore {
             proofCommitment: sub.proofCommitment,
             nullifierHash: sub.nullifierHash,
             aztecRecipientShort: current.aztecRecipientShort,
-            torRouted: torRouted,
-            localProofVerified: true,
+            torRouted: desktopTorRouted,
+            localProofVerified: false,
             warnings: warnings
         )
         let approval = CloakRemoteApprovalCreateInput(
             id: approvalUUID,
             kind: isClaim ? .aztecZkTlsClaim : .aztecZkTlsFund,
-            title: isClaim ? "Claim Revolut zkTLS -> Aztec" : "Fund Private Aztec via Revolut zkTLS",
+            title: isClaim ? "Claim Revolut zkTLS (Preview Stub)" : "Fund Aztec via Revolut zkTLS (Preview Stub)",
             summary: "\(current.expectedAmountDisplay) -> \(current.targetAsset.rawValue) "
                 + "on \(current.network) via \(sub.proofScheme.displayLabel)",
-            amountMicroUSD: UInt64(current.fiatAmountMinor) * 10_000,
+            amountMicroUSD: amountMicroUSD,
             formattedAmount: current.expectedAmountDisplay,
             sourceRail: "revolut_zktls",
             destinationRail: "aztec_zkmoney",
             destinationAddress: nil,
-            reason: "Verify zkTLS payment proof and shield into private Aztec notes.",
+            reason: "Review unverified zkTLS commitment stub (no live PXE settlement yet).",
             ttlSeconds: 300,
             privacyMetadata: CloakApprovalPrivacyMetadata(
                 protocolBadge: aztecMeta.protocolBadge,
@@ -810,7 +925,7 @@ public final class AztecZkTlsHandoffStore {
                 relayerFeeFormatted: nil,
                 pqScheme: nil,
                 frameNonce: nil,
-                torRouted: torRouted,
+                torRouted: desktopTorRouted,
                 spendGuardrailCap: "< $2,500 guidance",
                 formalModelRef: "PhoneCompanionBrokerAndLock"
             ),
@@ -820,14 +935,14 @@ public final class AztecZkTlsHandoffStore {
             artifactOrArgsSha256: artifactSha,
             currency: current.fiatCurrency.rawValue,
             policyEpoch: policyEpoch,
-            postureHash: safePosture,
+            postureHash: authHash.rawValue,
             approvingPrincipalId: approvingPrincipalId
         )
 
         current.status = .awaitingDesktopApproval
         current.notaryLabel = cleanNotary
-        current.torRouted = torRouted
-        current.localProofVerified = true
+        current.torRouted = desktopTorRouted
+        current.localProofVerified = false
         current.proofCommitment = sub.proofCommitment
         current.nullifierHash = sub.nullifierHash
         current.approvalId = approvalUUID.uuidString.lowercased()
@@ -835,13 +950,80 @@ public final class AztecZkTlsHandoffStore {
         current.updatedAt = Self.rfc3339(now)
         current.errorMessage = nil
 
-        disk.sessions[idx] = current
-        disk.spentNullifiers.append(sub.nullifierHash)
-        if disk.spentNullifiers.count > maxNullifiers {
-            disk.spentNullifiers = Array(disk.spentNullifiers.suffix(maxNullifiers))
+        return PreparedAztecProof(
+            sessionId: current.sessionId,
+            network: current.network,
+            expectedRevision: expectedRevision,
+            updatedSession: current,
+            nullifierHash: sub.nullifierHash,
+            approval: approval
+        )
+    }
+
+    /// Atomically commits a previously prepared proof after approval IPC has succeeded.
+    public func commitPreparedProof(
+        _ prepared: PreparedAztecProof,
+        now: Date = .now
+    ) throws(AztecZkTlsStoreError) -> AztecZkTlsHandoffSession {
+        var disk = try loadEnvelopeStrict()
+        sweepExpiredOnWrite(&disk, now: now)
+        guard let idx = disk.sessions.firstIndex(where: { $0.sessionId.lowercased() == prepared.sessionId.lowercased() }) else {
+            throw .init(statusCode: 404, code: "session_not_found", message: "Aztec handoff session not found.")
         }
+        let current = disk.sessions[idx]
+        guard current.revision == prepared.expectedRevision,
+              !current.status.isTerminal,
+              current.status != .awaitingDesktopApproval,
+              current.status != .provingAztecNote else {
+            throw .init(statusCode: 409, code: "session_conflict", message: "Handoff session changed while enqueuing approval.")
+        }
+        try checkNullifierAvailable(disk: disk, network: prepared.network, nullifier: prepared.nullifierHash)
+        disk.sessions[idx] = prepared.updatedSession
+        var netSpent = disk.spentNullifiersByNetwork[prepared.network] ?? []
+        netSpent.append(prepared.nullifierHash)
+        disk.spentNullifiersByNetwork[prepared.network] = netSpent
         try saveEnvelope(disk)
-        return (current, approval)
+        return prepared.updatedSession
+    }
+
+    public func submitProof(
+        sessionId: String,
+        _ sub: AztecZkTlsProofSubmission,
+        policyEpoch: UInt64,
+        postureHash: String,
+        desktopTorRouted: Bool,
+        approvingPrincipalId: String? = nil,
+        now: Date = .now
+    ) throws(AztecZkTlsStoreError) -> (session: AztecZkTlsHandoffSession, approval: CloakRemoteApprovalCreateInput) {
+        let prepared = try prepareProof(
+            sessionId: sessionId,
+            sub,
+            policyEpoch: policyEpoch,
+            postureHash: postureHash,
+            desktopTorRouted: desktopTorRouted,
+            approvingPrincipalId: approvingPrincipalId,
+            now: now
+        )
+        let committed = try commitPreparedProof(prepared, now: now)
+        return (committed, prepared.approval)
+    }
+
+    private func checkNullifierAvailable(
+        disk: DiskEnvelope,
+        network: String,
+        nullifier: String
+    ) throws(AztecZkTlsStoreError) {
+        let netSpent = disk.spentNullifiersByNetwork[network] ?? []
+        guard !netSpent.contains(nullifier), !disk.spentNullifiers.contains(nullifier) else {
+            throw .init(statusCode: 409, code: "nullifier_replayed", message: "This Revolut payment nullifier has already been used.")
+        }
+        guard netSpent.count < maxNullifiersPerNetwork else {
+            throw .init(
+                statusCode: 507,
+                code: "nullifier_store_full",
+                message: "Anti-replay nullifier log is full for \(network); refusing new proofs without eviction."
+            )
+        }
     }
 
     @discardableResult
@@ -854,19 +1036,23 @@ public final class AztecZkTlsHandoffStore {
         now: Date = .now
     ) throws(AztecZkTlsStoreError) -> AztecZkTlsHandoffSession? {
         let target = approvalId.lowercased()
-        var disk = loadEnvelope()
+        var disk = try loadEnvelopeStrict()
         sweepExpiredOnWrite(&disk, now: now)
         guard let idx = disk.sessions.firstIndex(where: { $0.approvalId?.lowercased() == target }) else { return nil }
         var current = disk.sessions[idx]
         guard current.status == .awaitingDesktopApproval || current.status == .provingAztecNote else { return current }
         if approved {
-            let commitment = noteCommitment ?? AztecZkTlsPrivacyGuard.sha256Digest(
-                Data("aztec-preview-note-v1:\(current.sessionId):\(current.proofCommitment ?? "")".utf8)
-            )
-            current.status = .settledShielded
-            current.noteCommitment = commitment
-            current.txHash = txHash
-            current.errorMessage = nil
+            if let noteCommitment, AztecZkTlsPrivacyGuard.isValidSha256Digest(noteCommitment) {
+                current.status = .settledShielded
+                current.noteCommitment = noteCommitment
+                current.txHash = txHash
+                current.errorMessage = nil
+            } else {
+                current.status = .approvedPreviewStub
+                current.noteCommitment = nil
+                current.txHash = nil
+                current.errorMessage = "Approved locally (preview stub); awaiting real zkTLS verifier and PXE settlement."
+            }
         } else {
             current.status = .rejected
             current.errorMessage = note ?? "Approval rejected or expired."
@@ -881,7 +1067,7 @@ public final class AztecZkTlsHandoffStore {
     @discardableResult
     public func cancelSession(sessionId: String, now: Date = .now) throws(AztecZkTlsStoreError) -> AztecZkTlsHandoffSession? {
         let target = sessionId.lowercased()
-        var disk = loadEnvelope()
+        var disk = try loadEnvelopeStrict()
         guard let idx = disk.sessions.firstIndex(where: { $0.sessionId.lowercased() == target }) else { return nil }
         var current = disk.sessions[idx]
         guard !current.status.isTerminal else { return current }
@@ -917,11 +1103,34 @@ public final class AztecZkTlsHandoffStore {
     }
 
     private func loadEnvelope() -> DiskEnvelope {
-        guard let data = try? Data(contentsOf: fileURL),
-              let env = try? JSONDecoder().decode(DiskEnvelope.self, from: data) else {
+        (try? loadEnvelopeStrict()) ?? DiskEnvelope()
+    }
+
+    private func loadEnvelopeStrict() throws(AztecZkTlsStoreError) -> DiskEnvelope {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let err as NSError where
+            (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError)
+            || (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT))
+        {
             return DiskEnvelope()
+        } catch {
+            throw .init(
+                statusCode: 500,
+                code: "corrupt_handoff_store",
+                message: "Could not read handoff store; refusing write to preserve anti-replay history."
+            )
         }
-        return env
+        do {
+            return try JSONDecoder().decode(DiskEnvelope.self, from: data)
+        } catch {
+            throw .init(
+                statusCode: 500,
+                code: "corrupt_handoff_store",
+                message: "Handoff store is corrupt; refusing write to preserve anti-replay history."
+            )
+        }
     }
 
     private func saveEnvelope(_ env: DiskEnvelope) throws(AztecZkTlsStoreError) {

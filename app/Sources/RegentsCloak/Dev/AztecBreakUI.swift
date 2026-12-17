@@ -282,7 +282,7 @@ extension BreakUIStore {
         let inspectedLink = reqLink.flatMap { ZkMoneyLinkCodec.inspect(urlString: $0) }
         let handoffCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isWorst ? 6 : 2)))
         let handoffStatuses: [AztecZkTlsStatus] = [
-            .intentReady, .awaitingDesktopApproval, .settledShielded, .provingAztecNote, .rejected, .expired,
+            .intentReady, .awaitingDesktopApproval, .approvedPreviewStub, .provingAztecNote, .rejected, .expired,
         ]
         let handoffs: [AztecZkTlsHandoffSession] = (0..<handoffCount).map { i in
             let sid = String(format: "550e8400-e29b-41d4-a716-%012x", i + 1)
@@ -314,14 +314,14 @@ extension BreakUIStore {
                     sessionId: sid, action: .fund, network: "aztec-sandbox",
                     fingerprint: "0123456789abcdef", expiresAt: expIso
                 ),
-                torRouted: true,
-                localProofVerified: st == .awaitingDesktopApproval || st == .settledShielded,
-                proofCommitment: st == .awaitingDesktopApproval || st == .settledShielded
+                torRouted: false,
+                localProofVerified: false,
+                proofCommitment: st == .awaitingDesktopApproval || st == .approvedPreviewStub
                     ? "sha256:" + String(repeating: "c", count: 64) : nil,
-                nullifierHash: st == .awaitingDesktopApproval || st == .settledShielded
+                nullifierHash: st == .awaitingDesktopApproval || st == .approvedPreviewStub
                     ? "sha256:" + String(repeating: "d", count: 64) : nil,
                 approvalId: st == .awaitingDesktopApproval ? "11111111-2222-4333-8444-555555555555" : nil,
-                noteCommitment: st == .settledShielded ? "sha256:" + String(repeating: "e", count: 64) : nil,
+                noteCommitment: nil,
                 txHash: nil,
                 memoTag: isWorst && i == 0
                     ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى"

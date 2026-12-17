@@ -1,5 +1,6 @@
 import AppKit
 import CloakChat
+import CloakControl
 #if DARKBLOOM
 import CloakDarkbloom
 #endif
@@ -436,18 +437,24 @@ final class PhoneHandoff {
     }
 
     private func reconcileDecidedAztecApprovals(_ approvals: [CloakRemoteApprovalRequest]) {
+        guard AztecZkTlsPrivacyGuard.isPreviewStubEnabled else { return }
         for req in approvals where (req.kind == .aztecZkTlsFund || req.kind == .aztecZkTlsClaim)
             && req.status != .pending
-            && resolvedAztecApprovals.insert(req.id).inserted
+            && !resolvedAztecApprovals.contains(req.id)
         {
             let approved = req.status == .approved && req.biometricVerified == true
-            _ = try? AztecWallet.sharedHandoffStore.reconcileApproval(
-                approvalId: req.id.uuidString.lowercased(),
-                approved: approved,
-                note: req.note
-            )
-            AztecWallet.ifInitialized?.reloadRevolutHandoffs()
-            NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: req.id.uuidString.lowercased())
+            do {
+                _ = try AztecWallet.sharedHandoffStore.reconcileApproval(
+                    approvalId: req.id.uuidString.lowercased(),
+                    approved: approved,
+                    note: req.note
+                )
+                resolvedAztecApprovals.insert(req.id)
+                AztecWallet.ifInitialized?.reloadRevolutHandoffs()
+                NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: req.id.uuidString.lowercased())
+            } catch {
+                continue
+            }
         }
     }
 
@@ -456,6 +463,13 @@ final class PhoneHandoff {
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         func errReply(_ code: Int, _ err: String, _ msg: String) -> (Int, Data?) {
             (code, try? JSONSerialization.data(withJSONObject: ["error": err, "message": msg]))
+        }
+        guard AztecZkTlsPrivacyGuard.isPreviewStubEnabled else {
+            return errReply(
+                501,
+                "aztec_preview_disabled",
+                "Revolut zkTLS preview handoff is disabled in production builds."
+            )
         }
         let store = AztecWallet.sharedHandoffStore
         let summary = AztecWallet.readOnlyCompanionSummary()
@@ -479,16 +493,19 @@ final class PhoneHandoff {
             guard let body, let req = try? JSONDecoder().decode(AztecZkTlsCreateRequest.self, from: body) else {
                 return errReply(400, "invalid_request", "Invalid Aztec handoff create payload.")
             }
+            guard let fp = companionFingerprint, AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(fp) else {
+                return errReply(400, "pairing_required", "Pair Regents Mobile before creating an Aztec handoff QR.")
+            }
+            let settings = AppSettings.standard
+            let desktopTorRouted = settings.effectiveSecurityProfile != .localOnly
+                && !settings.offlineSessionEnforced
+                && !(Launch.supervisor.torSocket ?? "").isEmpty
             do {
-                let fp = companionFingerprint ?? "0000000000000000"
-                let torOK = AppSettings.standard.effectiveSecurityProfile != .localOnly
-                    && !AppSettings.standard.offlineSessionEnforced
-                    && !(Launch.supervisor.torSocket ?? "").isEmpty
                 let created = try store.createSession(
                     req,
                     recipientAddress: AztecWallet.ifInitialized?.account?.accountAddress,
                     desktopFingerprint: fp,
-                    torRouted: torOK || req.network == "aztec-sandbox"
+                    torRouted: desktopTorRouted
                 )
                 AztecWallet.ifInitialized?.reloadRevolutHandoffs()
                 NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: created.sessionId)
@@ -501,24 +518,53 @@ final class PhoneHandoff {
                   let sub = try? JSONDecoder().decode(AztecZkTlsProofSubmission.self, from: body) else {
                 return errReply(400, "invalid_request", "Invalid Aztec zkTLS proof payload.")
             }
+            let settings = AppSettings.standard
+            guard settings.effectiveRemoteControlEnabled else {
+                return errReply(403, "remote_control_disabled", "Remote Control is disabled in Cloak Settings.")
+            }
+            guard settings.effectiveSecurityProfile != .localOnly, !settings.offlineSessionEnforced else {
+                return errReply(403, "offline_blocked", "Aztec handoff proof submission is blocked while offline.")
+            }
+            guard let livePolicy = AgentHomeStore.shared.livePolicy,
+                  livePolicy.policyEpoch > 0,
+                  let authHash = livePolicy.authoritativeHash else {
+                return errReply(
+                    503,
+                    "policy_snapshot_unavailable",
+                    "Live policy snapshot is unavailable; refresh policy before submitting proofs."
+                )
+            }
+            guard let host else {
+                return errReply(503, "companion_unavailable", "Phone companion host is unavailable.")
+            }
+            let desktopTorRouted = !(Launch.supervisor.torSocket ?? "").isEmpty
+            let prepared: PreparedAztecProof
             do {
-                let policyEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? 1
-                let settings = AppSettings.standard
-                let postureRaw = "\(settings.effectiveSecurityProfile.rawValue):\(settings.offlineSessionEnforced):\(policyEpoch)"
-                let postureHash = AztecZkTlsPrivacyGuard.sha256Digest(Data(postureRaw.utf8))
-                let (updated, approval) = try store.submitProof(
+                prepared = try store.prepareProof(
                     sessionId: sid,
                     sub,
-                    policyEpoch: policyEpoch,
-                    postureHash: postureHash
+                    policyEpoch: livePolicy.policyEpoch,
+                    postureHash: authHash.rawValue,
+                    desktopTorRouted: desktopTorRouted
                 )
-                _ = try? await host?.createApproval(approval)
-                AztecWallet.ifInitialized?.reloadRevolutHandoffs()
-                NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: updated.sessionId)
-                return (200, try? enc.encode(updated))
             } catch {
                 return errReply(error.statusCode, error.code, error.message)
             }
+            do {
+                _ = try await host.createApproval(prepared.approval)
+            } catch {
+                return errReply(503, "approval_create_failed", "Could not enqueue desktop approval.")
+            }
+            let updated: AztecZkTlsHandoffSession
+            do {
+                updated = try store.commitPreparedProof(prepared)
+            } catch {
+                try? await host.cancelApproval(id: prepared.approval.id)
+                return errReply(error.statusCode, error.code, error.message)
+            }
+            AztecWallet.ifInitialized?.reloadRevolutHandoffs()
+            NotificationCenter.default.post(name: AztecWallet.handoffUpdatedNotification, object: updated.sessionId)
+            return (200, try? enc.encode(updated))
         default:
             return (404, nil)
         }

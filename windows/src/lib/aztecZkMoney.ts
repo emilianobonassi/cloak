@@ -24,6 +24,7 @@ export type AztecZkTlsStatus =
   | "proof_verified_locally"
   | "awaiting_desktop_approval"
   | "proving_aztec_note"
+  | "approved_preview_stub"
   | "settled_shielded"
   | "rejected"
   | "expired";
@@ -57,6 +58,7 @@ export interface AztecPreviewHandoffSession {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FP_RE = /^[0-9a-f]{16}$/;
+const ZERO_FP = "0000000000000000";
 const SHA256_PREFIX_RE = /^sha256:[0-9a-f]{64}$/;
 const REVTAG_RE = /^[a-z0-9_.-]{3,32}$/;
 const IBAN_RE = /\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b/;
@@ -108,9 +110,16 @@ export function normalizeZkMoneyTag(input: string): string | null {
   return tag;
 }
 
+export function isValidNonZeroFingerprint(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return FP_RE.test(raw) && raw !== ZERO_FP;
+}
+
 export function normalizeRevolutRevtag(raw: string | null | undefined): string | null {
   const cleaned = (raw ?? "").trim().toLowerCase().replace(/^@/, "");
-  return REVTAG_RE.test(cleaned) ? cleaned : null;
+  if (!REVTAG_RE.test(cleaned)) return null;
+  if (cleaned.startsWith(".") || cleaned.endsWith(".") || cleaned.includes("..")) return null;
+  return cleaned;
 }
 
 export function containsAztecSensitiveBankOrSecretLeak(raw: string): boolean {
@@ -152,7 +161,7 @@ export function formatFiatMinor(currency: AztecFiatCurrency, minorUnits: number)
 }
 
 export function buildAztecHandoffQrUrl(ptr: AztecZkTlsHandoffPointer): string | null {
-  if (!UUID_RE.test(ptr.sessionId) || !FP_RE.test(ptr.fp)) return null;
+  if (!UUID_RE.test(ptr.sessionId) || !isValidNonZeroFingerprint(ptr.fp)) return null;
   if (Number.isNaN(Date.parse(ptr.expiresAt))) return null;
   const qs = new URLSearchParams({
     v: "1",
@@ -186,6 +195,7 @@ export function parseAztecHandoffQr(raw: string): AztecZkTlsHandoffPointer | nul
   }
   try {
     const u = new URL(trimmed);
+    if (u.username || u.password || u.port || u.hash) return null;
     const custom = (u.protocol === "regentsmobile:" || u.protocol === "cloak:") && u.hostname === "aztec-handoff";
     const universal = u.protocol === "https:" && u.hostname === "regents.sh" && u.pathname === "/mobile/aztec-handoff";
     if (!custom && !universal) return null;
@@ -210,7 +220,7 @@ function validatePointerFields(
   expiresAt: string,
 ): AztecZkTlsHandoffPointer | null {
   const lowerId = sessionId.toLowerCase();
-  if (!UUID_RE.test(lowerId) || !FP_RE.test(fp)) return null;
+  if (!UUID_RE.test(lowerId) || !isValidNonZeroFingerprint(fp)) return null;
   if (action !== "fund" && action !== "claim" && action !== "status") return null;
   if (network !== "aztec-sandbox" && network !== "aztec-testnet") return null;
   if (Number.isNaN(Date.parse(expiresAt))) return null;
@@ -245,7 +255,10 @@ export function createPreviewRevolutHandoff(params: {
   const now = params.nowMs ?? Date.now();
   const createdAt = new Date(now).toISOString();
   const expiresAt = new Date(now + 15 * 60_000).toISOString();
-  const fp = FP_RE.test(params.fingerprint) ? params.fingerprint : "0000000000000000";
+  if (!isValidNonZeroFingerprint(params.fingerprint)) {
+    return { ok: false, error: "Pair Regents Mobile in Settings before creating a handoff QR." };
+  }
+  const fp = params.fingerprint;
   const qrUrl = buildAztecHandoffQrUrl({
     v: 1,
     sessionId: params.sessionId,

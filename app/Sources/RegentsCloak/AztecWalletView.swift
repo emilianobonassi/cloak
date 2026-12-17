@@ -89,6 +89,7 @@ struct AztecWalletView: View {
     @State private var showAdvancedFees = false
     @State private var activityQuery = ""
     @State private var permissionsQuery = ""
+    #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
     @State private var handoffsQuery = ""
     @State private var revCurrency: AztecFiatCurrency = .eur
     @State private var revAmountInput = "40.00"
@@ -96,6 +97,7 @@ struct AztecWalletView: View {
     @State private var revScheme: AztecZkTlsScheme = .peerTeeNitroV3
     @State private var revTagInput = ""
     @State private var revMemoInput = ""
+    #endif
     @State private var activeSheet: AztecWalletSheet?
 
     init(
@@ -888,10 +890,11 @@ struct AztecWalletView: View {
             }
         }
 
-        Section("Revolut -> Private Aztec (zkTLS + Mobile Handoff)") {
+        #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
+        Section("Revolut -> Private Aztec (Unverified Preview Stub)") {
             CaptionNote(
-                "Prepare a Revolut fiat-to-private-Aztec intent on this Mac, verify the zkTLS payment proof on Regents Mobile "
-                    + "without exposing bank credentials, then co-sign with Face ID or Touch ID."
+                "Dev-only preview stub: desktop validates SHA-256 commitment binding only (no cryptographic zkTLS verifier "
+                    + "or live Aztec PXE settlement yet). Approving records an Approved (Preview Stub) state locally."
             )
             if let err = wallet.revolutHandoffError {
                 ShieldedWalletProblemText(message: err)
@@ -977,6 +980,7 @@ struct AztecWalletView: View {
                 .frame(maxHeight: filtered.count > 6 ? 320 : nil)
             }
         }
+        #endif
 
         Section("Oxide AWS Nitro Enclave Verification") {
             let status = wallet.zkMoneyOxideStatus
@@ -1030,11 +1034,12 @@ struct AztecWalletView: View {
         }
     }
 
+    #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
     private func revolutHandoffRow(_ item: AztecZkTlsHandoffSession) -> some View {
         let toneColor: Color = switch item.status {
         case .settledShielded: .green
         case .awaitingDesktopApproval, .provingAztecNote: .orange
-        case .rejected, .expired: .secondary
+        case .approvedPreviewStub, .rejected, .expired: .secondary
         default: .blue
         }
         return AdaptiveSplitRow {
@@ -1068,7 +1073,7 @@ struct AztecWalletView: View {
         } trailing: {
             TMFlowLayout(spacing: 6) {
                 if item.status == .awaitingDesktopApproval {
-                    Button("Approve (Touch ID)") {
+                    Button("Approve Stub (Touch ID)") {
                         Task { await wallet.approveRevolutHandoffLocally(sessionId: item.sessionId) }
                     }
                     .buttonStyle(.cloakProminent)
@@ -1083,6 +1088,7 @@ struct AztecWalletView: View {
             }
         }
     }
+    #endif
 
     private var lockedOnboardingSection: some View {
         Section("Private Account (Testnet & Sandbox)") {
