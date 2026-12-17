@@ -2135,6 +2135,30 @@ struct StreamTarget {
     asst_msg_id: u64,
 }
 
+impl StreamTarget {
+    /// Upgrades `inner`, enforces matching `policy_epoch`, non-tombstoned thread, and matching
+    /// `active_run_generation`, then invokes `f`. Returning `true` broadcasts a workspace update.
+    fn with_live_thread(&self, f: impl FnOnce(&mut super::ConversationThread) -> bool) {
+        let Some(arc) = self.inner.upgrade() else {
+            return;
+        };
+        let mut g = arc.lock().expect("service lock");
+        if g.meta.policy_epoch != self.policy_epoch
+            || g.workspace_agent.gate_store.is_tombstoned(&self.thread_id)
+        {
+            return;
+        }
+        let notify = g
+            .workspace_agent
+            .thread_mut_by_id(&self.thread_id)
+            .filter(|t| t.active_run_generation == self.run_gen)
+            .is_some_and(f);
+        if notify {
+            broadcast_workspace_update(&mut g, Some(self.thread_id.clone()));
+        }
+    }
+}
+
 struct AskCompletion {
     text: String,
     observed_model: Option<String>,
@@ -3295,51 +3319,27 @@ async fn execute_ask_async(
 }
 
 fn log_repetition_guard(target: &StreamTarget, trimmed_tokens: usize, reason: Option<&str>) {
-    let Some(arc) = target.inner.upgrade() else {
-        return;
-    };
-    let mut g = arc.lock().expect("service lock");
-    if g.meta.policy_epoch != target.policy_epoch
-        || g.workspace_agent
-            .gate_store
-            .is_tombstoned(&target.thread_id)
-    {
-        return;
-    }
-    if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
-        && t.active_run_generation == target.run_gen
-    {
+    target.with_live_thread(|t| {
         let detail = reason.map_or_else(
             || format!("Repetition guard trimmed {trimmed_tokens} repeated token(s)."),
             |r| format!("Repetition guard trimmed {trimmed_tokens} token(s) ({r})."),
         );
         t.log_event("repetition_guard", detail);
-    }
+        false
+    });
 }
 
 fn log_mask_if_any(target: &StreamTarget, masked_count: usize, label: &str) {
     if masked_count == 0 {
         return;
     }
-    let Some(arc) = target.inner.upgrade() else {
-        return;
-    };
-    let mut g = arc.lock().expect("service lock");
-    if g.meta.policy_epoch != target.policy_epoch
-        || g.workspace_agent
-            .gate_store
-            .is_tombstoned(&target.thread_id)
-    {
-        return;
-    }
-    if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
-        && t.active_run_generation == target.run_gen
-    {
+    target.with_live_thread(|t| {
         t.log_event(
             "privacy_shield",
             format!("Privacy Shield masked {masked_count} sensitive item(s) before {label}."),
         );
-    }
+        false
+    });
 }
 
 struct ReceiptBuildInput<'a> {
@@ -4250,31 +4250,20 @@ fn commit_agent_success(
 }
 
 fn set_thread_activity(target: &StreamTarget, activity: impl Into<String>, step: u8) {
-    let Some(arc) = target.inner.upgrade() else {
-        return;
-    };
-    let mut g = arc.lock().expect("service lock");
-    if g.meta.policy_epoch != target.policy_epoch
-        || g.workspace_agent
-            .gate_store
-            .is_tombstoned(&target.thread_id)
-    {
-        return;
-    }
-    if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
-        && t.active_run_generation == target.run_gen
-        && matches!(
+    target.with_live_thread(|t| {
+        if !matches!(
             t.run_state,
             AgentRunState::Preparing | AgentRunState::Running { .. }
-        )
-    {
+        ) {
+            return false;
+        }
         t.run_state = AgentRunState::Running {
             activity: activity.into(),
             step,
         };
         t.updated_at = short_now();
-        broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
-    }
+        true
+    });
 }
 
 fn append_stream_delta(target: &StreamTarget, delta: &str) {

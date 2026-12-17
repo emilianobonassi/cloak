@@ -213,6 +213,7 @@ pub(crate) struct ChatUiState {
     pub search_cache_active_thread_id: String,
     pub search_cache_active_popped_out: bool,
     pub search_cache_matched_ids: Option<BTreeSet<String>>,
+    pub search_cache_gen: u64,
     pub rename_input: Entity<InputState>,
     pub renaming_thread_id: Option<String>,
     pub folder_input: Entity<InputState>,
@@ -285,6 +286,7 @@ impl ChatUiState {
             search_cache_active_thread_id: String::new(),
             search_cache_active_popped_out: false,
             search_cache_matched_ids: None,
+            search_cache_gen: 0,
             rename_input,
             renaming_thread_id: None,
             folder_input,
@@ -350,6 +352,7 @@ impl ChatUiState {
         self.search_cache_live_draft.clear();
         self.search_cache_active_thread_id.clear();
         self.search_cache_matched_ids = None;
+        self.search_cache_gen = self.search_cache_gen.saturating_add(1);
         self.saved_scroll_tops.clear();
         self.before_after_path = None;
         self.renaming_thread_id = None;

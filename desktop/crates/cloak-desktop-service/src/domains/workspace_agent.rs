@@ -3030,8 +3030,15 @@ fn retention_for(saved: bool) -> GateSessionRetention {
 }
 
 impl DesktopService {
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, ServiceInner> {
+    pub(super) fn lock_inner(&self) -> std::sync::MutexGuard<'_, ServiceInner> {
         self.inner.lock().expect("service lock")
+    }
+
+    /// Runs a short synchronous state transition under `self.inner` and releases the mutex before
+    /// returning owned data (never await, prompt, perform storage I/O, or wait on another gate).
+    pub(super) fn with_inner<R>(&self, f: impl FnOnce(&mut ServiceInner) -> R) -> R {
+        let mut g = self.inner.lock().expect("service lock");
+        f(&mut g)
     }
 
     fn run_fenced_commit(
@@ -3134,11 +3141,12 @@ impl DesktopService {
     /// Monotonic reply count paired with the thread ID of the most recently completed reply
     /// so UI unread tracking never suppresses thread B because thread A's pop-out is focused.
     pub fn workspace_completed_assistant_reply_state(&self) -> (u64, Option<String>) {
-        let g = self.lock_inner();
-        (
-            g.workspace_agent.completed_assistant_replies,
-            g.workspace_agent.last_completed_reply_thread_id.clone(),
-        )
+        self.with_inner(|g| {
+            (
+                g.workspace_agent.completed_assistant_replies,
+                g.workspace_agent.last_completed_reply_thread_id.clone(),
+            )
+        })
     }
 
     pub fn workspace_new_thread(

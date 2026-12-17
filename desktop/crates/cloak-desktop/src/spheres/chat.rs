@@ -301,26 +301,50 @@ impl RenderOnce for ChatSphereSurface {
             };
             if needs_search_refresh {
                 let q_norm = normalize_search_text(&search_raw);
-                let matched = if q_norm.is_empty() {
-                    None
-                } else {
-                    // When the active thread is popped out, its live draft lives in the pop-out
-                    // window (synced into service `t.draft`), NOT in the hidden main `chat_input`.
-                    let active_override = (!ws.active_thread_id.is_empty() && !active_popped_out)
-                        .then_some((ws.active_thread_id.as_str(), draft_now.as_str()));
-                    Some(
-                        self.service
-                            .workspace_search_thread_ids_with_draft(&search_raw, active_override),
-                    )
-                };
-                ui.update(cx, |u, _| {
-                    u.search_cache_query = search_raw;
+                let search_gen = ui.update(cx, |u, _| {
+                    u.search_cache_query = search_raw.clone();
                     u.search_cache_revision = ws.search_revision;
-                    u.search_cache_live_draft = draft_now;
+                    u.search_cache_live_draft = draft_now.clone();
                     u.search_cache_active_thread_id = ws.active_thread_id.clone();
                     u.search_cache_active_popped_out = active_popped_out;
-                    u.search_cache_matched_ids = matched;
+                    u.search_cache_gen = u.search_cache_gen.saturating_add(1);
+                    if q_norm.is_empty() {
+                        u.search_cache_matched_ids = None;
+                    }
+                    u.search_cache_gen
                 });
+                if !q_norm.is_empty() {
+                    let svc = self.service.clone();
+                    let active_tid = ws.active_thread_id.clone();
+                    let weak_ui = ui.downgrade();
+                    let weak_sess = self.session.downgrade();
+                    let win_handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let matched = cx
+                            .background_executor()
+                            .spawn(async move {
+                                // When the active thread is popped out, its live draft lives in the
+                                // pop-out window (synced into service `t.draft`), not `chat_input`.
+                                let ov = (!active_tid.is_empty() && !active_popped_out)
+                                    .then_some((active_tid.as_str(), draft_now.as_str()));
+                                svc.workspace_search_thread_ids_with_draft(&search_raw, ov)
+                            })
+                            .await;
+                        let locked = weak_sess.read_with(cx, |s, _| s.locked).unwrap_or(true);
+                        let mut updated = false;
+                        let _ = weak_ui.update(cx, |u, cx| {
+                            if !locked && u.search_cache_gen == search_gen {
+                                u.search_cache_matched_ids = Some(matched);
+                                updated = true;
+                                cx.notify();
+                            }
+                        });
+                        if updated {
+                            let _ = win_handle.update(cx, |_, window, _| window.refresh());
+                        }
+                    })
+                    .detach();
+                }
             }
         }
         if let Some(active_gen) = ui.read(cx).dictation_generation {
@@ -2407,37 +2431,76 @@ fn render_unified_composer(
                     ),
             )
         })
-        // Attached file chips (showing unsupported-format warning BEFORE send!)
+        // Attached file chips (showing unsupported-format, truncation & image limits BEFORE send!)
         .when(!attachments.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .flex_wrap()
-                    .children(attachments.into_iter().map(|att| {
-                        let aid = att.id.clone();
-                        let svc = service.clone();
-                        let par = parent.clone();
-                        let label = if att.supported {
-                            format!(
-                                "{} ({}) ×",
-                                middle_truncate(&att.filename, 24),
-                                format_bytes(att.byte_len)
-                            )
-                        } else {
-                            format!("Unsupported: {} ×", middle_truncate(&att.filename, 20))
+            let mut totals: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for att in &attachments {
+                *totals.entry(att.filename.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+            let mut seen: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let warnings: Vec<String> = attachments
+                .iter()
+                .filter_map(|att| {
+                    att.supported
+                        .then_some(att.warning.as_ref())
+                        .flatten()
+                        .map(|w| format!("{}: {w}", middle_truncate(&att.filename, 24)))
+                })
+                .collect();
+            let chips = h_flex()
+                .w_full()
+                .gap_1()
+                .flex_wrap()
+                .children(attachments.into_iter().map(|att| {
+                    let aid = att.id.clone();
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    let key = att.filename.to_ascii_lowercase();
+                    let ord = {
+                        let c = seen.entry(key.clone()).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    let base = middle_truncate(&att.filename, if att.supported { 24 } else { 20 });
+                    let name = if totals.get(&key).copied().unwrap_or(0) > 1 {
+                        format!("{base} #{ord}")
+                    } else {
+                        base
+                    };
+                    let label = if att.supported {
+                        let limit = match (att.text_content.is_none(), att.warning.as_deref()) {
+                            (true, Some(w)) if w.contains("cannot read pixels") => {
+                                " · image not sent"
+                            }
+                            (_, Some(w)) if w.contains("Truncated") => " · truncated",
+                            (_, Some(_)) => " · limited",
+                            _ => "",
                         };
-                        let mut b = Button::new(format!("chat-att-{}", att.id))
-                            .xsmall()
-                            .label(label)
-                            .on_click(move |_, _, cx| {
-                                let _ = svc.workspace_remove_attachment(&aid);
-                                par.update(cx, |_, cx| cx.notify());
-                            });
-                        b = if att.supported { b.ghost() } else { b.danger() };
-                        b
-                    })),
-            )
+                        format!("{name} ({}){limit} ×", format_bytes(att.byte_len))
+                    } else {
+                        format!("Unsupported: {name} ×")
+                    };
+                    let mut b = Button::new(format!("chat-att-{}", att.id))
+                        .xsmall()
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            let _ = svc.workspace_remove_attachment(&aid);
+                            par.update(cx, |_, cx| cx.notify());
+                        });
+                    b = if att.supported { b.ghost() } else { b.danger() };
+                    b
+                }));
+            el.child(chips).when(!warnings.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(warnings.join(" · ")),
+                )
+            })
         })
         // Active on-device dictation bar (only restores Chat draft when Chat owns the session!)
         .when(is_any_dictating, |el| {
