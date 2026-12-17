@@ -288,6 +288,389 @@ pub trait NotificationSink: Send + Sync {
     fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError>;
 }
 
+/// Strips control characters and truncates text passed to OS notification APIs.
+pub fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Zero-dependency native OS notification sink delivering strictly redacted banners
+/// (macOS `UNUserNotificationCenter` / argv `osascript`, Windows tray balloon / WinRT toast,
+/// Linux `notify-send` / `gdbus` over `org.freedesktop.Notifications`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeNotificationSink {
+    pub app_id: String,
+    pub app_name: String,
+}
+
+impl Default for NativeNotificationSink {
+    fn default() -> Self {
+        Self {
+            app_id: "sh.regents.cloak".into(),
+            app_name: "Regents Cloak".into(),
+        }
+    }
+}
+
+impl NotificationSink for NativeNotificationSink {
+    fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError> {
+        let clean_id = sanitize_notification_text(id, 128);
+        let clean_title = sanitize_notification_text(title, 120);
+        let clean_body = sanitize_notification_text(body, 240);
+        if clean_id.is_empty() || clean_title.is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "notification requires non-empty id and title".into(),
+            ));
+        }
+        let app_name = sanitize_notification_text(&self.app_name, 80);
+        let app_name = if app_name.is_empty() {
+            "Regents Cloak"
+        } else {
+            &app_name
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app_name;
+            macos::post_macos_redacted_notification(&clean_id, &clean_title, &clean_body)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (clean_id, app_name);
+            let app_id = sanitize_notification_text(&self.app_id, 120);
+            let app_id = if app_id.is_empty() {
+                windows::WINDOWS_APP_USER_MODEL_ID
+            } else {
+                &app_id
+            };
+            windows::post_windows_redacted_notification(app_id, &clean_title, &clean_body)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = clean_id;
+            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (clean_body, app_name);
+            Err(PlatformError::Unsupported("unsupported host OS"))
+        }
+    }
+}
+
+/// Typed action emitted when the user activates an item in the native OS menu bar / system tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrayAction {
+    OpenCloak,
+    OpenChat,
+    ToggleDoor,
+    OpenQuickBar,
+    OpenCommandWheel,
+    ShowLocal,
+    ShowWork,
+    ShowCloud,
+    ShowPrivateFunds,
+    CheckUpdates,
+    OpenSettings,
+    LockNow,
+    Quit,
+}
+
+impl TrayAction {
+    pub const fn tag(self) -> i32 {
+        match self {
+            Self::OpenCloak => 1,
+            Self::OpenChat => 2,
+            Self::ToggleDoor => 3,
+            Self::OpenQuickBar => 4,
+            Self::OpenCommandWheel => 5,
+            Self::ShowLocal => 6,
+            Self::ShowWork => 7,
+            Self::ShowCloud => 8,
+            Self::ShowPrivateFunds => 9,
+            Self::CheckUpdates => 10,
+            Self::OpenSettings => 11,
+            Self::LockNow => 12,
+            Self::Quit => 13,
+        }
+    }
+
+    pub const fn from_tag(tag: isize) -> Option<Self> {
+        match tag {
+            1 => Some(Self::OpenCloak),
+            2 => Some(Self::OpenChat),
+            3 => Some(Self::ToggleDoor),
+            4 => Some(Self::OpenQuickBar),
+            5 => Some(Self::OpenCommandWheel),
+            6 => Some(Self::ShowLocal),
+            7 => Some(Self::ShowWork),
+            8 => Some(Self::ShowCloud),
+            9 => Some(Self::ShowPrivateFunds),
+            10 => Some(Self::CheckUpdates),
+            11 => Some(Self::OpenSettings),
+            12 => Some(Self::LockNow),
+            13 => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    pub const fn action_key(self) -> &'static str {
+        match self {
+            Self::OpenCloak => "tray.open_cloak",
+            Self::OpenChat => "tray.show_chat",
+            Self::ToggleDoor => "tray.toggle_door",
+            Self::OpenQuickBar => "tray.quick_bar",
+            Self::OpenCommandWheel => "tray.command_wheel",
+            Self::ShowLocal => "tray.show_local",
+            Self::ShowWork => "tray.show_work",
+            Self::ShowCloud => "tray.show_cloud",
+            Self::ShowPrivateFunds => "tray.show_private_funds",
+            Self::CheckUpdates => "tray.check_updates",
+            Self::OpenSettings => "tray.show_settings",
+            Self::LockNow => "tray.lock_now",
+            Self::Quit => "tray.quit",
+        }
+    }
+}
+
+/// Single-source native tray menu row shared by macOS, Windows, and Linux backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuEntry {
+    pub tag: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub is_separator: bool,
+    pub key_equivalent: &'static str,
+}
+
+/// Live state snapshot reflected in the native OS menu bar / system tray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayMenuState {
+    pub door_port: u16,
+    pub door_running: bool,
+    pub door_paused: bool,
+    pub door_suspended: bool,
+    pub offline_session: bool,
+    pub locked: bool,
+    pub update_allowed: bool,
+    pub available_version: Option<String>,
+    pub profile_label: String,
+}
+
+impl Default for TrayMenuState {
+    fn default() -> Self {
+        Self {
+            door_port: 8742,
+            door_running: false,
+            door_paused: false,
+            door_suspended: false,
+            offline_session: false,
+            locked: false,
+            update_allowed: false,
+            available_version: None,
+            profile_label: "Local only".into(),
+        }
+    }
+}
+
+/// Launch configuration isolating dev/prod menu bar and tray handles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTrayConfig {
+    pub bundle_id: String,
+    pub display_name: String,
+    pub dev_letter: Option<char>,
+    pub is_dev: bool,
+    pub initial_state: TrayMenuState,
+}
+
+/// Honest attachment status returned by [`NativeTrayHandle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TrayStatus {
+    Attached {
+        backend: TrayBackend,
+        detail: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Thread-safe callback invoked when the user clicks a native tray menu item.
+pub type TrayEventCallback = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+/// Formats the single concise CloakDoor status line used in the native tray menu.
+pub fn format_tray_door_status(state: &TrayMenuState) -> (String, bool) {
+    let port = state.door_port;
+    if state.offline_session {
+        (format!("CloakDoor: localhost:{port} (Offline)"), false)
+    } else if state.door_suspended || state.locked {
+        (format!("CloakDoor: localhost:{port} (Locked)"), false)
+    } else if state.door_running {
+        (format!("CloakDoor: localhost:{port} (Running)"), true)
+    } else if state.door_paused {
+        (format!("CloakDoor: localhost:{port} (Paused)"), true)
+    } else {
+        (format!("CloakDoor: localhost:{port} (Stopped)"), true)
+    }
+}
+
+/// Builds the canonical native tray menu layout with zero redundant status clutter.
+pub fn build_native_tray_menu(state: &TrayMenuState, is_macos: bool) -> Vec<TrayMenuEntry> {
+    let entry =
+        |action: TrayAction, label: String, enabled: bool, key: &'static str| TrayMenuEntry {
+            tag: action.tag(),
+            label,
+            enabled,
+            is_separator: false,
+            key_equivalent: if is_macos { key } else { "" },
+        };
+    let sep = || TrayMenuEntry {
+        tag: 0,
+        label: String::new(),
+        enabled: false,
+        is_separator: true,
+        key_equivalent: "",
+    };
+    let (door_label, door_enabled) = format_tray_door_status(state);
+    let update_label = match state
+        .available_version
+        .as_deref()
+        .filter(|v| state.update_allowed && !v.trim().is_empty())
+    {
+        Some(v) if v.starts_with('v') => format!("Update Available {v}"),
+        Some(v) => format!("Update Available v{v}"),
+        None => "Check for Updates…".into(),
+    };
+    let quick_label = if is_macos {
+        "Quick Bar (⌥Space)"
+    } else {
+        "Quick Bar (Alt+Space)"
+    };
+    let wheel_label = if is_macos {
+        "Command Wheel (⌥⇧Space)"
+    } else {
+        "Command Wheel (Alt+Shift+Space)"
+    };
+    vec![
+        entry(TrayAction::OpenCloak, "Open Cloak".into(), true, ""),
+        entry(TrayAction::OpenChat, "Open Chat".into(), true, ""),
+        entry(TrayAction::ToggleDoor, door_label, door_enabled, ""),
+        sep(),
+        entry(
+            TrayAction::OpenQuickBar,
+            quick_label.into(),
+            !state.locked,
+            "",
+        ),
+        entry(
+            TrayAction::OpenCommandWheel,
+            wheel_label.into(),
+            !state.locked,
+            "",
+        ),
+        sep(),
+        entry(TrayAction::ShowLocal, "Local".into(), true, ""),
+        entry(TrayAction::ShowWork, "Work".into(), true, ""),
+        entry(TrayAction::ShowCloud, "Cloud".into(), true, ""),
+        entry(
+            TrayAction::ShowPrivateFunds,
+            "Private Funds".into(),
+            true,
+            "",
+        ),
+        sep(),
+        entry(TrayAction::CheckUpdates, update_label, !state.locked, ""),
+        entry(TrayAction::OpenSettings, "Settings…".into(), true, ","),
+        sep(),
+        entry(TrayAction::LockNow, "Lock Now".into(), !state.locked, ""),
+        entry(TrayAction::Quit, "Quit Cloak".into(), true, "q"),
+    ]
+}
+
+/// Cross-platform zero-dependency handle to the live OS menu bar / system tray icon.
+/// Automatically removes the OS tray icon on `Drop`.
+pub struct NativeTrayHandle {
+    #[cfg(target_os = "macos")]
+    inner: macos::MacOsNativeTray,
+    #[cfg(target_os = "windows")]
+    inner: windows::WindowsNativeTray,
+    #[cfg(target_os = "linux")]
+    inner: linux::LinuxNativeTray,
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    status: TrayStatus,
+}
+
+impl NativeTrayHandle {
+    pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: macos::MacOsNativeTray::attach(config, callback),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                inner: windows::WindowsNativeTray::attach(config, callback),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: linux::LinuxNativeTray::attach(config, callback),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (config, callback);
+            Self {
+                status: TrayStatus::Unavailable {
+                    reason: "Native system tray is not supported on this host OS.".into(),
+                },
+            }
+        }
+    }
+
+    pub fn attach_channel(
+        config: NativeTrayConfig,
+    ) -> (Self, std::sync::mpsc::Receiver<TrayAction>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = Self::attach(
+            config,
+            Arc::new(move |action| {
+                let _ = tx.send(action);
+            }),
+        );
+        (handle, rx)
+    }
+
+    pub fn status(&self) -> TrayStatus {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.inner.status()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            self.status.clone()
+        }
+    }
+
+    pub fn update(&self, state: &TrayMenuState) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        self.inner.update(state);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let _ = state;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SystemLifecycleTrigger {

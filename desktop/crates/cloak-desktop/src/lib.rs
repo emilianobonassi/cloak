@@ -13,6 +13,7 @@ pub mod router;
 pub(crate) mod runtime_packs;
 pub mod spheres;
 pub mod state;
+pub mod updater;
 pub mod window_frame;
 pub mod workspace;
 

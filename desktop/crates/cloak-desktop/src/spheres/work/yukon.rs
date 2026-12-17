@@ -326,7 +326,7 @@ impl YukonPanelView {
             self._subscriptions.push(search_sub);
             self.inputs = Some(YukonPanelInputs {
                 track_search,
-                checkout_dir: mk("/path/to/local/yukon-checkout", "", window, cx),
+                checkout_dir: mk("Choose a local Yukon checkout directory…", "", window, cx),
                 editable_paths: mk(
                     "Optional comma-separated editablePaths (blank = labinius.fast pinned scope)",
                     "",
@@ -1923,7 +1923,84 @@ impl YukonPanelView {
                     .p_3()
                     .gap_2()
                     .child(quiet_value("Checkout root directory (O_NOFOLLOW enforced; symlinks, .env, .git refused)", cx))
-                    .child(Input::new(&inputs.checkout_dir))
+                    .child({
+                        let dir_inp = inputs.checkout_dir.clone();
+                        let global_break = self
+                            .workspace
+                            .update(cx, |w, cx| w.is_any_break_ui_active(cx))
+                            .unwrap_or(false);
+                        let browse_disabled = self.session.read(cx).locked
+                            || self.break_ui_mode != BreakUiMode::Normal
+                            || global_break;
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&inputs.checkout_dir).w_full()),
+                            )
+                            .child(btn(
+                                "yukon-checkout-browse-btn",
+                                "Browse…",
+                                Btn::Ghost,
+                                browse_disabled,
+                                cx.listener(move |this, _, window, cx| {
+                                    let any_break = this
+                                        .workspace
+                                        .update(cx, |w, cx| w.is_any_break_ui_active(cx))
+                                        .unwrap_or(false);
+                                    if this.session.read(cx).locked
+                                        || this.break_ui_mode != BreakUiMode::Normal
+                                        || any_break
+                                    {
+                                        return;
+                                    }
+                                    let inp_c = dir_inp.clone();
+                                    let win_handle = window.window_handle();
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some(
+                                            "Choose a local Yukon checkout directory".into(),
+                                        ),
+                                    });
+                                    cx.spawn(async move |weak, cx| {
+                                        let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+                                        let Some(path) = picked.and_then(|mut v| v.pop()) else {
+                                            return;
+                                        };
+                                        let display = path.to_string_lossy().into_owned();
+                                        let _ = cx.update_window(win_handle, |_, window, cx| {
+                                            let allowed = weak
+                                                .update(cx, |v, cx| {
+                                                    let ws_break = v
+                                                        .workspace
+                                                        .update(cx, |w, cx| {
+                                                            w.is_any_break_ui_active(cx)
+                                                        })
+                                                        .unwrap_or(false);
+                                                    !v.session.read(cx).locked
+                                                        && v.break_ui_mode == BreakUiMode::Normal
+                                                        && !ws_break
+                                                })
+                                                .unwrap_or(false);
+                                            if allowed {
+                                                inp_c.update(cx, |st, cx| {
+                                                    st.set_value(display, window, cx);
+                                                });
+                                            }
+                                        });
+                                        let _ = weak.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .detach();
+                                }),
+                            ))
+                    })
                     .child(Input::new(&inputs.editable_paths))
                     .child(
                         wrap_bar()

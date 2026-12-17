@@ -56,6 +56,41 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Instant;
 
+fn prompt_chat_path_into_input(
+    options: PathPromptOptions,
+    input: Entity<InputState>,
+    ui: Entity<ChatUiState>,
+    parent: Entity<WorkspaceWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let blocked = parent.read(cx).session.read(cx).locked
+        || ui.read(cx).break_ui_mode != BreakUiMode::Normal
+        || parent.update(cx, |p, cx| p.is_any_break_ui_active(cx));
+    if blocked {
+        return;
+    }
+    let win_handle = window.window_handle();
+    let rx = cx.prompt_for_paths(options);
+    cx.spawn(async move |cx| {
+        let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+        let Some(path) = picked.and_then(|mut v| v.pop()) else {
+            return;
+        };
+        let display = path.to_string_lossy().into_owned();
+        let _ = cx.update_window(win_handle, |_, window, cx| {
+            let still_blocked = parent.read(cx).session.read(cx).locked
+                || ui.read(cx).break_ui_mode != BreakUiMode::Normal
+                || parent.update(cx, |p, cx| p.is_any_break_ui_active(cx));
+            if !still_blocked {
+                input.update(cx, |st, cx| st.set_value(display, window, cx));
+                parent.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
+}
+
 impl WorkspaceWindow {
     pub(crate) fn send_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.chat_input.read(cx).value().to_string();
@@ -1490,7 +1525,53 @@ fn render_center_column(
         // Missing-model inline guidance (when local route has no local model ready yet)
         .when(
             ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
-            |el| el.child(render_missing_model_card(view_ctx, cx)),
+            |el| {
+                let ui_ref = view_ctx.ui.read(cx);
+                let show_import = ui_ref.show_model_import;
+                let import_inp = ui_ref.model_import_input.clone();
+                let pick_disabled =
+                    view_ctx.sess.locked || ui_ref.break_ui_mode != BreakUiMode::Normal;
+                let par = view_ctx.parent.clone();
+                let ui_c = view_ctx.ui.clone();
+                el.child(render_missing_model_card(view_ctx, cx).when(show_import, |card| {
+                    card.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("chat-model-import-browse-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(pick_disabled)
+                                    .label("Browse…")
+                                    .on_click(move |_, window, cx| {
+                                        prompt_chat_path_into_input(
+                                            PathPromptOptions {
+                                                files: true,
+                                                directories: true,
+                                                multiple: false,
+                                                prompt: Some(
+                                                    "Choose a .gguf model file or MLX folder".into(),
+                                                ),
+                                            },
+                                            import_inp.clone(),
+                                            ui_c.clone(),
+                                            par.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Pick a local .gguf file or MLX folder with the OS picker."),
+                            ),
+                    )
+                }))
+            },
         )
         // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
         .child(
@@ -2368,8 +2449,13 @@ fn render_unified_composer(
         .when(folder_picker_open, |el| {
             let svc = service.clone();
             let par = parent.clone();
+            let par_browse = parent.clone();
             let ui_c = ui.clone();
+            let ui_browse = ui.clone();
             let f_inp = folder_inp.clone();
+            let f_inp_browse = folder_inp.clone();
+            let browse_disabled = view_ctx.sess.locked
+                || ui.read(cx).break_ui_mode != BreakUiMode::Normal;
             el.child(
                 h_flex()
                     .w_full()
@@ -2379,7 +2465,30 @@ fn render_unified_composer(
                     .child(
                         Input::new(&folder_inp)
                             .id("chat-folder-path-input")
-                            .flex_1(),
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        Button::new("chat-folder-browse-btn")
+                            .xsmall()
+                            .ghost()
+                            .disabled(browse_disabled)
+                            .label("Browse…")
+                            .on_click(move |_, window, cx| {
+                                prompt_chat_path_into_input(
+                                    PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Choose a project folder".into()),
+                                    },
+                                    f_inp_browse.clone(),
+                                    ui_browse.clone(),
+                                    par_browse.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
                     )
                     .child(
                         Button::new("chat-folder-grant-submit")
