@@ -20,7 +20,7 @@ use crate::spheres::local::reject_windows_reparse_points;
 use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
 use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, banner, btn, card_box, choice_strip, end_truncate,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, card_box, choice_strip, end_truncate,
     format_thousands, human_plural, metrics_rows, middle_truncate, quiet_value, row_wrap,
     section_heading_sm, selectable_mono, status_pill, wrap_bar,
 };
@@ -193,19 +193,14 @@ impl BioViewerState {
     }
 
     pub(crate) fn on_break_ui_change(&mut self, mode: BreakUiMode) {
-        self.cancel_in_flight();
-        self.error = None;
-        self.model_index = 0;
-        self.reset_camera();
-        match mode {
-            BreakUiMode::Normal | BreakUiMode::Empty => {
-                self.molecule = None;
-            }
-            other => {
-                let mol = build_break_ui_preview(other);
-                self.install_molecule(mol);
-            }
+        self.clear_and_cancel();
+        if !matches!(mode, BreakUiMode::Normal | BreakUiMode::Empty) {
+            self.install_molecule(build_break_ui_preview(mode));
         }
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
     }
 
     pub(crate) fn install_molecule(&mut self, mol: ParsedMolecule) {
@@ -356,24 +351,23 @@ struct AtomInput {
     is_phosphorus: bool,
 }
 
+fn chain_id(raw: &str) -> u8 {
+    raw.bytes().find(u8::is_ascii_alphanumeric).unwrap_or(b'A')
+}
+
 fn valid_coord(v: f32) -> bool {
     v.is_finite() && v.abs() <= 1.0e7
 }
 
 fn retain_backbone_preserving_breaks(atoms: &mut Vec<RawAtom>) -> bool {
     let mut carry_break = false;
-    let mut write = 0usize;
-    for read in 0..atoms.len() {
-        let mut a = atoms[read];
-        carry_break |= a.break_before;
-        if a.is_backbone {
-            a.break_before = carry_break;
-            carry_break = false;
-            atoms[write] = a;
-            write += 1;
+    atoms.retain_mut(|atom| {
+        carry_break |= atom.break_before;
+        if atom.is_backbone {
+            atom.break_before = std::mem::take(&mut carry_break);
         }
-    }
-    atoms.truncate(write);
+        atom.is_backbone
+    });
     carry_break
 }
 
@@ -394,12 +388,7 @@ impl RawModelBuilder {
             if self.has_backbone || item.is_backbone {
                 self.backbone_only = true;
                 self.truncated_atoms = false;
-                if self.has_backbone {
-                    self.pending_break |= retain_backbone_preserving_breaks(&mut self.atoms);
-                } else {
-                    self.pending_break |= self.atoms.iter().any(|a| a.break_before);
-                    self.atoms.clear();
-                }
+                self.pending_break |= retain_backbone_preserving_breaks(&mut self.atoms);
             } else {
                 self.truncated_atoms = true;
                 return;
@@ -508,54 +497,30 @@ fn infer_pdb_element(col_elem: &str, atom_name: &str, res_name: &str, is_het: bo
     }
 }
 
-fn pdb_col_ascii(line: &str, start: usize, end: usize) -> &str {
-    if start >= line.len() {
-        return "";
-    }
-    line[start..end.min(line.len())].trim()
-}
-
-fn pdb_col(chars: &[char], start: usize, end: usize) -> String {
-    if start >= chars.len() {
-        return String::new();
-    }
-    chars[start..end.min(chars.len())]
-        .iter()
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
 fn format_hill_formula(counts: &BTreeMap<[u8; 2], usize>) -> Option<String> {
     if counts.is_empty() {
         return None;
     }
-    let sym = |el: [u8; 2]| -> String {
-        if el[1] == b' ' {
-            (el[0] as char).to_string()
-        } else {
-            format!("{}{}", el[0] as char, el[1] as char)
-        }
-    };
     let mut out = String::new();
     let mut push = |el: [u8; 2], n: usize| {
-        out.push_str(&sym(el));
+        out.push(el[0] as char);
+        if el[1] != b' ' {
+            out.push(el[1] as char);
+        }
         if n > 1 {
             out.push_str(&n.to_string());
         }
     };
-    if let Some(&c) = counts.get(b"C ") {
-        push(*b"C ", c);
-        if let Some(&h) = counts.get(b"H ") {
-            push(*b"H ", h);
-        }
-        for (&el, &n) in counts {
-            if el != *b"C " && el != *b"H " {
+    let has_carbon = counts.contains_key(b"C ");
+    if has_carbon {
+        for el in [*b"C ", *b"H "] {
+            if let Some(&n) = counts.get(&el) {
                 push(el, n);
             }
         }
-    } else {
-        for (&el, &n) in counts {
+    }
+    for (&el, &n) in counts {
+        if !has_carbon || (el != *b"C " && el != *b"H ") {
             push(el, n);
         }
     }
@@ -811,191 +776,121 @@ fn compute_backbone_links(atoms: &[RawAtom]) -> Vec<(u32, u32)> {
     links
 }
 
+#[derive(Default)]
 struct ParsedRaw {
     header: Option<String>,
     title: Option<String>,
     models: Vec<RawModelBuilder>,
     total_models_seen: usize,
     models_truncated: bool,
+    stored_atoms: usize,
     conect: Vec<(u32, u32)>,
 }
 
-fn push_model(
-    raw_models: &mut Vec<RawModelBuilder>,
-    stored_atoms: &mut usize,
-    total_seen: &mut usize,
-    truncated: &mut bool,
-    current: &mut RawModelBuilder,
-) {
-    if current.total_atoms == 0 {
-        *current = RawModelBuilder::default();
-        return;
+impl ParsedRaw {
+    fn at_capacity(&self) -> bool {
+        self.models_truncated
+            || self.models.len() >= MAX_MODELS
+            || self.stored_atoms >= MAX_TOTAL_STORED_ATOMS
     }
-    *total_seen = total_seen.saturating_add(1);
-    let next_total = stored_atoms.saturating_add(current.atoms.len());
-    if !*truncated
-        && raw_models.len() < MAX_MODELS
-        && (raw_models.is_empty() || next_total <= MAX_TOTAL_STORED_ATOMS)
-    {
-        *stored_atoms = next_total;
-        raw_models.push(std::mem::take(current));
-    } else {
-        *truncated = true;
-        *current = RawModelBuilder::default();
+
+    fn push_model(&mut self, current: &mut RawModelBuilder) {
+        let model = std::mem::take(current);
+        if model.total_atoms == 0 {
+            return;
+        }
+        self.total_models_seen = self.total_models_seen.saturating_add(1);
+        let next_total = self.stored_atoms.saturating_add(model.atoms.len());
+        if !self.models_truncated
+            && self.models.len() < MAX_MODELS
+            && (self.models.is_empty() || next_total <= MAX_TOTAL_STORED_ATOMS)
+        {
+            self.stored_atoms = next_total;
+            self.models.push(model);
+        } else {
+            self.models_truncated = true;
+        }
     }
 }
 
 fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
-    let mut header: Option<String> = None;
-    let mut title_parts: Vec<String> = Vec::new();
-    let mut conect: Vec<(u32, u32)> = Vec::new();
-    let mut models: Vec<RawModelBuilder> = Vec::new();
+    let mut parsed = ParsedRaw::default();
+    let mut title_parts = Vec::new();
     let mut cur = RawModelBuilder::default();
-    let mut stored_atoms = 0usize;
-    let mut total_seen = 0usize;
-    let mut models_truncated = false;
     let mut fallback_serial = 1u32;
-    let mut chars_buf: Vec<char> = Vec::new();
+    let mut offsets = Vec::with_capacity(81);
 
     for (line_ix, line) in text.lines().enumerate() {
         if line_ix & 2047 == 0 && cancel.load(Ordering::Acquire) {
             return Err("Structure load cancelled.".into());
         }
-        if line.starts_with("HEADER") && header.is_none() {
-            chars_buf.clear();
-            chars_buf.extend(line.chars().take(80));
-            let cls = pdb_col(&chars_buf, 10, 50);
-            let pdb_id = pdb_col(&chars_buf, 62, 66);
-            let combined = match (pdb_id.is_empty(), cls.is_empty()) {
-                (false, false) => format!("{pdb_id} · {cls}"),
-                (false, true) => pdb_id,
-                (true, false) => cls,
-                (true, true) => String::new(),
-            };
+        // PDB columns count characters. Only non-ASCII records need a byte-offset map.
+        offsets.clear();
+        if !line.is_ascii() {
+            offsets.extend(line.char_indices().take(81).map(|(i, _)| i));
+        }
+        let offset = |i: usize| {
+            if offsets.is_empty() {
+                i.min(line.len())
+            } else {
+                offsets.get(i).copied().unwrap_or(line.len())
+            }
+        };
+        let field = |start, end| &line[offset(start)..offset(end)];
+        let col = |start, end| field(start, end).trim();
+        if line.starts_with("HEADER") && parsed.header.is_none() {
+            let combined = [col(62, 66), col(10, 50)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             if !combined.is_empty() {
-                header = Some(sanitize_single_line(&combined, 120));
+                parsed.header = Some(sanitize_single_line(&combined, 120));
             }
         } else if line.starts_with("TITLE ") {
-            chars_buf.clear();
-            chars_buf.extend(line.chars().take(80));
-            let part = pdb_col(&chars_buf, 10, 80);
+            let part = col(10, 80);
             if !part.is_empty() && title_parts.len() < 8 {
                 title_parts.push(part);
             }
         } else if line.starts_with("MODEL") || line.starts_with("ENDMDL") {
-            push_model(
-                &mut models,
-                &mut stored_atoms,
-                &mut total_seen,
-                &mut models_truncated,
-                &mut cur,
-            );
+            parsed.push_model(&mut cur);
         } else if line.starts_with("TER") {
             cur.pending_break = true;
-        } else if line.starts_with("CONECT") && conect.len() < MAX_RENDER_BONDS * 2 {
-            chars_buf.clear();
-            chars_buf.extend(line.chars().take(80));
-            if let Ok(src) = pdb_col(&chars_buf, 6, 11).parse::<u32>() {
+        } else if line.starts_with("CONECT") && parsed.conect.len() < MAX_RENDER_BONDS * 2 {
+            if let Ok(src) = col(6, 11).parse::<u32>() {
                 for start in [11, 16, 21, 26] {
-                    if let Ok(dst) = pdb_col(&chars_buf, start, start + 5).parse::<u32>()
+                    if let Ok(dst) = col(start, start + 5).parse::<u32>()
                         && dst != src
                     {
-                        conect.push((src, dst));
+                        parsed.conect.push((src, dst));
                     }
                 }
             }
         } else if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            if models_truncated
-                || models.len() >= MAX_MODELS
-                || stored_atoms >= MAX_TOTAL_STORED_ATOMS
-            {
+            if parsed.at_capacity() {
                 cur.total_atoms = cur.total_atoms.saturating_add(1);
                 continue;
             }
             let is_het = line.starts_with("HETATM");
-            let parsed_atom = if line.is_ascii() {
-                if line.len() < 54 {
-                    continue;
-                }
-                let alt = line.as_bytes()[16];
-                if !matches!(alt, b' ' | b'A' | b'1') {
-                    continue;
-                }
-                let (Ok(x), Ok(y), Ok(z)) = (
-                    pdb_col_ascii(line, 30, 38).parse::<f32>(),
-                    pdb_col_ascii(line, 38, 46).parse::<f32>(),
-                    pdb_col_ascii(line, 46, 54).parse::<f32>(),
-                ) else {
-                    continue;
-                };
-                if !valid_coord(x) || !valid_coord(y) || !valid_coord(z) {
-                    continue;
-                }
-                let serial = pdb_col_ascii(line, 6, 11)
-                    .parse::<u32>()
-                    .unwrap_or(fallback_serial);
-                let atom_name = pdb_col_ascii(line, 12, 16).to_ascii_uppercase();
-                let res_name = pdb_col_ascii(line, 17, 20).to_ascii_uppercase();
-                let ch = line.as_bytes()[21];
-                let chain = if ch.is_ascii_alphanumeric() { ch } else { b'A' };
-                let res_seq = pdb_col_ascii(line, 22, 26).parse::<i32>().unwrap_or(0);
-                let element =
-                    infer_pdb_element(pdb_col_ascii(line, 76, 78), &atom_name, &res_name, is_het);
-                (
-                    [x, y, z],
-                    serial,
-                    atom_name,
-                    res_name,
-                    chain,
-                    res_seq,
-                    element,
-                )
-            } else {
-                chars_buf.clear();
-                chars_buf.extend(line.chars().take(80));
-                if chars_buf.len() < 54 {
-                    continue;
-                }
-                let alt = chars_buf.get(16).copied().unwrap_or(' ');
-                if !matches!(alt, ' ' | 'A' | '1') {
-                    continue;
-                }
-                let (Ok(x), Ok(y), Ok(z)) = (
-                    pdb_col(&chars_buf, 30, 38).parse::<f32>(),
-                    pdb_col(&chars_buf, 38, 46).parse::<f32>(),
-                    pdb_col(&chars_buf, 46, 54).parse::<f32>(),
-                ) else {
-                    continue;
-                };
-                if !valid_coord(x) || !valid_coord(y) || !valid_coord(z) {
-                    continue;
-                }
-                let serial = pdb_col(&chars_buf, 6, 11)
-                    .parse::<u32>()
-                    .unwrap_or(fallback_serial);
-                let atom_name = pdb_col(&chars_buf, 12, 16).to_ascii_uppercase();
-                let res_name = pdb_col(&chars_buf, 17, 20).to_ascii_uppercase();
-                let chain_ch = chars_buf.get(21).copied().unwrap_or('A');
-                let chain = if chain_ch.is_ascii_alphanumeric() {
-                    chain_ch as u8
-                } else {
-                    b'A'
-                };
-                let res_seq = pdb_col(&chars_buf, 22, 26).parse::<i32>().unwrap_or(0);
-                let col_elem = pdb_col(&chars_buf, 76, 78);
-                let element = infer_pdb_element(&col_elem, &atom_name, &res_name, is_het);
-                (
-                    [x, y, z],
-                    serial,
-                    atom_name,
-                    res_name,
-                    chain,
-                    res_seq,
-                    element,
-                )
+            if field(53, 54).is_empty() || !matches!(field(16, 17), " " | "A" | "1") {
+                continue;
+            }
+            let [Ok(x), Ok(y), Ok(z)] =
+                [30, 38, 46].map(|start| col(start, start + 8).parse::<f32>())
+            else {
+                continue;
             };
+            let pos = [x, y, z];
+            if !pos.into_iter().all(valid_coord) {
+                continue;
+            }
+            let serial = col(6, 11).parse().unwrap_or(fallback_serial);
             fallback_serial = fallback_serial.saturating_add(1);
-            let (pos, serial, atom_name, res_name, chain, res_seq, element) = parsed_atom;
+            let atom_name = col(12, 16).to_ascii_uppercase();
+            let res_name = col(17, 20).to_ascii_uppercase();
+            let chain = chain_id(col(21, 22));
+            let res_seq = col(22, 26).parse().unwrap_or(0);
+            let element = infer_pdb_element(col(76, 78), &atom_name, &res_name, is_het);
             let is_ca = !is_het && atom_name == "CA" && element != *b"Ca";
             let is_p = !is_het && atom_name == "P";
             cur.push(
@@ -1009,42 +904,23 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                     is_backbone: is_ca || is_p,
                     is_phosphorus: is_p,
                 },
-                models.is_empty(),
+                parsed.models.is_empty(),
             );
         }
     }
-    push_model(
-        &mut models,
-        &mut stored_atoms,
-        &mut total_seen,
-        &mut models_truncated,
-        &mut cur,
-    );
-    let title = if title_parts.is_empty() {
-        None
-    } else {
-        Some(sanitize_single_line(
+    parsed.push_model(&mut cur);
+    if !title_parts.is_empty() {
+        parsed.title = Some(sanitize_single_line(
             &title_parts.join(" "),
             MAX_TITLE_CHARS,
-        ))
-    };
-    Ok(ParsedRaw {
-        header,
-        title,
-        models,
-        total_models_seen: total_seen,
-        models_truncated,
-        conect,
-    })
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
     let mut lines = text.lines();
-    let mut models: Vec<RawModelBuilder> = Vec::new();
-    let mut stored_atoms = 0usize;
-    let mut total_seen = 0usize;
-    let mut models_truncated = false;
-    let mut first_title: Option<String> = None;
+    let mut parsed = ParsedRaw::default();
 
     while let Some(count_line) = lines.next() {
         let trimmed = count_line.trim();
@@ -1066,16 +942,14 @@ fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
         let comment = lines
             .next()
             .ok_or_else(|| "Invalid XYZ file: missing comment line after atom count.".to_owned())?;
-        if first_title.is_none() {
+        if parsed.title.is_none() {
             let clean = sanitize_single_line(comment, MAX_TITLE_CHARS);
             if !clean.is_empty() {
-                first_title = Some(clean);
+                parsed.title = Some(clean);
             }
         }
         let mut cur = RawModelBuilder::default();
-        let skip_store = models_truncated
-            || models.len() >= MAX_MODELS
-            || stored_atoms >= MAX_TOTAL_STORED_ATOMS;
+        let skip_store = parsed.at_capacity();
         for i in 0..n {
             if i & 2047 == 0 && cancel.load(Ordering::Acquire) {
                 return Err("Structure load cancelled.".into());
@@ -1118,25 +992,12 @@ fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                     is_backbone: false,
                     is_phosphorus: false,
                 },
-                models.is_empty(),
+                parsed.models.is_empty(),
             );
         }
-        push_model(
-            &mut models,
-            &mut stored_atoms,
-            &mut total_seen,
-            &mut models_truncated,
-            &mut cur,
-        );
+        parsed.push_model(&mut cur);
     }
-    Ok(ParsedRaw {
-        header: None,
-        title: first_title,
-        models,
-        total_models_seen: total_seen,
-        models_truncated,
-        conect: Vec::new(),
-    })
+    Ok(parsed)
 }
 
 fn tokenize_cif_line(
@@ -1300,17 +1161,12 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
     let mut headers: Vec<String> = Vec::new();
     let mut row_buf: Vec<String> = Vec::new();
     let mut line_tokens: Vec<(String, bool)> = Vec::new();
-    let mut header: Option<String> = None;
-    let mut title: Option<String> = None;
+    let mut parsed = ParsedRaw::default();
     let mut pending_tag: Option<String> = None;
     let mut in_semicolon = false;
     let mut semi_buf = String::new();
 
-    let mut models: Vec<RawModelBuilder> = Vec::new();
     let mut cur = RawModelBuilder::default();
-    let mut stored_atoms = 0usize;
-    let mut total_seen = 0usize;
-    let mut models_truncated = false;
     let mut active_model_num: Option<String> = None;
     let mut fallback_serial = 1u32;
 
@@ -1388,10 +1244,10 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                         && cif_non_null(&tok)
                     {
                         let clean = sanitize_single_line(&tok, MAX_TITLE_CHARS);
-                        if tag == "_entry.id" && header.is_none() {
-                            header = Some(clean);
-                        } else if tag == "_struct.title" && title.is_none() {
-                            title = Some(clean);
+                        if tag == "_entry.id" && parsed.header.is_none() {
+                            parsed.header = Some(clean);
+                        } else if tag == "_struct.title" && parsed.title.is_none() {
+                            parsed.title = Some(clean);
                         }
                     }
                 }
@@ -1403,22 +1259,13 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                     let mnum = cif_val(&row_buf, cols.model_num);
                     if cif_non_null(mnum) {
                         if active_model_num.as_deref().is_some_and(|p| p != mnum) {
-                            push_model(
-                                &mut models,
-                                &mut stored_atoms,
-                                &mut total_seen,
-                                &mut models_truncated,
-                                &mut cur,
-                            );
+                            parsed.push_model(&mut cur);
                         }
                         if active_model_num.as_deref() != Some(mnum) {
                             active_model_num = Some(mnum.to_owned());
                         }
                     }
-                    let skip_store = models_truncated
-                        || models.len() >= MAX_MODELS
-                        || stored_atoms >= MAX_TOTAL_STORED_ATOMS;
-                    if skip_store {
+                    if parsed.at_capacity() {
                         cur.total_atoms = cur.total_atoms.saturating_add(1);
                         row_buf.clear();
                         continue;
@@ -1440,37 +1287,18 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                         row_buf.clear();
                         continue;
                     }
-                    let grp = cif_val(&row_buf, cols.group_pdb);
-                    let is_het = grp.eq_ignore_ascii_case("HETATM");
-                    let atom_id = {
-                        let a = cif_val(&row_buf, cols.label_atom);
-                        if cif_non_null(a) {
-                            a
+                    let preferred = |primary, fallback| {
+                        let value = cif_val(&row_buf, primary);
+                        if cif_non_null(value) {
+                            value
                         } else {
-                            cif_val(&row_buf, cols.auth_atom)
-                        }
-                    }
-                    .to_ascii_uppercase();
-                    let comp = {
-                        let c = cif_val(&row_buf, cols.label_comp);
-                        if cif_non_null(c) {
-                            c
-                        } else {
-                            cif_val(&row_buf, cols.auth_comp)
+                            cif_val(&row_buf, fallback)
                         }
                     };
-                    let asym = {
-                        let c = cif_val(&row_buf, cols.auth_asym);
-                        if cif_non_null(c) {
-                            c
-                        } else {
-                            cif_val(&row_buf, cols.label_asym)
-                        }
-                    };
-                    let chain = asym
-                        .bytes()
-                        .find(|b| b.is_ascii_alphanumeric())
-                        .unwrap_or(b'A');
+                    let is_het = cif_val(&row_buf, cols.group_pdb).eq_ignore_ascii_case("HETATM");
+                    let atom_id = preferred(cols.label_atom, cols.auth_atom).to_ascii_uppercase();
+                    let comp = preferred(cols.label_comp, cols.auth_comp);
+                    let chain = chain_id(preferred(cols.auth_asym, cols.label_asym));
                     let seq = cif_val(&row_buf, cols.auth_seq)
                         .parse::<i32>()
                         .or_else(|_| cif_val(&row_buf, cols.label_seq).parse::<i32>())
@@ -1499,7 +1327,7 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                             is_backbone: is_ca || is_p,
                             is_phosphorus: is_p,
                         },
-                        models.is_empty(),
+                        parsed.models.is_empty(),
                     );
                     row_buf.clear();
                 }
@@ -1507,21 +1335,8 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
             }
         }
     }
-    push_model(
-        &mut models,
-        &mut stored_atoms,
-        &mut total_seen,
-        &mut models_truncated,
-        &mut cur,
-    );
-    Ok(ParsedRaw {
-        header,
-        title,
-        models,
-        total_models_seen: total_seen,
-        models_truncated,
-        conect: Vec::new(),
-    })
+    parsed.push_model(&mut cur);
+    Ok(parsed)
 }
 
 pub(crate) fn parse_structure_text(
@@ -2277,6 +2092,20 @@ impl WorkWorkbenchView {
         }
     }
 
+    fn end_bio_drag(&mut self, cx: &mut Cx) {
+        if self.local.bio_viewer.drag_anchor.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn zoom_bio_gesture(&mut self, delta: f32, cx: &mut Cx) {
+        if delta.abs() > f32::EPSILON {
+            self.local.bio_viewer.zoom_by((1.0 + delta).clamp(0.5, 1.5));
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_bio_molecule_viewer(
         &self,
         s: &AppSession,
@@ -2381,40 +2210,31 @@ impl WorkWorkbenchView {
                 StructureSource::BreakUiPreview => ("BreakUI Preview", NoticeTone::Neutral),
             };
 
+            let camera_button =
+                |id: &'static str, label: &'static str, action: fn(&mut BioViewerState)| {
+                    act_btn(
+                        id,
+                        label,
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            action(&mut this.local.bio_viewer);
+                            cx.notify();
+                        }),
+                    )
+                };
             let zoom_controls = h_flex()
                 .gap_1()
                 .items_center()
-                .child(btn(
-                    "bio-viewer-zoom-out",
-                    "−",
-                    Btn::Ghost,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        let z = (this.local.bio_viewer.zoom * 0.8).clamp(MIN_ZOOM, MAX_ZOOM);
-                        this.local.bio_viewer.zoom = z;
-                        cx.notify();
-                    }),
-                ))
-                .child(btn(
-                    "bio-viewer-zoom-in",
-                    "+",
-                    Btn::Ghost,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        let z = (this.local.bio_viewer.zoom * 1.25).clamp(MIN_ZOOM, MAX_ZOOM);
-                        this.local.bio_viewer.zoom = z;
-                        cx.notify();
-                    }),
-                ))
-                .child(btn(
+                .child(camera_button("bio-viewer-zoom-out", "−", |v| {
+                    v.zoom_by(0.8)
+                }))
+                .child(camera_button("bio-viewer-zoom-in", "+", |v| {
+                    v.zoom_by(1.25)
+                }))
+                .child(camera_button(
                     "bio-viewer-reset-view",
                     "Reset View",
-                    Btn::Ghost,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.local.bio_viewer.reset_camera();
-                        cx.notify();
-                    }),
+                    BioViewerState::reset_camera,
                 ));
 
             let controls = wrap_bar()
@@ -2446,39 +2266,31 @@ impl WorkWorkbenchView {
                 .child(
                     row_wrap()
                         .child(status_pill(src_lbl, src_tone, cx))
-                        .when(model.backbone_only, |r| {
-                            r.child(status_pill(
-                                "Cα/P Backbone Fallback",
-                                NoticeTone::SecurityOrange,
-                                cx,
-                            ))
-                        })
-                        .when(model.truncated_atoms, |r| {
-                            r.child(status_pill(
-                                "Capped at 12,000 atoms",
-                                NoticeTone::SecurityOrange,
-                                cx,
-                            ))
-                        })
+                        .children(
+                            [
+                                (model.backbone_only, "Cα/P Backbone Fallback"),
+                                (model.truncated_atoms, "Capped at 12,000 atoms"),
+                            ]
+                            .into_iter()
+                            .filter(|(show, _)| *show)
+                            .map(|(_, label)| status_pill(label, NoticeTone::SecurityOrange, cx)),
+                        )
                         .child(zoom_controls),
                 );
             card = card.child(controls);
 
             let mol_paint = Arc::clone(mol);
-            let camera = (v.yaw, v.pitch, v.zoom);
+            let view = PaintView {
+                model_index: model_ix,
+                camera: (v.yaw, v.pitch, v.zoom),
+                style,
+                backbone_color: bb_color,
+                is_dark,
+            };
             let dragging = v.drag_anchor.is_some();
             let mol_canvas = canvas(
                 |bounds, _, _| bounds,
-                move |bounds, _, window, _| {
-                    let pv = PaintView {
-                        model_index: model_ix,
-                        camera,
-                        style,
-                        backbone_color: bb_color,
-                        is_dark,
-                    };
-                    paint_molecule(bounds, window, &mol_paint, &pv);
-                },
+                move |bounds, _, window, _| paint_molecule(bounds, window, &mol_paint, &view),
             )
             .size_full();
 
@@ -2508,59 +2320,36 @@ impl WorkWorkbenchView {
                 )
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        if this.local.bio_viewer.drag_anchor.take().is_some() {
-                            cx.notify();
-                        }
+                        this.end_bio_drag(cx);
                         return;
                     }
-                    if let Some(prev) = this.local.bio_viewer.drag_anchor {
+                    let viewer = &mut this.local.bio_viewer;
+                    if let Some(prev) = viewer.drag_anchor {
                         let dx = f32::from(ev.position.x - prev.x);
                         let dy = f32::from(ev.position.y - prev.y);
-                        this.local.bio_viewer.yaw = (this.local.bio_viewer.yaw + dx * 0.01)
-                            .rem_euclid(std::f32::consts::TAU);
-                        this.local.bio_viewer.pitch =
-                            (this.local.bio_viewer.pitch + dy * 0.01).clamp(-MAX_PITCH, MAX_PITCH);
-                        this.local.bio_viewer.drag_anchor = Some(ev.position);
+                        viewer.yaw = (viewer.yaw + dx * 0.01).rem_euclid(std::f32::consts::TAU);
+                        viewer.pitch = (viewer.pitch + dy * 0.01).clamp(-MAX_PITCH, MAX_PITCH);
+                        viewer.drag_anchor = Some(ev.position);
                         cx.notify();
                     }
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.local.bio_viewer.drag_anchor.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
+                    cx.listener(|this, _, _, cx| this.end_bio_drag(cx)),
                 )
                 .on_mouse_up_out(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.local.bio_viewer.drag_anchor.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
+                    cx.listener(|this, _, _, cx| this.end_bio_drag(cx)),
                 )
                 .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                     let dy: f32 = match ev.delta {
                         ScrollDelta::Pixels(p) => f32::from(p.y) * 0.004,
                         ScrollDelta::Lines(l) => l.y * 0.10,
                     };
-                    if dy.abs() > f32::EPSILON {
-                        let factor = (1.0 + dy).clamp(0.5, 1.5);
-                        this.local.bio_viewer.zoom =
-                            (this.local.bio_viewer.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
+                    this.zoom_bio_gesture(dy, cx);
                 }))
                 .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
-                    if ev.delta.abs() > f32::EPSILON {
-                        let factor = (1.0 + ev.delta).clamp(0.5, 1.5);
-                        this.local.bio_viewer.zoom =
-                            (this.local.bio_viewer.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
+                    this.zoom_bio_gesture(ev.delta, cx);
                 }))
                 .child(mol_canvas)
                 .child(
@@ -2578,15 +2367,11 @@ impl WorkWorkbenchView {
                 );
             card = card.child(stage);
 
-            let atoms_val = if model.atoms.len() == model.total_atoms_in_file {
-                format_thousands(model.atoms.len() as u64)
-            } else {
-                format!(
-                    "{} / {}",
-                    format_thousands(model.atoms.len() as u64),
-                    format_thousands(model.total_atoms_in_file as u64)
-                )
-            };
+            let mut atoms_val = format_thousands(model.atoms.len() as u64);
+            if model.atoms.len() != model.total_atoms_in_file {
+                let total = format_thousands(model.total_atoms_in_file as u64);
+                atoms_val.push_str(&format!(" / {total}"));
+            }
             let span_val = format!(
                 "{:.1} × {:.1} × {:.1} Å",
                 mol.span_angstrom[0], mol.span_angstrom[1], mol.span_angstrom[2]
@@ -2596,14 +2381,17 @@ impl WorkWorkbenchView {
             } else {
                 mol.models.len().to_string()
             };
-            let conf_sub = if mol.models.len() > 1 && model_ix > 0 {
+            let detail = if model_ix > 0 {
                 format!(
-                    "Rg {:.2} Å · Unaligned RMSD {:.2} Å vs M1 (centered, no rotation)",
-                    model.rg_angstrom, model.rmsd_vs_first
+                    "Unaligned RMSD {:.2} Å vs M1 (centered, no rotation)",
+                    model.rmsd_vs_first
                 )
+            } else if mol.models.len() == 1 && mol.source == StructureSource::BuiltInSample {
+                "sample (not a disk file)".to_owned()
             } else {
-                format!("Rg {:.2} Å · {}", model.rg_angstrom, mol.format_label)
+                mol.format_label.to_owned()
             };
+            let conf_sub = format!("Rg {:.2} Å · {detail}", model.rg_angstrom);
             let links_sub = if model.bonds.is_empty() && !model.backbone_links.is_empty() {
                 human_plural(
                     model.backbone_links.len(),
@@ -2613,7 +2401,7 @@ impl WorkWorkbenchView {
             } else {
                 human_plural(model.bonds.len(), "bond", "bonds")
             };
-            let mut tiles = vec![
+            let tiles = [
                 (
                     "Displayed / Total Atoms",
                     atoms_val,
@@ -2638,23 +2426,21 @@ impl WorkWorkbenchView {
                     format!("Radius {:.1} Å", mol.bounding_radius_angstrom),
                 ),
             ];
-            if mol.models.len() == 1 && mol.source == StructureSource::BuiltInSample {
-                tiles[2].2 = format!("Rg {:.2} Å · sample (not a disk file)", model.rg_angstrom);
-            }
             card = card.child(metrics_rows(tiles, cx));
 
             let mut meta_lines = vec![format!("File: {} ({})", mol.file_name, mol.format_label)];
-            if let Some(h) = &mol.header {
-                meta_lines.push(format!("Header: {h}"));
-            }
-            if let Some(t) = &mol.title {
-                meta_lines.push(format!("Title: {t}"));
-            }
-            if let Some(p) = &mol.source_path {
-                meta_lines.push(format!(
-                    "Path: {}",
-                    middle_truncate(&p.display().to_string(), 96)
-                ));
+            let path = mol
+                .source_path
+                .as_ref()
+                .map(|p| middle_truncate(&p.display().to_string(), 96));
+            for (label, value) in [
+                ("Header", &mol.header),
+                ("Title", &mol.title),
+                ("Path", &path),
+            ] {
+                if let Some(text) = value {
+                    meta_lines.push(format!("{label}: {text}"));
+                }
             }
             card = card.child(selectable_mono(
                 "bio-viewer-metadata-text",

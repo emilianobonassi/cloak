@@ -22,7 +22,7 @@ use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::yukon::{
     YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonFetchEvent, YukonFetchKind,
     YukonFrontierPoint, YukonLeaderboard, YukonLedgerEntry, YukonLoadState, YukonOfflineCache,
-    YukonOpPhase, YukonParetoPoint, YukonPreflightFile, YukonPreflightReply, YukonPreflightRequest,
+    YukonOpPhase, YukonPreflightFile, YukonPreflightReply, YukonPreflightRequest,
     YukonProposeSubmissionInput, YukonReceipt, YukonReply, YukonStageCandidateInput,
     YukonSubmissionOp, YukonTracePolicyVerdict, YukonTrack, classify_yukon_load_state,
     decode_and_ingest_catalog_bytes, decode_and_ingest_history_bytes, ingest_catalog_into_cache,
@@ -129,6 +129,17 @@ struct YukonPanelInputs {
     proposal_note: Entity<InputState>,
     trace_version: Entity<InputState>,
     trace_json: Entity<InputState>,
+}
+
+impl YukonPanelInputs {
+    fn ledger_fields(&self) -> [&Entity<InputState>; 4] {
+        [
+            &self.ledger_hypothesis,
+            &self.ledger_target,
+            &self.ledger_baseline,
+            &self.ledger_trials,
+        ]
+    }
 }
 
 pub(crate) struct YukonPanelView {
@@ -301,109 +312,53 @@ impl YukonPanelView {
     fn ensure_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let live_win_id = window.window_handle().window_id();
         if self.inputs.is_none() {
-            let mk =
-                |ph: &'static str, init: &'static str, max: usize, w: &mut Window, cx: &mut App| {
-                    cx.new(|cx| {
-                        let mut st = capped_input(w, cx, ph, max);
-                        if !init.is_empty() {
-                            st.set_value(init.to_owned(), w, cx);
-                        }
-                        st
-                    })
-                };
-            let track_search = mk(
-                "Filter Yukon tracks by title, ID, or rule...",
-                "",
-                256,
-                window,
-                cx,
-            );
-            let search_sub = cx.subscribe(&track_search, |_, _, ev: &InputEvent, cx| {
+            const DEFAULT_POLICY: &str = "{\"traceCapture\": false, \"telemetry\": false}";
+            let mut input = |placeholder: &'static str, initial: &'static str, cap| {
+                cx.new(|cx| {
+                    let mut field = capped_input(window, cx, placeholder, cap);
+                    if !initial.is_empty() {
+                        field.set_value(initial.to_owned(), window, cx);
+                    }
+                    field
+                })
+            };
+            let inputs = YukonPanelInputs {
+                track_search: input("Filter Yukon tracks by title, ID, or rule...", "", 256),
+                checkout_dir: input("Choose a local Yukon checkout directory…", "", 4_096),
+                editable_paths: input(
+                    "Optional comma-separated editablePaths (blank = labinius.fast pinned scope)",
+                    "",
+                    2_048,
+                ),
+                ledger_hypothesis: input(
+                    "Hypothesis (e.g. Unroll inner GF(2^128) loop with NEON pmull)",
+                    "",
+                    1_024,
+                ),
+                ledger_target: input("Target file (e.g. solution-arm/src/lib.rs)", "", 512),
+                ledger_baseline: input("Baseline ms (unverified local estimate)", "", 64),
+                ledger_trials: input(
+                    "Optional comma-separated local trial ms (e.g. 1.91, 1.88, 1.85)",
+                    "",
+                    512,
+                ),
+                proposal_model: input("Model attribution (e.g. claude-opus-4-6)", "", 128),
+                proposal_harness: input("Harness attribution (e.g. cloak-agent-v1)", "", 128),
+                proposal_note: input(
+                    "Public submission note (scanned by Privacy Shield before staging)",
+                    "",
+                    4_096,
+                ),
+                trace_version: input("Yukon CLI version (e.g. yukon 0.4.2)", "yukon 0.4.2", 128),
+                trace_json: input(DEFAULT_POLICY, DEFAULT_POLICY, 16_384),
+            };
+            let search_sub = cx.subscribe(&inputs.track_search, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
             });
             self._subscriptions.push(search_sub);
-            self.inputs = Some(YukonPanelInputs {
-                track_search,
-                checkout_dir: mk(
-                    "Choose a local Yukon checkout directory…",
-                    "",
-                    4_096,
-                    window,
-                    cx,
-                ),
-                editable_paths: mk(
-                    "Optional comma-separated editablePaths (blank = labinius.fast pinned scope)",
-                    "",
-                    2_048,
-                    window,
-                    cx,
-                ),
-                ledger_hypothesis: mk(
-                    "Hypothesis (e.g. Unroll inner GF(2^128) loop with NEON pmull)",
-                    "",
-                    1_024,
-                    window,
-                    cx,
-                ),
-                ledger_target: mk(
-                    "Target file (e.g. solution-arm/src/lib.rs)",
-                    "",
-                    512,
-                    window,
-                    cx,
-                ),
-                ledger_baseline: mk(
-                    "Baseline ms (unverified local estimate)",
-                    "",
-                    64,
-                    window,
-                    cx,
-                ),
-                ledger_trials: mk(
-                    "Optional comma-separated local trial ms (e.g. 1.91, 1.88, 1.85)",
-                    "",
-                    512,
-                    window,
-                    cx,
-                ),
-                proposal_model: mk(
-                    "Model attribution (e.g. claude-opus-4-6)",
-                    "",
-                    128,
-                    window,
-                    cx,
-                ),
-                proposal_harness: mk(
-                    "Harness attribution (e.g. cloak-agent-v1)",
-                    "",
-                    128,
-                    window,
-                    cx,
-                ),
-                proposal_note: mk(
-                    "Public submission note (scanned by Privacy Shield before staging)",
-                    "",
-                    4_096,
-                    window,
-                    cx,
-                ),
-                trace_version: mk(
-                    "Yukon CLI version (e.g. yukon 0.4.2)",
-                    "yukon 0.4.2",
-                    128,
-                    window,
-                    cx,
-                ),
-                trace_json: mk(
-                    "{\"traceCapture\": false, \"telemetry\": false}",
-                    "{\"traceCapture\": false, \"telemetry\": false}",
-                    16_384,
-                    window,
-                    cx,
-                ),
-            });
+            self.inputs = Some(inputs);
         }
         if self.bound_window_id != Some(live_win_id) {
             self.bound_window_id = Some(live_win_id);
@@ -535,16 +490,30 @@ impl YukonPanelView {
             self.ledger = state.ledger;
             self.ops = state.ops;
         }
-        if self.selected_track_id.is_none()
-            || !self
-                .cache
-                .tracks
-                .iter()
-                .any(|t| Some(t.id) == self.selected_track_id)
-        {
-            self.selected_track_id = self.cache.tracks.first().map(|t| t.id);
-        }
+        self.sync_selected_track();
         self.reclassify();
+    }
+
+    fn sync_selected_track(&mut self) {
+        let tracks = &self.cache.tracks;
+        if !tracks.iter().any(|t| Some(t.id) == self.selected_track_id) {
+            self.selected_track_id = tracks.first().map(|t| t.id);
+        }
+    }
+
+    fn save_fetched_cache(&mut self, fetched_at: String, loaded: String, notice: String) {
+        self.live_synced_at = Some(fetched_at);
+        self.error = None;
+        self.partial_warning = None;
+        match self.service.yukon_save_offline_cache(&self.cache) {
+            Ok(()) => self.notice = Some(notice),
+            Err(e) => {
+                self.partial_warning = Some(format!(
+                    "Loaded {loaded}, but offline cache save failed: {}",
+                    e.message
+                ));
+            }
+        }
     }
 
     fn live_tor_proxy(&self, sess: &AppSession) -> Option<String> {
@@ -641,32 +610,15 @@ impl YukonPanelView {
                     YukonReply::Catalog { tracks, fetched_at } => {
                         let count = tracks.len();
                         ingest_catalog_into_cache(&mut self.cache, tracks, fetched_at.clone());
-                        if self.selected_track_id.is_none()
-                            || !self
-                                .cache
-                                .tracks
-                                .iter()
-                                .any(|t| Some(t.id) == self.selected_track_id)
-                        {
-                            self.selected_track_id = self.cache.tracks.first().map(|t| t.id);
-                        }
-                        self.live_synced_at = Some(fetched_at);
-                        self.error = None;
-                        self.partial_warning = None;
-                        match self.service.yukon_save_offline_cache(&self.cache) {
-                            Ok(()) => {
-                                self.notice = Some(format!(
-                                    "Loaded {} from Yukon (saved to offline cache).",
-                                    human_plural(count, "track", "tracks")
-                                ));
-                            }
-                            Err(e) => {
-                                self.partial_warning = Some(format!(
-                                    "Loaded {count} track(s), but offline cache save failed: {}",
-                                    e.message
-                                ));
-                            }
-                        }
+                        self.sync_selected_track();
+                        self.save_fetched_cache(
+                            fetched_at,
+                            format!("{count} track(s)"),
+                            format!(
+                                "Loaded {} from Yukon (saved to offline cache).",
+                                human_plural(count, "track", "tracks")
+                            ),
+                        );
                     }
                     YukonReply::History {
                         track_id,
@@ -682,23 +634,14 @@ impl YukonPanelView {
                             leaderboard,
                             fetched_at.clone(),
                         );
-                        self.live_synced_at = Some(fetched_at);
-                        self.error = None;
-                        self.partial_warning = None;
-                        match self.service.yukon_save_offline_cache(&self.cache) {
-                            Ok(()) => {
-                                self.notice = Some(format!(
-                                    "Loaded {} and computed frontier/Pareto leaderboard.",
-                                    human_plural(count, "public submission", "public submissions")
-                                ));
-                            }
-                            Err(e) => {
-                                self.partial_warning = Some(format!(
-                                    "Loaded {count} submission(s), but offline cache save failed: {}",
-                                    e.message
-                                ));
-                            }
-                        }
+                        self.save_fetched_cache(
+                            fetched_at,
+                            format!("{count} submission(s)"),
+                            format!(
+                                "Loaded {} and computed frontier/Pareto leaderboard.",
+                                human_plural(count, "public submission", "public submissions")
+                            ),
+                        );
                     }
                     YukonReply::Guidance { content } => {
                         self.notice = Some(format!(
@@ -734,51 +677,32 @@ impl YukonPanelView {
     }
 
     fn effective_dataset(&self, mode: BreakUiMode) -> YukonViewDataset {
-        if mode == BreakUiMode::Normal {
-            let tracks = self.cache.tracks.clone();
-            let selected = self
-                .selected_track_id
-                .and_then(|id| tracks.iter().find(|t| t.id == id).cloned())
-                .or_else(|| tracks.first().cloned());
-            let (submissions, leaderboard) = selected
-                .as_ref()
-                .and_then(|t| self.cache.track_history(t.id))
-                .map(|h| (h.submissions.clone(), h.leaderboard.clone()))
-                .unwrap_or_default();
-            return YukonViewDataset {
-                tracks,
-                selected,
-                submissions,
-                leaderboard,
-                load_state: self.load_state.clone(),
-            };
-        }
-        if mode == BreakUiMode::Empty {
-            return YukonViewDataset {
-                tracks: Vec::new(),
-                selected: None,
-                submissions: Vec::new(),
-                leaderboard: None,
-                load_state: YukonLoadState::Empty,
-            };
-        }
-        let preview_cache = build_break_ui_preview_cache(mode);
-        let tracks = preview_cache.tracks.clone();
+        let preview;
+        let (cache, load_state) = match mode {
+            BreakUiMode::Normal => (&self.cache, self.load_state.clone()),
+            BreakUiMode::Empty => {
+                preview = YukonOfflineCache::default();
+                (&preview, YukonLoadState::Empty)
+            }
+            _ => {
+                preview = build_break_ui_preview_cache(mode);
+                (&preview, YukonLoadState::OfflineCached)
+            }
+        };
         let selected = self
             .selected_track_id
-            .and_then(|id| tracks.iter().find(|t| t.id == id).cloned())
-            .or_else(|| tracks.first().cloned());
+            .and_then(|id| cache.tracks.iter().find(|t| t.id == id))
+            .or_else(|| cache.tracks.first());
         let (submissions, leaderboard) = selected
-            .as_ref()
-            .and_then(|t| preview_cache.track_history(t.id))
+            .and_then(|t| cache.track_history(t.id))
             .map(|h| (h.submissions.clone(), h.leaderboard.clone()))
             .unwrap_or_default();
         YukonViewDataset {
-            tracks,
-            selected,
+            tracks: cache.tracks.clone(),
+            selected: selected.cloned(),
             submissions,
             leaderboard,
-            load_state: YukonLoadState::OfflineCached,
+            load_state,
         }
     }
 
@@ -1016,11 +940,7 @@ impl YukonPanelView {
             }
         };
         let trial_count = trials_ms.len();
-        let status = if trial_count == 0 {
-            "planned"
-        } else {
-            "measured"
-        };
+        let status = pick(trial_count == 0, "planned", "measured");
         let track_id = track
             .as_ref()
             .map(|t| t.id.hyphenated().to_string())
@@ -1040,15 +960,8 @@ impl YukonPanelView {
         };
         match self.service.yukon_upsert_shared_ledger(entry) {
             Ok(saved) => {
-                if let Some(inps) = &self.inputs {
-                    inps.ledger_hypothesis
-                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                    inps.ledger_target
-                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                    inps.ledger_baseline
-                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                    inps.ledger_trials
-                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                for field in inputs.ledger_fields() {
+                    field.update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 }
                 self.ledger = self
                     .service
@@ -1339,6 +1252,16 @@ impl YukonPanelView {
         cx.notify();
     }
 
+    fn chart_point(id: String, receipt: Uuid, cx: &Context<Self>) -> Stateful<Div> {
+        v_flex()
+            .id(id)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_receipt_id = Some(receipt);
+                cx.notify();
+            }))
+    }
+
     fn render_frontier_chart(
         &self,
         track: &YukonTrack,
@@ -1347,14 +1270,11 @@ impl YukonPanelView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let points: Vec<&YukonFrontierPoint> = leaderboard
-            .map(|lb| {
-                lb.frontier
-                    .iter()
-                    .filter(|p| p.score_value.is_finite())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let points: Vec<_> = leaderboard
+            .into_iter()
+            .flat_map(|lb| &lb.frontier)
+            .filter(|p| p.score_value.is_finite())
+            .collect();
         if points.is_empty() {
             let title = if leaderboard.is_some() {
                 "Frontier Progression (No Ranked Scalar Scores)"
@@ -1371,23 +1291,12 @@ impl YukonPanelView {
                 .into_any_element();
         }
 
-        let is_time_metric = track
-            .pilot
-            .as_deref()
-            .is_some_and(|p| p == "arm" || p == "x86");
+        let is_time_metric = matches!(track.pilot.as_deref(), Some("arm" | "x86"));
         let unit = if is_time_metric { " ms" } else { "" };
         let higher_wins = track.higher_is_better == Some(true);
         let record = points.iter().rev().find(|p| p.is_record).copied();
         // Official range strictly reflects official accepted scores (never polluted by local dev ms).
-        let lo = points
-            .iter()
-            .map(|p| p.score_value)
-            .fold(f64::INFINITY, f64::min);
-        let hi = points
-            .iter()
-            .map(|p| p.score_value)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let span = hi - lo;
+        let (lo, hi) = chart_range(points.iter().map(|p| p.score_value));
         let max_bars = if compact { 8 } else { 14 };
         let shown = downsample_frontier_points(&points, max_bars, self.selected_receipt_id);
 
@@ -1411,54 +1320,24 @@ impl YukonPanelView {
             None => format!("{} accepted", points.len()),
         };
 
-        let norm_in_range = |val: f64, lo: f64, span: f64| -> f64 {
-            if !span.is_finite() || span.abs() < 1e-12 {
-                0.5
-            } else {
-                let n = (val - lo) / span;
-                if n.is_finite() {
-                    n.clamp(0.0, 1.0)
-                } else {
-                    0.5
-                }
-            }
-        };
         let bars = shown.into_iter().enumerate().map(|(ix, pt)| {
-            let norm = norm_in_range(pt.score_value, lo, span);
-            let fill_frac = if higher_wins {
-                0.20 + 0.80 * norm
-            } else {
-                0.20 + 0.80 * (1.0 - norm)
-            };
+            let norm = norm_axis(pt.score_value, (lo, hi));
+            let fill_frac = 0.20 + 0.80 * if higher_wins { norm } else { 1.0 - norm };
             let bar_h = (fill_frac * 64.0).round() as f32;
-            let bar_color = if pt.promoted {
-                rgb(0x16a34a)
-            } else if pt.is_record {
-                rgb(0x007aff)
-            } else {
-                rgb(0x6b7280)
-            };
             let selected = self.selected_receipt_id == Some(pt.id);
-            let rid = pt.id;
-            v_flex()
-                .id(SharedString::from(format!("yukon-fbar-{ix}")))
+            Self::chart_point(format!("yukon-fbar-{ix}"), pt.id, cx)
                 .flex_1()
                 .min_w(px(14.))
                 .items_center()
                 .justify_end()
                 .gap_0p5()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_receipt_id = Some(rid);
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .w_full()
                         .max_w(px(28.))
                         .h(px(bar_h))
                         .rounded_sm()
-                        .bg(bar_color)
+                        .bg(point_color(pt.promoted, pt.is_record))
                         .when(selected, |d| {
                             d.border_2().border_color(cx.theme().foreground)
                         }),
@@ -1468,19 +1347,7 @@ impl YukonPanelView {
         });
 
         card_box("yukon-frontier-chart", cx)
-            .p_3()
-            .gap_2()
-            .child(
-                wrap_bar()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("Frontier Progression (Official Accepted)"),
-                    )
-                    .child(quiet_value(summary, cx)),
-            )
+            .child(chart_header("Frontier Progression (Official Accepted)", summary, cx))
             .child(
                 h_flex()
                     .w_full()
@@ -1524,14 +1391,11 @@ impl YukonPanelView {
         leaderboard: Option<&YukonLeaderboard>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let points: Vec<&YukonParetoPoint> = leaderboard
-            .map(|lb| {
-                lb.pareto_points
-                    .iter()
-                    .filter(|p| p.x.is_finite() && p.y.is_finite())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let points: Vec<_> = leaderboard
+            .into_iter()
+            .flat_map(|lb| &lb.pareto_points)
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .collect();
         if points.is_empty() {
             let is_pareto_track = track.objectives.as_deref().is_some_and(|o| o.len() >= 2)
                 || track.measure.contains("Pareto");
@@ -1548,53 +1412,45 @@ impl YukonPanelView {
             return div().into_any_element();
         }
         let front_count = points.iter().filter(|p| p.on_frontier).count();
-        let obj_a = track
-            .objectives
-            .as_deref()
-            .and_then(|o| o.first())
-            .map(|o| format!("{} ({})", o.name, o.direction))
-            .unwrap_or_else(|| "Objective X".into());
-        let obj_b = track
-            .objectives
-            .as_deref()
-            .and_then(|o| o.get(1))
-            .map(|o| format!("{} ({})", o.name, o.direction))
-            .unwrap_or_else(|| "Objective Y".into());
-
-        let x_lo = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        let x_hi = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
-        let x_span = x_hi - x_lo;
-        let y_lo = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-        let y_hi = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-        let y_span = y_hi - y_lo;
-
-        let norm_axis = |val: f64, lo: f64, span: f64| -> f64 {
-            if !span.is_finite() || span.abs() < 1e-12 {
-                0.5
-            } else {
-                let n = (val - lo) / span;
-                if n.is_finite() {
-                    n.clamp(0.0, 1.0)
-                } else {
-                    0.5
-                }
-            }
+        let objective = |index: usize, fallback: &str| {
+            track
+                .objectives
+                .as_deref()
+                .and_then(|o| o.get(index))
+                .map(|o| format!("{} ({})", o.name, o.direction))
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let obj_a = objective(0, "Objective X");
+        let obj_b = objective(1, "Objective Y");
+        let x_range = chart_range(points.iter().map(|p| p.x));
+        let y_range = chart_range(points.iter().map(|p| p.y));
+        let bar = |value, range, color: Rgba| {
+            let pct = (12.0 + 88.0 * norm_axis(value, range)).round() as f32;
+            div()
+                .flex_1()
+                .h(px(6.))
+                .rounded_sm()
+                .bg(cx.theme().border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(pct / 100.0))
+                        .rounded_sm()
+                        .bg(color),
+                )
         };
         let rows = points.iter().take(8).enumerate().map(|(ix, pt)| {
-            let x_norm = norm_axis(pt.x, x_lo, x_span);
-            let y_norm = norm_axis(pt.y, y_lo, y_span);
-            let x_pct = (12.0 + 88.0 * x_norm).round() as f32;
-            let y_pct = (12.0 + 88.0 * y_norm).round() as f32;
-            let dot_color = if pt.promoted {
-                rgb(0x16a34a)
-            } else if pt.on_frontier {
-                rgb(0x007aff)
+            let label = if pt.promoted {
+                "Promoted"
             } else {
-                rgb(0x6b7280)
+                pick(pt.on_frontier, "Non-dominated", "Dominated")
             };
-            let rid = pt.id;
-            v_flex()
-                .id(SharedString::from(format!("yukon-pareto-{ix}")))
+            let tone = if pt.on_frontier {
+                NoticeTone::LiveGreen
+            } else {
+                NoticeTone::Neutral
+            };
+            Self::chart_point(format!("yukon-pareto-{ix}"), pt.id, cx)
                 .w_full()
                 .gap_1()
                 .p_1p5()
@@ -1605,11 +1461,6 @@ impl YukonPanelView {
                 } else {
                     cx.theme().border
                 })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_receipt_id = Some(rid);
-                    cx.notify();
-                }))
                 .child(
                     wrap_bar()
                         .justify_between()
@@ -1619,79 +1470,28 @@ impl YukonPanelView {
                             pt.x,
                             pt.y
                         )))
-                        .child(status_pill(
-                            if pt.promoted {
-                                "Promoted"
-                            } else if pt.on_frontier {
-                                "Non-dominated"
-                            } else {
-                                "Dominated"
-                            },
-                            if pt.on_frontier {
-                                NoticeTone::LiveGreen
-                            } else {
-                                NoticeTone::Neutral
-                            },
-                            cx,
-                        )),
+                        .child(status_pill(label, tone, cx)),
                 )
                 .child(
                     h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(6.))
-                                .rounded_sm()
-                                .bg(cx.theme().border)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(x_pct / 100.0))
-                                        .rounded_sm()
-                                        .bg(dot_color),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(6.))
-                                .rounded_sm()
-                                .bg(cx.theme().border)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(y_pct / 100.0))
-                                        .rounded_sm()
-                                        .bg(rgb(0xe69f00)),
-                                ),
-                        ),
+                        .child(bar(pt.x, x_range, point_color(pt.promoted, pt.on_frontier)))
+                        .child(bar(pt.y, y_range, rgb(0xe69f00))),
                 )
                 .into_any_element()
         });
 
         card_box("yukon-pareto-chart", cx)
-            .p_3()
-            .gap_2()
-            .child(
-                wrap_bar()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("Pareto Trade-Off Frontier"),
-                    )
-                    .child(quiet_value(
-                        format!(
-                            "{front_count} non-dominated of {} · {obj_a} vs {obj_b}",
-                            points.len()
-                        ),
-                        cx,
-                    )),
-            )
+            .child(chart_header(
+                "Pareto Trade-Off Frontier",
+                format!(
+                    "{front_count} non-dominated of {} · {obj_a} vs {obj_b}",
+                    points.len()
+                ),
+                cx,
+            ))
             .children(rows)
             .into_any_element()
     }
@@ -1932,16 +1732,7 @@ impl YukonPanelView {
             if let Some(rid) = self.selected_receipt_id
                 && let Some(rcpt) = submissions.iter().find(|r| r.id == rid)
             {
-                let mut r_rows = vec![kv_sub(
-                    format!("{} · {}", rcpt.solver, rcpt.decision),
-                    format!(
-                        "Receipt {} · {}",
-                        rcpt.id,
-                        rcpt.created_at.as_deref().unwrap_or("timestamp unknown")
-                    ),
-                    rcpt.score.as_deref().unwrap_or("Unscored"),
-                    cx,
-                )];
+                let mut r_rows = vec![receipt_row(rcpt, false, cx)];
                 if let Some(ref claimed) = rcpt.claimed_score_text {
                     r_rows.push(kv_sub("Claimed Score", claimed, "Unverified claim", cx));
                 }
@@ -1973,7 +1764,7 @@ impl YukonPanelView {
 
     fn render_runs_tab(&self, selected: Option<&YukonTrack>, cx: &mut Context<Self>) -> AnyElement {
         let track_key = selected.map(|t| t.id.hyphenated().to_string());
-        let matching_ledger: Vec<&YukonLedgerEntry> = self
+        let mut matching_ledger = self
             .ledger
             .iter()
             .filter(|e| {
@@ -1981,7 +1772,8 @@ impl YukonPanelView {
                     .as_deref()
                     .is_none_or(|k| e.track_id.eq_ignore_ascii_case(k) || e.track_id == "general")
             })
-            .collect();
+            .take(12)
+            .peekable();
         let weak = cx.weak_entity();
         let selected_c1 = selected.cloned();
         let selected_c2 = selected.cloned();
@@ -2021,6 +1813,22 @@ impl YukonPanelView {
         // Hardened O_NOFOLLOW Checkout Inspector + Candidate Staging
         let mut inspect_rows: Vec<AnyElement> = Vec::new();
         if let Some(inputs) = &self.inputs {
+            let scope_choices = [
+                ("yukon-scope-arm", "Pinned ARM (solution-arm)", true),
+                ("yukon-scope-x86", "Pinned x86 (solution)", false),
+            ]
+            .into_iter()
+            .map(|(id, label, arm)| {
+                choice_btn(
+                    id,
+                    label,
+                    self.checkout_arm == arm,
+                    cx.listener(move |this, _, _, cx| {
+                        this.checkout_arm = arm;
+                        cx.notify();
+                    }),
+                )
+            });
             inspect_rows.push(
                 v_flex()
                     .p_3()
@@ -2051,24 +1859,7 @@ impl YukonPanelView {
                     .child(
                         wrap_bar()
                             .gap_1p5()
-                            .child(choice_btn(
-                                "yukon-scope-arm",
-                                "Pinned ARM (solution-arm)",
-                                self.checkout_arm,
-                                cx.listener(|this, _, _, cx| {
-                                    this.checkout_arm = true;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(choice_btn(
-                                "yukon-scope-x86",
-                                "Pinned x86 (solution)",
-                                !self.checkout_arm,
-                                cx.listener(|this, _, _, cx| {
-                                    this.checkout_arm = false;
-                                    cx.notify();
-                                }),
-                            ))
+                            .children(scope_choices)
                             .child(act_btn(
                                 "yukon-inspect-checkout-btn",
                                 "Inspect Checkout (O_NOFOLLOW)",
@@ -2148,10 +1939,7 @@ impl YukonPanelView {
                             });
                         },
                     ))
-                    .child(Input::new(&inputs.ledger_hypothesis))
-                    .child(Input::new(&inputs.ledger_target))
-                    .child(Input::new(&inputs.ledger_baseline))
-                    .child(Input::new(&inputs.ledger_trials))
+                    .children(inputs.ledger_fields().into_iter().map(Input::new))
                     .child(act_btn(
                         "yukon-add-ledger-btn",
                         "Record Hypothesis to Local Ledger",
@@ -2163,7 +1951,7 @@ impl YukonPanelView {
                     .into_any_element(),
             );
         }
-        if matching_ledger.is_empty() {
+        if matching_ledger.peek().is_none() {
             ledger_rows.push(kv_sub(
                 "Shared Research Ledger (yukon/ledger.json)",
                 "No local hypotheses recorded for this track yet.",
@@ -2171,7 +1959,7 @@ impl YukonPanelView {
                 cx,
             ));
         } else {
-            for (ix, entry) in matching_ledger.iter().take(12).enumerate() {
+            for (ix, entry) in matching_ledger.enumerate() {
                 let eid = entry.id;
                 let timing = entry
                     .median_ms()
@@ -2213,15 +2001,16 @@ impl YukonPanelView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let online = self.is_online_allowed(sess);
-        let matching_ops: Vec<&YukonSubmissionOp> = if self.break_ui_mode(cx) == BreakUiMode::Empty
-        {
-            Vec::new()
+        let ops: &[YukonSubmissionOp] = if self.break_ui_mode(cx) == BreakUiMode::Empty {
+            &[]
         } else {
-            self.ops
-                .iter()
-                .filter(|o| selected.is_none_or(|t| o.track_id == t.id))
-                .collect()
+            &self.ops
         };
+        let mut matching_ops = ops
+            .iter()
+            .filter(|op| selected.is_none_or(|t| op.track_id == t.id))
+            .take(12)
+            .peekable();
 
         let mut body = col().child(notice_banner(
             NoticeTone::SecurityOrange,
@@ -2305,7 +2094,7 @@ impl YukonPanelView {
 
         // Staged & Pending Submission Ops (`list_ops`)
         let mut op_rows: Vec<AnyElement> = Vec::new();
-        if matching_ops.is_empty() {
+        if matching_ops.peek().is_none() {
             op_rows.push(kv_sub(
                 "Submission Operations (yukon/ops.json)",
                 "No staged candidates or proposals yet. Inspect & stage a clean checkout in Runs.",
@@ -2313,8 +2102,8 @@ impl YukonPanelView {
                 cx,
             ));
         } else {
-            let subs_owned = submissions.to_vec();
-            for (ix, op) in matching_ops.iter().take(12).enumerate() {
+            let receipts = std::rc::Rc::<[YukonReceipt]>::from(submissions);
+            for (ix, op) in matching_ops.enumerate() {
                 let op_id = op.op_id;
                 let sha_short = end_truncate(&op.candidate_sha256, 18);
                 let attr = match (&op.model, &op.harness) {
@@ -2324,7 +2113,6 @@ impl YukonPanelView {
                 let confirmed = self.owner_confirmed_ops.contains(&op_id);
                 let expired = op.is_approval_expired(Utc::now());
                 let trace_ok = self.trace_verdict.as_ref().is_some_and(|v| v.verified_off);
-                let subs_c = subs_owned.clone();
                 let actions = v_flex()
                     .gap_1p5()
                     .p_2()
@@ -2405,12 +2193,13 @@ impl YukonPanelView {
                                 ))
                             })
                             .when(op.phase.is_dispatched_or_later(), |b| {
+                                let receipts = receipts.clone();
                                 b.child(act_btn(
                                     format!("yukon-reconcile-op-{ix}"),
                                     "Reconcile Against History",
                                     Btn::Primary,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.reconcile_op(op_id, &subs_c, cx);
+                                        this.reconcile_op(op_id, &receipts, cx);
                                     }),
                                 ))
                             })
@@ -2465,24 +2254,7 @@ impl YukonPanelView {
             submissions
                 .iter()
                 .take(15)
-                .map(|r| {
-                    let score = r.score.as_deref().unwrap_or("Unscored");
-                    let promo = r.promotion_status.as_deref().unwrap_or("");
-                    kv_sub(
-                        format!("{} · {}", r.solver, r.decision),
-                        format!(
-                            "Receipt {} · {}",
-                            r.id,
-                            r.created_at.as_deref().unwrap_or("timestamp unknown")
-                        ),
-                        if promo.is_empty() {
-                            score.to_owned()
-                        } else {
-                            format!("{score} · {promo}")
-                        },
-                        cx,
-                    )
-                })
+                .map(|r| receipt_row(r, true, cx))
                 .collect()
         };
         body = body.child(action_group(
@@ -2497,6 +2269,25 @@ impl YukonPanelView {
 
     fn render_settings_tab(&self, sess: &AppSession, cx: &mut Context<Self>) -> AnyElement {
         let tor_live = self.live_tor_proxy(sess);
+        let routes = [
+            ("yukon-tor-off", "Direct HTTPS", false),
+            ("yukon-tor-on", "Via Managed Tor", true),
+        ]
+        .into_iter()
+        .map(|(id, label, via_tor)| {
+            choice_btn(
+                id,
+                label,
+                self.via_tor == via_tor,
+                cx.listener(move |this, _, _, cx| {
+                    if this.via_tor != via_tor {
+                        this.via_tor = via_tor;
+                        this.cancel_active_fetch();
+                        cx.notify();
+                    }
+                }),
+            )
+        });
         let posture_label = match sess.security_profile {
             SecurityProfile::LocalOnly => "Local only (network paused)",
             SecurityProfile::AnonCloud => "Anonymous Cloud (public Yukon reads paused)",
@@ -2523,32 +2314,7 @@ impl YukonPanelView {
                             }
                             .into(),
                         ),
-                        h_flex()
-                            .gap_1()
-                            .child(choice_btn(
-                                "yukon-tor-off",
-                                "Direct HTTPS",
-                                !self.via_tor,
-                                cx.listener(|this, _, _, cx| {
-                                    if this.via_tor {
-                                        this.via_tor = false;
-                                        this.cancel_active_fetch();
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(choice_btn(
-                                "yukon-tor-on",
-                                "Via Managed Tor",
-                                self.via_tor,
-                                cx.listener(|this, _, _, cx| {
-                                    if !this.via_tor {
-                                        this.via_tor = true;
-                                        this.cancel_active_fetch();
-                                        cx.notify();
-                                    }
-                                }),
-                            )),
+                        h_flex().gap_1().children(routes),
                         cx,
                     )
                     .into_any_element(),
@@ -2798,6 +2564,55 @@ fn build_break_ui_preview_cache(mode: BreakUiMode) -> YukonOfflineCache {
     cache
 }
 
+fn receipt_row(receipt: &YukonReceipt, show_promotion: bool, cx: &App) -> AnyElement {
+    let score = receipt.score.as_deref().unwrap_or("Unscored");
+    let value = match receipt.promotion_status.as_deref() {
+        Some(promo) if show_promotion && !promo.is_empty() => format!("{score} · {promo}"),
+        _ => score.to_owned(),
+    };
+    let timestamp = receipt.created_at.as_deref().unwrap_or("timestamp unknown");
+    kv_sub(
+        format!("{} · {}", receipt.solver, receipt.decision),
+        format!("Receipt {} · {timestamp}", receipt.id),
+        value,
+        cx,
+    )
+}
+
+fn chart_range(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+        (lo.min(v), hi.max(v))
+    })
+}
+
+fn norm_axis(value: f64, (lo, hi): (f64, f64)) -> f64 {
+    let span = hi - lo;
+    if !span.is_finite() || span.abs() < 1e-12 {
+        return 0.5;
+    }
+    let n = (value - lo) / span;
+    if n.is_finite() {
+        n.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn point_color(promoted: bool, frontier: bool) -> Rgba {
+    match (promoted, frontier) {
+        (true, _) => rgb(0x16a34a),
+        (_, true) => rgb(0x007aff),
+        _ => rgb(0x6b7280),
+    }
+}
+
+fn chart_header(title: &'static str, summary: String, cx: &App) -> Div {
+    wrap_bar()
+        .justify_between()
+        .child(div().text_xs().font_semibold().child(title))
+        .child(quiet_value(summary, cx))
+}
+
 fn parse_positive_ms_token(raw: &str) -> Result<f64, String> {
     let trimmed = raw.trim();
     match trimmed.parse::<f64>() {
@@ -2815,14 +2630,10 @@ fn parse_optional_positive_ms(raw: &str) -> Result<Option<f64>, String> {
 }
 
 fn parse_trial_ms_tokens(raw: &str) -> Result<Vec<f64>, String> {
-    let mut parsed = Vec::new();
-    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-        if tok.is_empty() {
-            continue;
-        }
-        parsed.push(parse_positive_ms_token(tok)?);
-    }
-    Ok(parsed)
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .map(parse_positive_ms_token)
+        .collect()
 }
 
 /// Downsamples frontier progression points while ALWAYS preserving the selected receipt (if any),
@@ -2847,19 +2658,14 @@ fn downsample_frontier_points<'a>(
     let last_idx = points.len() - 1;
     let latest_rec_idx = points.iter().rposition(|p| p.is_record);
     let mut keep = BTreeSet::new();
-    if let Some(si) = selected_idx {
-        keep.insert(si);
-    }
-    if keep.len() < max_bars {
-        keep.insert(last_idx);
-    }
-    if keep.len() < max_bars
-        && let Some(ri) = latest_rec_idx
+    for idx in [selected_idx, Some(last_idx), latest_rec_idx, Some(0)]
+        .into_iter()
+        .flatten()
     {
-        keep.insert(ri);
-    }
-    if keep.len() < max_bars {
-        keep.insert(0usize);
+        if keep.len() >= max_bars {
+            break;
+        }
+        keep.insert(idx);
     }
     // Prefer promoted & record points in reverse chronological order so recent milestones stay.
     for idx in (0..points.len()).rev() {
