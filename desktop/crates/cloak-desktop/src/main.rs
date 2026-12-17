@@ -24,6 +24,7 @@ use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
+use cloak_platform::{TrayAction, set_tray_action_observer};
 use cloak_ui_kit::CloakAssets;
 use gpui_kit::*;
 use serde::Serialize;
@@ -35,6 +36,226 @@ use std::time::{Duration, Instant};
 struct HeldInstanceLock(Arc<SingleInstanceLock>);
 
 impl Global for HeldInstanceLock {}
+
+#[derive(Clone)]
+struct MainWindowConfig {
+    service: DesktopService,
+    instance_lock: Arc<SingleInstanceLock>,
+    window_title: String,
+    fixture_pilot: bool,
+    persist_window_frame: bool,
+    frame_data_dir: PathBuf,
+    allow_reopen: bool,
+}
+
+struct MainWindowRegistry {
+    config: MainWindowConfig,
+    active: Option<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)>,
+    opening: bool,
+    quitting: bool,
+    pending_urls: Vec<String>,
+    _close_sub: Subscription,
+}
+
+impl Global for MainWindowRegistry {}
+
+fn open_main_window(
+    cfg: &MainWindowConfig,
+    first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<WorkspaceWindow>)>> {
+    let (initial_display_id, initial_bounds) = if cfg.persist_window_frame {
+        load_clamped_window_bounds(&cfg.frame_data_dir, MAIN_WINDOW_FRAME, cx)
+    } else {
+        default_window_bounds(MAIN_WINDOW_FRAME, cx)
+    };
+    let svc_for_win = cfg.service.clone();
+    let lock_for_win = Arc::clone(&cfg.instance_lock);
+    let fixture_pilot = cfg.fixture_pilot;
+    let persist_window_frame = cfg.persist_window_frame;
+    let frame_dir_for_win = cfg.frame_data_dir.clone();
+    let title = cfg.window_title.clone();
+    gpui_kit::open_window(
+        WindowOptions {
+            display_id: initial_display_id,
+            window_bounds: Some(initial_bounds),
+            window_min_size: Some(MAIN_WINDOW_FRAME.min_size()),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+        move |window, cx| {
+            let entity = cx.new(|cx| {
+                WorkspaceWindow::new_with_first_frame_probe(
+                    svc_for_win,
+                    if fixture_pilot {
+                        "main-pilot-window"
+                    } else {
+                        "main-cloak-window"
+                    },
+                    first_frame_probe,
+                    Some(lock_for_win),
+                    window,
+                    cx,
+                )
+            });
+            if persist_window_frame {
+                attach_window_frame_persistence(
+                    &entity,
+                    frame_dir_for_win,
+                    MAIN_WINDOW_FRAME,
+                    window,
+                    cx,
+                );
+            }
+            entity
+        },
+    )
+}
+
+fn finish_open_main_window(
+    win_handle: AnyWindowHandle,
+    view_entity: &Entity<WorkspaceWindow>,
+    initial_url: Option<String>,
+    activate: bool,
+    cx: &mut App,
+) -> bool {
+    let quitting = cx
+        .try_global::<MainWindowRegistry>()
+        .is_none_or(|g| g.quitting);
+    if quitting {
+        let _ = cx.update_window(win_handle, |_, window, _| window.remove_window());
+        return false;
+    }
+    let pending = cx.update_global::<MainWindowRegistry, Vec<String>>(|g, _| {
+        g.opening = false;
+        g.active = Some((win_handle, view_entity.downgrade()));
+        std::mem::take(&mut g.pending_urls)
+    });
+    let urls: Vec<String> = initial_url.into_iter().chain(pending).collect();
+    if activate || !urls.is_empty() {
+        let _ = cx.update_window(win_handle, |_, window, cx| {
+            if activate {
+                cx.activate(true);
+                window.activate_window();
+            }
+            for url in &urls {
+                view_entity.update(cx, |view, cx| {
+                    let _ = view.apply_deep_link(url, window, cx);
+                });
+            }
+        });
+    }
+    true
+}
+
+fn spawn_reopened_main_window(cfg: MainWindowConfig, cx: &mut App) {
+    let open_task = open_main_window(&cfg, None, cx);
+    cx.spawn(async move |cx| match open_task.await {
+        Ok((win_handle, view_entity)) => {
+            cx.update(|cx| {
+                let _ = finish_open_main_window(win_handle, &view_entity, None, true, cx);
+            });
+        }
+        Err(err) => {
+            eprintln!("cloak-desktop: failed to reopen native window: {err:#}");
+            cx.update(|cx| {
+                if cx.has_global::<MainWindowRegistry>() {
+                    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                        g.opening = false;
+                        g.pending_urls.clear();
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+fn reopen_main_window(cx: &mut App) {
+    let active = cx
+        .try_global::<MainWindowRegistry>()
+        .and_then(|g| g.active.as_ref().map(|(h, _)| *h));
+    if let Some(handle) = active
+        && cx
+            .update_window(handle, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let Some(cfg) = cx.try_global::<MainWindowRegistry>().and_then(|g| {
+        (!g.quitting && g.config.allow_reopen && !g.opening).then(|| g.config.clone())
+    }) else {
+        return;
+    };
+    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+        g.active = None;
+        g.opening = true;
+    });
+    cx.activate(true);
+    spawn_reopened_main_window(cfg, cx);
+}
+
+fn reopen_main_window_if_closed(cx: &mut App) {
+    let has_live = cx
+        .try_global::<MainWindowRegistry>()
+        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
+        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
+    if !has_live {
+        reopen_main_window(cx);
+    }
+}
+
+fn deliver_or_reopen_url(url: String, cx: &mut App) {
+    let Some((quitting, active)) = cx
+        .try_global::<MainWindowRegistry>()
+        .map(|g| (g.quitting, g.active.clone()))
+    else {
+        return;
+    };
+    if quitting {
+        return;
+    }
+    if let Some((handle, weak_view)) = active
+        && cx
+            .update_window(handle, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+                weak_view
+                    .update(cx, |view, cx| {
+                        let _ = view.apply_deep_link(&url, window, cx);
+                    })
+                    .is_ok()
+            })
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let to_open = cx.update_global::<MainWindowRegistry, Option<MainWindowConfig>>(|g, _| {
+        g.active = None;
+        if g.quitting || !g.config.allow_reopen {
+            return None;
+        }
+        if g.pending_urls.len() < 32 {
+            g.pending_urls.push(url);
+        }
+        if g.opening {
+            return None;
+        }
+        g.opening = true;
+        Some(g.config.clone())
+    });
+    if let Some(cfg) = to_open {
+        cx.activate(true);
+        spawn_reopened_main_window(cfg, cx);
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,10 +523,13 @@ impl BundleContext {
             (true, None) => "Cloak Dev".to_owned(),
             (false, _) => "Regents Cloak".to_owned(),
         };
-        let short_version = self
-            .short_version
-            .clone()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let short_version = self.short_version.clone().unwrap_or_else(|| {
+            option_env!("CLOAK_APP_VERSION")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_owned()
+        });
         let build_version = self
             .build_version
             .clone()
@@ -676,6 +900,9 @@ fn main() {
             let _ = open_url_tx.try_send(url);
         }
     });
+    app.on_reopen(|cx| {
+        reopen_main_window(cx);
+    });
 
     let persist_window_frame = !fixture_pilot
         && smoke_json_path.is_none()
@@ -688,6 +915,13 @@ fn main() {
         cx.set_global(app_identity);
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
         cx.on_app_quit(|cx| {
+            if cx.has_global::<MainWindowRegistry>() {
+                cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                    g.quitting = true;
+                    g.pending_urls.clear();
+                });
+            }
+            set_tray_action_observer(None);
             cancel_active_update(None, cx);
             teardown_native_tray(cx);
             async {}
@@ -695,91 +929,93 @@ fn main() {
         .detach();
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
         gpui_kit::init(cx);
-        let svc_for_win = service.clone();
-        let lock_for_win = Arc::clone(&instance_lock);
         let smoke_path = smoke_json_path.clone();
         let bench_path = perf_bench_path.clone();
         let activation_path = wait_activation_path.clone();
+        let allow_reopen =
+            smoke_path.is_none() && bench_path.is_none() && activation_path.is_none();
         let initial_url = open_url.clone();
         let frame_slot = Arc::clone(&first_frame_slot);
-        let (initial_display_id, initial_bounds) = if persist_window_frame {
-            load_clamped_window_bounds(&frame_data_dir, MAIN_WINDOW_FRAME, cx)
-        } else {
-            default_window_bounds(MAIN_WINDOW_FRAME, cx)
+        let win_cfg = MainWindowConfig {
+            service: service.clone(),
+            instance_lock: Arc::clone(&instance_lock),
+            window_title,
+            fixture_pilot,
+            persist_window_frame,
+            frame_data_dir,
+            allow_reopen,
         };
-        let frame_dir_for_win = frame_data_dir.clone();
-
-        let open_task = gpui_kit::open_window(
-            WindowOptions {
-                display_id: initial_display_id,
-                window_bounds: Some(initial_bounds),
-                window_min_size: Some(MAIN_WINDOW_FRAME.min_size()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(window_title.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            cx,
-            move |window, cx| {
-                let slot = Arc::clone(&frame_slot);
-                let win_lock = Arc::clone(&lock_for_win);
-                let entity = cx.new(|cx| {
-                    WorkspaceWindow::new_with_first_frame_probe(
-                        svc_for_win,
-                        if fixture_pilot {
-                            "main-pilot-window"
-                        } else {
-                            "main-cloak-window"
-                        },
-                        Some((process_start, slot)),
-                        Some(win_lock),
-                        window,
-                        cx,
-                    )
+        let close_sub = cx.on_window_closed(|cx, closed_id| {
+            if cx.has_global::<MainWindowRegistry>() {
+                cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                    if g.active
+                        .as_ref()
+                        .is_some_and(|(h, _)| h.window_id() == closed_id)
+                    {
+                        g.active = None;
+                    }
                 });
-                if persist_window_frame {
-                    attach_window_frame_persistence(
-                        &entity,
-                        frame_dir_for_win,
-                        MAIN_WINDOW_FRAME,
-                        window,
-                        cx,
-                    );
-                }
-                entity
-            },
-        );
+            }
+        });
+        cx.set_global(MainWindowRegistry {
+            config: win_cfg.clone(),
+            active: None,
+            opening: true,
+            quitting: false,
+            pending_urls: Vec::new(),
+            _close_sub: close_sub,
+        });
+
+        let tray_reopen_rx = allow_reopen.then(|| {
+            let (tx, rx) = smol::channel::bounded::<TrayAction>(16);
+            set_tray_action_observer(Some(Arc::new(move |action| {
+                let _ = tx.try_send(action);
+            })));
+            rx
+        });
+        let open_task = open_main_window(&win_cfg, Some((process_start, frame_slot)), cx);
 
         cx.spawn(async move |cx| {
             let (win_handle, view_entity) = match open_task.await {
                 Ok(pair) => pair,
                 Err(err) => {
                     eprintln!("cloak-desktop: failed to open native window: {err:#}");
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        if cx.has_global::<MainWindowRegistry>() {
+                            cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                                g.opening = false;
+                                g.pending_urls.clear();
+                            });
+                        }
+                        set_tray_action_observer(None);
+                        cx.quit();
+                    });
                     return;
                 }
             };
-            if let Some(url) = initial_url {
-                let _ = cx.update_window(win_handle, |_, window, cx| {
-                    view_entity.update(cx, |view, cx| {
-                        let _ = view.apply_deep_link(&url, window, cx);
-                    });
-                });
+            let installed = cx.update(|cx| {
+                finish_open_main_window(win_handle, &view_entity, initial_url, false, cx)
+            });
+            if !installed {
+                set_tray_action_observer(None);
+                return;
             }
-            let url_view = view_entity.clone();
             cx.spawn(async move |cx| {
                 while let Ok(url) = open_url_rx.recv().await {
-                    cx.update(|cx| cx.activate(true));
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        window.activate_window();
-                        url_view.update(cx, |view, cx| {
-                            let _ = view.apply_deep_link(&url, window, cx);
-                        });
-                    });
+                    cx.update(|cx| deliver_or_reopen_url(url, cx));
                 }
             })
             .detach();
+            if let Some(tray_rx) = tray_reopen_rx {
+                cx.spawn(async move |cx| {
+                    while let Ok(action) = tray_rx.recv().await {
+                        if !matches!(action, TrayAction::Quit | TrayAction::LockNow) {
+                            cx.update(reopen_main_window_if_closed);
+                        }
+                    }
+                })
+                .detach();
+            }
 
             if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
                 for _ in 0..80 {

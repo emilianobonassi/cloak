@@ -92,6 +92,10 @@ impl AppBundleIdentity {
             || std::env::var("CLOAK_CHANNEL")
                 .ok()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"));
+        let version = option_env!("CLOAK_APP_VERSION")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
         Self {
             bundle_id: if is_dev {
                 "sh.regents.cloak.dev"
@@ -102,8 +106,8 @@ impl AppBundleIdentity {
             display_name: if is_dev { "Cloak Dev" } else { "Regents Cloak" }.into(),
             dev_letter: None,
             is_dev,
-            short_version: env!("CARGO_PKG_VERSION").into(),
-            build_version: env!("CARGO_PKG_VERSION").into(),
+            short_version: version.into(),
+            build_version: version.into(),
         }
     }
 }
@@ -825,13 +829,19 @@ fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         let spawned = match ext.as_deref() {
-            Some("msi") => Command::new(r"C:\Windows\System32\msiexec.exe")
-                .arg("/i")
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn(),
+            Some("msi") => {
+                let sys_root = std::env::var_os("SystemRoot")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                Command::new(sys_root.join("System32").join("msiexec.exe"))
+                    .arg("/i")
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            }
             Some("exe") => Command::new(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1503,7 +1513,9 @@ pub fn parse_tauri_update_json(raw: &str, os: &str, arch: &str) -> Result<Update
                 entry.signature.trim().to_owned(),
                 entry.sha256.clone(),
             )
-        } else if let (Some(u), Some(s)) = (manifest.url, manifest.signature) {
+        } else if manifest.platforms.is_empty()
+            && let (Some(u), Some(s)) = (manifest.url, manifest.signature)
+        {
             (u.trim().to_owned(), s.trim().to_owned(), manifest.sha256)
         } else {
             return Err(format!("No signed update artifact listed for {os}/{arch}."));

@@ -1208,6 +1208,21 @@ impl WorkspaceWindow {
         cx.notify();
 
         let data_dir = self.service.data_dir();
+        let reload_tx = import_into_store.then(|| {
+            // Detached off-Tokio listener (matches `cloud/detail.rs::spawn_deferred_credential_reload`)
+            // so `door_gateway_reload_credentials` still runs if the window entity drops after
+            // `credentials.enc` is updated, and `DesktopService` is never dropped inside Tokio.
+            let (tx, rx) = smol::channel::bounded::<()>(1);
+            let svc = self.service.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if rx.recv().await.is_ok() {
+                        svc.door_gateway_reload_credentials();
+                    }
+                })
+                .detach();
+            tx
+        });
         cx.spawn(async move |weak, cx| {
             let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
             let Some(src_path) = picked.and_then(|mut v| v.pop()) else {
@@ -1245,6 +1260,11 @@ impl WorkspaceWindow {
                 .spawn(async move {
                     if import_into_store {
                         let sum = import_cloakvault_from_path(&data_dir, &src_path, pass.as_str())?;
+                        if sum.imported_count > 0
+                            && let Some(tx) = reload_tx
+                        {
+                            let _ = tx.try_send(());
+                        }
                         let rep = inspect_vault_and_backups_readonly(&data_dir);
                         Ok((
                             format!(

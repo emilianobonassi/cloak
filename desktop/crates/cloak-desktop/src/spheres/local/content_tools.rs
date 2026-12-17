@@ -40,7 +40,7 @@ pub(super) fn is_regular_non_symlink(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn reject_windows_reparse_points(path: &Path, err_msg: &str) -> Result<(), String> {
+pub(crate) fn reject_windows_reparse_points(path: &Path, err_msg: &str) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt as _;
     let mut acc = PathBuf::new();
     for comp in path.components() {
@@ -55,7 +55,7 @@ pub(super) fn reject_windows_reparse_points(path: &Path, err_msg: &str) -> Resul
 }
 
 #[cfg(not(windows))]
-pub(super) fn reject_windows_reparse_points(_path: &Path, _err_msg: &str) -> Result<(), String> {
+pub(crate) fn reject_windows_reparse_points(_path: &Path, _err_msg: &str) -> Result<(), String> {
     Ok(())
 }
 

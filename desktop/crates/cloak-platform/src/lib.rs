@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -317,8 +317,14 @@ impl Default for NativeNotificationSink {
     }
 }
 
-impl NotificationSink for NativeNotificationSink {
-    fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError> {
+impl NativeNotificationSink {
+    pub fn post_redacted_with_sound(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        play_sound: bool,
+    ) -> Result<(), PlatformError> {
         let clean_id = sanitize_notification_text(id, 128);
         let clean_title = sanitize_notification_text(title, 120);
         let clean_body = sanitize_notification_text(body, 240);
@@ -336,7 +342,12 @@ impl NotificationSink for NativeNotificationSink {
         #[cfg(target_os = "macos")]
         {
             let _ = app_name;
-            macos::post_macos_redacted_notification(&clean_id, &clean_title, &clean_body)
+            macos::post_macos_redacted_notification(
+                &clean_id,
+                &clean_title,
+                &clean_body,
+                play_sound,
+            )
         }
         #[cfg(target_os = "windows")]
         {
@@ -347,18 +358,29 @@ impl NotificationSink for NativeNotificationSink {
             } else {
                 &app_id
             };
-            windows::post_windows_redacted_notification(app_id, &clean_title, &clean_body)
+            windows::post_windows_redacted_notification(
+                app_id,
+                &clean_title,
+                &clean_body,
+                play_sound,
+            )
         }
         #[cfg(target_os = "linux")]
         {
             let _ = clean_id;
-            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body)
+            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body, play_sound)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
-            let _ = (clean_body, app_name);
+            let _ = (clean_body, app_name, play_sound);
             Err(PlatformError::Unsupported("unsupported host OS"))
         }
+    }
+}
+
+impl NotificationSink for NativeNotificationSink {
+    fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError> {
+        self.post_redacted_with_sound(id, title, body, true)
     }
 }
 
@@ -608,8 +630,32 @@ pub struct NativeTrayHandle {
     status: TrayStatus,
 }
 
+fn tray_action_observer() -> &'static Mutex<Option<TrayEventCallback>> {
+    static OBSERVER: OnceLock<Mutex<Option<TrayEventCallback>>> = OnceLock::new();
+    OBSERVER.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers an optional process-wide observer notified after each native tray action callback.
+///
+/// The internal lock is released before invoking the observer so callbacks cannot deadlock.
+pub fn set_tray_action_observer(observer: Option<TrayEventCallback>) {
+    *tray_action_observer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = observer;
+}
+
 impl NativeTrayHandle {
     pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
+        let callback: TrayEventCallback = Arc::new(move |action| {
+            callback(action);
+            let observer = tray_action_observer()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(observer) = observer {
+                observer(action);
+            }
+        });
         #[cfg(target_os = "macos")]
         {
             Self {
