@@ -769,6 +769,24 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "siwa",
+        display_name: "SIWA Agent Identity",
+        sphere: "connectedApps",
+        tab_id: "agentHome",
+        posture_support: "localAndCloud",
+        prefixes: &["cloak_siwa_"],
+        read_tools: &[
+            "cloak_siwa_list_identities",
+            "cloak_siwa_list_proposals",
+            "cloak_siwa_audit_summary",
+        ],
+        propose_tools: &["cloak_siwa_propose_grant"],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: false,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -815,6 +833,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::antseed_mcp::antseed_mcp_tool_definitions());
     out.extend(crate::visa::visa_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
+    out.extend(crate::siwa_identity::siwa_mcp_tool_definitions());
     out.extend(swarm_mcp_tool_definitions());
     out
 }
@@ -1353,6 +1372,7 @@ pub fn dispatch_domain_mcp_tool_sync(
             crate::agent_home::dispatch_agent_home_mcp_tool(data_dir, name, args, &actx)
                 .map_err(|e| (e.http_status(), e.code(), e.to_string()))
         }
+        "siwa" => crate::siwa_identity::dispatch_siwa_mcp_tool(data_dir, name, args),
         other => Err((
             400,
             "async_domain_required",
@@ -1845,15 +1865,36 @@ pub fn collect_pending_proposals(
             let actions: Vec<&str> = row.get("allowedActions").and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let max_calls = row.get("maxCalls").and_then(Value::as_u64).unwrap_or(1);
+            let audience = row.get("serviceAudience").and_then(Value::as_str).unwrap_or("regents");
+            let origins: Vec<&str> = row
+                .get("allowedOrigins")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let target = if origins.is_empty() {
+                format!("audience {audience}")
+            } else {
+                format!("{audience} @ {}", origins.join(", "))
+            };
             let (status, stale_reason) = status_from_stale(epoch_drifted.then(|| {
                 "Security posture changed since this grant was proposed — re-propose it to review.".into()
             }));
             items.push(proposal_item(
-                pid.clone(), ("siwa", "SIWA Agents", "connectedApps", "agentHome"), Some(pid),
+                pid.clone(),
+                ("siwa", "SIWA Agents", "connectedApps", "agentHome"),
+                Some(pid),
                 format!("Grant access for {agent_name}"),
-                format!("Allow {} (up to {} calls) after OS owner verification.", actions.join(", "), max_calls),
-                "Cloak CLI (siwa grant)", status, row.get("createdAt").and_then(Value::as_str).unwrap_or(""),
-                None, stale_reason,
+                format!(
+                    "Allow {} on {} (up to {} calls) after OS owner verification.",
+                    actions.join(", "),
+                    target,
+                    max_calls,
+                ),
+                "SIWA grant request (CLI / local MCP)",
+                status,
+                row.get("createdAt").and_then(Value::as_str).unwrap_or(""),
+                None,
+                stale_reason,
             ));
         }
     }
