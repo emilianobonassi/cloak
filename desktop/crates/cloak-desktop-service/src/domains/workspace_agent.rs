@@ -822,6 +822,19 @@ impl ConversationThread {
                 patch.guest_check,
                 GuestCheckState::Running { .. } | GuestCheckState::AwaitingApproval { .. }
             ) {
+                if matches!(
+                    (&patch.guest_check, &self.run_state),
+                    (
+                        GuestCheckState::Running { .. },
+                        AgentRunState::Running { .. }
+                    ) | (
+                        GuestCheckState::AwaitingApproval { .. },
+                        AgentRunState::AwaitingApproval { .. }
+                    )
+                ) {
+                    self.active_run_generation = self.active_run_generation.saturating_add(1);
+                    self.run_state = AgentRunState::ReviewReady;
+                }
                 patch.guest_check = GuestCheckState::Cancelled;
             }
         }
@@ -1218,7 +1231,9 @@ struct ComputedLocalModelsCache {
     effective_imported: BTreeMap<String, PathBuf>,
 }
 
-fn capture_local_models_inputs(g: &ServiceInner) -> LocalModelsRefreshInputs {
+fn capture_local_models_inputs(g: &mut ServiceInner) -> LocalModelsRefreshInputs {
+    g.workspace_agent.local_models_refresh_gen =
+        g.workspace_agent.local_models_refresh_gen.saturating_add(1);
     LocalModelsRefreshInputs {
         workspace_root: g.workspace_agent.workspace_root.clone(),
         readonly_host_dir: g.workspace_agent.readonly_host_dir.clone(),
@@ -1279,12 +1294,13 @@ fn compute_local_models_cache_off_lock(inp: &LocalModelsRefreshInputs) -> Comput
 }
 
 fn apply_local_models_cache_locked(
-    wa: &mut WorkspaceAgentState,
+    g: &mut ServiceInner,
     expected_gen: u64,
     computed: &ComputedLocalModelsCache,
     fill_active_thread: bool,
 ) -> bool {
-    if wa.local_models_refresh_gen != expected_gen {
+    let wa = &mut g.workspace_agent;
+    if g.meta.locked || wa.local_models_refresh_gen != expected_gen {
         return false;
     }
     let views_root = wa.workspace_root.join("model-share/runtime-views");
@@ -1314,13 +1330,12 @@ pub(crate) fn refresh_local_models_from_weak(inner: &Weak<Mutex<ServiceInner>>) 
         return;
     };
     let inputs = {
-        let g = arc.lock().expect("service lock");
-        capture_local_models_inputs(&g)
+        let mut g = arc.lock().expect("service lock");
+        capture_local_models_inputs(&mut g)
     };
     let computed = compute_local_models_cache_off_lock(&inputs);
     let mut g = arc.lock().expect("service lock");
-    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed, true)
-    {
+    if apply_local_models_cache_locked(&mut g, inputs.refresh_gen, &computed, true) {
         broadcast_workspace_update(&mut g, None);
     }
 }
@@ -1542,6 +1557,7 @@ impl WorkspaceAgentState {
     }
 
     fn clear_cached_running_flags(&mut self) {
+        self.local_models_refresh_gen = self.local_models_refresh_gen.saturating_add(1);
         if !self.cached_local_models.iter().any(|m| m.running) {
             return;
         }
@@ -1556,7 +1572,6 @@ impl WorkspaceAgentState {
             .collect();
         self.cached_missing_local_model = compute_missing_from_models(&updated);
         self.cached_local_models = updated;
-        self.local_models_refresh_gen = self.local_models_refresh_gen.saturating_add(1);
     }
 
     fn resolve_explicit_selection(
@@ -1678,9 +1693,12 @@ impl WorkspaceAgentState {
 
     pub(crate) fn cancel_all_guest_checks(&mut self, reason: &str) {
         let cancels = std::mem::take(&mut self.active_guest_cancels);
-        for (_, (_, flag, tx)) in cancels {
+        for (thread_id, (_, flag, tx)) in cancels {
             flag.store(true, Ordering::Relaxed);
             let _ = tx.try_send(());
+            if let Some(t) = self.thread_mut_by_id(&thread_id) {
+                t.cancel_pending_guest_check(false);
+            }
         }
         self.execution_guest.destroy_active_session(reason);
     }
@@ -2053,33 +2071,30 @@ impl WorkspaceAgentState {
     /// Invalidates active runs and unapplied patches when Onefold preferences are revoked (`PRD §10.6`).
     pub(crate) fn enforce_preference_revocation(&mut self, new_rev: u64) {
         self.cancel_all_guest_checks("preference_revoked");
-        let mut to_cancel: Vec<(String, u64)> = Vec::new();
         for arc_thread in &mut self.threads {
-            let tid = arc_thread.id.clone();
-            let has_live = self.active_cancels.contains_key(&tid);
+            let cancel = self.active_cancels.get(&arc_thread.id);
             let thread = Arc::make_mut(arc_thread);
-            let (new_gen, _) = thread.halt_run_state(has_live, false, false);
-            if has_live {
-                to_cancel.push((tid, new_gen));
+            let (new_gen, _) = thread.halt_run_state(cancel.is_some(), false, false);
+            if let Some(cancel) = cancel {
+                cancel.request_stop(new_gen);
             }
-            if let Some(patch) = thread.staged_patch.as_mut()
+            if let Some(patch) = thread.staged_patch.as_ref()
                 && patch.preference_revision < new_rev
             {
-                patch.approval_binding = None;
-                if patch
-                    .edits
-                    .iter()
-                    .any(|e| e.status == StagedFileStatus::Pending)
+                if cancel.is_none()
+                    && patch
+                        .edits
+                        .iter()
+                        .any(|e| e.status == StagedFileStatus::Pending)
                 {
                     thread.run_state = AgentRunState::NeedsReview {
                         reason: "Preferences were updated or revoked. Review again in a new chat."
                             .into(),
                     };
                 }
+                thread.cancel_pending_guest_check(true);
+                thread.check_plan_preview = None;
             }
-        }
-        for (tid, ack_gen) in to_cancel {
-            self.cancel_thread_run(&tid, ack_gen);
         }
     }
 }
@@ -2828,6 +2843,10 @@ fn bind_project_grant_locked(
     thread_title: Option<&str>,
     log_msg: String,
 ) {
+    let active_id = g.workspace_agent.active_thread_id.clone();
+    let stopping = g
+        .workspace_agent
+        .halt_thread_run(&active_id, "project_changed", false);
     let grant_id = grant.id.clone();
     g.workspace_agent.grants.insert(grant_id.clone(), grant);
     let mut title_changed = false;
@@ -2841,10 +2860,10 @@ fn bind_project_grant_locked(
         }
         t.project_grant_id = Some(grant_id);
         t.pending_mode_upgrade_prompt = None;
-        t.pending_cloud_prompt = None;
-        t.cloud_inspector = None;
         t.clear_staged_review();
-        t.run_state = AgentRunState::Ready;
+        if !stopping {
+            t.run_state = AgentRunState::Ready;
+        }
         t.log_event("grant", log_msg);
         t.updated_at = short_now();
     }
@@ -2909,11 +2928,11 @@ impl DesktopService {
         &self,
         fill_active_thread: bool,
     ) -> Vec<ResolvedLocalModel> {
-        let inputs = capture_local_models_inputs(&self.lock_inner());
+        let inputs = capture_local_models_inputs(&mut self.lock_inner());
         let computed = compute_local_models_cache_off_lock(&inputs);
         let mut g = self.lock_inner();
         if apply_local_models_cache_locked(
-            &mut g.workspace_agent,
+            &mut g,
             inputs.refresh_gen,
             &computed,
             fill_active_thread,
@@ -3983,7 +4002,8 @@ impl DesktopService {
                     && gen_ok
                     && let Some(tid) = target_thread_id
                     && let Some(t) = g.workspace_agent.thread_mut_by_id(tid)
-                    && !matches!(t.run_state, AgentRunState::Running { .. })
+                    && !t.run_state.is_active()
+                    && !matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
                 {
                     t.run_state = AgentRunState::NeedsReview {
                         reason: reason.clone(),
@@ -4133,6 +4153,7 @@ impl DesktopService {
         if guest_awaiting {
             t.cancel_pending_guest_check(true);
             t.check_plan_preview = None;
+            t.last_submission_rejected = None;
             changed = true;
         }
         if matches!(t.run_state, AgentRunState::AwaitingApproval { .. }) {
@@ -4155,6 +4176,10 @@ impl DesktopService {
                 "Pending review or disclosure cancelled cleanly. Nothing was sent.",
             );
             t.updated_at = short_now();
+            if guest_awaiting {
+                g.workspace_agent
+                    .cancel_guest_check_for_thread(thread_id, "review_cancelled");
+            }
             return Ok(finish_ws_update(&mut g, Some(thread_id.to_owned())));
         }
         Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
@@ -4455,7 +4480,8 @@ impl DesktopService {
         if matches!(
             active_state,
             AgentRunState::Preparing | AgentRunState::Running { .. }
-        ) {
+        ) || g.workspace_agent.active_cancels.contains_key(thread_id)
+        {
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                 t.last_submission_rejected = None;
                 t.push_queued_followup(trimmed);
@@ -5506,10 +5532,14 @@ impl DesktopService {
         );
 
         let mut g = self.lock_inner();
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
+        if !g.meta.locked
+            && !g.workspace_agent.active_cancels.contains_key(&active_id)
+            && let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
             && t.mode == ChatMode::Agent
+            && !t.run_state.is_active()
             && let Some(patch) = t.staged_patch.as_mut()
             && patch.patch_id == patch_id
+            && compute_check_binding(patch, Some(&grant)) == check_binding
         {
             t.check_recipe = recipe;
             t.check_search_term = term.to_owned();
@@ -5586,7 +5616,11 @@ impl DesktopService {
             let active_id = g.workspace_agent.active_thread_id.clone();
             g.workspace_agent
                 .thread_by_id(&active_id)
-                .filter(|t| t.mode == ChatMode::Agent)
+                .filter(|t| {
+                    !g.meta.locked
+                        && t.mode == ChatMode::Agent
+                        && matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
+                })
                 .and_then(|t| {
                     let patch = t.staged_patch.as_ref()?;
                     let grant = g
@@ -5631,19 +5665,6 @@ impl DesktopService {
             return self.workspace_agent_snapshot();
         };
 
-        if approved_digest != current_digest {
-            let mut g = self.lock_inner();
-            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                if let Some(patch) = t.staged_patch.as_mut() {
-                    patch.guest_check = GuestCheckState::Stale {
-                        prior_digest: approved_digest,
-                    };
-                }
-                t.run_state = AgentRunState::ReviewReady;
-            }
-            return g.workspace_agent.snapshot(g.meta.policy_epoch);
-        }
-
         // Probe guest pack/helpers & preflight CheckPlan strictly OFF-LOCK.
         let guest_probe = GuestRuntimeProbe::probe(&data_dir);
         let plan_res = build_check_plan_off_lock(
@@ -5658,26 +5679,45 @@ impl DesktopService {
         let (snapshot, async_run) = {
             let mut g = self.lock_inner();
             let policy_epoch = g.meta.policy_epoch;
-            let live_ok = g
-                .workspace_agent
+            let wa = &g.workspace_agent;
+            let live_grant = wa
                 .grants
                 .get(&grant.id)
-                .filter(|gr| !gr.revoked && gr.generation == grant.generation)
-                .is_some_and(|gr| {
-                    g.workspace_agent.thread_by_id(&active_id).is_some_and(|t| {
-                        t.active_run_generation == run_gen
-                            && t.check_recipe == recipe
-                            && t.check_search_term == search_term
-                            && t.check_compare_original == compare_original
-                            && t.staged_patch.as_ref().is_some_and(|p| {
-                                p.patch_id == patch_id
-                                    && p.candidate_digest == current_digest
-                                    && compute_check_binding(p, Some(gr)) == check_binding
-                            })
-                    })
+                .filter(|gr| !gr.revoked && gr.generation == grant.generation);
+            let live_ok = !g.meta.locked
+                && live_grant.is_some()
+                && !wa.active_cancels.contains_key(&active_id)
+                && wa.thread_by_id(&active_id).is_some_and(|t| {
+                    t.mode == ChatMode::Agent
+                        && matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
+                        && t.active_run_generation == run_gen
+                        && t.check_recipe == recipe
+                        && t.check_search_term == search_term
+                        && t.check_compare_original == compare_original
+                        && t.staged_patch.as_ref().is_some_and(|p| {
+                            p.patch_id == patch_id
+                                && p.candidate_digest == current_digest
+                                && matches!(
+                                    &p.guest_check,
+                                    GuestCheckState::AwaitingApproval { command, candidate_digest, .. }
+                                        if *command == approved_cmd && *candidate_digest == approved_digest
+                                )
+                                && compute_check_binding(p, live_grant) == check_binding
+                        })
                 });
             if !live_ok {
                 return g.workspace_agent.snapshot(policy_epoch);
+            }
+            if approved_digest != current_digest {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
+                    && let Some(patch) = t.staged_patch.as_mut()
+                {
+                    patch.guest_check = GuestCheckState::Stale {
+                        prior_digest: approved_digest,
+                    };
+                    t.run_state = AgentRunState::ReviewReady;
+                }
+                return finish_ws_update(&mut g, Some(active_id));
             }
             let plan = match plan_res {
                 Ok(p) => p,
@@ -5713,6 +5753,7 @@ impl DesktopService {
                 if let Some(patch) = t.staged_patch.as_mut() {
                     match outcome {
                         Ok(GuestLaunchOutcome::Started { session_id, .. }) => {
+                            t.active_run_generation = t.active_run_generation.saturating_add(1);
                             let cancel_flag = Arc::new(AtomicBool::new(false));
                             let (cancel_tx, cancel_rx) = smol::channel::bounded(1);
                             patch.guest_check = GuestCheckState::Running {
@@ -5740,7 +5781,7 @@ impl DesktopService {
                                     candidate_digest: current_digest,
                                     check_binding,
                                     command: approved_cmd,
-                                    run_gen,
+                                    run_gen: t.active_run_generation,
                                     grant_id: grant.id.clone(),
                                     grant_gen: grant.generation,
                                     plan,
@@ -5807,12 +5848,12 @@ impl DesktopService {
                 }
                 if let Some(arc) = step_weak.upgrade()
                     && let Ok(mut g) = arc.lock()
+                    && !g.meta.locked
+                    && let Some(t) = g.workspace_agent.thread_mut_by_id(&step_tid)
+                    && t.active_run_generation == step_gen
+                    && matches!(t.run_state, AgentRunState::Running { .. })
                 {
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&step_tid)
-                        && t.active_run_generation == step_gen
-                    {
-                        t.run_state = AgentRunState::Running { activity, step: 2 };
-                    }
+                    t.run_state = AgentRunState::Running { activity, step: 2 };
                     broadcast_workspace_update(&mut g, Some(step_tid.clone()));
                 }
             });
@@ -5848,26 +5889,25 @@ impl DesktopService {
                     .as_ref()
                     .is_some_and(|gr| !gr.revoked && gr.generation == run.grant_gen);
                 let fenced = !run.cancel_flag.load(Ordering::Relaxed)
+                    && !g.meta.locked
                     && !g.workspace_agent.gate_store.is_tombstoned(&run.thread_id)
                     && grant_ok;
                 if fenced
                     && let Some(t) = g.workspace_agent.thread_mut_by_id(&run.thread_id)
                     && t.active_run_generation == run.run_gen
+                    && matches!(t.run_state, AgentRunState::Running { .. })
                     && let Some(patch) = t.staged_patch.as_mut()
                     && patch.patch_id == run.patch_id
+                    && matches!(&patch.guest_check,
+                        GuestCheckState::Running { candidate_digest, .. }
+                            if *candidate_digest == run.candidate_digest)
                 {
                     let binding_matches = patch.candidate_digest == run.candidate_digest
                         && compute_check_binding(patch, live_grant.as_ref()) == run.check_binding;
                     if !binding_matches {
-                        if matches!(
-                            &patch.guest_check,
-                            GuestCheckState::Running { candidate_digest, .. }
-                                if *candidate_digest == run.candidate_digest
-                        ) {
-                            patch.guest_check = GuestCheckState::Stale {
-                                prior_digest: run.candidate_digest,
-                            };
-                        }
+                        patch.guest_check = GuestCheckState::Stale {
+                            prior_digest: run.candidate_digest,
+                        };
                     } else if report.sources_changed {
                         patch.guest_check = GuestCheckState::Stale {
                             prior_digest: run.candidate_digest,
@@ -5898,12 +5938,10 @@ impl DesktopService {
                         };
                         t.check_report = Some(report);
                     }
-                    if matches!(t.run_state, AgentRunState::Running { .. }) {
-                        t.run_state = AgentRunState::ReviewReady;
-                    }
+                    t.run_state = AgentRunState::ReviewReady;
                     t.updated_at = short_now();
+                    broadcast_workspace_update(&mut g, Some(run.thread_id));
                 }
-                broadcast_workspace_update(&mut g, Some(run.thread_id));
             });
         }
         snapshot
@@ -5957,10 +5995,7 @@ impl DesktopService {
         g.workspace_agent
             .cancel_guest_check_for_thread(&active_id, "user_cancelled_check");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
-            if let Some(patch) = t.staged_patch.as_mut() {
-                patch.guest_check = GuestCheckState::Cancelled;
-            }
-            t.run_state = AgentRunState::ReviewReady;
+            t.cancel_pending_guest_check(false);
             t.updated_at = short_now();
         }
         broadcast_workspace_update(&mut g, Some(active_id));
@@ -6376,6 +6411,12 @@ impl DesktopService {
             let Some(thread) = g.workspace_agent.thread_by_id(target_id) else {
                 return Err(ServiceError::NotFound(target_id.to_owned()));
             };
+            if matches!(
+                thread.review_state,
+                Some(ReviewState::Applying | ReviewState::Undoing)
+            ) {
+                return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
+            }
             let has_patch = thread.staged_patch.is_some();
             let tracked_ops: BTreeSet<String> = g
                 .workspace_agent
@@ -6600,19 +6641,17 @@ impl DesktopService {
     pub fn workspace_discard_staged_patch(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.lock_inner();
         let active_id = g.workspace_agent.active_thread_id.clone();
-        g.workspace_agent
-            .cancel_guest_check_for_thread(&active_id, "patch_discarded");
-        g.workspace_agent.clear_thread_commit_intents(&active_id);
+        let stopping = g
+            .workspace_agent
+            .halt_thread_run(&active_id, "patch_discarded", false);
+        // Discarding a proposal does not resolve outstanding file recovery records.
         if let Some(t) = g.workspace_agent.active_thread_mut() {
-            t.staged_patch = None;
+            t.clear_staged_review();
             t.review_state = Some(ReviewState::Discarded);
-            t.check_plan_preview = None;
-            t.check_report = None;
-            t.run_state = AgentRunState::Ready;
-            t.log_event(
-                "discard",
-                "Discarded staged diff. Original files were left untouched.",
-            );
+            if !stopping {
+                t.run_state = AgentRunState::Ready;
+            }
+            t.log_event("discard", "Discarded the proposed changes.");
             t.updated_at = short_now();
         }
         finish_ws_update(&mut g, Some(active_id))
