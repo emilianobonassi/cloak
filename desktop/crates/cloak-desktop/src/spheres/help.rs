@@ -12,7 +12,7 @@ use crate::spheres::settings::ExternalConfirmOrigin;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::GuideLinkTarget;
 use cloak_desktop_service::offline_docs::{guide_heading_anchor_slug, parse_guide_heading_line};
-use gpui_kit::base::StyledExt as _;
+use cloak_ui_kit::{human_plural, quiet_value, section_heading_sm};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -38,6 +38,7 @@ enum PendingHelpScroll {
     Section(usize),
 }
 
+#[derive(Default)]
 struct HelpUiState {
     scroll_handle: ScrollHandle,
     active_anchor: Option<String>,
@@ -46,14 +47,12 @@ struct HelpUiState {
     pending_scroll: Option<PendingHelpScroll>,
 }
 
-impl Default for HelpUiState {
-    fn default() -> Self {
-        Self {
-            scroll_handle: ScrollHandle::new(),
-            active_anchor: None,
-            back_meta: Vec::new(),
-            forward_meta: Vec::new(),
-            pending_scroll: None,
+impl HelpUiState {
+    fn location(&self, key: &str) -> HelpHistoryMeta {
+        HelpHistoryMeta {
+            key: key.to_owned(),
+            anchor: self.active_anchor.clone(),
+            scroll_offset: self.scroll_handle.offset(),
         }
     }
 }
@@ -65,12 +64,12 @@ impl HelpUiGlobal {
         cloak_ui_kit::ensure_global_window_eviction::<HelpUiState, Self>(window_id, window, cx);
     }
 
-    fn mutate<R>(window_id: &str, cx: &mut App, f: impl FnOnce(&mut HelpUiState) -> R) -> R {
-        f(cx.default_global::<Self>().inner.entry_mut(window_id))
+    fn state_mut<'a>(window_id: &str, cx: &'a mut App) -> &'a mut HelpUiState {
+        cx.default_global::<Self>().inner.entry_mut(window_id)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct MarkdownSection {
     anchor: Option<String>,
     markdown: String,
@@ -79,66 +78,45 @@ struct MarkdownSection {
 /// Splits Markdown into heading-delimited sections (ignoring fenced code blocks) so each
 /// `#anchor` (auto-slugged or explicit `{#anchor}`) maps to a scrollable child index.
 fn split_markdown_sections(md: &str) -> Vec<MarkdownSection> {
-    let mut sections: Vec<MarkdownSection> = Vec::new();
-    let mut current_anchor: Option<String> = None;
-    let mut current_lines: Vec<String> = Vec::new();
-    let mut seen_slugs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sections = Vec::new();
+    let mut current = MarkdownSection::default();
+    let mut seen_slugs = BTreeMap::<String, usize>::new();
     let mut in_fence: Option<&str> = None;
 
-    for line in md.lines() {
+    for (index, line) in md.lines().enumerate() {
         let trimmed = line.trim_start();
         if let Some(fence) = in_fence {
             if trimmed.starts_with(fence) {
                 in_fence = None;
             }
-            current_lines.push(line.to_owned());
-            continue;
-        }
-        if trimmed.starts_with("```") {
-            in_fence = Some("```");
-            current_lines.push(line.to_owned());
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = Some("~~~");
-            current_lines.push(line.to_owned());
-            continue;
-        }
-
-        if let Some((clean_line, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
-            if !current_lines.is_empty() {
-                sections.push(MarkdownSection {
-                    anchor: current_anchor.take(),
-                    markdown: current_lines.join("\n"),
-                });
-                current_lines.clear();
+        } else if let Some(fence) = ["```", "~~~"]
+            .into_iter()
+            .find(|&mark| trimmed.starts_with(mark))
+        {
+            in_fence = Some(fence);
+        } else if let Some((markdown, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
+            if index > 0 {
+                sections.push(current);
             }
             let base = explicit_anchor.unwrap_or_else(|| guide_heading_anchor_slug(&title));
-            let unique_slug = if base.is_empty() {
-                None
-            } else {
-                let count = seen_slugs.entry(base.clone()).or_insert(0);
-                let out = if *count == 0 {
+            let anchor = (!base.is_empty()).then(|| {
+                let count = seen_slugs.entry(base.clone()).or_default();
+                *count += 1;
+                if *count == 1 {
                     base
                 } else {
-                    format!("{base}-{}", *count)
-                };
-                *count += 1;
-                Some(out)
-            };
-            current_anchor = unique_slug;
-            current_lines.push(clean_line);
-        } else {
-            current_lines.push(line.to_owned());
+                    format!("{base}-{}", *count - 1)
+                }
+            });
+            current = MarkdownSection { anchor, markdown };
+            continue;
         }
+        if index > 0 {
+            current.markdown.push('\n');
+        }
+        current.markdown.push_str(line);
     }
-
-    if !current_lines.is_empty() || sections.is_empty() {
-        sections.push(MarkdownSection {
-            anchor: current_anchor,
-            markdown: current_lines.join("\n"),
-        });
-    }
+    sections.push(current);
     sections
 }
 
@@ -195,22 +173,20 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         HelpUiGlobal::bind_window_close(&self.window_id, window, cx);
-        let was_open = self.help_open;
-        let record_history = was_open || !self.help_back_stack.is_empty();
+        let record_history = self.help_open || !self.help_back_stack.is_empty();
         self.help_open = true;
-        if let Some(k) = key {
-            let resolved = self
-                .help_catalog
-                .resolve_page_key(k)
-                .map(|m| m.key.clone())
-                .unwrap_or_else(|| k.to_owned());
-            let _ = self.navigate_help_page_anchor_inner(&resolved, anchor, record_history, cx);
-        } else if let Some(a) = anchor {
-            let current = self.help_active_key.clone();
-            let _ = self.navigate_help_page_anchor_inner(&current, Some(a), record_history, cx);
+        if key.is_some() || anchor.is_some() {
+            let target = match key {
+                Some(key) => self
+                    .help_catalog
+                    .resolve_page_key(key)
+                    .map_or(key, |page| page.key.as_str()),
+                None => self.help_active_key.as_str(),
+            }
+            .to_owned();
+            self.navigate_help_page_anchor_inner(&target, anchor, record_history, cx);
         }
-        let fh = self.help_search_input.focus_handle(cx);
-        window.focus(&fh, cx);
+        window.focus(&self.help_search_input.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -234,7 +210,7 @@ impl WorkspaceWindow {
     }
 
     pub fn navigate_help_page(&mut self, key: &str, cx: &mut Context<Self>) {
-        let _ = self.navigate_help_page_anchor(key, None, cx);
+        self.navigate_help_page_anchor(key, None, cx);
     }
 
     pub fn navigate_help_page_anchor(
@@ -244,6 +220,12 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         self.navigate_help_page_anchor_inner(key, anchor, true, cx)
+    }
+
+    fn help_section_index(&self, key: &str, anchor: &str) -> Option<usize> {
+        split_markdown_sections(self.help_catalog.page_markdown(key).unwrap_or_default())
+            .iter()
+            .position(|section| section.anchor.as_deref() == Some(anchor))
     }
 
     fn navigate_help_page_anchor_inner(
@@ -259,43 +241,26 @@ impl WorkspaceWindow {
         let norm_anchor = anchor
             .map(|a| a.trim().trim_start_matches('#').to_ascii_lowercase())
             .filter(|a| !a.is_empty());
-        let md = self.help_catalog.page_markdown(key).unwrap_or("");
-        let sections = split_markdown_sections(md);
-        let section_ix = norm_anchor.as_deref().and_then(|target| {
-            sections
-                .iter()
-                .position(|s| s.anchor.as_deref() == Some(target))
-        });
-
-        let same_page = self.help_active_key == key;
-        let prev_anchor = HelpUiGlobal::mutate(&self.window_id, cx, |st| st.active_anchor.clone());
-        if !same_page || prev_anchor != norm_anchor {
-            HelpUiGlobal::mutate(&self.window_id, cx, |st| {
-                if record_history {
-                    let offset = st.scroll_handle.offset();
-                    st.back_meta.push(HelpHistoryMeta {
-                        key: self.help_active_key.clone(),
-                        anchor: st.active_anchor.clone(),
-                        scroll_offset: offset,
-                    });
-                    st.forward_meta.clear();
-                }
-                st.active_anchor = norm_anchor.clone();
-                st.pending_scroll = Some(match section_ix {
-                    Some(ix) => PendingHelpScroll::Section(ix),
-                    None => PendingHelpScroll::Offset(Point::default()),
-                });
-            });
+        let section_ix = norm_anchor
+            .as_deref()
+            .and_then(|anchor| self.help_section_index(key, anchor));
+        let state = HelpUiGlobal::state_mut(&self.window_id, cx);
+        if self.help_active_key != key || state.active_anchor != norm_anchor {
             if record_history {
+                state.back_meta.push(state.location(&self.help_active_key));
+                state.forward_meta.clear();
                 self.help_back_stack.push(self.help_active_key.clone());
                 self.help_forward_stack.clear();
             }
+            state.active_anchor = norm_anchor.clone();
+            state.pending_scroll = Some(match section_ix {
+                Some(index) => PendingHelpScroll::Section(index),
+                None => PendingHelpScroll::Offset(Point::default()),
+            });
             self.help_active_key = key.to_owned();
             self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
-        } else if let Some(ix) = section_ix {
-            HelpUiGlobal::mutate(&self.window_id, cx, |st| {
-                st.pending_scroll = Some(PendingHelpScroll::Section(ix));
-            });
+        } else if let Some(index) = section_ix {
+            state.pending_scroll = Some(PendingHelpScroll::Section(index));
         }
 
         self.help_link_notice = match (&norm_anchor, section_ix) {
@@ -317,56 +282,39 @@ impl WorkspaceWindow {
     }
 
     fn step_help_history(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let next_key = if forward {
-            self.help_forward_stack.pop()
+        let (source, destination) = if forward {
+            (&mut self.help_forward_stack, &mut self.help_back_stack)
         } else {
-            self.help_back_stack.pop()
+            (&mut self.help_back_stack, &mut self.help_forward_stack)
         };
-        let Some(target) = next_key else {
+        let Some(target) = source.pop() else {
             return;
         };
-        let current_key = self.help_active_key.clone();
-        let target_md = self
-            .help_catalog
-            .page_markdown(&target)
-            .unwrap_or("")
-            .to_owned();
-        HelpUiGlobal::mutate(&self.window_id, cx, |st| {
-            let cur = HelpHistoryMeta {
-                key: current_key,
-                anchor: st.active_anchor.clone(),
-                scroll_offset: st.scroll_handle.offset(),
-            };
-            let popped = if forward {
-                st.back_meta.push(cur);
-                st.forward_meta.pop()
-            } else {
-                st.forward_meta.push(cur);
-                st.back_meta.pop()
-            };
-            if let Some(meta) = popped.filter(|m| m.key == target) {
-                let restore = if meta.scroll_offset == Point::default()
-                    && let Some(ref a) = meta.anchor
-                    && let Some(ix) = split_markdown_sections(&target_md)
-                        .iter()
-                        .position(|s| s.anchor.as_deref() == Some(a.as_str()))
-                {
-                    PendingHelpScroll::Section(ix)
-                } else {
-                    PendingHelpScroll::Offset(meta.scroll_offset)
-                };
-                st.active_anchor = meta.anchor;
-                st.pending_scroll = Some(restore);
-            } else {
-                st.active_anchor = None;
-                st.pending_scroll = Some(PendingHelpScroll::Offset(Point::default()));
-            }
-        });
-        if forward {
-            self.help_back_stack.push(self.help_active_key.clone());
+        destination.push(self.help_active_key.clone());
+        let state = HelpUiGlobal::state_mut(&self.window_id, cx);
+        let current = state.location(&self.help_active_key);
+        let restored = if forward {
+            state.back_meta.push(current);
+            state.forward_meta.pop()
         } else {
-            self.help_forward_stack.push(self.help_active_key.clone());
-        }
+            state.forward_meta.push(current);
+            state.back_meta.pop()
+        };
+        let (anchor, offset) = restored
+            .filter(|meta| meta.key == target)
+            .map(|meta| (meta.anchor, meta.scroll_offset))
+            .unwrap_or_default();
+        state.pending_scroll = Some(
+            if offset == Point::default()
+                && let Some(anchor) = &anchor
+                && let Some(index) = self.help_section_index(&target, anchor)
+            {
+                PendingHelpScroll::Section(index)
+            } else {
+                PendingHelpScroll::Offset(offset)
+            },
+        );
+        state.active_anchor = anchor;
         self.help_active_key = target;
         self.help_link_notice = None;
         self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
@@ -380,12 +328,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let strict_offline = self.session.read(cx).offline_session_enforced;
-        match self
-            .help_catalog
-            .resolve_link_from(&self.help_active_key, href, strict_offline)
-        {
+        let target =
+            self.help_catalog
+                .resolve_link_from(&self.help_active_key, href, strict_offline);
+        let copy_only = matches!(target, GuideLinkTarget::ExternalCopyOnly { .. });
+        match target {
             GuideLinkTarget::InternalPage { key, anchor } => {
-                let _ = self.navigate_help_page_anchor(&key, anchor, cx);
+                self.navigate_help_page_anchor(&key, anchor, cx);
             }
             GuideLinkTarget::AppRoute { url } => {
                 // Navigation & highlight ONLY — never mutates policy or grants permission!
@@ -404,30 +353,22 @@ impl WorkspaceWindow {
                     cx.notify();
                 }
             }
-            GuideLinkTarget::ExternalCopyOnly { url } => {
-                let _ = self.open_shared_external_browser_confirm(
+            GuideLinkTarget::ExternalCopyOnly { url }
+            | GuideLinkTarget::ExternalConfirm { url } => {
+                let result = self.open_shared_external_browser_confirm(
                     ExternalConfirmOrigin::Help,
                     &url,
-                    true,
+                    copy_only,
                     window,
                     cx,
                 );
-                self.help_link_notice = Some(format!(
-                    "Strict Offline is active — external link not opened ({url}). Use Copy Link below."
-                ));
-                cx.notify();
-            }
-            GuideLinkTarget::ExternalConfirm { url } => {
-                match self.open_shared_external_browser_confirm(
-                    ExternalConfirmOrigin::Help,
-                    &url,
-                    false,
-                    window,
-                    cx,
-                ) {
-                    Ok(_) => self.help_link_notice = None,
-                    Err(err) => self.help_link_notice = Some(format!("Blocked link: {err}")),
-                }
+                self.help_link_notice = if copy_only {
+                    Some(format!(
+                        "Strict Offline is active — external link not opened ({url}). Use Copy Link below."
+                    ))
+                } else {
+                    result.err().map(|err| format!("Blocked link: {err}"))
+                };
                 cx.notify();
             }
             GuideLinkTarget::Blocked { reason } => {
@@ -448,27 +389,23 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let query = self.help_search_input.read(cx).value().to_string();
         let hits = self.help_catalog.search(&query);
-        let active_meta = self.help_catalog.page_meta(&self.help_active_key).cloned();
+        let active_meta = self.help_catalog.page_meta(&self.help_active_key);
         let article_md = self
             .help_catalog
             .page_markdown(&self.help_active_key)
-            .unwrap_or("Page unavailable in offline bundle.")
-            .to_owned();
-        let sections = split_markdown_sections(&article_md);
-        let (scroll_handle, active_anchor) = HelpUiGlobal::mutate(&self.window_id, cx, |st| {
-            if let Some(pending) = st.pending_scroll.take() {
-                match pending {
-                    PendingHelpScroll::Offset(off) => st.scroll_handle.set_offset(off),
-                    PendingHelpScroll::Section(ix) => st.scroll_handle.scroll_to_item(ix),
-                }
-            }
-            (st.scroll_handle.clone(), st.active_anchor.clone())
-        });
+            .unwrap_or("Page unavailable in offline bundle.");
+        let sections = split_markdown_sections(article_md);
+        let state = HelpUiGlobal::state_mut(&self.window_id, cx);
+        let scroll_handle = state.scroll_handle.clone();
+        let active_anchor = state.active_anchor.clone();
+        match state.pending_scroll.take() {
+            Some(PendingHelpScroll::Offset(offset)) => scroll_handle.set_offset(offset),
+            Some(PendingHelpScroll::Section(index)) => scroll_handle.scroll_to_item(index),
+            None => {}
+        }
         let pending_ext = self.pending_shared_external_browser(ExternalConfirmOrigin::Help, cx);
         let narrow = window.viewport_size().width < px(640.);
-        let weak_self = cx.weak_entity();
-        let can_back = !self.help_back_stack.is_empty();
-        let can_forward = !self.help_forward_stack.is_empty();
+        let article_id = self.help_active_key.replace('/', "-");
         let total_pages = self.help_catalog.pages.len();
         let degraded_note = if self.help_catalog.degraded_manifest {
             Some("Offline guide metadata degraded — showing compiled-in recovery guide.")
@@ -478,31 +415,40 @@ impl WorkspaceWindow {
             None
         };
 
-        let mut nav_col = v_flex().id("help-nav-column").gap_2().min_w_0();
-        nav_col = if narrow {
-            nav_col.w_full().max_h(px(180.))
-        } else {
-            nav_col.w(px(280.)).h_full().flex_shrink_0()
-        };
-        let nav_col = nav_col
+        let page_button =
+            |id: String, label: String, selected: bool, key: String, anchor: Option<String>| {
+                let button = Button::new(id).xsmall().label(label).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.navigate_help_page_anchor(&key, anchor.clone(), cx);
+                    },
+                ));
+                if selected {
+                    button.primary()
+                } else {
+                    button.ghost()
+                }
+            };
+        let command =
+            |id: &'static str, label: &'static str| Button::new(id).xsmall().ghost().label(label);
+        let nav_col = v_flex()
+            .id("help-nav-column")
+            .gap_2()
+            .min_w_0()
+            .when(narrow, |column| column.w_full().max_h(px(180.)))
+            .when(!narrow, |column| {
+                column.w(px(280.)).h_full().flex_shrink_0()
+            })
             .child(
                 h_flex()
-                    .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().child(format!(
+                    .child(section_heading_sm(format!(
                         "Cloak Guide ({})",
-                        cloak_ui_kit::human_plural(total_pages, "page", "pages")
+                        human_plural(total_pages, "page", "pages")
                     )))
-                    .child(
-                        Button::new("help-close")
-                            .xsmall()
-                            .ghost()
-                            .label("Close")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_help_guide(window, cx);
-                            })),
-                    ),
+                    .child(command("help-close", "Close").on_click(
+                        cx.listener(|this, _, window, cx| this.close_help_guide(window, cx)),
+                    )),
             )
             .child(Input::new(&self.help_search_input).id("help-search-input"))
             .when_some(degraded_note, |el, msg| {
@@ -524,223 +470,164 @@ impl WorkspaceWindow {
                     .gap_1()
                     .overflow_y_scroll()
                     .children(hits.into_iter().take(60).map(|hit| {
-                        let selected = hit.key == self.help_active_key;
-                        let key_clone = hit.key.clone();
-                        let anchor_clone = hit.matched_anchor.clone();
-                        let snippet_opt = (!query.trim().is_empty())
-                            .then_some(hit.matched_snippet)
-                            .flatten();
-                        let btn_id = format!("help-page-{}", hit.key.replace('/', "-"));
-                        let mut btn = Button::new(btn_id)
-                            .xsmall()
+                        let button = page_button(
+                            format!("help-page-{}", hit.key.replace('/', "-")),
+                            format!("[{}] {}", hit.group, hit.title),
+                            hit.key == self.help_active_key,
+                            hit.key,
+                            hit.matched_anchor,
+                        );
+                        v_flex()
                             .w_full()
-                            .label(format!("[{}] {}", hit.group, hit.title))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.navigate_help_page_anchor(
-                                    &key_clone,
-                                    anchor_clone.clone(),
-                                    cx,
-                                );
-                            }));
-                        btn = if selected { btn.primary() } else { btn.ghost() };
-                        v_flex().w_full().min_w_0().gap_0p5().child(btn).when_some(
-                            snippet_opt,
-                            |row, snippet| {
-                                row.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px_2()
-                                        .pb_1()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(snippet),
-                                )
-                            },
-                        )
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(button.w_full())
+                            .when_some(
+                                hit.matched_snippet.filter(|_| !query.trim().is_empty()),
+                                |row, snippet| {
+                                    row.child(
+                                        quiet_value(snippet, cx).w_full().min_w_0().px_2().pb_1(),
+                                    )
+                                },
+                            )
                     })),
             );
 
         let headings = active_meta
-            .as_ref()
-            .map(|m| m.headings.clone())
+            .map(|page| page.headings.as_slice())
             .unwrap_or_default();
-        let active_key_for_toc = self.help_active_key.clone();
-        let toc_buttons: Vec<Button> = if headings.len() > 1 {
-            headings
-                .into_iter()
-                .take(12)
-                .map(|h| {
-                    let is_active = active_anchor.as_deref() == Some(h.anchor.as_str());
-                    let page_k = active_key_for_toc.clone();
-                    let target_a = h.anchor.clone();
-                    let mut b = Button::new(format!("help-toc-{}", h.anchor))
-                        .xsmall()
-                        .label(h.title)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ =
-                                this.navigate_help_page_anchor(&page_k, Some(target_a.clone()), cx);
-                        }));
-                    b = if is_active { b.primary() } else { b.ghost() };
-                    b
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let article_col = v_flex()
-            .id("help-article-column")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .flex_wrap()
-                            .min_w_0()
-                            .child(
-                                Button::new("help-back")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Back")
-                                    .disabled(!can_back)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.help_go_back(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("help-forward")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Forward")
-                                    .disabled(!can_forward)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.help_go_forward(cx);
-                                    })),
-                            )
-                            .child(
-                                div().text_sm().font_semibold().child(
-                                    active_meta
-                                        .as_ref()
-                                        .map(|m| m.title.clone())
-                                        .unwrap_or_else(|| "Cloak Guide".into()),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Bundled offline · Zero network"),
-                    ),
+        let toc_buttons = headings.iter().take(12).map(|heading| {
+            page_button(
+                format!("help-toc-{}", heading.anchor),
+                heading.title.clone(),
+                active_anchor.as_ref() == Some(&heading.anchor),
+                self.help_active_key.clone(),
+                Some(heading.anchor.clone()),
             )
-            .when(!toc_buttons.is_empty(), |el| {
-                el.child(
+        });
+        let title = active_meta.map_or_else(|| "Cloak Guide".into(), |page| page.title.clone());
+        let history_button = |forward| {
+            let (id, label, stack) = if forward {
+                ("help-forward", "Forward", &self.help_forward_stack)
+            } else {
+                ("help-back", "Back", &self.help_back_stack)
+            };
+            command(id, label)
+                .disabled(stack.is_empty())
+                .on_click(cx.listener(move |this, _, _, cx| this.step_help_history(forward, cx)))
+        };
+        let article_col =
+            v_flex()
+                .id("help-article-column")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .gap_2()
+                .child(
                     h_flex()
-                        .id("help-section-jumps")
-                        .w_full()
-                        .min_w_0()
                         .flex_shrink_0()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(toc_buttons),
-                )
-            })
-            .when_some(pending_ext, |el, ext| {
-                el.child(self.render_external_browser_confirm_card(
-                    ExternalConfirmOrigin::Help,
-                    narrow,
-                    &sess,
-                    &ext,
-                    |this, msg, cx| {
-                        this.help_link_notice = msg;
-                        cx.notify();
-                    },
-                    cx,
-                ))
-            })
-            .when_some(self.help_link_notice.clone(), |el, note| {
-                el.child(
-                    h_flex()
-                        .id("help-link-notice")
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .p_2()
                         .gap_2()
-                        .items_center()
                         .justify_between()
-                        .rounded_sm()
-                        .border_1()
+                        .flex_wrap()
+                        .pb_2()
+                        .border_b_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .child(div().flex_1().min_w_0().text_xs().child(note))
                         .child(
-                            Button::new("help-notice-dismiss")
-                                .xsmall()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.help_link_notice = None;
-                                    cx.notify();
-                                })),
-                        ),
+                            h_flex()
+                                .gap_1()
+                                .flex_wrap()
+                                .min_w_0()
+                                .child(history_button(false))
+                                .child(history_button(true))
+                                .child(section_heading_sm(title)),
+                        )
+                        .child(quiet_value("Bundled offline · Zero network", cx)),
                 )
-            })
-            .child(
-                v_flex()
-                    .id("help-markdown-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll_handle)
-                    .p_2()
-                    .gap_2()
-                    .children(sections.into_iter().enumerate().map(|(ix, sec)| {
-                        let is_target = active_anchor.is_some()
-                            && sec.anchor.as_deref() == active_anchor.as_deref();
-                        let weak_click = weak_self.clone();
-                        let md_id = format!(
-                            "help-article-sec-{}-{ix}",
-                            self.help_active_key.replace('/', "-")
-                        );
-                        div()
-                            .id(("help-section-wrap", ix))
+                .when(headings.len() > 1, |el| {
+                    el.child(
+                        h_flex()
+                            .id("help-section-jumps")
                             .w_full()
                             .min_w_0()
-                            .when(is_target, |el| {
-                                el.pl_2()
-                                    .border_l_2()
-                                    .border_color(cx.theme().primary)
-                                    .rounded_sm()
-                            })
-                            .child(
-                                TextView::markdown(md_id, sec.markdown)
-                                    .selectable(true)
-                                    .on_link_click(move |href, _ev, window, cx| {
-                                        let url = href.to_string();
-                                        let _ = weak_click.update(cx, |this, cx| {
-                                            this.handle_help_link_click(&url, window, cx);
-                                        });
-                                    }),
-                            )
-                    })),
-            );
+                            .flex_shrink_0()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(toc_buttons),
+                    )
+                })
+                .when_some(pending_ext, |el, ext| {
+                    el.child(self.render_external_browser_confirm_card(
+                        ExternalConfirmOrigin::Help,
+                        narrow,
+                        &sess,
+                        &ext,
+                        |this, msg, cx| {
+                            this.help_link_notice = msg;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                })
+                .when_some(self.help_link_notice.clone(), |el, note| {
+                    el.child(
+                        h_flex()
+                            .id("help-link-notice")
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .p_2()
+                            .gap_2()
+                            .justify_between()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(div().flex_1().min_w_0().text_xs().child(note))
+                            .child(command("help-notice-dismiss", "Dismiss").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.help_link_notice = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .id("help-markdown-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll_handle)
+                        .p_2()
+                        .gap_2()
+                        .children(sections.into_iter().enumerate().map(|(ix, sec)| {
+                            let is_target = active_anchor.is_some()
+                                && sec.anchor.as_deref() == active_anchor.as_deref();
+                            let weak_click = cx.weak_entity();
+                            let md_id = format!("help-article-sec-{article_id}-{ix}");
+                            div()
+                                .id(("help-section-wrap", ix))
+                                .w_full()
+                                .min_w_0()
+                                .when(is_target, |el| {
+                                    el.pl_2()
+                                        .border_l_2()
+                                        .border_color(cx.theme().primary)
+                                        .rounded_sm()
+                                })
+                                .child(
+                                    TextView::markdown(md_id, sec.markdown)
+                                        .selectable(true)
+                                        .on_link_click(move |href, _ev, window, cx| {
+                                            let _ = weak_click.update(cx, |this, cx| {
+                                                this.handle_help_link_click(href, window, cx);
+                                            });
+                                        }),
+                                )
+                        })),
+                );
 
         let container = if narrow { v_flex() } else { h_flex() };
         container

@@ -94,7 +94,7 @@ struct PreparedLine {
     lower: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct PreparedSection {
     anchor: Option<String>,
     heading_raw: Option<String>,
@@ -162,12 +162,11 @@ impl OfflineGuideCatalog {
         if manifest.pages.is_empty() {
             return Self::compiled_recovery_fallback();
         }
-        let (index_entries, degraded_index) =
-            match serde_json::from_str::<SearchIndexFile>(index_json) {
-                Ok(idx) if !idx.entries.is_empty() => (idx.entries, false),
-                _ => (Vec::new(), true),
-            };
-        let prepared_entries = build_prepared_entries(&manifest.pages, &index_entries, &bodies);
+        let index_entries = serde_json::from_str::<SearchIndexFile>(index_json)
+            .map(|index| index.entries)
+            .unwrap_or_default();
+        let degraded_index = index_entries.is_empty();
+        let prepared_entries = build_prepared_entries(&manifest.pages, index_entries, &bodies);
         Self {
             source_commit: manifest.source_commit,
             pages: manifest.pages,
@@ -198,7 +197,7 @@ impl OfflineGuideCatalog {
             aliases: vec!["recovery".into(), "help".into()],
             headings: Vec::new(),
         }];
-        let prepared_entries = build_prepared_entries(&pages, &[], &bodies);
+        let prepared_entries = build_prepared_entries(&pages, Vec::new(), &bodies);
         Self {
             source_commit: "recovery-builtin".into(),
             pages,
@@ -223,11 +222,8 @@ impl OfflineGuideCatalog {
             .strip_prefix("/docs/")
             .unwrap_or(trimmed)
             .trim_matches('/');
-        let prefixed = if target_key.starts_with("cloak/") || target_key == "cloak" {
-            None
-        } else {
-            Some(format!("cloak/{target_key}"))
-        };
+        let prefixed = (target_key != "cloak" && !target_key.starts_with("cloak/"))
+            .then(|| format!("cloak/{target_key}"));
         self.pages.iter().find(|p| {
             p.key == target_key
                 || p.path == trimmed
@@ -243,12 +239,12 @@ impl OfflineGuideCatalog {
     /// Searches bundled offline guide pages against pre-normalized title, aliases, headings,
     /// excerpt, and full bundled Markdown (zero per-call full-body lowercasing).
     pub fn search(&self, query: &str) -> Vec<GuideSearchHit> {
-        let q = query
+        let query = query
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        if q.is_empty() {
+        if query.is_empty() {
             return self
                 .pages
                 .iter()
@@ -263,7 +259,7 @@ impl OfflineGuideCatalog {
                 })
                 .collect();
         }
-        let terms: Vec<&str> = q
+        let terms: Vec<&str> = query
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
@@ -271,49 +267,22 @@ impl OfflineGuideCatalog {
         let mut scored: Vec<GuideSearchHit> = self
             .prepared_entries
             .iter()
-            .filter_map(|e| {
-                let mut score = 0u32;
-                if e.aliases_lower.contains(&q) {
-                    score += 100;
-                }
-                if e.title_lower.contains(&q) {
-                    score += 80;
-                }
-                if e.headings_lower.contains(&q) {
-                    score += 60;
-                }
-                if e.excerpt_lower.contains(&q) {
-                    score += 40;
-                }
-                if e.body_lower.contains(&q) {
-                    score += 24;
-                }
-                for t in &terms {
-                    if e.title_lower.contains(t) {
-                        score += 10;
-                    }
-                    if e.aliases_lower.contains(t) {
-                        score += 10;
-                    }
-                    if e.headings_lower.contains(t) {
-                        score += 6;
-                    }
-                    if e.excerpt_lower.contains(t) {
-                        score += 3;
-                    }
-                    if e.body_lower.contains(t) {
-                        score += 2;
-                    }
-                }
+            .filter_map(|entry| {
+                let score = match_score(&entry.aliases_lower, &query, &terms, 100, 10)
+                    + match_score(&entry.title_lower, &query, &terms, 80, 10)
+                    + match_score(&entry.headings_lower, &query, &terms, 60, 6)
+                    + match_score(&entry.excerpt_lower, &query, &terms, 40, 3)
+                    + match_score(&entry.body_lower, &query, &terms, 24, 2);
                 if score == 0 {
                     return None;
                 }
-                let (matched_anchor, matched_snippet) = find_best_passage(&e.sections, &q, &terms);
+                let (matched_anchor, matched_snippet) =
+                    find_best_passage(&entry.sections, &query, &terms);
                 Some(GuideSearchHit {
-                    key: e.key.clone(),
-                    group: e.group.clone(),
-                    title: e.title.clone(),
-                    path: e.path.clone(),
+                    key: entry.key.clone(),
+                    group: entry.group.clone(),
+                    title: entry.title.clone(),
+                    path: entry.path.clone(),
                     score,
                     matched_anchor,
                     matched_snippet,
@@ -334,130 +303,103 @@ impl OfflineGuideCatalog {
         strict_offline: bool,
     ) -> GuideLinkTarget {
         let trimmed = href.trim();
+        let Some(fragment) = trimmed.strip_prefix('#') else {
+            return self.resolve_link(trimmed, strict_offline);
+        };
         if has_disallowed_link_chars(trimmed) {
-            return GuideLinkTarget::Blocked {
-                reason: "Link contains disallowed control or bidi characters.".into(),
-            };
+            return blocked_link("Link contains disallowed control or bidi characters.");
         }
-        if let Some(frag) = trimmed.strip_prefix('#') {
-            let anchor = frag.trim();
-            if anchor.is_empty() || anchor.chars().any(char::is_whitespace) {
-                return GuideLinkTarget::Blocked {
-                    reason: "Invalid section anchor.".into(),
-                };
-            }
-            return if self.page_meta(current_key).is_some() {
-                GuideLinkTarget::InternalPage {
-                    key: current_key.to_owned(),
-                    anchor: Some(anchor.to_owned()),
-                }
-            } else {
-                GuideLinkTarget::Blocked {
-                    reason: "Current guide page unavailable.".into(),
-                }
-            };
+        let anchor = fragment.trim();
+        if anchor.is_empty() || anchor.chars().any(char::is_whitespace) {
+            return blocked_link("Invalid section anchor.");
         }
-        self.resolve_link(href, strict_offline)
+        if self.page_meta(current_key).is_none() {
+            return blocked_link("Current guide page unavailable.");
+        }
+        GuideLinkTarget::InternalPage {
+            key: current_key.to_owned(),
+            anchor: Some(anchor.to_owned()),
+        }
     }
 
     /// Resolves any clicked link inside the offline guide without ever fetching remote resources.
     pub fn resolve_link(&self, href: &str, strict_offline: bool) -> GuideLinkTarget {
         let trimmed = href.trim();
         if trimmed.is_empty() {
-            return GuideLinkTarget::Blocked {
-                reason: "Empty link target.".into(),
-            };
+            return blocked_link("Empty link target.");
         }
         if has_disallowed_link_chars(trimmed) {
-            return GuideLinkTarget::Blocked {
-                reason: "Link contains disallowed control or bidi characters.".into(),
-            };
+            return blocked_link("Link contains disallowed control or bidi characters.");
         }
         // Internal Cloak settings/sphere deep links (navigation & highlight only).
         if strip_ascii_prefix_ci(trimmed, "cloak://").is_some()
             || strip_ascii_prefix_ci(trimmed, "cloak-dev://").is_some()
         {
             return match CloakDestination::parse_cloak_url(trimmed) {
-                Ok(CloakDestination::OAuthCallbackRedacted { .. }) => GuideLinkTarget::Blocked {
-                    reason: "OAuth callback links cannot be invoked from the offline guide.".into(),
-                },
+                Ok(CloakDestination::OAuthCallbackRedacted { .. }) => {
+                    blocked_link("OAuth callback links cannot be invoked from the offline guide.")
+                }
                 Ok(_) => GuideLinkTarget::AppRoute {
                     url: trimmed.to_owned(),
                 },
-                Err(err) => GuideLinkTarget::Blocked { reason: err },
+                Err(err) => blocked_link(err),
             };
         }
         // Internal manual routes (`/docs/cloak...`, `https://regents.sh/docs/cloak...`,
         // `cloak-help://...`, bare `cloak/...`). Host boundary is strictly enforced so
         // `https://regents.shcloak/...` is never mistaken for `https://regents.sh`!
-        let internal_candidate: Option<&str> =
-            if let Some(rest) = strip_ascii_prefix_ci(trimmed, "cloak-help://") {
-                Some(rest)
-            } else if let Some(rest) = strip_ascii_prefix_ci(trimmed, "https://regents.sh") {
-                is_docs_cloak_path(rest).then_some(rest)
-            } else if is_docs_cloak_path(trimmed) || is_bare_cloak_key(trimmed) {
-                Some(trimmed)
-            } else {
-                None
-            };
-        if let Some(internal_raw) = internal_candidate {
-            let (before_frag, anchor) = match internal_raw.split_once('#') {
-                Some((p, a)) => {
-                    let a_trim = a.trim();
-                    (p, (!a_trim.is_empty()).then(|| a_trim.to_owned()))
-                }
-                None => (internal_raw, None),
-            };
-            let path_part = before_frag
+        let internal = if let Some(rest) = strip_ascii_prefix_ci(trimmed, "https://regents.sh") {
+            is_guide_path(rest, "/docs/cloak").then_some(rest)
+        } else if is_guide_path(trimmed, "/docs/cloak") || is_guide_path(trimmed, "cloak") {
+            Some(trimmed)
+        } else {
+            strip_ascii_prefix_ci(trimmed, "cloak-help://")
+        };
+        if let Some(raw) = internal {
+            let (path, anchor) = raw.split_once('#').unwrap_or((raw, ""));
+            let anchor = anchor.trim();
+            let path_part = path
                 .split('?')
                 .next()
-                .unwrap_or("")
+                .unwrap_or_default()
                 .trim_end_matches('/');
-            if let Some(meta) = self.resolve_page_key(path_part) {
-                return GuideLinkTarget::InternalPage {
-                    key: meta.key.clone(),
-                    anchor,
-                };
-            }
-            return GuideLinkTarget::Blocked {
-                reason: format!("Offline guide topic not found: {path_part}"),
+            let Some(meta) = self.resolve_page_key(path_part) else {
+                return blocked_link(format!("Offline guide topic not found: {path_part}"));
+            };
+            return GuideLinkTarget::InternalPage {
+                key: meta.key.clone(),
+                anchor: (!anchor.is_empty()).then(|| anchor.to_owned()),
             };
         }
         // Root-relative `regents.sh` paths bundled in offline docs (e.g. `/cloak/download`,
         // `/cloak/download/mac`, `/cloak/download#platform-linux`, `/cloak/vs`,
         // `/changelog/cloak`, `/docs/iphone`, `/mobile`, `/mobile#ios-testflight-invite`).
-        if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        let url = if trimmed.starts_with('/') && !trimmed.starts_with("//") {
             if trimmed.contains("..")
                 || trimmed.contains('\\')
                 || trimmed.chars().any(char::is_whitespace)
             {
-                return GuideLinkTarget::Blocked {
-                    reason: format!("Invalid site path: {trimmed}"),
-                };
+                return blocked_link(format!("Invalid site path: {trimmed}"));
             }
-            let mapped = format!("https://regents.sh{trimmed}");
-            return match ExternalBrowserConfirmState::prepare(&mapped, strict_offline) {
-                Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly { url: mapped },
-                Ok(_) => GuideLinkTarget::ExternalConfirm { url: mapped },
-                Err(reason) => GuideLinkTarget::Blocked { reason },
-            };
-        }
-        if strip_ascii_prefix_ci(trimmed, "https://").is_some()
+            format!("https://regents.sh{trimmed}")
+        } else if strip_ascii_prefix_ci(trimmed, "https://").is_some()
             || strip_ascii_prefix_ci(trimmed, "http://").is_some()
         {
-            return match ExternalBrowserConfirmState::prepare(trimmed, strict_offline) {
-                Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly {
-                    url: trimmed.to_owned(),
-                },
-                Ok(_) => GuideLinkTarget::ExternalConfirm {
-                    url: trimmed.to_owned(),
-                },
-                Err(reason) => GuideLinkTarget::Blocked { reason },
-            };
+            trimmed.to_owned()
+        } else {
+            return blocked_link(format!("Disallowed link scheme: {trimmed}"));
+        };
+        match ExternalBrowserConfirmState::prepare(&url, strict_offline) {
+            Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly { url },
+            Ok(_) => GuideLinkTarget::ExternalConfirm { url },
+            Err(reason) => blocked_link(reason),
         }
-        GuideLinkTarget::Blocked {
-            reason: format!("Disallowed link scheme: {trimmed}"),
-        }
+    }
+}
+
+fn blocked_link(reason: impl Into<String>) -> GuideLinkTarget {
+    GuideLinkTarget::Blocked {
+        reason: reason.into(),
     }
 }
 
@@ -472,107 +414,70 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &s[prefix.len()..])
 }
 
-fn is_docs_cloak_path(s: &str) -> bool {
-    let Some(tail) = s.strip_prefix("/docs/cloak") else {
-        return false;
-    };
-    tail.is_empty() || tail.starts_with('/') || tail.starts_with('#') || tail.starts_with('?')
-}
-
-fn is_bare_cloak_key(s: &str) -> bool {
-    let Some(tail) = s.strip_prefix("cloak") else {
-        return false;
-    };
-    tail.is_empty() || tail.starts_with('/') || tail.starts_with('#') || tail.starts_with('?')
+fn is_guide_path(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '#', '?']))
 }
 
 fn build_prepared_entries(
     pages: &[GuidePageMeta],
-    index_entries: &[SearchIndexEntry],
+    mut entries: Vec<SearchIndexEntry>,
     bodies: &BTreeMap<String, String>,
 ) -> Vec<PreparedSearchEntry> {
-    let make = |key: &str,
-                group: &str,
-                title: &str,
-                path: &str,
-                aliases: &[String],
-                headings: &str,
-                excerpt: &str| {
-        let md = bodies.get(key).map(String::as_str).unwrap_or("");
-        PreparedSearchEntry {
-            key: key.to_owned(),
-            group: group.to_owned(),
-            title: title.to_owned(),
-            path: path.to_owned(),
-            title_lower: title.to_lowercase(),
-            aliases_lower: aliases.join(" ").to_lowercase(),
-            headings_lower: headings.to_lowercase(),
-            excerpt_lower: excerpt.to_lowercase(),
-            body_lower: md.to_lowercase(),
-            sections: parse_prepared_sections(md),
+    // Fill gaps in a partial index, including when the entire index is unavailable.
+    for page in pages {
+        if !entries.iter().any(|entry| entry.key == page.key) {
+            entries.push(SearchIndexEntry {
+                key: page.key.clone(),
+                group: page.group.clone(),
+                title: page.title.clone(),
+                path: page.path.clone(),
+                aliases: page.aliases.clone(),
+                headings: page
+                    .headings
+                    .iter()
+                    .map(|heading| heading.title.clone())
+                    .collect(),
+                body_excerpt: page.description.clone(),
+            });
         }
-    };
-    let mut out: Vec<PreparedSearchEntry> = index_entries
-        .iter()
-        .map(|e| {
-            make(
-                &e.key,
-                &e.group,
-                &e.title,
-                &e.path,
-                &e.aliases,
-                &e.headings.join(" "),
-                &e.body_excerpt,
-            )
-        })
-        .collect();
-    // Covers both pages missing from a partial index and degraded/empty-index fallback.
-    for p in pages {
-        if out.iter().any(|e| e.key == p.key) {
-            continue;
-        }
-        let headings = p
-            .headings
-            .iter()
-            .map(|h| h.title.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push(make(
-            &p.key,
-            &p.group,
-            &p.title,
-            &p.path,
-            &p.aliases,
-            &headings,
-            &p.description,
-        ));
     }
-    out
+    entries
+        .into_iter()
+        .map(|entry| {
+            let markdown = bodies.get(&entry.key).map_or("", String::as_str);
+            PreparedSearchEntry {
+                key: entry.key,
+                group: entry.group,
+                title_lower: entry.title.to_lowercase(),
+                title: entry.title,
+                path: entry.path,
+                aliases_lower: entry.aliases.join(" ").to_lowercase(),
+                headings_lower: entry.headings.join(" ").to_lowercase(),
+                excerpt_lower: entry.body_excerpt.to_lowercase(),
+                body_lower: markdown.to_lowercase(),
+                sections: parse_prepared_sections(markdown),
+            }
+        })
+        .collect()
 }
 
 /// Computes a GitHub / offline-manifest compatible heading slug shared with the Help reader.
 pub fn guide_heading_anchor_slug(raw_heading: &str) -> String {
-    let mut cleaned = String::with_capacity(raw_heading.len());
-    for ch in raw_heading.trim().chars() {
-        let low = ch.to_ascii_lowercase();
-        if low.is_ascii_alphanumeric() || low == '-' || low.is_whitespace() {
-            cleaned.push(low);
-        }
-    }
-    let mut slug = String::with_capacity(cleaned.len());
-    let mut prev_dash = false;
-    for ch in cleaned.chars() {
-        if ch.is_whitespace() || ch == '-' {
-            if !slug.is_empty() && !prev_dash {
+    let mut slug = String::with_capacity(raw_heading.len());
+    let mut separator = false;
+    for ch in raw_heading.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator {
                 slug.push('-');
-                prev_dash = true;
             }
-        } else {
-            slug.push(ch);
-            prev_dash = false;
+            slug.push(ch.to_ascii_lowercase());
+            separator = false;
+        } else if ch == '-' || ch.is_whitespace() {
+            separator = !slug.is_empty();
         }
     }
-    slug.trim_end_matches('-').to_owned()
+    slug
 }
 
 /// Parses an ATX Markdown heading line (`# .. ######`) and extracts `(clean_line, title, explicit_anchor)`.
@@ -583,199 +488,163 @@ pub fn parse_guide_heading_line(trimmed: &str) -> Option<(String, String, Option
         return None;
     }
     let rest = &trimmed[hashes..];
-    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+    if !rest.starts_with([' ', '\t']) {
         return None;
     }
     let raw_title = rest.trim().trim_end_matches('#').trim();
-    if raw_title.is_empty() {
-        return None;
-    }
-    let (title, explicit) = if let Some(start) = raw_title.rfind("{#")
-        && raw_title.ends_with('}')
-    {
-        let cand = raw_title[start + 2..raw_title.len() - 1].trim();
-        let valid = !cand.is_empty()
-            && cand
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-        if valid {
-            (
-                raw_title[..start].trim().to_owned(),
-                Some(cand.to_ascii_lowercase()),
-            )
-        } else {
-            (raw_title.to_owned(), None)
-        }
-    } else {
-        (raw_title.to_owned(), None)
+    let explicit = raw_title
+        .strip_suffix('}')
+        .and_then(|text| text.rsplit_once("{#"))
+        .map(|(title, anchor)| (title.trim(), anchor.trim()))
+        .filter(|(_, anchor)| {
+            !anchor.is_empty()
+                && anchor
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        });
+    let (title, explicit) = match explicit {
+        Some((title, anchor)) => (title, Some(anchor.to_ascii_lowercase())),
+        None => (raw_title, None),
     };
     if title.is_empty() {
         return None;
     }
     let clean_line = format!("{} {title}", &trimmed[..hashes]);
-    Some((clean_line, title, explicit))
+    Some((clean_line, title.to_owned(), explicit))
 }
 
 fn parse_prepared_sections(md: &str) -> Vec<PreparedSection> {
-    let mut sections: Vec<PreparedSection> = Vec::new();
-    let mut cur_anchor: Option<String> = None;
-    let mut cur_heading_raw: Option<String> = None;
-    let mut cur_heading_lower = String::new();
-    let mut cur_lines: Vec<PreparedLine> = Vec::new();
-    let mut seen_slugs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sections = Vec::new();
+    let mut current = PreparedSection::default();
+    let mut seen_slugs = BTreeMap::<String, usize>::new();
     let mut in_fence: Option<&str> = None;
 
     for line in md.lines() {
         let trimmed = line.trim_start();
-        if let Some(fence) = in_fence {
+        let text = if let Some(fence) = in_fence {
             if trimmed.starts_with(fence) {
                 in_fence = None;
-            } else if !trimmed.is_empty() {
-                cur_lines.push(PreparedLine {
-                    raw: trimmed.to_owned(),
-                    lower: trimmed.to_lowercase(),
-                });
+                continue;
             }
+            // Code keeps trailing whitespace and lines made entirely of punctuation.
+            trimmed
+        } else if let Some(fence) = ["```", "~~~"]
+            .into_iter()
+            .find(|&mark| trimmed.starts_with(mark))
+        {
+            in_fence = Some(fence);
             continue;
-        }
-        if trimmed.starts_with("```") {
-            in_fence = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = Some("~~~");
-            continue;
-        }
-        if let Some((_, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
-            if !cur_lines.is_empty() || cur_heading_raw.is_some() {
-                sections.push(PreparedSection {
-                    anchor: cur_anchor.take(),
-                    heading_raw: cur_heading_raw.take(),
-                    heading_lower: std::mem::take(&mut cur_heading_lower),
-                    lines: std::mem::take(&mut cur_lines),
-                });
+        } else if let Some((_, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
+            if !current.lines.is_empty() || current.heading_raw.is_some() {
+                sections.push(current);
             }
             let base = explicit_anchor.unwrap_or_else(|| guide_heading_anchor_slug(&title));
-            let unique_slug = if base.is_empty() {
-                None
-            } else {
-                let count = seen_slugs.entry(base.clone()).or_insert(0);
-                let out = if *count == 0 {
+            let anchor = (!base.is_empty()).then(|| {
+                let count = seen_slugs.entry(base.clone()).or_default();
+                *count += 1;
+                if *count == 1 {
                     base
                 } else {
-                    format!("{base}-{}", *count)
-                };
-                *count += 1;
-                Some(out)
+                    format!("{base}-{}", *count - 1)
+                }
+            });
+            current = PreparedSection {
+                anchor,
+                heading_lower: title.to_lowercase(),
+                heading_raw: Some(title),
+                lines: Vec::new(),
             };
-            cur_anchor = unique_slug;
-            cur_heading_lower = title.to_lowercase();
-            cur_heading_raw = Some(title);
             continue;
-        }
-        let cleaned = trimmed.trim();
-        if is_substantive_markdown_line(cleaned) {
-            cur_lines.push(PreparedLine {
-                raw: cleaned.to_owned(),
-                lower: cleaned.to_lowercase(),
+        } else {
+            let text = trimmed.trim_end();
+            if text
+                .chars()
+                .all(|ch| matches!(ch, '-' | '_' | '*' | '=' | '|' | ':' | ' '))
+            {
+                continue;
+            }
+            text
+        };
+        if !text.is_empty() {
+            current.lines.push(PreparedLine {
+                raw: text.to_owned(),
+                lower: text.to_lowercase(),
             });
         }
     }
-
-    if !cur_lines.is_empty() || cur_heading_raw.is_some() {
-        sections.push(PreparedSection {
-            anchor: cur_anchor,
-            heading_raw: cur_heading_raw,
-            heading_lower: cur_heading_lower,
-            lines: cur_lines,
-        });
+    if !current.lines.is_empty() || current.heading_raw.is_some() {
+        sections.push(current);
     }
     sections
 }
 
-fn is_substantive_markdown_line(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return false;
+fn match_score(
+    text: &str,
+    query: &str,
+    terms: &[&str],
+    phrase_points: u32,
+    term_points: u32,
+) -> u32 {
+    let mut score = if text.contains(query) {
+        phrase_points
+    } else {
+        0
+    };
+    for term in terms {
+        if text.contains(term) {
+            score += term_points;
+        }
     }
-    if trimmed
-        .chars()
-        .all(|c| matches!(c, '-' | '_' | '*' | '=' | '|' | ':' | ' '))
-    {
-        return false;
-    }
-    true
+    score
 }
 
 fn find_best_passage(
     sections: &[PreparedSection],
-    q: &str,
+    query: &str,
     terms: &[&str],
 ) -> (Option<String>, Option<String>) {
-    let mut best_score = 0u32;
-    let mut best_anchor: Option<String> = None;
-    let mut best_snippet: Option<String> = None;
-
-    for sec in sections {
-        let mut head_score = 0u32;
-        if !sec.heading_lower.is_empty() {
-            if sec.heading_lower.contains(q) {
-                head_score += 40;
-            }
-            for t in terms {
-                if sec.heading_lower.contains(t) {
-                    head_score += 8;
-                }
-            }
-        }
+    let mut best_score = 0;
+    let mut best_anchor = None;
+    let mut best_snippet = None;
+    for section in sections {
+        let head_score = match_score(&section.heading_lower, query, terms, 40, 8);
         if head_score > best_score {
             best_score = head_score;
-            best_anchor = sec.anchor.clone();
-            let preview = sec
+            best_anchor = section.anchor.as_ref();
+            best_snippet = section
                 .lines
                 .first()
-                .map(|l| clean_snippet(&l.raw))
-                .or_else(|| sec.heading_raw.as_deref().map(clean_snippet));
-            best_snippet = preview;
+                .map(|line| &line.raw)
+                .or(section.heading_raw.as_ref());
         }
-        for line in &sec.lines {
-            let mut line_score = 0u32;
-            if line.lower.contains(q) {
-                line_score += 36;
+        for line in &section.lines {
+            let mut score = match_score(&line.lower, query, terms, 36, 7);
+            if score > 0 && head_score > 0 {
+                score += 4;
             }
-            for t in terms {
-                if line.lower.contains(t) {
-                    line_score += 7;
-                }
-            }
-            if line_score > 0 && head_score > 0 {
-                line_score += 4;
-            }
-            if line_score > best_score {
-                best_score = line_score;
-                best_anchor = sec.anchor.clone();
-                best_snippet = Some(clean_snippet(&line.raw));
+            if score > best_score {
+                best_score = score;
+                best_anchor = section.anchor.as_ref();
+                best_snippet = Some(&line.raw);
             }
         }
     }
-    (best_anchor, best_snippet)
+    (
+        best_anchor.cloned(),
+        best_snippet.map(|text| clean_snippet(text)),
+    )
 }
 
 fn strip_markdown_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open_br) = rest.find('[') {
-        out.push_str(&rest[..open_br]);
-        let after_open = &rest[open_br + 1..];
-        let Some(close_br) = after_open.find("](") else {
-            out.push('[');
-            rest = after_open;
-            continue;
-        };
-        let label = &after_open[..close_br];
-        let after_paren = &after_open[close_br + 2..];
-        if let Some(close_paren) = after_paren.find(')') {
+    while let Some((prefix, after_open)) = rest.split_once('[') {
+        out.push_str(prefix);
+        if let Some((label, after_paren)) = after_open.split_once("](")
+            && let Some((_, suffix)) = after_paren.split_once(')')
+        {
             out.push_str(label);
-            rest = &after_paren[close_paren + 1..];
+            rest = suffix;
         } else {
             out.push('[');
             rest = after_open;
