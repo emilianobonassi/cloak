@@ -575,10 +575,10 @@ fn macos_automation_bridge_contracts_and_non_macos_inapplicable() {
                     text: "sk-secret-123".into()
                 }
             );
-            assert_eq!(
-                MacOsAutomationBridge::map_intent("ScrubSecretsIntent", None).unwrap(),
-                PlatformAutomationAction::ScrubClipboardSecrets
-            );
+            assert!(matches!(
+                MacOsAutomationBridge::map_intent("ScrubSecretsIntent", None),
+                Err(cloak_platform::PlatformError::InvalidInput(_))
+            ));
         }
         #[cfg(not(target_os = "macos"))]
         emit_inapplicable(

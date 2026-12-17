@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 pub const MACOS_KEYCHAIN_ACCESS_GROUP: &str = "367G3Z7G3J.sh.regents.cloak";
 pub const MACOS_BUNDLE_ID_PROD: &str = "sh.regents.cloak";
-pub const MACOS_MIN_OS_VERSION: &str = "26.0";
 pub const MACOS_APPLESCRIPT_SUITE_CODE: &str = "RCLK";
 
 #[derive(Debug, Clone, Default)]
@@ -1083,7 +1082,7 @@ impl MacOsAutomationBridge {
                 Some(text) => Ok(PlatformAutomationAction::ScrubText {
                     text: text.to_owned(),
                 }),
-                None => Ok(PlatformAutomationAction::ScrubClipboardSecrets),
+                None => Err(PlatformError::InvalidInput("Provide text to scrub.".into())),
             },
             "OpenQuickBarIntent" => Ok(PlatformAutomationAction::OpenQuickBar),
             "UnloadLocalModelsIntent" => Ok(PlatformAutomationAction::UnloadLocalModels),
@@ -1106,6 +1105,205 @@ impl MacOsAutomationBridge {
             other => Err(PlatformError::InvalidInput(format!(
                 "unregistered AppleScript verb '{other}'"
             ))),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod automation {
+    use super::{MACOS_APPLESCRIPT_COMMANDS, MacOsAutomationBridge, PlatformAutomationAction};
+    use std::collections::VecDeque;
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::sync::{LazyLock, Mutex};
+    use std::task::{Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    pub enum Reply {
+        Done,
+        Bool(bool),
+        Text(String),
+        Refused(&'static str),
+    }
+
+    type ReplyFn = extern "C" fn(*mut c_void, u64, i32, *const c_char);
+
+    struct Callback {
+        send: ReplyFn,
+        context: usize,
+        id: u64,
+    }
+
+    impl Callback {
+        fn reply(self, result: Reply) {
+            let (status, payload) = match result {
+                Reply::Done => (0, String::new()),
+                Reply::Bool(value) => (1, value.to_string()),
+                Reply::Text(text) => (2, text),
+                Reply::Refused(reason) => (3, reason.to_owned()),
+            };
+            let context = self.context as *mut c_void;
+            match CString::new(payload) {
+                Ok(text) => (self.send)(context, self.id, status, text.as_ptr()),
+                Err(_) => (self.send)(context, self.id, 3, c"Invalid reply text.".as_ptr()),
+            }
+        }
+    }
+
+    struct Request {
+        ticket: u64,
+        expires: Instant,
+        action: Option<PlatformAutomationAction>,
+        callback: Callback,
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        pending: VecDeque<Request>,
+        consumer: Option<Waker>,
+        next_ticket: u64,
+        timing: bool,
+        closed: bool,
+    }
+
+    static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
+    const TIMEOUT: &str = "Cloak took too long to respond. Try again.";
+
+    // One timer for the whole FIFO, independent of startup and the main run loop.
+    fn expire_requests() {
+        loop {
+            let mut queue = QUEUE.lock().unwrap();
+            let Some(first) = queue.pending.front() else {
+                queue.timing = false;
+                return;
+            };
+            let remaining = first.expires.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let request = queue.pending.pop_front().unwrap();
+                drop(queue);
+                request.callback.reply(Reply::Refused(TIMEOUT));
+            } else {
+                drop(queue);
+                std::thread::sleep(remaining);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Swift lends NUL-terminated UTF-8 for this call and transfers one retained reply
+    /// context. The callback must copy its payload before returning, on any thread.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn cloak_automation_dispatch(
+        source: i32,
+        name: *const c_char,
+        opt_arg: *const c_char,
+        req_id: u64,
+        reply_fn: ReplyFn,
+        reply_ctx: *mut c_void,
+    ) {
+        let callback = Callback {
+            send: reply_fn,
+            context: reply_ctx as usize,
+            id: req_id,
+        };
+        let string = |ptr: *const c_char| {
+            (!ptr.is_null())
+                .then(|| unsafe { CStr::from_ptr(ptr) }.to_str())
+                .transpose()
+        };
+        let action = match (source, string(name), string(opt_arg)) {
+            (0, Ok(Some(name)), Ok(arg)) => MacOsAutomationBridge::map_intent(name, arg),
+            (1, Ok(Some(name)), Ok(None)) => {
+                let verb = MACOS_APPLESCRIPT_COMMANDS
+                    .iter()
+                    .find(|spec| spec.cocoa_class == name)
+                    .map_or(name, |spec| spec.command_name);
+                MacOsAutomationBridge::map_applescript(verb)
+            }
+            _ => return callback.reply(Reply::Refused("Invalid Cloak action.")),
+        };
+        let Ok(action) = action else {
+            return callback.reply(Reply::Refused("Check the action and its input."));
+        };
+        let mut queue = QUEUE.lock().unwrap();
+        if queue.closed || queue.pending.len() >= 32 {
+            drop(queue);
+            return callback.reply(Reply::Refused("Cloak is unavailable. Try again."));
+        }
+        if !queue.timing {
+            if std::thread::Builder::new().spawn(expire_requests).is_err() {
+                drop(queue);
+                return callback.reply(Reply::Refused("Cloak could not start this action."));
+            }
+            queue.timing = true;
+        }
+        queue.next_ticket += 1;
+        let ticket = queue.next_ticket;
+        queue.pending.push_back(Request {
+            ticket,
+            expires: Instant::now() + Duration::from_secs(10),
+            action: Some(action),
+            callback,
+        });
+        let consumer = queue.consumer.take();
+        drop(queue);
+        if let Some(waker) = consumer {
+            waker.wake();
+        }
+    }
+
+    // The single GPUI consumer borrows the front slot until it finishes. Only the
+    // winner of completion, timeout and shutdown can remove and invoke its callback.
+    pub async fn next() -> Option<(u64, PlatformAutomationAction)> {
+        std::future::poll_fn(|cx| {
+            let mut queue = QUEUE.lock().unwrap();
+            if queue.closed {
+                return Poll::Ready(None);
+            }
+            if let Some(first) = queue.pending.front_mut() {
+                return Poll::Ready(first.action.take().map(|action| (first.ticket, action)));
+            }
+            queue.consumer = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    pub fn pending(ticket: u64) -> bool {
+        QUEUE
+            .lock()
+            .unwrap()
+            .pending
+            .front()
+            .is_some_and(|request| request.ticket == ticket && request.expires > Instant::now())
+    }
+
+    pub fn finish(ticket: u64, result: Reply) {
+        let request = QUEUE
+            .lock()
+            .unwrap()
+            .pending
+            .pop_front_if(|r| r.ticket == ticket);
+        if let Some(request) = request {
+            let reply = if request.expires <= Instant::now() {
+                Reply::Refused(TIMEOUT)
+            } else {
+                result
+            };
+            request.callback.reply(reply);
+        }
+    }
+
+    pub fn shutdown() {
+        let mut queue = QUEUE.lock().unwrap();
+        queue.closed = true;
+        let pending = std::mem::take(&mut queue.pending);
+        let consumer = queue.consumer.take();
+        drop(queue);
+        for request in pending {
+            request.callback.reply(Reply::Refused("Cloak is quitting."));
+        }
+        if let Some(waker) = consumer {
+            waker.wake();
         }
     }
 }

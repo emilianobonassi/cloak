@@ -212,9 +212,6 @@ if [ "$BUILD_PROFILE" = "release" ]; then
   PROFILE_ARGS=(--release)
 fi
 
-echo "==> Building cloak-desktop (${BUILD_PROFILE}, target=${CARGO_TARGET_DIR})"
-run_cargo "$ROOT/desktop" build --locked ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p cloak-desktop --bin cloak-desktop
-
 if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   echo "==> Building cloak-share-worker (${BUILD_PROFILE})"
   run_cargo "$ROOT/core" build --locked ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -p cloak-model-share --bin cloak-share-worker
@@ -227,10 +224,6 @@ DESKTOP_BIN="${BIN_DIR}/cloak-desktop"
 SHARE_BIN="${BIN_DIR}/cloak-share-worker"
 AGENT_BIN="${BIN_DIR}/cloak-agent"
 
-if [ ! -f "$DESKTOP_BIN" ]; then
-  echo "error: expected built binary at '$DESKTOP_BIN'" >&2
-  exit 1
-fi
 if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   for req_bin in "$AGENT_BIN" "$SHARE_BIN"; do
     if [ ! -f "$req_bin" ]; then
@@ -272,7 +265,61 @@ trap cleanup EXIT
 STAGE_APP="${STAGE_ROOT}/${DISPLAY_NAME}.app"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/Resources"
 
-install -m 0755 "$DESKTOP_BIN" "$STAGE_APP/Contents/MacOS/cloak-desktop"
+# GPUI Kit requires macOS 15. Keep Swift, Rust, Shortcuts and the bundle in sync.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+if [ "${MACOSX_DEPLOYMENT_TARGET%%.*}" -lt 15 ]; then
+  MACOSX_DEPLOYMENT_TARGET=15.0
+fi
+
+build_desktop_with_automation() {
+  local sdk swiftc toolchain triple xcode_build
+  local src="$ROOT/app/Sources/RegentsCloak" res="$STAGE_APP/Contents/Resources"
+  local obj="$STAGE_ROOT/RegentsCloak.o" values="$STAGE_ROOT/RegentsCloak.swiftconstvalues"
+  local -a sources=("$src/CloakIntents.swift" "$src/Scripting.swift")
+  sdk="$(xcrun --sdk macosx --show-sdk-path)"
+  swiftc="$(xcrun --sdk macosx --find swiftc)"
+  toolchain="${swiftc%/usr/bin/swiftc}"
+  triple="$(uname -m)-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
+  xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+
+  cat > "$STAGE_ROOT/Automation.h" <<'HEADER'
+#include <stdint.h>
+typedef void (*CloakReply)(void * _Nonnull, uint64_t, int32_t, const char * _Nonnull);
+void cloak_automation_dispatch(int32_t, const char * _Nonnull, const char * _Nullable, uint64_t,
+                               CloakReply _Nonnull, void * _Nonnull);
+HEADER
+  printf '%s\n' "${sources[@]}" > "$STAGE_ROOT/sources.txt"
+  printf '%s\n' "$values" > "$STAGE_ROOT/values.txt"
+  printf '%s\n' '["AppIntent","AppEnum","AppShortcutsProvider"]' > "$STAGE_ROOT/protocols.json"
+  "$swiftc" -swift-version 6 -module-name RegentsCloak -sdk "$sdk" -target "$triple" \
+    -DCLOAK_GPUI_BRIDGE -parse-as-library -whole-module-optimization -emit-object \
+    -import-objc-header "$STAGE_ROOT/Automation.h" \
+    -Xfrontend -const-gather-protocols-file -Xfrontend "$STAGE_ROOT/protocols.json" \
+    -Xfrontend -emit-const-values-path -Xfrontend "$values" \
+    "${sources[@]}" -o "$obj"
+
+  SDKROOT="$sdk" run_cargo "$ROOT/desktop" rustc --locked ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} \
+    -p cloak-desktop --bin cloak-desktop -- \
+    -C "link-arg=$obj" -C link-arg=-Wl,-u,_cloak_macos_automation_link_anchor \
+    -C link-arg=-Wl,-u,_cloak_automation_dispatch -C link-arg=-Wl,-framework,AppIntents \
+    -L "native=$sdk/usr/lib/swift" -L "native=$toolchain/usr/lib/swift/macosx" \
+    -C link-arg=-Wl,-rpath,/usr/lib/swift -C link-arg=-Wl,-rpath,@executable_path/../Frameworks
+  install -m 0755 "$DESKTOP_BIN" "$STAGE_APP/Contents/MacOS/cloak-desktop"
+  install -m 0644 "$ROOT/app/RegentsCloak.sdef" "$res/RegentsCloak.sdef"
+  xcrun --sdk macosx appintentsmetadataprocessor \
+    --output "$res" --toolchain-dir "$toolchain" --module-name RegentsCloak \
+    --bundle-identifier "$BUNDLE_ID" --sdk-root "$sdk" --xcode-version "$xcode_build" \
+    --platform-family macOS --deployment-target "$MACOSX_DEPLOYMENT_TARGET" --target-triple "$triple" \
+    --source-file-list "$STAGE_ROOT/sources.txt" --swift-const-vals-list "$STAGE_ROOT/values.txt" \
+    --compile-time-extraction --no-app-shortcuts-localization --force
+  if [ ! -d "$res/Metadata.appintents" ]; then
+    echo "error: missing Shortcuts metadata in $res/Metadata.appintents" >&2
+    exit 1
+  fi
+}
+
+echo "==> Building cloak-desktop with macOS automation (${BUILD_PROFILE}, target=${CARGO_TARGET_DIR})"
+build_desktop_with_automation
 if [ "$BUILD_PROFILE" = "release" ]; then
   strip -x "$STAGE_APP/Contents/MacOS/cloak-desktop"
 fi
@@ -588,7 +635,7 @@ URL_SCHEME="cloak-dev-${DEV_LABEL_LOWER}"
 
 python3 - "$PLIST_TEMPLATE" "$STAGE_APP/Contents/Info.plist" \
   "$DISPLAY_NAME" "$BUNDLE_ID" "$SHORT_VERSION" "$BUILD_NUMBER" "$URL_SCHEME" "$DEV_LABEL_LOWER" <<'PY'
-import plistlib, sys
+import os, plistlib, sys
 from pathlib import Path
 
 tpl_path, out_path, display_name, bundle_id, short_ver, build_num, url_scheme, label_lower = sys.argv[1:9]
@@ -600,6 +647,7 @@ replacements = {
     "__BUNDLE_DISPLAY_NAME__": display_name,
     "__BUNDLE_NAME__": display_name,
     "__BUNDLE_IDENTIFIER__": bundle_id,
+    "__MACOSX_DEPLOYMENT_TARGET__": os.environ["MACOSX_DEPLOYMENT_TARGET"],
     "__BUNDLE_SHORT_VERSION__": short_ver,
     "__BUNDLE_VERSION__": build_num,
     "__URL_SCHEME_NAME__": f"{bundle_id}.action",

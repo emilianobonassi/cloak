@@ -372,6 +372,280 @@ fn deliver_or_reopen_url(url: String, cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_automation {
+    use super::*;
+    use cloak_desktop_service::service::DoorGatewayConfig;
+    use cloak_platform::PlatformAutomationAction as Action;
+    use cloak_platform::chrome::{ShellCommand, ShellSecurityProfile};
+    use cloak_platform::macos::automation::{self, Reply};
+
+    const LOCKED: &str = "Unlock Cloak and try again.";
+    const UNAVAILABLE: &str = "Cloak is unavailable. Try again.";
+
+    pub(super) fn register(service: DesktopService, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            while let Some((ticket, action)) = automation::next().await {
+                let result = dispatch(ticket, action, &service, cx).await;
+                automation::finish(ticket, result.unwrap_or_else(Reply::Refused));
+            }
+        })
+        .detach();
+    }
+
+    async fn dispatch(
+        ticket: u64,
+        action: Action,
+        service: &DesktopService,
+        cx: &mut AsyncApp,
+    ) -> Result<Reply, &'static str> {
+        use cloak_platform::PlatformAutomationAction::*;
+        if !automation::pending(ticket) {
+            return Err(UNAVAILABLE);
+        }
+        match action {
+            StartCloak
+            | PauseCloak
+            | ToggleCoverTraffic
+            | QueryStatus
+            | QueryIsRunning
+            | ScrubText { .. }
+            | UnloadLocalModels => {
+                let service = service.clone();
+                return cx
+                    .background_executor()
+                    .spawn(async move {
+                        if !automation::pending(ticket) {
+                            return Err(UNAVAILABLE);
+                        }
+                        control(&service, action)
+                    })
+                    .await;
+            }
+            ScrubClipboardSecrets => return Err("Provide text to scrub."),
+            _ => {}
+        }
+        let focused_chat = cx.update(|cx| {
+            let main = cx
+                .global::<MainWindowRegistry>()
+                .active
+                .as_ref()
+                .map(|(h, _)| *h);
+            // Chat pop-outs are the shell's secondary windows. Preserve the frontmost
+            // editor even when its parent window has been closed.
+            if action == ShowChat
+                && let Some(front) = cx
+                    .window_stack()
+                    .and_then(|windows| windows.first().copied())
+                && Some(front) != main
+                && service.snapshot().is_ok_and(|s| !s.locked)
+                && cx
+                    .update_window(front, |_, window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
+                    })
+                    .is_ok()
+            {
+                return true;
+            }
+            if main.is_none() {
+                reopen_main_window(cx);
+            }
+            false
+        });
+        if focused_chat {
+            return Ok(Reply::Done);
+        }
+        while automation::pending(ticket)
+            && cx.update(|cx| cx.global::<MainWindowRegistry>().opening)
+        {
+            smol::Timer::after(Duration::from_millis(25)).await;
+        }
+        if !automation::pending(ticket) {
+            return Err(UNAVAILABLE);
+        }
+        let (handle, view) = cx
+            .update(|cx| cx.global::<MainWindowRegistry>().active.clone())
+            .ok_or(UNAVAILABLE)?;
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| route(service, action, view, window, cx))
+        })
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)?
+    }
+
+    fn control(service: &DesktopService, action: Action) -> Result<Reply, &'static str> {
+        if let Action::ScrubText { text } = action {
+            return Ok(Reply::Text(
+                cloak_core::PrivacyShield::scrub_secrets(&text).0,
+            ));
+        }
+        let door = service.door_gateway_snapshot();
+        let locked = service.snapshot().map_err(|_| UNAVAILABLE)?.locked;
+        let running = !locked
+            && !door.suspended
+            && !door.offline_session_enforced
+            && door.running
+            && !door.paused;
+        match action {
+            Action::QueryIsRunning => Ok(Reply::Bool(running)),
+            Action::QueryStatus => {
+                let status = if locked {
+                    "Locked"
+                } else if door.offline_session_enforced {
+                    "Offline"
+                } else if running {
+                    "Running"
+                } else if door.paused {
+                    "Paused"
+                } else {
+                    "Stopped"
+                };
+                Ok(Reply::Text(status.into()))
+            }
+            _ if locked => Err(LOCKED),
+            Action::StartCloak | Action::PauseCloak => {
+                let pause = action == Action::PauseCloak;
+                if !pause && door.offline_session_enforced {
+                    return Err("Turn off Offline Session before starting Cloak.");
+                }
+                let _ = service.door_gateway_apply_config(DoorGatewayConfig {
+                    enabled: (!pause).then_some(true),
+                    paused: Some(pause),
+                    ..Default::default()
+                });
+                let after = service.door_gateway_snapshot();
+                if after.paused != pause || (!pause && (!after.running || after.suspended)) {
+                    return Err("Check Connected Apps in Cloak and try again.");
+                }
+                Ok(Reply::Done)
+            }
+            Action::ToggleCoverTraffic => {
+                if door.cover_traffic.required_by_policy {
+                    return Err("Your current privacy mode requires cover traffic.");
+                }
+                let enabled = !door.cover_traffic.configured_enabled;
+                let _ = service.door_gateway_apply_config(DoorGatewayConfig {
+                    cover_traffic: Some(enabled),
+                    ..Default::default()
+                });
+                let after = service.door_gateway_snapshot();
+                if after.policy_error.is_some() || after.cover_traffic.configured_enabled != enabled
+                {
+                    return Err("Cloak could not change cover traffic.");
+                }
+                Ok(Reply::Text(after.cover_traffic.status_label))
+            }
+            Action::UnloadLocalModels => {
+                let unloaded = service.voice_unload_if_idle(Duration::ZERO);
+                let models = service.workspace_agent_snapshot().local_models;
+                if service.voice_in_process_engine_resident()
+                    || door.rewrite.worker_running
+                    || models.iter().any(|m| m.running)
+                {
+                    return Err("A local model is still running. Stop it in Cloak and try again.");
+                }
+                let status = if unloaded {
+                    "Unloaded the idle voice model."
+                } else {
+                    "No idle voice model to unload."
+                };
+                Ok(Reply::Text(status.into()))
+            }
+            _ => Err(UNAVAILABLE),
+        }
+    }
+
+    fn route(
+        service: &DesktopService,
+        action: Action,
+        view: &mut WorkspaceWindow,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) -> Result<Reply, &'static str> {
+        let snapshot = service.snapshot().map_err(|_| UNAVAILABLE)?;
+        if snapshot.locked {
+            return Err(LOCKED);
+        }
+        if let Action::SwitchSecurityProfile { profile_wire } = &action {
+            let profile =
+                ShellSecurityProfile::from_wire(profile_wire).ok_or("Unknown security profile.")?;
+            return view
+                .dispatch_shell_command(ShellCommand::SetSecurityProfile(profile), window, cx)
+                .then_some(Reply::Done)
+                .ok_or("Cloak could not switch security profiles.");
+        }
+        cx.activate(true);
+        window.activate_window();
+        let destination = match action {
+            Action::ShowChat => {
+                view.select_sphere(CloakSphere::Chat, window, cx);
+                return Ok(Reply::Done);
+            }
+            Action::OpenNewChat { mode_hint } => {
+                let route_id = match mode_hint.as_deref() {
+                    None | Some("local") => "local",
+                    Some("near") => "near",
+                    Some("token") => "tempo",
+                    Some("anonV") => "zkapi",
+                    _ => return Err("Unknown chat mode."),
+                };
+                let catalog = service.workspace_route_catalog();
+                let route = catalog
+                    .iter()
+                    .find(|r| r.route_id == route_id)
+                    .filter(|r| {
+                        r.is_allowed(snapshot.security_profile, snapshot.offline_session_enforced)
+                    })
+                    .ok_or("This chat mode is unavailable under your current privacy settings.")?;
+                // NewLocalChat syncs the old draft and binds only a successful workspace_new_thread.
+                if !view.dispatch_shell_command(ShellCommand::NewLocalChat, window, cx) {
+                    return Err(LOCKED);
+                }
+                if let Some(model) = route.models.first() {
+                    let _ = service.workspace_request_route_change_with_id(
+                        route_id,
+                        Some(model.id),
+                        model.display_name,
+                        true,
+                    );
+                    if !service
+                        .workspace_agent_snapshot()
+                        .active_thread
+                        .is_some_and(|t| t.selected_route_id == route_id)
+                    {
+                        return Err("Cloak could not select this chat mode.");
+                    }
+                }
+                return Ok(Reply::Done);
+            }
+            Action::OpenQuickBar => {
+                return (view.is_quick_bar_open(cx)
+                    || view.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx))
+                .then_some(Reply::Done)
+                .ok_or(UNAVAILABLE);
+            }
+            Action::OpenWelcomeTour => {
+                view.replay_onboarding_and_tour(window, cx);
+                return view
+                    .is_onboarding_open()
+                    .then_some(Reply::Done)
+                    .ok_or(UNAVAILABLE);
+            }
+            Action::OpenFunds => "cloak://cloud/wallets",
+            Action::OpenSettings => "cloak://settings",
+            Action::OpenVoiceNotes => "cloak://local/voice",
+            Action::ShowAgents => "cloak://apps",
+            Action::ShowDarkbloom => "cloak://work/darkbloom",
+            Action::ShowDetails => "cloak://settings/status-proofs",
+            _ => return Err(UNAVAILABLE),
+        };
+        view.apply_deep_link(destination, window, cx)
+            .then_some(Reply::Done)
+            .ok_or(UNAVAILABLE)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeWindowSmokeReport {
@@ -1153,6 +1427,8 @@ fn main() {
             let cleanup_dir = ephemeral_db_dir.clone();
             let quit_service = service.clone();
             move |cx| {
+                #[cfg(target_os = "macos")]
+                cloak_platform::macos::automation::shutdown();
                 if cx.has_global::<MainWindowRegistry>() {
                     cx.update_global::<MainWindowRegistry, _>(|g, _| {
                         g.quitting = true;
@@ -1252,6 +1528,8 @@ fn main() {
                 cx.update(|cx| set_closed_window_tray_handler(None, cx));
                 return;
             }
+            #[cfg(target_os = "macos")]
+            cx.update(|cx| macos_automation::register(service.clone(), cx));
             cx.spawn(async move |cx| {
                 while let Ok(url) = open_url_rx.recv().await {
                     cx.update(|cx| deliver_or_reopen_url(url, cx));
