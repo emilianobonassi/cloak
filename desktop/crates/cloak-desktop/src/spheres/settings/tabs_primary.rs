@@ -1187,9 +1187,25 @@ impl WorkspaceWindow {
             ),
             Switch::new("settings-paranoid-mode")
                 .checked(door.paranoid.enabled)
-                .disabled(in_break_ui)
-                .accessibility_label("Paranoid Mode")
+                .disabled(in_break_ui || sess.locked)
+                .accessibility_label(if sess.locked {
+                    "Unlock Cloak to change Paranoid Mode"
+                } else {
+                    "Paranoid Mode"
+                })
+                .tooltip(if sess.locked {
+                    "Unlock Cloak to change Paranoid Mode"
+                } else if in_break_ui {
+                    "Disabled while BreakUI preview is active"
+                } else if door.paranoid.enabled {
+                    "Turn off Paranoid Mode and restore previous posture"
+                } else {
+                    "Enable 1-click Paranoid Mode (Anonymous cloud, Tor cover traffic, prompt rewriting)"
+                })
                 .on_click(cx.listener(|this, val: &bool, _, cx| {
+                    if this.session.read(cx).locked || this.is_any_break_ui_active(cx) {
+                        return;
+                    }
                     this.toggle_paranoid_mode_from_ui(*val, cx);
                 })),
             cx,

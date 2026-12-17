@@ -53,8 +53,8 @@ use cloak_door::{
     DoorFailure, DoorServer, DoorState, LoopbackUpstreamAdapter, ManagedLlamaConfig,
     ManagedLlamaRuntime, NearRoute, NearSidecarClient, SenderSidecarClient, StreamEvent,
     SurplusClient, UpstreamAdapter, VeniceClient, canonicalize_loopback_to_numeric, compat_stream,
-    discover_loopback_servers, fresh_64_hex_identity, is_loopback_url, locate_llama_server,
-    locate_near_sidecar, locate_sender_sidecar,
+    discover_loopback_servers, fresh_64_hex_identity, locate_llama_server, locate_near_sidecar,
+    locate_sender_sidecar,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -766,19 +766,28 @@ struct ApprovedLocalEnginePref {
     routing_enabled: bool,
 }
 
-fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
-    let path = data_dir.join("local-engines.json");
-    if reject_symlink_path(&path).is_err() {
+/// Normalizes a plain-HTTP loopback server origin (`http://127.0.0.1:<port>`,
+/// `http://localhost:<port>`, or `http://[::1]:<port>`), stripping trailing `/` and an optional
+/// single trailing `/v1` suffix while rejecting any other path, credentials, query, or fragment.
+pub(super) fn normalize_strict_loopback_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
         return None;
     }
-    let bytes =
-        read_bounded_regular_file_if_present(&path, 64 * 1024, "local-engines.json").ok()??;
-    let pref: ApprovedLocalEnginePref = serde_json::from_slice(&bytes).ok()?;
-    if !pref.routing_enabled {
+    let stripped = trimmed.trim_end_matches('/');
+    let normalized = match stripped.strip_suffix("/v1") {
+        Some(base) if !base.ends_with('/') => base,
+        Some(_) => return None,
+        None => stripped,
+    };
+    let raw_authority = normalized
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &normalized[7..])?;
+    if raw_authority.is_empty() || raw_authority.contains(['/', '?', '#', '@']) {
         return None;
     }
-    let raw = pref.approved_server_url?;
-    let canon = canonicalize_loopback_to_numeric(&raw)?;
+    let canon = canonicalize_loopback_to_numeric(normalized)?;
     if !is_strict_loopback_endpoint(&canon) {
         return None;
     }
@@ -792,6 +801,20 @@ fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
         .ok()
         .filter(|&p| p > 0)
         .map(|_| canon)
+}
+
+fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join("local-engines.json");
+    if reject_symlink_path(&path).is_err() {
+        return None;
+    }
+    let bytes =
+        read_bounded_regular_file_if_present(&path, 64 * 1024, "local-engines.json").ok()??;
+    let pref: ApprovedLocalEnginePref = serde_json::from_slice(&bytes).ok()?;
+    if !pref.routing_enabled {
+        return None;
+    }
+    normalize_strict_loopback_origin(&pref.approved_server_url?)
 }
 
 fn persist_surplus_payment_guard(
@@ -1144,8 +1167,9 @@ pub(crate) fn resolve_builtin_local_endpoint(
         req_id_clean.unwrap_or("")
     };
 
-    if let Ok(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
-        && is_loopback_url(&env_url)
+    if let Some(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
+        .ok()
+        .and_then(|u| normalize_strict_loopback_origin(&u))
     {
         let env_model = if !wire_model.trim().is_empty() {
             wire_model.to_owned()
@@ -1455,8 +1479,7 @@ pub(crate) fn prepare_ask_dispatch(
             cfg.local_server_url
                 .clone()
                 .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-                .filter(|u| is_loopback_url(u))
-                .and_then(|u| canonicalize_loopback_to_numeric(&u))
+                .and_then(|u| normalize_strict_loopback_origin(&u))
         });
         return Ok(PreparedAskDispatch::LocalLoopback {
             base_url: configured.clone(),
@@ -3515,8 +3538,7 @@ pub(crate) fn prepare_agent_dispatch(
         let configured = load_approved_local_engine_url(workspace_root).or_else(|| {
             cfg.local_server_url
                 .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-                .filter(|u| is_loopback_url(u))
-                .and_then(|u| canonicalize_loopback_to_numeric(&u))
+                .and_then(|u| normalize_strict_loopback_origin(&u))
         });
         return Ok(PreparedAgentDispatch {
             worker_bin,

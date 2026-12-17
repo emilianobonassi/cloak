@@ -774,30 +774,32 @@ fn resolve_rail_value_wei_dec(spec: &RailClearSignSpec) -> String {
     "0".to_owned()
 }
 
+fn native_unit_decimals(unit: &str) -> Option<u8> {
+    match unit.to_ascii_uppercase().as_str() {
+        "ETH" | "XDAI" | "POL" | "MATIC" => Some(18),
+        "GWEI" => Some(9),
+        "WEI" => Some(0),
+        _ => None,
+    }
+}
+
+fn mentions_native_unit(display: &str) -> bool {
+    display
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| native_unit_decimals(word).is_some())
+}
+
 fn parse_native_wei_from_display(display: &str) -> Option<String> {
     let mut parts = display.split_whitespace();
-    let raw_num = parts.next()?;
-    let unit = parts
-        .next()?
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    let decimals = match unit.to_ascii_uppercase().as_str() {
-        "ETH" | "XDAI" | "POL" | "MATIC" => 18,
-        "GWEI" => 9,
-        "WEI" => 0,
-        _ => return None,
-    };
-    let num = raw_num.strip_prefix('+').unwrap_or(raw_num);
-    let looks_numeric = num
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+' || (c == '.' && num.len() > 1));
-    if !looks_numeric {
-        return None;
+    if let (Some(raw_num), Some(raw_unit), None) = (parts.next(), parts.next(), parts.next())
+        && let Some(decimals) = native_unit_decimals(raw_unit)
+    {
+        return Some(match parse_checked_decimal(raw_num, decimals) {
+            Ok(u) => u.to_dec_string(),
+            Err(_) => format!("invalid-amount:{display}"),
+        });
     }
-    match parse_checked_decimal(num, decimals) {
-        Ok(u) => Some(u.to_dec_string()),
-        Err(_) => Some(format!("invalid-amount:{raw_num}")),
-    }
+    mentions_native_unit(display).then(|| format!("invalid-amount:{display}"))
 }
 
 fn proposal_matches_rail(plan: &ReviewPlanV1, rail: PrivateFundsRailId) -> bool {

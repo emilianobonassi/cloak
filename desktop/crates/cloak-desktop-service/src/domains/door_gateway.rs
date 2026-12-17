@@ -2518,7 +2518,25 @@ impl DesktopService {
                 let mut g = self.inner.lock().expect("service lock");
                 g.workspace_agent.paranoid_mode = true;
                 g.workspace_agent.save_history_enabled = false;
+                let mut cleared_disclosure = false;
+                if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    let had_prompt = t.pending_cloud_prompt.take().is_some();
+                    let had_inspector = t.cloud_inspector.take().is_some();
+                    cleared_disclosure = had_prompt || had_inspector;
+                    if cleared_disclosure
+                        && t.staged_patch.is_none()
+                        && matches!(
+                            t.run_state,
+                            crate::domains::workspace_agent::AgentRunState::AwaitingApproval { .. }
+                        )
+                    {
+                        t.run_state = crate::domains::workspace_agent::AgentRunState::Ready;
+                    }
+                }
                 g.workspace_agent.sync_worker_contract_for_active();
+                if cleared_disclosure {
+                    broadcast_workspace_update(&mut g, None);
+                }
             }
         } else {
             let saved_profile = rt

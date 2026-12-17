@@ -13,7 +13,7 @@ pub mod runtime;
 use chrono::Utc;
 use cloak_core::approval_contract::ApprovalBindingV3;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_door::{ManagedLlamaRuntime, is_loopback_url, shutdown_near_helper};
+use cloak_door::{ManagedLlamaRuntime, shutdown_near_helper};
 use cloak_preferences::ResolveRequest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,8 +41,9 @@ use self::protocol::WorkerLaunchContract;
 use self::runtime::{
     ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, LocalModelChoice,
     OffRuntimeServiceHandle, ResolvedLocalModel, collect_live_local_models, imported_model_labels,
-    local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch, probe_available_disk_bytes,
-    resolve_default_local_model_choice, spawn_agent_turn, spawn_ask_turn,
+    local_model_matches, normalize_strict_loopback_origin, prepare_agent_dispatch,
+    prepare_ask_dispatch, probe_available_disk_bytes, resolve_default_local_model_choice,
+    spawn_agent_turn, spawn_ask_turn,
 };
 use crate::domains::types::ServiceError;
 use crate::service::{
@@ -1141,7 +1142,7 @@ pub(crate) struct WorkspaceAgentState {
 fn env_local_server_url_ready() -> bool {
     std::env::var("CLOAK_LOCAL_SERVER_URL")
         .ok()
-        .is_some_and(|u| is_loopback_url(&u))
+        .is_some_and(|u| normalize_strict_loopback_origin(&u).is_some())
 }
 
 fn compute_missing_from_models(local_models: &[LocalPickerModel]) -> bool {
@@ -1230,6 +1231,7 @@ fn apply_local_models_cache_locked(
     wa: &mut WorkspaceAgentState,
     expected_gen: u64,
     computed: &ComputedLocalModelsCache,
+    fill_active_thread: bool,
 ) -> bool {
     if wa.local_models_refresh_gen != expected_gen {
         return false;
@@ -1250,7 +1252,7 @@ fn apply_local_models_cache_locked(
     wa.cached_local_models = Arc::clone(&computed.picker);
     wa.cached_missing_local_model = computed.missing;
     wa.cached_missing_model_guidance = computed.guidance.clone();
-    let thread_filled = wa.fill_untouched_empty_local_thread();
+    let thread_filled = fill_active_thread && wa.fill_untouched_empty_local_thread();
     changed || thread_filled
 }
 
@@ -1266,7 +1268,8 @@ pub(crate) fn refresh_local_models_from_weak(inner: &Weak<Mutex<ServiceInner>>) 
     };
     let computed = compute_local_models_cache_off_lock(&inputs);
     let mut g = arc.lock().expect("service lock");
-    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed, true)
+    {
         broadcast_workspace_update(&mut g, None);
     }
 }
@@ -1920,6 +1923,7 @@ impl WorkspaceAgentState {
         hard_lock: bool,
         profile: SecurityProfile,
         offline: bool,
+        paranoid_enabled: bool,
     ) {
         let cloud_forbidden = offline || profile == SecurityProfile::LocalOnly;
         if hard_lock || cloud_forbidden {
@@ -1930,9 +1934,7 @@ impl WorkspaceAgentState {
             let _ = self.managed_llama.stop();
             self.clear_cached_running_flags();
         }
-        if !cloud_forbidden {
-            self.paranoid_mode = false;
-        }
+        self.paranoid_mode = paranoid_enabled;
         let mut to_cancel: Vec<(String, u64)> = Vec::new();
         for arc_thread in &mut self.threads {
             let route_disallowed =
@@ -2710,10 +2712,22 @@ impl DesktopService {
     /// cached `Arc<[LocalPickerModel]>` atomically if generation still matches, and notifies
     /// subscribers ONLY when the projection actually changed.
     pub(crate) fn refresh_local_models_off_lock(&self) -> Vec<ResolvedLocalModel> {
+        self.refresh_local_models_off_lock_inner(true)
+    }
+
+    fn refresh_local_models_off_lock_inner(
+        &self,
+        fill_active_thread: bool,
+    ) -> Vec<ResolvedLocalModel> {
         let inputs = capture_local_models_inputs(&self.lock_inner());
         let computed = compute_local_models_cache_off_lock(&inputs);
         let mut g = self.lock_inner();
-        if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+        if apply_local_models_cache_locked(
+            &mut g.workspace_agent,
+            inputs.refresh_gen,
+            &computed,
+            fill_active_thread,
+        ) {
             broadcast_workspace_update(&mut g, None);
         }
         computed.resolved
@@ -3708,7 +3722,23 @@ impl DesktopService {
         finish_ws_update(&mut g, None)
     }
 
-    pub fn workspace_import_local_model(&self, path: &str) -> WorkspaceAgentSnapshot {
+    pub fn workspace_import_local_model(
+        &self,
+        path: &str,
+        target_thread_id: Option<&str>,
+        expected_service_gen: Option<u64>,
+    ) -> Result<WorkspaceAgentSnapshot, String> {
+        {
+            let g = self.lock_inner();
+            if g.meta.locked {
+                return Err("Unlock Cloak before importing a local model.".into());
+            }
+            if let Some(exp) = expected_service_gen
+                && g.meta.service_generation != exp
+            {
+                return Err("Session changed before local model import started.".into());
+            }
+        }
         let trimmed = path.trim();
         let res = if trimmed.is_empty() {
             Err("path '(empty)' does not exist on disk.".into())
@@ -3724,10 +3754,19 @@ impl DesktopService {
                     format!("Could not import local model: {err}")
                 };
                 let mut g = self.lock_inner();
-                if let Some(t) = g.workspace_agent.active_thread_mut() {
-                    t.run_state = AgentRunState::NeedsReview { reason };
+                let gen_ok =
+                    expected_service_gen.is_none_or(|exp| g.meta.service_generation == exp);
+                if !g.meta.locked
+                    && gen_ok
+                    && let Some(tid) = target_thread_id
+                    && let Some(t) = g.workspace_agent.thread_mut_by_id(tid)
+                {
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: reason.clone(),
+                    };
+                    broadcast_workspace_update(&mut g, Some(tid.to_owned()));
                 }
-                return finish_ws_update(&mut g, None);
+                return Err(reason);
             }
         };
         let label = canon
@@ -3739,7 +3778,12 @@ impl DesktopService {
 
         {
             let mut g = self.lock_inner();
-            if let Some(t) = g.workspace_agent.active_thread_mut() {
+            let gen_ok = expected_service_gen.is_none_or(|exp| g.meta.service_generation == exp);
+            if !g.meta.locked
+                && gen_ok
+                && let Some(tid) = target_thread_id
+                && let Some(t) = g.workspace_agent.thread_mut_by_id(tid)
+            {
                 if t.locked_route.is_none() || t.has_unselected_local_lock() {
                     t.apply_local_model(Some(entry.model_id), display_label);
                 }
@@ -3753,12 +3797,15 @@ impl DesktopService {
                     "model",
                     format!("Imported local model '{label}' offline (zero network traffic)."),
                 );
+                if g.workspace_agent.active_thread_id == tid {
+                    g.workspace_agent.sync_worker_contract_for_active();
+                }
+                broadcast_workspace_update(&mut g, Some(tid.to_owned()));
             }
-            g.workspace_agent.sync_worker_contract_for_active();
-            broadcast_workspace_update(&mut g, None);
         }
-        let _ = self.refresh_local_models_off_lock();
-        self.workspace_agent_snapshot()
+        // Refresh catalog projection without auto-filling an unrelated/deleted/locked active thread.
+        let _ = self.refresh_local_models_off_lock_inner(false);
+        Ok(self.workspace_agent_snapshot())
     }
 
     /// Starts an interactive running state so users/reviewers can exercise Stop (<150ms) and Steer.
