@@ -18,7 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{collections::BTreeMap, ops::Range, rc::Rc, time::Duration};
+use std::{collections::BTreeMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 // Only unsent local edits live here. The service owns the transcript and saved queue.
@@ -1194,11 +1194,11 @@ impl SavedWork {
             return;
         };
         let editor = cx.entity();
-        let checked = cx.new(|_| None::<SavedThreadView>);
+        let removal = cx.new(|_| (initial, false));
         let error = cx.new(|_| None::<String>);
         self.message = None;
         w.open_dialog(cx, move |d, w, cx| {
-            let review = checked.read(cx).as_ref().unwrap_or(&initial);
+            let (review, files_checked) = removal.read(cx);
             let uncertain = delete && !review.unresolved_op_ids.is_empty();
             let apply = |action| {
                 let review = review.clone();
@@ -1240,7 +1240,7 @@ impl SavedWork {
                 } else {
                     "Messages, waiting questions and drafts will stay in this session only."
                 });
-            if checked.read(cx).is_some() {
+            if *files_checked {
                 body = body.child(if uncertain {
                     "Files checked. Some changes still need review."
                 } else {
@@ -1248,25 +1248,43 @@ impl SavedWork {
                 });
             }
             if uncertain {
-                let tid = review.scope.thread_id.clone();
+                let scope = review.scope.clone();
                 let ids = review.unresolved_op_ids.clone();
-                let checked = checked.clone();
+                let removal = removal.clone();
                 let failure = error.clone();
                 actions = actions.child(
                     Button::new("chat-remove-check-files")
                         .label("Check files")
                         .on_click(w.listener_for(&editor, move |this, _, _, cx| {
-                            let result = this
-                                .service
-                                .workspace_reconcile_uncertain_review_for_thread(&tid, &ids);
-                            if result.is_ok() {
-                                checked.update(cx, |view, _| {
-                                    *view = this.service.chat_get_thread(&tid)
-                                });
+                            if this.locked {
+                                return;
                             }
-                            failure.update(cx, |msg, _| {
-                                *msg = result.err().map(|e| format!("Couldn’t check files. {e}"))
-                            });
+                            let tid = &scope.thread_id;
+                            let message = if let Err(e) = this
+                                .service
+                                .workspace_reconcile_uncertain_review_for_thread(tid, &ids)
+                            {
+                                Some(format!("Couldn’t check files. {e}"))
+                            } else if let Some(latest) = this
+                                .service
+                                .chat_get_thread(tid)
+                                .filter(|v| v.scope == scope)
+                            {
+                                // A file check must not approve edits made in another window.
+                                removal.update(cx, |(review, files_checked), _| {
+                                    review.unresolved_op_ids = latest.unresolved_op_ids;
+                                    Arc::make_mut(&mut review.thread).review_state =
+                                        latest.thread.review_state.clone();
+                                    *files_checked = true;
+                                });
+                                None
+                            } else {
+                                Some(
+                                    "This chat changed. Close this dialog and review it again."
+                                        .into(),
+                                )
+                            };
+                            failure.update(cx, |msg, _| *msg = message);
                             cx.notify();
                         })),
                 );
@@ -1669,7 +1687,11 @@ fn quit_dialog(
         let stage = *choice.read(cx);
         let choose = |next| {
             let choice = choice.clone();
+            let service = service.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if next == Choice::Copy && !service.snapshot().is_ok_and(|s| !s.locked) {
+                    return;
+                }
                 choice.update(cx, |choice, _| *choice = next);
                 cx.refresh_windows();
             }
@@ -1730,12 +1752,13 @@ fn quit_dialog(
                                 w.close_dialog(cx);
                             },
                         ))
-                        .child(
-                            Button::new("quit-copy")
-                                .label("Save a copy…")
-                                .disabled(locked)
-                                .on_click(choose(Choice::Copy)),
-                        )
+                        .when(!locked, |row| {
+                            row.child(
+                                Button::new("quit-copy")
+                                    .label("Save a copy…")
+                                    .on_click(choose(Choice::Copy)),
+                            )
+                        })
                         .child(
                             Button::new("quit-retry")
                                 .label("Retry")
