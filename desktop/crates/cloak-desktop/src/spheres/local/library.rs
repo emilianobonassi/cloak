@@ -342,6 +342,35 @@ pub(crate) fn inspect_approved_folder_safe(root: &Path) -> Result<PathBuf, Strin
     Ok(canonical)
 }
 
+fn load_verified_media_bytes(
+    folder_root: &Path,
+    relative_path: &str,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    let canon = inspect_approved_folder_safe(folder_root)?;
+    let col = MediaCollection::open(&canon).map_err(|_| {
+        format!(
+            "Approved folder changed or is unavailable ({}). Rescan folders first.",
+            canon.display()
+        )
+    })?;
+    let bytes = col.source(relative_path).map_err(|_| {
+        format!("Media file changed, moved, or unreadable ({relative_path}). Rescan first.")
+    })?;
+    let max_b = cloak_desktop_service::domains::workspace_agent::MAX_CHAT_ATTACHMENT_BYTES;
+    if bytes.len() as u64 > max_b {
+        return Err(format!(
+            "Media file exceeds 25 MiB limit ({relative_path})."
+        ));
+    }
+    if media_sha256_digest(&bytes) != expected_sha256 {
+        return Err(format!(
+            "Media file changed since indexing ({relative_path}). Rescan folders first."
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Verifies against live disk bytes that an indexed passage or media file has not changed or moved.
 pub(crate) fn verify_citation_freshness(target: &CitationTarget) -> Result<(), String> {
     match target {
@@ -845,7 +874,8 @@ impl WorkspaceWindow {
         &mut self,
         ex: &VerifiedExcerpt,
         action: CitationAction,
-        attach_bytes: u64,
+        origin_thread_id: &str,
+        media_bytes: Option<&[u8]>,
         cx: &mut Context<Self>,
     ) -> String {
         match action {
@@ -863,23 +893,35 @@ impl WorkspaceWindow {
                 )
             }
             CitationAction::Attach => {
-                let lbl = if ex.is_media {
-                    ex.title.clone()
+                let filename = ex.title.clone();
+                if origin_thread_id.is_empty() {
+                    return format!(
+                        "Verified fresh, but could not attach {filename} (open or create a Chat thread first)."
+                    );
+                }
+                let text_bytes;
+                let bytes: &[u8] = if ex.is_media {
+                    let Some(b) = media_bytes else {
+                        return format!(
+                            "Verified fresh, but verified bytes for {filename} were unavailable."
+                        );
+                    };
+                    b
                 } else {
-                    format!("{} ({})", ex.title, ex.citation_or_digest)
-                };
-                let ok = self
-                    .service
-                    .workspace_attach_file(&lbl, attach_bytes)
-                    .active_thread
-                    .as_deref()
-                    .is_some_and(|t| t.attachments.iter().any(|a| a.filename == lbl));
-                if ok {
-                    format!("Verified fresh and attached {lbl} to active Chat.")
-                } else {
-                    format!(
-                        "Verified fresh, but could not attach {lbl} (open or create an active Chat thread first)."
+                    text_bytes = format!(
+                        "Source: {} ({})\n\n{}",
+                        ex.title, ex.citation_or_digest, ex.body
                     )
+                    .into_bytes();
+                    &text_bytes
+                };
+                match self.service.workspace_attach_bytes_to_thread(
+                    origin_thread_id,
+                    &filename,
+                    bytes,
+                ) {
+                    Ok(_) => format!("Verified fresh and attached {filename} to Chat."),
+                    Err(e) => format!("Verified fresh, but could not attach {filename}: {e}"),
                 }
             }
         }
@@ -890,12 +932,20 @@ impl WorkspaceWindow {
         target: CitationTarget,
         excerpt: VerifiedExcerpt,
         action: CitationAction,
-        attach_bytes: u64,
+        _attach_bytes: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).locked {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
+        let Ok(snap) = self.service.snapshot() else {
+            return;
+        };
+        if snap.locked {
+            return;
+        }
+        let exp_svc_gen = snap.service_generation;
+        let origin_tid = self.service.workspace_agent_snapshot().active_thread_id;
         let root = match &target {
             CitationTarget::Passage { folder_root, .. }
             | CitationTarget::Media { folder_root, .. } => folder_root.clone(),
@@ -911,10 +961,33 @@ impl WorkspaceWindow {
         let (exp_gen, active) = rag.update(cx, |st, _| st.verify.begin());
         self.spawn_rag_bg(
             active,
-            move |flag| flag.load(Ordering::Acquire).then(|| verify_citation_freshness(&target)),
+            move |flag| {
+                if !flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                if matches!(action, CitationAction::Attach)
+                    && let CitationTarget::Media {
+                        folder_root,
+                        relative_path,
+                        expected_sha256,
+                    } = &target
+                {
+                    return Some(
+                        load_verified_media_bytes(folder_root, relative_path, expected_sha256)
+                            .map(Some),
+                    );
+                }
+                Some(verify_citation_freshness(&target).map(|()| None))
+            },
             move |this, rag_done, outcome, cx| {
                 let Some(res) = outcome else { return };
-                if rag_done.read(cx).verify.gen_id != exp_gen {
+                if rag_done.read(cx).verify.gen_id != exp_gen
+                    || this.is_any_break_ui_active(cx)
+                    || !this
+                        .service
+                        .snapshot()
+                        .is_ok_and(|s| !s.locked && s.service_generation == exp_svc_gen)
+                {
                     return;
                 }
                 if !this.grant_still_active_for_root(&root) {
@@ -925,12 +998,18 @@ impl WorkspaceWindow {
                     );
                 }
                 match res {
-                    Ok(()) => {
+                    Ok(media_bytes) => {
                         rag_done.update(cx, |st, _| {
                             st.freshness_error = None;
                             st.verified_excerpt = Some(excerpt.clone());
                         });
-                        let msg = this.apply_verified_citation_action(&excerpt, action, attach_bytes, cx);
+                        let msg = this.apply_verified_citation_action(
+                            &excerpt,
+                            action,
+                            &origin_tid,
+                            media_bytes.as_deref(),
+                            cx,
+                        );
                         this.set_local_status_notice(msg, cx);
                     }
                     Err(e) => this.record_freshness_failure(rag_done, e, cx),

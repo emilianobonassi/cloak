@@ -1347,11 +1347,37 @@ pub(crate) fn resolve_builtin_local_endpoint(
     .into())
 }
 
+fn format_user_prompt_with_attachments(
+    prompt: &str,
+    attachments: &[super::ChatAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut prefix = String::new();
+    for att in attachments {
+        if let Some(ref text) = att.text_content {
+            prefix.push_str(&format!(
+                "Attached file: {} ({} bytes)\n{text}\n\n",
+                att.filename, att.byte_len
+            ));
+        } else {
+            prefix.push_str(&format!(
+                "Attached file: {} ({} bytes)\n[No extracted text — pixel content not supplied to text-only model.]\n\n",
+                att.filename, att.byte_len
+            ));
+        }
+    }
+    prefix.push_str(prompt);
+    prefix
+}
+
 fn build_openai_messages(
     included_prefs: &[String],
     compacted_summary: Option<&str>,
     history: &[WorkspaceMessage],
     prompt: &str,
+    attachments: &[super::ChatAttachment],
 ) -> Vec<Value> {
     let mut msgs = Vec::with_capacity(history.len() + 2);
     let mut sys_blocks: Vec<String> = Vec::new();
@@ -1376,7 +1402,10 @@ fn build_openai_messages(
             msgs.push(json!({ "role": m.role, "content": m.content }));
         }
     }
-    msgs.push(json!({ "role": "user", "content": prompt }));
+    msgs.push(json!({
+        "role": "user",
+        "content": format_user_prompt_with_attachments(prompt, attachments)
+    }));
     msgs
 }
 
@@ -1385,6 +1414,7 @@ pub(crate) struct AskPrepareInput<'a> {
     pub selected_model_id: Option<&'a str>,
     pub selected_model: &'a str,
     pub prompt: &'a str,
+    pub attachments: &'a [super::ChatAttachment],
     pub history: &'a [WorkspaceMessage],
     pub compacted_summary: Option<&'a str>,
     pub included_prefs: &'a [String],
@@ -1521,6 +1551,7 @@ pub(crate) fn prepare_ask_dispatch(
                 input.compacted_summary,
                 input.history,
                 input.prompt,
+                input.attachments,
             ),
             is_external: true,
         });
@@ -1576,6 +1607,7 @@ pub(crate) fn prepare_ask_dispatch(
                 input.compacted_summary,
                 input.history,
                 input.prompt,
+                input.attachments,
             ),
             is_external,
         });
@@ -1590,6 +1622,12 @@ pub(crate) fn prepare_ask_dispatch(
             provider_def.display_name
         ));
     };
+    if !input.attachments.is_empty() {
+        return Err(
+            "File attachments stay local-only and are not sent to cloud routes. Your draft was preserved."
+                .into(),
+        );
+    }
     let def = route_by_id(canonical_id);
     check_profile_allows_provider(provider_def, input.profile, input.offline)?;
 
@@ -1657,6 +1695,7 @@ pub(crate) fn prepare_ask_dispatch(
             input.compacted_summary,
             input.history,
             input.prompt,
+            &[],
         ),
         "stream": stream_flag,
     });
@@ -2081,6 +2120,7 @@ pub(crate) struct AskTurnTask {
     pub user_msg: WorkspaceMessage,
     pub asst_msg_id: u64,
     pub original_draft: String,
+    pub dispatched_attachments: Vec<super::ChatAttachment>,
     pub prepared: PreparedAskDispatch,
     pub cancel: ActiveRunCancel,
     pub managed_llama: Arc<ManagedLlamaRuntime>,
@@ -2219,6 +2259,7 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
             &task.selected_model,
             task.user_msg,
             &task.original_draft,
+            task.dispatched_attachments,
             res,
         );
     }));
@@ -3381,6 +3422,7 @@ fn commit_ask_result(
     requested_model: &str,
     user_msg: WorkspaceMessage,
     original_draft: &str,
+    dispatched_attachments: Vec<super::ChatAttachment>,
     result: Result<AskCompletion, AskFailure>,
 ) {
     let Some(arc) = target.inner.upgrade() else {
@@ -3452,6 +3494,9 @@ fn commit_ask_result(
         Err(AskFailure::NotSent(reason)) => {
             t.remove_messages_from(user_msg.id);
             restore_unsent_draft(t, original_draft);
+            for att in dispatched_attachments {
+                t.push_unique_attachment(att);
+            }
             t.run_state = AgentRunState::NeedsReview {
                 reason: reason.clone(),
             };
@@ -3697,6 +3742,7 @@ pub(crate) struct AgentTurnTask {
     pub route_id: String,
     pub grant: ProjectGrant,
     pub prompt: String,
+    pub dispatched_attachments: Vec<super::ChatAttachment>,
     pub user_msg: WorkspaceMessage,
     pub asst_msg_id: u64,
     pub pref_rev: u64,
@@ -3961,6 +4007,9 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                 {
                     t.remove_messages_from(task.user_msg.id);
                     restore_unsent_draft(t, &task.prompt);
+                    for att in task.dispatched_attachments {
+                        t.push_unique_attachment(att);
+                    }
                     t.run_state = AgentRunState::NeedsReview {
                         reason: reason.clone(),
                     };

@@ -361,6 +361,11 @@ pub struct ToolChronologyItem {
     pub detail: String,
 }
 
+/// Maximum byte size accepted for a single chat attachment (25 MiB).
+pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+const MAX_CHAT_ATTACHMENT_TEXT_CHARS: usize = 12_000;
+
 /// User-attached file or image in the composer with pre-send support verification (`PRD §7.1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatAttachment {
@@ -369,6 +374,8 @@ pub struct ChatAttachment {
     pub byte_len: u64,
     pub supported: bool,
     pub warning: Option<String>,
+    pub blob_ref: Option<String>,
+    pub text_content: Option<String>,
 }
 
 /// Pre-dispatch Cloud Request Inspector preview shown before sending folder context to cloud.
@@ -510,6 +517,7 @@ pub struct ConversationThread {
     pub draft: String,
     pub queued_followup: Option<String>,
     pub queued_followups: Vec<String>,
+    pub(crate) queued_followup_attachments: Vec<Vec<ChatAttachment>>,
     pub compacted_summary: Option<String>,
     pub context_window_start_msg_id: Option<u64>,
     pub run_state: AgentRunState,
@@ -661,9 +669,18 @@ impl ConversationThread {
     }
 
     pub(crate) fn push_queued_followup(&mut self, text: &str) {
+        self.push_queued_followup_with_attachments(text, Vec::new());
+    }
+
+    pub(crate) fn push_queued_followup_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: Vec<ChatAttachment>,
+    ) {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             self.queued_followups.push(trimmed.to_owned());
+            self.queued_followup_attachments.push(attachments);
             self.sync_queued_summary();
         }
     }
@@ -671,15 +688,20 @@ impl ConversationThread {
     pub(crate) fn pop_queued_followup(&mut self) -> Option<String> {
         if self.queued_followups.is_empty() {
             self.queued_followup = None;
+            self.queued_followup_attachments.clear();
             return None;
         }
         let next = self.queued_followups.remove(0);
+        if !self.queued_followup_attachments.is_empty() {
+            self.queued_followup_attachments.remove(0);
+        }
         self.sync_queued_summary();
         Some(next)
     }
 
     pub(crate) fn clear_queued_followups(&mut self) {
         self.queued_followups.clear();
+        self.queued_followup_attachments.clear();
         self.queued_followup = None;
     }
 
@@ -924,7 +946,7 @@ pub(crate) struct PersistedContinuedFrom {
     pub title: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedAttachmentRecord {
     #[serde(default)]
     pub id: String,
@@ -936,10 +958,14 @@ pub(crate) struct PersistedAttachmentRecord {
     pub truncated: bool,
     #[serde(default = "default_true")]
     pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<String>,
 }
 
 impl PersistedAttachmentRecord {
-    fn from_chat_attachment(a: &ChatAttachment) -> Self {
+    pub(crate) fn from_chat_attachment(a: &ChatAttachment) -> Self {
         Self {
             id: a.id.clone(),
             name: a.filename.clone(),
@@ -949,19 +975,23 @@ impl PersistedAttachmentRecord {
                 .as_deref()
                 .is_some_and(|w| w.contains("Truncated")),
             supported: a.supported,
+            blob_ref: a.blob_ref.clone(),
+            text_content: a.text_content.clone(),
         }
     }
 
-    fn into_chat_attachment(self, fallback_id: String) -> ChatAttachment {
+    pub(crate) fn into_chat_attachment(self, fallback_id: String) -> ChatAttachment {
         let id = if self.id.trim().is_empty() {
             fallback_id
         } else {
             self.id
         };
         let warning = if self.truncated {
-            Some("Truncated in legacy conversation".into())
+            Some("Truncated attachment text".into())
         } else if !self.supported {
             is_supported_attachment(&self.name).1
+        } else if is_image_attachment(&self.name) && self.text_content.is_none() {
+            Some("Attached image — text-only models cannot read pixels yet.".into())
         } else {
             None
         };
@@ -971,6 +1001,8 @@ impl PersistedAttachmentRecord {
             byte_len: self.byte_len,
             supported: self.supported,
             warning,
+            blob_ref: self.blob_ref,
+            text_content: self.text_content,
         }
     }
 }
@@ -2157,6 +2189,7 @@ fn new_empty_thread(
         draft: String::new(),
         queued_followup: None,
         queued_followups: Vec::new(),
+        queued_followup_attachments: Vec::new(),
         compacted_summary: None,
         context_window_start_msg_id: None,
         run_state: AgentRunState::Ready,
@@ -2309,6 +2342,68 @@ pub fn is_check_report_stale(
         )
         || current_binding != report.binding
         || options_changed
+}
+
+fn is_image_attachment(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn truncate_attachment_text(raw: &str, label: &str) -> (String, Option<String>) {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    for _ in 0..MAX_CHAT_ATTACHMENT_TEXT_CHARS {
+        let Some(ch) = chars.next() else {
+            return (out, None);
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        (
+            out,
+            Some(format!(
+                "Truncated {label} to {MAX_CHAT_ATTACHMENT_TEXT_CHARS} characters."
+            )),
+        )
+    } else {
+        (out, None)
+    }
+}
+
+fn extract_attachment_payload(
+    filename: &str,
+    bytes: &[u8],
+    supported: bool,
+    base_warning: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    if !supported {
+        return Ok((None, base_warning));
+    }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".pdf") {
+        cloak_core::attachments::validate_pdf_safety(bytes)?;
+        let pages = cloak_core::attachments::read_pdf_pages(bytes, MAX_CHAT_ATTACHMENT_TEXT_CHARS)?;
+        let joined = pages.join(&[], MAX_CHAT_ATTACHMENT_TEXT_CHARS);
+        let (text, warn) = truncate_attachment_text(&joined, "extracted PDF text");
+        return Ok((Some(text), warn));
+    }
+    if is_image_attachment(&lower) {
+        let ext = Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("image");
+        cloak_core::attachments::inspect_image_attachment(ext, bytes)?;
+        return Ok((
+            None,
+            Some("Attached image — text-only models cannot read pixels yet.".into()),
+        ));
+    }
+    let raw =
+        std::str::from_utf8(bytes).map_err(|_| "Attachment is not valid UTF-8 text.".to_owned())?;
+    let (text, warn) = truncate_attachment_text(raw, "attachment text");
+    Ok((Some(text), warn))
 }
 
 fn is_supported_attachment(filename: &str) -> (bool, Option<String>) {
@@ -3746,45 +3841,74 @@ impl DesktopService {
         finish_ws_update(&mut g, Some(id))
     }
 
-    pub fn workspace_attach_file(&self, filename: &str, byte_len: u64) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+    pub fn workspace_attach_file(&self, filename: &str, _byte_len: u64) -> WorkspaceAgentSnapshot {
+        let active_id = self.lock_inner().workspace_agent.active_thread_id.clone();
+        self.workspace_attach_bytes_to_thread(&active_id, filename, &[])
+            .unwrap_or_else(|_| self.workspace_agent_snapshot())
+    }
+
+    pub fn workspace_attach_bytes_to_thread(
+        &self,
+        thread_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<WorkspaceAgentSnapshot, String> {
         let trimmed = filename.trim();
-        if !trimmed.is_empty() {
-            let active_id = g.workspace_agent.active_thread_id.clone();
-            let att_id = short_id("att", 8);
-            let blob_ref = g
-                .workspace_agent
-                .gate_store
-                .retain_shared_blob(format!("attachment:{trimmed}:{byte_len}").as_bytes());
-            let (supported, warning) = is_supported_attachment(trimmed);
-            if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.attachments.push(ChatAttachment {
-                    id: att_id.clone(),
-                    filename: trimmed.to_owned(),
-                    byte_len,
-                    supported,
-                    warning,
-                });
-                t.updated_at = short_now();
-            }
-            g.workspace_agent.bump_search_revision();
-            let payload = serde_json::json!({
-                "id": att_id,
-                "name": trimmed,
-                "byte_len": byte_len,
-                "truncated": false,
-                "supported": supported,
-                "blob_ref": blob_ref,
-            })
-            .to_string();
+        if trimmed.is_empty() {
+            return Err("Attachment filename is empty.".into());
+        }
+        if cloak_core::private_inbox::is_refused_secret_file(Path::new(trimmed)) {
+            return Err("Refused to attach a secret or private-key file.".into());
+        }
+        let byte_len = bytes.len() as u64;
+        if byte_len > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err("Attachment exceeds the 25 MiB limit.".into());
+        }
+        let (supported, base_warning) = is_supported_attachment(trimmed);
+        let (text_content, warning) =
+            extract_attachment_payload(trimmed, bytes, supported, base_warning)?;
+        let mut g = self.lock_inner();
+        if g.meta.locked {
+            return Err("Unlock Cloak before attaching files.".into());
+        }
+        if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
+            return Err("Conversation was deleted; file was not attached.".into());
+        }
+        let current_len = g
+            .workspace_agent
+            .thread_by_id(thread_id)
+            .ok_or_else(|| "Conversation thread not found.".to_owned())?
+            .attachments
+            .len();
+        if current_len >= 16 {
+            return Err("At most 16 attachments are allowed per message.".into());
+        }
+        let att_id = short_id("att", 8);
+        let blob_ref = g.workspace_agent.gate_store.retain_shared_blob(bytes);
+        let att = ChatAttachment {
+            id: att_id,
+            filename: trimmed.to_owned(),
+            byte_len,
+            supported,
+            warning,
+            blob_ref: Some(blob_ref.clone()),
+            text_content,
+        };
+        let rec = PersistedAttachmentRecord::from_chat_attachment(&att);
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+            t.attachments.push(att);
+            t.updated_at = short_now();
+        }
+        g.workspace_agent.bump_search_revision();
+        if let Ok(payload) = serde_json::to_string(&rec) {
             g.workspace_agent.record_gate_event_with_blobs(
-                &active_id,
+                thread_id,
                 GateRecordKind::Attachment,
                 payload,
                 vec![blob_ref],
             );
         }
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        Ok(finish_ws_update(&mut g, Some(thread_id.to_owned())))
     }
 
     pub fn workspace_remove_attachment(&self, att_id: &str) -> WorkspaceAgentSnapshot {
@@ -4328,6 +4452,23 @@ impl DesktopService {
         cloud_disclosure_approved: bool,
         restore_draft_on_fail: bool,
     ) -> Result<TurnSubmissionOutcome, ServiceError> {
+        self.execute_turn_internal_with_attachments(
+            thread_id,
+            trimmed,
+            cloud_disclosure_approved,
+            restore_draft_on_fail,
+            None,
+        )
+    }
+
+    pub(crate) fn execute_turn_internal_with_attachments(
+        &self,
+        thread_id: &str,
+        trimmed: &str,
+        cloud_disclosure_approved: bool,
+        restore_draft_on_fail: bool,
+        explicit_attachments: Option<Vec<ChatAttachment>>,
+    ) -> Result<TurnSubmissionOutcome, ServiceError> {
         let is_local_route = {
             let g = self.lock_inner();
             if g.meta.locked {
@@ -4383,7 +4524,7 @@ impl DesktopService {
             route_id,
             mut model_id,
             mut model_name,
-            has_unsupported_att,
+            turn_attachments,
             grant_opt,
             active_state,
             exclude_personal,
@@ -4416,7 +4557,9 @@ impl DesktopService {
                 eff_route,
                 eff_model_id,
                 eff_model_name,
-                t.attachments.iter().any(|a| !a.supported),
+                explicit_attachments
+                    .clone()
+                    .unwrap_or_else(|| t.attachments.clone()),
                 t.project_grant_id
                     .as_ref()
                     .and_then(|gid| g.workspace_agent.grants.get(gid).cloned()),
@@ -4446,6 +4589,21 @@ impl DesktopService {
             }
         }
 
+        let restore_unsent = restore_draft_on_fail.then_some(trimmed);
+        let route_def = route_by_id(&route_id);
+        let has_unsupported_att = turn_attachments.iter().any(|a| !a.supported);
+        // Gate 1: Reject unsupported attachments BEFORE queuing or sending (`PRD §7.1`).
+        if has_unsupported_att {
+            return Ok(reject_turn_locked(
+                &mut g,
+                thread_id,
+                policy_epoch,
+                "Remove unsupported attachments before sending. Your draft was preserved.".into(),
+                None,
+                restore_unsent,
+            ));
+        }
+
         // Gate 0: One active turn per thread (`PRD §6.3, §4.1`).
         if matches!(
             active_state,
@@ -4467,9 +4625,18 @@ impl DesktopService {
             AgentRunState::Preparing | AgentRunState::Running { .. }
         ) || g.workspace_agent.active_cancels.contains_key(thread_id)
         {
+            let mut drained_draft_atts = false;
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                let queued_atts = match explicit_attachments {
+                    Some(atts) => atts,
+                    None => {
+                        let taken = std::mem::take(&mut t.attachments);
+                        drained_draft_atts = !taken.is_empty();
+                        taken
+                    }
+                };
                 t.last_submission_rejected = None;
-                t.push_queued_followup(trimmed);
+                t.push_queued_followup_with_attachments(trimmed, queued_atts);
                 t.log_event(
                     "steer",
                     format!(
@@ -4477,6 +4644,9 @@ impl DesktopService {
                     ),
                 );
                 t.updated_at = short_now();
+            }
+            if drained_draft_atts {
+                g.workspace_agent.persist_thread_snapshot(thread_id);
             }
             g.workspace_agent.bump_search_revision();
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
@@ -4486,15 +4656,17 @@ impl DesktopService {
             });
         }
 
-        let restore_unsent = restore_draft_on_fail.then_some(trimmed);
-        let route_def = route_by_id(&route_id);
-        // Gate 1: Reject unsupported attachments BEFORE sending (`PRD §7.1`).
-        if has_unsupported_att {
+        // Gate 1b: Keep file attachments strictly local-only until cloud masking/binding ships.
+        if route_def.is_cloud && !turn_attachments.is_empty() {
             return Ok(reject_turn_locked(
                 &mut g,
                 thread_id,
                 policy_epoch,
-                "Remove unsupported attachments before sending. Your draft was preserved.".into(),
+                concat!(
+                    "File attachments stay local-only and cannot be sent to cloud routes yet. ",
+                    "Remove them or switch to a local route — your draft was preserved."
+                )
+                .into(),
                 None,
                 restore_unsent,
             ));
@@ -4656,6 +4828,7 @@ impl DesktopService {
                 selected_model_id: model_id.as_deref(),
                 selected_model: &model_name,
                 prompt: trimmed,
+                attachments: &turn_attachments,
                 history: &history,
                 compacted_summary: compacted_context_summary.as_deref(),
                 included_prefs: &pref_audit.included_items,
@@ -4689,7 +4862,7 @@ impl DesktopService {
                 model_id.clone().unwrap_or_else(|| "local".into())
             };
             let data_dir = active_data_dir(&g);
-            let (run_gen, user_msg, asst_msg_id, cancel, snap) = dispatch_async_turn_locked(
+            let (run_gen, user_msg, asst_msg_id, cancel, mut snap) = dispatch_async_turn_locked(
                 &mut g,
                 thread_id,
                 mode,
@@ -4698,6 +4871,24 @@ impl DesktopService {
                 pref_audit,
                 upgrade_note,
             )?;
+            let dispatched_attachments = if explicit_attachments.is_none() {
+                let taken = g
+                    .workspace_agent
+                    .thread_mut_by_id(thread_id)
+                    .map(|t| std::mem::take(&mut t.attachments))
+                    .unwrap_or_default();
+                if !taken.is_empty() {
+                    g.workspace_agent.persist_thread_snapshot(thread_id);
+                    snap = g.workspace_agent.snapshot(policy_epoch);
+                }
+                if restore_draft_on_fail {
+                    taken
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             drop(g);
             spawn_ask_turn(
                 self.runtime_bridge(),
@@ -4717,6 +4908,7 @@ impl DesktopService {
                     } else {
                         String::new()
                     },
+                    dispatched_attachments,
                     prepared,
                     cancel,
                     managed_llama,
@@ -4789,15 +4981,34 @@ impl DesktopService {
         match agent_prepared {
             Ok(prepared) => {
                 let pref_rev = pref_audit.preference_revision;
-                let (run_gen, user_msg, asst_msg_id, cancel, snap) = dispatch_async_turn_locked(
-                    &mut g,
-                    thread_id,
-                    mode,
-                    trimmed,
-                    (&route_id, model_id.as_deref(), &model_name),
-                    pref_audit,
-                    None,
-                )?;
+                let (run_gen, user_msg, asst_msg_id, cancel, mut snap) =
+                    dispatch_async_turn_locked(
+                        &mut g,
+                        thread_id,
+                        mode,
+                        trimmed,
+                        (&route_id, model_id.as_deref(), &model_name),
+                        pref_audit,
+                        None,
+                    )?;
+                let dispatched_attachments = if explicit_attachments.is_none() {
+                    let taken = g
+                        .workspace_agent
+                        .thread_mut_by_id(thread_id)
+                        .map(|t| std::mem::take(&mut t.attachments))
+                        .unwrap_or_default();
+                    if !taken.is_empty() {
+                        g.workspace_agent.persist_thread_snapshot(thread_id);
+                        snap = g.workspace_agent.snapshot(policy_epoch);
+                    }
+                    if restore_draft_on_fail {
+                        taken
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
                 drop(g);
                 spawn_agent_turn(
                     self.runtime_bridge(),
@@ -4810,6 +5021,7 @@ impl DesktopService {
                         route_id,
                         grant,
                         prompt: trimmed.to_owned(),
+                        dispatched_attachments,
                         user_msg,
                         asst_msg_id,
                         pref_rev,

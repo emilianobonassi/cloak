@@ -19,9 +19,10 @@ use uuid::Uuid;
 use super::gate_store::HostGateStore;
 use super::project_commit::{ProjectCommit, ReviewState};
 use super::{
-    AgentRunState, ChatMode, ConversationThread, LocalModelChoice, MessageCompletionStatus,
-    TurnSubmissionOutcome, WorkspaceAgentSnapshot, WorkspaceAgentState, WorkspaceMessage,
-    finish_ws_update, new_empty_thread, reconstruct_thread_from_records, sha256_hex, short_now,
+    AgentRunState, ChatAttachment, ChatMode, ConversationThread, LocalModelChoice,
+    MessageCompletionStatus, PersistedAttachmentRecord, TurnSubmissionOutcome,
+    WorkspaceAgentSnapshot, WorkspaceAgentState, WorkspaceMessage, finish_ws_update,
+    new_empty_thread, reconstruct_thread_from_records, sha256_hex, short_now,
 };
 use crate::domains::types::{SaveAckScope, ServiceError, ThreadSaveAck};
 use crate::service::{
@@ -297,6 +298,8 @@ pub(crate) struct SavedChatThreadMeta {
     pub draft: String,
     #[serde(default)]
     pub waiting_items: Vec<WaitingItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting_item_attachments: BTreeMap<String, Vec<PersistedAttachmentRecord>>,
     #[serde(default)]
     pub accepted_turns: Vec<AcceptedTurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,15 +328,29 @@ pub(crate) struct SavedChatThreadMeta {
 
 impl SavedChatThreadMeta {
     pub(crate) fn from_thread(t: &ConversationThread) -> Self {
-        let waiting_items = t
+        let mut waiting_item_attachments = BTreeMap::new();
+        let waiting_items: Vec<WaitingItem> = t
             .queued_followups
             .iter()
             .enumerate()
-            .map(|(idx, text)| WaitingItem {
-                id: format!("wi-{}-{}", t.id, idx + 1),
-                rev: 1,
-                text: text.clone(),
-                created_at: Utc::now().to_rfc3339(),
+            .map(|(idx, text)| {
+                let id = format!("wi-{}-{}", t.id, idx + 1);
+                if let Some(atts) = t.queued_followup_attachments.get(idx)
+                    && !atts.is_empty()
+                {
+                    waiting_item_attachments.insert(
+                        id.clone(),
+                        atts.iter()
+                            .map(PersistedAttachmentRecord::from_chat_attachment)
+                            .collect(),
+                    );
+                }
+                WaitingItem {
+                    id,
+                    rev: 1,
+                    text: text.clone(),
+                    created_at: Utc::now().to_rfc3339(),
+                }
             })
             .collect();
         Self {
@@ -347,6 +364,7 @@ impl SavedChatThreadMeta {
             acked_snapshot_seq: 0,
             draft: t.draft.clone(),
             waiting_items,
+            waiting_item_attachments,
             accepted_turns: Vec::new(),
             partial_turn: None,
             last_save_error: t.persistence_error.clone(),
@@ -670,6 +688,7 @@ pub(crate) fn hydrate_saved_chat_sidecars(
             let t = Arc::make_mut(&mut threads[idx]);
             t.draft = meta.draft.clone();
             t.queued_followups = meta.waiting_items.iter().map(|w| w.text.clone()).collect();
+            t.queued_followup_attachments = waiting_attachments_for_meta(&meta);
             t.sync_queued_summary();
             if meta.saved {
                 t.saved = true;
@@ -689,6 +708,7 @@ pub(crate) fn hydrate_saved_chat_sidecars(
             restored.id = meta.thread_id.clone();
             restored.draft = meta.draft.clone();
             restored.queued_followups = meta.waiting_items.iter().map(|w| w.text.clone()).collect();
+            restored.queued_followup_attachments = waiting_attachments_for_meta(&meta);
             restored.sync_queued_summary();
             advance_hydrated_run_gen(&mut restored, &meta);
             restore_partial_turn_onto_thread(&mut restored, &mut meta.partial_turn);
@@ -816,14 +836,37 @@ fn ensure_meta_locked<'a>(
     Some(meta)
 }
 
+fn waiting_attachments_for_item(meta: &SavedChatThreadMeta, item_id: &str) -> Vec<ChatAttachment> {
+    meta.waiting_item_attachments
+        .get(item_id)
+        .map(|recs| {
+            recs.iter()
+                .enumerate()
+                .map(|(ix, r)| {
+                    r.clone()
+                        .into_chat_attachment(format!("att-wi-{item_id}-{ix}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn waiting_attachments_for_meta(meta: &SavedChatThreadMeta) -> Vec<Vec<ChatAttachment>> {
+    meta.waiting_items
+        .iter()
+        .map(|w| waiting_attachments_for_item(meta, &w.id))
+        .collect()
+}
+
 fn sync_thread_from_meta_locked(wa: &mut WorkspaceAgentState, thread_id: &str) {
-    let Some((draft, queued_texts)) = wa.saved_chat_meta.get(thread_id).map(|m| {
+    let Some((draft, queued_texts, queued_atts)) = wa.saved_chat_meta.get(thread_id).map(|m| {
         (
             m.draft.clone(),
             m.waiting_items
                 .iter()
                 .map(|w| w.text.clone())
                 .collect::<Vec<_>>(),
+            waiting_attachments_for_meta(m),
         )
     }) else {
         return;
@@ -831,6 +874,7 @@ fn sync_thread_from_meta_locked(wa: &mut WorkspaceAgentState, thread_id: &str) {
     if let Some(t) = wa.thread_mut_by_id(thread_id) {
         t.draft = draft;
         t.queued_followups = queued_texts;
+        t.queued_followup_attachments = queued_atts;
         t.sync_queued_summary();
     }
     wa.bump_search_revision();
@@ -943,6 +987,11 @@ pub(crate) fn on_run_terminal_locked(
         }
         meta.last_stream_checkpoint_at = None;
         let waiting_send = meta.pending_waiting_sends.remove(&run_gen);
+        if let Some(ref pending) = waiting_send
+            && kind != RunTerminalKind::NotSent
+        {
+            meta.waiting_item_attachments.remove(&pending.item.id);
+        }
         let is_in_flight_dispatch = !meta.in_flight_req_ids.is_empty();
         let is_in_flight_waiting = waiting_send.is_none() && meta.in_flight_waiting_send.is_some();
         if waiting_send.is_some() || is_in_flight_waiting || is_in_flight_dispatch {
@@ -1336,6 +1385,8 @@ impl DesktopService {
         expected_draft_rev: u64,
     ) -> Result<SavedThreadView, QueueDraftError> {
         let mut g = self.lock_inner();
+        let new_id = format!("wi-{}", Uuid::new_v4().simple());
+        let mut drained_atts = false;
         {
             let meta = ensure_meta_locked(&mut g.workspace_agent, thread_id)
                 .ok_or(QueueDraftError::NotFound)?;
@@ -1350,7 +1401,7 @@ impl DesktopService {
                 return Err(QueueDraftError::EmptyDraft);
             }
             meta.waiting_items.push(WaitingItem {
-                id: format!("wi-{}", Uuid::new_v4().simple()),
+                id: new_id.clone(),
                 rev: 1,
                 text: trimmed,
                 created_at: Utc::now().to_rfc3339(),
@@ -1360,7 +1411,32 @@ impl DesktopService {
             meta.content_rev = meta.content_rev.saturating_add(1);
             meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
         }
+        let moved_records: Vec<PersistedAttachmentRecord> =
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                let mut moved = Vec::new();
+                let mut kept = Vec::new();
+                for att in std::mem::take(&mut t.attachments) {
+                    if att.supported {
+                        moved.push(PersistedAttachmentRecord::from_chat_attachment(&att));
+                    } else {
+                        kept.push(att);
+                    }
+                }
+                t.attachments = kept;
+                moved
+            } else {
+                Vec::new()
+            };
+        if !moved_records.is_empty() {
+            if let Some(meta) = ensure_meta_locked(&mut g.workspace_agent, thread_id) {
+                meta.waiting_item_attachments.insert(new_id, moved_records);
+            }
+            drained_atts = true;
+        }
         sync_thread_from_meta_locked(&mut g.workspace_agent, thread_id);
+        if drained_atts {
+            g.workspace_agent.persist_thread_snapshot(thread_id);
+        }
         let _ = persist_meta_and_ack_locked(&mut g, thread_id);
         broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
         build_thread_view_locked(&g, thread_id).ok_or(QueueDraftError::NotFound)
@@ -1431,7 +1507,8 @@ impl DesktopService {
                     current: Some(meta.waiting_items[pos].clone()),
                 }));
             }
-            meta.waiting_items.remove(pos);
+            let removed = meta.waiting_items.remove(pos);
+            meta.waiting_item_attachments.remove(&removed.id);
             meta.content_rev = meta.content_rev.saturating_add(1);
             meta.latest_snapshot_seq = meta.latest_snapshot_seq.saturating_add(1);
         }
@@ -1665,7 +1742,17 @@ impl DesktopService {
             item_id,
             expected_rev,
             req_id,
-            |tid, text, restore| self.execute_turn_internal_opts(tid, text, false, restore),
+            |tid, text, restore| {
+                let atts = {
+                    let g = self.lock_inner();
+                    g.workspace_agent
+                        .saved_chat_meta
+                        .get(tid)
+                        .map(|m| waiting_attachments_for_item(m, item_id))
+                        .unwrap_or_default()
+                };
+                self.execute_turn_internal_with_attachments(tid, text, false, restore, Some(atts))
+            },
         )
     }
 
@@ -1786,6 +1873,8 @@ impl DesktopService {
                         if still_active && let Some(mut pending) = pending_send {
                             pending.consumed_from_queue = consumed;
                             meta.pending_waiting_sends.insert(run_gen, pending);
+                        } else if consumed && !still_active {
+                            meta.waiting_item_attachments.remove(item_id);
                         }
                         meta.record_accepted_turn(AcceptedTurnRecord {
                             req_id,

@@ -86,17 +86,15 @@ const CHAT_MODEL_PICKER_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
     mcp_tools: &["cloak_models_matrix", "cloak_models_adopt_scan"],
 };
 
-fn prompt_chat_path_into_input(
+fn prompt_chat_path(
     options: PathPromptOptions,
-    input: Entity<InputState>,
-    ui: Entity<ChatUiState>,
     parent: Entity<WorkspaceWindow>,
     window: &mut Window,
     cx: &mut App,
+    on_pick: impl FnOnce(std::path::PathBuf, &mut Window, &mut App) + 'static,
 ) {
     let blocked =
         parent.read(cx).session.read(cx).locked || parent.read(cx).is_any_break_ui_active(cx);
-    let _ = &ui;
     if blocked {
         return;
     }
@@ -107,17 +105,32 @@ fn prompt_chat_path_into_input(
         let Some(path) = picked.and_then(|mut v| v.pop()) else {
             return;
         };
-        let display = path.to_string_lossy().into_owned();
         let _ = cx.update_window(win_handle, |_, window, cx| {
             let still_blocked = parent.read(cx).session.read(cx).locked
                 || parent.read(cx).is_any_break_ui_active(cx);
             if !still_blocked {
-                input.update(cx, |st, cx| st.set_value(display, window, cx));
-                parent.update(cx, |_, cx| cx.notify());
+                on_pick(path, window, cx);
             }
         });
     })
     .detach();
+}
+
+fn prompt_chat_path_into_input(
+    options: PathPromptOptions,
+    input: Entity<InputState>,
+    ui: Entity<ChatUiState>,
+    parent: Entity<WorkspaceWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = &ui;
+    let par_done = parent.clone();
+    prompt_chat_path(options, parent, window, cx, move |path, window, cx| {
+        let display = path.to_string_lossy().into_owned();
+        input.update(cx, |st, cx| st.set_value(display, window, cx));
+        par_done.update(cx, |_, cx| cx.notify());
+    });
 }
 
 impl WorkspaceWindow {
@@ -2112,13 +2125,86 @@ fn render_unified_composer(
                         .child({
                             let svc = service.clone();
                             let par = parent.clone();
+                            let ui_a = ui.clone();
+                            let origin_tid = thread.map(|t| t.id.clone());
+                            let attach_disabled = parent.read(cx).session.read(cx).locked
+                                || parent.read(cx).is_any_break_ui_active(cx)
+                                || origin_tid.is_none();
                             Button::new("chat-composer-attach-btn")
                                 .xsmall()
                                 .ghost()
                                 .label("Attach")
-                                .on_click(move |_, _, cx| {
-                                    let _ = svc.workspace_attach_file("notes.md", 1420);
-                                    par.update(cx, |_, cx| cx.notify());
+                                .disabled(attach_disabled)
+                                .on_click(move |_, window, cx| {
+                                    let Some(tid) = origin_tid.clone() else {
+                                        return;
+                                    };
+                                    let Ok(snap) = svc.snapshot() else {
+                                        return;
+                                    };
+                                    if snap.locked {
+                                        return;
+                                    }
+                                    let exp_gen = snap.service_generation;
+                                    let svc_p = svc.clone();
+                                    let par_p = par.clone();
+                                    let ui_p = ui_a.clone();
+                                    let opts = PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: false,
+                                        prompt: Some("Attach file to local chat".into()),
+                                    };
+                                    prompt_chat_path(
+                                        opts,
+                                        par.clone(),
+                                        window,
+                                        cx,
+                                        move |path, window, cx| {
+                                            let win_handle = window.window_handle();
+                                            let filename = path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_default();
+                                            let max_b = cloak_desktop_service::domains::workspace_agent::MAX_CHAT_ATTACHMENT_BYTES;
+                                            let read_task = cx.background_executor().spawn(async move {
+                                                cloak_core::storage::read_bounded_regular_file_if_present(
+                                                    &path,
+                                                    max_b,
+                                                    "attachment",
+                                                )
+                                            });
+                                            cx.spawn(async move |cx| {
+                                                let outcome = read_task.await;
+                                                let _ = cx.update_window(win_handle, |_, _, cx| {
+                                                    let still_ok = !par_p.read(cx).is_any_break_ui_active(cx)
+                                                        && svc_p.snapshot().is_ok_and(|s| {
+                                                            !s.locked && s.service_generation == exp_gen
+                                                        });
+                                                    if !still_ok {
+                                                        return;
+                                                    }
+                                                    let res = match outcome {
+                                                        Ok(Some(bytes)) => svc_p
+                                                            .workspace_attach_bytes_to_thread(
+                                                                &tid, &filename, &bytes,
+                                                            )
+                                                            .map(|_| ()),
+                                                        Ok(None) => Err("Selected file is no longer present.".into()),
+                                                        Err(e) => Err(format!("Could not read file: {e}")),
+                                                    };
+                                                    if let Err(err) = res {
+                                                        ui_p.update(cx, |u, cx| {
+                                                            u.bump_gen_and_toast(err);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    par_p.update(cx, |_, cx| cx.notify());
+                                                });
+                                            })
+                                            .detach();
+                                        },
+                                    );
                                 })
                         })
                         .child({
