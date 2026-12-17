@@ -2857,7 +2857,7 @@ fn ffi_literal_wave3_bucket_c_contracts() {
         tid,
     );
 
-    // starfish (5/7; live_status, pq_coverage deferred)
+    // The two live reads are covered in ffi_starfish_offline_reads_and_decoding.
     starfish_live::cancel_live_request("none");
     let _ = starfish::registry_snapshot();
     assert!(starfish::verify_archive("not json").is_err());
@@ -2906,8 +2906,42 @@ fn ffi_literal_wave3_bucket_c_contracts() {
         tid,
     );
 
-    // seal (6/10; execute, verify_backup, verify_binary, write_backup deferred)
+    // Run global cancellation before the export so the two checks cannot race.
     let _ = cloak_core::seal_exec::cancel_active_executions(false);
+    let work = tmp
+        .path()
+        .canonicalize()
+        .expect("temporary root")
+        .join("seal");
+    let backup = work.join("backup.json");
+    let export = cloak_core::seal_exec::SealExecuteRequest {
+        action: SealAction::AccountExport {
+            output_path: backup.to_string_lossy().into_owned(),
+        },
+        binary_path: work.join("seal-cli").to_string_lossy().into_owned(),
+        expected_binary_sha256: "invalid".into(),
+        work_dir: work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        tor_socks_proxy: None,
+        rpc_url: "https://sepolia.invalid".into(),
+        signer_key_hex: None,
+        recovery_words: None,
+        backup_dest_path: Some(backup.to_string_lossy().into_owned()),
+        touch_id_confirmed: false,
+        host_ram_bytes: None,
+        active_governor_bytes: None,
+        timeout_secs: None,
+    };
+    let err = smol::block_on(cloak_core::seal_exec::execute_confined(export))
+        .expect_err("invalid binary pin");
+    assert_eq!(err.code, "seal_invalid_pin");
+    let config = fs::read_to_string(work.join("testnet-config.json")).expect("staged config");
+    assert_eq!(
+        config,
+        seal::canonical_sepolia_config_json().expect("pinned config")
+    );
+    assert!(!backup.exists() && !work.join("state/seal-wallet.json").exists());
     let _ = registry_snapshot_with_reserved(16 << 30, 0);
     assert!(validate_seal_address("bad-addr").is_err());
     assert!(validate_deployment_config("{bad", None).is_err());
@@ -2932,6 +2966,8 @@ fn ffi_literal_wave3_bucket_c_contracts() {
     emit_all_pass(
         &[
             "ffi.literal.seal.cancel",
+            "ffi.literal.seal.execute",
+            "ffi.namespace.seal",
             "ffi.literal.seal.parse_envelope",
             "ffi.literal.seal.plan_command",
             "ffi.literal.seal.registry",
@@ -3097,7 +3133,7 @@ fn ffi_literal_wave4_models_agents_bench_contracts() {
         .build()
         .expect("tokio rt");
 
-    // 1. models (34/62; partial, skip ffi.namespace.models)
+    // 1. models (34/62; transfer contracts complete the namespace)
     let tested: Value = serde_json::from_str(TESTED_LOCAL_MODELS_JSON).expect("tested catalog");
     assert!(tested.is_object() || tested.is_array());
     let datasets: Value = serde_json::from_str(OFFLINE_DATASETS_JSON).expect("offline datasets");
@@ -6385,4 +6421,995 @@ fn wave7_offline_and_loopback_parity_contracts() {
     }
     assert!(ready, "Supertonic download did not reach Ready in 10s");
     emit_all_pass(&["tauri.command.supertonic::download_offline_voice"], tid);
+}
+
+#[test]
+fn ffi_benchmark_progress_and_cancellation() {
+    use cloak_core::benchmarks::{
+        BenchError, BenchRunConfig, BenchSuiteKind, run_benchmark_with_progress, signing_key_path,
+    };
+    use cloak_desktop_service::domains::benchmarks::{
+        BenchmarkRunEvent, BenchmarkRunRequest, start_benchmark_run_in,
+    };
+    use cloak_desktop_service::runtime_bridge::RuntimeBridge;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().expect("benchmark directory");
+    let bridge = RuntimeBridge::new().expect("benchmark runtime");
+    let cfg = BenchRunConfig {
+        suite: BenchSuiteKind::SpeedMem,
+        endpoint: "http://127.0.0.1:0".into(),
+        model_id: "offline".into(),
+        key_path: Some(signing_key_path(tmp.path())),
+        ..Default::default()
+    };
+    // Invalid header construction ends the real desktop task before it can open a socket.
+    let (mut handle, events) = start_benchmark_run_in(
+        &bridge,
+        tmp.path().to_owned(),
+        7,
+        BenchmarkRunRequest {
+            suite: cfg.suite,
+            endpoint: cfg.endpoint.clone(),
+            model_id: cfg.model_id.clone(),
+            display_name: None,
+            runtime_engine: "Local server".into(),
+            api_key: Some("invalid\nheader".into()),
+        },
+    )
+    .expect("start benchmark");
+    assert_eq!(handle.generation, 7);
+    let BenchmarkRunEvent::Progress(progress) = events.recv_blocking().expect("initial progress")
+    else {
+        panic!("expected progress before terminal event");
+    };
+    assert_eq!((progress.completed_units, progress.total_units), (0, 256));
+    assert!(
+        matches!(events.recv_blocking(), Ok(BenchmarkRunEvent::Failed(e)) if e.contains("builder error"))
+    );
+    assert!(events.recv_blocking().is_err());
+    handle.mark_finished();
+
+    // The core checks cancellation again between reporting the first unit and sending it.
+    let cancel = AtomicBool::new(false);
+    let result = bridge.block_on(run_benchmark_with_progress(
+        &cfg,
+        Some(&cancel),
+        Some(&|p| {
+            assert_eq!(p.completed_units, 0);
+            cancel.store(true, Ordering::SeqCst);
+        }),
+    ));
+    assert!(matches!(result, Err(BenchError::Cancelled)));
+    assert!(!signing_key_path(tmp.path()).exists());
+    emit_all_pass(
+        &[
+            "ffi.literal.benchmarks.run_poll",
+            "ffi.literal.benchmarks.run_cancel",
+        ],
+        "parity_contracts::ffi_benchmark_progress_and_cancellation",
+    );
+}
+
+#[test]
+fn ffi_model_transfer_contracts() {
+    use cloak_core::models::{ModelError, download_files_verified_with_cancel};
+    use cloak_model_share::coordinator::ModelDistributionCoordinator;
+    use cloak_model_share::openface::{OpenFaceError, OpenFaceSelection};
+    use cloak_model_share::runtime::{
+        OpenFaceDownloadRequest, PirateFaceDownloadRequest, ShareRuntimeManager,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().expect("models directory");
+    let root = tmp.path().canonicalize().expect("models root");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let target = root.join("local-model");
+    fs::create_dir(&target).expect("target");
+    let files = ["a.gguf", "b.gguf"].map(|name| {
+        fs::write(target.join(name), name).expect("cached weights");
+        ModelFileSpec {
+            path: name.into(),
+            remote_path: name.into(),
+            source_repo: "org/local-model".into(),
+            source_revision: "a".repeat(40),
+            size: name.len() as u64,
+            sha256: hex::encode(Sha256::digest(name.as_bytes())),
+        }
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut progress = Vec::new();
+    let result = rt.block_on(download_files_verified_with_cancel(
+        &root,
+        "local-model",
+        &files,
+        "",
+        &[],
+        u64::MAX,
+        Some(cancel.clone()),
+        |p| {
+            progress.push(p);
+            cancel.store(true, Ordering::SeqCst);
+        },
+    ));
+    assert!(matches!(result, Err(ModelError::Cancelled)));
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].file_path, files[0].path);
+    assert_eq!(progress[0].overall_bytes_downloaded, files[0].size);
+    let receipt = rt
+        .block_on(download_files_verified_with_cancel(
+            &root,
+            "local-model",
+            &files,
+            "",
+            &[],
+            u64::MAX,
+            None,
+            |p| progress.push(p),
+        ))
+        .expect("resume from verified files");
+    assert_eq!(receipt.files.len(), 2);
+    assert_eq!(progress.len(), 3);
+    assert_eq!(progress[0], progress[1]);
+    assert_eq!(progress[2].file_path, files[1].path);
+    assert_eq!(progress[2].overall_bytes_downloaded, receipt.total_bytes);
+    assert_eq!(
+        progress[2].overall_total_bytes,
+        files[0].size + files[1].size
+    );
+
+    // A stale caller still requesting online transfers cannot override a synced Offline Session.
+    let manager = Arc::new(ShareRuntimeManager::default());
+    let profile = SecurityProfile::PrivateCloud;
+    let synced = rt
+        .block_on(manager.sync_policy(&root, profile, true))
+        .expect("sync offline");
+    let selection = OpenFaceSelection {
+        id: "local-model".into(),
+        mirror_url: "https://mirror.invalid".into(),
+        repo_type: "model".into(),
+        repo_id: files[0].source_repo.clone(),
+        revision: files[0].source_revision.clone(),
+        subset: String::new(),
+        part_index: 0,
+        part_total: 1,
+        infohash_v1: "1".repeat(40),
+        infohash_v2: "2".repeat(64),
+        manifest_sha256: "3".repeat(64),
+        signed_payload_sha256: "4".repeat(64),
+        archive_only: false,
+        trust_policy_version: "1".into(),
+    };
+    let openface = rt.block_on(manager.start_openface_download_with_options(
+        OpenFaceDownloadRequest {
+            data_dir: root.clone(),
+            selection,
+            include_patterns: vec![],
+            use_p2p: false,
+            transport_mode: None,
+            allow_dht: false,
+            tor_socks_proxy: None,
+            via_tor: false,
+            profile,
+            offline_session_enforced: false,
+            explicit_p2p_consent: false,
+        },
+    ));
+    let pirateface = rt.block_on(
+        manager.start_pirateface_download(PirateFaceDownloadRequest {
+            data_dir: root.clone(),
+            api_base: Some("https://mirror.invalid".into()),
+            repo_id: files[0].source_repo.clone(),
+            quant: None,
+            include_patterns: vec![],
+            license_hint: None,
+            expected_revision: None,
+            expected_infohash: None,
+            expected_manifest_fingerprint: None,
+            use_p2p: false,
+            transport_mode: None,
+            allow_dht: false,
+            tor_socks_proxy: None,
+            via_tor: false,
+            profile,
+            offline_session_enforced: false,
+            explicit_p2p_consent: false,
+        }),
+    );
+    for (result, label) in [(openface, "OpenFace"), (pirateface, "Pirate Face")] {
+        assert!(matches!(result, Err(OpenFaceError::PolicyDenied(reason))
+            if reason.starts_with(label) && reason.contains("Offline Session")));
+    }
+    let seed = || {
+        manager.start_seed_for_install(
+            root.clone(),
+            "local-model".into(),
+            None,
+            false,
+            profile,
+            false,
+            false,
+        )
+    };
+    assert!(
+        rt.block_on(seed())
+            .expect_err("offline")
+            .contains("Offline Session")
+    );
+    let journal = ModelDistributionCoordinator::read_journal(&root).expect("offline journal");
+    assert!(journal.offline_session_enforced);
+    assert_eq!(journal.policy_epoch, synced.policy_epoch);
+    assert!(journal.jobs.is_empty() && journal.shares.is_empty());
+    rt.block_on(manager.sync_policy(&root, profile, false))
+        .expect("end offline session");
+    assert!(
+        rt.block_on(seed())
+            .expect_err("consent required")
+            .contains("Explicit user consent")
+    );
+    let journal = ModelDistributionCoordinator::read_journal(&root).expect("updated journal");
+    assert!(!journal.offline_session_enforced);
+    assert!(journal.shares.is_empty() && journal.leases.is_empty());
+    emit_ns_and_literals(
+        "models",
+        &[
+            "download_cancel",
+            "download_progress",
+            "openface_download",
+            "pirateface_download",
+            "share_start_seed",
+        ],
+        "parity_contracts::ffi_model_transfer_contracts",
+    );
+}
+
+#[test]
+fn ffi_neural_scan_without_model() {
+    use cloak_core::neural_pii::{
+        NeuralDetectionError, NeuralPiiManager, NeuralPiiStatus, NeuralSpanDetector,
+    };
+
+    let tmp = TempDir::new().expect("model directory");
+    let manager = NeuralPiiManager::new(tmp.path());
+    assert_eq!(
+        manager.refresh_install_state(true),
+        NeuralPiiStatus::NotDownloaded
+    );
+    let before = manager.snapshot();
+    assert_eq!(
+        manager.detect_spans("Contact Alice at alice@example.com"),
+        Err(NeuralDetectionError::ModelNotLoaded {
+            status: "model not downloaded".into()
+        })
+    );
+    assert_eq!(manager.snapshot(), before);
+    assert!(!before.is_loaded && !before.is_installed_on_disk);
+    emit_ns_and_literals(
+        "neural_pii",
+        &["scan"],
+        "parity_contracts::ffi_neural_scan_without_model",
+    );
+}
+
+#[test]
+fn ffi_regents_offline_identity_contracts() {
+    use cloak_core::SiwaIdentityManager;
+    use cloak_core::regents_work::{AgentRequest, agent, run};
+
+    let tmp = TempDir::new().expect("identity directory");
+    let dir = tmp.path();
+    let identities = SiwaIdentityManager::with_local_key_store(dir, Default::default());
+    let record = identities
+        .create_identity("Local reviewer", None)
+        .expect("isolated identity");
+    let profile = SecurityProfile::PrivateCloud;
+    let request =
+        |op: &str| serde_json::from_value(json!({"op": op, "input": ""})).expect("work request");
+    let read = || {
+        let reply = smol::block_on(run(profile, true, true, None, request("identities"), dir))
+            .expect("read identities");
+        serde_json::to_value(reply).expect("work reply")["items"].clone()
+    };
+    let before = read();
+    assert_eq!(before.as_array().expect("identities").len(), 1);
+    assert_eq!(before[0]["input"], record.agent_id.to_string());
+    assert_eq!(before[0]["title"], "Local reviewer");
+    assert_eq!(before[0]["op"], "pair");
+    assert!(matches!(
+        smol::block_on(run(profile, true, true, None, request("fleets"), dir)),
+        Err(reason) if reason.contains("public lookups")
+    ));
+    let invoke = |req| smol::block_on(agent(profile, true, true, None, req, dir));
+    assert!(matches!(
+        invoke(AgentRequest::Create { input: "  ".into() }),
+        Err(reason) if reason.contains("1 to 80 characters")
+    ));
+    for req in [
+        AgentRequest::Pair {
+            input: record.agent_id,
+            code: "offline".into(),
+        },
+        AgentRequest::Status {
+            input: record.agent_id,
+        },
+    ] {
+        assert!(matches!(invoke(req), Err(reason) if reason.contains("pairing or status checks")));
+    }
+    assert_eq!(read(), before);
+    let tid = "parity_contracts::ffi_regents_offline_identity_contracts";
+    emit_ns_and_literals("regents_work", &["run"], tid);
+    emit_ns_and_literals("regents_agent", &["run"], tid);
+}
+
+#[test]
+fn ffi_dynamic_provider_contracts() {
+    use cloak_core::opengradient::{
+        OpenGradientError, OpenGradientSettlementMode,
+        service::{OpenGradientDispatchCtx, OpenGradientService},
+    };
+    use cloak_core::orbio::{
+        OrbioError,
+        policy::validate_incognito_openai_compat_request,
+        service::{OrbioDispatchCtx, OrbioService},
+    };
+    use cloak_core::spend_guard::{SpendLedger, SpendPolicy};
+
+    let tmp = TempDir::new().expect("provider directory");
+    let profile = SecurityProfile::LocalOnly;
+    let policy = SpendPolicy::default();
+    let ledger = Mutex::new(SpendLedger::open(None, 8));
+    let og = OpenGradientService::new(tmp.path().to_owned(), None);
+    assert_eq!(
+        og.settings().settlement_mode,
+        OpenGradientSettlementMode::Private
+    );
+    let ctx = OpenGradientDispatchCtx::fail_closed(profile, false, None, None, &policy, None);
+    smol::block_on(og.dispatch_shared_action(
+        "set_settlement_mode",
+        &json!({"settlementMode": "batch"}),
+        &ctx,
+    ))
+    .expect("save settlement mode")
+    .expect("recognized action");
+    let reopened = OpenGradientService::new(tmp.path().to_owned(), None);
+    assert_eq!(
+        reopened.settings().settlement_mode,
+        OpenGradientSettlementMode::BatchHashed
+    );
+    assert!(matches!(
+        smol::block_on(reopened.dispatch_shared_action("list_active_tees", &Value::Null, &ctx)),
+        Err(OpenGradientError::ProfileBlocked(_))
+    ));
+
+    let orbio = OrbioService::new(tmp.path().to_owned(), None);
+    let ctx = OrbioDispatchCtx::fail_closed(profile, false, &policy, &ledger);
+    assert!(matches!(
+        smol::block_on(orbio.dispatch_shared_action("list_private_models", &Value::Null, &ctx)),
+        Err(OrbioError::ProfileBlocked(_))
+    ));
+    let mut body =
+        json!({"messages": [{"role": "user", "content": "Local review"}], "max_tokens": 32});
+    assert_eq!(
+        validate_incognito_openai_compat_request(&body).expect("single turn"),
+        ("Local review".into(), Some(32))
+    );
+    body["stream"] = json!(true);
+    assert!(matches!(
+        validate_incognito_openai_compat_request(&body),
+        Err(OrbioError::CapabilityUnsupported(_))
+    ));
+    emit_all_pass(
+        &["ffi.namespace.opengradient", "ffi.namespace.orbio"],
+        "parity_contracts::ffi_dynamic_provider_contracts",
+    );
+}
+
+#[test]
+fn ffi_starfish_offline_reads_and_decoding() {
+    use cloak_core::starfish_live::{
+        decode_pq_chain_batch, decode_starfish_live_batch, fetch_pq_coverage,
+        fetch_starfish_live_status, summarize_pq_coverage_counts,
+    };
+
+    let profile = SecurityProfile::PrivateCloud;
+    let account = "0x1111111111111111111111111111111111111111";
+    let live = smol::block_on(fetch_starfish_live_status(profile, true, None, None));
+    let pq = smol::block_on(fetch_pq_coverage(profile, true, None, account, None));
+    assert_eq!(
+        live.expect_err("offline status").code,
+        "starfish_offline_blocked"
+    );
+    assert_eq!(
+        pq.expect_err("offline coverage").code,
+        "starfish_offline_blocked"
+    );
+    let no_tor = smol::block_on(fetch_starfish_live_status(profile, false, None, None));
+    assert_eq!(no_tor.expect_err("Tor required").code, "starfish_needs_tor");
+
+    let word = |n: u64| format!("0x{n:064x}");
+    let mut batch = vec![word(0); 22];
+    batch[3] = word(9);
+    batch[4] = word(4);
+    batch[6] = word(2); // Active verifier drop. The zero case underflows in the debug decoder.
+    batch[13..17].fill(format!("0x{}", "00".repeat(64)));
+    let status = decode_starfish_live_batch(&batch, "offline", 100).expect("live batch");
+    assert_eq!(status.pending_queue, 5);
+    assert_eq!(status.dropping_verifier, Some(1));
+
+    let mut entry = [0_u8; 256];
+    entry[95] = 1; // Registration time
+    entry[191] = 0xd1; // ML-DSA-44
+    let decode = |id, name, data| {
+        decode_pq_chain_batch(
+            id,
+            name,
+            "offline",
+            &format!("0x{}", hex::encode(data)),
+            "0x",
+        )
+        .expect("registry entry")
+    };
+    let registered = decode(1, "Ethereum", entry);
+    assert_eq!(registered.algorithm, "ML-DSA-44");
+    entry[255] = 2; // Contest time
+    let contested = decode(8453, "Base", entry);
+    assert_eq!(
+        summarize_pq_coverage_counts(&[registered, contested]),
+        (1, 1)
+    );
+    emit_ns_and_literals(
+        "starfish",
+        &["live_status", "pq_coverage"],
+        "parity_contracts::ffi_starfish_offline_reads_and_decoding",
+    );
+}
+
+#[test]
+fn ffi_imd_offline_contracts() {
+    use cloak_core::credentials::WalletSigningKey;
+    use cloak_core::imd::client::{BoxFuture, ImdClientError, ImdHttpTransport, ImdRawResponse};
+    use cloak_core::imd::eip712::{IMD_MAINNET_TOKEN, ImdPaymentError};
+    use cloak_core::imd::journal::{
+        ImdBearerCustody, ImdJournalError, ImdOperationJournal, ImdTokenSpendPolicy,
+        OrderPaymentTrack,
+    };
+    use cloak_core::imd::models::ImdRoute;
+    use cloak_core::imd::paid_flow::{
+        ApprovedSubmitContext, ApprovedSubmitParams, ImdPaidController, ImdPaidFlowError,
+        ImdPaidHttpTransport, ImdPaidRawResponse, PreflightCheckParams, QuoteRequestParams,
+    };
+    use cloak_core::imd::wallet::{
+        ImdEvmRpcTransport, ImdPermit2ApproveParams, ImdWalletError, fetch_mainnet_imd_status,
+        send_bounded_imd_permit2_approve,
+    };
+    use cloak_core::imd::{ImdController, ImdPolicyInput};
+    use cloak_core::storage::SecretStore;
+
+    const PAYER: &str = "0x1111111111111111111111111111111111111111";
+    const PAYEE: &str = "0x2222222222222222222222222222222222222222";
+    const BRIEF: &str = "Write a report on public transit schedules.";
+    const NOW: i64 = 1_790_000_000;
+
+    // Only these read, preflight and quote responses exist. No signing or broadcast transport.
+    struct InProcessImd;
+
+    impl ImdHttpTransport for InProcessImd {
+        fn get<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> BoxFuture<'a, Result<ImdRawResponse, ImdClientError>> {
+            Box::pin(async move {
+                let body = match path {
+                    "/version" => json!({"protocolVersion": 1}),
+                    "/requests/capabilities" => json!({"actions": []}),
+                    "/swarm" => json!({
+                        "at": NOW * 1000, "seats": {},
+                        "health": {"reachable": true, "agentsOnline": 3, "workingNow": 2},
+                    }),
+                    _ => panic!("unexpected inspection path {path}"),
+                };
+                Ok(ImdRawResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: body.to_string().into_bytes(),
+                })
+            })
+        }
+    }
+
+    fn response(body: Value) -> ImdPaidRawResponse {
+        ImdPaidRawResponse {
+            status: 200,
+            retry_after: None,
+            payment_required: None,
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    impl ImdPaidHttpTransport for InProcessImd {
+        fn get<'a>(
+            &'a self,
+            path: &'a str,
+            bearer: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<ImdPaidRawResponse, ImdPaidFlowError>> {
+            Box::pin(async move {
+                assert_eq!(path, format!("/requests/paid-by/{PAYER}"));
+                assert!(bearer.is_none());
+                Ok(response(json!({"orders": [{
+                    "orderId": "restored-1", "chainId": 1, "asset": IMD_MAINNET_TOKEN,
+                    "amount": "12", "payTo": PAYEE, "jobId": "204383f3-8cd8-46e6-9322-fb524100d0b5",
+                }]})))
+            })
+        }
+
+        fn post<'a>(
+            &'a self,
+            path: &'a str,
+            bearer: Option<&'a str>,
+            signature: Option<&'a str>,
+            body: &'a Value,
+        ) -> BoxFuture<'a, Result<ImdPaidRawResponse, ImdPaidFlowError>> {
+            Box::pin(async move {
+                assert!(signature.is_none());
+                assert_eq!(body["brief"], BRIEF);
+                let input_hash = format!("0x{}", "ab".repeat(32));
+                match path {
+                    "/requests/check" => {
+                        assert!(bearer.is_none());
+                        Ok(response(
+                            json!({"normalizedInputHash": input_hash, "planSummary": "One report"}),
+                        ))
+                    }
+                    "/requests/quote" => {
+                        assert!(bearer.is_some_and(|token| token.len() == 64));
+                        assert_eq!(body["normalizedInputHash"], input_hash);
+                        assert_eq!(body["payer"], PAYER);
+                        Ok(response(json!({
+                            "orderId": "order-1", "quoteId": "quote-1", "action": "job.open",
+                            "quoteHash": format!("0x{}", "cd".repeat(32)),
+                            "requesterScopeHash": format!("0x{}", "ef".repeat(32)),
+                            "chainId": 1, "asset": IMD_MAINNET_TOKEN, "amount": "10",
+                            "payTo": PAYEE, "expiresAt": NOW + 600,
+                        })))
+                    }
+                    _ => panic!("unexpected paid request {path}"),
+                }
+            })
+        }
+    }
+
+    impl ImdEvmRpcTransport for InProcessImd {
+        fn post_rpc<'a>(
+            &'a self,
+            payload: Value,
+        ) -> BoxFuture<'a, Result<Vec<u8>, ImdWalletError>> {
+            assert_eq!(payload.as_array().expect("status batch").len(), 4);
+            assert_eq!(payload[0]["method"], "eth_call");
+            assert_eq!(payload[1]["method"], "eth_call");
+            assert_eq!(payload[2]["method"], "eth_getBalance");
+            assert_eq!(payload[3]["method"], "eth_getCode");
+            Box::pin(async {
+                Ok(json!([
+                    {"id": 4, "result": "0x"}, {"id": 3, "result": "0x0"},
+                    {"id": 2, "result": "0x05"}, {"id": 1, "result": "0x2a"},
+                ])
+                .to_string()
+                .into_bytes())
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("IMD directory");
+    let dir = tmp.path();
+    let store = SecretStore::with_local_key_file(dir);
+    let policy = ImdPolicyInput {
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        via_tor: false,
+        tor_socks_proxy: None,
+    };
+    let net = policy.to_network_policy();
+    let live = || net.clone();
+    let now = chrono::DateTime::from_timestamp(NOW, 0).expect("fixture timestamp");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fresh = rt
+        .block_on(ImdController::inspect_with_transport(
+            dir,
+            &ImdRoute::Workers,
+            &policy,
+            &InProcessImd,
+            live,
+            None,
+        ))
+        .expect("inspect workers");
+    assert!(!fresh.from_cache);
+    assert_eq!(fresh.summary, "Swarm · 3 online · 2 working");
+    let offline = ImdPolicyInput {
+        offline_session_enforced: true,
+        ..policy
+    };
+    let cached = rt
+        .block_on(ImdController::inspect_or_cached_live(
+            dir,
+            &ImdRoute::Workers,
+            &offline,
+            || offline.to_network_policy(),
+            None,
+        ))
+        .expect("offline worker snapshot");
+    assert!(cached.from_cache);
+    assert_eq!(cached.page, fresh.page);
+    assert_eq!(cached.safe_chat_draft_fresh, fresh.safe_chat_draft_stale);
+
+    let status = rt
+        .block_on(fetch_mainnet_imd_status(&InProcessImd, PAYER, &net, live))
+        .expect("read balances");
+    assert_eq!(status.token_balance_atomic, "42");
+    assert_eq!(status.permit2_allowance_atomic, "5");
+    assert!(!status.has_minimum_gas);
+    let caps = ImdTokenSpendPolicy::with_mainnet_imd_caps(PAYEE, "20", "40").expect("test caps");
+    ImdOperationJournal::set_policy(dir, caps).expect("persist caps");
+    let key = WalletSigningKey::default();
+    let approval = ImdPermit2ApproveParams {
+        chain_id: 1,
+        token_address: IMD_MAINNET_TOKEN.into(),
+        expected_payer: PAYER.into(),
+        amount_atomic: "10".into(),
+        mainnet_opt_in: false,
+    };
+    assert!(matches!(
+        rt.block_on(send_bounded_imd_permit2_approve(
+            dir,
+            &InProcessImd,
+            &key,
+            &approval,
+            &net,
+            live
+        )),
+        Err(ImdWalletError::Journal(
+            ImdJournalError::MainnetOptInRequired
+        ))
+    ));
+
+    let local = ImdController::check_draft_disclosure("report", BRIEF, None, &[], &[])
+        .expect("review brief");
+    let check = PreflightCheckParams {
+        output_kind: "report",
+        brief: BRIEF,
+        public_source_url: None,
+        draft_check_token: &local.draft_check_token,
+        requested_goal_steps: None,
+        allow_purchased_child_jobs: false,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    let checked = rt
+        .block_on(ImdPaidController::check_request_preflight(
+            &InProcessImd,
+            &check,
+            &net,
+            live,
+            now,
+        ))
+        .expect("preflight");
+    assert_eq!(checked.plan_summary.as_deref(), Some("One report"));
+    let request = QuoteRequestParams {
+        output_kind: "report",
+        brief: BRIEF,
+        public_source_url: None,
+        normalized_input_hash: &checked.normalized_input_hash,
+        payer_address: PAYER,
+        requested_goal_steps: None,
+        allow_purchased_child_jobs: false,
+        mainnet_opt_in: true,
+    };
+    let mut prepared = rt
+        .block_on(ImdPaidController::request_quote(
+            dir,
+            &store,
+            &InProcessImd,
+            &request,
+            &net,
+            live,
+            now,
+        ))
+        .expect("prepare quote");
+    assert_eq!(prepared.review.amount_atomic, "10");
+    assert!(
+        ImdBearerCustody::load(dir, &store, &prepared.bearer_secret_id)
+            .expect("read sealed reference")
+            .is_some()
+    );
+    prepared.review.amount_atomic = "11".into();
+    let ctx = ApprovedSubmitContext {
+        data_dir: dir,
+        secret_store: &store,
+        http_transport: &InProcessImd,
+        rpc_transport: &InProcessImd,
+        wallet_key: &key,
+        initial_policy: &net,
+    };
+    let submit = ApprovedSubmitParams {
+        prepared: &prepared,
+        expected_reviewed_payload_hash: &prepared.reviewed_payload_hash,
+        mainnet_opt_in: false,
+        proposal_id: None,
+        now,
+    };
+    assert!(matches!(
+        rt.block_on(ImdPaidController::submit_approved_quote(
+            &ctx, &submit, live
+        )),
+        Err(ImdPaidFlowError::Payment(
+            ImdPaymentError::ReviewMutationDetected
+        ))
+    ));
+    assert!(
+        ImdOperationJournal::load_state(dir)
+            .expect("no submission")
+            .entries
+            .is_empty()
+    );
+
+    for expected in [1, 0] {
+        let merged = rt
+            .block_on(ImdPaidController::recover_orders_by_payer_remote(
+                dir,
+                &InProcessImd,
+                PAYER,
+                &net,
+                live,
+                now,
+            ))
+            .expect("recover orders");
+        assert_eq!(merged, expected);
+    }
+    let state = ImdOperationJournal::load_state(dir).expect("reopen journal");
+    assert_eq!(state.entries.len(), 1);
+    let restored = &state.entries[0];
+    assert_eq!(restored.order_id.as_deref(), Some("restored-1"));
+    assert!(
+        matches!(&restored.payment_track, OrderPaymentTrack::Confirmed { amount_atomic, .. } if amount_atomic == "12")
+    );
+    let blocked = offline.to_network_policy();
+    let reconciled = rt
+        .block_on(ImdPaidController::reconcile_operation_remote(
+            dir,
+            &store,
+            &InProcessImd,
+            &restored.operation_id,
+            &blocked,
+            || blocked.clone(),
+            now,
+        ))
+        .expect("settled order needs no remote read");
+    assert_eq!(&reconciled, restored);
+    emit_ns_and_literals(
+        "imd",
+        &[
+            "inspect",
+            "onchain_status",
+            "permit2_approve",
+            "preflight",
+            "quote",
+            "submit_approved",
+            "recover_paid_by",
+            "reconcile_order",
+        ],
+        "parity_contracts::ffi_imd_offline_contracts",
+    );
+}
+
+#[test]
+fn ffi_poidh_offline_contracts() {
+    use cloak_core::poidh::{
+        PoidhCanonicalId, PoidhError, PoidhExecuteTxRequest, PoidhFeedFilter, PoidhOpRecord,
+        PoidhOpStatus, PoidhPinProofRequest, PoidhPrepareTxRequest, PoidhRpcPolicy, PoidhTxAction,
+        dismiss_prepared_poidh_op, encode_withdraw_calldata, execute_prepared_poidh_tx,
+        fetch_poidh_account, fetch_poidh_bounties_feed, fetch_poidh_bounty_detail,
+        fetch_poidh_claim_media, list_poidh_drafts, list_poidh_ops, pin_scrubbed_proof_for_claim,
+        preflight_proof_bytes, prepare_poidh_tx, query_bounty_claims_on_chain, query_eth_usd_price,
+        query_pending_withdrawals, query_poidh_wallet_balance, reconcile_poidh_op,
+        save_poidh_draft, shield_step1_transfer_base_eth_tor, verify_bounty_on_chain,
+    };
+    use cloak_core::storage::write_owner_only_atomically;
+    use smol::block_on;
+
+    #[track_caller]
+    fn assert_offline<T>(result: Result<T, PoidhError>) {
+        assert!(
+            matches!(result, Err(PoidhError::Blocked(reason)) if reason.contains("Offline Session"))
+        );
+    }
+
+    let tmp = TempDir::new().expect("POIDH directory");
+    let dir = tmp.path();
+    let policy = PoidhRpcPolicy {
+        profile: SecurityProfile::PrivateCloud,
+        offline: true,
+        prefer_tor: true,
+        tor_socks_proxy: None,
+        rpc_url_override: None,
+        allow_loopback_rpc_for_test: false,
+    };
+    let id = PoidhCanonicalId::parse_link("https://poidh.xyz/base/bounty/1271").expect("v3 bounty");
+    let network = id.network;
+    let address = "0x1111111111111111111111111111111111111111";
+    let filter = PoidhFeedFilter {
+        network: Some(network),
+        ..Default::default()
+    };
+    assert_offline(block_on(fetch_poidh_bounties_feed(&filter, &policy)));
+    assert_offline(block_on(fetch_poidh_bounty_detail(&id, None, &policy)));
+    assert_offline(block_on(fetch_poidh_account(address, None, &policy)));
+    assert_offline(block_on(fetch_poidh_claim_media(
+        "https://example.com/proof.png",
+        &policy,
+    )));
+    assert_offline(block_on(query_bounty_claims_on_chain(&id, 0, &policy)));
+    assert_offline(block_on(verify_bounty_on_chain(&id, None, &policy)));
+    assert_offline(block_on(query_eth_usd_price(network, &policy)));
+    assert_offline(block_on(query_pending_withdrawals(
+        network, address, &policy,
+    )));
+    assert_offline(block_on(query_poidh_wallet_balance(
+        network, address, &policy,
+    )));
+    assert!(matches!(
+        block_on(query_poidh_wallet_balance(network, "bad-address", &policy)),
+        Err(PoidhError::InvalidAddress)
+    ));
+
+    let proof = dir.join("proof.txt");
+    let bytes = b"Public transit schedule";
+    fs::write(&proof, bytes).expect("save proof");
+    let (_, review) =
+        preflight_proof_bytes(bytes, "text/plain", "proof.txt", &[], &[]).expect("review proof");
+    assert!(review.ready);
+    let pin = PoidhPinProofRequest {
+        data_dir: dir,
+        file_path: &proof,
+        reviewed_sha256: &review.original_sha256,
+        claim_name: "Schedule",
+        claim_description: "Published schedule",
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        block_on(pin_scrubbed_proof_for_claim(&pin)),
+        Err(PoidhError::Wallet(reason)) if reason.contains("Configure Pinata")
+    ));
+    assert_eq!(fs::read(proof).expect("original proof"), bytes);
+
+    let draft = save_poidh_draft(
+        dir,
+        None,
+        network,
+        true,
+        "Schedule",
+        "Find a public schedule",
+        "100",
+    )
+    .expect("draft");
+    let prepare = PoidhPrepareTxRequest {
+        data_dir: dir,
+        action: PoidhTxAction::CreateOpenBounty {
+            network,
+            name: draft.name.clone(),
+            description: draft.description.clone(),
+            amount_wei: draft.amount_wei.clone(),
+        },
+        policy: &policy,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(matches!(
+        block_on(prepare_poidh_tx(&prepare)),
+        Err(PoidhError::Wallet(reason)) if reason.contains("Create a POIDH Work Wallet")
+    ));
+    assert!(matches!(
+        block_on(shield_step1_transfer_base_eth_tor(dir, address, "1", &policy)),
+        Err(PoidhError::Blocked(reason)) if reason.contains("require Tor")
+    ));
+    assert_eq!(list_poidh_drafts(dir).expect("preserved draft"), [draft]);
+    assert!(list_poidh_ops(dir).expect("no new transactions").is_empty());
+
+    // Restore an unsigned review and an interrupted broadcast from an isolated journal.
+    let selector = format!("0x{}", hex::encode(encode_withdraw_calldata()));
+    let prepared = PoidhOpRecord {
+        op_id: "review".into(),
+        status: PoidhOpStatus::Prepared,
+        action_kind: "withdraw".into(),
+        action_label: "Withdraw".into(),
+        network,
+        chain_id: id.chain_id,
+        contract_address: id.contract_address,
+        payer_address: address.into(),
+        canonical_bounty_url: None,
+        selector: selector.clone(),
+        calldata_hex: selector,
+        value_wei: "0".into(),
+        value_eth: "0".into(),
+        nonce: 1,
+        gas_limit: 50_000,
+        max_priority_fee_per_gas_wei: "1".into(),
+        max_fee_per_gas_wei: "2".into(),
+        estimated_max_fee_wei: "100000".into(),
+        estimated_max_fee_eth: "0.0000000000001".into(),
+        summary_lines: vec![],
+        reviewed_intent_hash: "a".repeat(64),
+        rpc_endpoint: "https://rpc.invalid".into(),
+        verified_via_tor: false,
+        created_at_utc: "2026-12-17T00:00:00Z".into(),
+        expires_at_utc: "2026-12-17T00:15:00Z".into(),
+        updated_at_utc: "2026-12-17T00:00:00Z".into(),
+        tx_hash: None,
+        block_number: None,
+        last_error: None,
+        proposed_by: None,
+        proposal_rationale: None,
+        policy_epoch: None,
+    };
+    let submitted = PoidhOpRecord {
+        op_id: "pending".into(),
+        status: PoidhOpStatus::Submitted,
+        tx_hash: Some(format!("0x{}", "bb".repeat(32))),
+        ..prepared.clone()
+    };
+    let journal = dir.join("poidh/ops.json");
+    let saved = serde_json::to_vec(&[&prepared, &submitted]).expect("serialize transactions");
+    write_owner_only_atomically(&journal, &saved).expect("seed journal");
+    let mut execute = PoidhExecuteTxRequest {
+        data_dir: dir,
+        op_id: &prepared.op_id,
+        reviewed_intent_hash: &prepared.reviewed_intent_hash,
+        human_approved: false,
+        policy: &policy,
+    };
+    assert!(matches!(
+        block_on(execute_prepared_poidh_tx(&execute)),
+        Err(PoidhError::Blocked(reason)) if reason.contains("human approval")
+    ));
+    execute.human_approved = true;
+    assert_offline(block_on(execute_prepared_poidh_tx(&execute)));
+    assert_eq!(
+        block_on(reconcile_poidh_op(dir, &prepared.op_id, &policy)).expect("unsigned review"),
+        prepared
+    );
+    assert_offline(block_on(reconcile_poidh_op(dir, &submitted.op_id, &policy)));
+    assert_eq!(fs::read(journal).expect("unchanged transactions"), saved);
+    assert!(dismiss_prepared_poidh_op(dir, &prepared.op_id).expect("dismiss review"));
+    assert_eq!(
+        list_poidh_ops(dir).expect("pending transaction retained"),
+        [submitted]
+    );
+
+    emit_ns_and_literals(
+        "poidh",
+        &[
+            "bounty_claims",
+            "eth_usd_price",
+            "execute_tx",
+            "fetch_account",
+            "fetch_detail",
+            "fetch_feed",
+            "fetch_media",
+            "pending_withdrawals",
+            "pin_proof",
+            "prepare_tx",
+            "reconcile_op",
+            "shield_step1_transfer_tor",
+            "verify_bounty",
+            "wallet_balance",
+        ],
+        "parity_contracts::ffi_poidh_offline_contracts",
+    );
 }
