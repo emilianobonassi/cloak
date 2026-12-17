@@ -17,6 +17,7 @@ use super::schema::{
     check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
 use crate::spheres::local::{LocalUiState, local_ui_entity};
+use crate::spheres::settings::SettingsAnchor;
 use crate::state::{
     AbortSlot, AppSession, CancelTask, CloakSphere, GuardToken, HostReadOnlyStore, spawn_guarded,
 };
@@ -3722,9 +3723,14 @@ impl WorkWorkbenchView {
         self.open_proposal_for_row(&row, cx);
     }
 
-    pub(crate) fn open_global_settings(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(crate) fn open_global_settings(
+        &mut self,
+        anchor: SettingsAnchor,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if let Some(ws) = self.workspace.upgrade() {
-            ws.update(cx, |ws, cx| ws.select_sphere(CloakSphere::Settings, w, cx));
+            ws.update(cx, |ws, cx| ws.open_settings_at(anchor, w, cx));
         }
     }
 }

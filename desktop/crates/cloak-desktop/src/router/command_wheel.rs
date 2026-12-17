@@ -2,7 +2,7 @@
 //! (`0.11.5` parity with `CommandWheelModel.swift`, `CommandWheel.swift`, `commandWheel.ts`,
 //! and `CommandWheelWindow.tsx`).
 
-use crate::router::from_core_profile;
+use crate::router::{cloud_settings_anchor, from_core_profile};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
 use cloak_core::scrub_engine::ScrubEngine;
@@ -13,8 +13,8 @@ use cloak_desktop_service::{
 };
 use cloak_platform::chrome::{
     CloakDestination, CommandWheelContext, QuickBarModel, RadialCommandWheelGeometry,
-    RadialCommandWheelSnapshot, SettingsSubRoute, ShellCommand, TransientSurfaceKind,
-    TransientWindowManager, WheelActionItem, WheelHit, WheelPlatform, WheelSector, WheelTint,
+    RadialCommandWheelSnapshot, ShellCommand, TransientSurfaceKind, TransientWindowManager,
+    WheelActionItem, WheelHit, WheelPlatform, WheelSector, WheelTint,
 };
 use cloak_ui_kit::{PrivacyBadgeTone, human_plural, privacy_pill};
 use gpui_kit::TestSupportExt as _;
@@ -747,9 +747,9 @@ impl WorkspaceWindow {
         let (profile, offline) = self.live_posture_core(cx);
         if offline || !profile.allows_any_cloud() {
             let reason = if offline {
-                "Cloud Chat is paused while Offline Session is active. Disable Offline Session in Settings -> General."
+                "Turn off Offline Session to use Cloud Chat."
             } else {
-                "Cloud Chat is off under Local only. Change Security Profile in Settings -> General to enable cloud chats."
+                "Choose Anon only or All modes in Connections to use Cloud Chat."
             };
             self.record_shell_hud_notice(
                 "cloak.chat.cloud_blocked",
@@ -758,13 +758,7 @@ impl WorkspaceWindow {
                 reason,
                 cx,
             );
-            return self.navigate_destination(
-                CloakDestination::Settings {
-                    sub: SettingsSubRoute::General,
-                },
-                window,
-                cx,
-            );
+            return self.open_settings_at(cloud_settings_anchor(offline), window, cx);
         }
         let (route_id, title) = match profile {
             SecurityProfile::AnonCloud => ("zkapi", "Anon Cloud Chat"),
@@ -813,13 +807,8 @@ impl WorkspaceWindow {
         let prev_id = self.save_active_chat_draft(window, cx);
         let Some(new_id) = self.new_thread_on_route(route_id, title, None) else {
             self.restore_chat_thread(&prev_id);
-            return self.navigate_destination(
-                CloakDestination::Settings {
-                    sub: SettingsSubRoute::General,
-                },
-                window,
-                cx,
-            );
+            let (_, offline) = self.live_posture_core(cx);
+            return self.open_settings_at(cloud_settings_anchor(offline), window, cx);
         };
         self.show_new_chat(new_id, window, cx)
     }

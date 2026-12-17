@@ -566,7 +566,7 @@ impl WorkWorkbenchView {
             .when_some(b.cta_label, |el, lbl| {
                 let id = format!("work-readiness-cta-{}", b.code);
                 let cb = cx.listener(move |this, _, w, cx| match kind {
-                    ReadinessActionKind::OpenSettings => this.open_global_settings(w, cx),
+                    ReadinessActionKind::OpenSettings(anchor) => this.open_global_settings(anchor, w, cx),
                     ReadinessActionKind::ReconcileAll => this.batch_reconcile_active_tab(cx),
                     ReadinessActionKind::ClearCollision => {
                         if !this.session.read(cx).locked {

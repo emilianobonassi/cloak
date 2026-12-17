@@ -10,6 +10,7 @@ mod state;
 
 use self::schema::{CloudProviderKey, CloudTab, build_provider_schemas, visible_cloud_tabs};
 use self::state::{CloudSphereGlobal, CloudUiState};
+use crate::router::cloud_settings_anchor;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::provider_registry::ProviderRegistry;
 use cloak_core::security_profile::SecurityProfile;
@@ -266,6 +267,17 @@ impl WorkspaceWindow {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let title = pick(offline, "Strict Offline Session is active", "Local only mode is active");
+                let hint = pick(
+                    offline,
+                    "Turn off Offline Session before choosing a cloud provider.",
+                    "Choose Anon only or All modes in Connections to use cloud providers.",
+                );
+                let settings = Button::new("cloud-open-settings")
+                    .small()
+                    .label("Open Settings")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_settings_at(cloud_settings_anchor(offline), window, cx);
+                    }));
                 let summary = format!(
                     "Bundled provider catalog (rev {revision} · {} cloud groups · {model_count} catalog models)",
                     CloudProviderKey::ALL.len()
@@ -275,13 +287,9 @@ impl WorkspaceWindow {
                         .child(banner(
                             NoticeTone::SecurityOrange,
                             title,
-                            concat!(
-                                "All cloud inference providers, funding rails, and cross-rail ",
-                                "bridges are disabled and cleared. Switch Security Profile in ",
-                                "Settings to enable Anonymous cloud (Anon Inference) or Private cloud."
-                            ),
+                            format!("Cloud providers, funding and transfers are paused. {hint}"),
                             cx,
-                        ))
+                        ).child(h_flex().child(settings)))
                         .child(
                             card_box("cloud-catalog-summary", cx)
                                 .gap_1p5()

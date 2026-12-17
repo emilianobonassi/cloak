@@ -2,7 +2,9 @@
 //! `ApprovalBindingV3` review model, isolated Taskmarket chat drafts, Visa Tempo
 //! collision guard, Pearl durable UTC spend ledger, and dev-only `/break-ui` datasets.
 
+use crate::router::cloud_settings_anchor;
 use crate::spheres::local::{notebook_trust_label, runtime_kind_label};
+use crate::spheres::settings::SettingsAnchor;
 use cloak_core::app_platform::MalibuHostProposal;
 use cloak_core::arkhai::{
     AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiEvidenceState, ArkhaiProposalStatus,
@@ -375,16 +377,16 @@ pub enum BlockerSeverity {
     Advisory,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReadinessActionKind {
-    OpenSettings,
+    OpenSettings(SettingsAnchor),
     ReviewProposal,
     ReconcileAll,
     ClearCollision,
     None,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ActionBlocker {
     pub code: &'static str,
     pub severity: BlockerSeverity,
@@ -1636,7 +1638,10 @@ pub fn evaluate_action_graph(i: ActionGraphInput) -> Vec<ActionBlocker> {
             Blk,
             "Network actions paused by global privacy mode".into(),
             d,
-            Some(("Open Settings", A::OpenSettings)),
+            Some((
+                "Open Settings",
+                A::OpenSettings(cloud_settings_anchor(i.offline)),
+            )),
             N::SecurityOrange,
         );
     }
@@ -1646,7 +1651,7 @@ pub fn evaluate_action_graph(i: ActionGraphInput) -> Vec<ActionBlocker> {
             Adv,
             "Tor required for Step-1 shield transfer".into(),
             "POIDH Step-1 shield routes strictly over Tor with zero clearnet fallback.".into(),
-            Some(("Open Settings", A::OpenSettings)),
+            Some(("Open Settings", A::OpenSettings(SettingsAnchor::Tor))),
             N::SecurityOrange,
         );
     }

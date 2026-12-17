@@ -32,6 +32,14 @@ pub fn from_core_profile(profile: SecurityProfile) -> ShellSecurityProfile {
     }
 }
 
+pub(crate) fn cloud_settings_anchor(offline: bool) -> SettingsAnchor {
+    if offline {
+        SettingsAnchor::OfflineSession
+    } else {
+        SettingsAnchor::Connections
+    }
+}
+
 const MAX_NAV_HISTORY: usize = 50;
 
 fn destination_sphere(dest: &CloakDestination) -> Option<CloakSphere> {
@@ -856,6 +864,9 @@ impl WorkspaceWindow {
             return false;
         }
         match cmd {
+            ShellCommand::Navigate(CloakDestination::Settings {
+                sub: SettingsSubRoute::StatusAndProofs,
+            }) => self.open_settings_at(SettingsAnchor::TrustProofs, window, cx),
             ShellCommand::Navigate(dest) => self.navigate_destination(dest, window, cx),
             ShellCommand::ToggleCommandWheel => {
                 self.toggle_command_wheel(window, cx);
@@ -1035,13 +1046,7 @@ impl WorkspaceWindow {
                     h.last_notification = Some(note);
                     cx.notify();
                 });
-                let _ = self.navigate_destination(
-                    CloakDestination::Settings {
-                        sub: SettingsSubRoute::General,
-                    },
-                    window,
-                    cx,
-                );
+                self.open_settings_at(SettingsAnchor::Updates, window, cx);
             }
             TrayMenuAction::Quit => {
                 crate::spheres::chat::saved_work::request_quit(self.service.clone(), cx);

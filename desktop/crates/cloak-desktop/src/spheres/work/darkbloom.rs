@@ -5,6 +5,7 @@
 use super::pick;
 use super::schema::{WorkItemRow, WorkTabId};
 use super::state::{Cx, WorkWorkbenchView};
+use crate::router::cloud_settings_anchor;
 use crate::state::{AbortSlot, AppSession, CloakSphere};
 use cloak_core::app_platform::{DomainMcpCallContext, read_bounded_json};
 use cloak_core::darkbloom_mcp::dispatch_darkbloom_mcp_tool;
@@ -2069,7 +2070,10 @@ impl WorkWorkbenchView {
                 self.darkbloom.sub_tab = t;
                 cx.notify();
             }
-            C::Settings(_) => self.open_global_settings(w, cx),
+            C::Settings(_) => {
+                let offline = self.session.read(cx).offline_session_enforced;
+                self.open_global_settings(cloud_settings_anchor(offline), w, cx);
+            }
             C::LocalModels(_) => {
                 if let Some(ws) = self.workspace.upgrade() {
                     let (t, r) = ("Work → Darkbloom", "cloak://work/darkbloom");
