@@ -97,6 +97,7 @@ struct PearlWorkspaceView: View {
             .textSelection(.enabled)
         }
         .task(id: policyTaskKey) {
+            store.teardownIfBlocked(settings: settings)
             guard isVisible else { return }
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive {

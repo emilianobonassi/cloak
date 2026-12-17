@@ -881,14 +881,23 @@ public enum PearlFormatting {
     }
 
     public static func summarizeTelemetry(receipts: [PearlUsageReceiptDTO], customBaseURL: String?) -> PearlTelemetrySummaryDTO {
+        func satAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+            let (sum, ov) = a.addingReportingOverflow(b)
+            return ov ? .max : sum
+        }
         let lats = receipts.compactMap { $0.latencyMs.flatMap { $0 > 0 ? $0 : nil } }
-        let promptSum = receipts.reduce(UInt64(0)) { $0 &+ ($1.promptTokens ?? 0) }
-        let cachedSum = receipts.reduce(UInt64(0)) { $0 &+ ($1.cachedPromptTokens ?? 0) }
+        let promptSum = receipts.reduce(UInt64(0)) { satAdd($0, $1.promptTokens ?? 0) }
+        let cachedSum = receipts.reduce(UInt64(0)) { satAdd($0, $1.cachedPromptTokens ?? 0) }
         let verified = receipts.filter { $0.residencyVerified(customBaseURL: customBaseURL) }.count
-        let masked = receipts.reduce(UInt64(0)) { $0 &+ UInt64($1.maskedCount) }
-        let pct = (promptSum > 0 && cachedSum > 0) ? UInt8(min(100, (min(cachedSum, promptSum) * 100) / promptSum)) : nil
+        let masked = receipts.reduce(UInt64(0)) { satAdd($0, UInt64($1.maskedCount)) }
+        let pct: UInt8? = (promptSum > 0 && cachedSum > 0) ? {
+            let capped = min(cachedSum, promptSum)
+            let (num, ov) = capped.multipliedReportingOverflow(by: 100)
+            let raw = ov ? capped / max(1, promptSum / 100) : num / promptSum
+            return UInt8(min(100, raw))
+        }() : nil
         return PearlTelemetrySummaryDTO(
-            avgLatencyMs: lats.isEmpty ? nil : max(1, lats.reduce(0, &+) / UInt64(lats.count)), cacheHitPct: pct,
+            avgLatencyMs: lats.isEmpty ? nil : max(1, lats.reduce(0, satAdd) / UInt64(lats.count)), cacheHitPct: pct,
             cachedTokensSaved: cachedSum, verifiedReceiptCount: verified,
             totalReceiptCount: receipts.count, totalPrivacyMasked: masked
         )

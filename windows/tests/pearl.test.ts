@@ -124,4 +124,14 @@ test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, T
   assert.match(pearlView, /grok-build/);
   assert.match(pearlView, /residencyVerified/);
   assert.match(pearlView, /Local AI \(\$0\.00\)|Local AI \$0\.00/);
+  // Watchdog #2 P1-1 / P1-2 / P2 invariants.
+  assert.match(pearlRs, /"pearl_rate_limited"/);
+  assert.match(pearlRs, /tokio::sync::watch/);
+  assert.match(pearlRs, /stream_err_code/);
+  assert.match(pearlRs, /saw_completed/);
+  assert.match(pearlRs, /pub\(crate\) fn cancel_active_playground/);
+  assert.match(libRs, /crate::pearl::cancel_active_playground\(&runtime\.data_dir\)/);
+  assert.match(pearlView, /cancelActiveRun/);
+  assert.match(pearlView, /previewGenRef/);
+  assert.match(pearlView, /residencyVerified \?\? false/);
 });

@@ -1064,17 +1064,22 @@ pub fn pearl_active_spend_summary(data_dir: &Path, now: DateTime<Utc>) -> PearlS
 }
 
 pub fn pearl_reset_session_spend(data_dir: &Path, now: DateTime<Utc>) -> PearlSpendSummary {
-    let key = canonical_pearl_dir(data_dir);
-    {
+    with_synced_pearl_state(data_dir, now, |state| {
+        let key = canonical_pearl_dir(data_dir);
         let mut map = lock_unpoison(pearl_inflight_map());
         if let Some(entry) = map.get_mut(&key) {
             entry.session_settled_micro_usd = 0;
-            if entry.reservations.is_empty() {
-                map.remove(&key);
-            }
+            if entry.reservations.is_empty() { map.remove(&key); }
         }
-    }
-    pearl_active_spend_summary(data_dir, now)
+        let (active_turns, in_flight, session_settled) = active_inflight_totals(&map, &key);
+        let settled = state.settled_today_micro_usd(now);
+        PearlSpendSummary {
+            utc_day: pearl_utc_day(now), settled_today_micro_usd: settled,
+            in_flight_reserved_micro_usd: in_flight, effective_today_micro_usd: settled.saturating_add(in_flight),
+            session_settled_micro_usd: session_settled, session_effective_micro_usd: session_settled.saturating_add(in_flight),
+            active_turns, daily_spend: state.daily_spend,
+        }
+    })
 }
 
 pub fn pearl_reserve_turn(

@@ -377,10 +377,19 @@ struct PearlB9ConcurrencyTests {
             residency: .enterpriseEu, viaTor: true,
             dailySpendCapMicroUsd: 1_000_000, sessionSpendCapMicroUsd: 200_000, perRequestCapMicroUsd: 500_000
         )
-        struct SaveP: Encodable { let dataDir: String; let profile: PearlConnectionProfileDTO }
-        let _: PearlPersistedStateDTO = try CloakFFI.invoke("pearl.save_profile", params: SaveP(dataDir: dir.path, profile: profile))
+        struct SaveP: Encodable {
+            let dataDir: String
+            let profile: PearlConnectionProfileDTO
+        }
+        let _: PearlPersistedStateDTO = try CloakFFI.invoke(
+            "pearl.save_profile", params: SaveP(dataDir: dir.path, profile: profile)
+        )
 
-        struct PreviewP: Encodable { let dataDir: String; let systemPrompt: String; let userPrompt: String }
+        struct PreviewP: Encodable {
+            let dataDir: String
+            let systemPrompt: String
+            let userPrompt: String
+        }
         let prevOk: PearlEgressPreviewDTO = try CloakFFI.invoke(
             "pearl.preview_egress",
             params: PreviewP(dataDir: dir.path, systemPrompt: "Sys", userPrompt: "Mail alice@example.com")
@@ -394,9 +403,19 @@ struct PearlB9ConcurrencyTests {
         )
         #expect(!prevBlocked.allowed && !prevBlocked.blockedSecrets.isEmpty)
 
-        struct ResP: Encodable { let dataDir: String; let estimatedMicroUsd: UInt64 }
-        let r1: PearlTurnReservationDTO = try CloakFFI.invoke("pearl.reserve_turn", params: ResP(dataDir: dir.path, estimatedMicroUsd: 180_000))
-        struct SetP: Encodable { let dataDir: String; let reservationId: UInt64; let sentToUpstream: Bool; let receipt: PearlUsageReceiptDTO? }
+        struct ResP: Encodable {
+            let dataDir: String
+            let estimatedMicroUsd: UInt64
+        }
+        let r1: PearlTurnReservationDTO = try CloakFFI.invoke(
+            "pearl.reserve_turn", params: ResP(dataDir: dir.path, estimatedMicroUsd: 180_000)
+        )
+        struct SetP: Encodable {
+            let dataDir: String
+            let reservationId: UInt64
+            let sentToUpstream: Bool
+            let receipt: PearlUsageReceiptDTO?
+        }
         let _: PearlTurnSettlementDTO = try CloakFFI.invoke(
             "pearl.settle_turn",
             params: SetP(dataDir: dir.path, reservationId: r1.reservationId, sentToUpstream: true, receipt: euOk)
@@ -406,18 +425,39 @@ struct PearlB9ConcurrencyTests {
         )
         #expect((afterReset.sessionSettledMicroUsd ?? 0) == 0 && afterReset.settledTodayMicroUsd == 100_000)
 
+        // Overflow-safe telemetry aggregation on huge token counts.
+        let huge = PearlUsageReceiptDTO(
+            residency: .global, endpointHost: "inference.pearlresearch.ai", modelId: "pearl/m",
+            promptTokens: UInt64.max, cachedPromptTokens: UInt64.max / 2,
+            status: "completed", latencyMs: UInt64.max, redactedSummary: "huge"
+        )
+        let hugeTel = PearlFormatting.summarizeTelemetry(receipts: [huge, huge], customBaseURL: nil)
+        #expect(hugeTel.cacheHitPct == 100 || hugeTel.cacheHitPct == 50)
+        #expect(hugeTel.avgLatencyMs == UInt64.max / 2)
+
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let pearlStore = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlStore.swift"), encoding: .utf8)
-        let pearlView = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlWorkspaceView.swift"), encoding: .utf8)
-        let localWork = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift"), encoding: .utf8)
+        let pearlStore = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlStore.swift"), encoding: .utf8
+        )
+        let pearlView = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlWorkspaceView.swift"), encoding: .utf8
+        )
+        let localWork = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift"),
+            encoding: .utf8
+        )
         for agentID in ["claude-code", "codex", "hermes", "grok-build", "opencode", "aider", "continue", "cline"] {
             #expect(pearlStore.contains("\"\(agentID)\""))
         }
         #expect(pearlStore.contains("pearl.preview_egress"))
         #expect(pearlStore.contains("pearl.reset_session_spend"))
+        #expect(pearlStore.contains("func teardownIfBlocked(settings: AppSettings)"))
         #expect(pearlView.contains("let isVisible: Bool"))
         #expect(pearlView.contains("guard isVisible else { return }"))
+        let tdIdx = try #require(pearlView.range(of: "store.teardownIfBlocked(settings: settings)")?.lowerBound)
+        let visIdx = try #require(pearlView.range(of: "guard isVisible else { return }")?.lowerBound)
+        #expect(tdIdx < visIdx, "Hidden-view policy teardown must execute before guard isVisible")
         #expect(localWork.contains("PearlWorkspaceView(settings: settings, supervisor: supervisor, isVisible: isVisible)"))
     }
 }

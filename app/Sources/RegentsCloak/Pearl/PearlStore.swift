@@ -82,6 +82,7 @@ final class PearlStore {
     @ObservationIgnored private var activeSendTask: Task<Void, Never>?
     @ObservationIgnored private var hasLoadedInitial = false
     @ObservationIgnored private var visionAttachmentGen: UInt64 = 0
+    @ObservationIgnored private var previewGen: UInt64 = 0
 
     private var dataDir: String { Launch.layout.support.path }
     var effectiveModels: [PearlModelRecordDTO] { catalogState.snapshot?.models ?? [] }
@@ -152,16 +153,20 @@ final class PearlStore {
         await refreshWiringStatuses()
     }
 
+    func teardownIfBlocked(settings: AppSettings) {
+        guard let block = cloudBlock(for: settings) else { return }
+        invalidateInFlightWork()
+        connectionState = .profileBlocked(block.message)
+        if case .streaming(let c, let r, _) = streamState {
+            streamState = .clientStopped(content: c, reasoning: r)
+        } else if case .preparing = streamState {
+            streamState = .failed(code: block.code, message: block.message, preCharge: true)
+        }
+    }
+
     func handlePolicyChange(settings: AppSettings) async {
         if !hasLoadedInitial { await loadInitial(settings: settings) }
-        if let block = cloudBlock(for: settings) {
-            invalidateInFlightWork()
-            if case .streaming(let c, let r, _) = streamState {
-                streamState = .clientStopped(content: c, reasoning: r)
-            } else if case .preparing = streamState {
-                streamState = .failed(code: block.code, message: block.message, preCharge: true)
-            }
-        }
+        teardownIfBlocked(settings: settings)
         await refreshKeyStatus(settings: settings)
         await refreshSpendSummary()
     }
@@ -232,19 +237,22 @@ final class PearlStore {
 
     func previewEgress(settings: AppSettings) async {
         guard !previewingEgress else { return }
+        previewGen &+= 1
+        let myGen = previewGen
         previewingEgress = true
         errorNotice = nil
         defer { previewingEgress = false }
         let pol = settings.doorPrivacyPolicy
         let prompt = promptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            lastEgressPreview = try await invokeRawFFI("pearl.preview_egress", payload: [
+            let res: PearlEgressPreviewDTO = try await invokeRawFFI("pearl.preview_egress", payload: [
                 "dataDir": dataDir, "modelId": profile.selectedModelId ?? "",
                 "systemPrompt": systemPromptDraft, "userPrompt": prompt.isEmpty ? "Preview prompt check" : promptDraft,
                 "blockSecrets": pol.blockSecrets, "maskEntities": pol.maskEntities, "privateTerms": pol.privateTerms,
             ])
+            if previewGen == myGen { lastEgressPreview = res }
         } catch {
-            errorNotice = error.localizedDescription
+            if previewGen == myGen { errorNotice = error.localizedDescription }
         }
     }
 
@@ -255,6 +263,8 @@ final class PearlStore {
 
     private func invalidateInFlightWork() {
         generations.invalidateAll()
+        previewGen &+= 1
+        lastEgressPreview = nil
         activeSendTask?.cancel()
         activeSendTask = nil
     }
@@ -739,9 +749,10 @@ final class PearlStore {
             let ffi = error as? CloakFFIError
             let code = ffi?.code ?? "pearl_spend_cap_exceeded"
             let msg = ffi?.message ?? error.localizedDescription
+            guard generations.isCurrentSend(gen) else { return nil }
             if isRepair {
                 repairNotice = "Auto-repair skipped (\(code == "pearl_concurrency_limit" ? "concurrency limit" : "spend cap")): \(msg)"
-            } else if generations.isCurrentSend(gen) {
+            } else {
                 failPreCharge(code, msg)
             }
             return nil

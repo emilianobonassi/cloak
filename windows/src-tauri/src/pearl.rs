@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -23,26 +22,47 @@ use cloak_core::{
 use cloak_door::{CloudRouteSettings, StreamEvent, StreamToolCall};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::{AppError, CloakRuntime, lock_state};
 
-struct CancelToken {
-    cancelled: AtomicBool,
-    notify: Notify,
+struct ActiveCancelGuard {
+    data_dir: PathBuf,
+    tx: Arc<watch::Sender<bool>>,
 }
 
-impl CancelToken {
-    fn new() -> Arc<Self> { Arc::new(Self { cancelled: AtomicBool::new(false), notify: Notify::new() }) }
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+impl ActiveCancelGuard {
+    fn register(data_dir: PathBuf) -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        let tx = Arc::new(tx);
+        if let Ok(mut map) = active_playground_cancels().lock()
+            && let Some(prev) = map.insert(data_dir.clone(), Arc::clone(&tx))
+        {
+            let _ = prev.send(true);
+        }
+        (Self { data_dir, tx }, rx)
     }
 }
 
-fn active_playground_cancels() -> &'static Mutex<HashMap<PathBuf, Arc<CancelToken>>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<CancelToken>>>> = OnceLock::new();
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_playground_cancels().lock()
+            && map.get(&self.data_dir).is_some_and(|cur| Arc::ptr_eq(cur, &self.tx))
+        {
+            map.remove(&self.data_dir);
+        }
+    }
+}
+
+fn active_playground_cancels() -> &'static Mutex<HashMap<PathBuf, Arc<watch::Sender<bool>>>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<watch::Sender<bool>>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn cancel_active_playground(data_dir: &std::path::Path) {
+    if let Ok(map) = active_playground_cancels().lock() && let Some(tx) = map.get(data_dir) {
+        let _ = tx.send(true);
+    }
 }
 
 fn door_urls(rt: &CloakRuntime) -> (String, String) {
@@ -85,9 +105,9 @@ pub(crate) fn is_pearl_pre_charge_code(code: &str) -> bool {
         code,
         "pearl_not_configured" | "pearl_unauthorized" | "pearl_credit_exhausted"
             | "pearl_residency_mismatch" | "pearl_profile_blocked" | "pearl_model_not_found"
-            | "pearl_bad_request" | "pearl_spend_cap_exceeded" | "pearl_concurrency_limit"
-            | "pearl_tor_required" | "pearl_redirect_refused" | "pearl_schema_invalid"
-            | "pearl_unsupported_control" | "network_gate_blocked"
+            | "pearl_bad_request" | "pearl_rate_limited" | "pearl_spend_cap_exceeded"
+            | "pearl_concurrency_limit" | "pearl_tor_required" | "pearl_redirect_refused"
+            | "pearl_schema_invalid" | "pearl_unsupported_control" | "network_gate_blocked"
     )
 }
 
@@ -103,24 +123,37 @@ pub(crate) fn reserve_pearl_chat_turn(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn settle_pearl_turn_with_profile(
+    guard: &mut Option<PearlReservationGuard>, profile: &PearlConnectionProfile,
+    catalog_state: &PearlPersistedState, model_id: &str, served_host: Option<&str>,
+    upstream_request_id: Option<&str>, usage: Option<&NormalizedTokenUsage>,
+    status: &str, partial_stream: bool, client_stopped: bool, raw_summary: &str,
+) {
+    let Some(mut active) = guard.take() else { return; };
+    let fallback = profile.resolved_base_url().map(|u| https_host_of(&u))
+        .unwrap_or_else(|_| "inference.pearlresearch.ai".into());
+    let endpoint_host = served_host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback.as_str());
+    let estimated_micro_usd = usage.and_then(|u| {
+        estimate_pearl_turn_micro_usd(catalog_state, model_id, u.prompt_tokens.unwrap_or(0), u.completion_tokens.unwrap_or(0))
+    });
+    let receipt = PearlUsageReceipt::new_redacted(profile, PearlReceiptInput {
+        endpoint_host, model_id, upstream_request_id, usage, estimated_micro_usd,
+        status, partial_stream, client_stopped, raw_summary, ..Default::default()
+    });
+    let _ = active.settle_with_receipt(receipt);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_pearl_chat_turn(
     guard: &mut Option<PearlReservationGuard>, data_dir: &std::path::Path, model_id: &str,
     served_host: Option<&str>, upstream_request_id: Option<&str>, usage: Option<&NormalizedTokenUsage>,
     status: &str, partial_stream: bool, client_stopped: bool, raw_summary: &str,
 ) {
-    let Some(mut active) = guard.take() else { return; };
     let state = load_pearl_state(data_dir);
-    let fallback = state.profile.resolved_base_url().map(|u| https_host_of(&u))
-        .unwrap_or_else(|_| "inference.pearlresearch.ai".into());
-    let endpoint_host = served_host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback.as_str());
-    let estimated_micro_usd = usage.and_then(|u| {
-        estimate_pearl_turn_micro_usd(&state, model_id, u.prompt_tokens.unwrap_or(0), u.completion_tokens.unwrap_or(0))
-    });
-    let receipt = PearlUsageReceipt::new_redacted(&state.profile, PearlReceiptInput {
-        endpoint_host, model_id, upstream_request_id, usage, estimated_micro_usd,
-        status, partial_stream, client_stopped, raw_summary, ..Default::default()
-    });
-    let _ = active.settle_with_receipt(receipt);
+    settle_pearl_turn_with_profile(
+        guard, &state.profile, &state, model_id, served_host,
+        upstream_request_id, usage, status, partial_stream, client_stopped, raw_summary,
+    );
 }
 
 pub(crate) fn release_pearl_chat_turn_pre_charge(guard: &mut Option<PearlReservationGuard>) {
@@ -188,7 +221,7 @@ pub async fn pearl_action(
         "save_profile" => {
             let patch_opt = p.get("patch").and_then(Value::as_object).cloned();
             let full_opt = p.get("profile").cloned();
-            let saved_profile: PearlConnectionProfile = mutate_pearl_state(&rt.data_dir, |state| {
+            let (saved_profile, endpoint_changed): (PearlConnectionProfile, bool) = mutate_pearl_state(&rt.data_dir, |state| {
                 let mut next: PearlConnectionProfile = if let Some(patch) = patch_opt {
                     let mut merged = serde_json::to_value(&state.profile)
                         .map_err(|e| cloak_core::PearlError::Storage(e.to_string()))?;
@@ -205,13 +238,15 @@ pub async fn pearl_action(
                     next.custom_base_url = Some(validate_custom_base_url(next.custom_base_url.as_deref().unwrap_or(""))?);
                 }
                 next.max_concurrency = next.effective_concurrency();
-                if state.profile.residency != next.residency || state.profile.custom_base_url != next.custom_base_url {
+                let changed = state.profile.residency != next.residency || state.profile.custom_base_url != next.custom_base_url;
+                if changed {
                     state.cached_catalog = None;
                 }
                 state.profile = next.clone();
-                Ok(next)
+                Ok((next, changed))
             })
             .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+            if endpoint_changed { cancel_active_playground(&rt.data_dir); }
 
             let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
                 cfg.pearl_residency = saved_profile.residency;
@@ -309,9 +344,7 @@ pub async fn pearl_action(
             serde_json::to_value(preview).map_err(|e| AppError::Runtime(e.to_string()))
         }
         "cancel_prompt" => {
-            if let Ok(map) = active_playground_cancels().lock() && let Some(tok) = map.get(&rt.data_dir) {
-                tok.cancel();
-            }
+            cancel_active_playground(&rt.data_dir);
             Ok(json!({ "cancelled": true }))
         }
         "send_prompt" => run_pearl_playground_turn(&app, &rt, &p).await,
@@ -428,12 +461,9 @@ async fn run_pearl_playground_turn(app: &AppHandle, rt: &Arc<CloakRuntime>, p: &
     if let Some(ref mut g) = guard { g.mark_sent(); }
     let run_id = p.get("runId").and_then(Value::as_str).filter(|s| !s.is_empty())
         .map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let cancel = CancelToken::new();
-    if let Ok(mut map) = active_playground_cancels().lock()
-        && let Some(prev) = map.insert(rt.data_dir.clone(), Arc::clone(&cancel))
-    {
-        prev.cancel();
-    }
+    let mut captured_profile = pf.state.profile.clone();
+    captured_profile.via_tor = pf.via_tor;
+    let (_cancel_guard, mut cancel_rx) = ActiveCancelGuard::register(rt.data_dir.clone());
     let mut rx = match cloak_door::compat_stream(
         DoorRoute::Pearl, &pf.route_settings, &pf.api_key, protected.data, Some(redaction_map), tr,
     ).await {
@@ -442,8 +472,8 @@ async fn run_pearl_playground_turn(app: &AppHandle, rt: &Arc<CloakRuntime>, p: &
             if is_pearl_pre_charge_code(err.code) {
                 release_pearl_chat_turn_pre_charge(&mut guard);
             } else {
-                settle_pearl_chat_turn(
-                    &mut guard, &rt.data_dir, &model_id, None, None, None, "failed", false, false,
+                settle_pearl_turn_with_profile(
+                    &mut guard, &captured_profile, &pf.state, &model_id, None, None, None, "failed", false, false,
                     &format!("Pearl stream error ({}): {}", err.code, err.message),
                 );
             }
@@ -453,13 +483,12 @@ async fn run_pearl_playground_turn(app: &AppHandle, rt: &Arc<CloakRuntime>, p: &
     };
 
     let (mut text, mut reasoning, mut served_host, mut request_id) = (String::new(), String::new(), None, None);
-    let (mut norm_usage, mut tool_calls, mut stopped, mut stream_err) = (None, Vec::<StreamToolCall>::new(), false, None);
+    let (mut norm_usage, mut tool_calls, mut stopped, mut saw_completed) = (None, Vec::<StreamToolCall>::new(), false, false);
+    let (mut stream_err, mut stream_err_code): (Option<String>, Option<String>) = (None, None);
     loop {
-        let notified = cancel.notify.notified();
-        if cancel.cancelled.load(Ordering::SeqCst) { stopped = true; break; }
         tokio::select! {
             biased;
-            _ = notified => { stopped = true; break; }
+            _ = cancel_rx.wait_for(|&c| c) => { stopped = true; break; }
             ev_opt = rx.recv() => {
                 let Some(ev) = ev_opt else { break; };
                 match ev {
@@ -477,33 +506,46 @@ async fn run_pearl_playground_turn(app: &AppHandle, rt: &Arc<CloakRuntime>, p: &
                     }
                     StreamEvent::UsageUpdate { usage, .. } => norm_usage = Some(usage),
                     StreamEvent::Completed { usage, tool_calls: calls, .. } => {
+                        saw_completed = true;
                         if let Some(u) = usage { norm_usage = Some(u); }
                         if !calls.is_empty() { tool_calls = calls; }
                     }
-                    StreamEvent::Failed { code, message } => { stream_err = Some(format!("[{code}] {message}")); break; }
+                    StreamEvent::Failed { code, message } => {
+                        stream_err_code = Some(code.clone());
+                        stream_err = Some(format!("[{code}] {message}"));
+                        break;
+                    }
                     StreamEvent::Cancelled { .. } => { stopped = true; break; }
                     StreamEvent::ToolCallDelta { .. } => {}
                 }
             }
         }
     }
-    if let Ok(mut map) = active_playground_cancels().lock()
-        && map.get(&rt.data_dir).is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
-    {
-        map.remove(&rt.data_dir);
-    }
+    drop(_cancel_guard);
     let (status, partial, client_stopped, summary) = if stopped {
         ("client_stopped", !text.is_empty(), true, "Playground stream stopped".into())
     } else if let Some(ref msg) = stream_err {
-        let had = !text.is_empty();
+        let had = !text.is_empty() || !reasoning.is_empty();
         (if had { "partial_stream" } else { "failed" }, had, false, format!("Playground failed: {msg}"))
+    } else if !saw_completed {
+        let had = !text.is_empty() || !reasoning.is_empty();
+        stream_err = Some("Pearl closed the stream before completion.".into());
+        (if had { "partial_stream" } else { "failed" }, had, false, "Playground stream ended before completion".into())
     } else {
-        ("completed", false, false, format!("Playground via Pearl {}", pf.state.profile.residency.label()))
+        ("completed", false, false, format!("Playground via Pearl {}", captured_profile.residency.label()))
     };
-    settle_pearl_chat_turn(
-        &mut guard, &rt.data_dir, &model_id, served_host.as_deref(), request_id.as_deref(),
-        norm_usage.as_ref(), status, partial, client_stopped, &summary,
-    );
+    let pre_charge_fail = !stopped
+        && text.is_empty()
+        && reasoning.is_empty()
+        && stream_err_code.as_deref().is_some_and(is_pearl_pre_charge_code);
+    if pre_charge_fail {
+        release_pearl_chat_turn_pre_charge(&mut guard);
+    } else {
+        settle_pearl_turn_with_profile(
+            &mut guard, &captured_profile, &pf.state, &model_id, served_host.as_deref(),
+            request_id.as_deref(), norm_usage.as_ref(), status, partial, client_stopped, &summary,
+        );
+    }
     let _ = app.emit("cloak://pearl-state-updated", ());
     let validation = match (&schema_val, status) {
         (Some(schema), "completed") if !text.trim().is_empty() => match serde_json::from_str::<Value>(&text) {
@@ -670,5 +712,18 @@ mod tests {
         let reset = pearl_reset_session_spend(&rt.data_dir, Utc::now());
         assert_eq!(reset.session_settled_micro_usd, 0);
         assert_eq!(reset.settled_today_micro_usd, 50_000);
+
+        // Watchdog #2 P1-1 & P1-2: pearl_rate_limited is pre-charge, watch cancel cannot lose wakeups, and guard cleans up on drop.
+        assert!(is_pearl_pre_charge_code("pearl_rate_limited"));
+        let (cg, rx) = ActiveCancelGuard::register(rt.data_dir.clone());
+        assert!(!*rx.borrow());
+        cancel_active_playground(&rt.data_dir);
+        assert!(*rx.borrow());
+        let (cg2, rx2) = ActiveCancelGuard::register(rt.data_dir.clone());
+        assert!(!*rx2.borrow());
+        drop(cg);
+        assert!(active_playground_cancels().lock().unwrap().contains_key(&rt.data_dir));
+        drop(cg2);
+        assert!(!active_playground_cancels().lock().unwrap().contains_key(&rt.data_dir));
     }
 }

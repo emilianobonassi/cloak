@@ -226,6 +226,7 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
   const refreshGenRef = useRef(0);
   const snapshotSeqRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
+  const previewGenRef = useRef(0);
   const editingCustomRef = useRef(false);
   const editingLimitsRef = useRef(false);
   const utcDayRef = useRef(new Date().toISOString().slice(0, 10));
@@ -271,15 +272,32 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
     }
   }, []);
 
+  const cancelActiveRun = useCallback((nextStatus?: string, clearPreview = false) => {
+    const had = activeRunIdRef.current !== null;
+    activeRunIdRef.current = null;
+    previewGenRef.current += 1;
+    if (clearPreview) setPg((p) => ({ ...p, preview: null }));
+    if (had) {
+      void cloakIpc.pearlAction("cancel_prompt").catch(() => {});
+      if (nextStatus) setPg((p) => (p.status === "streaming" ? { ...p, status: nextStatus } : p));
+    }
+  }, []);
+
   const loadAct = useAsyncAction(async () => {
     const seq = ++snapshotSeqRef.current;
     const res = await cloakIpc.pearlAction<SnapshotDto>("load_state");
-    if (seq === snapshotSeqRef.current) applySnapshot(res, false, false);
+    if (seq === snapshotSeqRef.current) {
+      if (res.offlineSessionEnforced) cancelActiveRun("client_stopped");
+      applySnapshot(res, false, false);
+    }
   });
 
   useEffect(() => {
+    if (state.offlineSessionEnforced || state.securityProfile !== "privateCloud") {
+      cancelActiveRun("client_stopped");
+    }
     void loadAct.run();
-  }, [state.securityProfile, state.offlineSessionEnforced, state.pearlTor, phase3Status?.torState]);
+  }, [state.securityProfile, state.offlineSessionEnforced, state.pearlTor, phase3Status?.torState, cancelActiveRun]);
 
   useEffect(() => {
     let alive = true;
@@ -306,11 +324,12 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
     }, 30_000);
     return () => {
       alive = false;
+      cancelActiveRun();
       unsubs.forEach((fn) => fn());
       window.removeEventListener("focus", onFocus);
       window.clearInterval(timer);
     };
-  }, []);
+  }, [cancelActiveRun]);
 
   const profile = snap?.state.profile;
   const torRunning = Boolean(phase3Status?.torState === "running" || snap?.torRunning);
@@ -346,7 +365,10 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
     const syncRes = patch.residency !== undefined || patch.customBaseUrl !== undefined;
     const syncLim = patch.dailySpendCapMicroUsd !== undefined || patch.sessionSpendCapMicroUsd !== undefined
       || patch.perRequestCapMicroUsd !== undefined || patch.maxConcurrency !== undefined;
-    if (syncRes) refreshGenRef.current += 1;
+    if (syncRes) {
+      refreshGenRef.current += 1;
+      cancelActiveRun("client_stopped", true);
+    }
     const seq = ++snapshotSeqRef.current;
     const res = await cloakIpc.pearlAction<SnapshotDto>("save_profile", { patch });
     if (seq === snapshotSeqRef.current) applySnapshot(res, syncRes, syncLim);
@@ -359,11 +381,21 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
     const runId = `pearl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     activeRunIdRef.current = runId;
     patchPg({ text: "", reasoning: "", tools: [], status: "streaming" });
-    const res = await cloakIpc.pearlAction<TurnDto>("send_prompt", {
-      runId, modelId: profile?.selectedModelId ?? undefined, systemPrompt: pg.sys, userPrompt: pg.prompt,
-      outputMode: pg.mode, schemaText: pg.mode === "validatedJson" ? pg.schema : undefined, viaTor: Boolean(profile?.viaTor),
-    });
+    let res: TurnDto;
+    try {
+      res = await cloakIpc.pearlAction<TurnDto>("send_prompt", {
+        runId, modelId: profile?.selectedModelId ?? undefined, systemPrompt: pg.sys, userPrompt: pg.prompt,
+        outputMode: pg.mode, schemaText: pg.mode === "validatedJson" ? pg.schema : undefined, viaTor: Boolean(profile?.viaTor),
+      });
+    } catch (err) {
+      if (activeRunIdRef.current === runId) {
+        activeRunIdRef.current = null;
+        patchPg({ status: "failed" });
+      }
+      throw err;
+    }
     if (activeRunIdRef.current !== runId) return;
+    activeRunIdRef.current = null;
     patchPg({
       text: res.text, reasoning: res.reasoning, tools: res.toolCalls ?? [], status: res.status,
       ...(res.validation ? { validation: res.validation } : {}),
@@ -389,6 +421,7 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
   const saveKey = (nextKey: string | null) => void busyAct.run(async () => {
     setNotice(null);
     refreshGenRef.current += 1;
+    cancelActiveRun("client_stopped", true);
     await cloakIpc.setProviderApiKey("pearl", nextKey);
     setKeyDraft("");
     const seq = ++snapshotSeqRef.current;
@@ -428,11 +461,11 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
   };
 
   const runPreview = () => void busyAct.run(async () => {
-    patchPg({
-      preview: await cloakIpc.pearlAction<PreviewDto>("preview_egress", {
-        modelId: profile?.selectedModelId ?? undefined, systemPrompt: pg.sys, userPrompt: pg.prompt.trim() || "Preview prompt check",
-      }),
+    const pGen = ++previewGenRef.current;
+    const preview = await cloakIpc.pearlAction<PreviewDto>("preview_egress", {
+      modelId: profile?.selectedModelId ?? undefined, systemPrompt: pg.sys, userPrompt: pg.prompt.trim() || "Preview prompt check",
     });
+    if (pGen === previewGenRef.current) patchPg({ preview });
   });
 
   const runValidate = () => void busyAct.run(async () => {
@@ -1019,7 +1052,7 @@ export function PearlView({ state, phase3Status, onOpenGeneral, onStartTor, onAn
           clearLabel="Clear filter" onClear={() => setQ("receipt")("")}
           renderItem={(r) => {
             const ver = snap?.receiptVerifications?.[r.id];
-            const verified = ver?.residencyVerified ?? true;
+            const verified = ver?.residencyVerified ?? false;
             const transport = ver?.transportLabel ?? (r.viaTor ? "Tor · TLS 1.3" : "Direct HTTPS · TLS 1.3");
             const est = r.estimatedMicroUsd != null ? formatMicroUsd(r.estimatedMicroUsd) : "—";
             return (
