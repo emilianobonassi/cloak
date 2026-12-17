@@ -16,7 +16,7 @@ use cloak_platform::chrome::{
     RadialCommandWheelSnapshot, ShellCommand, TransientSurfaceKind, TransientWindowManager,
     WheelActionItem, WheelHit, WheelPlatform, WheelSector, WheelTint,
 };
-use cloak_ui_kit::{PrivacyBadgeTone, human_plural, privacy_pill};
+use cloak_ui_kit::{PrivacyBadgeTone, human_plural, privacy_pill, quiet_value};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -142,14 +142,23 @@ struct ShellOverlayWindowState {
 }
 
 impl ShellOverlayWindowState {
+    fn detach_quick_bar_run(&mut self) {
+        self.quick_bar.active_run = None;
+        self.quick_bar_poll_task = None;
+    }
+
+    fn quick_bar_notice(&mut self, message: String) {
+        self.quick_bar.last_status = Some(message.clone());
+        self.hud_notice = Some(message);
+    }
+
     fn purge_quick_bar(&mut self) {
         self.quick_bar
             .model
             .dismiss_and_purge(&mut self.chrome_manager);
         self.quick_bar.last_status = None;
-        self.quick_bar.active_run = None;
+        self.detach_quick_bar_run();
         self.quick_bar.last_prompt = None;
-        self.quick_bar_poll_task = None;
     }
 
     fn pointer_hit(&self, position: Point<Pixels>) -> Option<WheelHit> {
@@ -819,11 +828,12 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         self.dismiss_command_wheel(window, cx);
+        let mut notice = |title: &str, body: &str, cx: &mut Context<Self>| {
+            self.record_shell_hud_notice("cloak.clipboard.scrub", "privacy", title, body, cx);
+        };
         let raw_text = cx.read_from_clipboard().and_then(|item| item.text());
         let Some(text) = raw_text.filter(|t| !t.is_empty()) else {
-            self.record_shell_hud_notice(
-                "cloak.clipboard.scrub",
-                "privacy",
+            notice(
                 "Clipboard clean",
                 "Clipboard is empty — nothing to scrub.",
                 cx,
@@ -833,25 +843,14 @@ impl WorkspaceWindow {
         let res = ScrubEngine::scrub_text(&text, false, &[]);
         if res.secret_count > 0 {
             cx.write_to_clipboard(ClipboardItem::new_string(res.scrubbed));
-            let msg = format!(
-                "Scrubbed {} from clipboard.",
-                human_plural(res.secret_count, "secret", "secrets")
-            );
-            self.record_shell_hud_notice(
-                "cloak.clipboard.scrub",
-                "privacy",
+            let count = human_plural(res.secret_count, "secret", "secrets");
+            notice(
                 "Clipboard scrubbed",
-                &msg,
+                &format!("Scrubbed {count} from clipboard."),
                 cx,
             );
         } else {
-            self.record_shell_hud_notice(
-                "cloak.clipboard.scrub",
-                "privacy",
-                "Clipboard clean",
-                "No secrets detected in clipboard.",
-                cx,
-            );
+            notice("Clipboard clean", "No secrets detected in clipboard.", cx);
         }
         true
     }
@@ -962,22 +961,19 @@ impl WorkspaceWindow {
             && t.run_state == AgentRunState::Stopped
             && answer_text.is_none()
             && error_text.is_none();
-        let footer = if answer_text.is_some() || is_running {
+        let footer = (answer_text.is_some() || is_running).then(|| {
             let privacy = t
                 .turn_receipts
                 .last()
                 .map(|r| r.privacy_label.as_str())
                 .or_else(|| t.locked_route.as_ref().map(|r| r.privacy_label.as_str()));
-            let model = t.selected_model.trim();
-            match (model.is_empty(), privacy) {
-                (false, Some(p)) => Some(format!("{model} · {p}")),
-                (false, None) => Some(model.to_owned()),
-                (true, Some(p)) => Some(p.to_owned()),
-                (true, None) => Some(quick_bar_route_label(&t.selected_route_id).to_owned()),
+            match (t.selected_model.trim(), privacy) {
+                ("", None) => quick_bar_route_label(&t.selected_route_id).to_owned(),
+                ("", Some(p)) => p.to_owned(),
+                (model, None) => model.to_owned(),
+                (model, Some(p)) => format!("{model} · {p}"),
             }
-        } else {
-            None
-        };
+        });
         QuickBarRunView {
             is_running,
             activity_label,
@@ -1048,8 +1044,7 @@ impl WorkspaceWindow {
             return false;
         }
         ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.quick_bar.active_run = None;
-            st.quick_bar_poll_task = None;
+            st.detach_quick_bar_run();
             st.quick_bar.last_status = Some("Stopped Quick Bar request.".to_owned());
         });
         self.refresh_all_stores(cx);
@@ -1086,12 +1081,13 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
         let mut store = PrivateInboxStore::open(data_dir);
-        match store.add_item(
+        let result = store.add_item(
             title,
             body,
             PrivateInboxSource::Note,
             Some("quick-bar".to_owned()),
-        ) {
+        );
+        let (id, title, message) = match &result {
             Ok(_) => {
                 if let Some(inp) = clear_input {
                     inp.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1099,33 +1095,23 @@ impl WorkspaceWindow {
                         st.quick_bar.model.draft.clear();
                     });
                 }
-                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                    st.quick_bar.last_status = Some(success_msg.to_owned());
-                });
-                self.record_shell_hud_notice(
+                (
                     "cloak.quickbar.private_inbox",
-                    "inbox",
                     "Saved to Private Inbox",
-                    success_msg,
-                    cx,
-                );
-                true
+                    success_msg.to_owned(),
+                )
             }
-            Err(err) => {
-                let msg = format!("Could not save to Private Inbox: {err}");
-                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                    st.quick_bar.last_status = Some(msg.clone());
-                });
-                self.record_shell_hud_notice(
-                    "cloak.quickbar.private_inbox_error",
-                    "inbox",
-                    "Private Inbox save failed",
-                    &msg,
-                    cx,
-                );
-                false
-            }
-        }
+            Err(err) => (
+                "cloak.quickbar.private_inbox_error",
+                "Private Inbox save failed",
+                format!("Could not save to Private Inbox: {err}"),
+            ),
+        };
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.quick_bar.last_status = Some(message.clone());
+        });
+        self.record_shell_hud_notice(id, "inbox", title, &message, cx);
+        result.is_ok()
     }
 
     /// Captures the Quick Bar composer draft directly into `<data_dir>/private-inbox/items.json`.
@@ -1251,8 +1237,7 @@ impl WorkspaceWindow {
                 ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
                     st.quick_bar.model.draft = live_prompt;
                     st.quick_bar.model.selected_route = route_id.to_owned();
-                    st.quick_bar.last_status = Some(status.clone());
-                    st.hud_notice = Some(status);
+                    st.quick_bar_notice(status);
                 });
                 self.refresh_all_stores(cx);
                 cx.notify();
@@ -1276,9 +1261,8 @@ impl WorkspaceWindow {
             st.quick_bar.last_sent_thread_id = Some(new_id.clone());
             st.quick_bar.active_run = Some((new_id.clone(), run_gen));
             st.quick_bar.last_prompt = Some(live_prompt);
-            st.quick_bar.last_status = Some(status.clone());
+            st.quick_bar_notice(status);
             st.quick_bar_poll_task = None;
-            st.hud_notice = Some(status);
         });
         if is_in_flight {
             self.spawn_quick_bar_poll_if_running(new_id, run_gen, cx);
@@ -1295,19 +1279,19 @@ impl WorkspaceWindow {
         let prev_id = self.save_active_chat_draft(window, cx);
         let target_tid = if !live_prompt.is_empty() {
             let title = format!("Quick Bar · {}", quick_bar_route_label(route_id));
-            match self.create_isolated_thread_for_route(route_id, &title, Some(&live_prompt), cx) {
-                Some(tid) => Some(tid),
-                None => {
-                    self.restore_chat_thread(&prev_id);
-                    let msg = "Could not open prompt in Chat — draft kept in Quick Bar.".to_owned();
-                    ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                        st.quick_bar.last_status = Some(msg.clone());
-                        st.hud_notice = Some(msg);
-                    });
-                    cx.notify();
-                    return false;
-                }
-            }
+            let Some(tid) =
+                self.create_isolated_thread_for_route(route_id, &title, Some(&live_prompt), cx)
+            else {
+                self.restore_chat_thread(&prev_id);
+                ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+                    st.quick_bar_notice(
+                        "Could not open prompt in Chat — draft kept in Quick Bar.".into(),
+                    );
+                });
+                cx.notify();
+                return false;
+            };
+            Some(tid)
         } else {
             last_sent
         };
@@ -1315,8 +1299,7 @@ impl WorkspaceWindow {
             // Promoting the in-flight Quick Bar thread into Chat: detach `active_run` before
             // `dismiss_quick_bar` so the promoted stream keeps running instead of being stopped.
             ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-                st.quick_bar.active_run = None;
-                st.quick_bar_poll_task = None;
+                st.detach_quick_bar_run();
             });
         }
         if let Some(ref tid) = target_tid {
@@ -1652,6 +1635,27 @@ fn tint_hsla(tint: WheelTint, cx: &App) -> Hsla {
     }
 }
 
+fn wheel_point(center: Point<Pixels>, radius: f64, degrees: f64) -> Point<Pixels> {
+    let (x, y) = RadialCommandWheelGeometry::polar_point(radius, degrees);
+    point(
+        px((f64::from(center.x) + x) as f32),
+        px((f64::from(center.y) + y) as f32),
+    )
+}
+
+fn arc_points(
+    center: Point<Pixels>,
+    radius: f64,
+    lo: f64,
+    hi: f64,
+    steps: usize,
+) -> impl DoubleEndedIterator<Item = Point<Pixels>> {
+    (0..=steps).map(move |i| {
+        let deg = lo + (hi - lo) * (i as f64 / steps as f64);
+        wheel_point(center, radius, deg)
+    })
+}
+
 fn polygon_annular_wedge(
     center: Point<Pixels>,
     inner_r: f64,
@@ -1666,32 +1670,21 @@ fn polygon_annular_wedge(
         return None;
     }
     let steps = ((hi - lo) / 3.0).ceil().max(4.0) as usize;
-    let cx = f64::from(center.x);
-    let cy = f64::from(center.y);
     let mut pts = Vec::with_capacity((steps + 1) * 2);
-    for i in 0..=steps {
-        let deg = lo + (hi - lo) * (i as f64 / steps as f64);
-        let (ox, oy) = RadialCommandWheelGeometry::polar_point(outer_r, deg);
-        pts.push(point(px((cx + ox) as f32), px((cy + oy) as f32)));
-    }
-    for i in (0..=steps).rev() {
-        let deg = lo + (hi - lo) * (i as f64 / steps as f64);
-        let (ix, iy) = RadialCommandWheelGeometry::polar_point(inner_r, deg);
-        pts.push(point(px((cx + ix) as f32), px((cy + iy) as f32)));
-    }
+    pts.extend(arc_points(center, outer_r, lo, hi, steps));
+    pts.extend(arc_points(center, inner_r, lo, hi, steps).rev());
     Some(pts)
 }
 
 fn paint_polygon(window: &mut Window, pts: &[Point<Pixels>], fill: Hsla, stroke: Hsla) {
-    let mut fill_b = PathBuilder::fill();
-    fill_b.add_polygon(pts, true);
-    if let Ok(path) = fill_b.build() {
-        window.paint_path(path, fill);
-    }
-    let mut stroke_b = PathBuilder::stroke(px(1.0));
-    stroke_b.add_polygon(pts, true);
-    if let Ok(path) = stroke_b.build() {
-        window.paint_path(path, stroke);
+    for (mut builder, color) in [
+        (PathBuilder::fill(), fill),
+        (PathBuilder::stroke(px(1.0)), stroke),
+    ] {
+        builder.add_polygon(pts, true);
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
     }
 }
 
@@ -1712,14 +1705,8 @@ fn paint_wedge(
 
 fn paint_circle(window: &mut Window, center: Point<Pixels>, radius: f64, fill: Hsla, stroke: Hsla) {
     const STEPS: usize = 64;
-    let cx = f64::from(center.x);
-    let cy = f64::from(center.y);
-    let pts: Vec<Point<Pixels>> = (0..STEPS)
-        .map(|i| {
-            let (ox, oy) =
-                RadialCommandWheelGeometry::polar_point(radius, (i as f64 / STEPS as f64) * 360.0);
-            point(px((cx + ox) as f32), px((cy + oy) as f32))
-        })
+    let pts: Vec<_> = (0..STEPS)
+        .map(|i| wheel_point(center, radius, (i as f64 / STEPS as f64) * 360.0))
         .collect();
     paint_polygon(window, &pts, fill, stroke);
 }
@@ -1738,13 +1725,8 @@ fn paint_dial_arc(
         return;
     }
     let steps = ((hi - lo) / 3.0).ceil().max(6.0) as usize;
-    let cx = f64::from(center.x);
-    let cy = f64::from(center.y);
     let mut b = PathBuilder::stroke(px(2.5));
-    for i in 0..=steps {
-        let deg = lo + (hi - lo) * (i as f64 / steps as f64);
-        let (ox, oy) = RadialCommandWheelGeometry::polar_point(radius, deg);
-        let pt = point(px((cx + ox) as f32), px((cy + oy) as f32));
+    for (i, pt) in arc_points(center, radius, lo, hi, steps).enumerate() {
         if i == 0 {
             b.move_to(pt);
         } else {
@@ -1754,6 +1736,36 @@ fn paint_dial_arc(
     if let Ok(path) = b.build() {
         window.paint_path(path, color);
     }
+}
+
+fn overlay_backdrop(
+    base: Stateful<Div>,
+    focus: &FocusHandle,
+    opacity: f32,
+    dismiss: fn(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>),
+    cx: &Context<WorkspaceWindow>,
+) -> Stateful<Div> {
+    base.absolute()
+        .inset_0()
+        .size_full()
+        .occlude()
+        .track_focus(focus)
+        .bg(hsla(0., 0., 0., opacity))
+        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                dismiss(this, window, cx);
+            }),
+        )
 }
 
 fn render_command_wheel_overlay(
@@ -1827,9 +1839,12 @@ fn render_command_wheel_overlay(
             (base, fg_col)
         }
     };
-    let label_box = |id: String, (x, y): (f64, f64), w: f64, h: f64| {
+    let centered = || h_flex().items_center().justify_center().gap_1();
+    let dot = |size, color: Hsla| div().size(px(size)).rounded_full().bg(color);
+    let title = |size: Pixels, color: Hsla| div().text_size(size).font_semibold().text_color(color);
+    let label_box = |id: ElementId, (x, y): (f64, f64), (w, h): (f64, f64)| {
         v_flex()
-            .id(ElementId::Name(id.into()))
+            .id(id)
             .absolute()
             .left(px((half + x - w / 2.0) as f32))
             .top(px((half + y - h / 2.0) as f32))
@@ -1858,41 +1873,29 @@ fn render_command_wheel_overlay(
     {
         let slices = RadialCommandWheelGeometry::ring2_slice_angles(sec, items.len());
         let r2_mid = (outer_ring.0 + outer_ring.1) / 2.0 * scale;
-        let box_w = (76.0 * scale).max(52.0);
-        let box_h = (42.0 * scale).max(28.0);
+        let item_size = ((76.0 * scale).max(52.0), (42.0 * scale).max(28.0));
         let r2_font = px((10.5 * scale).clamp(8.5, 11.0) as f32);
         for (idx, (item, (st, en))) in items.iter().zip(slices).enumerate() {
             let offset = RadialCommandWheelGeometry::polar_point(r2_mid, (st + en) / 2.0);
             let selected = wheel.hit == WheelHit::Ring2(sec, idx) && item.enabled;
             let (fill, text_col) = colors(selected, !item.enabled, elevated_fill);
             wedges.push((outer_ring, (st, en), 1.4, fill));
-            let title_text = item.title.clone();
+            let dot_col = if selected {
+                selected_fg
+            } else {
+                cx.theme().green
+            };
+            let row = centered()
+                .when(item.is_active, |el| el.child(dot(5.0, dot_col)))
+                .child(
+                    title(r2_font, text_col)
+                        .text_center()
+                        .child(item.title.clone()),
+                );
             labels.push(
-                label_box(format!("wheel-item-{}", item.id), offset, box_w, box_h)
+                label_box(format!("wheel-item-{}", item.id).into(), offset, item_size)
                     .gap_0p5()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_1()
-                            .when(item.is_active, |el| {
-                                el.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
-                                    if selected {
-                                        selected_fg
-                                    } else {
-                                        cx.theme().green
-                                    },
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_size(r2_font)
-                                    .font_semibold()
-                                    .text_color(text_col)
-                                    .text_center()
-                                    .child(title_text),
-                            ),
-                    )
+                    .child(row)
                     .when(wheel.keyboard_driven, |el| {
                         el.child(key_label((idx + 1).to_string(), selected, 0.85))
                     })
@@ -1903,8 +1906,7 @@ fn render_command_wheel_overlay(
     }
 
     let r1_mid = (inner_ring.0 + inner_ring.1) / 2.0 * scale;
-    let r1_w = (68.0 * scale).max(46.0);
-    let r1_h = (36.0 * scale).max(24.0);
+    let sector_size = ((68.0 * scale).max(46.0), (36.0 * scale).max(24.0));
     let r1_font = px((11.0 * scale).clamp(8.5, 11.5) as f32);
     for sec in WheelSector::ALL {
         let offset = RadialCommandWheelGeometry::polar_point(r1_mid, sec.center_degrees());
@@ -1920,46 +1922,39 @@ fn render_command_wheel_overlay(
         } else {
             tint_hsla(badge_tint, cx)
         };
-        labels.push(
-            label_box(format!("wheel-sector-{}", sec.slug()), offset, r1_w, r1_h)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(r1_font)
-                                .font_semibold()
-                                .text_color(text_col)
-                                .child(sec.title()),
-                        )
-                        .when(badge_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .px_1()
-                                    .rounded_full()
-                                    .bg(dot_col)
-                                    .text_size(key_font)
-                                    .font_semibold()
-                                    .text_color(if selected { primary_col } else { selected_fg })
-                                    .child(if badge_count > 9 {
-                                        "9+".to_owned()
-                                    } else {
-                                        badge_count.to_string()
-                                    }),
-                            )
-                        })
-                        .when(badge_count == 0 && badge_tint != WheelTint::None, |el| {
-                            el.child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(dot_col))
-                        }),
+        let row = centered()
+            .child(title(r1_font, text_col).child(sec.title()))
+            .when(badge_count > 0, |el| {
+                let count = if badge_count > 9 {
+                    "9+".to_owned()
+                } else {
+                    badge_count.to_string()
+                };
+                let color = if selected { primary_col } else { selected_fg };
+                el.child(
+                    title(key_font, color)
+                        .px_1()
+                        .rounded_full()
+                        .bg(dot_col)
+                        .child(count),
                 )
-                .when(wheel.keyboard_driven, |el| {
-                    let key = sec.mnemonic().to_ascii_uppercase().to_string();
-                    el.child(key_label(key, selected, 0.8))
-                })
-                .test_support()
-                .into_any_element(),
+            })
+            .when(badge_count == 0 && badge_tint != WheelTint::None, |el| {
+                el.child(dot(5.5, dot_col))
+            });
+        labels.push(
+            label_box(
+                format!("wheel-sector-{}", sec.slug()).into(),
+                offset,
+                sector_size,
+            )
+            .child(row)
+            .when(wheel.keyboard_driven, |el| {
+                let key = sec.mnemonic().to_ascii_uppercase().to_string();
+                el.child(key_label(key, selected, 0.8))
+            })
+            .test_support()
+            .into_any_element(),
         );
     }
 
@@ -2007,38 +2002,23 @@ fn render_command_wheel_overlay(
     .inset_0()
     .size_full();
 
-    let hub_r = RadialCommandWheelGeometry::HUB_RADIUS * scale;
+    let hub_size = RadialCommandWheelGeometry::HUB_RADIUS * scale * 2.;
     let hub_title_font = px((12.0 * scale).clamp(9.0, 12.0) as f32);
     let hub_sub_font = px((9.5 * scale).clamp(8.0, 10.0) as f32);
     let hub_dot_col = tint_hsla(wheel.snapshot.hub_tint, cx);
-    let hub_el = v_flex()
-        .id("wheel-hub")
-        .absolute()
-        .left(px((half - hub_r) as f32))
-        .top(px((half - hub_r) as f32))
-        .w(px((hub_r * 2.0) as f32))
-        .h(px((hub_r * 2.0) as f32))
+    let hub_el = label_box("wheel-hub".into(), (0., 0.), (hub_size, hub_size))
         .rounded_full()
-        .overflow_hidden()
         .px_2()
-        .items_center()
-        .justify_center()
         .gap_0p5()
         .child(
-            h_flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
+            centered()
                 .when(
                     show_posture_dot && wheel.snapshot.hub_tint != WheelTint::None,
-                    |el| el.child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(hub_dot_col)),
+                    |el| el.child(dot(6.5, hub_dot_col)),
                 )
                 .child(
-                    div()
+                    title(hub_title_font, fg_col)
                         .id("wheel-hub-title")
-                        .text_size(hub_title_font)
-                        .font_semibold()
-                        .text_color(fg_col)
                         .text_center()
                         .child(hub_title)
                         .test_support(),
@@ -2086,59 +2066,44 @@ fn render_command_wheel_overlay(
         "command_wheel",
         cx,
     );
-    v_flex()
-        .id("command-wheel-backdrop")
-        .key_context(COMMAND_WHEEL_KEY_CONTEXT)
-        .absolute()
-        .inset_0()
-        .size_full()
-        .occlude()
-        .track_focus(&focus_handle)
-        .bg(hsla(0., 0., 0., 0.36))
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .on_action(cx.listener(|this, _: &WheelTabNext, _, cx| {
-            this.step_wheel_sector_keyboard(1, cx);
-        }))
-        .on_action(cx.listener(|this, _: &WheelTabPrev, _, cx| {
-            this.step_wheel_sector_keyboard(-1, cx);
-        }))
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-            if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.dismiss_command_wheel(window, cx);
-            }),
-        )
-        .child(stage)
-        .child(
-            div()
-                .max_w_full()
-                .mx_2()
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .bg(elevated_fill)
-                .border_1()
-                .border_color(border_col)
-                .text_xs()
-                .text_color(muted_col)
-                .text_center()
-                .child(format!(
-                    "{wheel_hotkey} · A/L/C/P/W/R · 1–6 · ↑↓←→ · Backspace · Enter · Esc"
-                )),
-        )
-        .test_support()
-        .into_any_element()
+    overlay_backdrop(
+        v_flex()
+            .id("command-wheel-backdrop")
+            .key_context(COMMAND_WHEEL_KEY_CONTEXT),
+        &focus_handle,
+        0.36,
+        WorkspaceWindow::dismiss_command_wheel,
+        cx,
+    )
+    .items_center()
+    .justify_center()
+    .gap_2()
+    .on_action(cx.listener(|this, _: &WheelTabNext, _, cx| {
+        this.step_wheel_sector_keyboard(1, cx);
+    }))
+    .on_action(cx.listener(|this, _: &WheelTabPrev, _, cx| {
+        this.step_wheel_sector_keyboard(-1, cx);
+    }))
+    .child(stage)
+    .child(
+        div()
+            .max_w_full()
+            .mx_2()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .bg(elevated_fill)
+            .border_1()
+            .border_color(border_col)
+            .text_xs()
+            .text_color(muted_col)
+            .text_center()
+            .child(format!(
+                "{wheel_hotkey} · A/L/C/P/W/R · 1–6 · ↑↓←→ · Backspace · Enter · Esc"
+            )),
+    )
+    .test_support()
+    .into_any_element()
 }
 
 fn render_quick_bar_overlay(
@@ -2168,6 +2133,15 @@ fn render_quick_bar_overlay(
         "quick_bar",
         cx,
     );
+    let row = || h_flex().w_full().items_center().justify_between().gap_2();
+    let button = |id: &'static str, label: &'static str| Button::new(id).xsmall().label(label);
+    type QuickBarAction =
+        fn(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>) -> bool;
+    let action = |id, label, run: QuickBarAction| {
+        button(id, label).on_click(cx.listener(move |this, _, window, cx| {
+            let _ = run(this, window, cx);
+        }))
+    };
     let route_buttons = [
         ("quick-bar-route-local", "local"),
         ("quick-bar-route-zkapi", "zkapi"),
@@ -2177,10 +2151,8 @@ fn render_quick_bar_overlay(
     .map(|(btn_id, route_id)| {
         let allowed = QuickBarModel::route_allowed(route_id, shell_profile, offline);
         let selected = effective_route == route_id;
-        let btn = Button::new(btn_id)
-            .xsmall()
+        let btn = button(btn_id, quick_bar_route_label(route_id))
             .disabled(!allowed)
-            .label(quick_bar_route_label(route_id))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let _ = this.select_quick_bar_route(route_id, cx);
             }));
@@ -2193,11 +2165,7 @@ fn render_quick_bar_overlay(
             .w_full()
             .into_any_element()
     } else {
-        div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("Quick Bar initializing…")
-            .into_any_element()
+        quiet_value("Quick Bar initializing…", cx).into_any_element()
     };
 
     let run_view = win.inspect_quick_bar_run(qb.active_run.as_ref());
@@ -2226,31 +2194,19 @@ fn render_quick_bar_overlay(
                 cx.theme().border
             })
             .when_some(run_view.activity_label, |el, activity| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("quick-bar-activity")
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().primary)
-                                .child(activity)
-                                .test_support(),
-                        )
-                        .child(
-                            Button::new("quick-bar-stop")
-                                .xsmall()
-                                .danger()
-                                .label("Stop")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.cancel_quick_bar_run(cx);
-                                })),
-                        ),
-                )
+                let label = div()
+                    .id("quick-bar-activity")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().primary)
+                    .child(activity)
+                    .test_support();
+                let stop = button("quick-bar-stop", "Stop")
+                    .danger()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.cancel_quick_bar_run(cx);
+                    }));
+                el.child(row().child(label).child(stop))
             })
             .when_some(run_view.error_text, |el, err| {
                 el.child(
@@ -2264,74 +2220,65 @@ fn render_quick_bar_overlay(
             })
             .when(run_view.cancelled, |el| {
                 el.child(
-                    div()
+                    quiet_value("Request stopped.", cx)
                         .id("quick-bar-cancelled")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Request stopped.")
                         .test_support(),
                 )
             })
             .when_some(run_view.answer_text, |el, answer| {
-                el.child(
-                    div()
-                        .id("quick-bar-answer-text")
-                        .w_full()
-                        .max_h(px(200.))
-                        .overflow_y_scroll()
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .child(answer.clone())
-                        .test_support(),
+                let text = div()
+                    .id("quick-bar-answer-text")
+                    .w_full()
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(answer.clone())
+                    .test_support();
+                let copy = button("quick-bar-copy-answer", "Copy")
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(answer.clone()));
+                        this.set_quick_bar_status("Copied Quick Bar answer.", cx);
+                    }));
+                let save = action(
+                    "quick-bar-save-answer-inbox",
+                    "Save Answer to Inbox",
+                    WorkspaceWindow::save_quick_bar_to_private_inbox,
                 )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(run_view.footer.unwrap_or_default()),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("quick-bar-copy-answer")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Copy")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                answer.clone(),
-                                            ));
-                                            this.set_quick_bar_status(
-                                                "Copied Quick Bar answer.",
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("quick-bar-save-answer-inbox")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Save Answer to Inbox")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let _ =
-                                                this.save_quick_bar_to_private_inbox(window, cx);
-                                        })),
-                                ),
-                        ),
-                )
+                .ghost();
+                let footer = row()
+                    .flex_wrap()
+                    .child(quiet_value(run_view.footer.unwrap_or_default(), cx))
+                    .child(h_flex().gap_1().child(copy).child(save));
+                el.child(text).child(footer)
             })
             .test_support()
             .into_any_element()
     });
 
+    let close = button("quick-bar-close", "Esc")
+        .ghost()
+        .on_click(cx.listener(|this, _, window, cx| this.dismiss_quick_bar(window, cx)));
+    let save = action(
+        "quick-bar-save-inbox",
+        "Save to Inbox",
+        WorkspaceWindow::save_quick_bar_draft_to_private_inbox,
+    )
+    .ghost()
+    .disabled(!has_draft_content);
+    let open = action(
+        "quick-bar-open-in-chat",
+        "Open in Chat",
+        WorkspaceWindow::open_quick_bar_in_chat,
+    )
+    .ghost();
+    let send = action(
+        "quick-bar-send",
+        "Send",
+        WorkspaceWindow::submit_quick_bar_send,
+    )
+    .primary();
     let card = v_flex()
         .id("quick-bar-surface")
         .w_full()
@@ -2351,11 +2298,7 @@ fn render_quick_bar_overlay(
             cx.stop_propagation();
         })
         .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
+            row()
                 .flex_wrap()
                 .child(
                     h_flex()
@@ -2369,112 +2312,42 @@ fn render_quick_bar_overlay(
                         .items_center()
                         .gap_1()
                         .children(route_buttons)
-                        .child(
-                            Button::new("quick-bar-close")
-                                .xsmall()
-                                .ghost()
-                                .label("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dismiss_quick_bar(window, cx);
-                                })),
-                        ),
+                        .child(close),
                 ),
         )
         .child(input_el)
         .children(inline_panel)
         .when_some(qb.last_status, |el, msg| {
-            el.child(
-                div()
-                    .id("quick-bar-status")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(msg)
-                    .test_support(),
-            )
+            el.child(quiet_value(msg, cx).id("quick-bar-status").test_support())
         })
         .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
+            row()
                 .flex_wrap()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{qb_hotkey} · Main chat draft stays untouched · Enter to send"
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .child(
-                            Button::new("quick-bar-save-inbox")
-                                .xsmall()
-                                .ghost()
-                                .disabled(!has_draft_content)
-                                .label("Save to Inbox")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let _ = this.save_quick_bar_draft_to_private_inbox(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("quick-bar-open-in-chat")
-                                .xsmall()
-                                .ghost()
-                                .label("Open in Chat")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let _ = this.open_quick_bar_in_chat(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("quick-bar-send")
-                                .xsmall()
-                                .primary()
-                                .label("Send")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let _ = this.submit_quick_bar_send(window, cx);
-                                })),
-                        ),
-                ),
+                .child(quiet_value(
+                    format!("{qb_hotkey} · Main chat draft stays untouched · Enter to send"),
+                    cx,
+                ))
+                .child(h_flex().gap_1p5().child(save).child(open).child(send)),
         )
         .test_support();
 
-    div()
-        .id("quick-bar-backdrop")
-        .absolute()
-        .inset_0()
-        .size_full()
-        .occlude()
-        .track_focus(&focus_handle)
-        .bg(hsla(0., 0., 0., 0.30))
-        .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(72.))
-        .on_action(
-            cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
-                this.dismiss_quick_bar(window, cx);
-            }),
-        )
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-            if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.dismiss_quick_bar(window, cx);
-            }),
-        )
-        .child(card)
-        .test_support()
-        .into_any_element()
+    overlay_backdrop(
+        div().id("quick-bar-backdrop"),
+        &focus_handle,
+        0.30,
+        WorkspaceWindow::dismiss_quick_bar,
+        cx,
+    )
+    .flex()
+    .items_start()
+    .justify_center()
+    .pt(px(72.))
+    .on_action(
+        cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+            this.dismiss_quick_bar(window, cx);
+        }),
+    )
+    .child(card)
+    .test_support()
+    .into_any_element()
 }

@@ -67,12 +67,13 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use super::catalog::{LocalPickerModel, RouteCatalogDef, curated_catalog, route_by_id};
-use super::saved_chat;
+use super::saved_chat::{self, RunTerminalKind};
 use super::{
-    AgentRunState, GuestCheckState, MessageCompletionStatus, ProjectGrant, StagedFileEdit,
-    StagedFileStatus, StagedPatch, TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage,
-    build_unified_diff, build_workspace_approval_binding, compute_candidate_digest,
-    refresh_local_models_from_weak, restore_unsent_draft, sha256_hex, short_now,
+    AgentRunState, ConversationThread, GuestCheckState, MessageCompletionStatus, ProjectGrant,
+    StagedFileEdit, StagedFileStatus, StagedPatch, TurnReceipt, UsageKind, WorkspaceAgentState,
+    WorkspaceMessage, build_unified_diff, build_workspace_approval_binding,
+    compute_candidate_digest, refresh_local_models_from_weak, restore_unsent_draft, sha256_hex,
+    short_now,
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
@@ -124,15 +125,11 @@ impl ActiveRunCancel {
 
 /// Real cross-OS free disk space probe (zero hardcoded constants).
 pub(crate) fn probe_available_disk_bytes(path: &Path) -> u64 {
-    let mut cur = path.to_path_buf();
-    while !cur.exists() {
-        let Some(p) = cur.parent() else {
-            cur = PathBuf::from(".");
-            break;
-        };
-        cur = p.to_path_buf();
-    }
-    probe_disk_os(&cur).unwrap_or(0)
+    let dir = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(Path::new("."));
+    probe_disk_os(dir).unwrap_or(0)
 }
 
 #[cfg(unix)]
@@ -176,31 +173,12 @@ fn probe_disk_os(_path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn map_route_to_door(route_id: &str) -> Option<DoorRoute> {
-    Some(match route_id {
-        "local" | "external_local" => DoorRoute::Local,
-        "near" => DoorRoute::Near,
-        "venice" => DoorRoute::Venice,
-        "tempo" => DoorRoute::Tempo,
-        "surplus" => DoorRoute::Surplus,
-        "zkapi" => DoorRoute::Zkapi,
-        "prime_inference" => DoorRoute::PrimeInference,
-        "openrouter" => DoorRoute::OpenRouter,
-        "engy" => DoorRoute::Engy,
-        "deepinfra" => DoorRoute::DeepInfra,
-        "akashml" => DoorRoute::AkashMl,
-        "malibu" => DoorRoute::Malibu,
-        "antseed" => DoorRoute::Antseed,
-        "chutes" => DoorRoute::Chutes,
-        "orbio_incognito" => DoorRoute::OrbioIncognito,
-        "orbio_gateway" => DoorRoute::OrbioGateway,
-        "opengradient_private" => DoorRoute::OpenGradientPrivate,
-        "opengradient_verified" => DoorRoute::OpenGradientVerified,
-        "phala" => DoorRoute::Phala,
-        "pearl" => DoorRoute::Pearl,
-        "blackthorn" => DoorRoute::Blackthorn,
-        "gray" => DoorRoute::Gray,
-        _ => return None,
-    })
+    if route_id == "external_local" {
+        return Some(DoorRoute::Local);
+    }
+    DoorRoute::ALL
+        .into_iter()
+        .find(|route| route.as_str() == route_id)
 }
 
 /// Resolves a catalog display name, stable model ID, or raw model string to the exact upstream
@@ -252,10 +230,11 @@ fn models_match(requested_display: &str, requested_wire: &str, candidate: &str) 
     }
     let disp = normalize_model_key(requested_display);
     let wire = normalize_model_key(requested_wire);
-    (!disp.is_empty() && cand == disp)
-        || (!wire.is_empty() && cand == wire)
-        || (!wire.is_empty() && cand.ends_with(&format!("/{wire}")))
-        || (!wire.is_empty() && cand.ends_with(&format!(":{wire}")))
+    cand == disp
+        || (!wire.is_empty()
+            && (cand == wire
+                || cand.ends_with(&format!("/{wire}"))
+                || cand.ends_with(&format!(":{wire}"))))
 }
 
 pub(crate) fn is_gguf_engine(engine: &str) -> bool {
@@ -271,16 +250,10 @@ fn host_supports_mlx() -> bool {
 }
 
 fn spec_runnable_on_host(spec: &CatalogModelSpec) -> bool {
-    if spec.is_external_decision_runtime() {
-        return false;
-    }
-    if spec.is_gguf || is_gguf_engine(&spec.engine) {
-        return true;
-    }
-    if is_mlx_engine(&spec.engine) {
-        return host_supports_mlx();
-    }
-    false
+    !spec.is_external_decision_runtime()
+        && (spec.is_gguf
+            || is_gguf_engine(&spec.engine)
+            || (is_mlx_engine(&spec.engine) && host_supports_mlx()))
 }
 
 /// Live local model catalog entry pairing UI-safe `LocalPickerModel` with host weight paths.
@@ -349,86 +322,80 @@ pub(crate) fn inspect_imported_model(path: &Path) -> ImportedModelInspection {
         weights_path: None,
         mmproj_path: None,
     };
-    if path.is_file() {
-        let lower_name = path
-            .file_name()
+    let file_name = |p: &Path| {
+        p.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_weights_gguf = lower_name.ends_with(".gguf")
-            && !lower_name.contains("mmproj")
-            && !lower_name.contains("lora")
-            && !lower_name.contains("draft");
-        if is_weights_gguf {
-            let bytes = fs::metadata(path).map_or(0, |m| m.len());
-            return ImportedModelInspection {
-                installed: true,
-                runnable_on_host: true,
-                engine: "llama.cpp",
-                total_bytes: bytes,
-                weights_path: Some(path.to_path_buf()),
-                mmproj_path: None,
-            };
-        }
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let is_weights = |name: &str| {
+        name.ends_with(".gguf")
+            && !["mmproj", "lora", "draft"]
+                .iter()
+                .any(|&tag| name.contains(tag))
+    };
+    let gguf = |weights, mmproj_path, total_bytes| ImportedModelInspection {
+        installed: true,
+        runnable_on_host: true,
+        engine: "llama.cpp",
+        total_bytes,
+        weights_path: Some(weights),
+        mmproj_path,
+    };
+    if path.is_file() {
+        return if is_weights(&file_name(path)) {
+            gguf(
+                path.to_path_buf(),
+                None,
+                fs::metadata(path).map_or(0, |m| m.len()),
+            )
+        } else {
+            invalid()
+        };
+    }
+    if !path.is_dir() {
         return invalid();
     }
-    if path.is_dir() {
-        let mut weights = None;
-        let mut mmproj = None;
-        let mut has_safetensors = false;
-        let mut total_bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(path) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                let Ok(meta) = fs::metadata(&p) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                total_bytes = total_bytes.saturating_add(meta.len());
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if name.ends_with(".gguf") {
-                    if name.contains("mmproj") {
-                        if mmproj.is_none() {
-                            mmproj = Some(p);
-                        }
-                    } else if !name.contains("lora") && !name.contains("draft") && weights.is_none()
-                    {
-                        weights = Some(p);
-                    }
-                } else if name.ends_with(".safetensors") {
-                    has_safetensors = true;
-                }
-            }
+    let Ok(entries) = fs::read_dir(path) else {
+        return invalid();
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut weights = None;
+    let mut mmproj = None;
+    let mut has_safetensors = false;
+    let mut total_bytes = 0u64;
+    for p in paths {
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
         }
-        if weights.is_some() {
-            return ImportedModelInspection {
-                installed: true,
-                runnable_on_host: true,
-                engine: "llama.cpp",
-                total_bytes,
-                weights_path: weights,
-                mmproj_path: mmproj,
-            };
-        }
-        if has_safetensors {
-            return ImportedModelInspection {
-                installed: true,
-                runnable_on_host: host_supports_mlx(),
-                engine: "mlx",
-                total_bytes,
-                weights_path: None,
-                mmproj_path: None,
-            };
+        total_bytes = total_bytes.saturating_add(meta.len());
+        let name = file_name(&p);
+        if is_weights(&name) {
+            weights.get_or_insert(p);
+        } else if name.ends_with(".gguf") && name.contains("mmproj") {
+            mmproj.get_or_insert(p);
+        } else if name.ends_with(".safetensors") {
+            has_safetensors = true;
         }
     }
-    invalid()
+    if let Some(weights) = weights {
+        gguf(weights, mmproj, total_bytes)
+    } else if has_safetensors {
+        ImportedModelInspection {
+            installed: true,
+            runnable_on_host: host_supports_mlx(),
+            engine: "mlx",
+            total_bytes,
+            weights_path: None,
+            mmproj_path: None,
+        }
+    } else {
+        invalid()
+    }
 }
 
 fn running_matches_entry(
@@ -438,15 +405,15 @@ fn running_matches_entry(
     manifest_name: &str,
     display_name: &str,
 ) -> bool {
+    let matches_id = |id: &str| {
+        id.eq_ignore_ascii_case(model_id)
+            || (!manifest_name.is_empty() && id.eq_ignore_ascii_case(manifest_name))
+    };
     if let Some(rid) = running_id {
-        if rid.eq_ignore_ascii_case(model_id)
-            || (!manifest_name.is_empty() && rid.eq_ignore_ascii_case(manifest_name))
-        {
-            return true;
-        }
-        if let Some(stripped) = model_id.strip_prefix("imported:")
-            && !stripped.is_empty()
-            && rid.eq_ignore_ascii_case(stripped)
+        if matches_id(rid)
+            || model_id
+                .strip_prefix("imported:")
+                .is_some_and(|id| !id.is_empty() && rid.eq_ignore_ascii_case(id))
         {
             return true;
         }
@@ -455,14 +422,7 @@ fn running_matches_entry(
             return false;
         }
     }
-    if let Some(rname) = running_name
-        && (rname.eq_ignore_ascii_case(display_name)
-            || rname.eq_ignore_ascii_case(model_id)
-            || (!manifest_name.is_empty() && rname.eq_ignore_ascii_case(manifest_name)))
-    {
-        return true;
-    }
-    false
+    running_name.is_some_and(|name| name.eq_ignore_ascii_case(display_name) || matches_id(name))
 }
 
 /// Builds the single authoritative live local model list from:
@@ -561,8 +521,6 @@ pub(crate) fn collect_live_local_models(
         let (manifest_name, display_name) = imported_model_labels(key, path);
         let running =
             running_matches_entry(running_id, running_name, key, &manifest_name, &display_name);
-        let idx = entries.len();
-        key_to_idx.insert(key.clone(), idx);
         entries.push(ResolvedLocalModel {
             picker: LocalPickerModel {
                 model_id: key.clone(),
@@ -611,18 +569,13 @@ pub(crate) fn collect_live_local_models(
     // Installed non-host -> Downloadable host-runnable -> Downloadable external-runtime.
     entries.sort_by_key(|e| {
         let p = &e.picker;
-        if p.running {
-            0u8
-        } else if p.installed && p.runnable_on_host && !p.imported {
-            1
-        } else if p.installed && p.runnable_on_host && p.imported {
-            2
-        } else if p.installed {
-            3
-        } else if p.runnable_on_host {
-            4
-        } else {
-            5
+        match (p.running, p.installed, p.runnable_on_host, p.imported) {
+            (true, ..) => 0,
+            (_, true, true, false) => 1,
+            (_, true, true, true) => 2,
+            (_, true, false, _) => 3,
+            (_, false, true, _) => 4,
+            _ => 5,
         }
     });
     entries
@@ -666,22 +619,17 @@ pub(crate) fn local_model_matches(
         if req_id.starts_with("imported:") && candidate_id.starts_with("imported:") {
             return req_id.eq_ignore_ascii_case(candidate_id);
         }
-        if req_id.eq_ignore_ascii_case(candidate_id)
-            || (!candidate_manifest.is_empty() && req_id.eq_ignore_ascii_case(candidate_manifest))
-        {
-            return true;
-        }
-        if let Some(stripped) = req_id.strip_prefix("imported:")
-            && !stripped.is_empty()
-            && (stripped.eq_ignore_ascii_case(candidate_id)
-                || (!candidate_manifest.is_empty()
-                    && stripped.eq_ignore_ascii_case(candidate_manifest)))
-        {
-            return true;
-        }
-        if let Some(stripped_cand) = candidate_id.strip_prefix("imported:")
-            && !stripped_cand.is_empty()
-            && req_id.eq_ignore_ascii_case(stripped_cand)
+        let matches_id = |id: &str| {
+            id.eq_ignore_ascii_case(candidate_id)
+                || (!candidate_manifest.is_empty() && id.eq_ignore_ascii_case(candidate_manifest))
+        };
+        if matches_id(req_id)
+            || req_id
+                .strip_prefix("imported:")
+                .is_some_and(|id| !id.is_empty() && matches_id(id))
+            || candidate_id
+                .strip_prefix("imported:")
+                .is_some_and(|id| req_id.eq_ignore_ascii_case(id))
         {
             return true;
         }
@@ -690,11 +638,9 @@ pub(crate) fn local_model_matches(
             return false;
         }
     }
-    models_match(requested_display, requested_wire, candidate_id)
-        || (!candidate_manifest.is_empty()
-            && models_match(requested_display, requested_wire, candidate_manifest))
-        || (!candidate_display.is_empty()
-            && models_match(requested_display, requested_wire, candidate_display))
+    [candidate_id, candidate_manifest, candidate_display]
+        .into_iter()
+        .any(|candidate| models_match(requested_display, requested_wire, candidate))
 }
 
 fn external_loopback_url(workspace_root: &Path, cfg: CloakConfig) -> Option<String> {
@@ -775,6 +721,11 @@ fn load_approved_local_engine_url(data_dir: &Path) -> Option<String> {
 }
 
 const SURPLUS_GUARD_SIDECAR: &str = "surplus-payment-guard.json";
+const SURPLUS_PAYMENT_UNCERTAIN: &str = concat!(
+    "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base ",
+    "USDC balance in Cloud & Credits and clear the alert before sending again. ",
+    "Your draft was preserved."
+);
 
 fn read_surplus_payment_guard(data_dir: &Path) -> Option<SurplusPaymentGuard> {
     let sidecar = data_dir.join(SURPLUS_GUARD_SIDECAR);
@@ -1001,6 +952,10 @@ fn resolve_tor_socket_addr(proxy: &str) -> Result<(TorSocksResolver, SocketAddr)
     Ok((resolver, addr))
 }
 
+fn blocked_by_posture(name: &str) -> String {
+    format!("{name} is blocked under the current privacy posture. Your draft was preserved.")
+}
+
 fn check_profile_allows_provider(
     provider: &ProviderDefinition,
     profile: SecurityProfile,
@@ -1019,10 +974,7 @@ fn check_profile_allows_provider(
         _ => true,
     };
     if !allowed {
-        return Err(format!(
-            "{} is blocked under the current privacy posture. Your draft was preserved.",
-            provider.display_name
-        ));
+        return Err(blocked_by_posture(&provider.display_name));
     }
     if !provider
         .supported_platforms
@@ -1141,6 +1093,13 @@ pub(crate) fn resolve_builtin_local_endpoint(
         req_id_clean.unwrap_or("")
     };
 
+    let external_model = || {
+        if wire_model.trim().is_empty() {
+            req_id_clean.unwrap_or("local").to_owned()
+        } else {
+            wire_model.to_owned()
+        }
+    };
     #[cfg(any(debug_assertions, test))]
     if approved_external_dir.is_some()
         && !managed_llama.status().running
@@ -1148,26 +1107,16 @@ pub(crate) fn resolve_builtin_local_endpoint(
             .ok()
             .and_then(|u| normalize_strict_loopback_origin(&u))
     {
-        let env_model = if !wire_model.trim().is_empty() {
-            wire_model.to_owned()
-        } else {
-            req_id_clean.unwrap_or("local").to_owned()
-        };
         return Ok(LocalEndpointPlan::EnvLoopback {
             url: env_url,
-            model_id: env_model,
+            model_id: external_model(),
         });
     }
 
-    if let Some(approved_url) = approved_external_dir.and_then(load_approved_local_engine_url) {
-        let model_id = if !wire_model.trim().is_empty() {
-            wire_model.to_owned()
-        } else {
-            req_id_clean.unwrap_or("local").to_owned()
-        };
+    if let Some(url) = approved_external_dir.and_then(load_approved_local_engine_url) {
         return Ok(LocalEndpointPlan::ApprovedExternal {
-            url: approved_url,
-            model_id,
+            url,
+            model_id: external_model(),
         });
     }
 
@@ -1180,6 +1129,17 @@ pub(crate) fn resolve_builtin_local_endpoint(
         .into());
     }
 
+    let matches_picker = |entry: &ResolvedLocalModel| {
+        let p = &entry.picker;
+        local_model_matches(
+            req_id_clean,
+            req_disp_clean,
+            wire_model,
+            &p.model_id,
+            &p.manifest_name,
+            &p.display_name,
+        )
+    };
     let st = managed_llama.status();
     if st.running
         && let Some(url) = st.base_url
@@ -1187,23 +1147,15 @@ pub(crate) fn resolve_builtin_local_endpoint(
         let running_id = st.model_id.as_deref().unwrap_or("");
         let running_name = st.model_name.as_deref().unwrap_or(running_id);
         let running_entry = live_models.iter().find(|e| e.picker.running);
-        let matches = running_entry.is_some_and(|e| {
-            local_model_matches(
+        let matches = running_entry.is_some_and(matches_picker)
+            || local_model_matches(
                 req_id_clean,
                 req_disp_clean,
                 wire_model,
-                &e.picker.model_id,
-                &e.picker.manifest_name,
-                &e.picker.display_name,
-            )
-        }) || local_model_matches(
-            req_id_clean,
-            req_disp_clean,
-            wire_model,
-            running_id,
-            running_id,
-            running_name,
-        );
+                running_id,
+                running_id,
+                running_name,
+            );
         if !matches {
             let shown_running = if running_name.is_empty() {
                 "another local model"
@@ -1228,16 +1180,8 @@ pub(crate) fn resolve_builtin_local_endpoint(
         });
     }
 
-    if let Some(entry) = live_models.iter().find(|e| {
-        local_model_matches(
-            req_id_clean,
-            req_disp_clean,
-            wire_model,
-            &e.picker.model_id,
-            &e.picker.manifest_name,
-            &e.picker.display_name,
-        )
-    }) && entry.picker.installed
+    if let Some(entry) = live_models.iter().find(|e| matches_picker(e))
+        && entry.picker.installed
     {
         if let Some(weights) = entry.weights_path.clone()
             && weights.is_file()
@@ -1303,17 +1247,14 @@ fn format_user_prompt_with_attachments(
     }
     let mut prefix = String::new();
     for att in attachments {
-        if let Some(ref text) = att.text_content {
-            prefix.push_str(&format!(
-                "Attached file: {} ({} bytes)\n{text}\n\n",
-                att.filename, att.byte_len
-            ));
-        } else {
-            prefix.push_str(&format!(
-                "Attached file: {} ({} bytes)\n[No extracted text — pixel content not supplied to text-only model.]\n\n",
-                att.filename, att.byte_len
-            ));
-        }
+        let text = att
+            .text_content
+            .as_deref()
+            .unwrap_or("[No extracted text — pixel content not supplied to text-only model.]");
+        prefix.push_str(&format!(
+            "Attached file: {} ({} bytes)\n{text}\n\n",
+            att.filename, att.byte_len
+        ));
     }
     prefix.push_str(prompt);
     prefix
@@ -1330,12 +1271,8 @@ fn build_openai_messages(
     let mut sys_blocks: Vec<String> = Vec::new();
     if !included_prefs.is_empty() {
         sys_blocks.push(format!(
-            "Follow these user preferences when answering:\n{}",
-            included_prefs
-                .iter()
-                .map(|p| format!("- {p}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            "Follow these user preferences when answering:\n- {}",
+            included_prefs.join("\n- ")
         ));
     }
     if let Some(summary) = compacted_summary.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1491,10 +1428,7 @@ pub(crate) fn prepare_ask_dispatch(
         if def.is_allowed(input.profile, input.offline) {
             Ok(())
         } else {
-            Err(format!(
-                "{} is blocked under the current privacy posture. Your draft was preserved.",
-                def.display_name
-            ))
+            Err(blocked_by_posture(def.display_name))
         }
     };
     if raw_route.eq_ignore_ascii_case("external_local") {
@@ -1710,6 +1644,10 @@ pub(crate) fn prepare_ask_dispatch(
                 .map_err(|e| format!("{e} Your draft was preserved."))?;
             api_key(canonical_id)?.map_or(CloudCompatAuth::None, CloudCompatAuth::ApiKey)
         } else if door_route == DoorRoute::OrbioGateway {
+            const CONNECT_ORBIO: &str = concat!(
+                "Connect your Orbio account or add an Orbio Gateway API key ",
+                "in Cloud & Credits before sending. Your draft was preserved."
+            );
             let fallback_api_key = api_key("orbio_gateway")?;
             let oauth_path = input.workspace_root.join("orbio-oauth.sealed");
             if oauth_path.is_file() {
@@ -1733,16 +1671,7 @@ pub(crate) fn prepare_ask_dispatch(
                                 .unwrap_or_else(|| "session revoked or refresh interrupted".into())
                         ));
                     }
-                    _ => match fallback_api_key {
-                        Some(key) => CloudCompatAuth::ApiKey(key),
-                        None => {
-                            return Err(concat!(
-                                "Connect your Orbio account or add an Orbio Gateway API key ",
-                                "in Cloud & Credits before sending. Your draft was preserved."
-                            )
-                            .into());
-                        }
-                    },
+                    _ => CloudCompatAuth::ApiKey(fallback_api_key.ok_or(CONNECT_ORBIO)?),
                 }
             } else if let Some(key) = fallback_api_key {
                 CloudCompatAuth::ApiKey(key)
@@ -1754,11 +1683,7 @@ pub(crate) fn prepare_ask_dispatch(
                 )
                 .into());
             } else {
-                return Err(concat!(
-                    "Connect your Orbio account or add an Orbio Gateway API key ",
-                    "in Cloud & Credits before sending. Your draft was preserved."
-                )
-                .into());
+                return Err(CONNECT_ORBIO.into());
             }
         } else {
             CloudCompatAuth::ApiKey(require_key(canonical_id, &provider_def.display_name)?)
@@ -1941,12 +1866,7 @@ pub(crate) fn prepare_ask_dispatch(
         if cfg.surplus_uncertain_payment.is_some()
             || read_surplus_payment_guard(input.workspace_root).is_some()
         {
-            return Err(concat!(
-                "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base ",
-                "USDC balance in Cloud & Credits and clear the alert before sending again. ",
-                "Your draft was preserved."
-            )
-            .into());
+            return Err(SURPLUS_PAYMENT_UNCERTAIN.into());
         }
         let api_key = api_key("surplus")?;
         let wallet = lookup_wallet(WalletKind::Surplus)?;
@@ -2064,14 +1984,54 @@ impl StreamTarget {
         {
             return;
         }
-        let notify = g
-            .workspace_agent
-            .thread_mut_by_id(&self.thread_id)
-            .filter(|t| t.active_run_generation == self.run_gen)
-            .is_some_and(f);
+        let notify = self.current_thread(&mut g.workspace_agent).is_some_and(f);
         if notify {
             broadcast_workspace_update(&mut g, Some(self.thread_id.clone()));
         }
+    }
+
+    fn current_thread<'a>(
+        &self,
+        ws: &'a mut WorkspaceAgentState,
+    ) -> Option<&'a mut ConversationThread> {
+        ws.thread_mut_by_id(&self.thread_id)
+            .filter(|t| t.active_run_generation == self.run_gen)
+    }
+
+    fn begin_commit(&self, g: &mut ServiceInner) -> bool {
+        remove_cancel_if_matching(&mut g.workspace_agent, &self.thread_id, self.run_gen);
+        !g.workspace_agent.gate_store.is_tombstoned(&self.thread_id)
+            && g.meta.policy_epoch == self.policy_epoch
+    }
+
+    fn finish(&self, g: &mut ServiceInner, kind: RunTerminalKind) {
+        let message_id = (kind != RunTerminalKind::NotSent).then_some(self.asst_msg_id);
+        saved_chat::on_run_terminal_locked(g, &self.thread_id, self.run_gen, message_id, kind);
+        broadcast_workspace_update(g, Some(self.thread_id.clone()));
+    }
+
+    fn persist_completed(
+        &self,
+        g: &mut ServiceInner,
+        user: WorkspaceMessage,
+        assistant: WorkspaceMessage,
+        receipt: TurnReceipt,
+    ) {
+        let ws = &mut g.workspace_agent;
+        ws.completed_assistant_replies = ws.completed_assistant_replies.saturating_add(1);
+        ws.last_completed_reply_thread_id = Some(self.thread_id.clone());
+        ws.persist_completed_turn(&self.thread_id, user, assistant, Some(receipt));
+        let transcript_persisted_ok = ws
+            .gate_store
+            .status_for(&self.thread_id, true)
+            .last_error
+            .is_none();
+        self.finish(
+            g,
+            RunTerminalKind::Completed {
+                transcript_persisted_ok,
+            },
+        );
     }
 }
 
@@ -2177,7 +2137,7 @@ fn confirm_run_stopped(
             &target.thread_id,
             cancel.run_gen,
             Some(target.asst_msg_id),
-            saved_chat::RunTerminalKind::PreservePartial,
+            RunTerminalKind::PreservePartial,
         );
         broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
     }
@@ -2243,7 +2203,9 @@ async fn spawn_sender_cancellable(
         biased;
         () = cancel.wait_cancelled() => {
             // Ensure spawned child is dropped/reaped if `spawn_blocking` finishes later.
-            tokio::spawn(async move { let _ = handle.await; });
+            tokio::spawn(async move {
+                let _ = handle.await;
+            });
             Err(AskFailure::NotSent("Stopped.".into()))
         }
         res = &mut handle => match res {
@@ -2329,12 +2291,9 @@ async fn drain_stream_events(
         if cancel.is_cancelled() {
             return Err(AskFailure::NotSent("Stopped.".into()));
         }
-        let ev_opt = tokio::select! {
-            biased;
-            () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
-            ev = rx.recv() => ev,
+        let Some(ev) = cancel.until_stopped(rx.recv()).await? else {
+            break;
         };
-        let Some(ev) = ev_opt else { break };
         match ev {
             StreamEvent::Started {
                 served_host,
@@ -2344,12 +2303,7 @@ async fn drain_stream_events(
                 if !served_host.is_empty() {
                     host = Some(served_host);
                 }
-                if model_version
-                    .as_deref()
-                    .is_some_and(|m| !m.trim().is_empty())
-                {
-                    obs_model = model_version;
-                }
+                obs_model = model_version.filter(|m| !m.trim().is_empty()).or(obs_model);
             }
             StreamEvent::TextDelta { text } => {
                 full.push_str(&text);
@@ -2362,12 +2316,8 @@ async fn drain_stream_events(
             StreamEvent::Completed {
                 usage: u, cost: c, ..
             } => {
-                if u.is_some() {
-                    usage = u;
-                }
-                if let Some(micros) = c.and_then(|v| v.total_compute_micro_usd()) {
-                    cost = Some(micros);
-                }
+                usage = u.or(usage);
+                cost = c.and_then(|v| v.total_compute_micro_usd()).or(cost);
             }
             StreamEvent::Failed { message, .. } => {
                 return Err(AskFailure::stream(full, message));
@@ -2399,6 +2349,28 @@ fn attestation_route(
     };
     let (resolver, addr) = resolve_tor_socket_addr(&proxy).map_err(AskFailure::preserved)?;
     Ok((Some(resolver), NearRoute::Tor(addr), " via Tor"))
+}
+
+fn observed_tokens(
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+) -> Option<NormalizedTokenUsage> {
+    (prompt_tokens.is_some() || completion_tokens.is_some()).then(|| NormalizedTokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens
+            .zip(completion_tokens)
+            .map(|(i, o)| i.saturating_add(o)),
+        ..Default::default()
+    })
+}
+
+fn reply_model(reply: &Value) -> Option<String> {
+    reply
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn reply_usage(usage: &Value) -> NormalizedTokenUsage {
@@ -2438,11 +2410,7 @@ impl ProtectedCloudPayload {
             .unwrap_or_default();
         Ok(AskCompletion {
             text: self.restored_text(provider, raw)?,
-            observed_model: parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned),
+            observed_model: reply_model(&parsed),
             observed_usage: parsed.get("usage").map(reply_usage),
             observed_cost_micros: None,
             served_host: Some(host.into()),
@@ -2572,7 +2540,10 @@ async fn execute_ask_async(
                 if !guarded.cleaned_text.trim().is_empty() {
                     done.text = guarded.cleaned_text;
                 }
-                log_repetition_guard(target, guarded.trimmed_tokens, guarded.reason.as_deref());
+                target.with_live_thread(|t| {
+                    record_repetition(t, guarded.trimmed_tokens, guarded.reason.as_deref());
+                    false
+                });
             }
             done.served_host = Some(if is_external {
                 resolved_url
@@ -2625,12 +2596,8 @@ async fn execute_ask_async(
                     Duration::from_secs(180),
                     None,
                     "Managed Tor SOCKS5 proxy is not active.",
-                    |m| AskFailure::NotSent(format!("{m} Your draft was preserved.")),
-                    |m| {
-                        AskFailure::NotSent(format!(
-                            "Tor HTTP client error: {m} Your draft was preserved."
-                        ))
-                    },
+                    AskFailure::preserved,
+                    |m| AskFailure::preserved(format!("Tor HTTP client error: {m}")),
                 )?;
                 (
                     Some(resolver),
@@ -2751,12 +2718,9 @@ async fn execute_ask_async(
                 // `VeniceClient` rejects mismatched echoed models, but does not expose raw echoed ID.
                 observed_model: None,
                 observed_usage: reply.normalized_usage.or_else(|| {
-                    reply.tokens.map(|t| NormalizedTokenUsage {
-                        prompt_tokens: Some(t.input),
-                        completion_tokens: Some(t.output),
-                        total_tokens: Some(t.input.saturating_add(t.output)),
-                        ..Default::default()
-                    })
+                    reply
+                        .tokens
+                        .and_then(|t| observed_tokens(Some(t.input), Some(t.output)))
                 }),
                 observed_cost_micros: reply.cost.and_then(|c| c.total_compute_micro_usd()),
                 served_host: Some("api.venice.ai".into()),
@@ -2882,12 +2846,7 @@ async fn execute_ask_async(
             let surplus_gate = service.door_surplus_gate();
             let _surplus_lock = surplus_gate.lock().await;
             if read_surplus_payment_guard(data_dir).is_some() {
-                return Err(AskFailure::NotSent(concat!(
-                    "An earlier Surplus x402 payment has an uncertain status. Check your Surplus ",
-                    "Base USDC balance in Cloud & Credits and clear the alert before sending ",
-                    "again. Your draft was preserved."
-                )
-                .into()));
+                return Err(AskFailure::NotSent(SURPLUS_PAYMENT_UNCERTAIN.into()));
             }
             let sender =
                 spawn_sender_cancellable(sender_bin, data_dir.to_path_buf(), cancel).await?;
@@ -2994,18 +2953,7 @@ async fn execute_ask_async(
             }
             .map_err(AskFailure::preserved)?;
             let text = cloud.restored_text("Orbio Incognito", &res.text)?;
-            let usage = (res.receipt.prompt_tokens.is_some()
-                || res.receipt.completion_tokens.is_some())
-            .then(|| NormalizedTokenUsage {
-                prompt_tokens: res.receipt.prompt_tokens,
-                completion_tokens: res.receipt.completion_tokens,
-                total_tokens: res
-                    .receipt
-                    .prompt_tokens
-                    .zip(res.receipt.completion_tokens)
-                    .map(|(i, o)| i.saturating_add(o)),
-                ..Default::default()
-            });
+            let usage = observed_tokens(res.receipt.prompt_tokens, res.receipt.completion_tokens);
             let tor_note = if via_tor { " · Tor" } else { "" };
             Ok(AskCompletion {
                 text,
@@ -3079,15 +3027,12 @@ async fn execute_ask_async(
     }
 }
 
-fn log_repetition_guard(target: &StreamTarget, trimmed_tokens: usize, reason: Option<&str>) {
-    target.with_live_thread(|t| {
-        let detail = reason.map_or_else(
-            || format!("Repetition guard trimmed {trimmed_tokens} repeated token(s)."),
-            |r| format!("Repetition guard trimmed {trimmed_tokens} token(s) ({r})."),
-        );
-        t.log_event("repetition_guard", detail);
-        false
-    });
+fn record_repetition(t: &mut ConversationThread, trimmed_tokens: usize, reason: Option<&str>) {
+    let detail = reason.map_or_else(
+        || format!("Repetition guard trimmed {trimmed_tokens} repeated token(s)."),
+        |r| format!("Repetition guard trimmed {trimmed_tokens} token(s) ({r})."),
+    );
+    t.log_event("repetition_guard", detail);
 }
 
 fn log_mask_if_any(target: &StreamTarget, masked_count: usize, label: &str) {
@@ -3176,20 +3121,12 @@ fn commit_ask_result(
         return;
     };
     let mut g = arc.lock().expect("service lock");
-    remove_cancel_if_matching(&mut g.workspace_agent, &target.thread_id, target.run_gen);
-    if g.workspace_agent
-        .gate_store
-        .is_tombstoned(&target.thread_id)
-        || g.meta.policy_epoch != target.policy_epoch
-    {
+    if !target.begin_commit(&mut g) {
         return;
     }
-    let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id) else {
+    let Some(t) = target.current_thread(&mut g.workspace_agent) else {
         return;
     };
-    if t.active_run_generation != target.run_gen {
-        return;
-    }
     match result {
         Ok(done) => {
             let receipt = build_honest_receipt(ReceiptBuildInput {
@@ -3211,55 +3148,21 @@ fn commit_ask_result(
             let final_asst = t.finish_streaming_message(target.asst_msg_id, done.text, Vec::new());
             t.run_state = AgentRunState::Ready;
             t.updated_at = short_now();
-            g.workspace_agent.completed_assistant_replies = g
-                .workspace_agent
-                .completed_assistant_replies
-                .saturating_add(1);
-            g.workspace_agent.last_completed_reply_thread_id = Some(target.thread_id.clone());
-            g.workspace_agent.persist_completed_turn(
-                &target.thread_id,
-                user_msg,
-                final_asst,
-                Some(receipt),
-            );
-            let gate_ok = g
-                .workspace_agent
-                .gate_store
-                .status_for(&target.thread_id, true)
-                .last_error
-                .is_none();
-            saved_chat::on_run_terminal_locked(
-                &mut g,
-                &target.thread_id,
-                target.run_gen,
-                Some(target.asst_msg_id),
-                saved_chat::RunTerminalKind::Completed {
-                    transcript_persisted_ok: gate_ok,
-                },
-            );
+            target.persist_completed(&mut g, user_msg, final_asst, receipt);
         }
         Err(AskFailure::NotSent(reason)) => {
-            t.remove_messages_from(user_msg.id);
-            restore_unsent_draft(t, original_draft);
-            for att in dispatched_attachments {
-                t.push_unique_attachment(att);
-            }
-            t.run_state = AgentRunState::NeedsReview {
-                reason: reason.clone(),
-            };
-            t.log_event("runtime_unavailable", reason);
-            t.updated_at = short_now();
-            saved_chat::on_run_terminal_locked(
-                &mut g,
-                &target.thread_id,
-                target.run_gen,
+            restore_failed_turn(
+                t,
+                user_msg.id,
+                original_draft,
+                dispatched_attachments,
+                reason,
                 None,
-                saved_chat::RunTerminalKind::NotSent,
             );
+            target.finish(&mut g, RunTerminalKind::NotSent);
         }
         Err(AskFailure::MidStream { partial, reason }) => {
-            let has_partial = !partial.is_empty();
-            if !has_partial {
+            if partial.is_empty() {
                 t.remove_messages_from(target.asst_msg_id);
             } else {
                 let _ = t.finish_streaming_message(
@@ -3272,21 +3175,40 @@ fn commit_ask_result(
                     MessageCompletionStatus::Interrupted,
                 );
             }
-            t.run_state = AgentRunState::NeedsReview {
-                reason: reason.clone(),
-            };
-            t.log_event("stream_error", reason);
-            t.updated_at = short_now();
-            saved_chat::on_run_terminal_locked(
-                &mut g,
-                &target.thread_id,
-                target.run_gen,
-                Some(target.asst_msg_id),
-                saved_chat::RunTerminalKind::PreservePartial,
-            );
+            mark_needs_review(t, "stream_error", reason);
+            target.finish(&mut g, RunTerminalKind::PreservePartial);
         }
     }
-    broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
+}
+
+fn mark_needs_review(t: &mut ConversationThread, event: &str, reason: String) {
+    t.run_state = AgentRunState::NeedsReview {
+        reason: reason.clone(),
+    };
+    t.log_event(event, reason);
+    t.updated_at = short_now();
+}
+
+fn restore_failed_turn(
+    t: &mut ConversationThread,
+    user_msg_id: u64,
+    draft: &str,
+    attachments: Vec<super::ChatAttachment>,
+    reason: String,
+    retry_job: Option<(String, Uuid)>,
+) {
+    t.remove_messages_from(user_msg_id);
+    restore_unsent_draft(t, draft);
+    let event = if let Some(job) = retry_job {
+        t.retry_agent_job = Some(job);
+        "agent_error"
+    } else {
+        "runtime_unavailable"
+    };
+    for att in attachments {
+        t.push_unique_attachment(att);
+    }
+    mark_needs_review(t, event, reason);
 }
 
 #[derive(Clone, Default)]
@@ -3319,28 +3241,17 @@ impl ObservingLocalUpstream {
             return;
         };
         let Ok(mut m) = self.meta.lock() else { return };
-        if let Some(model) = v
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            m.observed_model = Some(model.to_owned());
+        if let Some(model) = reply_model(&v) {
+            m.observed_model = Some(model);
         }
         if let Some(u) = v.get("usage").and_then(Value::as_object) {
-            if let Some(inp) = u
-                .get("prompt_tokens")
-                .or_else(|| u.get("input_tokens"))
-                .and_then(Value::as_u64)
-            {
-                m.input_tokens = Some(m.input_tokens.unwrap_or(0).saturating_add(inp));
-            }
-            if let Some(out) = u
-                .get("completion_tokens")
-                .or_else(|| u.get("output_tokens"))
-                .and_then(Value::as_u64)
-            {
-                m.output_tokens = Some(m.output_tokens.unwrap_or(0).saturating_add(out));
-            }
+            let accumulate = |count: &mut Option<u64>, key: &str, alias: &str| {
+                if let Some(n) = u.get(key).or_else(|| u.get(alias)).and_then(Value::as_u64) {
+                    *count = Some(count.unwrap_or(0).saturating_add(n));
+                }
+            };
+            accumulate(&mut m.input_tokens, "prompt_tokens", "input_tokens");
+            accumulate(&mut m.output_tokens, "completion_tokens", "output_tokens");
         }
     }
 
@@ -3426,9 +3337,8 @@ pub(crate) fn prepare_agent_dispatch(
     let cfg = load_readonly_config(workspace_root, readonly_host_dir);
     if route_id == "external_local" {
         if !allow_approved_external {
-            return Err(format!(
-                "{} is blocked under the current privacy posture. Your draft was preserved.",
-                route_by_id("external_local").display_name
+            return Err(blocked_by_posture(
+                route_by_id("external_local").display_name,
             ));
         }
         let configured = external_loopback_url(workspace_root, cfg);
@@ -3494,6 +3404,20 @@ enum AgentExecOutcome {
     Completed(Box<AgentSessionSnapshot>, ObservedAgentMeta, String),
     Stopped(Result<&'static str, String>),
     Failed(String),
+}
+
+fn empty_policy(policy_epoch: u64) -> PolicySnapshot {
+    PolicySnapshot {
+        policy_epoch,
+        posture_hash: String::new(),
+        dimensions: Default::default(),
+        hard_blocked_scopes: Vec::new(),
+        captured_at: chrono::Utc::now(),
+    }
+}
+
+fn agent_policy(g: &ServiceInner) -> PolicySnapshot {
+    build_policy_snapshot(&g.meta).unwrap_or_else(|_| empty_policy(g.meta.policy_epoch))
 }
 
 async fn execute_agent_inner(
@@ -3608,26 +3532,10 @@ async fn execute_agent_inner(
 
     let inner_pol = task.inner.clone();
     let policy_fn: Arc<dyn Fn() -> PolicySnapshot + Send + Sync> = Arc::new(move || {
-        if let Some(arc) = inner_pol.upgrade() {
-            let g = arc.lock().expect("service lock");
-            if let Ok(snap) = build_policy_snapshot(&g.meta) {
-                return snap;
-            }
-            return PolicySnapshot {
-                policy_epoch: g.meta.policy_epoch,
-                posture_hash: String::new(),
-                dimensions: Default::default(),
-                hard_blocked_scopes: Vec::new(),
-                captured_at: chrono::Utc::now(),
-            };
-        }
-        PolicySnapshot {
-            policy_epoch: 0,
-            posture_hash: String::new(),
-            dimensions: Default::default(),
-            hard_blocked_scopes: Vec::new(),
-            captured_at: chrono::Utc::now(),
-        }
+        inner_pol.upgrade().map_or_else(
+            || empty_policy(0),
+            |arc| agent_policy(&arc.lock().expect("service lock")),
+        )
     });
 
     let (t_obs, ag_obs, c_obs) = (
@@ -3721,7 +3629,7 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                 JobState::Completed
             }
             AgentExecOutcome::Failed(reason) => {
-                commit_agent_failure(task, reason);
+                commit_agent_failure(&target, task, reason);
                 JobState::Failed
             }
         };
@@ -3741,39 +3649,24 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
     }));
 }
 
-fn commit_agent_failure(task: AgentTurnTask, reason: String) {
-    let Some(arc) = task.inner.upgrade() else {
+fn commit_agent_failure(target: &StreamTarget, task: AgentTurnTask, reason: String) {
+    let Some(arc) = target.inner.upgrade() else {
         return;
     };
     let mut g = arc.lock().expect("service lock");
-    remove_cancel_if_matching(&mut g.workspace_agent, &task.thread_id, task.run_gen);
-    if g.workspace_agent.gate_store.is_tombstoned(&task.thread_id)
-        || g.meta.policy_epoch != task.policy_epoch
-    {
+    if !target.begin_commit(&mut g) {
         return;
     }
-    if let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id)
-        && t.active_run_generation == task.run_gen
-    {
-        t.remove_messages_from(task.user_msg.id);
-        restore_unsent_draft(t, &task.prompt);
-        t.retry_agent_job = Some((task.retry_key, task.job_id));
-        for att in task.dispatched_attachments {
-            t.push_unique_attachment(att);
-        }
-        t.run_state = AgentRunState::NeedsReview {
-            reason: reason.clone(),
-        };
-        t.log_event("agent_error", reason);
-        t.updated_at = short_now();
-        saved_chat::on_run_terminal_locked(
-            &mut g,
-            &task.thread_id,
-            task.run_gen,
-            None,
-            saved_chat::RunTerminalKind::NotSent,
+    if let Some(t) = target.current_thread(&mut g.workspace_agent) {
+        restore_failed_turn(
+            t,
+            task.user_msg.id,
+            &task.prompt,
+            task.dispatched_attachments,
+            reason,
+            Some((task.retry_key, task.job_id)),
         );
-        broadcast_workspace_update(&mut g, Some(task.thread_id));
+        target.finish(&mut g, RunTerminalKind::NotSent);
     }
 }
 
@@ -3872,42 +3765,16 @@ fn commit_agent_success(
         return;
     };
     let mut g = arc.lock().expect("service lock");
-    remove_cancel_if_matching(&mut g.workspace_agent, &task.thread_id, task.run_gen);
-    if g.workspace_agent.gate_store.is_tombstoned(&task.thread_id)
-        || g.meta.policy_epoch != task.policy_epoch
-    {
+    if !target.begin_commit(&mut g) {
         return;
     }
-    let policy_snap = build_policy_snapshot(&g.meta).unwrap_or_else(|_| PolicySnapshot {
-        policy_epoch: g.meta.policy_epoch,
-        posture_hash: String::new(),
-        dimensions: Default::default(),
-        hard_blocked_scopes: Vec::new(),
-        captured_at: chrono::Utc::now(),
-    });
-    let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id) else {
+    let policy_snap = agent_policy(&g);
+    let Some(t) = target.current_thread(&mut g.workspace_agent) else {
         return;
     };
-    if t.active_run_generation != task.run_gen {
-        return;
-    }
     let reply_text = match guarded {
         Some(rep) if rep.loop_detected => {
-            let detail = rep.reason.as_deref().map_or_else(
-                || {
-                    format!(
-                        "Repetition guard trimmed {} repeated token(s).",
-                        rep.trimmed_tokens
-                    )
-                },
-                |r| {
-                    format!(
-                        "Repetition guard trimmed {} token(s) ({r}).",
-                        rep.trimmed_tokens
-                    )
-                },
-            );
-            t.log_event("repetition_guard", detail);
+            record_repetition(t, rep.trimmed_tokens, rep.reason.as_deref());
             if rep.cleaned_text.trim().is_empty() {
                 raw_reply_text
             } else {
@@ -3917,23 +3784,13 @@ fn commit_agent_success(
         _ => raw_reply_text,
     };
     let citations = snap.sources_read.clone();
-    let usage_opt =
-        (obs.input_tokens.is_some() || obs.output_tokens.is_some()).then(|| NormalizedTokenUsage {
-            prompt_tokens: obs.input_tokens,
-            completion_tokens: obs.output_tokens,
-            total_tokens: obs
-                .input_tokens
-                .zip(obs.output_tokens)
-                .map(|(i, o)| i.saturating_add(o)),
-            ..Default::default()
-        });
     let receipt = build_honest_receipt(ReceiptBuildInput {
         turn_id: format!("turn-{}", target.asst_msg_id),
         route_id: &task.route_id,
         requested_model: &task.prepared.model_label,
         observed_model: obs.observed_model,
         served_host: Some(format!("Cloak Agent worker ({upstream_url})")),
-        obs_usage: usage_opt,
+        obs_usage: observed_tokens(obs.input_tokens, obs.output_tokens),
         obs_cost: Some(0),
         is_local: true,
         text_lens: (task.user_msg.content.len(), reply_text.len()),
@@ -3968,33 +3825,7 @@ fn commit_agent_success(
     }
     let asst_msg = t.finish_streaming_message(target.asst_msg_id, reply_text, citations);
     t.updated_at = short_now();
-    g.workspace_agent.completed_assistant_replies = g
-        .workspace_agent
-        .completed_assistant_replies
-        .saturating_add(1);
-    g.workspace_agent.last_completed_reply_thread_id = Some(task.thread_id.clone());
-    g.workspace_agent.persist_completed_turn(
-        &task.thread_id,
-        task.user_msg.clone(),
-        asst_msg,
-        Some(receipt),
-    );
-    let gate_ok = g
-        .workspace_agent
-        .gate_store
-        .status_for(&task.thread_id, true)
-        .last_error
-        .is_none();
-    saved_chat::on_run_terminal_locked(
-        &mut g,
-        &task.thread_id,
-        task.run_gen,
-        Some(target.asst_msg_id),
-        saved_chat::RunTerminalKind::Completed {
-            transcript_persisted_ok: gate_ok,
-        },
-    );
-    broadcast_workspace_update(&mut g, Some(task.thread_id.clone()));
+    target.persist_completed(&mut g, task.user_msg.clone(), asst_msg, receipt);
 }
 
 fn set_thread_activity(target: &StreamTarget, activity: impl Into<String>, step: u8) {

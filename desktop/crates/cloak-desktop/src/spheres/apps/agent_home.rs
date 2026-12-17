@@ -232,16 +232,14 @@ fn summarize_durable_job(job: &DurableJob) -> String {
     if job.checkpoint_json.is_some() {
         parts.push("checkpoint saved".into());
     }
-    if !job.output_resource_ids.is_empty() {
-        parts.push(human_plural(
-            job.output_resource_ids.len(),
-            "output artifact",
-            "output artifacts",
-        ));
+    let outputs = job.output_resource_ids.len();
+    if outputs > 0 {
+        parts.push(human_plural(outputs, "output artifact", "output artifacts"));
     }
-    if !job.spend_reservation_ids.is_empty() {
+    let reservations = job.spend_reservation_ids.len();
+    if reservations > 0 {
         parts.push(human_plural(
-            job.spend_reservation_ids.len(),
+            reservations,
             "spend reservation",
             "spend reservations",
         ));
@@ -453,27 +451,37 @@ fn posture_for_service(stamp: AppsPostureStamp, apps_paused: bool) -> AgentHomeP
 }
 
 impl WorkspaceWindow {
+    fn run_agent_home_task<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&DesktopService) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx.background_spawn(async move { work(&service) }).await;
+            let _ = weak.update(cx, |this, cx| apply(this, result, cx));
+        })
+        .detach();
+    }
+
     pub(crate) fn trigger_agent_home_refresh(&self, cx: &mut Context<Self>) {
         let state = self.apps_ui_mut(cx);
         if state.agent_home_busy.is_some() {
             return;
         }
         let my_gen = state.next_agent_home_gen();
-        let service = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let snap = cx
-                .background_executor()
-                .spawn(async move { agent_home_snapshot(&service) })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+        self.run_agent_home_task(
+            agent_home_snapshot,
+            move |this, snap, cx| {
                 this.update_apps_ui(cx, |st| {
                     if st.agent_home_gen == my_gen && st.agent_home_busy.is_none() {
                         st.agent_home = snap;
                     }
                 });
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn start_verified_agent_home_op(
@@ -648,17 +656,12 @@ impl WorkspaceWindow {
         execute: impl FnOnce(&DesktopService) -> Result<String, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let service = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let (res, snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = execute(&service);
-                    let snap = agent_home_snapshot(&service);
-                    (res, snap)
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+        self.run_agent_home_task(
+            move |service| {
+                let result = execute(service);
+                (result, agent_home_snapshot(service))
+            },
+            move |this, (res, snap), cx| {
                 let mut applied = false;
                 this.update_apps_ui(cx, |st| {
                     if st.agent_home_action_gen != action_gen {
@@ -680,9 +683,9 @@ impl WorkspaceWindow {
                 if applied {
                     this.refresh_all_stores(cx);
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn trigger_inspect_staged_handoff(&self, proposal_id: Uuid, cx: &mut Context<Self>) {
@@ -694,23 +697,19 @@ impl WorkspaceWindow {
             return;
         }
         let my_gen = state.next_agent_home_inspect_gen();
-        let service = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let prev = service.inspect_staged_handoff_readonly(proposal_id)?;
-                    Ok::<_, String>(StagedDraftPreviewUi {
-                        title: prev.title,
-                        proposer: prev.proposer.label,
-                        content_sha256: prev.content_sha256,
-                        excerpt: end_truncate(&prev.content, 480).to_string(),
-                        exact_effect: prev.proposal.exact_effect,
-                        has_v3_binding: prev.proposal.approval_binding_v3.is_some(),
-                    })
+        self.run_agent_home_task(
+            move |service| {
+                let prev = service.inspect_staged_handoff_readonly(proposal_id)?;
+                Ok::<_, String>(StagedDraftPreviewUi {
+                    title: prev.title,
+                    proposer: prev.proposer.label,
+                    content_sha256: prev.content_sha256,
+                    excerpt: end_truncate(&prev.content, 480).to_string(),
+                    exact_effect: prev.proposal.exact_effect,
+                    has_v3_binding: prev.proposal.approval_binding_v3.is_some(),
                 })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+            },
+            move |this, res, cx| {
                 let locked_now = this.session.read(cx).locked;
                 let in_break = this.is_any_break_ui_active(cx);
                 this.update_apps_ui(cx, |st| {
@@ -722,9 +721,9 @@ impl WorkspaceWindow {
                         Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                     }
                 });
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(super) fn render_agent_home_tab(
@@ -804,51 +803,55 @@ impl WorkspaceWindow {
                 .filter(|_| break_mode == BreakUiMode::Normal)
                 .map(|message| notice_banner(NoticeTone::SecurityOrange, message.clone(), None, cx))
         };
+        let group_title = |title: &str, count, singular: &str, plural: &str| {
+            format!("{title} ({})", human_plural(count, singular, plural))
+        };
         let store_epoch_note = snap
             .persisted_policy_epoch
             .filter(|&e| e != sess.policy_epoch)
             .map(|e| format!(" · Store Epoch {e}"))
             .unwrap_or_default();
 
+        let drawer_open = ui.approval_binding_drawer_open;
+        let refresh = v_ghost(
+            "agent-home-refresh-btn",
+            "Refresh",
+            |this, cx| {
+                this.trigger_agent_home_refresh(cx);
+            },
+            cx,
+        );
+        let toggle = v_ghost(
+            "agent-home-toggle-v3-drawer",
+            pick(drawer_open, "Hide ApprovalBindingV3", "ApprovalBindingV3…"),
+            |this, cx| {
+                this.update_apps_ui(cx, |st| {
+                    st.approval_binding_drawer_open = !st.approval_binding_drawer_open;
+                });
+            },
+            cx,
+        );
+        let policy = adaptive_row(
+            format!(
+                "PolicyEpoch {}{store_epoch_note} · Gen {} · Accounting Rev {}",
+                sess.policy_epoch, sess.service_generation, sess.accounting_revision
+            ),
+            Some(
+                format!(
+                    "Posture digest: {} · Hard-blocked scopes: {} (never grantable)",
+                    middle_truncate(&posture_hash, 34),
+                    CapabilityScope::HARD_BLOCKED.len()
+                )
+                .into(),
+            ),
+            row_wrap().gap_1().child(refresh).child(toggle),
+            cx,
+        );
         v_scroll("agent-home-tab-scroll")
             .child(
                 settings_group("agent-home-policy-epoch-group", cx)
-                    .child(adaptive_row(
-                        format!(
-                            "PolicyEpoch {}{store_epoch_note} · Gen {} · Accounting Rev {}",
-                            sess.policy_epoch, sess.service_generation, sess.accounting_revision
-                        ),
-                        Some(
-                            format!(
-                                "Posture digest: {} · Hard-blocked scopes: {} (never grantable)",
-                                middle_truncate(&posture_hash, 34),
-                                CapabilityScope::HARD_BLOCKED.len()
-                            )
-                            .into(),
-                        ),
-                        row_wrap()
-                            .gap_1()
-                            .child(v_ghost("agent-home-refresh-btn", "Refresh", |this, cx| {
-                                this.trigger_agent_home_refresh(cx);
-                            }, cx))
-                            .child(act_btn(
-                                "agent-home-toggle-v3-drawer",
-                                pick(
-                                    ui.approval_binding_drawer_open,
-                                    "Hide ApprovalBindingV3",
-                                    "ApprovalBindingV3…",
-                                ),
-                                Btn::Ghost,
-                                cx.listener(|this, _, _, cx| {
-                                    this.update_apps_ui(cx, |st| {
-                                        st.approval_binding_drawer_open =
-                                            !st.approval_binding_drawer_open;
-                                    });
-                                }),
-                            )),
-                        cx,
-                    ))
-                    .when(ui.approval_binding_drawer_open, |el| {
+                    .child(policy)
+                    .when(drawer_open, |el| {
                         el.child(row_divider(cx)).child(
                             v_flex()
                                 .id("approval-binding-v3-drawer")
@@ -891,14 +894,9 @@ impl WorkspaceWindow {
                         .into(),
                 ),
                 ui.selected_domain_filter.is_some().then(|| {
-                    act_btn(
-                        "agent-home-clear-domain-filter",
-                        "All Domains",
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_apps_ui(cx, |st| st.selected_domain_filter = None);
-                        }),
-                    )
+                    v_ghost("agent-home-clear-domain-filter", "All Domains", |this, cx| {
+                        this.update_apps_ui(cx, |st| st.selected_domain_filter = None);
+                    }, cx)
                     .into_any_element()
                 }),
                 cx,
@@ -953,24 +951,16 @@ impl WorkspaceWindow {
                 },
             ))
             .child(section_sub(
-                format!(
-                    "Project Context Packs ({})",
-                    human_plural(packs.len(), "pack", "packs")
-                ),
+                group_title("Project Context Packs", packs.len(), "pack", "packs"),
                 "Scoped project packs with non-overwriting 0600 handoff artifacts.",
                 cx,
             ))
             .children(store_error(&snap.packs_error, cx))
             .child(render_context_packs_group(&packs, cx))
             .child(header_bar(
-                format!(
-                    "Job Journal & Handoff Recovery ({})",
-                    human_plural(jobs.len(), "job", "jobs")
-                ),
-                Some(
-                    "Cloak checks for interrupted jobs at startup.".into(),
-                ),
-                None::<AnyElement>,
+                group_title("Job Journal & Handoff Recovery", jobs.len(), "job", "jobs"),
+                Some("Cloak checks for interrupted jobs at startup.".into()),
+                None,
                 cx,
             ))
             .children(store_error(&snap.jobs_error, cx))
@@ -983,10 +973,7 @@ impl WorkspaceWindow {
             })
             .child(self.render_job_journal_group(&jobs, can_mutate, break_mode, cx))
             .child(section_sub(
-                format!(
-                    "Verified Execution Receipts ({})",
-                    human_plural(receipts.len(), "receipt", "receipts")
-                ),
+                group_title("Verified Execution Receipts", receipts.len(), "receipt", "receipts"),
                 "Ed25519-signed execution receipts verified read-only from disk.",
                 cx,
             ))
@@ -1008,7 +995,6 @@ impl WorkspaceWindow {
                 let state = job_state_label(job.state);
                 let mut right = row_wrap()
                     .gap_1()
-                    .items_center()
                     .child(quiet_value(format!("{state} · {}", job.updated_label), cx));
                 if mode == BreakUiMode::Normal {
                     if entry.can_recover_handoff
@@ -1071,6 +1057,7 @@ impl WorkspaceWindow {
 }
 
 fn wallet_proposal_entry(item: &InboxProposalRef) -> AgentHomeProposalEntry {
+    let stale = item.state != "awaiting_review";
     AgentHomeProposalEntry {
         row: UnifiedProposalRow {
             id: format!("wallet-{}", item.proposal_id),
@@ -1082,9 +1069,8 @@ fn wallet_proposal_entry(item: &InboxProposalRef) -> AgentHomeProposalEntry {
                 item.revision, item.state, item.environment_badge
             ),
             proposed_by: "Owner / Wallet Broker".into(),
-            status: proposal_status(item.state != "awaiting_review"),
-            stale_reason: (item.state != "awaiting_review")
-                .then(|| format!("Current state: {}", item.state)),
+            status: proposal_status(stale),
+            stale_reason: stale.then(|| format!("Current state: {}", item.state)),
             cost_micro_usd: None,
             wallet_proposal_id: Some(item.proposal_id.clone()),
         },
@@ -1117,13 +1103,13 @@ fn render_draft_preview_card(
                     "Staged Handoff Preview: {}",
                     prev.title
                 )))
-                .child(act_btn(
+                .child(v_ghost(
                     "ah-close-draft-preview",
                     "Close",
-                    Btn::Ghost,
-                    cx.listener(|this, _, _, cx| {
+                    |this, cx| {
                         this.update_apps_ui(cx, |st| st.draft_preview = None);
-                    }),
+                    },
+                    cx,
                 )),
         )
         .child(quiet_value(
@@ -1197,6 +1183,13 @@ fn render_proposal_row(
         .items_center()
         .child(quiet_value(format!("{status} · {cost}"), cx));
 
+    let approve = |id, key, op, cx: &mut Context<WorkspaceWindow>| {
+        verified_button(id, "Approve", key, op, can_mutate, cx)
+    };
+    let decline = |id, key, op, cx: &mut Context<WorkspaceWindow>| {
+        simple_button(id, "Decline", Btn::Danger, key, op, can_mutate, cx)
+    };
+
     match entry.action.clone() {
         ProposalActionKind::Wallet => {
             if let Some(proposal_id) = prop.wallet_proposal_id.clone() {
@@ -1242,9 +1235,8 @@ fn render_proposal_row(
                     cx,
                 ));
             } else if can_approve {
-                right = right.child(verified_button(
+                right = right.child(approve(
                     format!("ah-approve-{short}"),
-                    "Approve",
                     format!("approve-{proposal_id}"),
                     VerifiedAgentHomeOp::ApproveHandoff {
                         proposal_id,
@@ -1252,18 +1244,14 @@ fn render_proposal_row(
                         expected_policy_epoch: policy_epoch,
                         title: prop.title.clone(),
                     },
-                    can_mutate,
                     cx,
                 ));
             }
             if can_deny {
-                right = right.child(simple_button(
+                right = right.child(decline(
                     format!("ah-decline-{short}"),
-                    "Decline",
-                    Btn::Danger,
                     format!("deny-{proposal_id}"),
                     AgentHomeOp::DenyHandoff { proposal_id },
-                    can_mutate,
                     cx,
                 ));
             }
@@ -1278,9 +1266,8 @@ fn render_proposal_row(
         } => {
             let short = proposal_id.simple().to_string();
             if can_approve {
-                right = right.child(verified_button(
+                right = right.child(approve(
                     format!("ah-siwa-approve-{short}"),
-                    "Approve",
                     format!("siwa-{proposal_id}"),
                     VerifiedAgentHomeOp::ApproveSiwaGrant {
                         proposal_id,
@@ -1288,18 +1275,14 @@ fn render_proposal_row(
                         expected_policy_epoch: policy_epoch,
                         agent_name,
                     },
-                    can_mutate,
                     cx,
                 ));
             }
             if can_deny {
-                right = right.child(simple_button(
+                right = right.child(decline(
                     format!("ah-siwa-decline-{short}"),
-                    "Decline",
-                    Btn::Danger,
                     format!("siwa-deny-{proposal_id}"),
                     AgentHomeOp::DenySiwaGrant { proposal_id },
-                    can_mutate,
                     cx,
                 ));
             }
