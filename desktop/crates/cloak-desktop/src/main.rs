@@ -13,10 +13,12 @@ use cloak_core::sidecar_integrity::{
     locate_bundled_manifest, resolve_sidecar_path, verify_sidecar_before_spawn,
 };
 use cloak_core::storage::default_data_dir;
+use cloak_desktop::updater::{AppBundleIdentity, cancel_active_update};
 use cloak_desktop::window_frame::{
     MAIN_WINDOW_FRAME, attach_window_frame_persistence, default_window_bounds,
     load_clamped_window_bounds,
 };
+use cloak_desktop::workspace::teardown_native_tray;
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
 use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
@@ -122,6 +124,8 @@ struct BundleProbeReport {
 struct BundleContext {
     bundle_id: Option<String>,
     display_name: Option<String>,
+    short_version: Option<String>,
+    build_version: Option<String>,
     bundle_dir_name: Option<String>,
     manifest_channel: Option<String>,
     exe_dir_is_dev: bool,
@@ -163,6 +167,8 @@ fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
     let empty = BundleContext {
         bundle_id: None,
         display_name: None,
+        short_version: None,
+        build_version: None,
         bundle_dir_name: None,
         manifest_channel: manifest_channel.clone(),
         exe_dir_is_dev: false,
@@ -191,11 +197,15 @@ fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
             let bundle_id = plist_string_value(&xml, "CFBundleIdentifier");
             let display_name = plist_string_value(&xml, "CFBundleDisplayName")
                 .or_else(|| plist_string_value(&xml, "CFBundleName"));
+            let short_version = plist_string_value(&xml, "CFBundleShortVersionString");
+            let build_version = plist_string_value(&xml, "CFBundleVersion");
             let helpers = contents.join("Helpers");
             let icon = contents.join("Resources").join("AppIcon.icns");
             return BundleContext {
                 bundle_id,
                 display_name,
+                short_version,
+                build_version,
                 bundle_dir_name,
                 manifest_channel,
                 exe_dir_is_dev,
@@ -269,21 +279,54 @@ impl BundleContext {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"))
     }
 
+    fn dev_letter(&self) -> Option<char> {
+        self.bundle_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("sh.regents.cloak.dev."))
+            .map(str::trim)
+            .filter(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
+            .map(|t| t.as_bytes()[0].to_ascii_uppercase() as char)
+            .or_else(|| self.dev_letter_from_bundle_name())
+    }
+
+    fn to_app_identity(&self) -> AppBundleIdentity {
+        let is_dev = self.is_dev_channel();
+        let dev_letter = self.dev_letter();
+        let default_id = match (is_dev, dev_letter) {
+            (true, Some(ch)) => format!("sh.regents.cloak.dev.{}", ch.to_ascii_lowercase()),
+            (true, None) => "sh.regents.cloak.dev".to_owned(),
+            (false, _) => "sh.regents.cloak".to_owned(),
+        };
+        let default_name = match (is_dev, dev_letter) {
+            (true, Some(ch)) => format!("Cloak Dev {ch}"),
+            (true, None) => "Cloak Dev".to_owned(),
+            (false, _) => "Regents Cloak".to_owned(),
+        };
+        let short_version = self
+            .short_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let build_version = self
+            .build_version
+            .clone()
+            .unwrap_or_else(|| short_version.clone());
+        AppBundleIdentity {
+            bundle_id: self.bundle_id.clone().unwrap_or(default_id),
+            display_name: self.display_name.clone().unwrap_or(default_name),
+            dev_letter,
+            is_dev,
+            short_version,
+            build_version,
+        }
+    }
+
     fn default_data_dir_for_bundle(&self) -> PathBuf {
         let prod = default_data_dir();
         if !self.is_dev_channel() {
             return prod;
         }
         let dev_folder = if cfg!(target_os = "macos") {
-            let letter = self
-                .bundle_id
-                .as_deref()
-                .and_then(|id| id.strip_prefix("sh.regents.cloak.dev."))
-                .map(str::trim)
-                .filter(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
-                .map(|t| t.as_bytes()[0].to_ascii_uppercase() as char)
-                .or_else(|| self.dev_letter_from_bundle_name());
-            match letter {
+            match self.dev_letter() {
                 Some(ch) => format!("Regents Cloak GPUI Dev {ch}"),
                 None => "Regents Cloak GPUI Dev".to_owned(),
             }
@@ -639,9 +682,17 @@ fn main() {
         && perf_bench_path.is_none()
         && wait_activation_path.is_none();
     let frame_data_dir = db_dir.clone();
+    let app_identity = bundle.to_app_identity();
 
     app.run(move |cx| {
+        cx.set_global(app_identity);
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
+        cx.on_app_quit(|cx| {
+            cancel_active_update(None, cx);
+            teardown_native_tray(cx);
+            async {}
+        })
+        .detach();
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
         gpui_kit::init(cx);
         let svc_for_win = service.clone();

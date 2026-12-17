@@ -10,7 +10,11 @@ use super::{
     row, seg_btns, settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
 use crate::state::CloakSphere;
-use crate::workspace::WorkspaceWindow;
+use crate::updater::{
+    RELEASES_PAGE_URL, UpdateChannel, UpdaterState, cancel_active_update, current_bundle_identity,
+    set_updater_channel, updater_snapshot,
+};
+use crate::workspace::{WorkspaceWindow, is_headless_cli_probe, native_tray_status};
 use cloak_core::FirewallRewriteMode;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
@@ -20,10 +24,10 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
     SettingsSubRoute, WorkSubRoute,
 };
-use cloak_platform::{PlatformCapabilities, evaluate_signed_updater_gate};
+use cloak_platform::{PlatformCapabilities, TrayStatus, evaluate_signed_updater_gate};
 use cloak_ui_kit::{
-    BreakUiMode, LucideIcon, NoticeTone, banner, btn_pair, col, human_plural, middle_truncate,
-    pick, quiet_value, row_wrap, section_header, section_sub, settings_group,
+    BreakUiMode, LucideIcon, NoticeTone, banner, btn_pair, col, format_bytes, human_plural,
+    middle_truncate, pick, quiet_value, row_wrap, section_header, section_sub, settings_group,
     settings_squircle_spec, squircle_icon,
 };
 use gpui_kit::base::StyledExt as _;
@@ -419,6 +423,29 @@ impl WorkspaceWindow {
             != BreakUiMode::Normal
     }
 
+    pub(crate) fn settings_notification_allowed(
+        &self,
+        category: &str,
+        ignore_category_toggle: bool,
+        cx: &mut App,
+    ) -> bool {
+        let db_path = self.service.db_path();
+        let prefs = SettingsGlobal::ensure(&self.window_id, &db_path, cx).1;
+        if !prefs.allow_notifications {
+            return false;
+        }
+        if ignore_category_toggle {
+            return true;
+        }
+        match category {
+            "security" => prefs.notify_security,
+            "downloads" | "updates" => prefs.notify_downloads,
+            "chat" => prefs.notify_chat_replies,
+            "work" => prefs.notify_work,
+            _ => true,
+        }
+    }
+
     pub(crate) fn settings_door_bootstrap_prefs(
         window_id: &str,
         db_path: &std::path::Path,
@@ -633,6 +660,230 @@ impl WorkspaceWindow {
             "Signed update checks enabled (automatic).",
             "Signed update checks allowed on request.",
         ));
+        let identity = current_bundle_identity(cx);
+        let upd_snap = updater_snapshot(cx);
+        let upd_blocked = !gate.check_allowed
+            || sess.locked
+            || in_break_ui
+            || self.service.is_fixture_mode()
+            || is_headless_cli_probe();
+        let channel_btns = h_flex().gap_1().flex_wrap().children(
+            [
+                (UpdateChannel::Stable, "settings-upd-ch-stable", "Stable"),
+                (UpdateChannel::Beta, "settings-upd-ch-beta", "Beta"),
+            ]
+            .into_iter()
+            .map(|(ch, id, lbl)| {
+                let mut b = Button::new(id)
+                    .xsmall()
+                    .disabled(in_break_ui || upd_snap.state.is_busy())
+                    .label(lbl)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        set_updater_channel(ch, cx);
+                        this.sync_native_tray_state(cx);
+                        cx.notify();
+                    }));
+                b = if upd_snap.channel == ch {
+                    b.primary()
+                } else {
+                    b.ghost()
+                };
+                b
+            }),
+        );
+        let installed_short = if identity.is_dev {
+            format!(
+                "{} · {} (isolated dev build; production app untouched)",
+                identity.display_version(),
+                identity.display_name
+            )
+        } else {
+            identity.display_version()
+        };
+        let (upd_status_line, upd_controls) = match &upd_snap.state {
+            UpdaterState::Idle => (
+                "Verifies pinned Ed25519 / Minisign signatures before staging any installer."
+                    .to_owned(),
+                row_wrap().gap_1().child(self.action_btn(
+                    "updater-check-now",
+                    "Check for Updates",
+                    BtnStyle::Primary,
+                    upd_blocked,
+                    |this, _, cx| this.trigger_live_update_check(cx),
+                    cx,
+                )),
+            ),
+            UpdaterState::Checking => (
+                format!("Checking {} signed release feed…", upd_snap.channel.label()),
+                row_wrap().gap_1().child(self.action_btn(
+                    "updater-cancel",
+                    "Cancel",
+                    BtnStyle::Ghost,
+                    false,
+                    |this, _, cx| {
+                        cancel_active_update(Some("Update check cancelled.".into()), cx);
+                        this.sync_native_tray_state(cx);
+                        cx.notify();
+                    },
+                    cx,
+                )),
+            ),
+            UpdaterState::UpToDate { installed, latest } => (
+                format!(
+                    "Up to date — installed {installed}; latest {}: {latest}.",
+                    upd_snap.channel.label()
+                ),
+                row_wrap().gap_1().child(self.action_btn(
+                    "updater-check-now",
+                    "Check for Updates",
+                    BtnStyle::Default,
+                    upd_blocked,
+                    |this, _, cx| this.trigger_live_update_check(cx),
+                    cx,
+                )),
+            ),
+            UpdaterState::UpdateAvailable(rel) => {
+                let rel_dl = rel.clone();
+                let notes_url = rel
+                    .notes_url
+                    .clone()
+                    .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
+                let size_part = rel
+                    .expected_bytes
+                    .map(|n| format!(" · {}", format_bytes(n)))
+                    .unwrap_or_default();
+                (
+                    format!("Update available: v{}{size_part}", rel.display_version()),
+                    row_wrap()
+                        .gap_1()
+                        .child(self.action_btn(
+                            "updater-download-verify",
+                            "Download & Verify",
+                            BtnStyle::Primary,
+                            upd_blocked,
+                            move |this, _, cx| {
+                                this.trigger_update_download_and_verify(rel_dl.clone(), cx);
+                            },
+                            cx,
+                        ))
+                        .child(self.action_btn(
+                            "updater-release-notes",
+                            "Release Notes",
+                            BtnStyle::Ghost,
+                            false,
+                            move |this, window, cx| {
+                                let off = this.session.read(cx).offline_session_enforced;
+                                let _ = this.open_shared_external_browser_confirm(
+                                    ExternalConfirmOrigin::Settings,
+                                    &notes_url,
+                                    off,
+                                    window,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )),
+                )
+            }
+            UpdaterState::Downloading {
+                release,
+                bytes_done,
+                total_bytes,
+            } => {
+                let progress = if *total_bytes > 0 {
+                    format!(
+                        "Downloading v{}… {} / {}",
+                        release.display_version(),
+                        format_bytes(*bytes_done),
+                        format_bytes(*total_bytes)
+                    )
+                } else {
+                    format!(
+                        "Downloading v{}… {}",
+                        release.display_version(),
+                        format_bytes(*bytes_done)
+                    )
+                };
+                (
+                    progress,
+                    row_wrap().gap_1().child(self.action_btn(
+                        "updater-cancel",
+                        "Cancel",
+                        BtnStyle::Ghost,
+                        false,
+                        |this, _, cx| {
+                            cancel_active_update(Some("Update download cancelled.".into()), cx);
+                            this.sync_native_tray_state(cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+                )
+            }
+            UpdaterState::Verifying { release } => (
+                format!(
+                    "Verifying signature & SHA-256 for v{}…",
+                    release.display_version()
+                ),
+                row_wrap().gap_1().child(self.action_btn(
+                    "updater-cancel",
+                    "Cancel",
+                    BtnStyle::Ghost,
+                    false,
+                    |this, _, cx| {
+                        cancel_active_update(Some("Update verification cancelled.".into()), cx);
+                        this.sync_native_tray_state(cx);
+                        cx.notify();
+                    },
+                    cx,
+                )),
+            ),
+            UpdaterState::Verified {
+                release,
+                path,
+                sha256,
+            } => {
+                let prefix: String = sha256.chars().take(12).collect();
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("installer");
+                (
+                    format!(
+                        "Verified v{} (sha256:{prefix}…) · staged as {fname}",
+                        release.display_version()
+                    ),
+                    row_wrap().gap_1().child(self.action_btn(
+                        "updater-install-verified",
+                        if identity.is_dev {
+                            "Show Verified Installer Path"
+                        } else {
+                            "Install / Open Verified Installer"
+                        },
+                        BtnStyle::Primary,
+                        sess.locked || in_break_ui || self.service.is_fixture_mode(),
+                        |this, _, cx| this.install_verified_update(cx),
+                        cx,
+                    )),
+                )
+            }
+            UpdaterState::Error(msg) => (
+                msg.clone(),
+                row_wrap().gap_1().child(self.action_btn(
+                    "updater-check-now",
+                    "Check for Updates",
+                    BtnStyle::Default,
+                    upd_blocked,
+                    |this, _, cx| this.trigger_live_update_check(cx),
+                    cx,
+                )),
+            ),
+        };
+        let native_tray_note = match native_tray_status(cx) {
+            Some(TrayStatus::Attached { detail, .. }) => format!("OS tray: {detail}"),
+            Some(TrayStatus::Unavailable { reason }) => format!("OS tray unavailable: {reason}"),
+            None => "OS tray: inactive (probe/fixture mode)".into(),
+        };
         let mut host_rows = vec![
             row(
                 narrow,
@@ -688,7 +939,19 @@ impl WorkspaceWindow {
                     )),
                 cx,
             ),
+            wide_row(
+                narrow,
+                "Signed App Update",
+                &format!("{installed_short} — {upd_status_line} · {native_tray_note}"),
+                row_wrap().gap_1().child(channel_btns).child(upd_controls),
+                cx,
+            ),
         ];
+        if let Some(notice) = upd_snap.status_notice
+            && notice != upd_status_line
+        {
+            host_rows.push(text_note_row("settings-updater-notice", notice, true, cx));
+        }
         if let Some(dl) = store.last_deep_link {
             host_rows.push(text_note_row("settings-last-deeplink", dl, false, cx));
         }
@@ -1164,7 +1427,10 @@ impl WorkspaceWindow {
                 "settings-host-os-section",
                 "Software Updates & Tray Controls",
                 Some(
-                    "Signed updates verify post-quantum signatures and pause under Local only, Anonymous cloud, and Offline Session."
+                    concat!(
+                        "Signed updates verify pinned Ed25519 / Minisign signatures and pause ",
+                        "under Local only, Anonymous cloud, and Offline Session.",
+                    )
                         .into(),
                 ),
                 host_rows,
@@ -1934,12 +2200,25 @@ impl WorkspaceWindow {
                         &format!("Alerts are configured on {label}."),
                         false,
                     );
+                    let dispatched = this.post_redacted_os_notification(
+                        "sh.regents.cloak.test",
+                        "general",
+                        "Cloak",
+                        "Notifications are active on this device.",
+                        true,
+                        cx,
+                    );
                     this.host_readonly.update(cx, |h, cx| {
                         h.last_notification = Some(note);
                         cx.notify();
                     });
                     this.update_settings_ui(cx, |s| {
-                        s.d.last_notification_test = Some("Redacted test banner recorded.".into());
+                        s.d.last_notification_test = Some(if dispatched {
+                            "Redacted test notification sent to OS and recorded.".into()
+                        } else {
+                            "Redacted test banner recorded (OS delivery suppressed in current mode)."
+                                .into()
+                        });
                     });
                 },
                 cx,

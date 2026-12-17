@@ -143,14 +143,15 @@ impl ChatUiState {
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Rename conversation..."));
         let folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/your/project-folder"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Choose a project folder…"));
         let steer_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Steer or queue a follow-up..."));
         let excerpt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional reviewed excerpt for the new chat...")
         });
-        let model_import_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("/path/to/model.gguf or MLX folder"));
+        let model_import_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Choose a .gguf model file or MLX folder…")
+        });
         Self {
             scroller,
             scroller_thread_key: String::new(),

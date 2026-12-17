@@ -10,10 +10,14 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
 use cloak_desktop_service::{
     DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
-    SingleInstanceLock,
+    SingleInstanceLock, TrayMenuAction,
 };
 use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
+};
+use cloak_platform::{
+    NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, NotificationSink as _, TrayAction,
+    TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{BreakUiMode, LucideIcon, lucide_icon, regents_crown_mark};
@@ -34,7 +38,7 @@ use wallet_clear_sign_core::ReviewSemantics;
 
 const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
 
-fn is_headless_cli_probe() -> bool {
+pub(crate) fn is_headless_cli_probe() -> bool {
     const PROBE_FLAGS: &[&str] = &[
         "--smoke-window-json",
         "--perf-bench-json",
@@ -57,6 +61,31 @@ struct StartupNativeHotkeysGlobal {
 }
 
 impl Global for StartupNativeHotkeysGlobal {}
+
+struct NativeTrayGlobal {
+    handle: Option<Arc<NativeTrayHandle>>,
+    status: TrayStatus,
+    last_state: Option<TrayMenuState>,
+    _task: Option<Task<()>>,
+}
+
+impl Global for NativeTrayGlobal {}
+
+/// Removes the live OS menu bar / system tray handle cleanly on app exit.
+pub fn teardown_native_tray(cx: &mut App) {
+    if cx.has_global::<NativeTrayGlobal>() {
+        cx.update_global::<NativeTrayGlobal, _>(|g, _| {
+            g._task = None;
+            g.handle = None;
+            g.last_state = None;
+        });
+    }
+}
+
+pub(crate) fn native_tray_status(cx: &App) -> Option<TrayStatus> {
+    cx.try_global::<NativeTrayGlobal>()
+        .map(|g| g.status.clone())
+}
 
 struct RailItemSpec {
     id: &'static str,
@@ -208,6 +237,8 @@ pub struct WorkspaceWindow {
     pub(crate) chat_sidebar_toggle_seq: u64,
     has_unread_answer: bool,
     last_seen_reply_seq: u64,
+    last_notified_reply_seq: u64,
+    last_window_active: bool,
     entered_chat_on_first_click: bool,
     traffic_inspector_open: bool,
     agents_popover_open: bool,
@@ -274,6 +305,7 @@ impl WorkspaceWindow {
         let tray_snap = service
             .tray_status_projection()
             .expect("initial tray projection");
+        let tray_snap_for_init = tray_snap.profile_label.clone();
         let host_readonly = cx.new(|_| HostReadOnlyStore::new(host_snap, tray_snap));
 
         let chat_input =
@@ -379,6 +411,72 @@ impl WorkspaceWindow {
                 });
             }
         }
+        let allow_native_tray = !cfg!(test)
+            && !service.is_fixture_mode()
+            && !is_headless_cli_probe()
+            && !service.has_external_readonly_host()
+            && std::env::var_os("CLOAK_DISABLE_NATIVE_TRAY").is_none();
+        if allow_native_tray && !cx.has_global::<NativeTrayGlobal>() {
+            let ident = crate::updater::current_bundle_identity(cx);
+            let door = service.door_gateway_snapshot();
+            let initial_state =
+                build_tray_menu_state_from(&door, session.read(cx), &tray_snap_for_init, None);
+            let cfg = NativeTrayConfig {
+                bundle_id: ident.bundle_id,
+                display_name: ident.display_name,
+                dev_letter: ident.dev_letter,
+                is_dev: ident.is_dev,
+                initial_state: initial_state.clone(),
+            };
+            let (tx, rx) = smol::channel::bounded::<TrayAction>(32);
+            let handle = Arc::new(NativeTrayHandle::attach(
+                cfg,
+                Arc::new(move |action| {
+                    let _ = tx.try_send(action);
+                }),
+            ));
+            let status = handle.status();
+            let tray_task = cx.spawn(async move |_weak, cx| {
+                while let Ok(action) = rx.recv().await {
+                    cx.update(|cx| {
+                        let targets = cx
+                            .try_global::<StartupNativeHotkeysGlobal>()
+                            .map(|g| g.targets.values().cloned().collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        let chosen = targets
+                            .iter()
+                            .find(|(h, _)| {
+                                cx.update_window(*h, |_, w, _| w.is_window_active())
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| targets.first())
+                            .cloned();
+                        if let Some((target_handle, target_ent)) = chosen {
+                            let _ = cx.update_window(target_handle, |_, window, cx| {
+                                let _ = target_ent.update(cx, |this, cx| {
+                                    this.dispatch_native_tray_action(action, window, cx);
+                                });
+                            });
+                        } else if action == TrayAction::Quit {
+                            crate::updater::cancel_active_update(None, cx);
+                            teardown_native_tray(cx);
+                            if !cfg!(test) {
+                                cx.quit();
+                            }
+                        } else {
+                            cx.activate(true);
+                        }
+                    });
+                }
+            });
+            cx.set_global(NativeTrayGlobal {
+                handle: Some(handle),
+                status,
+                last_state: Some(initial_state),
+                _task: Some(tray_task),
+            });
+        }
+
         if !cfg!(test)
             && !service.is_fixture_mode()
             && !is_headless_cli_probe()
@@ -414,10 +512,16 @@ impl WorkspaceWindow {
         let close_win_key = window_id.clone();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id == my_win_id {
+                let mut no_windows_left = false;
                 if cx.has_global::<StartupNativeHotkeysGlobal>() {
-                    cx.update_global::<StartupNativeHotkeysGlobal, _>(|g, _| {
-                        g.targets.remove(&closed_id);
-                    });
+                    no_windows_left =
+                        cx.update_global::<StartupNativeHotkeysGlobal, bool>(|g, _| {
+                            g.targets.remove(&closed_id);
+                            g.targets.is_empty()
+                        });
+                }
+                if no_windows_left {
+                    crate::updater::cancel_active_update(None, cx);
                 }
                 crate::spheres::settings::evict_kv_toggle_state(&close_win_key, cx);
                 let weak = weak_close.clone();
@@ -435,7 +539,9 @@ impl WorkspaceWindow {
         let stream_task = cx.spawn(async move |weak_self, cx| {
             while wakeup_rx.recv().await.is_ok() {
                 let keep_going = cx.update_window(my_win_handle, |_, window, cx| {
+                    let is_active = window.is_window_active();
                     weak_self.update(cx, |this, cx| {
+                        this.last_window_active = is_active;
                         this.drain_service_events(cx);
                         let mut drained = 0usize;
                         while drained < MAX_ACTIVATIONS_PER_WAKE
@@ -502,6 +608,8 @@ impl WorkspaceWindow {
             chat_sidebar_toggle_seq: 0,
             has_unread_answer: false,
             last_seen_reply_seq: initial_reply_seq,
+            last_notified_reply_seq: initial_reply_seq,
+            last_window_active: true,
             entered_chat_on_first_click: false,
             traffic_inspector_open: false,
             agents_popover_open: false,
@@ -509,6 +617,189 @@ impl WorkspaceWindow {
             door_action_gen: 0,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
+        }
+    }
+
+    pub(crate) fn sync_native_tray_state(&self, cx: &mut App) {
+        if !cx.has_global::<NativeTrayGlobal>() {
+            return;
+        }
+        let door = self.service.door_gateway_snapshot();
+        let sess = self.session.read(cx);
+        let profile_label = self.host_readonly.read(cx).tray.profile_label.clone();
+        let avail = crate::updater::updater_available_version(cx);
+        let next = build_tray_menu_state_from(&door, sess, &profile_label, avail);
+        let handle = cx.update_global::<NativeTrayGlobal, Option<Arc<NativeTrayHandle>>>(|g, _| {
+            if g.last_state.as_ref() == Some(&next) {
+                return None;
+            }
+            g.last_state = Some(next.clone());
+            g.handle.clone()
+        });
+        if let Some(h) = handle {
+            h.update(&next);
+        }
+    }
+
+    fn dispatch_native_tray_action(
+        &mut self,
+        action: TrayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let activate_window = |window: &mut Window, cx: &mut Context<Self>| {
+            cx.activate(true);
+            window.activate_window();
+        };
+        match action {
+            TrayAction::OpenCloak => activate_window(window, cx),
+            TrayAction::OpenChat => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowChat, window, cx);
+            }
+            TrayAction::ToggleDoor => {
+                let sess = self.session.read(cx).clone();
+                let door = self.service.door_gateway_snapshot();
+                if sess.locked
+                    || sess.offline_session_enforced
+                    || door.suspended
+                    || self.is_any_break_ui_active(cx)
+                {
+                    activate_window(window, cx);
+                    self.execute_tray_action(TrayMenuAction::ShowApps, window, cx);
+                } else {
+                    let cfg = if door.running {
+                        DoorGatewayConfig {
+                            paused: Some(true),
+                            ..DoorGatewayConfig::default()
+                        }
+                    } else {
+                        DoorGatewayConfig {
+                            enabled: Some(true),
+                            paused: Some(false),
+                            port: Some(self.settings_door_port(cx)),
+                            ..DoorGatewayConfig::default()
+                        }
+                    };
+                    self.apply_door_config_from_ui(cfg, None, cx);
+                }
+            }
+            TrayAction::OpenQuickBar => {
+                activate_window(window, cx);
+                if !self.session.read(cx).locked {
+                    let _ = self.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
+                }
+            }
+            TrayAction::OpenCommandWheel => {
+                activate_window(window, cx);
+                if !self.session.read(cx).locked {
+                    let _ =
+                        self.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
+                }
+            }
+            TrayAction::ShowLocal => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowLocal, window, cx);
+            }
+            TrayAction::ShowWork => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowWork, window, cx);
+            }
+            TrayAction::ShowCloud => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowCloud, window, cx);
+            }
+            TrayAction::ShowPrivateFunds => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowPrivateFunds, window, cx);
+            }
+            TrayAction::CheckUpdates => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
+                self.trigger_live_update_check(cx);
+            }
+            TrayAction::OpenSettings => {
+                activate_window(window, cx);
+                self.execute_tray_action(TrayMenuAction::ShowSettings, window, cx);
+            }
+            TrayAction::LockNow => {
+                self.execute_tray_action(TrayMenuAction::LockNow, window, cx);
+                self.sync_updater_posture(cx);
+            }
+            TrayAction::Quit => {
+                crate::updater::cancel_active_update(None, cx);
+                self.execute_tray_action(TrayMenuAction::Quit, window, cx);
+                teardown_native_tray(cx);
+                if !cfg!(test) {
+                    cx.quit();
+                }
+            }
+        }
+        self.sync_native_tray_state(cx);
+    }
+
+    /// Posts a strictly redacted OS notification off the UI thread when permitted by posture,
+    /// lock state, BreakUI mode, probe/fixture guards, and user category preferences.
+    pub(crate) fn post_redacted_os_notification(
+        &self,
+        id: &str,
+        category: &str,
+        title: &str,
+        body: &str,
+        ignore_category_toggle: bool,
+        cx: &mut App,
+    ) -> bool {
+        if cfg!(test)
+            || self.service.is_fixture_mode()
+            || is_headless_cli_probe()
+            || self.service.has_external_readonly_host()
+            || self.session.read(cx).locked
+            || self.is_any_break_ui_active(cx)
+        {
+            return false;
+        }
+        if !self.settings_notification_allowed(category, ignore_category_toggle, cx) {
+            return false;
+        }
+        let ident = crate::updater::current_bundle_identity(cx);
+        let sink = NativeNotificationSink {
+            app_id: ident.bundle_id,
+            app_name: ident.display_name,
+        };
+        let (id, title, body) = (id.to_owned(), title.to_owned(), body.to_owned());
+        cx.background_executor()
+            .spawn(async move {
+                let _ = sink.post_redacted(&id, &title, &body);
+            })
+            .detach();
+        true
+    }
+
+    fn maybe_notify_background_reply(
+        &mut self,
+        event_thread_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (reply_seq, last_reply_tid) = self.service.workspace_completed_assistant_reply_state();
+        if reply_seq <= self.last_notified_reply_seq {
+            return;
+        }
+        self.last_notified_reply_seq = reply_seq;
+        if self.last_window_active || self.session.read(cx).locked {
+            return;
+        }
+        let target_tid = event_thread_id.or(last_reply_tid.as_deref());
+        let focused_in_popout = target_tid
+            .is_some_and(|tid| crate::spheres::chat::popout::is_popout_chat_focused(Some(tid), cx));
+        if !focused_in_popout {
+            self.post_redacted_os_notification(
+                "sh.regents.cloak.reply",
+                "chat",
+                "Cloak",
+                "New reply ready",
+                false,
+                cx,
+            );
         }
     }
 
@@ -792,6 +1083,8 @@ impl WorkspaceWindow {
             });
         }
         self.refresh_host_readonly_store(cx);
+        self.sync_updater_posture(cx);
+        self.sync_native_tray_state(cx);
     }
 
     pub(crate) fn cancel_pending_presence_task(&mut self, cx: Option<&mut Context<Self>>) {
@@ -895,6 +1188,8 @@ impl WorkspaceWindow {
                 self.clamp_overlays_for_posture(cx);
                 self.refresh_host_readonly_store(cx);
                 self.sync_chat_unread_state(None, cx);
+                self.sync_updater_posture(cx);
+                self.sync_native_tray_state(cx);
             }
             ServiceEventKind::InboxUpdated { .. } => {
                 self.refresh_all_stores(cx);
@@ -994,9 +1289,12 @@ impl WorkspaceWindow {
                     });
                 }
                 self.clamp_overlays_for_posture(cx);
+                self.sync_updater_posture(cx);
+                self.sync_native_tray_state(cx);
             }
             ServiceEventKind::WorkspaceUpdated { thread_id } => {
                 self.sync_chat_unread_state(thread_id.as_deref(), cx);
+                self.maybe_notify_background_reply(thread_id.as_deref(), cx);
                 cx.notify();
             }
             ServiceEventKind::ProgressCoalesced { .. } => {}
@@ -2226,6 +2524,31 @@ impl WorkspaceWindow {
                         )
                     }),
             )
+    }
+}
+
+fn build_tray_menu_state_from(
+    door: &DoorGatewaySnapshot,
+    sess: &AppSession,
+    profile_label: &str,
+    available_version: Option<String>,
+) -> TrayMenuState {
+    let profile_wire = match sess.security_profile {
+        SecurityProfile::LocalOnly => "localOnly",
+        SecurityProfile::AnonCloud => "anonCloud",
+        SecurityProfile::PrivateCloud => "privateCloud",
+    };
+    let gate = evaluate_signed_updater_gate(profile_wire, sess.offline_session_enforced, false);
+    TrayMenuState {
+        door_port: door.bound_port.unwrap_or(door.configured_port),
+        door_running: door.running,
+        door_paused: door.paused,
+        door_suspended: door.suspended,
+        offline_session: sess.offline_session_enforced,
+        locked: sess.locked,
+        update_allowed: gate.check_allowed,
+        available_version,
+        profile_label: profile_label.to_owned(),
     }
 }
 

@@ -1432,3 +1432,659 @@ mod windows_hotkeys {
 
 #[cfg(target_os = "windows")]
 pub use windows_hotkeys::WindowsGlobalHotkeyBackend;
+
+#[cfg(target_os = "windows")]
+mod windows_native_shell {
+    use super::WindowsTrayAdapter;
+    use crate::{
+        NativeTrayConfig, PlatformError, TrayAction, TrayBackend, TrayEventCallback, TrayMenuState,
+        TrayStatus, build_native_tray_menu, format_tray_door_status,
+    };
+    use std::collections::{BTreeMap, VecDeque};
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::thread::JoinHandle;
+
+    const WM_NULL: u32 = 0x0000;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_TRAY_ICON: u32 = 0x8002;
+    const WM_APP_UPDATE: u32 = 0x8003;
+    const WM_APP_BALLOON: u32 = 0x8004;
+    const WM_APP_QUIT: u32 = 0x8005;
+    const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
+    const NIM_DELETE: u32 = 0x0000_0002;
+    const NIF_MESSAGE: u32 = 0x0000_0001;
+    const NIF_ICON: u32 = 0x0000_0002;
+    const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+    const MF_STRING: u32 = 0x0000_0000;
+    const MF_GRAYED: u32 = 0x0000_0001;
+    const MF_SEPARATOR: u32 = 0x0000_0800;
+    const TPM_RIGHTALIGN: u32 = 0x0008;
+    const TPM_BOTTOMALIGN: u32 = 0x0020;
+    const TPM_NONOTIFY: u32 = 0x0080;
+    const TPM_RETURNCMD: u32 = 0x0100;
+    const TPM_RIGHTBUTTON: u32 = 0x0002;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        _hwnd: *mut c_void,
+        message: u32,
+        _w_param: usize,
+        _l_param: isize,
+        _time: u32,
+        _pt: Point,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        _style: u32,
+        _lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        _cb_cls_extra: i32,
+        _cb_wnd_extra: i32,
+        _h_instance: *mut c_void,
+        _h_icon: *mut c_void,
+        _h_cursor: *mut c_void,
+        _hbr_background: *mut c_void,
+        _lpsz_menu_name: *const u16,
+        _lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct TrayGuid {
+        _d1: u32,
+        _d2: u16,
+        _d3: u16,
+        _d4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        _cb_size: u32,
+        _h_wnd: *mut c_void,
+        _u_id: u32,
+        _u_flags: u32,
+        _u_callback_message: u32,
+        _h_icon: *mut c_void,
+        sz_tip: [u16; 128],
+        _dw_state: u32,
+        _dw_state_mask: u32,
+        sz_info: [u16; 256],
+        _u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        _dw_info_flags: u32,
+        _guid_item: TrayGuid,
+        _h_balloon_icon: *mut c_void,
+    }
+
+    impl NotifyIconDataW {
+        fn new(hwnd: *mut c_void, u_id: u32, flags: u32) -> Self {
+            Self {
+                _cb_size: std::mem::size_of::<Self>() as u32,
+                _h_wnd: hwnd,
+                _u_id: u_id,
+                _u_flags: flags,
+                _u_callback_message: WM_TRAY_ICON,
+                _h_icon: ptr::null_mut(),
+                sz_tip: [0; 128],
+                _dw_state: 0,
+                _dw_state_mask: 0,
+                sz_info: [0; 256],
+                _u_timeout_or_version: 5000,
+                sz_info_title: [0; 64],
+                _dw_info_flags: 0,
+                _guid_item: TrayGuid {
+                    _d1: 0,
+                    _d2: 0,
+                    _d3: 0,
+                    _d4: [0; 8],
+                },
+                _h_balloon_icon: ptr::null_mut(),
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+        fn UnregisterClassW(lp_class_name: *const u16, h_instance: *mut c_void) -> i32;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(h_wnd: *mut c_void) -> i32;
+        fn DefWindowProcW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+        fn CreatePopupMenu() -> *mut c_void;
+        fn AppendMenuW(
+            h_menu: *mut c_void,
+            u_flags: u32,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> i32;
+        fn TrackPopupMenuEx(
+            h_menu: *mut c_void,
+            u_flags: u32,
+            x: i32,
+            y: i32,
+            hwnd: *mut c_void,
+            lptpm: *const c_void,
+        ) -> i32;
+        fn DestroyMenu(h_menu: *mut c_void) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    struct WinTrayShared {
+        u_id: u32,
+        adapter_tooltip: String,
+        is_dev: bool,
+        callback: TrayEventCallback,
+        state: Mutex<TrayMenuState>,
+        balloons: Mutex<VecDeque<(String, String)>>,
+    }
+
+    static CLASS_SEQ: AtomicU32 = AtomicU32::new(1);
+    static ACTIVE_TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    fn tray_map() -> &'static Mutex<BTreeMap<usize, Arc<WinTrayShared>>> {
+        static MAP: OnceLock<Mutex<BTreeMap<usize, Arc<WinTrayShared>>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn to_wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn copy_wide_trunc(dst: &mut [u16], src: &str) {
+        dst.fill(0);
+        if dst.is_empty() {
+            return;
+        }
+        let max = dst.len() - 1;
+        let mut idx = 0usize;
+        let mut buf = [0u16; 2];
+        for ch in src.chars() {
+            let enc = ch.encode_utf16(&mut buf);
+            if idx + enc.len() > max {
+                break;
+            }
+            dst[idx..idx + enc.len()].copy_from_slice(enc);
+            idx += enc.len();
+        }
+    }
+
+    fn format_tooltip(shared: &WinTrayShared, state: &TrayMenuState) -> String {
+        let (door_line, _) = format_tray_door_status(state);
+        if shared.is_dev {
+            format!("{} (Dev) · {door_line}", shared.adapter_tooltip)
+        } else {
+            format!("{} · {door_line}", shared.adapter_tooltip)
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let shared = tray_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(hwnd as usize)).cloned());
+            let Some(shared) = shared else {
+                return false;
+            };
+            match msg {
+                WM_TRAY_ICON => {
+                    let ev = (l_param as u32) & 0xFFFF;
+                    if matches!(ev, WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU) {
+                        let snapshot = shared.state.lock().map(|g| g.clone()).unwrap_or_default();
+                        let hmenu = unsafe { CreatePopupMenu() };
+                        if !hmenu.is_null() {
+                            for entry in build_native_tray_menu(&snapshot, false) {
+                                if entry.is_separator {
+                                    unsafe {
+                                        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+                                    }
+                                } else {
+                                    let wide = to_wide_z(&entry.label);
+                                    let flags = if entry.enabled {
+                                        MF_STRING
+                                    } else {
+                                        MF_STRING | MF_GRAYED
+                                    };
+                                    unsafe {
+                                        AppendMenuW(
+                                            hmenu,
+                                            flags,
+                                            entry.tag as usize,
+                                            wide.as_ptr(),
+                                        );
+                                    }
+                                }
+                            }
+                            let mut pt = Point { x: 0, y: 0 };
+                            unsafe {
+                                GetCursorPos(&mut pt);
+                                SetForegroundWindow(hwnd);
+                            }
+                            let cmd = unsafe {
+                                TrackPopupMenuEx(
+                                    hmenu,
+                                    TPM_RIGHTALIGN
+                                        | TPM_BOTTOMALIGN
+                                        | TPM_RETURNCMD
+                                        | TPM_NONOTIFY
+                                        | TPM_RIGHTBUTTON,
+                                    pt.x,
+                                    pt.y,
+                                    hwnd,
+                                    ptr::null(),
+                                )
+                            };
+                            unsafe {
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
+                                DestroyMenu(hmenu);
+                            }
+                            if cmd > 0
+                                && let Some(action) = TrayAction::from_tag(cmd as isize)
+                            {
+                                (shared.callback)(action);
+                            }
+                        }
+                    }
+                    true
+                }
+                WM_APP_UPDATE => {
+                    let snapshot = shared.state.lock().map(|g| g.clone()).unwrap_or_default();
+                    let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_TIP);
+                    copy_wide_trunc(&mut nid.sz_tip, &format_tooltip(&shared, &snapshot));
+                    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+                    true
+                }
+                WM_APP_BALLOON => {
+                    while let Some((title, body)) =
+                        shared.balloons.lock().ok().and_then(|mut q| q.pop_front())
+                    {
+                        let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_INFO);
+                        nid._dw_info_flags = NIIF_INFO;
+                        copy_wide_trunc(&mut nid.sz_info_title, &title);
+                        copy_wide_trunc(&mut nid.sz_info, &body);
+                        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }))
+        .unwrap_or(false);
+        if handled {
+            0
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
+    }
+
+    fn run_win32_tray_pump(
+        shared: Arc<WinTrayShared>,
+        ready_tx: mpsc::SyncSender<Result<usize, String>>,
+    ) {
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_name = to_wide_z(&format!("CloakTrayWnd_{}_{seq}", std::process::id()));
+        let wc = WndClassW {
+            _style: 0,
+            _lpfn_wnd_proc: tray_wnd_proc,
+            _cb_cls_extra: 0,
+            _cb_wnd_extra: 0,
+            _h_instance: hinst,
+            _h_icon: ptr::null_mut(),
+            _h_cursor: ptr::null_mut(),
+            _hbr_background: ptr::null_mut(),
+            _lpsz_menu_name: ptr::null(),
+            _lpsz_class_name: class_name.as_ptr(),
+        };
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            let _ = ready_tx.send(Err("Win32 RegisterClassW failed for tray window.".into()));
+            return;
+        }
+        let hwnd_message = ptr::without_provenance_mut((-3_isize) as usize);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                hwnd_message,
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe { UnregisterClassW(class_name.as_ptr(), hinst) };
+            let _ = ready_tx.send(Err("Win32 CreateWindowExW failed for tray window.".into()));
+            return;
+        }
+        let hwnd_raw = hwnd as usize;
+        if let Ok(mut m) = tray_map().lock() {
+            m.insert(hwnd_raw, Arc::clone(&shared));
+        }
+        let init_state = shared.state.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        let idi_app = ptr::without_provenance::<u16>(32512);
+        nid._h_icon = unsafe { LoadIconW(ptr::null_mut(), idi_app) };
+        copy_wide_trunc(&mut nid.sz_tip, &format_tooltip(&shared, &init_state));
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        if added == 0 {
+            if let Ok(mut m) = tray_map().lock() {
+                m.remove(&hwnd_raw);
+            }
+            unsafe {
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_name.as_ptr(), hinst);
+            }
+            let _ = ready_tx.send(Err("Win32 Shell_NotifyIconW(NIM_ADD) failed.".into()));
+            return;
+        }
+        ACTIVE_TRAY_HWND.store(hwnd_raw, Ordering::SeqCst);
+        let _ = ready_tx.send(Ok(hwnd_raw));
+
+        let mut msg = Msg {
+            _hwnd: ptr::null_mut(),
+            message: 0,
+            _w_param: 0,
+            _l_param: 0,
+            _time: 0,
+            _pt: Point { x: 0, y: 0 },
+        };
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if ret <= 0 || msg.message == WM_APP_QUIT {
+                break;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let _ = ACTIVE_TRAY_HWND.compare_exchange(hwnd_raw, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let del = NotifyIconDataW::new(hwnd, shared.u_id, 0);
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &del) };
+        if let Ok(mut m) = tray_map().lock() {
+            m.remove(&hwnd_raw);
+        }
+        unsafe {
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinst);
+        }
+    }
+
+    /// Live Win32 `Shell_NotifyIconW` system tray icon with hidden message-only window.
+    pub struct WindowsNativeTray {
+        hwnd: usize,
+        shared: Option<Arc<WinTrayShared>>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+        status: TrayStatus,
+    }
+
+    impl WindowsNativeTray {
+        pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
+            let adapter = WindowsTrayAdapter {
+                tooltip: if config.display_name.trim().is_empty() {
+                    WindowsTrayAdapter::default().tooltip
+                } else {
+                    config.display_name.clone()
+                },
+                app_user_model_id: if config.bundle_id.trim().is_empty() {
+                    super::WINDOWS_APP_USER_MODEL_ID.into()
+                } else {
+                    config.bundle_id.clone()
+                },
+                ..WindowsTrayAdapter::default()
+            };
+            let aumid = adapter.app_user_model_id;
+            let shared = Arc::new(WinTrayShared {
+                u_id: if config.is_dev {
+                    0x434C_4B02
+                } else {
+                    0x434C_4B01
+                },
+                adapter_tooltip: adapter.tooltip,
+                is_dev: config.is_dev,
+                callback,
+                state: Mutex::new(config.initial_state),
+                balloons: Mutex::new(VecDeque::new()),
+            });
+            let (tx, rx) = mpsc::sync_channel(1);
+            let s_worker = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("cloak-win32-tray".into())
+                .spawn(move || run_win32_tray_pump(s_worker, tx))
+                .ok();
+            let result = if handle.is_some() {
+                rx.recv().unwrap_or_else(|_| {
+                    Err("Win32 tray thread exited before initialization.".into())
+                })
+            } else {
+                Err("Failed to spawn Win32 tray thread.".into())
+            };
+            match result {
+                Ok(hwnd) => Self {
+                    hwnd,
+                    shared: Some(shared),
+                    worker: Mutex::new(handle),
+                    status: TrayStatus::Attached {
+                        backend: TrayBackend::TrayIconNative,
+                        detail: format!("Windows Shell_NotifyIconW ({aumid})"),
+                    },
+                },
+                Err(reason) => {
+                    if let Some(h) = handle {
+                        let _ = h.join();
+                    }
+                    Self {
+                        hwnd: 0,
+                        shared: None,
+                        worker: Mutex::new(None),
+                        status: TrayStatus::Unavailable { reason },
+                    }
+                }
+            }
+        }
+
+        pub fn status(&self) -> TrayStatus {
+            self.status.clone()
+        }
+
+        pub fn update(&self, state: &TrayMenuState) {
+            let Some(ref shared) = self.shared else {
+                return;
+            };
+            if let Ok(mut g) = shared.state.lock() {
+                *g = state.clone();
+            }
+            if self.hwnd != 0 {
+                unsafe { PostMessageW(self.hwnd as *mut c_void, WM_APP_UPDATE, 0, 0) };
+            }
+        }
+    }
+
+    impl Drop for WindowsNativeTray {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                unsafe { PostMessageW(self.hwnd as *mut c_void, WM_APP_QUIT, 0, 0) };
+            }
+            if let Ok(mut g) = self.worker.lock()
+                && let Some(h) = g.take()
+            {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn try_post_tray_balloon(title: &str, body: &str) -> bool {
+        let hwnd = ACTIVE_TRAY_HWND.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return false;
+        }
+        let shared = tray_map().lock().ok().and_then(|m| m.get(&hwnd).cloned());
+        let Some(shared) = shared else {
+            return false;
+        };
+        if let Ok(mut q) = shared.balloons.lock() {
+            if q.len() >= 16 {
+                q.pop_front();
+            }
+            q.push_back((title.to_owned(), body.to_owned()));
+        } else {
+            return false;
+        }
+        unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_BALLOON, 0, 0) != 0 }
+    }
+
+    fn escape_xml(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    pub(super) fn post_windows_redacted_notification(
+        app_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), PlatformError> {
+        if try_post_tray_balloon(title, body) {
+            return Ok(());
+        }
+        let safe_id: String = app_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(100)
+            .collect();
+        let aumid = if safe_id.is_empty() {
+            super::WINDOWS_APP_USER_MODEL_ID
+        } else {
+            &safe_id
+        };
+        let xml_title = escape_xml(title);
+        let xml_body = escape_xml(body);
+        // Every single quote in title/body is escaped to `&apos;` and `aumid` is strict ASCII.
+        let script = format!(
+            "$ErrorActionPreference='Stop';\
+             [Windows.UI.Notifications.ToastNotificationManager,\
+             Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;\
+             [Windows.Data.Xml.Dom.XmlDocument,\
+             Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null;\
+             $x='<toast><visual><binding template=\"ToastGeneric\">\
+             <text>{xml_title}</text><text>{xml_body}</text>\
+             </binding></visual></toast>';\
+             $d=New-Object Windows.Data.Xml.Dom.XmlDocument;$d.LoadXml($x);\
+             $t=[Windows.UI.Notifications.ToastNotification]::new($d);\
+             [Windows.UI.Notifications.ToastNotificationManager]::\
+             CreateToastNotifier('{aumid}').Show($t)"
+        );
+        let mut utf16_le = Vec::with_capacity(script.len() * 2);
+        for unit in script.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let encoded = crate::base64_encode(&utf16_le);
+        let status = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| PlatformError::Unavailable(format!("Windows toast failed: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(PlatformError::Unavailable(format!(
+                "Windows toast notification exited with status {:?}",
+                status.code()
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_native_shell::WindowsNativeTray;
+
+#[cfg(target_os = "windows")]
+pub(crate) fn post_windows_redacted_notification(
+    app_id: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), PlatformError> {
+    windows_native_shell::post_windows_redacted_notification(app_id, title, body)
+}

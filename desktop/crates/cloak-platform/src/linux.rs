@@ -1358,3 +1358,1319 @@ mod linux_hotkeys {
 
 #[cfg(target_os = "linux")]
 pub use linux_hotkeys::LinuxGlobalHotkeyBackend;
+
+#[cfg(target_os = "linux")]
+mod linux_native_shell {
+    use super::{KsniStatus, LINUX_KSNI_INTERFACE, LinuxKsniTrayModel};
+    use crate::{
+        NativeTrayConfig, PlatformError, TrayAction, TrayBackend, TrayEventCallback, TrayMenuState,
+        TrayStatus, build_native_tray_menu,
+    };
+    use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+    const DBUS_BUS_SESSION: c_int = 0;
+    const DBUS_NAME_FLAG_DO_NOT_QUEUE: c_uint = 0x4;
+    const DBUS_HANDLER_RESULT_HANDLED: c_int = 0;
+    const DBUS_HANDLER_RESULT_NOT_YET_HANDLED: c_int = 1;
+    const DBUS_DISPATCH_DATA_REMAINS: c_int = 0;
+    const DBUS_TYPE_BOOLEAN: c_int = b'b' as c_int;
+    const DBUS_TYPE_INT32: c_int = b'i' as c_int;
+    const DBUS_TYPE_UINT32: c_int = b'u' as c_int;
+    const DBUS_TYPE_STRING: c_int = b's' as c_int;
+    const DBUS_TYPE_OBJECT_PATH: c_int = b'o' as c_int;
+    const DBUS_TYPE_ARRAY: c_int = b'a' as c_int;
+    const DBUS_TYPE_VARIANT: c_int = b'v' as c_int;
+    const DBUS_TYPE_STRUCT: c_int = b'r' as c_int;
+    const DBUS_TYPE_DICT_ENTRY: c_int = b'e' as c_int;
+    const POLLIN: i16 = 0x0001;
+    const POLL_FATAL: i16 = 0x0008 | 0x0010 | 0x0020;
+
+    const SNI_INTROSPECT_XML: &str = concat!(
+        "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" ",
+        "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">",
+        "<node>",
+        "<interface name=\"org.kde.StatusNotifierItem\">",
+        "<method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/>",
+        "<arg name=\"y\" type=\"i\" direction=\"in\"/></method>",
+        "<method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/>",
+        "<arg name=\"y\" type=\"i\" direction=\"in\"/></method>",
+        "<property name=\"Category\" type=\"s\" access=\"read\"/>",
+        "<property name=\"Id\" type=\"s\" access=\"read\"/>",
+        "<property name=\"Title\" type=\"s\" access=\"read\"/>",
+        "<property name=\"Status\" type=\"s\" access=\"read\"/>",
+        "<property name=\"IconName\" type=\"s\" access=\"read\"/>",
+        "<property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>",
+        "<property name=\"Menu\" type=\"o\" access=\"read\"/>",
+        "</interface></node>"
+    );
+
+    const MENU_INTROSPECT_XML: &str = concat!(
+        "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" ",
+        "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">",
+        "<node>",
+        "<interface name=\"com.canonical.dbusmenu\">",
+        "<method name=\"GetLayout\">",
+        "<arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/>",
+        "<arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/>",
+        "<arg type=\"(ia{sv}av)\" direction=\"out\"/></method>",
+        "<method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/>",
+        "<arg type=\"b\" direction=\"out\"/></method>",
+        "<method name=\"Event\"><arg type=\"i\" direction=\"in\"/>",
+        "<arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/>",
+        "<arg type=\"u\" direction=\"in\"/></method>",
+        "<property name=\"Version\" type=\"u\" access=\"read\"/>",
+        "<property name=\"Status\" type=\"s\" access=\"read\"/>",
+        "</interface></node>"
+    );
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[repr(C)]
+    struct DBusError {
+        _name: *const c_char,
+        _message: *const c_char,
+        _dummy: c_uint,
+        _padding1: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct DBusMessageIter {
+        _d1: *mut c_void,
+        _d2: *mut c_void,
+        _d3: u32,
+        _d4: c_int,
+        _d5: c_int,
+        _d6: c_int,
+        _d7: c_int,
+        _d8: c_int,
+        _d9: c_int,
+        _d10: c_int,
+        _d11: c_int,
+        _pad1: c_int,
+        _pad2: *mut c_void,
+        _pad3: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct DBusObjectPathVTable {
+        _unregister: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+        _message: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_int>,
+        _pad1: Option<unsafe extern "C" fn(*mut c_void)>,
+        _pad2: Option<unsafe extern "C" fn(*mut c_void)>,
+        _pad3: Option<unsafe extern "C" fn(*mut c_void)>,
+        _pad4: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: c_int) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    }
+
+    type ErrInitFn = unsafe extern "C" fn(*mut DBusError);
+    type ErrFreeFn = unsafe extern "C" fn(*mut DBusError);
+    type ErrIsSetFn = unsafe extern "C" fn(*const DBusError) -> u32;
+    type BusGetPrivateFn = unsafe extern "C" fn(c_int, *mut DBusError) -> *mut c_void;
+    type BusRequestNameFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_uint, *mut DBusError) -> c_int;
+    type BusNameHasOwnerFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut DBusError) -> u32;
+    type SetExitOnDisconnectFn = unsafe extern "C" fn(*mut c_void, u32);
+    type RegisterPathFn = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *const DBusObjectPathVTable,
+        *mut c_void,
+    ) -> u32;
+    type UnregisterPathFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> u32;
+    type GetUnixFdFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u32;
+    type ReadWriteFn = unsafe extern "C" fn(*mut c_void, c_int) -> u32;
+    type DispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type SendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u32) -> u32;
+    type CallBlockFn =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut DBusError) -> *mut c_void;
+    type ConnVoidFn = unsafe extern "C" fn(*mut c_void);
+    type NewCallFn = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> *mut c_void;
+    type NewReturnFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type NewErrorFn =
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void;
+    type NewSignalFn =
+        unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_void;
+    type IsCallFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> u32;
+    type IterInitFn = unsafe extern "C" fn(*mut c_void, *mut DBusMessageIter) -> u32;
+    type IterAppendInitFn = unsafe extern "C" fn(*mut c_void, *mut DBusMessageIter);
+    type IterNextFn = unsafe extern "C" fn(*mut DBusMessageIter) -> u32;
+    type IterArgTypeFn = unsafe extern "C" fn(*mut DBusMessageIter) -> c_int;
+    type IterGetBasicFn = unsafe extern "C" fn(*mut DBusMessageIter, *mut c_void);
+    type IterAppendBasicFn =
+        unsafe extern "C" fn(*mut DBusMessageIter, c_int, *const c_void) -> u32;
+    type IterOpenFn = unsafe extern "C" fn(
+        *mut DBusMessageIter,
+        c_int,
+        *const c_char,
+        *mut DBusMessageIter,
+    ) -> u32;
+    type IterCloseFn = unsafe extern "C" fn(*mut DBusMessageIter, *mut DBusMessageIter) -> u32;
+
+    struct LibDbus {
+        dl: *mut c_void,
+        err_init: ErrInitFn,
+        err_free: ErrFreeFn,
+        err_is_set: ErrIsSetFn,
+        bus_get_private: BusGetPrivateFn,
+        bus_request_name: BusRequestNameFn,
+        bus_name_has_owner: BusNameHasOwnerFn,
+        set_exit_on_disconnect: SetExitOnDisconnectFn,
+        register_path: RegisterPathFn,
+        unregister_path: UnregisterPathFn,
+        get_unix_fd: GetUnixFdFn,
+        read_write: ReadWriteFn,
+        dispatch: DispatchFn,
+        send: SendFn,
+        call_block: CallBlockFn,
+        flush: ConnVoidFn,
+        conn_close: ConnVoidFn,
+        conn_unref: ConnVoidFn,
+        new_call: NewCallFn,
+        new_return: NewReturnFn,
+        new_error: NewErrorFn,
+        new_signal: NewSignalFn,
+        is_call: IsCallFn,
+        msg_unref: ConnVoidFn,
+        iter_init: IterInitFn,
+        iter_append_init: IterAppendInitFn,
+        iter_next: IterNextFn,
+        iter_arg_type: IterArgTypeFn,
+        iter_get_basic: IterGetBasicFn,
+        iter_append_basic: IterAppendBasicFn,
+        iter_open: IterOpenFn,
+        iter_close: IterCloseFn,
+    }
+
+    impl LibDbus {
+        fn load() -> Option<Self> {
+            let dl = unsafe { dlopen(c"libdbus-1.so.3".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+            if dl.is_null() {
+                return None;
+            }
+            let sym = |name: &CStr| -> Option<*mut c_void> {
+                let p = unsafe { dlsym(dl, name.as_ptr()) };
+                (!p.is_null()).then_some(p)
+            };
+            let loaded = (|| unsafe {
+                Some(Self {
+                    dl,
+                    err_init: std::mem::transmute::<*mut c_void, ErrInitFn>(sym(
+                        c"dbus_error_init",
+                    )?),
+                    err_free: std::mem::transmute::<*mut c_void, ErrFreeFn>(sym(
+                        c"dbus_error_free",
+                    )?),
+                    err_is_set: std::mem::transmute::<*mut c_void, ErrIsSetFn>(sym(
+                        c"dbus_error_is_set",
+                    )?),
+                    bus_get_private: std::mem::transmute::<*mut c_void, BusGetPrivateFn>(sym(
+                        c"dbus_bus_get_private",
+                    )?),
+                    bus_request_name: std::mem::transmute::<*mut c_void, BusRequestNameFn>(sym(
+                        c"dbus_bus_request_name",
+                    )?),
+                    bus_name_has_owner: std::mem::transmute::<*mut c_void, BusNameHasOwnerFn>(sym(
+                        c"dbus_bus_name_has_owner",
+                    )?),
+                    set_exit_on_disconnect: std::mem::transmute::<*mut c_void, SetExitOnDisconnectFn>(
+                        sym(c"dbus_connection_set_exit_on_disconnect")?,
+                    ),
+                    register_path: std::mem::transmute::<*mut c_void, RegisterPathFn>(sym(
+                        c"dbus_connection_register_object_path",
+                    )?),
+                    unregister_path: std::mem::transmute::<*mut c_void, UnregisterPathFn>(sym(
+                        c"dbus_connection_unregister_object_path",
+                    )?),
+                    get_unix_fd: std::mem::transmute::<*mut c_void, GetUnixFdFn>(sym(
+                        c"dbus_connection_get_unix_fd",
+                    )?),
+                    read_write: std::mem::transmute::<*mut c_void, ReadWriteFn>(sym(
+                        c"dbus_connection_read_write",
+                    )?),
+                    dispatch: std::mem::transmute::<*mut c_void, DispatchFn>(sym(
+                        c"dbus_connection_dispatch",
+                    )?),
+                    send: std::mem::transmute::<*mut c_void, SendFn>(sym(c"dbus_connection_send")?),
+                    call_block: std::mem::transmute::<*mut c_void, CallBlockFn>(sym(
+                        c"dbus_connection_send_with_reply_and_block",
+                    )?),
+                    flush: std::mem::transmute::<*mut c_void, ConnVoidFn>(sym(
+                        c"dbus_connection_flush",
+                    )?),
+                    conn_close: std::mem::transmute::<*mut c_void, ConnVoidFn>(sym(
+                        c"dbus_connection_close",
+                    )?),
+                    conn_unref: std::mem::transmute::<*mut c_void, ConnVoidFn>(sym(
+                        c"dbus_connection_unref",
+                    )?),
+                    new_call: std::mem::transmute::<*mut c_void, NewCallFn>(sym(
+                        c"dbus_message_new_method_call",
+                    )?),
+                    new_return: std::mem::transmute::<*mut c_void, NewReturnFn>(sym(
+                        c"dbus_message_new_method_return",
+                    )?),
+                    new_error: std::mem::transmute::<*mut c_void, NewErrorFn>(sym(
+                        c"dbus_message_new_error",
+                    )?),
+                    new_signal: std::mem::transmute::<*mut c_void, NewSignalFn>(sym(
+                        c"dbus_message_new_signal",
+                    )?),
+                    is_call: std::mem::transmute::<*mut c_void, IsCallFn>(sym(
+                        c"dbus_message_is_method_call",
+                    )?),
+                    msg_unref: std::mem::transmute::<*mut c_void, ConnVoidFn>(sym(
+                        c"dbus_message_unref",
+                    )?),
+                    iter_init: std::mem::transmute::<*mut c_void, IterInitFn>(sym(
+                        c"dbus_message_iter_init",
+                    )?),
+                    iter_append_init: std::mem::transmute::<*mut c_void, IterAppendInitFn>(sym(
+                        c"dbus_message_iter_init_append",
+                    )?),
+                    iter_next: std::mem::transmute::<*mut c_void, IterNextFn>(sym(
+                        c"dbus_message_iter_next",
+                    )?),
+                    iter_arg_type: std::mem::transmute::<*mut c_void, IterArgTypeFn>(sym(
+                        c"dbus_message_iter_get_arg_type",
+                    )?),
+                    iter_get_basic: std::mem::transmute::<*mut c_void, IterGetBasicFn>(sym(
+                        c"dbus_message_iter_get_basic",
+                    )?),
+                    iter_append_basic: std::mem::transmute::<*mut c_void, IterAppendBasicFn>(sym(
+                        c"dbus_message_iter_append_basic",
+                    )?),
+                    iter_open: std::mem::transmute::<*mut c_void, IterOpenFn>(sym(
+                        c"dbus_message_iter_open_container",
+                    )?),
+                    iter_close: std::mem::transmute::<*mut c_void, IterCloseFn>(sym(
+                        c"dbus_message_iter_close_container",
+                    )?),
+                })
+            })();
+            if loaded.is_none() {
+                unsafe { dlclose(dl) };
+            }
+            loaded
+        }
+    }
+
+    impl Drop for LibDbus {
+        fn drop(&mut self) {
+            if !self.dl.is_null() {
+                unsafe { dlclose(self.dl) };
+                self.dl = ptr::null_mut();
+            }
+        }
+    }
+
+    fn zero_iter() -> DBusMessageIter {
+        unsafe { std::mem::zeroed() }
+    }
+
+    fn cstr_safe(s: &str) -> CString {
+        CString::new(s.replace('\0', " ")).unwrap_or_else(|_| c"".to_owned())
+    }
+
+    unsafe fn append_str(d: &LibDbus, it: &mut DBusMessageIter, ty: c_int, s: &str) {
+        let cs = cstr_safe(s);
+        let p = cs.as_ptr();
+        unsafe { (d.iter_append_basic)(it, ty, ptr::from_ref(&p).cast()) };
+    }
+
+    unsafe fn append_var_str(
+        d: &LibDbus,
+        it: &mut DBusMessageIter,
+        sig: &CStr,
+        ty: c_int,
+        s: &str,
+    ) {
+        let mut sub = zero_iter();
+        unsafe {
+            (d.iter_open)(it, DBUS_TYPE_VARIANT, sig.as_ptr(), &mut sub);
+            append_str(d, &mut sub, ty, s);
+            (d.iter_close)(it, &mut sub);
+        }
+    }
+
+    unsafe fn append_var_bool(d: &LibDbus, it: &mut DBusMessageIter, v: bool) {
+        let mut sub = zero_iter();
+        let b: u32 = u32::from(v);
+        unsafe {
+            (d.iter_open)(it, DBUS_TYPE_VARIANT, c"b".as_ptr(), &mut sub);
+            (d.iter_append_basic)(&mut sub, DBUS_TYPE_BOOLEAN, ptr::from_ref(&b).cast());
+            (d.iter_close)(it, &mut sub);
+        }
+    }
+
+    unsafe fn append_var_u32(d: &LibDbus, it: &mut DBusMessageIter, v: u32) {
+        let mut sub = zero_iter();
+        unsafe {
+            (d.iter_open)(it, DBUS_TYPE_VARIANT, c"u".as_ptr(), &mut sub);
+            (d.iter_append_basic)(&mut sub, DBUS_TYPE_UINT32, ptr::from_ref(&v).cast());
+            (d.iter_close)(it, &mut sub);
+        }
+    }
+
+    unsafe fn append_kv_str(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: &str) {
+        let mut entry = zero_iter();
+        unsafe {
+            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
+            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
+            append_var_str(d, &mut entry, c"s", DBUS_TYPE_STRING, v);
+            (d.iter_close)(dict, &mut entry);
+        }
+    }
+
+    unsafe fn append_kv_bool(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: bool) {
+        let mut entry = zero_iter();
+        unsafe {
+            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
+            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
+            append_var_bool(d, &mut entry, v);
+            (d.iter_close)(dict, &mut entry);
+        }
+    }
+
+    unsafe fn append_kv_obj(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, path: &str) {
+        let mut entry = zero_iter();
+        unsafe {
+            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
+            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
+            append_var_str(d, &mut entry, c"o", DBUS_TYPE_OBJECT_PATH, path);
+            (d.iter_close)(dict, &mut entry);
+        }
+    }
+
+    unsafe fn read_str_arg(d: &LibDbus, it: &mut DBusMessageIter) -> Option<String> {
+        if unsafe { (d.iter_arg_type)(it) } != DBUS_TYPE_STRING {
+            return None;
+        }
+        let mut p: *const c_char = ptr::null();
+        unsafe { (d.iter_get_basic)(it, ptr::from_mut(&mut p).cast()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+        }
+    }
+
+    unsafe fn send_and_unref(d: &LibDbus, conn: *mut c_void, msg: *mut c_void) {
+        if !msg.is_null() {
+            unsafe {
+                (d.send)(conn, msg, ptr::null_mut());
+                (d.flush)(conn);
+                (d.msg_unref)(msg);
+            }
+        }
+    }
+
+    struct KsniCtx<'a> {
+        dbus: &'a LibDbus,
+        state: Arc<Mutex<TrayMenuState>>,
+        revision: Arc<AtomicU32>,
+        callback: TrayEventCallback,
+        bundle_id: String,
+    }
+
+    impl KsniCtx<'_> {
+        fn model(&self) -> (TrayMenuState, LinuxKsniTrayModel) {
+            let st = self.state.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut m = LinuxKsniTrayModel::build(
+                &st.profile_label,
+                st.door_paused,
+                st.door_port,
+                st.locked,
+                st.update_allowed,
+            );
+            if !self.bundle_id.trim().is_empty() {
+                m.id = self.bundle_id.clone();
+            }
+            (st, m)
+        }
+    }
+
+    fn ksni_status_str(s: KsniStatus) -> &'static str {
+        match s {
+            KsniStatus::Passive => "Passive",
+            KsniStatus::Active => "Active",
+            KsniStatus::NeedsAttention => "NeedsAttention",
+        }
+    }
+
+    unsafe extern "C" fn handle_sni_msg(
+        conn: *mut c_void,
+        msg: *mut c_void,
+        user_data: *mut c_void,
+    ) -> c_int {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if conn.is_null() || msg.is_null() || user_data.is_null() {
+                return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+            }
+            let ctx = unsafe { &*(user_data as *const KsniCtx<'_>) };
+            let d = ctx.dbus;
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Introspectable".as_ptr(),
+                    c"Introspect".as_ptr(),
+                ) != 0
+            } {
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut it = zero_iter();
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut it);
+                        append_str(d, &mut it, DBUS_TYPE_STRING, SNI_INTROSPECT_XML);
+                        send_and_unref(d, conn, rep);
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            let iface_c = cstr_safe(LINUX_KSNI_INTERFACE);
+            if unsafe {
+                (d.is_call)(msg, iface_c.as_ptr(), c"Activate".as_ptr()) != 0
+                    || (d.is_call)(msg, iface_c.as_ptr(), c"SecondaryActivate".as_ptr()) != 0
+            } {
+                (ctx.callback)(TrayAction::OpenCloak);
+                unsafe { send_and_unref(d, conn, (d.new_return)(msg)) };
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Properties".as_ptr(),
+                    c"Get".as_ptr(),
+                ) != 0
+            } {
+                let mut it = zero_iter();
+                let prop = if unsafe { (d.iter_init)(msg, &mut it) != 0 } {
+                    let _ = unsafe { read_str_arg(d, &mut it) };
+                    unsafe { (d.iter_next)(&mut it) };
+                    unsafe { read_str_arg(d, &mut it) }
+                } else {
+                    None
+                };
+                let (_, model) = ctx.model();
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    unsafe { (d.iter_append_init)(rep, &mut out) };
+                    let known = match prop.as_deref() {
+                        Some("Category") => {
+                            unsafe {
+                                append_var_str(
+                                    d,
+                                    &mut out,
+                                    c"s",
+                                    DBUS_TYPE_STRING,
+                                    "ApplicationStatus",
+                                );
+                            }
+                            true
+                        }
+                        Some("Id") => {
+                            unsafe {
+                                append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, &model.id)
+                            };
+                            true
+                        }
+                        Some("Title") => {
+                            unsafe {
+                                append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, &model.title);
+                            }
+                            true
+                        }
+                        Some("Status") => {
+                            unsafe {
+                                append_var_str(
+                                    d,
+                                    &mut out,
+                                    c"s",
+                                    DBUS_TYPE_STRING,
+                                    ksni_status_str(model.status),
+                                );
+                            }
+                            true
+                        }
+                        Some("IconName") => {
+                            unsafe {
+                                append_var_str(
+                                    d,
+                                    &mut out,
+                                    c"s",
+                                    DBUS_TYPE_STRING,
+                                    &model.icon_name,
+                                );
+                            }
+                            true
+                        }
+                        Some("ItemIsMenu") => {
+                            unsafe { append_var_bool(d, &mut out, false) };
+                            true
+                        }
+                        Some("Menu") => {
+                            unsafe {
+                                append_var_str(
+                                    d,
+                                    &mut out,
+                                    c"o",
+                                    DBUS_TYPE_OBJECT_PATH,
+                                    "/StatusNotifierMenu",
+                                );
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if known {
+                        unsafe { send_and_unref(d, conn, rep) };
+                    } else {
+                        unsafe {
+                            (d.msg_unref)(rep);
+                            let err = (d.new_error)(
+                                msg,
+                                c"org.freedesktop.DBus.Error.UnknownProperty".as_ptr(),
+                                c"Unknown StatusNotifierItem property".as_ptr(),
+                            );
+                            send_and_unref(d, conn, err);
+                        }
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Properties".as_ptr(),
+                    c"GetAll".as_ptr(),
+                ) != 0
+            } {
+                let (_, model) = ctx.model();
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    let mut dict = zero_iter();
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut out);
+                        (d.iter_open)(&mut out, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut dict);
+                        append_kv_str(d, &mut dict, "Category", "ApplicationStatus");
+                        append_kv_str(d, &mut dict, "Id", &model.id);
+                        append_kv_str(d, &mut dict, "Title", &model.title);
+                        append_kv_str(d, &mut dict, "Status", ksni_status_str(model.status));
+                        append_kv_str(d, &mut dict, "IconName", &model.icon_name);
+                        append_kv_bool(d, &mut dict, "ItemIsMenu", false);
+                        append_kv_obj(d, &mut dict, "Menu", "/StatusNotifierMenu");
+                        (d.iter_close)(&mut out, &mut dict);
+                        send_and_unref(d, conn, rep);
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            DBUS_HANDLER_RESULT_NOT_YET_HANDLED
+        }))
+        .unwrap_or(DBUS_HANDLER_RESULT_NOT_YET_HANDLED)
+    }
+
+    unsafe extern "C" fn handle_menu_msg(
+        conn: *mut c_void,
+        msg: *mut c_void,
+        user_data: *mut c_void,
+    ) -> c_int {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if conn.is_null() || msg.is_null() || user_data.is_null() {
+                return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+            }
+            let ctx = unsafe { &*(user_data as *const KsniCtx<'_>) };
+            let d = ctx.dbus;
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Introspectable".as_ptr(),
+                    c"Introspect".as_ptr(),
+                ) != 0
+            } {
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut it = zero_iter();
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut it);
+                        append_str(d, &mut it, DBUS_TYPE_STRING, MENU_INTROSPECT_XML);
+                        send_and_unref(d, conn, rep);
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"com.canonical.dbusmenu".as_ptr(),
+                    c"GetLayout".as_ptr(),
+                ) != 0
+            } {
+                let (st, _) = ctx.model();
+                let rev = ctx.revision.load(Ordering::SeqCst);
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    let mut root = zero_iter();
+                    let mut rprops = zero_iter();
+                    let mut children = zero_iter();
+                    let root_id: i32 = 0;
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut out);
+                        (d.iter_append_basic)(
+                            &mut out,
+                            DBUS_TYPE_UINT32,
+                            ptr::from_ref(&rev).cast(),
+                        );
+                        (d.iter_open)(&mut out, DBUS_TYPE_STRUCT, ptr::null(), &mut root);
+                        (d.iter_append_basic)(
+                            &mut root,
+                            DBUS_TYPE_INT32,
+                            ptr::from_ref(&root_id).cast(),
+                        );
+                        (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut rprops);
+                        append_kv_str(d, &mut rprops, "children-display", "submenu");
+                        (d.iter_close)(&mut root, &mut rprops);
+                        (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"v".as_ptr(), &mut children);
+                        for (idx, item) in
+                            build_native_tray_menu(&st, false).into_iter().enumerate()
+                        {
+                            let mut var = zero_iter();
+                            let mut node = zero_iter();
+                            let mut props = zero_iter();
+                            let mut grand = zero_iter();
+                            let item_id = if item.is_separator {
+                                1000 + idx as i32
+                            } else {
+                                item.tag
+                            };
+                            (d.iter_open)(
+                                &mut children,
+                                DBUS_TYPE_VARIANT,
+                                c"(ia{sv}av)".as_ptr(),
+                                &mut var,
+                            );
+                            (d.iter_open)(&mut var, DBUS_TYPE_STRUCT, ptr::null(), &mut node);
+                            (d.iter_append_basic)(
+                                &mut node,
+                                DBUS_TYPE_INT32,
+                                ptr::from_ref(&item_id).cast(),
+                            );
+                            (d.iter_open)(&mut node, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut props);
+                            if item.is_separator {
+                                append_kv_str(d, &mut props, "type", "separator");
+                            } else {
+                                append_kv_str(d, &mut props, "label", &item.label);
+                                append_kv_bool(d, &mut props, "enabled", item.enabled);
+                                append_kv_bool(d, &mut props, "visible", true);
+                            }
+                            (d.iter_close)(&mut node, &mut props);
+                            (d.iter_open)(&mut node, DBUS_TYPE_ARRAY, c"v".as_ptr(), &mut grand);
+                            (d.iter_close)(&mut node, &mut grand);
+                            (d.iter_close)(&mut var, &mut node);
+                            (d.iter_close)(&mut children, &mut var);
+                        }
+                        (d.iter_close)(&mut root, &mut children);
+                        (d.iter_close)(&mut out, &mut root);
+                        send_and_unref(d, conn, rep);
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"com.canonical.dbusmenu".as_ptr(),
+                    c"AboutToShow".as_ptr(),
+                ) != 0
+            } {
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    let need: u32 = 0;
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut out);
+                        (d.iter_append_basic)(
+                            &mut out,
+                            DBUS_TYPE_BOOLEAN,
+                            ptr::from_ref(&need).cast(),
+                        );
+                        send_and_unref(d, conn, rep);
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(msg, c"com.canonical.dbusmenu".as_ptr(), c"Event".as_ptr()) != 0
+            } {
+                let mut it = zero_iter();
+                if unsafe {
+                    (d.iter_init)(msg, &mut it) != 0
+                        && (d.iter_arg_type)(&mut it) == DBUS_TYPE_INT32
+                } {
+                    let mut id: i32 = 0;
+                    unsafe {
+                        (d.iter_get_basic)(&mut it, ptr::from_mut(&mut id).cast());
+                        (d.iter_next)(&mut it);
+                    }
+                    let ev = unsafe { read_str_arg(d, &mut it) };
+                    if ev.as_deref() == Some("clicked")
+                        && let Some(action) = TrayAction::from_tag(id as isize)
+                    {
+                        (ctx.callback)(action);
+                    }
+                }
+                unsafe { send_and_unref(d, conn, (d.new_return)(msg)) };
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Properties".as_ptr(),
+                    c"Get".as_ptr(),
+                ) != 0
+            } {
+                let mut it = zero_iter();
+                let prop = if unsafe { (d.iter_init)(msg, &mut it) != 0 } {
+                    let _ = unsafe { read_str_arg(d, &mut it) };
+                    unsafe { (d.iter_next)(&mut it) };
+                    unsafe { read_str_arg(d, &mut it) }
+                } else {
+                    None
+                };
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    unsafe { (d.iter_append_init)(rep, &mut out) };
+                    match prop.as_deref() {
+                        Some("Version") => unsafe {
+                            append_var_u32(d, &mut out, 3);
+                            send_and_unref(d, conn, rep);
+                        },
+                        Some("Status") => unsafe {
+                            append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, "normal");
+                            send_and_unref(d, conn, rep);
+                        },
+                        _ => unsafe {
+                            (d.msg_unref)(rep);
+                            let err = (d.new_error)(
+                                msg,
+                                c"org.freedesktop.DBus.Error.UnknownProperty".as_ptr(),
+                                c"Unknown dbusmenu property".as_ptr(),
+                            );
+                            send_and_unref(d, conn, err);
+                        },
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            DBUS_HANDLER_RESULT_NOT_YET_HANDLED
+        }))
+        .unwrap_or(DBUS_HANDLER_RESULT_NOT_YET_HANDLED)
+    }
+
+    fn emit_empty_signal(d: &LibDbus, conn: *mut c_void, path: &CStr, iface: &CStr, name: &CStr) {
+        let sig = unsafe { (d.new_signal)(path.as_ptr(), iface.as_ptr(), name.as_ptr()) };
+        unsafe { send_and_unref(d, conn, sig) };
+    }
+
+    struct KsniWorkerArgs {
+        wake_rx: c_int,
+        stop: Arc<AtomicBool>,
+        dirty: Arc<AtomicBool>,
+        state: Arc<Mutex<TrayMenuState>>,
+        revision: Arc<AtomicU32>,
+        callback: TrayEventCallback,
+        bundle_id: String,
+        ready_tx: mpsc::SyncSender<Result<String, String>>,
+    }
+
+    fn run_ksni_worker(args: KsniWorkerArgs) {
+        let KsniWorkerArgs {
+            wake_rx,
+            stop,
+            dirty,
+            state,
+            revision,
+            callback,
+            bundle_id,
+            ready_tx,
+        } = args;
+        let Some(dbus) = LibDbus::load() else {
+            let _ = ready_tx.send(Err(
+                "libdbus-1.so.3 is unavailable; Linux system tray disabled (zero-GTK3).".into(),
+            ));
+            return;
+        };
+        let mut err: DBusError = unsafe { std::mem::zeroed() };
+        unsafe { (dbus.err_init)(&mut err) };
+        let conn = unsafe { (dbus.bus_get_private)(DBUS_BUS_SESSION, &mut err) };
+        if conn.is_null() || unsafe { (dbus.err_is_set)(&err) != 0 } {
+            unsafe { (dbus.err_free)(&mut err) };
+            let _ = ready_tx.send(Err("Failed to connect to D-Bus session bus.".into()));
+            return;
+        }
+        unsafe { (dbus.set_exit_on_disconnect)(conn, 0) };
+        let watcher = [
+            c"org.kde.StatusNotifierWatcher",
+            c"org.freedesktop.StatusNotifierWatcher",
+        ]
+        .into_iter()
+        .find(|cand| {
+            let ok = unsafe { (dbus.bus_name_has_owner)(conn, cand.as_ptr(), &mut err) != 0 };
+            unsafe { (dbus.err_free)(&mut err) };
+            ok
+        });
+        let Some(watcher_bus) = watcher else {
+            unsafe {
+                (dbus.conn_close)(conn);
+                (dbus.conn_unref)(conn);
+            }
+            let _ = ready_tx.send(Err(
+                "No StatusNotifierWatcher running on D-Bus session bus.".into(),
+            ));
+            return;
+        };
+        static SNI_SEQ: AtomicU32 = AtomicU32::new(1);
+        let seq = SNI_SEQ.fetch_add(1, Ordering::Relaxed);
+        let service_name = format!("org.kde.StatusNotifierItem-{}-{seq}", std::process::id());
+        let svc_c = cstr_safe(&service_name);
+        let req_res = unsafe {
+            (dbus.bus_request_name)(conn, svc_c.as_ptr(), DBUS_NAME_FLAG_DO_NOT_QUEUE, &mut err)
+        };
+        if req_res < 0 || unsafe { (dbus.err_is_set)(&err) != 0 } {
+            unsafe {
+                (dbus.err_free)(&mut err);
+                (dbus.conn_close)(conn);
+                (dbus.conn_unref)(conn);
+            }
+            let _ = ready_tx.send(Err("Failed to claim StatusNotifierItem D-Bus name.".into()));
+            return;
+        }
+        let ctx = KsniCtx {
+            dbus: &dbus,
+            state,
+            revision,
+            callback,
+            bundle_id,
+        };
+        let sni_vt = DBusObjectPathVTable {
+            _unregister: None,
+            _message: Some(handle_sni_msg),
+            _pad1: None,
+            _pad2: None,
+            _pad3: None,
+            _pad4: None,
+        };
+        let menu_vt = DBusObjectPathVTable {
+            _unregister: None,
+            _message: Some(handle_menu_msg),
+            _pad1: None,
+            _pad2: None,
+            _pad3: None,
+            _pad4: None,
+        };
+        let ctx_ptr = ptr::from_ref(&ctx).cast_mut().cast::<c_void>();
+        unsafe {
+            (dbus.register_path)(conn, c"/StatusNotifierItem".as_ptr(), &sni_vt, ctx_ptr);
+            (dbus.register_path)(conn, c"/StatusNotifierMenu".as_ptr(), &menu_vt, ctx_ptr);
+        }
+        let reg = unsafe {
+            (dbus.new_call)(
+                watcher_bus.as_ptr(),
+                c"/StatusNotifierWatcher".as_ptr(),
+                watcher_bus.as_ptr(),
+                c"RegisterStatusNotifierItem".as_ptr(),
+            )
+        };
+        let mut registered = false;
+        if !reg.is_null() {
+            let mut it = zero_iter();
+            unsafe {
+                (dbus.iter_append_init)(reg, &mut it);
+                append_str(&dbus, &mut it, DBUS_TYPE_STRING, &service_name);
+            }
+            let rep = unsafe { (dbus.call_block)(conn, reg, 2000, &mut err) };
+            unsafe { (dbus.msg_unref)(reg) };
+            if !rep.is_null() && unsafe { (dbus.err_is_set)(&err) == 0 } {
+                registered = true;
+            }
+            if !rep.is_null() {
+                unsafe { (dbus.msg_unref)(rep) };
+            }
+            unsafe { (dbus.err_free)(&mut err) };
+        }
+        if !registered {
+            unsafe {
+                (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
+                (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
+                (dbus.conn_close)(conn);
+                (dbus.conn_unref)(conn);
+            }
+            let _ = ready_tx.send(Err(
+                "StatusNotifierWatcher rejected tray registration.".into()
+            ));
+            return;
+        }
+        let mut bus_fd: c_int = -1;
+        if unsafe { (dbus.get_unix_fd)(conn, &mut bus_fd) == 0 } || bus_fd < 0 {
+            unsafe {
+                (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
+                (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
+                (dbus.conn_close)(conn);
+                (dbus.conn_unref)(conn);
+            }
+            let _ = ready_tx.send(Err("Could not obtain D-Bus socket descriptor.".into()));
+            return;
+        }
+        let detail = format!("Pure D-Bus StatusNotifierItem ({service_name})");
+        let _ = ready_tx.send(Ok(detail));
+
+        let sni_iface = cstr_safe(LINUX_KSNI_INTERFACE);
+        while !stop.load(Ordering::SeqCst) {
+            while unsafe { (dbus.dispatch)(conn) == DBUS_DISPATCH_DATA_REMAINS } {}
+            let mut pfds = [
+                PollFd {
+                    fd: bus_fd,
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: wake_rx,
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+            if pr < 0 {
+                continue;
+            }
+            if (pfds[0].revents & POLL_FATAL) != 0 || (pfds[1].revents & POLL_FATAL) != 0 {
+                break;
+            }
+            if (pfds[1].revents & POLLIN) != 0 {
+                let mut drain = [0u8; 32];
+                let _ = unsafe { read(wake_rx, drain.as_mut_ptr().cast(), drain.len()) };
+            }
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if dirty.swap(false, Ordering::SeqCst) {
+                let (_, model) = ctx.model();
+                let rev = ctx.revision.fetch_add(1, Ordering::SeqCst) + 1;
+                emit_empty_signal(&dbus, conn, c"/StatusNotifierItem", &sni_iface, c"NewTitle");
+                emit_empty_signal(&dbus, conn, c"/StatusNotifierItem", &sni_iface, c"NewIcon");
+                let st_sig = unsafe {
+                    (dbus.new_signal)(
+                        c"/StatusNotifierItem".as_ptr(),
+                        sni_iface.as_ptr(),
+                        c"NewStatus".as_ptr(),
+                    )
+                };
+                if !st_sig.is_null() {
+                    let mut it = zero_iter();
+                    unsafe {
+                        (dbus.iter_append_init)(st_sig, &mut it);
+                        append_str(
+                            &dbus,
+                            &mut it,
+                            DBUS_TYPE_STRING,
+                            ksni_status_str(model.status),
+                        );
+                        send_and_unref(&dbus, conn, st_sig);
+                    }
+                }
+                let sig = unsafe {
+                    (dbus.new_signal)(
+                        c"/StatusNotifierMenu".as_ptr(),
+                        c"com.canonical.dbusmenu".as_ptr(),
+                        c"LayoutUpdated".as_ptr(),
+                    )
+                };
+                if !sig.is_null() {
+                    let mut it = zero_iter();
+                    let parent: i32 = 0;
+                    unsafe {
+                        (dbus.iter_append_init)(sig, &mut it);
+                        (dbus.iter_append_basic)(
+                            &mut it,
+                            DBUS_TYPE_UINT32,
+                            ptr::from_ref(&rev).cast(),
+                        );
+                        (dbus.iter_append_basic)(
+                            &mut it,
+                            DBUS_TYPE_INT32,
+                            ptr::from_ref(&parent).cast(),
+                        );
+                        send_and_unref(&dbus, conn, sig);
+                    }
+                }
+            }
+            if (pfds[0].revents & POLLIN) != 0 {
+                if unsafe { (dbus.read_write)(conn, 0) == 0 } {
+                    break;
+                }
+                while unsafe { (dbus.dispatch)(conn) == DBUS_DISPATCH_DATA_REMAINS } {}
+            }
+        }
+
+        unsafe {
+            (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
+            (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
+            (dbus.conn_close)(conn);
+            (dbus.conn_unref)(conn);
+        }
+    }
+
+    struct KsniWorker {
+        wake_tx: c_int,
+        stop: Arc<AtomicBool>,
+        dirty: Arc<AtomicBool>,
+        state: Arc<Mutex<TrayMenuState>>,
+        handle: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Drop for KsniWorker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let b: u8 = 1;
+            let _ = unsafe { write(self.wake_tx, ptr::from_ref(&b).cast(), 1) };
+            if let Ok(mut g) = self.handle.lock()
+                && let Some(h) = g.take()
+            {
+                let _ = h.join();
+            }
+            unsafe { close(self.wake_tx) };
+        }
+    }
+
+    /// Pure D-Bus `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` tray (**ZERO GTK3**).
+    pub struct LinuxNativeTray {
+        worker: Option<KsniWorker>,
+        status: TrayStatus,
+    }
+
+    impl LinuxNativeTray {
+        pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
+            let unavailable = |reason: String| Self {
+                worker: None,
+                status: TrayStatus::Unavailable { reason },
+            };
+            let has_bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            if !has_bus {
+                return unavailable(
+                    "D-Bus session bus unavailable (DBUS_SESSION_BUS_ADDRESS not set).".into(),
+                );
+            }
+            let mut fds: [c_int; 2] = [-1, -1];
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return unavailable("Failed to allocate Linux tray wake pipe.".into());
+            }
+            let (rx_fd, tx_fd) = (fds[0], fds[1]);
+            let stop = Arc::new(AtomicBool::new(false));
+            let dirty = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(Mutex::new(config.initial_state));
+            let revision = Arc::new(AtomicU32::new(1));
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let (s_w, d_w, st_w) = (Arc::clone(&stop), Arc::clone(&dirty), Arc::clone(&state));
+            let bid = config.bundle_id;
+            let handle = std::thread::Builder::new()
+                .name("cloak-linux-ksni-tray".into())
+                .spawn(move || {
+                    run_ksni_worker(KsniWorkerArgs {
+                        wake_rx: rx_fd,
+                        stop: s_w,
+                        dirty: d_w,
+                        state: st_w,
+                        revision,
+                        callback,
+                        bundle_id: bid,
+                        ready_tx,
+                    });
+                    unsafe { close(rx_fd) };
+                })
+                .ok();
+            let res = if handle.is_some() {
+                ready_rx
+                    .recv()
+                    .unwrap_or_else(|_| Err("Linux tray worker exited before registration.".into()))
+            } else {
+                Err("Failed to spawn Linux tray thread.".into())
+            };
+            match res {
+                Ok(detail) => Self {
+                    worker: Some(KsniWorker {
+                        wake_tx: tx_fd,
+                        stop,
+                        dirty,
+                        state,
+                        handle: Mutex::new(handle),
+                    }),
+                    status: TrayStatus::Attached {
+                        backend: TrayBackend::LinuxKsniDbus,
+                        detail,
+                    },
+                },
+                Err(reason) => {
+                    unsafe { close(tx_fd) };
+                    if let Some(h) = handle {
+                        let _ = h.join();
+                    } else {
+                        unsafe { close(rx_fd) };
+                    }
+                    unavailable(reason)
+                }
+            }
+        }
+
+        pub fn status(&self) -> TrayStatus {
+            self.status.clone()
+        }
+
+        pub fn update(&self, state: &TrayMenuState) {
+            let Some(ref w) = self.worker else {
+                return;
+            };
+            if let Ok(mut g) = w.state.lock() {
+                *g = state.clone();
+            }
+            w.dirty.store(true, Ordering::SeqCst);
+            let b: u8 = 1;
+            let _ = unsafe { write(w.wake_tx, ptr::from_ref(&b).cast(), 1) };
+        }
+    }
+
+    fn find_binary(name: &str) -> Option<PathBuf> {
+        for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+            let p = Path::new(dir).join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file())
+        })
+    }
+
+    pub(super) fn post_linux_redacted_notification(
+        app_name: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), PlatformError> {
+        let non_empty = |k: &str| {
+            std::env::var(k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if !non_empty("DBUS_SESSION_BUS_ADDRESS")
+            || (!non_empty("DISPLAY") && !non_empty("WAYLAND_DISPLAY"))
+        {
+            return Err(PlatformError::Unavailable(
+                "Linux desktop notification bus or display is unavailable.".into(),
+            ));
+        }
+        if let Some(bin) = find_binary("notify-send") {
+            let status = Command::new(bin)
+                .args(["--app-name", app_name, "--", title, body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| PlatformError::Unavailable(format!("notify-send failed: {e}")))?;
+            if status.success() {
+                return Ok(());
+            }
+        }
+        if let Some(bin) = find_binary("gdbus") {
+            let gvariant_str =
+                |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+            let gv_app = gvariant_str(app_name);
+            let gv_title = gvariant_str(title);
+            let gv_body = gvariant_str(body);
+            let status = Command::new(bin)
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.Notifications",
+                    "--object-path",
+                    "/org/freedesktop/Notifications",
+                    "--method",
+                    "org.freedesktop.Notifications.Notify",
+                    &gv_app,
+                    "0",
+                    "'regents-cloak'",
+                    &gv_title,
+                    &gv_body,
+                    "[]",
+                    "{}",
+                    "5000",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| PlatformError::Unavailable(format!("gdbus notify failed: {e}")))?;
+            if status.success() {
+                return Ok(());
+            }
+            return Err(PlatformError::Unavailable(format!(
+                "Linux D-Bus notification exited with status {:?}",
+                status.code()
+            )));
+        }
+        Err(PlatformError::Unavailable(
+            "Neither notify-send nor gdbus is installed on this system.".into(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_native_shell::LinuxNativeTray;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn post_linux_redacted_notification(
+    app_name: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), PlatformError> {
+    linux_native_shell::post_linux_redacted_notification(app_name, title, body)
+}

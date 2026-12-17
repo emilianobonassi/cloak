@@ -154,7 +154,7 @@ fn ensure_voice_ui_mounted(
         cx,
     );
     let wav_inp = mk(
-        "/path/to/local-recording.wav (PCM RIFF/WAVE under 32 MB)",
+        "Choose a PCM .wav recording (RIFF/WAVE under 32 MB)…",
         window,
         cx,
     );
@@ -374,6 +374,7 @@ struct VoiceNoteComposerArgs<'a> {
     snap: &'a VoiceDomainSnapshot,
     wav_importing: bool,
     is_note_dictating: bool,
+    break_mode: BreakUiMode,
     title_inp: Option<Entity<InputState>>,
     transcript_inp: Option<Entity<InputState>>,
     wav_inp: Option<Entity<InputState>>,
@@ -1200,6 +1201,7 @@ impl WorkspaceWindow {
                     snap,
                     wav_importing,
                     is_note_dictating,
+                    break_mode,
                     title_inp,
                     transcript_inp,
                     wav_inp,
@@ -1354,10 +1356,12 @@ impl WorkspaceWindow {
             snap,
             wav_importing,
             is_note_dictating,
+            break_mode,
             title_inp,
             transcript_inp,
             wav_inp,
         } = args;
+        let locked = self.session.read(cx).locked;
         let tr_for_dictate = transcript_inp.clone();
         card_box("voice-note-create-card", cx)
             .child(
@@ -1384,8 +1388,10 @@ impl WorkspaceWindow {
             })
             .when_some(wav_inp, |c, inp| {
                 let wav_inp_click = inp.clone();
+                let wav_inp_browse = inp.clone();
                 let title_for_wav = title_inp.clone();
                 let trans_for_wav = transcript_inp.clone();
+                let browse_disabled = wav_importing || locked || break_mode != BreakUiMode::Normal;
                 c.child(
                     h_flex()
                         .w_full()
@@ -1399,6 +1405,55 @@ impl WorkspaceWindow {
                                 .min_w(px(160.))
                                 .child(Input::new(&inp).id("voice-note-wav-path-input").w_full()),
                         )
+                        .child(btn(
+                            "voice-note-browse-wav-btn",
+                            "Browse…",
+                            Btn::Ghost,
+                            browse_disabled,
+                            cx.listener(move |this, _, window, cx| {
+                                if this.session.read(cx).locked
+                                    || this.is_any_break_ui_active(cx)
+                                    || local_ui_entity(&this.window_id, cx).read(cx).break_ui_mode
+                                        != BreakUiMode::Normal
+                                {
+                                    return;
+                                }
+                                let inp_c = wav_inp_browse.clone();
+                                let win_handle = window.window_handle();
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some("Choose a PCM WAV recording".into()),
+                                });
+                                cx.spawn(async move |weak, cx| {
+                                    let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+                                    let Some(path) = picked.and_then(|mut v| v.pop()) else {
+                                        return;
+                                    };
+                                    let display = path.to_string_lossy().into_owned();
+                                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                                        let allowed = weak
+                                            .update(cx, |w, cx| {
+                                                !w.session.read(cx).locked
+                                                    && !w.is_any_break_ui_active(cx)
+                                                    && local_ui_entity(&w.window_id, cx)
+                                                        .read(cx)
+                                                        .break_ui_mode
+                                                        == BreakUiMode::Normal
+                                            })
+                                            .unwrap_or(false);
+                                        if allowed {
+                                            inp_c.update(cx, |st, cx| {
+                                                st.set_value(display, window, cx);
+                                            });
+                                        }
+                                    });
+                                    let _ = weak.update(cx, |_, cx| cx.notify());
+                                })
+                                .detach();
+                            }),
+                        ))
                         .child(btn(
                             "voice-note-import-wav-btn",
                             if wav_importing {
@@ -1416,7 +1471,8 @@ impl WorkspaceWindow {
                                 let raw_path = wav_inp_click.read(cx).value().trim().to_owned();
                                 if raw_path.is_empty() {
                                     return this.set_local_status_notice(
-                                        "Enter a local PCM WAV file path to import.".into(),
+                                        "Choose or enter a local PCM WAV file path to import."
+                                            .into(),
                                         cx,
                                     );
                                 }
