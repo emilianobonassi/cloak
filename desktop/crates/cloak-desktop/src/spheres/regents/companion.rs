@@ -11,10 +11,10 @@ use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    Btn, NoticeTone, QrMatrix, act_btn, action_row, banner, btn, btn_pair, col, end_truncate,
-    grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box,
-    padded_notice, pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs,
-    section_sub, switch_row, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
+    Btn, NoticeTone, QrMatrix, act_btn, banner, btn, btn_pair, col, end_truncate, grouped_rows,
+    human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box, padded_notice,
+    pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs, section_sub,
+    switch_row, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -269,13 +269,21 @@ impl RegentsWorkbenchView {
     ) -> Vec<AnyElement> {
         let comp = &self.companion;
         let has_bin = comp.sidecar_path.is_some();
-        let persisted = comp.bridge.has_persisted_pairing();
-        let can_pair = has_bin && online && !sess.locked && comp.busy.is_none();
+        let local_only = !online || !has_bin;
+        let persisted = if local_only {
+            comp.bridge.has_local_pairing_files()
+        } else {
+            comp.bridge.has_persisted_pairing()
+        };
+        let unpair_disabled = sess.locked || comp.busy.is_some();
+        let can_pair = !local_only && !unpair_disabled;
 
-        let title = if !has_bin {
-            "Phone Companion sidecar not installed".to_owned()
-        } else if let Some(busy) = comp.busy {
+        let title = if let Some(busy) = comp.busy {
             busy.to_owned()
+        } else if local_only && persisted {
+            "Phone Companion data saved on this computer".to_owned()
+        } else if !has_bin {
+            "Phone Companion sidecar not installed".to_owned()
         } else if let Some(pending) = &comp.pending_device {
             format!("Pairing request waiting: {pending}")
         } else if !comp.devices.is_empty() {
@@ -419,7 +427,6 @@ impl RegentsWorkbenchView {
             ));
         }
 
-        let unpair_disabled = sess.locked || comp.busy.is_some();
         for dev in &comp.devices {
             let device_id = dev.id.clone();
             let caps_txt = if dev.capabilities.is_empty() {
@@ -436,43 +443,49 @@ impl RegentsWorkbenchView {
                     middle_truncate(&dev.id, 16),
                     pick(dev.has_public_key, "pinned", "token")
                 ),
-                (unpair_id, "Unpair", Btn::Ghost, unpair_disabled),
+                (unpair_id, "Unpair", Btn::Ghost, !can_pair),
                 move |this, cx| this.unpair_companion_device(Some(device_id.clone()), cx),
                 cx,
             ));
         }
-        if comp.devices.is_empty() && (comp.paired_device.is_some() || persisted) {
-            rows.push(v_row_btn(
-                "Paired Companion Session",
-                "Disconnect removes the paired phone token from the encrypted companion store.",
-                ("phone-unpair-all", "Unpair", Btn::Ghost, unpair_disabled),
+        let show_unpair_all = if comp.devices.is_empty() {
+            comp.paired_device.is_some() || persisted
+        } else {
+            local_only
+        };
+        if show_unpair_all {
+            let scope = pick(
+                local_only,
+                "Remove all phone pairings and connection settings from this computer. Reconnect to unpair one phone.",
+                "Disconnect all paired phones.",
+            );
+            let unpair = v_btn(
+                "phone-unpair-all",
+                "Unpair",
+                Btn::Ghost,
+                unpair_disabled,
                 |this, cx| this.unpair_companion_device(None, cx),
                 cx,
-            ));
+            );
+            rows.push(row_sub("Unpair All", scope, unpair.tooltip(scope), cx));
         }
 
-        rows.push(action_row(
-            "Guardian Vault Encrypted Backup",
-            pick(
-                self.guardian_vault_staged,
-                "Encrypted wallet backup staged for paired phone (plaintext keys stay local).",
-                "No encrypted backup staged yet (plaintext keys never leave desktop).",
-            ),
-            (
+        let backup_status = pick(
+            self.guardian_vault_staged,
+            "Phone Companion reported an existing backup. This desktop build can’t create a new one.",
+            "This desktop build can’t create Guardian Vault backups.",
+        );
+        rows.push(row_sub(
+            "Guardian Vault",
+            backup_status,
+            btn(
                 "phone-guardian-open",
                 "Stage Backup…",
                 Btn::Ghost,
-                sess.locked,
-            ),
-            cx.listener(|this, _, window, cx| {
-                this.guardian_modal_open = !this.guardian_modal_open;
-                if !this.guardian_modal_open
-                    && let Some(inp) = &this.guardian_pass_input
-                {
-                    inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                }
-                cx.notify();
-            }),
+                true,
+                |_, _, _| {},
+            )
+            .tooltip(backup_status),
             cx,
         ));
         if self.guardian_modal_open {
@@ -702,8 +715,7 @@ impl RegentsWorkbenchView {
                     NoticeTone::Neutral,
                     "Aztec Revolut zkTLS handoffs are preview-only on Windows/Linux until the runtime pack ships",
                     format!(
-                        "Running on {}/{}. Phone Companion LAN/Tailscale pairing, Guardian Vault, \
-                         and Mesh peers work cross-platform.",
+                        "Running on {}/{}. Phone Companion LAN/Tailscale pairing and Mesh peers work cross-platform.",
                         caps.os, caps.arch
                     ),
                     cx,

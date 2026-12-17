@@ -3045,7 +3045,7 @@ impl WorkspaceWindow {
                     .gap_1p5()
                     .when(traces.is_empty(), |el| {
                         el.child(quiet_value(
-                            "No verified NEAR AI traces captured yet; TLS and wire receipts appear after your first turn.",
+                            "This desktop build can’t show verified NEAR AI traces or load receipts from disk.",
                             cx,
                         ))
                     })

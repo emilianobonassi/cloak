@@ -228,6 +228,7 @@ pub(crate) struct CompanionUiState {
     pub busy: Option<&'static str>,
     pub error: Option<String>,
     pub task: Option<Task<()>>,
+    task_requires_online: bool,
     pub poll_task: Option<Task<()>>,
 }
 
@@ -259,15 +260,16 @@ impl CompanionUiState {
             busy: None,
             error: None,
             task: None,
+            task_requires_online: false,
             poll_task: None,
         }
     }
 
-    fn is_active(&self) -> bool {
+    fn needs_teardown(&self, locked: bool) -> bool {
         self.invite.is_some()
             || self.pending_device.is_some()
-            || self.busy.is_some()
-            || self.task.is_some()
+            // An offline redraw must not cancel local removal before its first poll.
+            || ((locked || self.task_requires_online) && (self.busy.is_some() || self.task.is_some()))
             || self.poll_task.is_some()
             || self.bridge.is_running()
     }
@@ -613,6 +615,7 @@ impl RegentsWorkbenchView {
     ) {
         let op_gen = advance_generation(&mut self.companion.gen_id);
         self.companion.busy = Some(busy_label);
+        self.companion.task_requires_online = require_online;
         self.companion.error = None;
         let bridge = Arc::clone(&self.companion.bridge);
         let expected_epoch = bridge.current_epoch();
@@ -967,35 +970,47 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return;
         };
-        if snap.locked {
+        if snap.locked || self.session.read(cx).locked {
             return self.fail("Unlock Cloak before unpairing a phone.", cx);
         }
-        self.companion.poll_task = None;
-        self.companion.invite = None;
-        self.companion.error = None;
-        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
+        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
+            || self.companion.sidecar_path.is_none()
+        {
             if device_id.is_some() {
                 return self.fail(
-                    "Connect online (Cloud allowed) to unpair a single device; offline unpair clears all local pairings.",
+                    "Reconnect Phone Companion to unpair one phone, or use Unpair All on this computer.",
                     cx,
                 );
             }
+            self.companion.teardown();
+            self.companion.devices.clear();
+            self.companion.paired_device = None;
+            self.guardian_vault_staged = false;
+            self.status_notice = None;
+            self.error_notice = None;
+            let service = self.service.clone();
             return self.spawn_companion_op(
-                "Clearing local pairing…",
+                "Removing local phone pairings…",
                 false,
-                |bridge, _| bridge.clear_persisted_pairing_offline_checked(),
+                move |bridge, epoch| {
+                    let unlocked = service.snapshot().is_ok_and(|now| {
+                        !now.locked && now.service_generation == snap.service_generation
+                    });
+                    if !unlocked || bridge.current_epoch() != epoch {
+                        return Err(
+                            "Phone Companion session changed. Unlock Cloak and try again.".into(),
+                        );
+                    }
+                    bridge.clear_persisted_pairing_offline_checked()
+                },
                 |this, _, (), cx| {
-                    this.companion.devices.clear();
-                    this.companion.paired_device = None;
-                    this.companion.pending_device = None;
-                    this.companion.pending_request_id = None;
-                    this.companion.tailscale_origin = None;
-                    this.guardian_vault_staged = false;
-                    this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
+                    this.ok_note("Removed all phone pairings from this computer.", cx)
                 },
                 cx,
             );
         }
+        self.companion.poll_task = None;
+        self.companion.invite = None;
         let cmd = match device_id {
             Some(id) => json!({ "command": "revoke", "id": id }),
             None => json!({ "command": "revoke" }),
@@ -1304,7 +1319,7 @@ impl RegentsWorkbenchView {
             || sess.locked != self.last_locked;
         let pkce_pending = matches!(self.account_state, PkceDeviceLinkState::Pending { .. });
         let active_online = self.pending_external_url.is_some()
-            || self.companion.is_active()
+            || self.companion.needs_teardown(sess.locked)
             || self.expanded_aztec_qr.is_some()
             || self.pkce_qr_matrix.is_some()
             || self.pending_device_link.is_some()
@@ -2672,7 +2687,7 @@ impl RegentsWorkbenchView {
     ) {
         if self.session.read(cx).locked {
             self.clear_secret_inputs(window, cx);
-            return self.fail("Unlock Cloak before staging a Guardian Vault backup.", cx);
+            return self.fail("Unlock Cloak to check the passphrase length.", cx);
         }
         if Self::read_input(&self.guardian_pass_input, cx)
             .trim()
@@ -2684,7 +2699,10 @@ impl RegentsWorkbenchView {
         }
         Self::set_input(&self.guardian_pass_input, String::new(), window, cx);
         self.guardian_modal_open = false;
-        self.ok_note("Recovery passphrase validated locally and cleared.", cx);
+        self.ok_note(
+            "Passphrase length checked. The field was cleared. No backup was created.",
+            cx,
+        );
     }
 
     pub(crate) fn open_sphere(

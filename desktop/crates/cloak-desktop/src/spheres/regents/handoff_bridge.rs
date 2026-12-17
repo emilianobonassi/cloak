@@ -9,6 +9,7 @@ use cloak_core::storage::{
 };
 use cloak_core::trust_bundle::{encode_standard_base64, sha256_hex};
 use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::resolve_non_symlink_path;
+use cloak_desktop_service::domains::workspace_agent::project_commit::ProjectRoot;
 use cloak_ui_kit::QrMatrix;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +28,13 @@ const HANDOFF_STORE_FILE: &str = "phone-handoff.sealed";
 const HANDOFF_TAILSCALE_FILE: &str = "phone-handoff-tailscale.txt";
 const HANDOFF_TLS_KEY: &str = "phone-handoff.sealed.tls.key";
 const HANDOFF_TLS_CERT: &str = "phone-handoff.sealed.tls.crt";
+const PAIRING_FILES: [&str; 5] = [
+    HANDOFF_STORE_FILE,
+    HANDOFF_TAILSCALE_FILE,
+    HANDOFF_TLS_KEY,
+    HANDOFF_TLS_CERT,
+    HANDOFF_KEY_FILE,
+];
 const MAX_HANDOFF_LINE_BYTES: usize = 4 * 1024 * 1024;
 const HANDOFF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 const PAUSED_MSG: &str = "Phone Companion paused by privacy policy.";
@@ -172,7 +180,16 @@ impl HandoffBridge {
     }
 
     pub(crate) fn has_persisted_pairing(&self) -> bool {
-        self.data_dir.join(HANDOFF_STORE_FILE).is_file()
+        self.data_dir
+            .join(HANDOFF_STORE_FILE)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+    }
+
+    pub(super) fn has_local_pairing_files(&self) -> bool {
+        PAIRING_FILES
+            .iter()
+            .any(|file| self.data_dir.join(file).symlink_metadata().is_ok())
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -492,6 +509,7 @@ impl HandoffBridge {
 
     pub(crate) fn clear_persisted_pairing_offline_checked(&self) -> Result<(), String> {
         self.shutdown_sync();
+        let epoch = self.current_epoch();
         let mut io = self
             .io
             .lock()
@@ -500,16 +518,31 @@ impl HandoffBridge {
             return Err("Phone Companion restarted. Stop it and try again.".into());
         }
         *io = None;
-        reject_symlink_path(&self.data_dir)
-            .map_err(|e| format!("Could not open Phone Companion storage: {e}"))?;
+        // Unlink fixed names relative to one verified directory, even if the path is replaced.
+        const FOLDER_ERROR: &str =
+            "Can’t safely access the Phone Companion folder. Check its permissions and try again.";
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Junctions can redirect a directory without being reported as symlinks.
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if self.data_dir.ancestors().any(|path| {
+                path.symlink_metadata()
+                    .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            }) {
+                return Err(FOLDER_ERROR.into());
+            }
+        }
+        let root = ProjectRoot::open(self.data_dir.clone()).map_err(|_| FOLDER_ERROR)?;
+        let dir = root.root().map_err(|_| FOLDER_ERROR)?;
         let mut errors = Vec::new();
-        for file in [
-            HANDOFF_STORE_FILE,
-            HANDOFF_TAILSCALE_FILE,
-            HANDOFF_TLS_KEY,
-            HANDOFF_TLS_CERT,
-        ] {
-            if let Err(err) = fs::remove_file(self.data_dir.join(file))
+        for file in PAIRING_FILES {
+            if self.is_stale(epoch) {
+                return Err(
+                    "Removal interrupted. Unlock Cloak and choose Unpair All again.".into(),
+                );
+            }
+            if let Err(err) = dir.remove_file(file)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 errors.push(format!("{file} ({err})"));
@@ -517,7 +550,7 @@ impl HandoffBridge {
         }
         if !errors.is_empty() {
             return Err(format!(
-                "Could not clear all Phone Companion files. Check {}",
+                "Some Phone Companion files remain. Check their permissions and choose Unpair All again. {}",
                 errors.join(", ")
             ));
         }
