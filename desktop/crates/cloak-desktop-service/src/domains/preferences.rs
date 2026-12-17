@@ -142,11 +142,8 @@ pub(crate) fn chat_notes_for_thread(
     g: &ServiceInner,
     thread_id: &str,
 ) -> Vec<EphemeralChatPreference> {
-    let Some(key) = chat_note_key_for_thread(g, thread_id) else {
-        return Vec::new();
-    };
-    g.ephemeral_chat_notes
-        .get(&key)
+    chat_note_key_for_thread(g, thread_id)
+        .and_then(|key| g.ephemeral_chat_notes.get(&key))
         .cloned()
         .unwrap_or_default()
 }
@@ -204,14 +201,11 @@ fn strip_capture_prefix(raw: &str) -> String {
         "remember ",
         "note that ",
     ];
-    for p in PREFIXES {
-        if lower.starts_with(p) {
-            let rest = trimmed[p.len()..].trim();
-            if !rest.is_empty() {
-                let mut chars = rest.chars();
-                if let Some(first) = chars.next() {
-                    return format!("{}{}", first.to_uppercase(), chars.as_str());
-                }
+    for prefix in PREFIXES {
+        if lower.starts_with(prefix) {
+            let mut chars = trimmed[prefix.len()..].trim().chars();
+            if let Some(first) = chars.next() {
+                return format!("{}{}", first.to_uppercase(), chars.as_str());
             }
         }
     }
@@ -220,37 +214,22 @@ fn strip_capture_prefix(raw: &str) -> String {
 
 fn contains_clock_time(lower: &str) -> bool {
     let bytes = lower.as_bytes();
-    for i in 0..bytes.len() {
-        // Match HH:MM (e.g. "9:30", "14:00")
-        if bytes[i] == b':'
-            && i >= 1
-            && i + 2 < bytes.len()
-            && bytes[i - 1].is_ascii_digit()
-            && bytes[i + 1].is_ascii_digit()
-            && bytes[i + 2].is_ascii_digit()
-        {
-            return true;
+    bytes.iter().enumerate().any(|(index, byte)| {
+        if !byte.is_ascii_digit() {
+            return false;
         }
-        // Match "<digit>[ ]am" or "<digit>[ ]pm" followed by a non-alphanumeric boundary.
-        if bytes[i].is_ascii_digit() {
-            let mut j = i + 1;
-            if j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j + 2 <= bytes.len()
-                && (&bytes[j..j + 2] == b"am" || &bytes[j..j + 2] == b"pm")
-                && (j + 2 == bytes.len() || !bytes[j + 2].is_ascii_alphanumeric())
-            {
-                return true;
-            }
+        match &bytes[index + 1..] {
+            [b':', b'0'..=b'9', b'0'..=b'9', ..] => true,
+            [b'a' | b'p', b'm', rest @ ..] | [b' ', b'a' | b'p', b'm', rest @ ..] => rest
+                .first()
+                .is_none_or(|next| !next.is_ascii_alphanumeric()),
+            _ => false,
         }
-    }
-    false
+    })
 }
 
 fn detect_project_or_oneoff_fact(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    let has_clock_time = contains_clock_time(&lower);
     let has_event_or_customer = [
         "workshop",
         "rsvp",
@@ -268,17 +247,12 @@ fn detect_project_or_oneoff_fact(text: &str) -> Option<String> {
     ]
     .iter()
     .any(|kw| lower.contains(kw));
-    if has_clock_time || has_event_or_customer {
-        return Some(
-            concat!(
-                "This looks like a project detail, event time, or one-off instruction. ",
-                "Keep project facts in your project folder or choose 'Just this chat' ",
-                "instead of saving a standing preference."
-            )
-            .to_owned(),
-        );
-    }
-    None
+    (contains_clock_time(&lower) || has_event_or_customer).then(|| {
+        "This looks like a project detail, event time, or one-off instruction. \
+         Keep project facts in your project folder or choose 'Just this chat' \
+         instead of saving a standing preference."
+            .to_owned()
+    })
 }
 
 fn verify_onefold_dir_has_no_escaping_symlinks(folder: &Path) -> Result<(), PreferencesError> {
@@ -326,6 +300,13 @@ fn verify_onefold_dir_has_no_escaping_symlinks(folder: &Path) -> Result<(), Pref
     Ok(())
 }
 
+fn onefold_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().filter_map(|raw| {
+        let clean = raw.trim().trim_start_matches(['-', '*', '•']).trim();
+        (!clean.is_empty() && !clean.starts_with('#')).then_some((raw, clean))
+    })
+}
+
 fn normalize_ws_lower(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -333,67 +314,72 @@ fn normalize_ws_lower(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn revoke_juniper_run(run: &mut JuniperAgentRun) {
+    run.patch_invalidated = true;
+    run.revoked = true;
+    run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
+}
+
+impl ServiceInner {
+    fn persist_preferences(&mut self, proposed: PreferencesDocument) -> Result<(), ServiceError> {
+        self.ledger.save_preferences(&proposed)?;
+        self.preferences = proposed;
+        self.pending_share_plan = None;
+        Ok(())
+    }
+
+    fn juniper_run(&self, id: &str) -> Result<JuniperAgentRun, ServiceError> {
+        self.last_juniper_run
+            .as_ref()
+            .filter(|run| run.run_id == id)
+            .cloned()
+            .ok_or_else(|| ServiceError::NotFound(id.to_owned()))
+    }
+}
+
 impl DesktopService {
     pub fn preferences_snapshot(&self) -> PreferencesDocument {
-        self.inner.lock().expect("service lock").preferences.clone()
+        self.lock_inner().preferences.clone()
     }
 
     pub fn disposable_apps_home(&self) -> PathBuf {
-        self.inner
-            .lock()
-            .expect("service lock")
-            .disposable_apps_home
-            .clone()
+        self.lock_inner().disposable_apps_home.clone()
     }
 
     pub fn cloak_onefold_data_dir(&self) -> PathBuf {
-        self.inner
-            .lock()
-            .expect("service lock")
-            .cloak_onefold_data_dir
-            .clone()
+        self.lock_inner().cloak_onefold_data_dir.clone()
     }
 
     pub fn juniper_project(&self) -> JuniperProjectFixture {
-        self.inner
-            .lock()
-            .expect("service lock")
-            .juniper_project
-            .clone()
+        self.lock_inner().juniper_project.clone()
     }
 
     pub fn last_juniper_run(&self) -> Option<JuniperAgentRun> {
-        self.inner
-            .lock()
-            .expect("service lock")
-            .last_juniper_run
-            .clone()
+        self.lock_inner().last_juniper_run.clone()
     }
 
     fn unlocked_preference_session(
         &self,
         action: &str,
     ) -> Result<MutexGuard<'_, ServiceInner>, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        if g.meta.locked {
+        let state = self.lock_inner();
+        if state.meta.locked {
             return Err(ServiceError::Locked(format!(
                 "Unlock Cloak before {action}."
             )));
         }
-        Ok(g)
+        Ok(state)
     }
 
     fn commit_preferences<T>(
         &self,
         mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
-        let mut g = self.unlocked_preference_session("updating preferences")?;
-        let mut proposed = g.preferences.clone();
+        let mut state = self.unlocked_preference_session("updating preferences")?;
+        let mut proposed = state.preferences.clone();
         let out = mutate(&mut proposed)?;
-        g.ledger.save_preferences(&proposed)?;
-        g.preferences = proposed;
-        g.pending_share_plan = None;
-        broadcast_workspace_update(&mut g, None);
+        state.persist_preferences(proposed)?;
+        broadcast_workspace_update(&mut state, None);
         Ok(out)
     }
 
@@ -432,12 +418,7 @@ impl DesktopService {
                 let item = proposed.approve_item_with_text(id, Some(&scrubbed))?;
                 LosslessSaveOutcome::ShortItem(item)
             } else {
-                let guide = build_lossless_guide(
-                    &scrubbed,
-                    AiProfileCategory::HowIWork,
-                    PreferenceScope::OnThisDeviceCloakAgent,
-                    PreferenceStatus::Approved,
-                );
+                let guide = build_lossless_guide(&scrubbed, PreferenceStatus::Approved);
                 proposed.dismiss_item(id)?;
                 proposed.upsert_guide(guide.clone());
                 LosslessSaveOutcome::LongGuide(guide)
@@ -464,52 +445,39 @@ impl DesktopService {
         let scrubbed = scrub_and_validate_text(&cleaned, "preference")?;
         let char_count = scrubbed.chars().count();
         let project_fact_warning = detect_project_or_oneoff_fact(&scrubbed);
-        let looks_like_project_fact = project_fact_warning.is_some();
-
-        self.commit_preferences(|proposed| {
-            if char_count <= MAX_SHORT_PREFERENCE_CHARS {
-                let candidate = PreferenceItem::new_candidate(
-                    AiProfileCategory::HowIWork,
-                    &scrubbed,
-                    PreferenceScope::OnThisDeviceCloakAgent,
-                    PreferenceSource::SuggestedFromChat {
-                        conversation_label: conversation_label.to_owned(),
-                    },
-                )?;
-                proposed.add_or_update_item(candidate.clone());
-                Ok(DeliberateCaptureProposal {
-                    candidate: Some(candidate),
-                    long_guide: None,
-                    proposed_text: scrubbed,
-                    char_count,
-                    storage_tier: "Short preference (<= 500 chars · Swift & Rust compatible)",
-                    looks_like_project_fact,
-                    project_fact_warning,
-                })
-            } else {
-                // Preserve 501..=1,200-char Rust profile records (and longer guides) losslessly!
-                let guide = build_lossless_guide(
-                    &scrubbed,
-                    AiProfileCategory::HowIWork,
-                    PreferenceScope::OnThisDeviceCloakAgent,
-                    PreferenceStatus::Pending,
-                );
+        let (candidate, long_guide, storage_tier) = if char_count <= MAX_SHORT_PREFERENCE_CHARS {
+            let item = self.add_candidate_preference(
+                AiProfileCategory::HowIWork,
+                &scrubbed,
+                PreferenceScope::OnThisDeviceCloakAgent,
+                conversation_label,
+            )?;
+            (
+                Some(item),
+                None,
+                "Short preference (<= 500 chars · Swift & Rust compatible)",
+            )
+        } else {
+            let guide = self.commit_preferences(|proposed| {
+                let guide = build_lossless_guide(&scrubbed, PreferenceStatus::Pending);
                 proposed.upsert_guide(guide.clone());
-                let storage_tier = if char_count <= MAX_RUST_PROFILE_ENTRY_CHARS {
-                    "Long AI Profile record (501–1,200 chars · kept whole without truncation)"
-                } else {
-                    "Optional Guide (> 1,200 chars · kept whole in separate protected storage)"
-                };
-                Ok(DeliberateCaptureProposal {
-                    candidate: None,
-                    long_guide: Some(guide),
-                    proposed_text: scrubbed,
-                    char_count,
-                    storage_tier,
-                    looks_like_project_fact,
-                    project_fact_warning,
-                })
-            }
+                Ok(guide)
+            })?;
+            let tier = if char_count <= MAX_RUST_PROFILE_ENTRY_CHARS {
+                "Long AI Profile record (501–1,200 chars · kept whole without truncation)"
+            } else {
+                "Optional Guide (> 1,200 chars · kept whole in separate protected storage)"
+            };
+            (None, Some(guide), tier)
+        };
+        Ok(DeliberateCaptureProposal {
+            candidate,
+            long_guide,
+            proposed_text: scrubbed,
+            char_count,
+            storage_tier,
+            looks_like_project_fact: project_fact_warning.is_some(),
+            project_fact_warning,
         })
     }
 
@@ -519,13 +487,7 @@ impl DesktopService {
         text: &str,
         dismiss_candidate_id: Option<Uuid>,
     ) -> Result<EphemeralChatPreference, ServiceError> {
-        let tid = self
-            .inner
-            .lock()
-            .expect("service lock")
-            .workspace_agent
-            .active_thread_id
-            .clone();
+        let tid = self.lock_inner().workspace_agent.active_thread_id.clone();
         self.save_just_this_chat_preference_for_thread(&tid, text, dismiss_candidate_id)
     }
 
@@ -537,15 +499,15 @@ impl DesktopService {
         dismiss_candidate_id: Option<Uuid>,
     ) -> Result<EphemeralChatPreference, ServiceError> {
         let scrubbed = scrub_and_validate_text(text, "session note")?;
-        let mut g = self.unlocked_preference_session("saving a preference for this chat")?;
-        let key = chat_note_key_for_thread(&g, thread_id)
+        let mut state = self.unlocked_preference_session("saving a preference for this chat")?;
+        let key = chat_note_key_for_thread(&state, thread_id)
             .ok_or_else(|| ServiceError::NotFound(thread_id.to_owned()))?;
         let entry = EphemeralChatPreference {
             id: Uuid::new_v4(),
             text: scrubbed,
             created_at: Utc::now().format("%H:%M:%S").to_string(),
         };
-        let notes = g.ephemeral_chat_notes.entry(key).or_default();
+        let notes = state.ephemeral_chat_notes.entry(key).or_default();
         if notes.len() >= 64 {
             return Err(ServiceError::ExecutionBlocked(
                 "This chat has 64 temporary preferences. Remove one before adding another.".into(),
@@ -553,13 +515,10 @@ impl DesktopService {
         }
         notes.push(entry.clone());
         if let Some(cand_id) = dismiss_candidate_id {
-            let mut proposed = g.preferences.clone();
-            if proposed.dismiss_item(cand_id).is_ok()
-                && g.ledger.save_preferences(&proposed).is_ok()
+            let mut proposed = state.preferences.clone();
+            if proposed.dismiss_item(cand_id).is_ok() && state.persist_preferences(proposed).is_ok()
             {
-                g.preferences = proposed;
-                g.pending_share_plan = None;
-                broadcast_workspace_update(&mut g, None);
+                broadcast_workspace_update(&mut state, None);
             }
         }
         Ok(entry)
@@ -578,8 +537,8 @@ impl DesktopService {
 
     /// Strictly read-only listing of ephemeral "Just this chat" preferences for the active chat.
     pub fn ephemeral_chat_preferences(&self) -> Vec<EphemeralChatPreference> {
-        let g = self.inner.lock().expect("service lock");
-        chat_notes_for_thread(&g, &g.workspace_agent.active_thread_id)
+        let state = self.lock_inner();
+        chat_notes_for_thread(&state, &state.workspace_agent.active_thread_id)
     }
 
     /// Strictly read-only listing of ephemeral "Just this chat" preferences for `thread_id`.
@@ -587,33 +546,26 @@ impl DesktopService {
         &self,
         thread_id: &str,
     ) -> Vec<EphemeralChatPreference> {
-        let g = self.inner.lock().expect("service lock");
-        chat_notes_for_thread(&g, thread_id)
+        chat_notes_for_thread(&self.lock_inner(), thread_id)
     }
 
     pub fn remove_ephemeral_chat_preference(&self, id: Uuid) {
-        let tid = self
-            .inner
-            .lock()
-            .expect("service lock")
-            .workspace_agent
-            .active_thread_id
-            .clone();
+        let tid = self.lock_inner().workspace_agent.active_thread_id.clone();
         self.remove_ephemeral_chat_preference_for_thread(&tid, id);
     }
 
     pub fn remove_ephemeral_chat_preference_for_thread(&self, thread_id: &str, id: Uuid) {
-        let mut g = self.inner.lock().expect("service lock");
-        if g.meta.locked {
+        let mut state = self.lock_inner();
+        if state.meta.locked {
             return;
         }
-        let Some(key) = chat_note_key_for_thread(&g, thread_id) else {
+        let Some(key) = chat_note_key_for_thread(&state, thread_id) else {
             return;
         };
-        if let Some(notes) = g.ephemeral_chat_notes.get_mut(&key) {
+        if let Some(notes) = state.ephemeral_chat_notes.get_mut(&key) {
             notes.retain(|note| note.id != id);
             if notes.is_empty() {
-                g.ephemeral_chat_notes.remove(&key);
+                state.ephemeral_chat_notes.remove(&key);
             }
         }
     }
@@ -704,11 +656,7 @@ impl DesktopService {
     /// Field-scoped enable/disable toggle for an optional guide.
     pub fn set_guide_enabled(&self, id: &str, enabled: bool) -> Result<(), ServiceError> {
         self.commit_rev(|p| {
-            let guide = p
-                .guides
-                .iter_mut()
-                .find(|g| g.id == id)
-                .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
+            let guide = guide_mut(p, id)?;
             guide.enabled = enabled;
             guide.updated_at = Utc::now();
             if !enabled && p.active_agent_guide_id.as_deref() == Some(id) {
@@ -822,16 +770,14 @@ impl DesktopService {
         &self,
         req: &ResolveRequest,
     ) -> Result<PreferencesPreview, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        Ok(preview_preferences(&g.preferences, req)?)
+        Ok(preview_preferences(&self.lock_inner().preferences, req)?)
     }
 
     pub fn resolve_preferences_for(
         &self,
         req: &ResolveRequest,
     ) -> Result<ResolvedPreferences, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        Ok(resolve_preferences(&g.preferences, req)?)
+        Ok(resolve_preferences(&self.lock_inner().preferences, req)?)
     }
 
     /// Strictly read-only plain-English provenance report ("included in this request" vs
@@ -840,13 +786,7 @@ impl DesktopService {
         &self,
         req: &ResolveRequest,
     ) -> Result<PreferenceProvenanceReport, ServiceError> {
-        let tid = self
-            .inner
-            .lock()
-            .expect("service lock")
-            .workspace_agent
-            .active_thread_id
-            .clone();
+        let tid = self.lock_inner().workspace_agent.active_thread_id.clone();
         self.provenance_breakdown_for_thread(&tid, req)
     }
 
@@ -857,44 +797,35 @@ impl DesktopService {
         req: &ResolveRequest,
     ) -> Result<PreferenceProvenanceReport, ServiceError> {
         let (doc, notes, isolated) = {
-            let g = self.inner.lock().expect("service lock");
-            let iso = g
+            let state = self.lock_inner();
+            let iso = state
                 .workspace_agent
                 .thread_by_id(thread_id)
                 .is_some_and(|t| t.exclude_personal_context);
             (
-                g.preferences.clone(),
-                chat_notes_for_thread(&g, thread_id),
+                state.preferences.clone(),
+                chat_notes_for_thread(&state, thread_id),
                 iso,
             )
         };
         let resolved = resolve_preferences(&doc, req)?;
-        let mut included: Vec<ProvenanceRow> = resolved
-            .selected_items
-            .iter()
-            .map(|e| ProvenanceRow {
-                id: e.id.clone(),
-                label: e.label.clone(),
-                text_preview: e.text.clone(),
-                source_label: e.source_label.clone(),
-                reason_detail: if e.kind == "guide" {
+        let mut included: Vec<_> = resolved.selected_items.into_iter()
+            .map(|item| ProvenanceRow {
+                id: item.id,
+                label: item.label,
+                text_preview: item.text,
+                source_label: item.source_label,
+                reason_detail: if item.kind == "guide" {
                     "Included in this request as selected optional guide (relevance only; never grants tool authority).".into()
                 } else {
                     "Included in this request (approved, enabled, within budget).".into()
                 },
-                bytes: e.bytes,
+                bytes: item.bytes,
             })
             .collect();
-
         let mut available = Vec::new();
         let mut excluded = Vec::new();
         let mut estimated_bytes = resolved.estimated_bytes;
-
-        let base_items: Vec<String> = resolved
-            .selected_items
-            .iter()
-            .map(|e| e.text.clone())
-            .collect();
         let make_note_row =
             |ep: EphemeralChatPreference, detail: &str, bytes: usize| ProvenanceRow {
                 id: format!("chat-only:{}", ep.id),
@@ -908,16 +839,22 @@ impl DesktopService {
             && resolved.personalization_active
             && !isolated
         {
-            let (fit, omitted) =
-                partition_chat_notes_for_budget(&base_items, &notes, req.budget_bytes);
+            let mut prompt: Vec<_> = included
+                .iter()
+                .map(|row| row.text_preview.clone())
+                .collect();
+            let (fit, omitted) = partition_chat_notes_for_budget(&prompt, &notes, req.budget_bytes);
             if !fit.is_empty() {
-                let mut combined = base_items.clone();
-                for ep in fit {
-                    let b = 2 + ep.text.len();
-                    combined.push(ep.text.clone());
-                    included.push(make_note_row(ep, "Included for this chat session only.", b));
+                for note in fit {
+                    let bytes = 2 + note.text.len();
+                    prompt.push(note.text.clone());
+                    included.push(make_note_row(
+                        note,
+                        "Included for this chat session only.",
+                        bytes,
+                    ));
                 }
-                estimated_bytes = estimated_bytes.max(formatted_chat_prefs_bytes(&combined));
+                estimated_bytes = estimated_bytes.max(formatted_chat_prefs_bytes(&prompt));
             }
             for ep in omitted {
                 excluded.push(make_note_row(
@@ -927,47 +864,39 @@ impl DesktopService {
                 ));
             }
         } else {
-            let detail = if req.destination == ResolutionDestination::LocalCloakAgent {
-                "Session-only note for Local Chat (not sent to Local Agent)."
+            let (rows, detail) = if req.destination == ResolutionDestination::LocalCloakAgent {
+                (
+                    &mut available,
+                    "Session-only note for Local Chat (not sent to Local Agent).",
+                )
             } else if isolated {
-                "Excluded for isolated work thread."
+                (&mut excluded, "Excluded for isolated work thread.")
             } else {
-                "Excluded because Chat personalization is turned off."
+                (
+                    &mut excluded,
+                    "Excluded because Chat personalization is turned off.",
+                )
             };
-            for ep in notes {
-                let row = make_note_row(ep, detail, 0);
-                if req.destination == ResolutionDestination::LocalCloakAgent {
-                    available.push(row);
-                } else {
-                    excluded.push(row);
-                }
-            }
+            rows.extend(notes.into_iter().map(|note| make_note_row(note, detail, 0)));
         }
-        let estimated_tokens = estimated_bytes.div_ceil(4);
-        for om in &resolved.omitted_items {
+        for om in resolved.omitted_items {
+            let (text, source_label) = preference_details(&doc, &om.id);
             let text_preview = if om.reason == OmitReason::SecretBlocked {
                 "[redacted secret-like item]".to_owned()
             } else {
-                lookup_text_for_id(&doc, &om.id).unwrap_or_default()
+                text.to_owned()
             };
             let row = ProvenanceRow {
-                id: om.id.clone(),
-                label: om.label.clone(),
+                id: om.id,
+                label: om.label,
                 text_preview,
-                source_label: lookup_source_for_id(&doc, &om.id),
-                reason_detail: om.detail.clone(),
+                source_label,
+                reason_detail: om.detail,
                 bytes: 0,
             };
             match om.reason {
                 OmitReason::GuideNotSelected | OmitReason::ScopeExcluded => available.push(row),
-                OmitReason::PersonalizationOff
-                | OmitReason::Disabled
-                | OmitReason::PendingApproval
-                | OmitReason::Dismissed
-                | OmitReason::CategoryExcludedByDefault
-                | OmitReason::SecretBlocked
-                | OmitReason::DuplicateOfExistingContext
-                | OmitReason::BudgetExceeded => excluded.push(row),
+                _ => excluded.push(row),
             }
         }
 
@@ -982,7 +911,7 @@ impl DesktopService {
             revision: resolved.revision,
             estimated_bytes,
             budget_bytes: req.budget_bytes,
-            estimated_tokens,
+            estimated_tokens: estimated_bytes.div_ceil(4),
             included,
             available,
             excluded,
@@ -996,12 +925,12 @@ impl DesktopService {
         &self,
         req_override: Option<ResolveRequest>,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut g = self.unlocked_preference_session("running the Juniper check")?;
+        let mut state = self.unlocked_preference_session("running the Juniper check")?;
         let req = req_override.unwrap_or_else(|| {
-            ResolveRequest::for_local_agent(g.preferences.active_agent_guide_id.clone())
+            ResolveRequest::for_local_agent(state.preferences.active_agent_guide_id.clone())
         });
-        let run = execute_juniper_pottery_check(&g.preferences, &g.juniper_project, &req)?;
-        g.last_juniper_run = Some(run.clone());
+        let run = execute_juniper_pottery_check(&state.preferences, &state.juniper_project, &req)?;
+        state.last_juniper_run = Some(run.clone());
         Ok(run)
     }
 
@@ -1011,16 +940,16 @@ impl DesktopService {
         run_id: &str,
         expected_revision: &str,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut g = self.unlocked_preference_session("applying Juniper changes")?;
-        let Some(mut run) = g.last_juniper_run.clone() else {
-            return Err(ServiceError::NotFound(run_id.to_owned()));
-        };
-        if run.run_id != run_id {
-            return Err(ServiceError::NotFound(run_id.to_owned()));
-        }
-        let prefs = g.preferences.clone();
-        apply_juniper_run_patch(&prefs, &mut g.juniper_project, &mut run, expected_revision)?;
-        g.last_juniper_run = Some(run.clone());
+        let mut state = self.unlocked_preference_session("applying Juniper changes")?;
+        let mut run = state.juniper_run(run_id)?;
+        let prefs = state.preferences.clone();
+        apply_juniper_run_patch(
+            &prefs,
+            &mut state.juniper_project,
+            &mut run,
+            expected_revision,
+        )?;
+        state.last_juniper_run = Some(run.clone());
         Ok(run)
     }
 
@@ -1030,27 +959,18 @@ impl DesktopService {
         &self,
         run_id: &str,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let Some(mut run) = g.last_juniper_run.clone() else {
-            return Err(ServiceError::NotFound(run_id.to_owned()));
-        };
-        if run.run_id != run_id {
-            return Err(ServiceError::NotFound(run_id.to_owned()));
-        }
-        let mut proposed = g.preferences.clone();
+        let mut state = self.lock_inner();
+        let mut run = state.juniper_run(run_id)?;
+        let mut proposed = state.preferences.clone();
         proposed.revoke_revision(run.pinned_revision.clone());
         proposed.agent_personalization_enabled = false;
         let new_rev = proposed.revision_counter;
-        g.ledger.save_preferences(&proposed)?;
-        g.preferences = proposed;
-        g.pending_share_plan = None;
-        g.workspace_agent.enforce_preference_revocation(new_rev);
-        clear_all_chat_notes(&mut g);
-        run.patch_invalidated = true;
-        run.revoked = true;
-        run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
-        g.last_juniper_run = Some(run.clone());
-        broadcast_workspace_update(&mut g, None);
+        state.persist_preferences(proposed)?;
+        state.workspace_agent.enforce_preference_revocation(new_rev);
+        clear_all_chat_notes(&mut state);
+        revoke_juniper_run(&mut run);
+        state.last_juniper_run = Some(run.clone());
+        broadcast_workspace_update(&mut state, None);
         Ok(run)
     }
 
@@ -1060,26 +980,20 @@ impl DesktopService {
         &self,
         reason: &str,
     ) -> Result<RevocationReport, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
+        let mut state = self.lock_inner();
         let mut revs_to_revoke = BTreeSet::new();
         for req in [
-            ResolveRequest::for_local_agent(g.preferences.active_agent_guide_id.clone()),
+            ResolveRequest::for_local_agent(state.preferences.active_agent_guide_id.clone()),
             ResolveRequest::for_local_chat(),
         ] {
-            if let Ok(res) = resolve_preferences(&g.preferences, &req) {
+            if let Ok(res) = resolve_preferences(&state.preferences, &req) {
                 revs_to_revoke.insert(res.revision);
             }
         }
-        let mut proposed = g.preferences.clone();
-        let mut invalidated_juniper_run = false;
-        let updated_run = g.last_juniper_run.clone().map(|mut run| {
+        let mut proposed = state.preferences.clone();
+        if let Some(run) = &state.last_juniper_run {
             revs_to_revoke.insert(run.pinned_revision.clone());
-            run.patch_invalidated = true;
-            run.revoked = true;
-            run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
-            invalidated_juniper_run = true;
-            run
-        });
+        }
         let revoked_count = revs_to_revoke.len();
         for rev in revs_to_revoke {
             proposed.revoke_revision(rev);
@@ -1087,16 +1001,16 @@ impl DesktopService {
         proposed.chat_personalization_enabled = false;
         proposed.agent_personalization_enabled = false;
         let new_rev = proposed.revision_counter;
-        g.ledger.save_preferences(&proposed)?;
-        g.preferences = proposed;
-        if let Some(run) = updated_run {
-            g.last_juniper_run = Some(run);
+        let invalidated_share_plan = state.pending_share_plan.is_some();
+        let invalidated_juniper_run = state.last_juniper_run.is_some();
+        state.persist_preferences(proposed)?;
+        if let Some(run) = &mut state.last_juniper_run {
+            revoke_juniper_run(run);
         }
-        let invalidated_share_plan = g.pending_share_plan.take().is_some();
-        g.workspace_agent.enforce_preference_revocation(new_rev);
-        let cleared_ephemeral_count = clear_all_chat_notes(&mut g);
-        broadcast_workspace_update(&mut g, None);
-        drop(g);
+        state.workspace_agent.enforce_preference_revocation(new_rev);
+        let cleared_ephemeral_count = clear_all_chat_notes(&mut state);
+        broadcast_workspace_update(&mut state, None);
+        drop(state);
 
         let why = if reason.trim().is_empty() {
             "Revoked active preferences."
@@ -1150,10 +1064,10 @@ impl DesktopService {
         }
         verify_onefold_dir_has_no_escaping_symlinks(folder)?;
         let (doc, isolated_root) = {
-            let g = self.inner.lock().expect("service lock");
+            let state = self.lock_inner();
             (
-                g.preferences.clone(),
-                g.cloak_onefold_data_dir.join("readonly_probe_isolated"),
+                state.preferences.clone(),
+                state.cloak_onefold_data_dir.join("readonly_probe_isolated"),
             )
         };
         let preview = inspect_onefold_folder_readonly(
@@ -1164,57 +1078,51 @@ impl DesktopService {
         )?;
 
         let mut conflicts = Vec::new();
+        let mut report = |kind: &str, target: &str, detail: String| {
+            conflicts.push(OnefoldConflictItem {
+                kind: kind.into(),
+                target: target.into(),
+                detail,
+            });
+        };
+        let existing_text: BTreeSet<_> = doc
+            .items
+            .iter()
+            .map(|item| normalize_ws_lower(&item.text))
+            .collect();
         for frag in &preview.core_fragments {
-            for line in frag.text.lines() {
-                let clean = line.trim().trim_start_matches(['-', '*', '•']).trim();
-                if clean.is_empty() || clean.starts_with('#') {
-                    continue;
-                }
-                let norm = normalize_ws_lower(clean);
-                if doc
-                    .items
-                    .iter()
-                    .any(|e| normalize_ws_lower(&e.text) == norm)
-                {
-                    conflicts.push(OnefoldConflictItem {
-                        kind: "duplicate_core".into(),
-                        target: frag.layer_label.clone(),
-                        detail: format!(
-                            "Already exists locally (skipped cleanly on import): {}",
-                            clean.chars().take(72).collect::<String>()
+            for (_, clean) in onefold_lines(&frag.text) {
+                let chars = clean.chars().count();
+                if existing_text.contains(&normalize_ws_lower(clean)) {
+                    report(
+                        "duplicate_core",
+                        &frag.layer_label,
+                        format!("Already exists locally (skipped cleanly on import): {clean:.72}"),
+                    );
+                } else if chars > MAX_SHORT_PREFERENCE_CHARS {
+                    report(
+                        "long_core_entry",
+                        &frag.layer_label,
+                        format!(
+                            "Long entry ({chars} chars > 500) will be preserved losslessly as a full-length guide instead of truncating."
                         ),
-                    });
-                } else if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
-                    conflicts.push(OnefoldConflictItem {
-                        kind: "long_core_entry".into(),
-                        target: frag.layer_label.clone(),
-                        detail: format!(
-                            "Long entry ({} chars > 500) will be preserved losslessly as a full-length guide instead of truncating.",
-                            clean.chars().count()
-                        ),
-                    });
+                    );
                 }
             }
         }
         for cand in &preview.guide_candidates {
-            if let Some(existing) = doc.guides.iter().find(|g| g.id == cand.id) {
+            if let Some(existing) = doc.guides.iter().find(|guide| guide.id == cand.id) {
                 let same_source = matches!(
                     &existing.source,
                     GuideSource::OnefoldLocalCopy { original_path, .. }
                         if original_path == &cand.source_path
                 );
                 if same_source && existing.body_sha256 != cand.sha256 {
-                    conflicts.push(OnefoldConflictItem {
-                        kind: "upstream_changed".into(),
-                        target: cand.id.clone(),
-                        detail: "Upstream file changed since last import — will stage as Pending for fresh review.".into(),
-                    });
+                    report("upstream_changed", &cand.id,
+                        "Upstream file changed since last import — will stage as Pending for fresh review.".into());
                 } else if !same_source {
-                    conflicts.push(OnefoldConflictItem {
-                        kind: "id_collision".into(),
-                        target: cand.id.clone(),
-                        detail: "Matches an existing local guide ID — import keeps BOTH under a separate ID.".into(),
-                    });
+                    report("id_collision", &cand.id,
+                        "Matches an existing local guide ID — import keeps BOTH under a separate ID.".into());
                 }
             }
             if !cand.restricted_runtimes.is_empty() {
@@ -1227,45 +1135,34 @@ impl DesktopService {
                 } else {
                     ""
                 };
-                conflicts.push(OnefoldConflictItem {
-                    kind: "runtime_scoped".into(),
-                    target: cand.id.clone(),
-                    detail: format!(
+                report(
+                    "runtime_scoped",
+                    &cand.id,
+                    format!(
                         "Scoped to external runtime ({}) — excluded unless explicitly selected as a local copy.{pi_suffix}",
                         cand.restricted_runtimes.join(", ")
                     ),
-                });
+                );
             }
         }
-        if preview.excluded_references_count > 0 {
-            let ref_label = if preview.excluded_references_count == 1 {
-                "1 reference file"
-            } else {
-                "reference files"
-            };
-            conflicts.push(OnefoldConflictItem {
-                kind: "references_excluded".into(),
-                target: "references/".into(),
-                detail: if preview.excluded_references_count == 1 {
-                    format!("{ref_label} excluded by default for safety.")
-                } else {
-                    format!(
-                        "{} {ref_label} excluded by default for safety.",
-                        preview.excluded_references_count
-                    )
-                },
-            });
+        let count = preview.excluded_references_count;
+        if count > 0 {
+            let noun = if count == 1 { "file" } else { "files" };
+            report(
+                "references_excluded",
+                "references/",
+                format!("{count} reference {noun} excluded by default for safety."),
+            );
         }
 
         Ok(OnefoldImportPreviewWithConflicts {
             preview,
             conflicts,
-            standalone_pi_notice: concat!(
-                "Onefold v0.2.3 read-only import: standalone Pi targets never grant access ",
-                "to embedded Nanocode. Cloak never writes external instruction files or ",
-                "installs the Onefold CLI."
-            )
-            .to_owned(),
+            standalone_pi_notice:
+                "Onefold v0.2.3 read-only import: standalone Pi targets never grant access \
+                to embedded Nanocode. Cloak never writes external instruction files or \
+                installs the Onefold CLI."
+                    .to_owned(),
             read_only_verified: true,
         })
     }
@@ -1281,58 +1178,40 @@ impl DesktopService {
             // Separate >500-char core lines so they are preserved losslessly as full-length guides
             // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
             let mut short_preview = preview.clone();
-            let mut extra_long_guides = 0usize;
+            let mut extra_long_guides = 0;
+            let status = if auto_approve {
+                PreferenceStatus::Approved
+            } else {
+                PreferenceStatus::Pending
+            };
             for frag in &mut short_preview.core_fragments {
                 if !selected_core_indices.contains(&frag.index) {
                     continue;
                 }
                 let mut kept_short_lines = Vec::new();
-                for raw_line in frag.text.lines() {
-                    let clean = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
-                    if clean.is_empty() || clean.starts_with('#') {
+                for (raw, clean) in onefold_lines(&frag.text) {
+                    if clean.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
+                        kept_short_lines.push(raw);
                         continue;
                     }
-                    if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
-                        let body_sha = sha256_prefixed(clean);
-                        let already =
-                            proposed
-                                .guides
-                                .iter()
-                                .any(|existing| match &existing.source {
-                                    GuideSource::OnefoldLocalCopy {
-                                        original_path,
-                                        original_sha256,
-                                        ..
-                                    } => {
-                                        original_path == &frag.source_path
-                                            && original_sha256 == &body_sha
-                                    }
-                                    _ => false,
-                                });
-                        if !already && clean.len() <= MAX_GUIDE_BODY_BYTES {
-                            let status = if auto_approve {
-                                PreferenceStatus::Approved
-                            } else {
-                                PreferenceStatus::Pending
-                            };
-                            let mut guide = build_lossless_guide(
-                                clean,
-                                AiProfileCategory::HowIWork,
-                                PreferenceScope::OnThisDeviceCloakAgent,
-                                status,
-                            );
-                            guide.source = GuideSource::OnefoldLocalCopy {
-                                original_path: frag.source_path.clone(),
-                                layer_label: frag.layer_label.clone(),
-                                original_sha256: body_sha,
-                                repurposed_from_runtimes: Vec::new(),
-                            };
-                            proposed.upsert_guide(guide);
-                            extra_long_guides += 1;
-                        }
-                    } else {
-                        kept_short_lines.push(raw_line);
+                    let body_sha = sha256_prefixed(clean);
+                    let already = proposed.guides.iter().any(|guide| matches!(
+                        &guide.source,
+                        GuideSource::OnefoldLocalCopy { original_path, original_sha256, .. }
+                            if original_path == &frag.source_path && original_sha256 == &body_sha
+                    ));
+                    if already || clean.len() > MAX_GUIDE_BODY_BYTES {
+                        continue;
                     }
+                    let mut guide = build_lossless_guide(clean, status);
+                    guide.source = GuideSource::OnefoldLocalCopy {
+                        original_path: frag.source_path.clone(),
+                        layer_label: frag.layer_label.clone(),
+                        original_sha256: body_sha,
+                        repurposed_from_runtimes: Vec::new(),
+                    };
+                    proposed.upsert_guide(guide);
+                    extra_long_guides += 1;
                 }
                 frag.text = kept_short_lines.join("\n");
             }
@@ -1358,11 +1237,7 @@ impl DesktopService {
         selected_guide_ids: &BTreeSet<String>,
         auto_approve: bool,
     ) -> Result<OnefoldAcceptOutcome, ServiceError> {
-        if self.inner.lock().expect("service lock").meta.locked {
-            return Err(ServiceError::Locked(
-                "Unlock Cloak before importing preferences.".into(),
-            ));
-        }
+        drop(self.unlocked_preference_session("importing preferences")?);
         let fresh = self.inspect_onefold_folder_root(Path::new(&preview.config_dir))?;
         if fresh.preview.input_sha256 != preview.input_sha256 {
             return Ok(OnefoldAcceptOutcome::Stale {
@@ -1383,15 +1258,15 @@ impl DesktopService {
         &self,
         target_apps: &[ShareTargetApp],
     ) -> Result<SharePlanPreview, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
+        let mut state = self.lock_inner();
         let pending = plan_share_to_apps(
-            &g.preferences,
+            &state.preferences,
             target_apps,
-            &g.disposable_apps_home,
-            &g.cloak_onefold_data_dir,
+            &state.disposable_apps_home,
+            &state.cloak_onefold_data_dir,
         )?;
         let preview = pending.preview.clone();
-        g.pending_share_plan = Some(pending);
+        state.pending_share_plan = Some(pending);
         Ok(preview)
     }
 
@@ -1401,34 +1276,31 @@ impl DesktopService {
         expected_digest: &str,
         owner_approved: bool,
     ) -> Result<ShareApplyResult, ServiceError> {
-        let mut g = self.unlocked_preference_session("sharing preferences")?;
-        let Some(pending) = g.pending_share_plan.take() else {
-            return Err(PreferencesError::SharePlanNotFound(plan_id.to_owned()).into());
-        };
-        if pending.preview.plan_id != plan_id {
-            g.pending_share_plan = Some(pending);
-            return Err(PreferencesError::SharePlanNotFound(plan_id.to_owned()).into());
-        }
-        if pending.preview.source_revision_counter != g.preferences.revision_counter {
+        let mut state = self.unlocked_preference_session("sharing preferences")?;
+        let pending = state
+            .pending_share_plan
+            .take_if(|plan| plan.preview.plan_id == plan_id)
+            .ok_or_else(|| PreferencesError::SharePlanNotFound(plan_id.to_owned()))?;
+        if pending.preview.source_revision_counter != state.preferences.revision_counter {
             return Err(PreferencesError::SharePlanDigestMismatch.into());
         }
-        drop(g);
+        drop(state);
         Ok(apply_share_plan(pending, expected_digest, owner_approved)?)
     }
 
     pub fn check_external_share(&self) -> Result<ShareCheckReport, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
+        let state = self.lock_inner();
         Ok(check_shared_targets(
-            &g.disposable_apps_home,
-            &g.cloak_onefold_data_dir,
+            &state.disposable_apps_home,
+            &state.cloak_onefold_data_dir,
         )?)
     }
 
     pub fn plan_external_remove(&self) -> Result<RemovePlanPreview, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
+        let state = self.lock_inner();
         Ok(plan_remove_targets(
-            &g.disposable_apps_home,
-            &g.cloak_onefold_data_dir,
+            &state.disposable_apps_home,
+            &state.cloak_onefold_data_dir,
         )?)
     }
 
@@ -1437,10 +1309,10 @@ impl DesktopService {
         owner_approved: bool,
     ) -> Result<RemoveResult, ServiceError> {
         let (home, data_dir) = {
-            let g = self.unlocked_preference_session("removing shared preferences")?;
+            let state = self.unlocked_preference_session("removing shared preferences")?;
             (
-                g.disposable_apps_home.clone(),
-                g.cloak_onefold_data_dir.clone(),
+                state.disposable_apps_home.clone(),
+                state.cloak_onefold_data_dir.clone(),
             )
         };
         Ok(apply_remove_plan(&home, &data_dir, owner_approved)?)
@@ -1469,24 +1341,27 @@ fn scrub_and_validate_text(raw: &str, kind_label: &str) -> Result<String, Servic
     Ok(scrubbed)
 }
 
+fn guide_mut<'a>(
+    doc: &'a mut PreferencesDocument,
+    id: &str,
+) -> Result<&'a mut PreferenceGuide, PreferencesError> {
+    doc.guides
+        .iter_mut()
+        .find(|guide| guide.id == id)
+        .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))
+}
+
 fn approve_guide_body_in_doc(
     doc: &mut PreferencesDocument,
     id: &str,
     edited_body: Option<&str>,
 ) -> Result<PreferenceGuide, ServiceError> {
-    let guide = doc
-        .guides
-        .iter_mut()
-        .find(|guide| guide.id == id)
-        .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
+    let guide = guide_mut(doc, id)?;
     if let Some(raw) = edited_body {
         let scrubbed = scrub_and_validate_text(raw, "guide")?;
         guide.body_sha256 = sha256_prefixed(&scrubbed);
         if guide.id.starts_with("profile-long-") {
-            guide.when = format!(
-                "Saved How I Work entry ({} chars, preserved losslessly without truncation)",
-                scrubbed.chars().count()
-            );
+            guide.when = long_profile_description(&scrubbed);
         }
         guide.body = scrubbed;
     }
@@ -1498,35 +1373,32 @@ fn approve_guide_body_in_doc(
     Ok(out)
 }
 
-fn build_lossless_guide(
-    body: &str,
-    category: AiProfileCategory,
-    scope: PreferenceScope,
-    status: PreferenceStatus,
-) -> PreferenceGuide {
+fn long_profile_description(body: &str) -> String {
+    format!(
+        "Saved How I Work entry ({} chars, preserved losslessly without truncation)",
+        body.chars().count()
+    )
+}
+
+fn build_lossless_guide(body: &str, status: PreferenceStatus) -> PreferenceGuide {
+    let category = AiProfileCategory::HowIWork.title();
     let body_sha256 = sha256_prefixed(body);
     let title_preview: String = body
         .lines()
         .next()
-        .unwrap_or(category.title())
+        .unwrap_or(category)
         .chars()
         .take(48)
         .collect();
-    let mut scopes = BTreeSet::new();
-    scopes.insert(scope);
     PreferenceGuide {
         id: format!("profile-long-{}", Uuid::new_v4().simple()),
-        title: format!("{} · {}", category.title(), title_preview),
-        when: format!(
-            "Saved {} entry ({} chars, preserved losslessly without truncation)",
-            category.title(),
-            body.chars().count()
-        ),
+        title: format!("{category} · {title_preview}"),
+        when: long_profile_description(body),
         inline_hint: Some("Preserved whole across Swift 500-char & Rust 1,200-char stores.".into()),
         body: body.to_owned(),
         status,
         enabled: status == PreferenceStatus::Approved,
-        scopes,
+        scopes: BTreeSet::from([PreferenceScope::OnThisDeviceCloakAgent]),
         approved_share_targets: BTreeSet::new(),
         source: GuideSource::LocalManual,
         body_sha256,
@@ -1535,34 +1407,21 @@ fn build_lossless_guide(
     }
 }
 
-fn lookup_text_for_id(doc: &PreferencesDocument, id: &str) -> Option<String> {
-    if let Some(gid) = id.strip_prefix("guide:") {
-        return doc
-            .guides
-            .iter()
-            .find(|g| g.id == gid)
-            .map(|g| g.body.clone());
+fn preference_details<'a>(doc: &'a PreferencesDocument, id: &str) -> (&'a str, String) {
+    if let Some(guide_id) = id.strip_prefix("guide:") {
+        let Some(guide) = doc.guides.iter().find(|guide| guide.id == guide_id) else {
+            return ("", "Optional guide".into());
+        };
+        let source = match &guide.source {
+            GuideSource::LocalManual => "Optional guide · Local".into(),
+            GuideSource::OnefoldLocalCopy { layer_label, .. } => {
+                format!("Optional guide · Onefold ({layer_label})")
+            }
+        };
+        return (&guide.body, source);
     }
-    doc.items
-        .iter()
-        .find(|i| i.id.to_string() == id)
-        .map(|i| i.text.clone())
-}
-
-fn lookup_source_for_id(doc: &PreferencesDocument, id: &str) -> String {
-    if let Some(gid) = id.strip_prefix("guide:") {
-        if let Some(g) = doc.guides.iter().find(|g| g.id == gid) {
-            return match &g.source {
-                GuideSource::LocalManual => "Optional guide · Local".into(),
-                GuideSource::OnefoldLocalCopy { layer_label, .. } => {
-                    format!("Optional guide · Onefold ({layer_label})")
-                }
-            };
-        }
-        return "Optional guide".into();
+    match doc.items.iter().find(|item| item.id.to_string() == id) {
+        Some(item) => (&item.text, item.source.display_label()),
+        None => ("", "AI Profile".into()),
     }
-    doc.items
-        .iter()
-        .find(|i| i.id.to_string() == id)
-        .map_or_else(|| "AI Profile".into(), |i| i.source.display_label())
 }

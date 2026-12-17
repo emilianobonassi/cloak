@@ -9,9 +9,8 @@ use super::break_ui::{
 };
 use super::state::{
     AgentHomeDiskSnapshot, AgentHomeJobEntry, AgentHomeProposalEntry, AgentHomeReceiptRow,
-    AppsPostureStamp, AppsSphereGlobal, AppsUiState, ProposalActionKind, StagedDraftPreviewUi,
-    format_relative_age, is_recoverable_handoff_job, proposal_status_label, stamp_from_session,
-    summarize_pack_scopes,
+    AppsPostureStamp, AppsUiState, ProposalActionKind, StagedDraftPreviewUi, format_relative_age,
+    is_recoverable_handoff_job, proposal_status_label, stamp_from_session, summarize_pack_scopes,
 };
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
@@ -33,97 +32,67 @@ use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, end_truncate, format_usd_micros,
     header_bar, human_plural, kv_sub, list_or_notice, maybe_group_rows, middle_truncate,
     notice_banner, pick, quiet_value, row_divider, row_sub, row_wrap, section_heading_xs,
-    section_sub, settings_group, toggle_btn, v_scroll, virtual_list_frame, vlist_row, wrap_bar,
+    section_sub, settings_group, v_btn, v_ghost, v_primary, v_scroll, v_toggle, virtual_list_frame,
+    vlist_row, wrap_bar,
 };
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use uuid::Uuid;
 use wallet_clear_sign_core::InboxProposalRef;
 
 fn cross_domain_destination(item: &PendingProposalItem) -> Option<CloakDestination> {
-    let target = item.target_id.clone();
-    match (
-        item.sphere.as_str(),
-        item.tab_id.as_str(),
-        item.domain_id.as_str(),
-    ) {
-        ("localWork", "taskmarket", _) | (_, _, "taskmarket") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Taskmarket,
-            item_id: target,
-        }),
-        ("localWork", "bio", _) | (_, _, "science" | "bio" | "molecule") => {
-            Some(CloakDestination::Work {
-                sub: WorkSubRoute::Bio,
-                item_id: target,
-            })
-        }
-        ("local", "notebooks", _) | (_, _, "notebooks") => Some(CloakDestination::Local {
-            sub: LocalSubRoute::Notebooks,
-        }),
-        ("local", "models", _) | (_, _, "local_ai") => Some(CloakDestination::Local {
-            sub: LocalSubRoute::Models,
-        }),
-        ("localWork", "arkhai", _) | (_, _, "arkhai") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Arkhai,
-            item_id: target,
-        }),
-        ("localWork", "yukon", _) | (_, _, "yukon") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Yukon,
-            item_id: target,
-        }),
-        ("localWork", "malibu", _) | (_, _, "malibu") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Malibu,
-            item_id: target,
-        }),
-        ("localWork", "poidh", _) | (_, _, "poidh") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Poidh,
-            item_id: target,
-        }),
-        ("local", "swarm", _) | (_, _, "model_swarm") => Some(CloakDestination::Local {
-            sub: LocalSubRoute::Swarm,
-        }),
-        ("localWork", "imd", _) | (_, _, "imd") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Imd,
-            item_id: target,
-        }),
-        ("localWork", "antseed", _) | (_, _, "antseed") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Antseed,
-            item_id: target,
-        }),
-        ("localWork", "darkbloom", _) | (_, _, "darkbloom") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Darkbloom,
-            item_id: target,
-        }),
-        ("localWork", "pearl", _) | (_, _, "pearl") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Pearl,
-            item_id: target,
-        }),
-        ("localWork", "visa", _) | (_, _, "visa") => Some(CloakDestination::Work {
-            sub: WorkSubRoute::Visa,
-            item_id: target,
-        }),
-        ("privateFunds", "zama", _) | (_, _, "zama") => Some(CloakDestination::PrivateFunds {
-            sub: PrivateFundsSubRoute::Zama,
-        }),
-        ("privateFunds", "aztec", _) | (_, _, "aztec" | "aztec_zkmoney") => {
-            Some(CloakDestination::PrivateFunds {
-                sub: PrivateFundsSubRoute::Aztec,
-            })
-        }
-        ("cloud", "blackthorn", _) | (_, _, "blackthorn") => Some(CloakDestination::Cloud {
-            sub: CloudSubRoute::Blackthorn,
-        }),
-        ("regents", _, _) | (_, _, "regents" | "regents_work") => Some(CloakDestination::Regents {
-            sub: RegentsSubRoute::Today,
-            item_id: target,
-        }),
-        (_, _, "core_context") => Some(CloakDestination::Local {
-            sub: LocalSubRoute::AiProfile,
-        }),
-        _ => None,
+    let work = |sub| CloakDestination::Work {
+        sub,
+        item_id: item.target_id.clone(),
+    };
+    let local = |sub| CloakDestination::Local { sub };
+    let funds = |sub| CloakDestination::PrivateFunds { sub };
+    Some(
+        match (
+            item.sphere.as_str(),
+            item.tab_id.as_str(),
+            item.domain_id.as_str(),
+        ) {
+            ("localWork", "taskmarket", _) | (_, _, "taskmarket") => work(WorkSubRoute::Taskmarket),
+            ("localWork", "bio", _) | (_, _, "science" | "bio" | "molecule") => {
+                work(WorkSubRoute::Bio)
+            }
+            ("local", "notebooks", _) | (_, _, "notebooks") => local(LocalSubRoute::Notebooks),
+            ("local", "models", _) | (_, _, "local_ai") => local(LocalSubRoute::Models),
+            ("localWork", "arkhai", _) | (_, _, "arkhai") => work(WorkSubRoute::Arkhai),
+            ("localWork", "yukon", _) | (_, _, "yukon") => work(WorkSubRoute::Yukon),
+            ("localWork", "malibu", _) | (_, _, "malibu") => work(WorkSubRoute::Malibu),
+            ("localWork", "poidh", _) | (_, _, "poidh") => work(WorkSubRoute::Poidh),
+            ("local", "swarm", _) | (_, _, "model_swarm") => local(LocalSubRoute::Swarm),
+            ("localWork", "imd", _) | (_, _, "imd") => work(WorkSubRoute::Imd),
+            ("localWork", "antseed", _) | (_, _, "antseed") => work(WorkSubRoute::Antseed),
+            ("localWork", "darkbloom", _) | (_, _, "darkbloom") => work(WorkSubRoute::Darkbloom),
+            ("localWork", "pearl", _) | (_, _, "pearl") => work(WorkSubRoute::Pearl),
+            ("localWork", "visa", _) | (_, _, "visa") => work(WorkSubRoute::Visa),
+            ("privateFunds", "zama", _) | (_, _, "zama") => funds(PrivateFundsSubRoute::Zama),
+            ("privateFunds", "aztec", _) | (_, _, "aztec" | "aztec_zkmoney") => {
+                funds(PrivateFundsSubRoute::Aztec)
+            }
+            ("cloud", "blackthorn", _) | (_, _, "blackthorn") => CloakDestination::Cloud {
+                sub: CloudSubRoute::Blackthorn,
+            },
+            ("regents", _, _) | (_, _, "regents" | "regents_work") => CloakDestination::Regents {
+                sub: RegentsSubRoute::Today,
+                item_id: item.target_id.clone(),
+            },
+            (_, _, "core_context") => local(LocalSubRoute::AiProfile),
+            _ => return None,
+        },
+    )
+}
+
+fn proposal_status(stale: bool) -> PendingProposalStatus {
+    if stale {
+        PendingProposalStatus::Stale
+    } else {
+        PendingProposalStatus::Pending
     }
 }
 
@@ -135,11 +104,11 @@ fn build_pack_proposal_entry(
     now: DateTime<Utc>,
 ) -> AgentHomeProposalEntry {
     let is_handoff = prop.op_id.eq_ignore_ascii_case("cloak_pack_save_handoff");
-    let missing_v3 = prop.status == ProposalStatus::Pending
-        && requires_approval_binding_v3(&prop.op_id)
-        && prop.approval_binding_v3.is_none();
-    let expired = prop.status == ProposalStatus::Pending && now >= prop.expires_at;
-    let epoch_drifted = prop.status == ProposalStatus::Pending
+    let pending = prop.status == ProposalStatus::Pending;
+    let missing_v3 =
+        pending && requires_approval_binding_v3(&prop.op_id) && prop.approval_binding_v3.is_none();
+    let expired = pending && now >= prop.expires_at;
+    let epoch_drifted = pending
         && (posture_mismatched
             || (live_epoch > 0 && prop.policy_epoch != live_epoch)
             || live_posture_hash.is_some_and(|h| !h.is_empty() && prop.posture_hash != h));
@@ -159,18 +128,14 @@ fn build_pack_proposal_entry(
     } else {
         None
     };
-    let status = if stale_reason.is_some() {
-        PendingProposalStatus::Stale
-    } else {
-        PendingProposalStatus::Pending
-    };
+    let status = proposal_status(stale_reason.is_some());
     let title = if prop.plain_english_summary.trim().is_empty() {
         format!("Agent Home · {}", prop.op_id)
     } else {
         prop.plain_english_summary.clone()
     };
     let can_approve = is_handoff && status == PendingProposalStatus::Pending && !missing_v3;
-    let can_deny = matches!(prop.status, ProposalStatus::Pending | ProposalStatus::Stale);
+    let can_deny = pending || prop.status == ProposalStatus::Stale;
     AgentHomeProposalEntry {
         row: UnifiedProposalRow {
             id: prop.proposal_id.to_string(),
@@ -216,11 +181,7 @@ fn build_siwa_proposal_entry(
     } else {
         None
     };
-    let status = if stale_reason.is_some() {
-        PendingProposalStatus::Stale
-    } else {
-        PendingProposalStatus::Pending
-    };
+    let status = proposal_status(stale_reason.is_some());
     let actions = prop
         .allowed_actions
         .iter()
@@ -307,8 +268,8 @@ pub(super) fn agent_home_snapshot(service: &DesktopService) -> AgentHomeDiskSnap
             || d.offline_session_enforced != snapshot.live.offline
             || d.apps_paused != snapshot.live.apps_paused
     });
-    let mut pack_proposals_by_id: BTreeMap<String, Proposal> = BTreeMap::new();
-    let mut approved_proposal_ids: BTreeSet<Uuid> = BTreeSet::new();
+    let mut pack_proposals_by_id = BTreeMap::new();
+    let mut approved_proposal_ids = BTreeSet::new();
     for p in snapshot.context.proposals {
         if p.status == ProposalStatus::Approved {
             approved_proposal_ids.insert(p.proposal_id);
@@ -339,30 +300,30 @@ pub(super) fn agent_home_snapshot(service: &DesktopService) -> AgentHomeDiskSnap
         })
         .collect();
 
-    let mut siwa_by_id: BTreeMap<String, SiwaGrantProposal> = BTreeMap::new();
+    let mut siwa_by_id = BTreeMap::new();
     for p in snapshot.grant_proposals {
         if p.status == SiwaGrantProposalStatus::Pending {
             siwa_by_id.insert(p.proposal_id.to_string(), p);
         }
     }
 
+    // Pack IDs take priority over SIWA and then cross-domain proposals.
     let mut seen_ids = BTreeSet::new();
     let mut proposals = Vec::new();
-    for (id, prop) in &pack_proposals_by_id {
-        if seen_ids.insert(id.clone()) {
-            proposals.push(build_pack_proposal_entry(
-                prop,
-                live_epoch,
-                persisted_posture_hash.as_deref(),
-                posture_mismatched,
-                now,
-            ));
-        }
+    for (id, prop) in pack_proposals_by_id {
+        seen_ids.insert(id);
+        proposals.push(build_pack_proposal_entry(
+            &prop,
+            live_epoch,
+            persisted_posture_hash.as_deref(),
+            posture_mismatched,
+            now,
+        ));
     }
-    for (id, prop) in &siwa_by_id {
-        if seen_ids.insert(id.clone()) {
+    for (id, prop) in siwa_by_id {
+        if seen_ids.insert(id) {
             proposals.push(build_siwa_proposal_entry(
-                prop,
+                &prop,
                 live_epoch,
                 posture_mismatched,
             ));
@@ -493,17 +454,11 @@ fn posture_for_service(stamp: AppsPostureStamp, apps_paused: bool) -> AgentHomeP
 
 impl WorkspaceWindow {
     pub(crate) fn trigger_agent_home_refresh(&self, cx: &mut Context<Self>) {
-        let Some(my_gen) = ({
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.agent_home_busy
-                .is_none()
-                .then(|| st.next_agent_home_gen())
-        }) else {
+        let state = self.apps_ui_mut(cx);
+        if state.agent_home_busy.is_some() {
             return;
-        };
+        }
+        let my_gen = state.next_agent_home_gen();
         let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let snap = cx
@@ -542,19 +497,10 @@ impl WorkspaceWindow {
             return;
         }
         let stamp = stamp_from_session(&sess);
-        let apps_paused = sess.apps_paused;
-        let pgen_now = self.presence_request_gen;
-        let has_pending = self.pending_presence_task.is_some();
+        let expected = posture_for_service(stamp, sess.apps_paused);
         let mode = self.break_ui_mode(cx);
-        let busy = {
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.clear_stale_agent_home_presence(pgen_now, has_pending);
-            st.agent_home_busy.is_some()
-        };
-        if mode != BreakUiMode::Normal || busy {
+        let state = self.reconcile_agent_home_presence(cx);
+        if mode != BreakUiMode::Normal || state.agent_home_busy.is_some() {
             return;
         }
         let prompt = match &op {
@@ -573,19 +519,13 @@ impl WorkspaceWindow {
         };
         self.presence_request_gen = self.presence_request_gen.saturating_add(1);
         let my_presence_gen = self.presence_request_gen;
-        let my_action_gen = {
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.agent_home_busy = Some(busy_key);
-            st.agent_home_presence_gen = Some(my_presence_gen);
-            st.set_notice(
-                NoticeTone::InfoBlue,
-                "Confirm your identity to authorize this Agent Home action…",
-            );
-            st.next_agent_home_action_gen()
-        };
+        state.agent_home_busy = Some(busy_key);
+        state.agent_home_presence_gen = Some(my_presence_gen);
+        state.set_notice(
+            NoticeTone::InfoBlue,
+            "Confirm your identity to authorize this Agent Home action…",
+        );
+        let action_gen = state.next_agent_home_action_gen();
         self.session.update(cx, |s, cx| {
             s.os_auth_in_progress = true;
             cx.notify();
@@ -605,37 +545,26 @@ impl WorkspaceWindow {
                 this.refresh_all_stores(cx);
                 let live_sess = this.session.read(cx).clone();
                 let live_stamp = stamp_from_session(&live_sess);
-                let action_matches = {
-                    let st = cx
-                        .default_global::<AppsSphereGlobal>()
-                        .0
-                        .entry_mut(&this.window_id);
-                    if st.agent_home_action_gen == my_action_gen {
-                        st.agent_home_presence_gen = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !action_matches {
+                let state = this.apps_ui_mut(cx);
+                if state.agent_home_action_gen != action_gen {
                     return;
                 }
-                let posture_changed = live_stamp.locked
-                    || live_stamp.service_generation != stamp.service_generation
-                    || live_stamp.policy_epoch != stamp.policy_epoch
-                    || live_stamp.effective_profile != stamp.effective_profile
-                    || live_stamp.offline != stamp.offline
-                    || live_sess.apps_paused != apps_paused;
-                if posture_changed {
-                    this.update_apps_ui(cx, |st| {
-                        st.agent_home_busy = None;
-                        st.set_notice(
-                            NoticeTone::SecurityOrange,
-                            "Session or security posture changed during owner confirmation; \
-                             action was not executed.",
-                        );
+                state.agent_home_presence_gen = None;
+                let reject = |message: String, cx: &mut Context<Self>| {
+                    this.update_apps_ui(cx, |state| {
+                        state.agent_home_busy = None;
+                        state.set_notice(NoticeTone::SecurityOrange, message);
                     });
-                    return;
+                };
+                if live_stamp.locked
+                    || posture_for_service(live_stamp, live_sess.apps_paused) != expected
+                {
+                    return reject(
+                        "Session or security posture changed during owner confirmation; \
+                         action was not executed."
+                            .into(),
+                        cx,
+                    );
                 }
                 let presence = match auth_res {
                     Ok(Ok(presence))
@@ -645,79 +574,36 @@ impl WorkspaceWindow {
                         presence
                     }
                     Ok(Ok(presence)) => {
-                        let reason = presence
-                            .reason()
-                            .unwrap_or("Owner presence was not verified.")
-                            .to_owned();
-                        this.update_apps_ui(cx, |st| {
-                            st.agent_home_busy = None;
-                            st.set_notice(NoticeTone::SecurityOrange, reason);
-                        });
-                        return;
+                        return reject(
+                            presence
+                                .reason()
+                                .unwrap_or("Owner presence was not verified.")
+                                .to_owned(),
+                            cx,
+                        );
                     }
-                    Ok(Err(err)) => {
-                        this.update_apps_ui(cx, |st| {
-                            st.agent_home_busy = None;
-                            st.set_notice(NoticeTone::SecurityOrange, err.to_string());
-                        });
-                        return;
-                    }
-                    Err(_) => {
-                        this.update_apps_ui(cx, |st| {
-                            st.agent_home_busy = None;
-                            st.set_notice(
-                                NoticeTone::SecurityOrange,
-                                "Owner authentication did not complete.",
-                            );
-                        });
-                        return;
-                    }
+                    Ok(Err(err)) => return reject(err.to_string(), cx),
+                    Err(_) => return reject("Owner authentication did not complete.".into(), cx),
                 };
-                let service = this.service.clone();
-                let my_ah_gen = cx
-                    .default_global::<AppsSphereGlobal>()
-                    .0
-                    .entry_mut(&this.window_id)
-                    .next_agent_home_gen();
-                let paused_now = live_sess.apps_paused;
-                let expected = posture_for_service(live_stamp, paused_now);
-                cx.spawn(async move |weak2, cx| {
-                    let (res, snap) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let res =
-                                service.execute_verified_agent_home_op(op, expected, &presence);
-                            let snap = agent_home_snapshot(&service);
-                            (res, snap)
-                        })
-                        .await;
-                    let _ = weak2.update(cx, |this, cx| {
-                        let mut applied = false;
-                        this.update_apps_ui(cx, |st| {
-                            if st.agent_home_action_gen != my_action_gen {
-                                return;
-                            }
-                            applied = true;
-                            st.agent_home_busy = None;
-                            if st.agent_home_gen == my_ah_gen {
-                                st.agent_home = snap;
-                            }
-                            match res {
-                                Ok(msg) => {
-                                    st.draft_preview = None;
-                                    st.set_notice(NoticeTone::LiveGreen, msg);
-                                }
-                                Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
-                            }
-                        });
-                        if applied {
-                            this.refresh_all_stores(cx);
-                        }
-                    });
-                })
-                .detach();
+                let snapshot_gen = this.apps_ui_mut(cx).next_agent_home_gen();
+                this.run_agent_home_op(
+                    action_gen,
+                    snapshot_gen,
+                    NoticeTone::LiveGreen,
+                    move |service| service.execute_verified_agent_home_op(op, expected, &presence),
+                    cx,
+                );
             });
         }));
+    }
+
+    fn reconcile_agent_home_presence<'a>(&self, cx: &'a mut App) -> &'a mut AppsUiState {
+        let state = self.apps_ui_mut(cx);
+        state.clear_stale_agent_home_presence(
+            self.presence_request_gen,
+            self.pending_presence_task.is_some(),
+        );
+        state
     }
 
     fn dispatch_simple_agent_home_op(
@@ -736,36 +622,38 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let pgen_now = self.presence_request_gen;
-        let has_pending = self.pending_presence_task.is_some();
         let in_break = self.is_any_break_ui_active(cx);
-        let (my_action_gen, my_ah_gen, ok) = {
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.clear_stale_agent_home_presence(pgen_now, has_pending);
-            if in_break || st.agent_home_busy.is_some() {
-                (0, 0, false)
-            } else {
-                st.agent_home_busy = Some(busy_key);
-                (
-                    st.next_agent_home_action_gen(),
-                    st.next_agent_home_gen(),
-                    true,
-                )
-            }
-        };
-        if !ok {
+        let state = self.reconcile_agent_home_presence(cx);
+        if in_break || state.agent_home_busy.is_some() {
             return;
         }
+        state.agent_home_busy = Some(busy_key);
+        let action_gen = state.next_agent_home_action_gen();
+        let snapshot_gen = state.next_agent_home_gen();
         cx.notify();
+        self.run_agent_home_op(
+            action_gen,
+            snapshot_gen,
+            NoticeTone::InfoBlue,
+            move |service| service.execute_agent_home_op(op),
+            cx,
+        );
+    }
+
+    fn run_agent_home_op(
+        &self,
+        action_gen: u64,
+        snapshot_gen: u64,
+        success_tone: NoticeTone,
+        execute: impl FnOnce(&DesktopService) -> Result<String, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = service.execute_agent_home_op(op);
+                    let res = execute(&service);
                     let snap = agent_home_snapshot(&service);
                     (res, snap)
                 })
@@ -773,18 +661,18 @@ impl WorkspaceWindow {
             let _ = weak.update(cx, |this, cx| {
                 let mut applied = false;
                 this.update_apps_ui(cx, |st| {
-                    if st.agent_home_action_gen != my_action_gen {
+                    if st.agent_home_action_gen != action_gen {
                         return;
                     }
                     applied = true;
                     st.agent_home_busy = None;
-                    if st.agent_home_gen == my_ah_gen {
+                    if st.agent_home_gen == snapshot_gen {
                         st.agent_home = snap;
                     }
                     match res {
                         Ok(msg) => {
                             st.draft_preview = None;
-                            st.set_notice(NoticeTone::InfoBlue, msg);
+                            st.set_notice(success_tone, msg);
                         }
                         Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                     }
@@ -801,17 +689,11 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
-        let Some(my_gen) = ({
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.agent_home_busy
-                .is_none()
-                .then(|| st.next_agent_home_inspect_gen())
-        }) else {
+        let state = self.apps_ui_mut(cx);
+        if state.agent_home_busy.is_some() {
             return;
-        };
+        }
+        let my_gen = state.next_agent_home_inspect_gen();
         let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
@@ -853,27 +735,23 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let wallet_items = self.inbox.read(cx).items.clone();
         let posture_hash =
             compute_posture_hash(stamp.effective_profile, stamp.offline, sess.policy_epoch);
         let snap = &ui.agent_home;
 
         let break_mode = self.break_ui_mode(cx);
-        let (all_proposals, packs, jobs, receipts) = match break_mode {
+        let (mut proposals, packs, jobs, receipts) = match break_mode {
             BreakUiMode::Normal => {
                 let mut seen = BTreeSet::new();
-                let mut props = Vec::new();
-                for w in &wallet_items {
-                    let id = format!("wallet-{}", w.proposal_id);
-                    if seen.insert(id.clone()) {
-                        props.push(wallet_proposal_entry(id, w));
-                    }
-                }
-                for entry in &snap.proposals {
-                    if seen.insert(entry.row.id.clone()) {
-                        props.push(entry.clone());
-                    }
-                }
+                let props: Vec<_> = self
+                    .inbox
+                    .read(cx)
+                    .items
+                    .iter()
+                    .map(wallet_proposal_entry)
+                    .chain(snap.proposals.iter().cloned())
+                    .filter(|entry| seen.insert(entry.row.id.clone()))
+                    .collect();
                 (
                     props,
                     snap.packs.clone(),
@@ -906,27 +784,25 @@ impl WorkspaceWindow {
             ),
         };
 
-        let filtered: Rc<Vec<AgentHomeProposalEntry>> = Rc::new(
-            all_proposals
-                .into_iter()
-                .filter(|p| {
-                    ui.selected_domain_filter
-                        .as_deref()
-                        .is_none_or(|d| p.row.domain_id == d)
-                })
-                .collect(),
-        );
-        let filtered_len = filtered.len();
-        let filtered_for_list = Rc::clone(&filtered);
+        if let Some(domain) = ui.selected_domain_filter.as_deref() {
+            proposals.retain(|entry| entry.row.domain_id == domain);
+        }
+        let filtered_len = proposals.len();
         let locked = sess.locked;
         let can_mutate = !locked
             && !os_auth_in_progress
             && break_mode == BreakUiMode::Normal
             && ui.agent_home_busy.is_none();
-        let empty_title = if ui.selected_domain_filter.is_some() {
-            "No proposals in this domain"
-        } else {
-            "No pending proposals"
+        let empty_title = pick(
+            ui.selected_domain_filter.is_some(),
+            "No proposals in this domain",
+            "No pending proposals",
+        );
+        let store_error = |error: &Option<String>, cx: &App| {
+            error
+                .as_ref()
+                .filter(|_| break_mode == BreakUiMode::Normal)
+                .map(|message| notice_banner(NoticeTone::SecurityOrange, message.clone(), None, cx))
         };
         let store_epoch_note = snap
             .persisted_policy_epoch
@@ -952,14 +828,9 @@ impl WorkspaceWindow {
                         ),
                         row_wrap()
                             .gap_1()
-                            .child(act_btn(
-                                "agent-home-refresh-btn",
-                                "Refresh",
-                                Btn::Ghost,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_agent_home_refresh(cx);
-                                }),
-                            ))
+                            .child(v_ghost("agent-home-refresh-btn", "Refresh", |this, cx| {
+                                this.trigger_agent_home_refresh(cx);
+                            }, cx))
                             .child(act_btn(
                                 "agent-home-toggle-v3-drawer",
                                 pick(
@@ -1006,18 +877,8 @@ impl WorkspaceWindow {
                         )
                     }),
             )
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| snap.policy_epoch_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| snap.siwa_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_error(&snap.policy_epoch_error, cx))
+            .children(store_error(&snap.siwa_error, cx))
             .child(header_bar(
                 format!(
                     "Unified Proposals Inbox ({} across {} domains)",
@@ -1048,19 +909,17 @@ impl WorkspaceWindow {
                     .gap_1()
                     .children(ALL_MCP_DOMAINS.iter().map(|&(dom_id, dom_label)| {
                         let active = ui.selected_domain_filter.as_deref() == Some(dom_id);
-                        let dom_owned = dom_id.to_owned();
-                        toggle_btn(
+                        v_toggle(
                             format!("dom-chip-{dom_id}"),
                             dom_label,
                             active,
-                            cx.listener(move |this, _, _, cx| {
-                                let d = dom_owned.clone();
+                            move |this, cx| {
                                 this.update_apps_ui(cx, |st| {
-                                    st.selected_domain_filter =
-                                        (st.selected_domain_filter.as_deref() != Some(d.as_str()))
-                                            .then_some(d);
+                                    st.selected_domain_filter = (st.selected_domain_filter.as_deref() != Some(dom_id))
+                                        .then(|| dom_id.to_owned());
                                 });
-                            }),
+                            },
+                            cx,
                         )
                     })),
             )
@@ -1082,7 +941,7 @@ impl WorkspaceWindow {
                             cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
                                 range
                                     .map(|ix| {
-                                        let entry = &filtered_for_list[ix];
+                                        let entry = &proposals[ix];
                                         render_proposal_row(ix, entry, locked, can_mutate, cx)
                                     })
                                     .collect()
@@ -1101,12 +960,7 @@ impl WorkspaceWindow {
                 "Scoped project packs with non-overwriting 0600 handoff artifacts.",
                 cx,
             ))
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| snap.packs_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_error(&snap.packs_error, cx))
             .child(render_context_packs_group(&packs, cx))
             .child(header_bar(
                 format!(
@@ -1119,12 +973,7 @@ impl WorkspaceWindow {
                 None::<AnyElement>,
                 cx,
             ))
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| snap.jobs_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_error(&snap.jobs_error, cx))
             .when(break_mode == BreakUiMode::Normal && snap.abandoned_job_count > 0, |el| {
                 el.child(notice_banner(
                     NoticeTone::SecurityOrange,
@@ -1141,12 +990,7 @@ impl WorkspaceWindow {
                 "Ed25519-signed execution receipts verified read-only from disk.",
                 cx,
             ))
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| snap.receipts_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_error(&snap.receipts_error, cx))
             .child(render_receipts_group(&receipts, cx))
     }
 
@@ -1160,69 +1004,58 @@ impl WorkspaceWindow {
         let rows: Vec<AnyElement> = jobs
             .iter()
             .map(|entry| {
-                let j = &entry.row;
-                let state = job_state_label(j.state);
+                let job = &entry.row;
+                let state = job_state_label(job.state);
                 let mut right = row_wrap()
                     .gap_1()
                     .items_center()
-                    .child(quiet_value(format!("{state} · {}", j.updated_label), cx));
+                    .child(quiet_value(format!("{state} · {}", job.updated_label), cx));
                 if mode == BreakUiMode::Normal {
                     if entry.can_recover_handoff
                         && let Some(pid) = entry.proposal_id
                     {
-                        let short = j.job_id.clone();
-                        right = right.child(btn(
-                            format!("ah-recover-{short}"),
+                        right = right.child(verified_button(
+                            format!("ah-recover-{}", job.job_id),
                             "Recover",
-                            Btn::Primary,
-                            !can_mutate,
-                            cx.listener(move |this, _, _, cx| {
-                                this.start_verified_agent_home_op(
-                                    VerifiedAgentHomeOp::RecoverHandoff {
-                                        proposal_id: pid,
-                                        job_short: short.clone(),
-                                    },
-                                    format!("recover-{pid}"),
-                                    cx,
-                                );
-                            }),
+                            format!("recover-{pid}"),
+                            VerifiedAgentHomeOp::RecoverHandoff {
+                                proposal_id: pid,
+                                job_short: job.job_id.clone(),
+                            },
+                            can_mutate,
+                            cx,
                         ));
                     }
-                    if let Some(full_id) = entry.full_job_id {
-                        if entry.can_confirm_stop {
-                            right = right.child(btn(
-                                format!("ah-confirm-stop-{}", j.job_id),
+                    if let Some(job_id) = entry.full_job_id
+                        && (entry.can_confirm_stop || entry.can_request_stop)
+                    {
+                        let (id, label, op) = if entry.can_confirm_stop {
+                            (
+                                format!("ah-confirm-stop-{}", job.job_id),
                                 "Confirm Stop",
-                                Btn::Ghost,
-                                !can_mutate,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_simple_agent_home_op(
-                                        format!("stop-{full_id}"),
-                                        AgentHomeOp::ConfirmJobStop { job_id: full_id },
-                                        cx,
-                                    );
-                                }),
-                            ));
-                        } else if entry.can_request_stop {
-                            right = right.child(btn(
-                                format!("ah-stop-{}", j.job_id),
+                                AgentHomeOp::ConfirmJobStop { job_id },
+                            )
+                        } else {
+                            (
+                                format!("ah-stop-{}", job.job_id),
                                 "Stop",
-                                Btn::Ghost,
-                                !can_mutate,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_simple_agent_home_op(
-                                        format!("stop-{full_id}"),
-                                        AgentHomeOp::RequestJobStop { job_id: full_id },
-                                        cx,
-                                    );
-                                }),
-                            ));
-                        }
+                                AgentHomeOp::RequestJobStop { job_id },
+                            )
+                        };
+                        right = right.child(simple_button(
+                            id,
+                            label,
+                            Btn::Ghost,
+                            format!("stop-{job_id}"),
+                            op,
+                            can_mutate,
+                            cx,
+                        ));
                     }
                 }
                 row_sub(
-                    format!("{} · {}", j.job_id, j.op_id),
-                    j.summary.clone(),
+                    format!("{} · {}", job.job_id, job.op_id),
+                    job.summary.clone(),
                     right,
                     cx,
                 )
@@ -1237,27 +1070,23 @@ impl WorkspaceWindow {
     }
 }
 
-fn wallet_proposal_entry(id: String, w: &InboxProposalRef) -> AgentHomeProposalEntry {
+fn wallet_proposal_entry(item: &InboxProposalRef) -> AgentHomeProposalEntry {
     AgentHomeProposalEntry {
         row: UnifiedProposalRow {
-            id,
+            id: format!("wallet-{}", item.proposal_id),
             domain_id: "agent_home_packs".into(),
             domain_title: "Wallet Review".into(),
-            title: format!("{} · {}", w.proposal_id, w.summary_label),
+            title: format!("{} · {}", item.proposal_id, item.summary_label),
             exact_effect: format!(
                 "rev {} · {} · {} (detail loads strictly on open)",
-                w.revision, w.state, w.environment_badge
+                item.revision, item.state, item.environment_badge
             ),
             proposed_by: "Owner / Wallet Broker".into(),
-            status: if w.state == "awaiting_review" {
-                PendingProposalStatus::Pending
-            } else {
-                PendingProposalStatus::Stale
-            },
-            stale_reason: (w.state != "awaiting_review")
-                .then(|| format!("Current state: {}", w.state)),
+            status: proposal_status(item.state != "awaiting_review"),
+            stale_reason: (item.state != "awaiting_review")
+                .then(|| format!("Current state: {}", item.state)),
             cost_micro_usd: None,
-            wallet_proposal_id: Some(w.proposal_id.clone()),
+            wallet_proposal_id: Some(item.proposal_id.clone()),
         },
         action: ProposalActionKind::Wallet,
     }
@@ -1267,11 +1096,11 @@ fn render_draft_preview_card(
     prev: StagedDraftPreviewUi,
     cx: &mut Context<WorkspaceWindow>,
 ) -> impl IntoElement {
-    let binding_label = if prev.has_v3_binding {
-        "ApprovalBindingV3 attached"
-    } else {
-        "Legacy pre-V3 draft (re-rehearse before approving)"
-    };
+    let binding_label = pick(
+        prev.has_v3_binding,
+        "ApprovalBindingV3 attached",
+        "Legacy pre-V3 draft (re-rehearse before approving)",
+    );
     v_flex()
         .id("agent-home-draft-preview")
         .p_3()
@@ -1307,6 +1136,46 @@ fn render_draft_preview_card(
         ))
         .child(quiet_value(prev.exact_effect, cx))
         .child(div().text_xs().child(prev.excerpt))
+}
+
+fn verified_button(
+    id: String,
+    label: &'static str,
+    busy_key: String,
+    op: VerifiedAgentHomeOp,
+    can_mutate: bool,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Button {
+    v_primary(
+        id,
+        label,
+        !can_mutate,
+        move |this, cx| {
+            this.start_verified_agent_home_op(op.clone(), busy_key.clone(), cx);
+        },
+        cx,
+    )
+}
+
+fn simple_button(
+    id: String,
+    label: &'static str,
+    kind: Btn,
+    busy_key: String,
+    op: AgentHomeOp,
+    can_mutate: bool,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Button {
+    v_btn(
+        id,
+        label,
+        kind,
+        !can_mutate,
+        move |this, cx| {
+            this.dispatch_simple_agent_home_op(busy_key.clone(), op.clone(), cx);
+        },
+        cx,
+    )
 }
 
 fn render_proposal_row(
@@ -1353,64 +1222,49 @@ fn render_proposal_row(
         } => {
             let short = proposal_id.simple().to_string();
             if is_handoff {
-                right = right.child(btn(
+                right = right.child(v_btn(
                     format!("ah-inspect-{short}"),
                     "Inspect",
                     Btn::Ghost,
                     locked,
-                    cx.listener(move |this, _, _, cx| {
-                        this.trigger_inspect_staged_handoff(proposal_id, cx);
-                    }),
+                    move |this, cx| this.trigger_inspect_staged_handoff(proposal_id, cx),
+                    cx,
                 ));
             }
             if missing_v3_binding {
-                right = right.child(btn(
+                right = right.child(simple_button(
                     format!("ah-upgrade-v3-{short}"),
                     "Re-rehearse (V3)",
                     Btn::Primary,
-                    !can_mutate,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch_simple_agent_home_op(
-                            format!("upgrade-{proposal_id}"),
-                            AgentHomeOp::UpgradeLegacyHandoff { proposal_id },
-                            cx,
-                        );
-                    }),
+                    format!("upgrade-{proposal_id}"),
+                    AgentHomeOp::UpgradeLegacyHandoff { proposal_id },
+                    can_mutate,
+                    cx,
                 ));
             } else if can_approve {
-                let title = prop.title.clone();
-                right = right.child(btn(
+                right = right.child(verified_button(
                     format!("ah-approve-{short}"),
                     "Approve",
-                    Btn::Primary,
-                    !can_mutate,
-                    cx.listener(move |this, _, _, cx| {
-                        this.start_verified_agent_home_op(
-                            VerifiedAgentHomeOp::ApproveHandoff {
-                                proposal_id,
-                                expected_proposal_hash: proposal_hash.clone(),
-                                expected_policy_epoch: policy_epoch,
-                                title: title.clone(),
-                            },
-                            format!("approve-{proposal_id}"),
-                            cx,
-                        );
-                    }),
+                    format!("approve-{proposal_id}"),
+                    VerifiedAgentHomeOp::ApproveHandoff {
+                        proposal_id,
+                        expected_proposal_hash: proposal_hash,
+                        expected_policy_epoch: policy_epoch,
+                        title: prop.title.clone(),
+                    },
+                    can_mutate,
+                    cx,
                 ));
             }
             if can_deny {
-                right = right.child(btn(
+                right = right.child(simple_button(
                     format!("ah-decline-{short}"),
                     "Decline",
                     Btn::Danger,
-                    !can_mutate,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch_simple_agent_home_op(
-                            format!("deny-{proposal_id}"),
-                            AgentHomeOp::DenyHandoff { proposal_id },
-                            cx,
-                        );
-                    }),
+                    format!("deny-{proposal_id}"),
+                    AgentHomeOp::DenyHandoff { proposal_id },
+                    can_mutate,
+                    cx,
                 ));
             }
         }
@@ -1424,39 +1278,29 @@ fn render_proposal_row(
         } => {
             let short = proposal_id.simple().to_string();
             if can_approve {
-                let name = agent_name.clone();
-                right = right.child(btn(
+                right = right.child(verified_button(
                     format!("ah-siwa-approve-{short}"),
                     "Approve",
-                    Btn::Primary,
-                    !can_mutate,
-                    cx.listener(move |this, _, _, cx| {
-                        this.start_verified_agent_home_op(
-                            VerifiedAgentHomeOp::ApproveSiwaGrant {
-                                proposal_id,
-                                expected_proposal_hash: proposal_hash.clone(),
-                                expected_policy_epoch: policy_epoch,
-                                agent_name: name.clone(),
-                            },
-                            format!("siwa-{proposal_id}"),
-                            cx,
-                        );
-                    }),
+                    format!("siwa-{proposal_id}"),
+                    VerifiedAgentHomeOp::ApproveSiwaGrant {
+                        proposal_id,
+                        expected_proposal_hash: proposal_hash,
+                        expected_policy_epoch: policy_epoch,
+                        agent_name,
+                    },
+                    can_mutate,
+                    cx,
                 ));
             }
             if can_deny {
-                right = right.child(btn(
+                right = right.child(simple_button(
                     format!("ah-siwa-decline-{short}"),
                     "Decline",
                     Btn::Danger,
-                    !can_mutate,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch_simple_agent_home_op(
-                            format!("siwa-deny-{proposal_id}"),
-                            AgentHomeOp::DenySiwaGrant { proposal_id },
-                            cx,
-                        );
-                    }),
+                    format!("siwa-deny-{proposal_id}"),
+                    AgentHomeOp::DenySiwaGrant { proposal_id },
+                    can_mutate,
+                    cx,
                 ));
             }
         }
@@ -1557,11 +1401,7 @@ fn render_receipts_group(receipts: &[AgentHomeReceiptRow], cx: &App) -> impl Int
     let rows = receipts
         .iter()
         .map(|r| {
-            let badge = if r.verified {
-                "Verified"
-            } else {
-                "Invalid signature"
-            };
+            let badge = pick(r.verified, "Verified", "Invalid signature");
             kv_sub(
                 format!("{} · {}", middle_truncate(&r.receipt_id, 16), r.op_id),
                 format!("PolicyEpoch {} · {}", r.policy_epoch, badge),
