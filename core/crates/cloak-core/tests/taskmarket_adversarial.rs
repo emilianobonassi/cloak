@@ -118,6 +118,7 @@ fn state_machine_guards_for_draft_chain_companion_cancel_and_single_use_reintegr
         reward_micro_usd: 1_000_000, duration_secs: 3600, chain_id: Some(8453), mode: Some("claim".into()),
         terms_preset: Some("standard".into()), checks: vec![], attachments: vec![], clean_room_id: None,
         private_holdout_checks: vec![], holdout_pass_threshold_pct: None,
+        mode_extra: None,
     }, None, false, tmp.path(), &[]).unwrap();
     ctrl.update_config(TaskmarketConfigPatch { chain_id: Some(84532), ..Default::default() }).unwrap();
     assert!(ctrl.prepare_create_task_from_draft(&draft.draft_id, 10_000, None).is_err());

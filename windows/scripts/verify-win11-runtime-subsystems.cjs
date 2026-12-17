@@ -192,7 +192,7 @@ async function verifyWebView2AndProdGate({ getPage, getBrowser, proofDir, record
     );
     const navPrivateFundsBtn = page
       .locator("nav[aria-label='Cloak sections']")
-      .getByRole("button", { name: /^Private Funds$/i });
+      .getByRole("button", { name: /^Private( Funds)?$/i });
     assert.equal(await navPrivateFundsBtn.count(), 1, "Private Funds missing from sidebar in 0.9.4 prod run");
     await navPrivateFundsBtn.click();
     await page.getByRole("heading", { name: "Cloak Private Funds Beta Terms", exact: true }).waitFor();
@@ -227,8 +227,7 @@ async function verifyWebView2AndProdGate({ getPage, getBrowser, proofDir, record
     assert.equal(offlineVoice.voiceName, "F1");
     assert.equal(offlineVoice.loaded, false);
     const supertonicSwitch = page.getByRole("switch", {
-      name: "Use downloaded neural voice (Supertonic 3)",
-      exact: true,
+      name: /^Use downloaded (neural )?voice \(Supertonic 3\)$/,
     });
     await supertonicSwitch.waitFor();
     assert.equal(
@@ -285,7 +284,7 @@ async function verifyWebView2AndProdGate({ getPage, getBrowser, proofDir, record
     summary.screensWalked.push("Chat (Surplus route + searchable model filter)");
 
     // 5. Connected Apps (Secret Firewall Demo 0 bytes sent + Live Activity + Permissions).
-    await button("Connected Apps").click();
+    await page.locator("nav[aria-label='Cloak sections']").getByRole("button", { name: /^(Connected )?Apps$/ }).click();
     await button("Test Secret Block").click();
     const demoStatus = page
       .getByRole("region", { name: "Cloak Firewall", exact: true })
@@ -317,7 +316,7 @@ async function verifyWebView2AndProdGate({ getPage, getBrowser, proofDir, record
     summary.screensWalked.push("Connected Apps (Secret Firewall Demo 0 bytes sent + Smart masking opt-in + Live Activity + Permissions)");
 
     // 6. Cloud AI (Wallet Terms gate -> Overview + Cloud Spend & Activity + Surplus tab).
-    await button("Cloud AI").click();
+    await page.locator("nav[aria-label='Cloak sections']").getByRole("button", { name: /^Cloud( AI)?$/ }).click();
     const walletTermsHeading = page.getByRole("heading", { name: "Wallet Terms", exact: true });
     const spendHeading = page.getByRole("heading", { name: /Cloud Spend & Activity/i }).first();
     await walletTermsHeading.or(spendHeading).waitFor();

@@ -1,10 +1,10 @@
 [package]
 name = "regents-cloak"
-version = "0.11.4"
+version = "0.11.6"
 description = "Regents Cloak for Windows — Private Local & Cloud AI Firewall"
 authors = ["Regents AI"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.90"
 
 [workspace]
 
@@ -49,6 +49,7 @@ zeroize = "1"
 
 cloak-core = { path = "../../core/crates/cloak-core" }
 cloak-door = { path = "../../core/crates/cloak-door" }
+cloak-agent-client = { path = "../../core/crates/cloak-agent-client" }
 cloak-model-share = { path = "../../core/crates/cloak-model-share" }
 tauri-plugin-updater = "2"
 tauri-plugin-single-instance = "2"

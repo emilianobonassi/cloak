@@ -66,12 +66,12 @@ const OP_KIND_OPTIONS: StarfishOpKind[] = [
   "proverPoolMiningLaunch",
 ];
 
-function phaseTone(phase: StarfishOpPhase): "ok" | "amber" | "err" | "neutral" {
+function phaseTone(phase: StarfishOpPhase): "green" | "amber" | "red" | "neutral" {
   if (phase === "confirmed") {
-    return "ok";
+    return "green";
   }
   if (phase === "stalePosture" || phase === "failed") {
-    return "err";
+    return "red";
   }
   if (phase === "awaitingExecution" || phase === "submitted" || phase === "staged") {
     return "amber";
@@ -122,6 +122,7 @@ export function TacitView({
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [noteFilter, setNoteFilter] = useState("");
+  const [contractsOpen, setContractsOpen] = useState(false);
 
   const [proverPath, setProverPath] = useState("");
   const [proverSha, setProverSha] = useState("");
@@ -636,7 +637,7 @@ export function TacitView({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill tone={networkBlocked ? "err" : effectiveTorRunning ? "ok" : "amber"}>
+          <StatusPill tone={networkBlocked ? "red" : effectiveTorRunning ? "green" : "amber"}>
             {networkBlocked
               ? "Offline Locked"
               : effectiveTorRunning
@@ -898,7 +899,11 @@ export function TacitView({
           {registry && (
             <SectionCard title="Pinned Mainnet Contracts & Quantum Status">
               <p className="text-[12px] text-sec">{registry.quantumStatusNotice}</p>
-              <Disclosure summary={`Show ${registry.contracts.length} pinned mainnet contracts`}>
+              <Disclosure
+                title={`Pinned mainnet contracts (${registry.contracts.length})`}
+                open={contractsOpen}
+                onToggle={() => setContractsOpen((v) => !v)}
+              >
                 <div className="max-h-[260px] space-y-1.5 overflow-y-auto pt-2 pe-1">
                   {registry.contracts.map((c) => (
                     <div
@@ -932,7 +937,7 @@ export function TacitView({
             subtitle={host?.proverStatus.sandboxSummary ?? "Isolated local proving on 127.0.0.1:47815."}
             icon={<Cpu aria-hidden="true" className="h-4 w-4 text-sec" />}
             badge={
-              <StatusPill tone={host?.proverStatus.running ? "ok" : "neutral"}>
+              <StatusPill tone={host?.proverStatus.running ? "green" : "neutral"}>
                 {host?.proverStatus.running ? `Running (PID ${host.proverStatus.pid})` : "Stopped"}
               </StatusPill>
             }
@@ -1203,7 +1208,7 @@ export function TacitView({
                   <StatusPill
                     tone={
                       pqReport.protectedCount === pqReport.totalChains
-                        ? "ok"
+                        ? "green"
                         : pqReport.protectedCount > 0
                           ? "amber"
                           : "neutral"
@@ -1212,7 +1217,7 @@ export function TacitView({
                     {pqReport.protectedCount} / {pqReport.totalChains} Chains Protected
                   </StatusPill>
                   {pqReport.contestedCount > 0 && (
-                    <StatusPill tone="err">{pqReport.contestedCount} Contested</StatusPill>
+                    <StatusPill tone="red">{pqReport.contestedCount} Contested</StatusPill>
                   )}
                 </div>
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -1225,9 +1230,9 @@ export function TacitView({
                         <StatusPill
                           tone={
                             chain.status === "protected"
-                              ? "ok"
+                              ? "green"
                               : chain.status === "contested"
-                                ? "err"
+                                ? "red"
                                 : chain.status === "error"
                                   ? "amber"
                                   : "neutral"

@@ -8,7 +8,7 @@ For Windows and Linux 0.11.0-beta.1, open two Taskmarket drafts with the same ti
 
 On Mac 0.10.10 (919), check that an incomplete Taskmarket ID fails before creating files. Retry with the full ID in a disposable workspace. See [update channels](release.md#updating-cloak-on-macos). Keep the Windows and Linux package versions independent.
 
-This runbook covers the repository layout, build/test commands, quality/memory/formal gates, and Stage 1–4 evaluation scripts for `regents-ai/cloak` (synchronized 3-OS `0.11.4` Stable + Beta line superseding `0.11.3 (1474)`).
+This runbook covers the repository layout, build/test commands, quality/memory/formal gates, and Stage 1–4 evaluation scripts for `regents-ai/cloak` (synchronized 3-OS `0.11.6` Stable + Beta line superseding `0.11.5 (1517)`).
 
 For the Mac Stable offer, choose **Check for Updates…** on build 774 in **All modes** with each saved channel. Confirm that relaunch opens **0.10.10 (919)** and retains the chosen channel. On 919, neither feed should offer the same build again. Check the separate Beta feed and the unchanged Homebrew cask independently.
 

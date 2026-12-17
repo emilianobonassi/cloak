@@ -26,7 +26,10 @@ use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub const CLEAN_ROOM_HONEST_BOUNDARY: &str = "Clean-Room Abstraction hides domain names, symbols, and comments on self-contained subtasks. It cannot hide inherently unique mathematical or algorithmic structure that identifies an invention on its own. Review carefully before posting publicly.";
-pub const HOLDOUT_EXECUTION_BOUNDARY: &str = "Local in-process deterministic evaluator (zero shell execution, zero network egress; SandboxedCommand is blocked without a sandbox).";
+pub const HOLDOUT_EXECUTION_BOUNDARY: &str = concat!(
+    "Local deterministic evaluator (no host shell, no network egress; ",
+    "command checks require a sandboxed MicroVM).",
+);
 const CLEAN_ROOM_AAD: &[u8] = b"cloak-taskmarket-clean-room-v1";
 const HOLDOUT_SUITE_AAD: &[u8] = b"cloak-taskmarket-holdout-suite-v1";
 
@@ -574,6 +577,8 @@ pub struct HoldoutCheckResult {
     pub status: CheckStatus,
     pub weight: u32,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
@@ -689,66 +694,185 @@ fn evaluate_single_holdout(spec: &HoldoutCheckSpec, bytes: &[u8]) -> (CheckStatu
     match spec {
         HoldoutCheckSpec::SandboxedCommand { .. } => (
             CheckStatus::Unsupported,
-            "SandboxedCommand holdout checks stay blocked until a qualified OS/microVM execution sandbox is active (never falls back to host shell).".into(),
+            concat!(
+                "SandboxedCommand holdout checks are blocked until an isolated MicroVM ",
+                "execution sandbox is active (never falls back to host shell).",
+            )
+            .into(),
         ),
-        HoldoutCheckSpec::JsonPointerEquals { pointer, expected } => eval_json_ptr(bytes, pointer, |ptr, got| match got {
-            Some(a) if a == expected => (CheckStatus::Passed, format!("JSON pointer '{ptr}' matched expected value.")),
-            Some(a) => (CheckStatus::Failed, format!("JSON pointer '{ptr}' mismatch: got {a}, expected {expected}.")),
-            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' not found.")),
-        }),
-        HoldoutCheckSpec::JsonNumericRange { pointer, min, max } => eval_json_ptr(bytes, pointer, |ptr, got| match got.and_then(Value::as_f64) {
-            Some(val) => check_bounds(&format!("JSON pointer '{ptr}' ="), val, *min, *max),
-            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not numeric.")),
-        }),
-        HoldoutCheckSpec::JsonArrayLength { pointer, min, max } => eval_json_ptr(bytes, pointer, |ptr, got| match got.and_then(Value::as_array) {
-            Some(arr) => check_bounds(&format!("JSON array '{ptr}' len"), arr.len(), *min, *max),
-            None => (CheckStatus::Failed, format!("JSON pointer '{ptr}' missing or not an array.")),
-        }),
-        HoldoutCheckSpec::CsvCellEquals { row, column, expected } => match read_csv_cell(bytes, *row, column) {
-            Ok(val) if val == expected.trim() => (CheckStatus::Passed, format!("CSV row {row} col '{column}' matched.")),
-            Ok(val) => (CheckStatus::Failed, format!("CSV row {row} col '{column}' = '{val}', expected '{}'.", expected.trim())),
+        HoldoutCheckSpec::JsonPointerEquals { pointer, expected } => {
+            eval_json_ptr(bytes, pointer, |ptr, got| match got {
+                Some(a) if a == expected => (
+                    CheckStatus::Passed,
+                    format!("JSON pointer '{ptr}' matched expected value."),
+                ),
+                Some(a) => (
+                    CheckStatus::Failed,
+                    format!("JSON pointer '{ptr}' mismatch: got {a}, expected {expected}."),
+                ),
+                None => (
+                    CheckStatus::Failed,
+                    format!("JSON pointer '{ptr}' not found."),
+                ),
+            })
+        }
+        HoldoutCheckSpec::JsonNumericRange { pointer, min, max } => {
+            eval_json_ptr(bytes, pointer, |ptr, got| {
+                match got.and_then(Value::as_f64) {
+                    Some(val) => check_bounds(&format!("JSON pointer '{ptr}' ="), val, *min, *max),
+                    None => (
+                        CheckStatus::Failed,
+                        format!("JSON pointer '{ptr}' missing or not numeric."),
+                    ),
+                }
+            })
+        }
+        HoldoutCheckSpec::JsonArrayLength { pointer, min, max } => {
+            eval_json_ptr(bytes, pointer, |ptr, got| {
+                match got.and_then(Value::as_array) {
+                    Some(arr) => {
+                        check_bounds(&format!("JSON array '{ptr}' len"), arr.len(), *min, *max)
+                    }
+                    None => (
+                        CheckStatus::Failed,
+                        format!("JSON pointer '{ptr}' missing or not an array."),
+                    ),
+                }
+            })
+        }
+        HoldoutCheckSpec::CsvCellEquals {
+            row,
+            column,
+            expected,
+        } => match read_csv_cell(bytes, *row, column) {
+            Ok(val) if val == expected.trim() => (
+                CheckStatus::Passed,
+                format!("CSV row {row} col '{column}' matched."),
+            ),
+            Ok(val) => (
+                CheckStatus::Failed,
+                format!(
+                    "CSV row {row} col '{column}' = '{val}', expected '{}'.",
+                    expected.trim()
+                ),
+            ),
             Err(e) => (CheckStatus::Failed, e),
         },
-        HoldoutCheckSpec::CsvNumericRange { row, column, min, max } => match read_csv_cell(bytes, *row, column) {
+        HoldoutCheckSpec::CsvNumericRange {
+            row,
+            column,
+            min,
+            max,
+        } => match read_csv_cell(bytes, *row, column) {
             Ok(raw) => match raw.parse::<f64>() {
-                Ok(val) => check_bounds(&format!("CSV row {row} col '{column}' ="), val, *min, *max),
-                Err(_) => (CheckStatus::Failed, format!("CSV row {row} col '{column}' = '{raw}' is not numeric.")),
+                Ok(val) => {
+                    check_bounds(&format!("CSV row {row} col '{column}' ="), val, *min, *max)
+                }
+                Err(_) => (
+                    CheckStatus::Failed,
+                    format!("CSV row {row} col '{column}' = '{raw}' is not numeric."),
+                ),
             },
             Err(e) => (CheckStatus::Failed, e),
         },
-        HoldoutCheckSpec::RegexMatch { pattern, must_match } => {
-            let Ok(text) = std::str::from_utf8(bytes) else { return (CheckStatus::Failed, "Non-UTF-8 file cannot be regex-checked.".into()); };
+        HoldoutCheckSpec::RegexMatch {
+            pattern,
+            must_match,
+        } => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return (
+                    CheckStatus::Failed,
+                    "Non-UTF-8 file cannot be regex-checked.".into(),
+                );
+            };
             match RegexBuilder::new(pattern).size_limit(256 * 1024).build() {
                 Ok(re) => {
                     let matched = re.is_match(text);
                     if matched == *must_match {
-                        (CheckStatus::Passed, if *must_match { "Regex matched.".into() } else { "Disallowed regex absent.".into() })
+                        (
+                            CheckStatus::Passed,
+                            if *must_match {
+                                "Regex matched.".into()
+                            } else {
+                                "Disallowed regex absent.".into()
+                            },
+                        )
                     } else {
-                        (CheckStatus::Failed, if *must_match { format!("Required regex '{pattern}' did not match.") } else { format!("Disallowed regex '{pattern}' matched.") })
+                        (
+                            CheckStatus::Failed,
+                            if *must_match {
+                                format!("Required regex '{pattern}' did not match.")
+                            } else {
+                                format!("Disallowed regex '{pattern}' matched.")
+                            },
+                        )
                     }
                 }
                 Err(e) => (CheckStatus::Failed, format!("Invalid holdout regex: {e}")),
             }
         }
-        HoldoutCheckSpec::ContainsText { needle, case_sensitive, must_contain } => {
-            let Ok(text) = std::str::from_utf8(bytes) else { return (CheckStatus::Failed, "Non-UTF-8 file cannot be text-checked.".into()); };
-            let found = if *case_sensitive { text.contains(needle.as_str()) } else { text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) };
-            if found == *must_contain {
-                (CheckStatus::Passed, if *must_contain { "Required holdout substring present.".into() } else { "Disallowed holdout substring absent.".into() })
+        HoldoutCheckSpec::ContainsText {
+            needle,
+            case_sensitive,
+            must_contain,
+        } => {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return (
+                    CheckStatus::Failed,
+                    "Non-UTF-8 file cannot be text-checked.".into(),
+                );
+            };
+            let found = if *case_sensitive {
+                text.contains(needle.as_str())
             } else {
-                (CheckStatus::Failed, if *must_contain { "Required holdout substring missing.".into() } else { "Disallowed holdout substring found.".into() })
+                text.to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase())
+            };
+            if found == *must_contain {
+                (
+                    CheckStatus::Passed,
+                    if *must_contain {
+                        "Required holdout substring present.".into()
+                    } else {
+                        "Disallowed holdout substring absent.".into()
+                    },
+                )
+            } else {
+                (
+                    CheckStatus::Failed,
+                    if *must_contain {
+                        "Required holdout substring missing.".into()
+                    } else {
+                        "Disallowed holdout substring found.".into()
+                    },
+                )
             }
         }
         HoldoutCheckSpec::ExactSha256 { expected_sha256 } => {
             let actual = sha256_hex_bytes(bytes);
-            let exp = expected_sha256.trim().trim_start_matches("0x").trim_start_matches("0X");
-            if actual.eq_ignore_ascii_case(exp) { (CheckStatus::Passed, "Exact SHA-256 matched.".into()) }
-            else { (CheckStatus::Failed, format!("SHA-256 mismatch: got {}…", &actual[..16])) }
+            let exp = expected_sha256
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if actual.eq_ignore_ascii_case(exp) {
+                (CheckStatus::Passed, "Exact SHA-256 matched.".into())
+            } else {
+                (
+                    CheckStatus::Failed,
+                    format!("SHA-256 mismatch: got {}…", &actual[..16]),
+                )
+            }
         }
         HoldoutCheckSpec::NarrowCheck { check } => {
             let rep = run_narrow_checks(bytes, std::slice::from_ref(check));
-            if let Some(r) = rep.results.into_iter().next() { (r.status, r.detail) }
-            else { (CheckStatus::Failed, "Narrow check produced no result.".into()) }
+            if let Some(r) = rep.results.into_iter().next() {
+                (r.status, r.detail)
+            } else {
+                (
+                    CheckStatus::Failed,
+                    "Narrow check produced no result.".into(),
+                )
+            }
         }
     }
 }
@@ -784,7 +908,19 @@ pub fn evaluate_holdout_suite(suite: &PrivateHoldoutSuite, files: &[(String, Vec
             CheckStatus::Failed => { failed_count += 1; }
             CheckStatus::Unsupported => { unsupported_count += 1; }
         }
-        results.push(HoldoutCheckResult { id: item.id.clone(), label: item.label.clone(), file_name, status, weight, detail });
+        let command = match &item.spec {
+            HoldoutCheckSpec::SandboxedCommand { command, .. } => Some(command.clone()),
+            _ => None,
+        };
+        results.push(HoldoutCheckResult {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            file_name,
+            status,
+            weight,
+            detail,
+            command,
+        });
     }
     let score_pct = (earned_weight * 100).checked_div(total_weight).unwrap_or(0).min(100) as u8;
     let threshold_pct = suite.pass_threshold_pct.clamp(1, 100);

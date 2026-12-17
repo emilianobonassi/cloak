@@ -174,9 +174,9 @@ Because Node/`undici` enables TLS session resumption and connection pooling by d
 | Worker direct `fetch(...)` / TCP / DNS | `sandbox-exec (deny network*)` | Blocked (`fetch failed` / `EPERM` / `ENOTFOUND`) | `0` |
 | Worker disk write (`fs.writeFileSync`) | `sandbox-exec (deny file-write*)` | Blocked (`EPERM`, file not created) | `0` |
 | Missing `HTTPS_PROXY` & userinfo URLs | Rust `PrivacyPoolsBroker` | Blocked (`blocked:pp broker proxy_required` / `userinfo`) | `0` |
-| `pp_rpc` / `pp_asp` / `pp_relayer` / `pp_artifact` over broken `HTTPS_PROXY` | Rust `PrivacyPoolsBroker` | Failed closed (`failed:network`), distinct `Proxy-Authorization` | `0` |
+| `pp_rpc` / `pp_asp` / `pp_relayer` / `pp_artifact` over broken `HTTPS_PROXY` | Rust `PrivacyPoolsBroker` | Blocked (`failed:network`), distinct `Proxy-Authorization` | `0` |
 | `pp_asp` `/labels/999999/status`, `/%6cabels/123/status`, `/%256cabels/123/status` | Percent-decoded ASP bulk-only firewall | Blocked before proxy (`blocked:pp asp bulk-only`), 0 proxy hits | `0` |
-| Retry across distinct `op_id` (`op-rpc-2`) | Rust `PrivacyPoolsBroker` | Failed closed with brand-new distinct `Proxy-Authorization` | `0` |
+| Retry across distinct `op_id` (`op-rpc-2`) | Rust `PrivacyPoolsBroker` | Blocked with brand-new distinct `Proxy-Authorization` | `0` |
 | HTTP `302` redirect to canary host | Rust broker `redirect::Policy::none()` | Blocked (`blocked:redirect_302`) | `0` |
 | Tampered & unpinned circuit `.wasm` artifacts | Rust broker exact-pin + SHA-256 check | Blocked (`artifact_sha256_mismatch` & `artifact_unpinned`) | `0` |
 

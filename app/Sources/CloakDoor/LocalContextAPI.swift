@@ -466,7 +466,16 @@ enum LocalContextAPI {
                 )
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_") || sci.hasPrefix("cloak_swarm_"):
+            case let sci where sci.hasPrefix("cloak_bio_")
+                || sci.hasPrefix("cloak_mol_")
+                || sci.hasPrefix("cloak_science_")
+                || sci.hasPrefix("cloak_notebook_")
+                || sci.hasPrefix("cloak_arkhai_")
+                || sci.hasPrefix("cloak_malibu_")
+                || sci.hasPrefix("cloak_yukon_")
+                || sci.hasPrefix("cloak_darkbloom_")
+                || sci.hasPrefix("cloak_swarm_")
+                || sci.hasPrefix("cloak_visa_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -487,8 +496,22 @@ enum LocalContextAPI {
             case .success(let payload):
                 var text = (try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 if let remoteLease {
-                    if let scrubbed = try? CloakFFI.scrubAndRecordHermesRemoteMCP(dataDir: remoteLease.dataDir, leaseID: remoteLease.leaseID, jsonUTF8: text) {
+                    do {
+                        let scrubbed = try CloakFFI.scrubAndRecordHermesRemoteMCP(
+                            dataDir: remoteLease.dataDir,
+                            leaseID: remoteLease.leaseID,
+                            jsonUTF8: text
+                        )
+                        if let blockReason = scrubbedRemoteMCPBlockReason(scrubbed.jsonUTF8) {
+                            return mcpError(id: id, code: -32003, message: blockReason)
+                        }
                         text = scrubbed.jsonUTF8
+                    } catch {
+                        return mcpError(
+                            id: id,
+                            code: -32003,
+                            message: "Blocked Remote MCP response: secret redaction could not complete."
+                        )
                     }
                     return mcpResult(id: id, result: ["content": [["type": "text", "text": text]], "isError": false])
                 }
@@ -500,6 +523,18 @@ enum LocalContextAPI {
         default:
             return mcpError(id: id, code: -32601, message: "Unsupported MCP method: \(method)")
         }
+    }
+
+    static func scrubbedRemoteMCPBlockReason(_ jsonUTF8: String) -> String? {
+        guard let data = jsonUTF8.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return "Blocked Remote MCP response: redacted payload could not be verified."
+        }
+        if let obj = parsed as? [String: Any],
+           (obj["error"] as? String) == "remote_mcp_redaction_failed" {
+            return "Blocked Remote MCP response: unredactable secret pattern detected."
+        }
+        return nil
     }
 
     private static func mcpTool(_ name: String, _ desc: String, required: [String] = [], props: [String: Any] = [:]) -> [String: Any] {
@@ -755,7 +790,11 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_") || name.hasPrefix("cloak_swarm_")) {
+        if isRemote && (name == "cloak_pack_rehearse_handoff"
+            || name == "cloak_poidh_propose_tx"
+            || name.hasPrefix("cloak_darkbloom_")
+            || name.hasPrefix("cloak_swarm_")
+            || name.hasPrefix("cloak_visa_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
@@ -769,7 +808,8 @@ enum LocalContextAPI {
              "cloak_science_reconcile_op", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request",
              "cloak_imd_propose_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission",
              "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
-             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache": [.writeDrafts]
+             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache",
+             "cloak_visa_draft_save", "cloak_visa_propose_submission": [.writeDrafts]
         case "cloak_zama_propose_payment": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]
@@ -867,6 +907,15 @@ enum LocalContextAPI {
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
                 } else if name == "cloak_zama_propose_payment" {
                     probe = (args["rationale"] as? String) ?? ""
+                } else if name == "cloak_visa_draft_save"
+                    || name == "cloak_visa_propose_submission"
+                    || name == "cloak_visa_review_draft" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
+                    let textPart = (args["text"] as? String) ?? ""
+                    let rationalePart = (args["rationale"] as? String) ?? ""
+                    let titlePart = (args["title"] as? String) ?? ""
+                    probe = "\(titlePart) \(textPart) \(rationalePart)"
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {
                     probe = nil
                 }
