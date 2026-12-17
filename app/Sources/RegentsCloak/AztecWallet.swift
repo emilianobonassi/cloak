@@ -147,6 +147,11 @@ final class AztecWallet {
         return created
     }
 
+    static let handoffUpdatedNotification = Notification.Name("sh.regents.cloak.aztec.handoffUpdated")
+    static let sharedHandoffStore = AztecZkTlsHandoffStore(
+        fileURL: Places.support.appending(path: "Aztec Wallet/revolut-zktls-handoffs.json")
+    )
+
     private(set) var network: AztecNetwork = .testnet
     private(set) var hasWallet = false
     private(set) var account: AztecAccountSummary?
@@ -173,6 +178,10 @@ final class AztecWallet {
     private(set) var zkMoneyOxideStatus: ZkMoneyOxideVerification?
     private(set) var zkMoneyInspectedLink: ZkMoneyInspectedLink?
     private(set) var zkMoneyRequestLink: String?
+    private(set) var revolutHandoffs: [AztecZkTlsHandoffSession] = []
+    private(set) var handoffRevision: UInt64 = 0
+    private(set) var isVisible = false
+    var revolutHandoffError: String?
     var zkMoneyError: String?
     var lastError: String?
 
@@ -233,6 +242,7 @@ final class AztecWallet {
         zkMoneyOxideStatus: ZkMoneyOxideVerification? = nil,
         zkMoneyInspectedLink: ZkMoneyInspectedLink? = nil,
         zkMoneyRequestLink: String? = nil,
+        revolutHandoffs: [AztecZkTlsHandoffSession] = [],
         zkMoneyError: String? = nil,
         lastError: String? = nil
     ) {
@@ -257,6 +267,7 @@ final class AztecWallet {
         self.zkMoneyOxideStatus = zkMoneyOxideStatus
         self.zkMoneyInspectedLink = zkMoneyInspectedLink
         self.zkMoneyRequestLink = zkMoneyRequestLink
+        self.revolutHandoffs = revolutHandoffs
         self.zkMoneyError = zkMoneyError
         self.lastError = lastError
     }
@@ -341,8 +352,221 @@ final class AztecWallet {
             recentTxCount: balances?.recentTransactions.count ?? 0,
             busy: busy,
             proving: proving,
-            oxideVerified: zkMoneyOxideStatus?.pcr0MatchesOnChain == true
+            oxideVerified: zkMoneyOxideStatus?.pcr0MatchesOnChain == true,
+            pendingHandoffCount: revolutHandoffs.filter { !$0.status.isTerminal }.count
         )
+    }
+
+    /// Side-effect-free companion summary for paired Regents Mobile (`GET /v1/wallets/summary`).
+    static func readOnlyCompanionSummary() -> AztecCompanionSummary {
+        let pending = sharedHandoffStore.pendingCount()
+        if let existing = _shared {
+            let status: String = if !existing.online { "offline" }
+                else if existing.account != nil { "ready" }
+                else if !existing.hasLocalHelperBinary { "pack_pending" }
+                else if existing.hasWallet { "locked" }
+                else { "not_configured" }
+            let torConnected = !(Launch.supervisor.torSocket ?? "").isEmpty
+            let tor: String = if !existing.online { "offline" }
+                else if existing.torBootstrapping { "bootstrapping" }
+                else if existing.network == .sandbox { "direct" }
+                else if torConnected { "connected" }
+                else { "offline" }
+            let firstToken = existing.balances?.spendablePrivate?.first?.symbol ?? "OXDAI"
+            return AztecCompanionSummary(
+                status: status,
+                network: AztecZkTlsPrivacyGuard.wireNetwork(for: existing.network),
+                isPreviewNetwork: existing.network != .mainnet,
+                pxeReady: existing.balances?.proverActive == true,
+                torPosture: tor,
+                noteCount: existing.balances?.spendablePrivate?.count ?? 0,
+                shieldedBalanceText: existing.fundedTokenCount > 0 ? "\(firstToken) shielded" : nil,
+                assetSymbol: firstToken,
+                aztecAddressShort: AztecZkTlsPrivacyGuard.shortAztecAddress(existing.account?.accountAddress),
+                revolutRailEnabled: AztecZkTlsPrivacyGuard.isPreviewStubEnabled && existing.online,
+                pendingHandoffCount: AztecZkTlsPrivacyGuard.isPreviewStubEnabled ? pending : 0
+            )
+        }
+        let settings = AppSettings.standard
+        let decision = AztecBrokerPolicy.decide(
+            profile: settings.effectiveSecurityProfile,
+            offlineSessionEnforced: settings.offlineSessionEnforced
+        )
+        let online = decision != .offline
+        let packReady = Launch.supervisor.runtimePacks.state(for: .aztec).isReady
+        let dbPath = Places.support.appending(path: "Aztec Wallet/testnet/custody.sqlite").path
+        let hasWallet = FileManager.default.fileExists(atPath: dbPath)
+            && ((try? AztecWalletVault().exists(network: .testnet)) ?? false)
+        let status: String = if !online { "offline" }
+            else if !packReady { "pack_pending" }
+            else if hasWallet { "locked" }
+            else { "not_configured" }
+        return AztecCompanionSummary(
+            status: status,
+            network: "aztec-testnet",
+            isPreviewNetwork: true,
+            pxeReady: false,
+            torPosture: (online && !(Launch.supervisor.torSocket ?? "").isEmpty) ? "connected" : "offline",
+            noteCount: 0,
+            shieldedBalanceText: nil,
+            assetSymbol: "OXDAI",
+            aztecAddressShort: nil,
+            revolutRailEnabled: AztecZkTlsPrivacyGuard.isPreviewStubEnabled && online,
+            pendingHandoffCount: AztecZkTlsPrivacyGuard.isPreviewStubEnabled ? pending : 0
+        )
+    }
+
+    func setVisible(_ visible: Bool) {
+        isVisible = visible
+        if visible {
+            refreshLocalPresence()
+            reloadRevolutHandoffs()
+        } else {
+            cancelActiveNetworkWork()
+            stopTemporaryPackTorIfIdle()
+        }
+    }
+
+    func reloadRevolutHandoffs() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        revolutHandoffs = Self.sharedHandoffStore.listSessions()
+        handoffRevision &+= 1
+    }
+
+    func createRevolutHandoff(
+        action: AztecZkTlsAction = .fund,
+        currency: AztecFiatCurrency,
+        amountDecimal: String,
+        targetAsset: AztecTargetAsset,
+        scheme: AztecZkTlsScheme,
+        revtag: String,
+        memo: String
+    ) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard AztecZkTlsPrivacyGuard.isPreviewStubEnabled else { return }
+        revolutHandoffError = nil
+        guard let minorStr = AztecAmountFormatter.parseDecimalToAtomic(amountDecimal, decimals: 2),
+              let minor = Int(minorStr) else {
+            revolutHandoffError = "Enter a valid positive fiat amount (e.g. 40.00)."
+            return
+        }
+        guard let fp = AppDelegate.current?.conversations.phone.currentFingerprint,
+              AztecZkTlsPrivacyGuard.isValidNonZeroFingerprint(fp) else {
+            revolutHandoffError = "Pair Regents Mobile in Settings before creating a handoff QR."
+            return
+        }
+        let wireNet = AztecZkTlsPrivacyGuard.wireNetwork(for: network)
+        let desktopTorRouted = online && !(Launch.supervisor.torSocket ?? "").isEmpty
+        let req = AztecZkTlsCreateRequest(
+            action: action,
+            fiatCurrency: currency,
+            fiatAmountMinor: minor,
+            targetAsset: targetAsset,
+            network: wireNet,
+            zkTlsScheme: scheme,
+            revolutRevtag: revtag.isEmpty ? nil : revtag,
+            memoTag: memo.isEmpty ? nil : memo
+        )
+        do {
+            _ = try Self.sharedHandoffStore.createSession(
+                req,
+                recipientAddress: account?.accountAddress,
+                desktopFingerprint: fp,
+                torRouted: desktopTorRouted
+            )
+            reloadRevolutHandoffs()
+        } catch {
+            revolutHandoffError = error.localizedDescription
+        }
+    }
+
+    func approveRevolutHandoffLocally(sessionId: String) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard AztecZkTlsPrivacyGuard.isPreviewStubEnabled else { return }
+        revolutHandoffError = nil
+        let expectedLock = lockGen
+        let expectedSession = sessionGen
+        let expectedRoute = routeEpoch
+        let expectedRev = handoffRevision
+        guard let target = revolutHandoffs.first(where: { $0.sessionId == sessionId }),
+              target.status == .awaitingDesktopApproval,
+              let approvalId = target.approvalId else { return }
+        let targetRev = target.revision
+        let targetNetwork = target.network
+        guard let livePolicy = AgentHomeStore.shared.livePolicy,
+              livePolicy.policyEpoch > 0,
+              let authHash = livePolicy.authoritativeHash else {
+            revolutHandoffError = "Live policy snapshot unavailable; refresh policy and try again."
+            return
+        }
+        if targetNetwork == "aztec-testnet", !(online && !(Launch.supervisor.torSocket ?? "").isEmpty) {
+            revolutHandoffError = "Aztec Testnet approval requires an active Tor connection."
+            return
+        }
+        do {
+            try await OwnerAuth.authenticateForSigning(
+                reason: "approve Revolut zkTLS -> Private Aztec preview stub",
+                bypassGrace: true
+            )
+            guard lockGen == expectedLock,
+                  sessionGen == expectedSession,
+                  routeEpoch == expectedRoute,
+                  handoffRevision == expectedRev else {
+                if lockGen == expectedLock {
+                    revolutHandoffError = "Wallet state changed during authentication; review and retry."
+                }
+                return
+            }
+            guard let postPolicy = AgentHomeStore.shared.livePolicy,
+                  postPolicy.policyEpoch == livePolicy.policyEpoch,
+                  postPolicy.authoritativeHash == authHash else {
+                revolutHandoffError = "Security policy changed during authentication; review and retry."
+                return
+            }
+            if targetNetwork == "aztec-testnet", !(online && !(Launch.supervisor.torSocket ?? "").isEmpty) {
+                revolutHandoffError = "Tor connection changed during authentication; reconnect Tor and retry."
+                return
+            }
+            guard let liveSession = Self.sharedHandoffStore.session(id: sessionId),
+                  liveSession.revision == targetRev,
+                  liveSession.status == .awaitingDesktopApproval else {
+                revolutHandoffError = "Handoff session changed during authentication; review and retry."
+                reloadRevolutHandoffs()
+                return
+            }
+            _ = try Self.sharedHandoffStore.reconcileApproval(approvalId: approvalId, approved: true)
+            if let uuid = UUID(uuidString: approvalId) {
+                try? await AppDelegate.current?.conversations.phone.cancelRemoteApproval(id: uuid)
+            }
+            guard lockGen == expectedLock else { return }
+            reloadRevolutHandoffs()
+        } catch {
+            if lockGen == expectedLock { revolutHandoffError = error.localizedDescription }
+        }
+    }
+
+    func cancelRevolutHandoff(sessionId: String) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard AztecZkTlsPrivacyGuard.isPreviewStubEnabled else { return }
+        revolutHandoffError = nil
+        let approvalId = revolutHandoffs.first(where: { $0.sessionId == sessionId })?.approvalId
+        do {
+            _ = try Self.sharedHandoffStore.cancelSession(sessionId: sessionId)
+            reloadRevolutHandoffs()
+            if let approvalId, let uuid = UUID(uuidString: approvalId) {
+                Task { try? await AppDelegate.current?.conversations.phone.cancelRemoteApproval(id: uuid) }
+            }
+        } catch {
+            revolutHandoffError = error.localizedDescription
+        }
     }
 
     var actionGraph: AztecActionGraph {
@@ -379,7 +603,8 @@ final class AztecWallet {
                 packBusy: packState.isBusy,
                 hasLocalHelperBinary: packState.isReady,
                 hasWallet: hasKey && hasDB,
-                accountOpen: false
+                accountOpen: false,
+                pendingHandoffCount: sharedHandoffStore.pendingCount()
             )
         }
         return AztecActionGraph.evaluate(input).toAgentJSON(
@@ -523,6 +748,7 @@ final class AztecWallet {
         zkMoneyInspectedLink = nil
         zkMoneyRequestLink = nil
         zkMoneyError = nil
+        revolutHandoffError = nil
         cancelActiveNetworkWork()
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         if let eng = engine {

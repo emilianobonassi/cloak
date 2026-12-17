@@ -86,6 +86,7 @@
         { "url": "https://app.visacli.sh/docs/client-integrations" },
         { "url": "https://app.visacli.sh/agents" },
         { "url": "https://app.visacli.sh/wallet" },
+        { "url": "https://wallet.zk.money" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

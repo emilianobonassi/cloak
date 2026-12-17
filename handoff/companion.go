@@ -43,9 +43,10 @@ var (
 	allowedApprovalStages = map[string]bool{
 		"claimOrFund": true, "finalPublish": true, "execute": true, "configure": true,
 	}
-	allowedCapabilities     = map[string]bool{
+	allowedCapabilities = map[string]bool{
 		"chat": true, "stream": true, "models": true, "embeddings": true, "decisions": true,
 		"wallets": true, "approvals": true, "control": true, "screenshots": true, "transfers": true,
+		"aztec-zktls": true,
 	}
 	errStreamLeakBlocked = errors.New("response blocked by privacy leak guard")
 )
@@ -584,6 +585,20 @@ type shieldedWalletSummary struct {
 	IsAvailable         bool    `json:"isAvailable"`
 }
 
+type aztecWalletSummary struct {
+	Status              string  `json:"status"`
+	Network             string  `json:"network"`
+	IsPreviewNetwork    bool    `json:"isPreviewNetwork"`
+	PxeReady            bool    `json:"pxeReady"`
+	TorPosture          string  `json:"torPosture"`
+	NoteCount           int     `json:"noteCount"`
+	ShieldedBalanceText *string `json:"shieldedBalanceText,omitempty"`
+	AssetSymbol         *string `json:"assetSymbol,omitempty"`
+	AztecAddressShort   *string `json:"aztecAddressShort,omitempty"`
+	RevolutRailEnabled  bool    `json:"revolutRailEnabled"`
+	PendingHandoffCount int     `json:"pendingHandoffCount"`
+}
+
 type walletSummary struct {
 	Version                int                    `json:"version"`
 	GeneratedAt            string                 `json:"generatedAt"`
@@ -597,18 +612,21 @@ type walletSummary struct {
 	Venice                 veniceWalletSummary    `json:"venice"`
 	Arc                    arcBridgeSummary       `json:"arc"`
 	Shielded               shieldedWalletSummary  `json:"shielded"`
+	Aztec                  *aztecWalletSummary    `json:"aztec,omitempty"`
 }
 
 var (
 	allowedWalletStatuses   = map[string]bool{"ready": true, "low": true, "not_created": true, "checking": true, "error": true, "disabled": true}
 	allowedArcStatuses      = map[string]bool{"idle": true, "bridging": true, "pending_attestation": true, "not_created": true, "disabled": true}
 	allowedShieldedStatuses = map[string]bool{"ready": true, "locked": true, "not_configured": true, "disabled": true}
+	allowedAztecStatuses    = map[string]bool{"ready": true, "locked": true, "pack_pending": true, "not_configured": true, "offline": true}
+	allowedAztecNetworks    = map[string]bool{"aztec-sandbox": true, "aztec-testnet": true}
 	allowedTorPostures      = map[string]bool{"offline": true, "bootstrapping": true, "connected": true, "direct": true}
 	allowedSecurityProfiles = map[string]bool{"localOnly": true, "anonCloud": true, "privateCloud": true}
 	allowedApprovalKinds    = map[string]bool{
 		"arc_bridge": true, "shielded_withdrawal": true, "spend_cap_override": true, "wallet_transfer": true,
 		"railgun_shielded": true, "privacy_pools_v2": true, "zkapi_credential": true, "pq_frame_tx": true,
-		"taskmarket_action": true,
+		"taskmarket_action": true, "aztec_zktls_fund": true, "aztec_zktls_claim": true,
 	}
 	allowedASPStatuses = map[string]bool{"": true, "verified": true, "pending": true, "not_applicable": true}
 	allowedVaultWalletKinds = map[string]bool{"venice": true, "surplus": true, "tempo": true, "arc": true}
@@ -654,6 +672,10 @@ func validateWalletSummary(w *walletSummary) ([]byte, error) {
 			!walletDisabled(w.Venice.Status, w.Venice.DepositAddress, w.Venice.TotalMicroUSD) ||
 			!walletDisabled(w.Arc.Status, w.Arc.DepositAddress, w.Arc.TotalMicroUSD)):
 		return nil, errors.New("cloud wallets must be disabled under restricted security profile")
+	case w.Aztec != nil && (!allowedAztecStatuses[w.Aztec.Status] || !allowedAztecNetworks[w.Aztec.Network] ||
+		!allowedTorPostures[w.Aztec.TorPosture] || w.Aztec.NoteCount < 0 || w.Aztec.PendingHandoffCount < 0 ||
+		(w.Aztec.AztecAddressShort != nil && len(*w.Aztec.AztecAddressShort) > 16)):
+		return nil, errors.New("invalid aztec wallet summary")
 	}
 	return marshalRedacted(w, "wallet summary failed redaction check")
 }
@@ -700,57 +722,107 @@ func validateOptionalPrivacyMetadata(kind string, meta *approvalPrivacyMetadata)
 	return nil
 }
 
+type aztecZkTlsApprovalMetadata struct {
+	ProtocolBadge       string   `json:"protocolBadge"`
+	Network             string   `json:"network"`
+	IsPreviewNetwork    bool     `json:"isPreviewNetwork"`
+	FiatRail            string   `json:"fiatRail"`
+	FiatAmountDisplay   string   `json:"fiatAmountDisplay"`
+	ZkTlsScheme         string   `json:"zkTlsScheme"`
+	NotaryLabel         string   `json:"notaryLabel"`
+	ProofCommitment     string   `json:"proofCommitment"`
+	NullifierHash       string   `json:"nullifierHash"`
+	AztecRecipientShort *string  `json:"aztecRecipientShort,omitempty"`
+	TorRouted           bool     `json:"torRouted"`
+	LocalProofVerified  bool     `json:"localProofVerified"`
+	Warnings            []string `json:"warnings"`
+}
+
+func validSha256Prefixed(raw string) bool {
+	return strings.HasPrefix(raw, "sha256:") && len(raw) == 71 && sha256HexRegex.MatchString(raw[7:])
+}
+
+func validateOptionalAztecZkTlsMetadata(kind string, meta *aztecZkTlsApprovalMetadata) error {
+	isAztecKind := kind == "aztec_zktls_fund" || kind == "aztec_zktls_claim"
+	if meta == nil {
+		if isAztecKind {
+			return errors.New("aztec zkTLS approval requires aztecZkTlsMetadata")
+		}
+		return nil
+	}
+	if !allowedAztecNetworks[meta.Network] || !meta.IsPreviewNetwork {
+		return errors.New("aztec zkTLS approval requires preview network")
+	}
+	if !validSha256Prefixed(meta.ProofCommitment) || !validSha256Prefixed(meta.NullifierHash) {
+		return errors.New("aztec zkTLS approval requires sha256-prefixed proofCommitment and nullifierHash")
+	}
+	if meta.Network == "aztec-testnet" && !meta.TorRouted {
+		return errors.New("aztec testnet zkTLS approval requires Tor routing")
+	}
+	if meta.AztecRecipientShort != nil && len(strings.TrimSpace(*meta.AztecRecipientShort)) > 16 {
+		return errors.New("aztecRecipientShort exceeds 16 chars")
+	}
+	if len(meta.Warnings) > 8 || !nonEmptyBounded(meta.ProtocolBadge, 128) ||
+		!nonEmptyBounded(meta.FiatRail, 32) || !nonEmptyBounded(meta.FiatAmountDisplay, 48) ||
+		!nonEmptyBounded(meta.ZkTlsScheme, 48) || !nonEmptyBounded(meta.NotaryLabel, 128) {
+		return errors.New("invalid aztec zkTLS metadata fields")
+	}
+	return nil
+}
+
 type approvalCreateInput struct {
-	ID                   string                   `json:"id"`
-	Kind                 string                   `json:"kind"`
-	Title                string                   `json:"title"`
-	Summary              string                   `json:"summary"`
-	AmountMicroUSD       uint64                   `json:"amountMicroUSD"`
-	FormattedAmount      string                   `json:"formattedAmount"`
-	SourceRail           string                   `json:"sourceRail"`
-	DestinationRail      string                   `json:"destinationRail"`
-	DestinationAddress   *string                  `json:"destinationAddress,omitempty"`
-	Reason               string                   `json:"reason"`
-	TTLSeconds           int                      `json:"ttlSeconds,omitempty"`
-	PrivacyMetadata      *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
-	SchemaVersion        uint32                   `json:"schemaVersion,omitempty"`
-	Stage                string                   `json:"stage,omitempty"`
-	ArtifactOrArgsSha256 string                   `json:"artifactOrArgsSha256,omitempty"`
-	Currency             string                   `json:"currency,omitempty"`
-	PolicyEpoch          uint64                   `json:"policyEpoch,omitempty"`
-	PostureHash          string                   `json:"postureHash,omitempty"`
-	ApprovingPrincipalID string                   `json:"approvingPrincipalId,omitempty"`
+	ID                   string                      `json:"id"`
+	Kind                 string                      `json:"kind"`
+	Title                string                      `json:"title"`
+	Summary              string                      `json:"summary"`
+	AmountMicroUSD       uint64                      `json:"amountMicroUSD"`
+	FormattedAmount      string                      `json:"formattedAmount"`
+	SourceRail           string                      `json:"sourceRail"`
+	DestinationRail      string                      `json:"destinationRail"`
+	DestinationAddress   *string                     `json:"destinationAddress,omitempty"`
+	Reason               string                      `json:"reason"`
+	TTLSeconds           int                         `json:"ttlSeconds,omitempty"`
+	PrivacyMetadata      *approvalPrivacyMetadata    `json:"privacyMetadata,omitempty"`
+	AztecZkTlsMetadata   *aztecZkTlsApprovalMetadata `json:"aztecZkTlsMetadata,omitempty"`
+	SchemaVersion        uint32                      `json:"schemaVersion,omitempty"`
+	Stage                string                      `json:"stage,omitempty"`
+	ArtifactOrArgsSha256 string                      `json:"artifactOrArgsSha256,omitempty"`
+	Currency             string                      `json:"currency,omitempty"`
+	PolicyEpoch          uint64                      `json:"policyEpoch,omitempty"`
+	PostureHash          string                      `json:"postureHash,omitempty"`
+	ApprovingPrincipalID string                      `json:"approvingPrincipalId,omitempty"`
 }
 
 type approvalRecord struct {
-	ID                   string                   `json:"id"`
-	Kind                 string                   `json:"kind"`
-	Title                string                   `json:"title"`
-	Summary              string                   `json:"summary"`
-	AmountMicroUSD       uint64                   `json:"amountMicroUSD"`
-	FormattedAmount      string                   `json:"formattedAmount"`
-	SourceRail           string                   `json:"sourceRail"`
-	DestinationRail      string                   `json:"destinationRail"`
-	DestinationAddress   *string                  `json:"destinationAddress"`
-	Reason               string                   `json:"reason"`
-	DeviceName           string                   `json:"deviceName"`
-	Status               string                   `json:"status"`
-	CreatedAt            string                   `json:"createdAt"`
-	ExpiresAt            string                   `json:"expiresAt"`
-	ChallengeNonce       string                   `json:"challengeNonce"`
-	PrivacyMetadata      *approvalPrivacyMetadata `json:"privacyMetadata,omitempty"`
-	SchemaVersion        uint32                   `json:"schemaVersion,omitempty"`
-	Stage                string                   `json:"stage,omitempty"`
-	ArtifactOrArgsSha256 string                   `json:"artifactOrArgsSha256,omitempty"`
-	Currency             string                   `json:"currency,omitempty"`
-	PolicyEpoch          uint64                   `json:"policyEpoch,omitempty"`
-	PostureHash          string                   `json:"postureHash,omitempty"`
-	ApprovingPrincipalID string                   `json:"approvingPrincipalId,omitempty"`
-	DecidedAt            *string                  `json:"decidedAt,omitempty"`
-	DecidedByDevice      *string                  `json:"decidedByDevice,omitempty"`
-	BiometricVerified    bool                     `json:"biometricVerified,omitempty"`
-	Signature            *string                  `json:"signature,omitempty"`
-	Note                 *string                  `json:"note,omitempty"`
+	ID                   string                      `json:"id"`
+	Kind                 string                      `json:"kind"`
+	Title                string                      `json:"title"`
+	Summary              string                      `json:"summary"`
+	AmountMicroUSD       uint64                      `json:"amountMicroUSD"`
+	FormattedAmount      string                      `json:"formattedAmount"`
+	SourceRail           string                      `json:"sourceRail"`
+	DestinationRail      string                      `json:"destinationRail"`
+	DestinationAddress   *string                     `json:"destinationAddress"`
+	Reason               string                      `json:"reason"`
+	DeviceName           string                      `json:"deviceName"`
+	Status               string                      `json:"status"`
+	CreatedAt            string                      `json:"createdAt"`
+	ExpiresAt            string                      `json:"expiresAt"`
+	ChallengeNonce       string                      `json:"challengeNonce"`
+	PrivacyMetadata      *approvalPrivacyMetadata    `json:"privacyMetadata,omitempty"`
+	AztecZkTlsMetadata   *aztecZkTlsApprovalMetadata `json:"aztecZkTlsMetadata,omitempty"`
+	SchemaVersion        uint32                      `json:"schemaVersion,omitempty"`
+	Stage                string                      `json:"stage,omitempty"`
+	ArtifactOrArgsSha256 string                      `json:"artifactOrArgsSha256,omitempty"`
+	Currency             string                      `json:"currency,omitempty"`
+	PolicyEpoch          uint64                      `json:"policyEpoch,omitempty"`
+	PostureHash          string                      `json:"postureHash,omitempty"`
+	ApprovingPrincipalID string                      `json:"approvingPrincipalId,omitempty"`
+	DecidedAt            *string                     `json:"decidedAt,omitempty"`
+	DecidedByDevice      *string                     `json:"decidedByDevice,omitempty"`
+	BiometricVerified    bool                        `json:"biometricVerified,omitempty"`
+	Signature            *string                     `json:"signature,omitempty"`
+	Note                 *string                     `json:"note,omitempty"`
 }
 
 type approvalDecisionRequest struct {
@@ -864,6 +936,13 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 	if err := validateOptionalPrivacyMetadata(in.Kind, in.PrivacyMetadata); err != nil {
 		return nil, err
 	}
+	if err := validateOptionalAztecZkTlsMetadata(in.Kind, in.AztecZkTlsMetadata); err != nil {
+		return nil, err
+	}
+	if (in.Kind == "aztec_zktls_fund" || in.Kind == "aztec_zktls_claim") &&
+		(in.SchemaVersion != 3 || in.PolicyEpoch == 0) {
+		return nil, errors.New("aztec zkTLS approval requires ApprovalBindingV3 (schemaVersion 3) and live policyEpoch")
+	}
 	ttl := in.TTLSeconds
 	if ttl == 0 {
 		ttl = 300
@@ -896,7 +975,7 @@ func (s *server) createApprovalLocked(in *approvalCreateInput) (*approvalRecord,
 		DestinationAddress: in.DestinationAddress, Reason: strings.TrimSpace(in.Reason),
 		DeviceName: s.desktop, Status: "pending", CreatedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339), ChallengeNonce: token(),
-		PrivacyMetadata: in.PrivacyMetadata, SchemaVersion: in.SchemaVersion, Stage: in.Stage,
+		PrivacyMetadata: in.PrivacyMetadata, AztecZkTlsMetadata: in.AztecZkTlsMetadata, SchemaVersion: in.SchemaVersion, Stage: in.Stage,
 		ArtifactOrArgsSha256: in.ArtifactOrArgsSha256, Currency: strings.TrimSpace(in.Currency),
 		PolicyEpoch: in.PolicyEpoch, PostureHash: in.PostureHash, ApprovingPrincipalID: strings.TrimSpace(in.ApprovingPrincipalID),
 	}
@@ -1248,6 +1327,7 @@ type companionRequest struct {
 	ControlTaskmarket          *controlTaskmarketRequest          `json:"controlTaskmarket,omitempty"`
 	ControlTaskmarketTaskAction *controlTaskmarketTaskActionRequest `json:"controlTaskmarketTaskAction,omitempty"`
 	ControlTaskmarketTasks     *controlTaskmarketTasksRequest     `json:"controlTaskmarketTasks,omitempty"`
+	AztecSessionID             string                             `json:"aztecSessionId,omitempty"`
 	RawPayload                 json.RawMessage                    `json:"rawPayload,omitempty"`
 	YieldDarkbloom             bool                               `json:"yieldDarkbloom,omitempty"`
 }
@@ -1582,6 +1662,7 @@ type remoteControlStatus struct {
 	ConnectedAppCount int               `json:"connectedAppCount"`
 	Earn              earnStatus        `json:"earn"`
 	Taskmarket        *taskmarketStatus `json:"taskmarket,omitempty"`
+	Capabilities      []string          `json:"capabilities,omitempty"`
 	UpdatedAt         string            `json:"updatedAt"`
 }
 
@@ -1725,7 +1806,99 @@ func validateControlStatus(body []byte) ([]byte, error) {
 	if err := validateTaskmarketStatus(st.Taskmarket); err != nil {
 		return nil, err
 	}
+	if len(st.Capabilities) > 32 {
+		return nil, errors.New("too many control status capabilities")
+	}
 	return marshalRedactedChecked(st, "control status failed redaction check", true)
+}
+
+func (s *server) serveAztecHandoffs(w http.ResponseWriter, r *http.Request, subpath string) {
+	if !s.requirePaired(w, r) {
+		return
+	}
+	s.mu.Lock()
+	locked := s.meshLocked
+	s.mu.Unlock()
+	if locked {
+		writeMeshLockedError(w)
+		return
+	}
+	if desktopPlatform() != "macos" {
+		http.Error(w, `{"error":"aztec_pack_pending","message":"Aztec handoffs require macOS desktop."}`, 501)
+		return
+	}
+	const maxProofBytes = 256 << 10
+	var req companionRequest
+	switch {
+	case r.Method == "GET" && subpath == "handoffs":
+		req.Operation = "aztec-handoffs-list"
+	case r.Method == "POST" && subpath == "handoffs":
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "aztec handoff request exceeds 16 KiB limit", 413)
+				return
+			}
+			http.Error(w, "invalid aztec handoff request", 400)
+			return
+		}
+		if !json.Valid(raw) {
+			http.Error(w, "invalid aztec handoff request", 400)
+			return
+		}
+		req.Operation, req.RawPayload = "aztec-handoff-create", json.RawMessage(raw)
+	case r.Method == "GET" && strings.HasPrefix(subpath, "handoffs/"):
+		sid := strings.TrimPrefix(subpath, "handoffs/")
+		if !uuid.MatchString(sid) {
+			http.NotFound(w, r)
+			return
+		}
+		req.Operation, req.AztecSessionID = "aztec-handoff-get", strings.ToLower(sid)
+	case r.Method == "POST" && strings.HasPrefix(subpath, "handoffs/") && strings.HasSuffix(subpath, "/proof"):
+		sid := strings.TrimSuffix(strings.TrimPrefix(subpath, "handoffs/"), "/proof")
+		if !uuid.MatchString(sid) {
+			http.NotFound(w, r)
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxProofBytes))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "proof payload exceeds 256 KiB limit", 413)
+				return
+			}
+			http.Error(w, "invalid aztec proof payload", 400)
+			return
+		}
+		if !json.Valid(raw) {
+			http.Error(w, "invalid aztec proof payload", 400)
+			return
+		}
+		req.Operation, req.AztecSessionID, req.RawPayload = "aztec-handoff-proof", strings.ToLower(sid), json.RawMessage(raw)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	deviceHash, ok := s.requireUnlockedPairedLocked(w, r)
+	if !ok {
+		return
+	}
+	res, ok := s.dispatchCompanionLocked(w, r, 10*time.Second, 503, "Cloak Desktop is unavailable", req)
+	if !ok {
+		return
+	}
+	if res.Code < 200 || res.Code >= 300 {
+		writeCompanionErr(w, deviceHash, res, true, true)
+		return
+	}
+	if !json.Valid(res.Body) || len(res.Body) > maxBody ||
+		containsForbiddenLeak(txHashFieldRegex.ReplaceAllString(string(res.Body), `"txHash":"<tx>"`)) {
+		http.Error(w, "aztec handoff response failed redaction check", 500)
+		return
+	}
+	writeSignedJSON(w, res.Code, deviceHash, res.Body)
 }
 
 func (s *server) serveControl(w http.ResponseWriter, r *http.Request, subpath string) {

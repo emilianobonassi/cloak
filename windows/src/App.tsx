@@ -105,10 +105,12 @@ function MainShell() {
   const tourOpen = activeOverlay?.kind === "tour", bugReportOpen = activeOverlay?.kind === "bugReport";
   const [trustProofsRequestSeq, setTrustProofsRequestSeq] = useState(0), [phonePairRequestSeq, setPhonePairRequestSeq] = useState(0), [chatRequest, setChatRequest] = useState<ChatOpenRequest | null>(null);
   const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, regents: null, settings: null });
-  const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | null>(() =>
-    import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : null
-  );
-  const selectPrivateFundsRail = (rail?: "evm" | "zcash") => {
+  const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | "aztec" | null>(() => {
+    if (!import.meta.env.DEV || typeof window === "undefined") return null;
+    const param = new URLSearchParams(window.location.search).get("rail");
+    return param === "zcash" || param === "aztec" ? param : null;
+  });
+  const selectPrivateFundsRail = (rail?: "evm" | "zcash" | "aztec") => {
     setPrivateFundsRail(document.hidden ? null : rail ?? null);
   };
   useEffect(() => {

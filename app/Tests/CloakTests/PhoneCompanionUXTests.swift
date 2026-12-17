@@ -249,7 +249,10 @@ struct PhoneCompanionUXTests {
     @Test("Approval policy fails closed to local confirmation when device is revoked or unpaired")
     func approvalPolicyRevocationFallback() {
         let policy = CloakRemoteApprovalPolicy()
-        for kind in [CloakRemoteApprovalKind.taskmarketAction, .shieldedWithdrawal, .railgunShielded, .privacyPoolsV2, .zkapiCredential, .pqFrameTx] {
+        for kind in [
+            CloakRemoteApprovalKind.taskmarketAction, .shieldedWithdrawal, .railgunShielded,
+            .privacyPoolsV2, .zkapiCredential, .pqFrameTx, .aztecZkTlsFund, .aztecZkTlsClaim,
+        ] {
             if case .requireRemoteFaceID = policy.evaluate(kind: kind, amountMicroUSD: 1_000_000, spentTodayMicroUSD: 0, isPhonePaired: true) {
             } else {
                 Issue.record("Expected remote biometric confirmation for \(kind.rawValue) when paired")
@@ -259,6 +262,9 @@ struct PhoneCompanionUXTests {
                 Issue.record("Expected local confirmation fallback for \(kind.rawValue) after revocation")
             }
         }
+        #expect(CloakRemoteApprovalKind.aztecZkTlsFund.isPrivateMoneyRail)
+        #expect(CloakRemoteApprovalKind.aztecZkTlsClaim.isPrivateMoneyRail)
+        #expect(CloakBonjourConstants.capabilities.contains("aztec-zktls"))
     }
 
     // MARK: - 4. Break-UI Worst-Case Inputs & Transcript Bounds

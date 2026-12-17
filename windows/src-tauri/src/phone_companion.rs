@@ -443,6 +443,13 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
             Some(_) => json_resp(403, &json!({ "error": "security_profile_escalation_blocked", "message": "Remote mobile control can only lock Cloak Desktop to Local only." })),
             None => (400, None),
         },
+        "aztec-handoffs-list" | "aztec-handoff-get" | "aztec-handoff-create" | "aztec-handoff-proof" => json_resp(
+            501,
+            &json!({
+                "error": "aztec_pack_pending",
+                "message": "Aztec Revolut zkTLS handoffs are preview-only on Windows/Linux until the runtime pack ships.",
+            }),
+        ),
         _ => (404, None),
     };
     (code, body, false)
@@ -486,6 +493,7 @@ async fn build_control_status_json(runtime: &Arc<CloakRuntime>) -> Value {
             { "id": "darkbloom", "name": "Darkbloom", "status": "unavailable", "canControl": false, "pausedByQoS": false, "requestsServed": 0, "settlement": "0% Regents cut · EigenLayer", "detail": "Idle compute serving currently requires macOS 27+ Apple silicon" },
             { "id": "antseed", "name": "Antseed", "status": "coming_soon", "canControl": false, "pausedByQoS": false, "requestsServed": 0, "settlement": "P2P USDC on Base", "detail": "Peer-to-peer AI inference marketplace" },
         ]},
+        "capabilities": ["wallets", "approvals", "guardian", "chat", "screenshots", "transfers", "control", "earn"],
         "updatedAt": now_rfc3339(),
     });
     if let Some(tm_val) = tm.and_then(|t| serde_json::to_value(t).ok()) { payload["taskmarket"] = tm_val; }
@@ -614,6 +622,19 @@ fn build_wallet_summary_json(
         "venice": { "status": v_st, "billingMode": v_bill, "chainID": 8453u64, "network": "Base", "asset": "USDC", "depositAddress": venice, "walletBalanceMicroUSD": v_w, "usdCreditMicroUSD": 0u64, "diemCreditMicroUSD": 0u64, "totalMicroUSD": v_w, "canRefill": venice.is_some() },
         "arc": { "status": a_st, "chainID": 5042u64, "network": "Arc", "asset": "USDC", "depositAddress": arc, "erc20BalanceMicroUSD": a_erc20, "gatewayBalanceMicroUSD": 0u64, "totalMicroUSD": a_erc20, "pendingCCTPBurns": a_burns, "bridgeAvailable": arc.is_some(), "canRefill": arc.is_some() },
         "shielded": { "status": "not_configured", "network": "Ethereum", "chainID": 1u64, "torPosture": "offline", "noteCount": 0, "shieldedBalanceText": Value::Null, "isAvailable": false },
+        "aztec": {
+            "status": if security_profile == "localOnly" { "offline" } else { "pack_pending" },
+            "network": "aztec-testnet",
+            "isPreviewNetwork": true,
+            "pxeReady": false,
+            "torPosture": "offline",
+            "noteCount": 0,
+            "shieldedBalanceText": Value::Null,
+            "assetSymbol": "OXDAI",
+            "aztecAddressShort": Value::Null,
+            "revolutRailEnabled": false,
+            "pendingHandoffCount": 0,
+        },
     })
 }
 fn build_restricted_wallet_summary_json(device_name: &str, generated_at: &str, profile: SecurityProfile) -> Value {

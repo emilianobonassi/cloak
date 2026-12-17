@@ -76,6 +76,7 @@ struct AztecWalletView: View {
     private static let customTokenTag = "__custom__"
 
     var previewWallet: AztecWallet? = nil
+    var isVisible = true
     var onOpenEvmWallet: (() -> Void)? = nil
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var breakUI = BreakUIStore.shared
@@ -88,14 +89,25 @@ struct AztecWalletView: View {
     @State private var showAdvancedFees = false
     @State private var activityQuery = ""
     @State private var permissionsQuery = ""
+    #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
+    @State private var handoffsQuery = ""
+    @State private var revCurrency: AztecFiatCurrency = .eur
+    @State private var revAmountInput = "40.00"
+    @State private var revTargetAsset: AztecTargetAsset = .oxdai
+    @State private var revScheme: AztecZkTlsScheme = .peerTeeNitroV3
+    @State private var revTagInput = ""
+    @State private var revMemoInput = ""
+    #endif
     @State private var activeSheet: AztecWalletSheet?
 
     init(
         previewWallet: AztecWallet? = nil,
+        isVisible: Bool = true,
         onOpenEvmWallet: (() -> Void)? = nil,
         initialTab: AztecTab = .zkMoney
     ) {
         self.previewWallet = previewWallet
+        self.isVisible = isVisible
         self.onOpenEvmWallet = onOpenEvmWallet
         _selectedTab = State(initialValue: initialTab)
         let firstAddr = (previewWallet ?? AztecWallet.shared).availableTokens.first?.l2TokenAddress ?? ""
@@ -329,8 +341,17 @@ struct AztecWalletView: View {
         .contentMargins(.top, 8, for: .scrollContent)
         .textSelection(.enabled)
         .task {
-            wallet.refreshLocalPresence()
+            wallet.setVisible(isVisible)
             syncDefaultTokenTags()
+        }
+        .onChange(of: isVisible) { _, visible in
+            wallet.setVisible(visible)
+        }
+        .onDisappear {
+            wallet.setVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AztecWallet.handoffUpdatedNotification)) { _ in
+            wallet.reloadRevolutHandoffs()
         }
         .onChange(of: wallet.network) { _, _ in
             resetDrafts(includeReceive: true)
@@ -869,6 +890,98 @@ struct AztecWalletView: View {
             }
         }
 
+        #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
+        Section("Revolut -> Private Aztec (Unverified Preview Stub)") {
+            CaptionNote(
+                "Dev-only preview stub: desktop validates SHA-256 commitment binding only (no cryptographic zkTLS verifier "
+                    + "or live Aztec PXE settlement yet). Approving records an Approved (Preview Stub) state locally."
+            )
+            if let err = wallet.revolutHandoffError {
+                ShieldedWalletProblemText(message: err)
+            }
+            AdaptiveSegmentedPicker(title: "Currency", selection: $revCurrency) {
+                ForEach(AztecFiatCurrency.allCases) { cur in
+                    Text(cur.rawValue).tag(cur)
+                }
+            }
+            AdaptiveSegmentedPicker(title: "Target Asset", selection: $revTargetAsset) {
+                ForEach(AztecTargetAsset.allCases) { asset in
+                    Text(asset.rawValue).tag(asset)
+                }
+            }
+            TextField("Fiat Amount (\(revCurrency.rawValue))", text: $revAmountInput, prompt: Text("e.g. 40.00"))
+                .monospacedDigit()
+            Picker("zkTLS Verifier", selection: $revScheme) {
+                ForEach(AztecZkTlsScheme.allCases) { s in
+                    Text(s.displayLabel).tag(s)
+                }
+            }
+            .pickerStyle(.menu)
+            TextField("Maker @revtag (Optional)", text: $revTagInput, prompt: Text("Leave blank to select on Mobile"))
+                .monospaced()
+            TextField("Label (Optional)", text: $revMemoInput, prompt: Text("e.g. Private top-up"))
+            TMFlowLayout(spacing: 8) {
+                Button("Create Mobile Handoff QR") {
+                    wallet.createRevolutHandoff(
+                        currency: revCurrency,
+                        amountDecimal: revAmountInput,
+                        targetAsset: revTargetAsset,
+                        scheme: revScheme,
+                        revtag: revTagInput,
+                        memo: revMemoInput
+                    )
+                }
+                .buttonStyle(.cloakProminent)
+                .controlSize(.small)
+                .disabled(
+                    (wallet.network == .testnet && !wallet.online)
+                        || revAmountInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+            if wallet.network == .testnet && !wallet.online {
+                CaptionNote("Testnet Revolut zkTLS handoffs require Tor routing; switch to Local Sandbox or disable Offline mode.")
+            }
+
+            let sessions = wallet.revolutHandoffs
+            if let activeQR = sessions.first(where: { $0.status == .intentReady }), let qrUrl = activeQR.qrUrl {
+                Divider()
+                CaptionNote(
+                    "Scan in Regents Mobile (iOS or Android). QR carries only session ID, network, and desktop fingerprint "
+                        + "— zero bank cookies, IBANs, or amounts."
+                )
+                qrCopyBlock(payload: qrUrl, sensitive: false)
+            }
+            if !sessions.isEmpty {
+                let q = handoffsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let filtered = q.isEmpty ? sessions : sessions.filter { s in
+                    s.expectedAmountDisplay.lowercased().contains(q)
+                        || s.status.displayLabel.lowercased().contains(q)
+                        || s.targetAsset.rawValue.lowercased().contains(q)
+                        || (s.memoTag ?? "").lowercased().contains(q)
+                }
+                if sessions.count > 5 {
+                    filterBar(
+                        label: "Filter handoffs",
+                        prompt: "Filter by currency, status, or label…",
+                        query: $handoffsQuery,
+                        count: filtered.count,
+                        singular: "handoff",
+                        plural: "handoffs"
+                    )
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(filtered) { item in
+                            revolutHandoffRow(item)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: filtered.count > 6 ? 320 : nil)
+            }
+        }
+        #endif
+
         Section("Oxide AWS Nitro Enclave Verification") {
             let status = wallet.zkMoneyOxideStatus
             AdaptiveSplitRow {
@@ -920,6 +1033,62 @@ struct AztecWalletView: View {
             }
         }
     }
+
+    #if DEBUG || CLOAK_DEV_PRIVATE_FUNDS
+    private func revolutHandoffRow(_ item: AztecZkTlsHandoffSession) -> some View {
+        let toneColor: Color = switch item.status {
+        case .settledShielded: .green
+        case .awaitingDesktopApproval, .provingAztecNote: .orange
+        case .approvedPreviewStub, .rejected, .expired: .secondary
+        default: .blue
+        }
+        return AdaptiveSplitRow {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(verbatim: "\(item.expectedAmountDisplay) -> \(item.targetAsset.rawValue)")
+                        .font(.callout.weight(.medium).monospacedDigit())
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(verbatim: item.status.displayLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(toneColor)
+                        .fixedSize()
+                }
+                CaptionNote(
+                    "\(item.zkTlsScheme.displayLabel) · \(item.network) · rev \(item.revision)"
+                        + (item.memoTag.map { " · \($0)" } ?? ""),
+                    font: .caption2
+                )
+                if let commit = item.proofCommitment {
+                    CaptionNote("Proof: \(commit.prefix(20))…", font: .caption2)
+                }
+                if let err = item.errorMessage, !err.isEmpty {
+                    Text(verbatim: err)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        } trailing: {
+            TMFlowLayout(spacing: 6) {
+                if item.status == .awaitingDesktopApproval {
+                    Button("Approve Stub (Touch ID)") {
+                        Task { await wallet.approveRevolutHandoffLocally(sessionId: item.sessionId) }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .controlSize(.small)
+                }
+                if !item.status.isTerminal {
+                    Button("Cancel") {
+                        wallet.cancelRevolutHandoff(sessionId: item.sessionId)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+    #endif
 
     private var lockedOnboardingSection: some View {
         Section("Private Account (Testnet & Sandbox)") {

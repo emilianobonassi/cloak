@@ -92,7 +92,7 @@ struct ShieldedWalletView: View {
                 onExternalURL: { confirmExternalURL = $0 }
             )
         case .aztec:
-            AztecWalletView(onOpenEvmWallet: { rail = .privacyPools })
+            AztecWalletView(isVisible: rail == .aztec, onOpenEvmWallet: { rail = .privacyPools })
         case .tacit:
             TacitWorkspaceView()
         case .seal:

@@ -280,6 +280,59 @@ extension BreakUIStore {
                 : "Private dinner split"
         )
         let inspectedLink = reqLink.flatMap { ZkMoneyLinkCodec.inspect(urlString: $0) }
+        let handoffCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isWorst ? 6 : 2)))
+        let handoffStatuses: [AztecZkTlsStatus] = [
+            .intentReady, .awaitingDesktopApproval, .approvedPreviewStub, .provingAztecNote, .rejected, .expired,
+        ]
+        let handoffs: [AztecZkTlsHandoffSession] = (0..<handoffCount).map { i in
+            let sid = String(format: "550e8400-e29b-41d4-a716-%012x", i + 1)
+            let st: AztecZkTlsStatus = !isWorst
+                ? (i == 0 ? .intentReady : .awaitingDesktopApproval)
+                : handoffStatuses[i % handoffStatuses.count]
+            let amt = isWorst && i == 0 ? 249_999 : 4_000 + i * 100
+            let cur: AztecFiatCurrency = [.eur, .gbp, .usd][i % 3]
+            let expIso = "2026-12-16T12:00:00Z"
+            return AztecZkTlsHandoffSession(
+                sessionId: sid,
+                status: st,
+                action: i % 2 == 0 ? .fund : .claim,
+                network: "aztec-sandbox",
+                isPreviewNetwork: true,
+                fiatRail: "revolut",
+                revolutRevtag: isWorst && i == 0 ? "benachrichtigungseinstellung" : "alice.pay",
+                revolutPayUrl: "https://revolut.me/alice.pay",
+                expectedAmountDisplay: AztecZkTlsPrivacyGuard.formatFiatAmount(currency: cur, minorUnits: amt),
+                fiatCurrency: cur,
+                fiatAmountMinor: amt,
+                targetAsset: [.oxdai, .dai, .usdc][i % 3],
+                zkTlsScheme: AztecZkTlsScheme.allCases[i % AztecZkTlsScheme.allCases.count],
+                notaryLabel: "Peer Nitro Attester",
+                intentHash: "sha256:" + String(repeating: "a", count: 64),
+                recipientCommitment: "sha256:" + String(repeating: "b", count: 64),
+                aztecRecipientShort: "0x1a2b..fe01",
+                qrUrl: AztecHandoffQRCodec.encodeURL(
+                    sessionId: sid, action: .fund, network: "aztec-sandbox",
+                    fingerprint: "0123456789abcdef", expiresAt: expIso
+                ),
+                torRouted: false,
+                localProofVerified: false,
+                proofCommitment: st == .awaitingDesktopApproval || st == .approvedPreviewStub
+                    ? "sha256:" + String(repeating: "c", count: 64) : nil,
+                nullifierHash: st == .awaitingDesktopApproval || st == .approvedPreviewStub
+                    ? "sha256:" + String(repeating: "d", count: 64) : nil,
+                approvalId: st == .awaitingDesktopApproval ? "11111111-2222-4333-8444-555555555555" : nil,
+                noteCommitment: nil,
+                txHash: nil,
+                memoTag: isWorst && i == 0
+                    ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى"
+                    : "Revolut top-up #\(i + 1)",
+                revision: UInt64(i + 1),
+                createdAt: "2026-12-16T09:00:00Z",
+                expiresAt: expIso,
+                updatedAt: "2026-12-16T09:05:00Z",
+                errorMessage: st == .rejected ? "Approval rejected on iPhone." : nil
+            )
+        }
 
         w.applyBreakUIFixture(
             network: .sandbox,
@@ -303,7 +356,8 @@ extension BreakUIStore {
             zkMoneyHandleLookup: lookup,
             zkMoneyOxideStatus: oxide,
             zkMoneyInspectedLink: inspectedLink,
-            zkMoneyRequestLink: reqLink
+            zkMoneyRequestLink: reqLink,
+            revolutHandoffs: handoffs
         )
         return w
     }
@@ -367,6 +421,9 @@ extension BreakUISnapshotRunner {
         let tPerm = Date()
         snap("24_aztec_1000_permissions_680", out, w: 680, h: 1180, mk(wHuge, .permissions))
         timings.append("aztec_1000_permissions_ms=\(Int(Date().timeIntervalSince(tPerm) * 1000))")
+        let tHandoff = Date()
+        snap("24_aztec_1000_handoffs_680", out, w: 680, h: 1680, mk(wHuge, .zkMoney))
+        timings.append("aztec_1000_handoffs_ms=\(Int(Date().timeIntervalSince(tHandoff) * 1000))")
         try? (timings.joined(separator: "\n") + "\n").write(
             to: out.appending(path: "aztec_timings.txt"), atomically: true, encoding: .utf8
         )
