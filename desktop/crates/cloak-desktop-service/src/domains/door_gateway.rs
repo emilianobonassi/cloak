@@ -57,7 +57,8 @@ pub use crate::domains::types::{
     DoorGatewayPolicy, DoorGatewaySnapshot, DoorParanoidSnapshot, DoorRewriteSnapshot,
     MAX_DOOR_PORT, MIN_DOOR_PORT,
 };
-use crate::domains::types::{ServiceError, ServiceEvent, ServiceEventKind};
+use crate::domains::types::{LifecycleEvent, ServiceError, ServiceEvent, ServiceEventKind};
+use crate::domains::workspace_agent::AgentRunState;
 use crate::service::{
     DesktopService, ServiceInner, broadcast_event, broadcast_workspace_update, profile_to_wire,
     wire_to_profile,
@@ -71,6 +72,8 @@ const REWRITER_PROBE_TTL: Duration = Duration::from_secs(5);
 const TOR_PROBE_TTL: Duration = Duration::from_secs(2);
 const TOR_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const COVER_WORKER_ID: &str = "gpui-host-cover";
+const GATEWAY_CLOSED: &str = "CloakDoor gateway has been shut down.";
+const UNLOCK_TO_ENABLE: &str = "Unlock Cloak before turning on Paranoid Mode.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,6 +146,18 @@ struct MutableDoorState {
     action_error: Option<String>,
     policy_error: Option<String>,
     server: Option<DoorServer>,
+}
+
+impl MutableDoorState {
+    fn can_run(&self) -> bool {
+        self.enabled && !self.paused && !self.offline && !self.suspended_by_lock
+    }
+
+    fn take_server(&mut self) -> Option<DoorServer> {
+        self.running = false;
+        self.bound_port = None;
+        self.server.take()
+    }
 }
 
 /// Lock ordering (strictly outer -> inner):
@@ -246,6 +261,13 @@ struct CountingDoorUpstream {
 }
 
 impl CountingDoorUpstream {
+    fn count_request(&self, route: DoorRoute) {
+        if route == DoorRoute::Local {
+            self.sync_local_url();
+        }
+        self.requests_handled.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn sync_local_url(&self) {
         let live = self
             .managed_llama
@@ -276,10 +298,7 @@ impl UpstreamAdapter for CountingDoorUpstream {
         openai_body: Vec<u8>,
         identity: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
-        if route == DoorRoute::Local {
-            self.sync_local_url();
-        }
-        self.requests_handled.fetch_add(1, Ordering::Relaxed);
+        self.count_request(route);
         self.inner.complete(route, openai_body, identity)
     }
 
@@ -290,10 +309,7 @@ impl UpstreamAdapter for CountingDoorUpstream {
         identity: &'a str,
         redaction_map: Option<cloak_core::RedactionMap>,
     ) -> BoxFuture<'a, Result<mpsc::Receiver<StreamEvent>, DoorFailure>> {
-        if route == DoorRoute::Local {
-            self.sync_local_url();
-        }
-        self.requests_handled.fetch_add(1, Ordering::Relaxed);
+        self.count_request(route);
         self.inner
             .complete_stream(route, openai_body, identity, redaction_map)
     }
@@ -303,10 +319,7 @@ impl UpstreamAdapter for CountingDoorUpstream {
         route: DoorRoute,
         openai_body: Vec<u8>,
     ) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
-        if route == DoorRoute::Local {
-            self.sync_local_url();
-        }
-        self.requests_handled.fetch_add(1, Ordering::Relaxed);
+        self.count_request(route);
         self.inner.embeddings(route, openai_body)
     }
 }
@@ -324,31 +337,33 @@ fn policy_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DOOR_GATEWAY_POLICY_FILE)
 }
 
-fn load_policy_readonly(data_dir: &Path) -> (DoorGatewayPolicy, Option<String>) {
-    let path = policy_path(data_dir);
-    match read_bounded_regular_file_if_present(&path, POLICY_MAX_BYTES, DOOR_GATEWAY_POLICY_FILE) {
-        Ok(None) => (DoorGatewayPolicy::default(), None),
-        Ok(Some(bytes)) => match serde_json::from_slice::<DoorGatewayPolicy>(&bytes) {
-            Ok(mut p) => {
-                if p.version == 0 {
-                    p.version = DOOR_GATEWAY_POLICY_VERSION;
-                }
-                (p, None)
-            }
-            Err(err) => (
-                DoorGatewayPolicy::default(),
-                Some(format!(
-                    "Could not parse {DOOR_GATEWAY_POLICY_FILE} ({err}); using safe defaults without overwriting."
-                )),
-            ),
+fn load_gateway_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    name: &str,
+    recovery: &str,
+) -> (Option<T>, Option<String>) {
+    let problem = match read_bounded_regular_file_if_present(path, POLICY_MAX_BYTES, name) {
+        Ok(None) => return (None, None),
+        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return (Some(value), None),
+            Err(err) => format!("Could not parse {name} ({err})"),
         },
-        Err(err) => (
-            DoorGatewayPolicy::default(),
-            Some(format!(
-                "Could not read {DOOR_GATEWAY_POLICY_FILE} ({err}); using safe defaults without overwriting."
-            )),
-        ),
+        Err(err) => format!("Could not read {name} ({err})"),
+    };
+    (None, Some(format!("{problem}; {recovery}.")))
+}
+
+fn load_policy_readonly(data_dir: &Path) -> (DoorGatewayPolicy, Option<String>) {
+    let (policy, error) = load_gateway_json::<DoorGatewayPolicy>(
+        &policy_path(data_dir),
+        DOOR_GATEWAY_POLICY_FILE,
+        "using safe defaults without overwriting",
+    );
+    let mut policy = policy.unwrap_or_default();
+    if policy.version == 0 {
+        policy.version = DOOR_GATEWAY_POLICY_VERSION;
     }
+    (policy, error)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -361,12 +376,26 @@ struct PolicyFieldPatch {
 }
 
 impl PolicyFieldPatch {
+    fn fields(self) -> [(&'static str, Option<bool>); 5] {
+        [
+            ("block_secrets", self.block_secrets),
+            ("mask_entities", self.mask_entities),
+            ("neural_pii_enabled", self.neural_pii_enabled),
+            ("cover_traffic", self.cover_traffic),
+            ("rewrite_enabled", self.rewrite_enabled),
+        ]
+    }
+
     fn is_empty(self) -> bool {
-        self.block_secrets.is_none()
-            && self.mask_entities.is_none()
-            && self.neural_pii_enabled.is_none()
-            && self.cover_traffic.is_none()
-            && self.rewrite_enabled.is_none()
+        self.fields().iter().all(|(_, value)| value.is_none())
+    }
+
+    fn privacy(cover_traffic: bool, rewrite_enabled: bool) -> Self {
+        Self {
+            cover_traffic: Some(cover_traffic),
+            rewrite_enabled: Some(rewrite_enabled),
+            ..Self::default()
+        }
     }
 }
 
@@ -375,25 +404,11 @@ fn paranoid_state_path(data_dir: &Path) -> PathBuf {
 }
 
 fn load_paranoid_state(data_dir: &Path) -> (Option<ParanoidPersistedState>, Option<String>) {
-    let path = paranoid_state_path(data_dir);
-    match read_bounded_regular_file_if_present(&path, POLICY_MAX_BYTES, PARANOID_STATE_FILE) {
-        Ok(None) => (None, None),
-        Ok(Some(bytes)) => match serde_json::from_slice::<ParanoidPersistedState>(&bytes) {
-            Ok(st) => (Some(st), None),
-            Err(err) => (
-                None,
-                Some(format!(
-                    "Could not parse {PARANOID_STATE_FILE} ({err}); keeping file intact."
-                )),
-            ),
-        },
-        Err(err) => (
-            None,
-            Some(format!(
-                "Could not read {PARANOID_STATE_FILE} ({err}); keeping file intact."
-            )),
-        ),
-    }
+    load_gateway_json(
+        &paranoid_state_path(data_dir),
+        PARANOID_STATE_FILE,
+        "keeping file intact",
+    )
 }
 
 fn persist_paranoid_state(data_dir: &Path, state: &ParanoidPersistedState) -> Result<(), String> {
@@ -471,20 +486,10 @@ fn persist_policy_fields(
             }
         };
         obj.insert("version".into(), json!(DOOR_GATEWAY_POLICY_VERSION));
-        if let Some(v) = patch.block_secrets {
-            obj.insert("block_secrets".into(), Value::Bool(v));
-        }
-        if let Some(v) = patch.mask_entities {
-            obj.insert("mask_entities".into(), Value::Bool(v));
-        }
-        if let Some(v) = patch.neural_pii_enabled {
-            obj.insert("neural_pii_enabled".into(), Value::Bool(v));
-        }
-        if let Some(v) = patch.cover_traffic {
-            obj.insert("cover_traffic".into(), Value::Bool(v));
-        }
-        if let Some(v) = patch.rewrite_enabled {
-            obj.insert("rewrite_enabled".into(), Value::Bool(v));
+        for (key, value) in patch.fields() {
+            if let Some(value) = value {
+                obj.insert(key.into(), Value::Bool(value));
+            }
         }
         let val = Value::Object(obj);
         let mut parsed: DoorGatewayPolicy = serde_json::from_value(val.clone()).map_err(|e| {
@@ -526,26 +531,25 @@ impl ModelPreferences {
     }
 }
 
+fn config_dirs<'a>(data_dir: &'a Path, host: Option<&'a Path>) -> impl Iterator<Item = &'a Path> {
+    std::iter::once(data_dir).chain(host.filter(|dir| *dir != data_dir))
+}
+
 pub(crate) fn load_readonly_cloak_config(
     data_dir: &Path,
     readonly_host_dir: Option<&Path>,
 ) -> CloakConfig {
-    let mut cfg = [
-        Some(data_dir),
-        readonly_host_dir.filter(|dir| *dir != data_dir),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|dir| {
-        let data = read_bounded_regular_file_if_present(
-            &dir.join("config.json"),
-            2 * 1024 * 1024,
-            "config.json",
-        )
-        .ok()??;
-        serde_json::from_slice::<CloakConfig>(&data).ok()
-    })
-    .unwrap_or_default();
+    let mut cfg = config_dirs(data_dir, readonly_host_dir)
+        .find_map(|dir| {
+            let data = read_bounded_regular_file_if_present(
+                &dir.join("config.json"),
+                2 * 1024 * 1024,
+                "config.json",
+            )
+            .ok()??;
+            serde_json::from_slice::<CloakConfig>(&data).ok()
+        })
+        .unwrap_or_default();
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Settings {
@@ -566,32 +570,19 @@ pub(crate) fn load_readonly_cloak_config(
 
 fn open_credentials_non_mutating(data_dir: &Path, fixture_mode: bool) -> EncryptedCredentialStore {
     let cred_path = data_dir.join("credentials.enc");
+    let locked = |reason: String| {
+        EncryptedCredentialStore::open_locked(&cred_path, SecretStore::new(data_dir), reason)
+    };
     if fixture_mode {
-        return EncryptedCredentialStore::open_locked(
-            &cred_path,
-            SecretStore::new(data_dir),
-            "Fixture pilot isolates host cloud credentials.",
-        );
+        return locked("Fixture pilot isolates host cloud credentials.".into());
     }
-    let is_regular = reject_symlink_path(&cred_path).is_ok()
-        && fs::symlink_metadata(&cred_path)
-            .ok()
-            .is_some_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
-    if !is_regular {
-        return EncryptedCredentialStore::open_locked(
-            &cred_path,
-            SecretStore::new(data_dir),
-            "No saved cloud credentials store yet.",
-        );
+    if reject_symlink_path(&cred_path).is_err()
+        || !fs::symlink_metadata(&cred_path).is_ok_and(|m| m.is_file() && !m.is_symlink())
+    {
+        return locked("No saved cloud credentials store yet.".into());
     }
-    match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)) {
-        Ok(store) => store,
-        Err(err) => EncryptedCredentialStore::open_locked(
-            &cred_path,
-            SecretStore::new(data_dir),
-            format!("Cloud credentials vault is locked ({err})."),
-        ),
-    }
+    EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+        .unwrap_or_else(|err| locked(format!("Cloud credentials vault is locked ({err}).")))
 }
 
 #[cfg(unix)]
@@ -606,24 +597,15 @@ fn is_non_symlink_unix_socket(path: &Path) -> bool {
 #[cfg(unix)]
 fn extract_unix_socket_path(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("unix://")
-        .or_else(|| {
-            trimmed
-                .strip_prefix("socks5h://")
-                .filter(|rest| rest.starts_with('/'))
-        })
-        .or_else(|| {
-            trimmed
-                .strip_prefix("socks5://")
-                .filter(|rest| rest.starts_with('/'))
-        })
-        .or_else(|| trimmed.starts_with('/').then_some(trimmed))
+    trimmed.strip_prefix("unix://").or_else(|| {
+        ["socks5h://", "socks5://", ""]
+            .into_iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix).filter(|s| s.starts_with('/')))
+    })
 }
 
 /// Discovers a candidate managed Tor SOCKS5 proxy (TCP env or Unix domain socket).
 /// Unconditionally returns `None` when `tor_available == false` and never hardcodes port `9050`.
-/// Discovers a candidate managed Tor SOCKS5 proxy for background tasks holding only `data_dir`.
 pub fn discover_managed_tor_endpoint_in(data_dir: &Path, tor_available: bool) -> Option<String> {
     discover_live_tor_proxy(data_dir, None, tor_available)
 }
@@ -663,8 +645,7 @@ pub(crate) fn discover_live_tor_proxy(
         {
             return Some(unix);
         }
-        let ro_dedup = readonly_host_dir.filter(|ro| *ro != data_dir);
-        for dir in [Some(data_dir), ro_dedup].into_iter().flatten() {
+        for dir in config_dirs(data_dir, readonly_host_dir) {
             let mut candidates = vec![
                 default_tor_unix_socket_path(&dir.join("run")),
                 default_tor_unix_socket_path(dir),
@@ -740,10 +721,7 @@ fn probe_rewriter(data_dir: &Path, readonly_host_dir: Option<&Path>) -> Rewriter
     let binary_available = locate_llama_server().is_some();
     let (model_label, model_installed) = match rewording_model() {
         Ok(pin) => {
-            let ro_dedup = readonly_host_dir.filter(|ro| *ro != data_dir);
-            let installed = [Some(data_dir), ro_dedup]
-                .into_iter()
-                .flatten()
+            let installed = config_dirs(data_dir, readonly_host_dir)
                 .any(|d| inspect_rewording_model(&default_models_dir(d), &pin).installed);
             (pin.label, installed)
         }
@@ -757,12 +735,59 @@ fn probe_rewriter(data_dir: &Path, readonly_host_dir: Option<&Path>) -> Rewriter
     }
 }
 
+fn configured_rewrite_mode(enabled: bool, mode: FirewallRewriteMode) -> FirewallRewriteMode {
+    match (enabled, mode) {
+        (false, _) => FirewallRewriteMode::Off,
+        (true, FirewallRewriteMode::Off) => FirewallRewriteMode::Review,
+        (true, mode) => mode,
+    }
+}
+
+fn profile_rewrite_mode(
+    profile: SecurityProfile,
+    mode: FirewallRewriteMode,
+) -> FirewallRewriteMode {
+    if mode == FirewallRewriteMode::Off && profile.enforces_prompt_rewriting() {
+        FirewallRewriteMode::Review
+    } else {
+        mode
+    }
+}
+
+fn apply_firewall_profile(
+    cfg: &mut CloakConfig,
+    profile: SecurityProfile,
+    cover: bool,
+    mode: FirewallRewriteMode,
+) {
+    let fw = &mut cfg.firewall_snapshot;
+    fw.security_profile = profile;
+    fw.cover = cover || profile.enforces_tor_and_cover();
+    fw.rewrite_mode = profile_rewrite_mode(profile, mode);
+    if profile.enforces_tor_and_cover() {
+        fw.token_tor = true;
+    }
+    if !profile.allows_boundless_attribution() {
+        fw.boundless_attribution = false;
+    }
+}
+
 fn rewrite_mode_label(mode: FirewallRewriteMode) -> &'static str {
     match mode {
         FirewallRewriteMode::Review => "Review",
         FirewallRewriteMode::Automatic => "Automatic",
         FirewallRewriteMode::Off => "Off",
     }
+}
+
+async fn shutdown_server(server: DoorServer) {
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, server.shutdown()).await;
+}
+
+fn invalid_port_message() -> String {
+    format!(
+        "CloakDoor port must be between {MIN_DOOR_PORT} and {MAX_DOOR_PORT} (loopback 127.0.0.1 only)."
+    )
 }
 
 fn format_bind_error(port: u16, err: &std::io::Error) -> String {
@@ -830,34 +855,17 @@ impl DoorGatewayRuntime {
         cfg.door_port = configured_port;
         cfg.door_paused = initial_paused;
         cfg.offline_session_enforced = initial_offline;
-        cfg.firewall_snapshot.security_profile = initial_profile;
         cfg.firewall_snapshot.block_secrets = policy.block_secrets;
         cfg.firewall_snapshot.mask_entities = policy.mask_entities;
         cfg.neural_pii = policy.neural_pii_enabled;
-        cfg.firewall_snapshot.cover =
-            policy.cover_traffic || initial_profile.enforces_tor_and_cover();
-        if initial_profile.enforces_tor_and_cover() {
-            cfg.firewall_snapshot.token_tor = true;
-        }
-        if !initial_profile.allows_boundless_attribution() {
-            cfg.firewall_snapshot.boundless_attribution = false;
-        }
-        let mut rewrite_mode = if policy.rewrite_enabled {
-            if cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off {
-                FirewallRewriteMode::Review
-            } else {
-                cfg.firewall_snapshot.rewrite_mode
-            }
-        } else {
-            FirewallRewriteMode::Off
-        };
-        cfg.firewall_snapshot.rewrite_mode = if initial_profile.enforces_prompt_rewriting()
-            && rewrite_mode == FirewallRewriteMode::Off
-        {
-            FirewallRewriteMode::Review
-        } else {
-            rewrite_mode
-        };
+        let mut rewrite_mode =
+            configured_rewrite_mode(policy.rewrite_enabled, cfg.firewall_snapshot.rewrite_mode);
+        apply_firewall_profile(
+            &mut cfg,
+            initial_profile,
+            policy.cover_traffic,
+            rewrite_mode,
+        );
         let mut security_profile = initial_profile;
         let mut saved_save_history = None;
         let mut paranoid_enabled = false;
@@ -1103,8 +1111,7 @@ impl DoorGatewayRuntime {
         let spec = pin.clone();
         let (models_dir, weights, worker_bin) = tokio::task::spawn_blocking(move || {
             let worker_bin = locate_llama_server()?;
-            let ro_dedup = ro_dir.as_deref().filter(|ro| *ro != data_dir.as_path());
-            for dir in [Some(data_dir.as_path()), ro_dedup].into_iter().flatten() {
+            for dir in config_dirs(&data_dir, ro_dir.as_deref()) {
                 let mdir = default_models_dir(dir);
                 if let Ok(w) = verify_rewording_model(&mdir, &spec) {
                     return Some((mdir, w, worker_bin));
@@ -1142,6 +1149,11 @@ impl DoorGatewayRuntime {
     fn invalidate_probes(&self) {
         *lock_unpoison(&self.tor_probe) = None;
         *lock_unpoison(&self.rewriter_probe) = None;
+    }
+
+    fn refresh_probes(&self) {
+        self.invalidate_probes();
+        let _ = self.refresh_tor_probe_sync();
     }
 
     fn rewriter_probe_cached(&self, force: bool) -> RewriterProbe {
@@ -1308,12 +1320,7 @@ impl DoorGatewayRuntime {
             return false;
         }
         let st = lock_unpoison(&self.state);
-        st.enabled
-            && !st.offline
-            && !st.suspended_by_lock
-            && !st.paused
-            && st.security_profile.allows_any_cloud()
-            && st.tor_available_flag
+        st.can_run() && st.security_profile.allows_any_cloud() && st.tor_available_flag
     }
 
     fn has_external_tor_proxy(&self) -> bool {
@@ -1433,6 +1440,15 @@ impl DoorGatewayRuntime {
         }
     }
 
+    // The caller holds policy_io_lock through error reporting.
+    fn save_policy_patch(&self, patch: PolicyFieldPatch) -> Result<(), String> {
+        let saved = persist_policy_fields(&self.data_dir, patch)?;
+        let mut st = lock_unpoison(&self.state);
+        st.policy = saved;
+        st.policy_error = None;
+        Ok(())
+    }
+
     fn sync_door_config_and_readiness(&self) {
         let (cfg_clone, tor_ready) = {
             let st = lock_unpoison(&self.state);
@@ -1447,23 +1463,12 @@ impl DoorGatewayRuntime {
                 if c.paranoid_mode_enabled {
                     c.enforce_paranoid_locks();
                 } else {
-                    c.firewall_snapshot.security_profile = st.security_profile;
-                    c.firewall_snapshot.cover =
-                        st.policy.cover_traffic || st.security_profile.enforces_tor_and_cover();
-                    c.firewall_snapshot.rewrite_mode =
-                        if st.security_profile.enforces_prompt_rewriting()
-                            && st.rewrite_mode == FirewallRewriteMode::Off
-                        {
-                            FirewallRewriteMode::Review
-                        } else {
-                            st.rewrite_mode
-                        };
-                    if st.security_profile.enforces_tor_and_cover() {
-                        c.firewall_snapshot.token_tor = true;
-                    }
-                    if !st.security_profile.allows_boundless_attribution() {
-                        c.firewall_snapshot.boundless_attribution = false;
-                    }
+                    apply_firewall_profile(
+                        c,
+                        st.security_profile,
+                        st.policy.cover_traffic,
+                        st.rewrite_mode,
+                    );
                 }
             });
             (updated, tor_ready)
@@ -1488,7 +1493,7 @@ impl DoorGatewayRuntime {
             return false;
         }
         let st = lock_unpoison(&self.state);
-        if !st.enabled || st.paused || st.offline || st.suspended_by_lock {
+        if !st.can_run() {
             return false;
         }
         let cfg = self.door_state.config();
@@ -1502,30 +1507,21 @@ impl DoorGatewayRuntime {
     fn reconcile_cover_worker(self: &Arc<Self>, stop_end_session: bool) {
         if !self.want_cover_worker() {
             self.stop_cover_worker(stop_end_session);
-            self.sync_door_config_and_readiness();
-            return;
+        } else {
+            let mut task = lock_unpoison(&self.cover_task);
+            if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
+                self.cover_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
+            } else {
+                let generation = self.cover_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                lock_unpoison(&self.cover_ctrl).resume_protected_session();
+                let worker = run_cover_worker(
+                    Arc::clone(self),
+                    generation,
+                    self.cover_nudge_tx.subscribe(),
+                );
+                *task = Some(self.runtime_handle.spawn(worker));
+            }
         }
-        let mut task_slot = lock_unpoison(&self.cover_task);
-        if let Some(handle) = task_slot.as_ref()
-            && !handle.is_finished()
-        {
-            self.cover_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
-            drop(task_slot);
-            self.sync_door_config_and_readiness();
-            return;
-        }
-        let my_gen = self.cover_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        {
-            let mut ctrl = lock_unpoison(&self.cover_ctrl);
-            ctrl.resume_protected_session();
-        }
-        let rt = Arc::clone(self);
-        let mut nudge_rx = self.cover_nudge_tx.subscribe();
-        let handle = self.runtime_handle.spawn(async move {
-            run_cover_worker(rt, my_gen, &mut nudge_rx).await;
-        });
-        *task_slot = Some(handle);
-        drop(task_slot);
         self.sync_door_config_and_readiness();
     }
 
@@ -1544,6 +1540,21 @@ impl DoorGatewayRuntime {
                 ctrl.state = CoverLiveState::Off;
             }
         }
+    }
+
+    fn suspend_listener(self: &Arc<Self>, end_session: bool) {
+        self.stop_cover_worker(end_session);
+        self.stop_managed_tor_async();
+        self.stop_rewriter_worker();
+        self.sync_door_config_and_readiness();
+        self.reconcile_server(false);
+    }
+
+    fn resume_listener(self: &Arc<Self>) {
+        self.ensure_managed_tor_async();
+        self.sync_door_config_and_readiness();
+        self.reconcile_server(false);
+        self.reconcile_cover_worker(false);
     }
 
     fn run_server_reconcile_sync(&self, force_restart: bool) {
@@ -1585,11 +1596,7 @@ impl DoorGatewayRuntime {
         let (target_gen, want_running, target_port, prev_server, already_bound_same) = {
             let mut st = lock_unpoison(&self.state);
             let target_gen = self.server_gen.load(Ordering::SeqCst);
-            let want_running = !self.closed.load(Ordering::Acquire)
-                && st.enabled
-                && !st.paused
-                && !st.offline
-                && !st.suspended_by_lock;
+            let want_running = !self.closed.load(Ordering::Acquire) && st.can_run();
             let target_port = st.configured_port;
             let already_bound_same = !force_restart
                 && st
@@ -1597,9 +1604,7 @@ impl DoorGatewayRuntime {
                     .as_ref()
                     .is_some_and(|srv| srv.port() == target_port);
             let prev_server = if !want_running || !already_bound_same {
-                st.running = false;
-                st.bound_port = None;
-                st.server.take()
+                st.take_server()
             } else {
                 None
             };
@@ -1613,7 +1618,7 @@ impl DoorGatewayRuntime {
         };
 
         if let Some(prev) = prev_server {
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, prev.shutdown()).await;
+            shutdown_server(prev).await;
         }
 
         if !want_running {
@@ -1621,7 +1626,7 @@ impl DoorGatewayRuntime {
             if self.server_gen.load(Ordering::SeqCst) == target_gen {
                 st.running = false;
                 st.bound_port = None;
-                if st.paused || !st.enabled || st.offline || st.suspended_by_lock {
+                if !st.can_run() {
                     st.bind_error = None;
                 }
             }
@@ -1643,9 +1648,7 @@ impl DoorGatewayRuntime {
             if self.server_gen.load(Ordering::SeqCst) == target_gen {
                 st.running = false;
                 st.bound_port = None;
-                st.bind_error = Some(format!(
-                    "CloakDoor port must be between {MIN_DOOR_PORT} and {MAX_DOOR_PORT} (loopback 127.0.0.1 only)."
-                ));
+                st.bind_error = Some(invalid_port_message());
             }
             return;
         }
@@ -1658,10 +1661,7 @@ impl DoorGatewayRuntime {
                     let mut st = lock_unpoison(&self.state);
                     let still_current = self.server_gen.load(Ordering::SeqCst) == target_gen
                         && !self.closed.load(Ordering::Acquire)
-                        && st.enabled
-                        && !st.paused
-                        && !st.offline
-                        && !st.suspended_by_lock
+                        && st.can_run()
                         && st.configured_port == target_port;
                     if still_current {
                         st.running = true;
@@ -1673,7 +1673,7 @@ impl DoorGatewayRuntime {
                     }
                 };
                 if let Some(old) = stale_server {
-                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, old.shutdown()).await;
+                    shutdown_server(old).await;
                 }
             }
             Err(err) => {
@@ -1696,38 +1696,23 @@ impl DoorGatewayRuntime {
         self.stop_cover_worker(true);
         let _ = self.tor_manager.stop();
         self.stop_rewriter_worker();
-        let prev = {
-            let mut st = lock_unpoison(&self.state);
-            st.running = false;
-            st.bound_port = None;
-            st.server.take()
-        };
+        let prev = lock_unpoison(&self.state).take_server();
         if let Some(srv) = prev {
             match Handle::try_current() {
-                Err(_) => {
-                    let _ = self.runtime_handle.block_on(async {
-                        tokio::time::timeout(SHUTDOWN_TIMEOUT, srv.shutdown()).await
-                    });
-                }
+                Err(_) => self.runtime_handle.block_on(shutdown_server(srv)),
                 Ok(cur)
                     if cur.id() == self.runtime_handle.id()
                         && cur.runtime_flavor() == RuntimeFlavor::MultiThread =>
                 {
                     tokio::task::block_in_place(|| {
-                        let _ = self.runtime_handle.block_on(async {
-                            tokio::time::timeout(SHUTDOWN_TIMEOUT, srv.shutdown()).await
-                        });
+                        self.runtime_handle.block_on(shutdown_server(srv))
                     });
                 }
                 Ok(_) => {
                     let handle = self.runtime_handle.clone();
                     let _ = std::thread::Builder::new()
                         .name("cloak-door-shutdown".into())
-                        .spawn(move || {
-                            let _ = handle.block_on(async {
-                                tokio::time::timeout(SHUTDOWN_TIMEOUT, srv.shutdown()).await
-                            });
-                        })
+                        .spawn(move || handle.block_on(shutdown_server(srv)))
                         .and_then(|h| h.join().map_err(|_| io::Error::other("shutdown panic")));
                 }
             }
@@ -1794,64 +1779,54 @@ impl DoorGatewayRuntime {
             && (cover_required || policy.cover_traffic);
         let (cover_status_label, cover_detail) = if offline {
             (
-                "Paused · Offline".to_owned(),
-                "No background cover traffic runs while Offline Session is enforced.".to_owned(),
+                "Paused · Offline",
+                "No background cover traffic runs while Offline Session is enforced.",
             )
         } else if !eff_profile.allows_any_cloud() {
             (
-                "Off · Local only".to_owned(),
-                "Cover traffic stays off while Local only is active.".to_owned(),
+                "Off · Local only",
+                "Cover traffic stays off while Local only is active.",
             )
         } else if paused {
-            (
-                "Paused".to_owned(),
-                "Cover traffic pauses while CloakDoor is paused.".to_owned(),
-            )
+            ("Paused", "Cover traffic pauses while CloakDoor is paused.")
         } else if !cover_effective_enabled {
             (
-                "Off".to_owned(),
-                "Enable cover traffic to periodically fetch public web pages over isolated Tor circuits."
-                    .to_owned(),
+                "Off",
+                "Enable cover traffic to periodically fetch public web pages over isolated Tor circuits.",
             )
         } else if !tor_ready {
             (
-                "Tor required".to_owned(),
-                "Waiting for a live Tor SOCKS5 proxy. Cloak never sends cover traffic over clearnet."
-                    .to_owned(),
+                "Tor required",
+                "Waiting for a live Tor SOCKS5 proxy. Cloak never sends cover traffic over clearnet.",
             )
         } else {
             match effective_cover_state {
                 CoverLiveState::Active => (
-                    "Active over Tor".to_owned(),
-                    "Fetching random allow-listed public pages over isolated Tor circuits with offline TLS roots."
-                        .to_owned(),
+                    "Active over Tor",
+                    "Fetching random allow-listed public pages over isolated Tor circuits with offline TLS roots.",
                 ),
                 CoverLiveState::PausedCapReached => (
-                    "Paused · Cap reached".to_owned(),
-                    "Session byte or request cap reached; resume or start a new session to continue."
-                        .to_owned(),
+                    "Paused · Cap reached",
+                    "Session byte or request cap reached; resume or start a new session to continue.",
                 ),
                 CoverLiveState::PausedTorDown => (
-                    "Paused · Tor disconnected".to_owned(),
-                    "Tor disconnected; cover traffic resumes automatically once Tor reconnects."
-                        .to_owned(),
+                    "Paused · Tor disconnected",
+                    "Tor disconnected; cover traffic resumes automatically once Tor reconnects.",
                 ),
                 CoverLiveState::PausedWorkerStopped => (
-                    "Stopped".to_owned(),
-                    "Cover worker is stopped. Start or resume CloakDoor to restart it.".to_owned(),
+                    "Stopped",
+                    "Cover worker is stopped. Start or resume CloakDoor to restart it.",
                 ),
-                CoverLiveState::StoppedSessionEnded => (
-                    "Session ended".to_owned(),
-                    "Protected cover session ended.".to_owned(),
+                CoverLiveState::StoppedSessionEnded => {
+                    ("Session ended", "Protected cover session ended.")
+                }
+                CoverLiveState::Off if enabled => (
+                    "Starting…",
+                    "Tor SOCKS5 detected; starting single bounded cover-traffic worker.",
                 ),
                 CoverLiveState::Off => (
-                    if enabled { "Starting…" } else { "Ready (listener off)" }.to_owned(),
-                    if enabled {
-                        "Tor SOCKS5 detected; starting single bounded cover-traffic worker."
-                            .to_owned()
-                    } else {
-                        "Start CloakDoor to begin bounded cover-traffic fetches over Tor.".to_owned()
-                    },
+                    "Ready (listener off)",
+                    "Start CloakDoor to begin bounded cover-traffic fetches over Tor.",
                 ),
             }
         };
@@ -1859,12 +1834,10 @@ impl DoorGatewayRuntime {
         let rprobe = self.rewriter_probe_cached(false);
         let rewriter_ready = rprobe.ready();
         let worker_running = self.rewriter_worker.status().running;
-        let effective_rewrite_mode = if paranoid_enabled
-            || (eff_profile.enforces_prompt_rewriting() && rewrite_mode == FirewallRewriteMode::Off)
-        {
+        let effective_rewrite_mode = if paranoid_enabled {
             FirewallRewriteMode::Review
         } else {
-            rewrite_mode
+            profile_rewrite_mode(eff_profile, rewrite_mode)
         };
         let rewrite_enabled = effective_rewrite_mode != FirewallRewriteMode::Off;
         let (rewrite_status_label, rewrite_detail) = if !rewrite_enabled {
@@ -1986,8 +1959,8 @@ impl DoorGatewayRuntime {
                 required_by_policy: cover_required,
                 effective_enabled: cover_effective_enabled,
                 live_state: effective_cover_state,
-                status_label: cover_status_label,
-                detail: cover_detail,
+                status_label: cover_status_label.into(),
+                detail: cover_detail.into(),
                 tor_available: tor_ready,
                 total_requests: ctrl.total_requests,
                 total_bytes: ctrl.total_bytes,
@@ -2011,10 +1984,17 @@ impl DoorGatewayRuntime {
     }
 }
 
+async fn wait_for_cover(nudge: &mut watch::Receiver<u64>, delay: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        result = nudge.changed() => result.is_ok(),
+    }
+}
+
 async fn run_cover_worker(
     rt: Arc<DoorGatewayRuntime>,
     my_gen: u64,
-    nudge_rx: &mut watch::Receiver<u64>,
+    mut nudge_rx: watch::Receiver<u64>,
 ) {
     let pool: Vec<String> = CoverTrafficPolicy::embedded()
         .urls()
@@ -2037,65 +2017,34 @@ async fn run_cover_worker(
         .await
         .ok()
         .flatten();
-        let Some((tor_generation, tor_raw, tor_addr)) = tor_resolved else {
+        let (allowed, state) = if tor_resolved.is_none() {
             pages.clear();
-            let next = {
-                let mut ctrl = lock_unpoison(&rt.cover_ctrl);
-                ctrl.on_tor_disconnected();
-                ctrl.state
-            };
-            rt.sync_door_config_and_readiness();
-            if next != last_state {
-                last_state = next;
-                rt.notify_ui();
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(cover_idle_wait()) => {}
-                res = nudge_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        };
-        let (allowed, st) = {
             let mut ctrl = lock_unpoison(&rt.cover_ctrl);
-            if ctrl.state == CoverLiveState::StoppedSessionEnded {
-                (false, ctrl.state)
-            } else {
-                let ok = ctrl.acquire_worker(COVER_WORKER_ID).is_ok() && !ctrl.is_cap_reached();
-                (ok, ctrl.state)
-            }
+            ctrl.on_tor_disconnected();
+            (false, ctrl.state)
+        } else {
+            let mut ctrl = lock_unpoison(&rt.cover_ctrl);
+            let allowed = ctrl.state != CoverLiveState::StoppedSessionEnded
+                && ctrl.acquire_worker(COVER_WORKER_ID).is_ok()
+                && !ctrl.is_cap_reached();
+            (allowed, ctrl.state)
         };
         rt.sync_door_config_and_readiness();
-        if st != last_state {
-            last_state = st;
+        if state != last_state {
+            last_state = state;
             rt.notify_ui();
         }
-        if !allowed {
-            tokio::select! {
-                _ = tokio::time::sleep(cover_idle_wait()) => {}
-                res = nudge_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                }
+        let Some((tor_generation, tor_raw, tor_addr)) =
+            tor_resolved.filter(|_| allowed && !pages.is_empty())
+        else {
+            if allowed {
+                pages = pick_cover_pages(&pool);
+            }
+            if !wait_for_cover(&mut nudge_rx, cover_idle_wait()).await {
+                break;
             }
             continue;
-        }
-        if pages.is_empty() {
-            pages = pick_cover_pages(&pool);
-            tokio::select! {
-                _ = tokio::time::sleep(cover_idle_wait()) => {}
-                res = nudge_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
+        };
         let Some(url) = pick_cover_page(&pages) else {
             break;
         };
@@ -2112,17 +2061,18 @@ async fn run_cover_worker(
         if rt.cover_gen.load(Ordering::SeqCst) != my_gen || !rt.want_cover_worker() {
             break;
         }
+        let unreachable = entry.error.as_deref() == Some("unreachable");
         let next_st = {
             let mut ctrl = lock_unpoison(&rt.cover_ctrl);
             let st = ctrl.record_fetch(entry.bytes, entry.error.is_some());
-            if entry.error.as_deref() == Some("unreachable") {
+            if unreachable {
                 ctrl.on_tor_disconnected();
                 ctrl.state
             } else {
                 st
             }
         };
-        if entry.error.as_deref() == Some("unreachable") {
+        if unreachable {
             rt.record_tor_probe(tor_generation, Some(tor_raw), false);
         }
         rt.sync_door_config_and_readiness();
@@ -2131,31 +2081,28 @@ async fn run_cover_worker(
         }
         last_state = next_st;
         rt.notify_ui();
-        tokio::select! {
-            _ = tokio::time::sleep(cover_fetch_wait()) => {}
-            res = nudge_rx.changed() => {
-                if res.is_err() {
-                    break;
-                }
-            }
+        if !wait_for_cover(&mut nudge_rx, cover_fetch_wait()).await {
+            break;
         }
     }
 }
 
+fn gateway_data_dir(g: &ServiceInner) -> &Path {
+    g.db_path
+        .parent()
+        .unwrap_or(&g.workspace_agent.workspace_root)
+}
+
 impl DesktopService {
     pub(crate) fn door_spend_sink(&self) -> Option<DoorState> {
-        self.inner
-            .lock()
-            .expect("service lock")
+        self.lock_inner()
             .door_gateway
             .get()
             .map(|rt| rt.door_state.clone())
     }
 
     pub(crate) fn door_surplus_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .lock()
-            .expect("service lock")
+        self.lock_inner()
             .door_gateway
             .get()
             .map(|rt| Arc::clone(&rt.surplus_gate))
@@ -2167,7 +2114,7 @@ impl DesktopService {
             return None;
         }
         let (rt, data_dir, ro) = {
-            let g = self.inner.lock().expect("service lock");
+            let g = self.lock_inner();
             (
                 g.door_gateway.get(),
                 g.db_path
@@ -2215,9 +2162,7 @@ impl DesktopService {
     }
 
     pub fn door_route_settings(&self) -> cloak_door::CloudRouteSettings {
-        self.inner
-            .lock()
-            .expect("service lock")
+        self.lock_inner()
             .door_gateway
             .get()
             .map(|rt| CloudRouteSettings::from_config(&rt.door_state.config()))
@@ -2225,47 +2170,24 @@ impl DesktopService {
     }
 
     pub(crate) fn init_door_gateway(&self) {
-        let (
-            data_dir,
-            readonly_host_dir,
-            fixture_mode,
-            managed_llama,
-            profile,
-            paused,
-            offline,
-            tor_available,
-        ) = {
-            let g = self.inner.lock().expect("service lock");
-            let data_dir = g
-                .db_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
-            (
-                data_dir,
-                g.readonly_host_dir.clone(),
-                g.fixture_mode,
-                Arc::clone(&g.workspace_agent.managed_llama),
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.apps_paused,
-                g.meta.offline_session_enforced,
-                g.meta.tor_available,
-            )
+        let init = {
+            let g = self.lock_inner();
+            DoorGatewayInit {
+                data_dir: gateway_data_dir(&g).to_owned(),
+                readonly_host_dir: g.readonly_host_dir.clone(),
+                fixture_mode: g.fixture_mode,
+                runtime_handle: self.runtime_bridge().handle(),
+                inner_weak: Arc::downgrade(&self.inner),
+                managed_llama: Arc::clone(&g.workspace_agent.managed_llama),
+                initial_profile: wire_to_profile(&g.meta.security_profile),
+                initial_paused: g.meta.apps_paused,
+                initial_offline: g.meta.offline_session_enforced,
+                initial_tor_available: g.meta.tor_available,
+            }
         };
-        let rt = DoorGatewayRuntime::new(DoorGatewayInit {
-            data_dir,
-            readonly_host_dir,
-            fixture_mode,
-            runtime_handle: self.runtime_bridge().handle(),
-            inner_weak: Arc::downgrade(&self.inner),
-            managed_llama,
-            initial_profile: profile,
-            initial_paused: paused,
-            initial_offline: offline,
-            initial_tor_available: tor_available,
-        });
+        let rt = DoorGatewayRuntime::new(init);
         let restored_paranoid = rt.paranoid_enabled_atomic.load(Ordering::Acquire);
-        let mut g = self.inner.lock().expect("service lock");
+        let mut g = self.lock_inner();
         g.door_gateway.attach(rt);
         if restored_paranoid {
             g.workspace_agent.paranoid_mode = true;
@@ -2279,9 +2201,7 @@ impl DesktopService {
     }
 
     fn door_rt(&self) -> Arc<DoorGatewayRuntime> {
-        self.inner
-            .lock()
-            .expect("service lock")
+        self.lock_inner()
             .door_gateway
             .get()
             .expect("door gateway initialized")
@@ -2289,32 +2209,21 @@ impl DesktopService {
 
     /// Returns `true` when an external, strictly read-only host directory (`ro != data_dir`) is attached.
     pub fn has_external_readonly_host(&self) -> bool {
-        let g = self.inner.lock().expect("service lock");
-        let data_dir = g
-            .db_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
+        let g = self.lock_inner();
         g.readonly_host_dir
             .as_deref()
-            .is_some_and(|ro| ro != data_dir.as_path())
+            .is_some_and(|ro| ro != gateway_data_dir(&g))
     }
 
     pub fn running_model_worker(&self) -> Option<String> {
-        let worker = self
-            .inner
-            .lock()
-            .expect("service lock")
-            .workspace_agent
-            .managed_llama
-            .status();
+        let worker = self.lock_inner().workspace_agent.managed_llama.status();
         worker
             .running
             .then(|| worker.model_name.unwrap_or(worker.summary))
     }
 
     fn local_model_readiness(&self) -> (bool, Option<String>) {
-        let g = self.inner.lock().expect("service lock");
+        let g = self.lock_inner();
         let llama_st = g.workspace_agent.managed_llama.status();
         let label = g
             .workspace_agent
@@ -2378,7 +2287,7 @@ impl DesktopService {
         }
         let start_gen = rt.generation.load(Ordering::SeqCst);
         let (fixture, paused, offline, locked) = {
-            let g = self.inner.lock().expect("service lock");
+            let g = self.lock_inner();
             (
                 g.fixture_mode,
                 g.meta.apps_paused,
@@ -2391,15 +2300,8 @@ impl DesktopService {
         }
         let safe_port = port.clamp(MIN_DOOR_PORT, MAX_DOOR_PORT);
         let policy_rewrite_enabled = lock_unpoison(&rt.state).policy.rewrite_enabled;
-        let mode_to_sync = if policy_rewrite_enabled {
-            match rewrite_mode {
-                FirewallRewriteMode::Off => FirewallRewriteMode::Review,
-                other => other,
-            }
-        } else {
-            FirewallRewriteMode::Off
-        };
-        let (eff_paused, eff_offline, eff_locked) = {
+        let mode_to_sync = configured_rewrite_mode(policy_rewrite_enabled, rewrite_mode);
+        let should_start = {
             if rt.closed.load(Ordering::Acquire) {
                 return self.door_gateway_snapshot();
             }
@@ -2420,7 +2322,7 @@ impl DesktopService {
             st.enabled = true;
             rt.generation.fetch_add(1, Ordering::SeqCst);
             rt.server_gen.fetch_add(1, Ordering::SeqCst);
-            (st.paused, st.offline, st.suspended_by_lock)
+            st.can_run()
         };
         rt.door_state.update_config(|c| {
             c.spend_policy.enabled = spend_guard_enabled;
@@ -2431,11 +2333,30 @@ impl DesktopService {
         });
         let _ = rt.refresh_tor_probe_sync();
         rt.sync_door_config_and_readiness();
-        if !eff_paused && !eff_offline && !eff_locked {
+        if should_start {
             rt.ensure_managed_tor_async();
             rt.reconcile_server(false);
             rt.reconcile_cover_worker(false);
         }
+        rt.notify_ui();
+        self.door_gateway_snapshot()
+    }
+
+    fn door_action_error(
+        &self,
+        rt: &DoorGatewayRuntime,
+        message: impl Into<String>,
+    ) -> DoorGatewaySnapshot {
+        lock_unpoison(&rt.state).action_error = Some(message.into());
+        rt.notify_ui();
+        self.door_gateway_snapshot()
+    }
+
+    fn door_policy_error(&self, rt: &DoorGatewayRuntime, error: String) -> DoorGatewaySnapshot {
+        let mut st = lock_unpoison(&rt.state);
+        st.policy_error = Some(error.clone());
+        st.action_error = Some(error);
+        drop(st);
         rt.notify_ui();
         self.door_gateway_snapshot()
     }
@@ -2446,25 +2367,16 @@ impl DesktopService {
     pub fn door_gateway_apply_config(&self, cfg: DoorGatewayConfig) -> DoorGatewaySnapshot {
         let rt = self.door_rt();
         if rt.closed.load(Ordering::Acquire) {
-            lock_unpoison(&rt.state).action_error =
-                Some("CloakDoor gateway has been shut down.".to_owned());
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
+            return self.door_action_error(&rt, GATEWAY_CLOSED);
         }
         if let Some(port) = cfg.port
             && !(MIN_DOOR_PORT..=MAX_DOOR_PORT).contains(&port)
         {
-            let mut st = lock_unpoison(&rt.state);
-            st.action_error = Some(format!(
-                "CloakDoor port must be between {MIN_DOOR_PORT} and {MAX_DOOR_PORT} (loopback 127.0.0.1 only)."
-            ));
-            drop(st);
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
+            return self.door_action_error(&rt, invalid_port_message());
         }
-        let session_locked = self.inner.lock().expect("service lock").meta.locked;
-        let only_pause_or_stop = (cfg.enabled.is_none() || cfg.enabled == Some(false))
-            && (cfg.paused.is_none() || cfg.paused == Some(true))
+        let session_locked = self.lock_inner().meta.locked;
+        let only_pause_or_stop = cfg.enabled != Some(true)
+            && cfg.paused != Some(false)
             && !cfg.restart
             && cfg.port.is_none()
             && cfg.block_secrets.is_none()
@@ -2476,24 +2388,18 @@ impl DesktopService {
             && cfg.spend_guard_enabled.is_none()
             && cfg.daily_cap_micro_usd.is_none();
         if session_locked && !only_pause_or_stop {
-            lock_unpoison(&rt.state).action_error = Some(
-                "CloakDoor cannot be modified or started while the session is locked. Unlock first."
-                    .to_owned(),
+            return self.door_action_error(
+                &rt,
+                "CloakDoor cannot be modified or started while the session is locked. Unlock first.",
             );
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
         }
 
         let desired_rewrite_mode = match (cfg.rewrite_mode, cfg.rewrite_enabled) {
             (Some(mode), _) => Some(mode),
-            (None, Some(true)) => {
-                let cur = lock_unpoison(&rt.state).rewrite_mode;
-                Some(if cur == FirewallRewriteMode::Off {
-                    FirewallRewriteMode::Review
-                } else {
-                    cur
-                })
-            }
+            (None, Some(true)) => Some(configured_rewrite_mode(
+                true,
+                lock_unpoison(&rt.state).rewrite_mode,
+            )),
             (None, Some(false)) => Some(FirewallRewriteMode::Off),
             (None, None) => None,
         };
@@ -2502,9 +2408,7 @@ impl DesktopService {
             mask_entities: cfg.mask_entities,
             neural_pii_enabled: cfg.neural_pii_enabled,
             cover_traffic: cfg.cover_traffic,
-            rewrite_enabled: desired_rewrite_mode
-                .map(|m| m != FirewallRewriteMode::Off)
-                .or(cfg.rewrite_enabled),
+            rewrite_enabled: desired_rewrite_mode.map(|m| m != FirewallRewriteMode::Off),
         };
         {
             let _paranoid_guard = lock_unpoison(&rt.paranoid_op_lock);
@@ -2519,49 +2423,30 @@ impl DesktopService {
                 ..FirewallRulePatch::default()
             };
             if let Err(msg) = door_cfg.validate_firewall_patch(&fw_patch) {
-                lock_unpoison(&rt.state).action_error = Some(msg.to_owned());
-                rt.notify_ui();
-                return self.door_gateway_snapshot();
+                return self.door_action_error(&rt, msg);
             }
             let eff_profile = door_cfg.effective_security_profile();
             if eff_profile.enforces_tor_and_cover() && cfg.cover_traffic == Some(false) {
-                lock_unpoison(&rt.state).action_error =
-                    Some("Cover traffic stays on under Anonymous cloud (Tor).".to_owned());
-                rt.notify_ui();
-                return self.door_gateway_snapshot();
+                return self
+                    .door_action_error(&rt, "Cover traffic stays on under Anonymous cloud (Tor).");
             }
             if eff_profile.enforces_prompt_rewriting()
                 && matches!(desired_rewrite_mode, Some(FirewallRewriteMode::Off))
             {
-                lock_unpoison(&rt.state).action_error =
-                    Some("Prompt rewriting stays on under Anonymous cloud (Tor).".to_owned());
-                rt.notify_ui();
-                return self.door_gateway_snapshot();
+                return self.door_action_error(
+                    &rt,
+                    "Prompt rewriting stays on under Anonymous cloud (Tor).",
+                );
             }
             if !policy_patch.is_empty() {
                 let _io = lock_unpoison(&rt.policy_io_lock);
-                match persist_policy_fields(&rt.data_dir, policy_patch) {
-                    Ok(saved) => {
-                        let mut st = lock_unpoison(&rt.state);
-                        st.policy = saved;
-                        st.policy_error = None;
-                    }
-                    Err(err) => {
-                        let mut st = lock_unpoison(&rt.state);
-                        st.policy_error = Some(err.clone());
-                        st.action_error = Some(err);
-                        drop(st);
-                        rt.notify_ui();
-                        return self.door_gateway_snapshot();
-                    }
+                if let Err(err) = rt.save_policy_patch(policy_patch) {
+                    return self.door_policy_error(&rt, err);
                 }
             }
         }
 
-        let mut paused_changed = None;
-        let mut need_server_reconcile = cfg.restart;
-        let mut stop_rewriter = false;
-        {
+        let (paused_changed, need_server_reconcile) = {
             let mut st = lock_unpoison(&rt.state);
             if st.suspended_by_lock
                 && (cfg.enabled == Some(true) || cfg.paused == Some(false) || cfg.restart)
@@ -2574,69 +2459,42 @@ impl DesktopService {
                 return self.door_gateway_snapshot();
             }
             st.action_error = None;
-            if let Some(enabled) = cfg.enabled {
-                if st.enabled != enabled {
-                    need_server_reconcile = true;
-                }
-                st.enabled = enabled;
-                if !enabled {
-                    stop_rewriter = true;
-                }
-            }
-            if let Some(paused) = cfg.paused {
-                if st.paused != paused {
-                    need_server_reconcile = true;
-                    paused_changed = Some(paused);
-                }
-                st.paused = paused;
-                if paused {
-                    stop_rewriter = true;
-                }
-            }
-            if let Some(port) = cfg.port {
-                if st.configured_port != port || !st.running {
-                    need_server_reconcile = true;
-                }
-                st.configured_port = port;
-                st.bind_error = None;
-            }
-            if let Some(mode) = desired_rewrite_mode {
-                st.rewrite_mode = mode;
-                if mode == FirewallRewriteMode::Off {
-                    stop_rewriter = true;
-                }
-            }
-            if cfg.restart {
+            let paused_changed = cfg.paused.filter(|&paused| paused != st.paused);
+            let need_server_reconcile = cfg.restart
+                || paused_changed.is_some()
+                || cfg.enabled.is_some_and(|enabled| enabled != st.enabled)
+                || cfg
+                    .port
+                    .is_some_and(|port| port != st.configured_port || !st.running);
+            st.enabled = cfg.enabled.unwrap_or(st.enabled);
+            st.paused = cfg.paused.unwrap_or(st.paused);
+            st.configured_port = cfg.port.unwrap_or(st.configured_port);
+            st.rewrite_mode = desired_rewrite_mode.unwrap_or(st.rewrite_mode);
+            if cfg.port.is_some() || cfg.restart {
                 st.bind_error = None;
             }
             rt.generation.fetch_add(1, Ordering::SeqCst);
             if need_server_reconcile {
                 rt.server_gen.fetch_add(1, Ordering::SeqCst);
             }
-        }
+            (paused_changed, need_server_reconcile)
+        };
 
         if let Some(paused) = paused_changed {
-            let mut g = self.inner.lock().expect("service lock");
+            let mut g = self.lock_inner();
             g.meta.apps_paused = paused;
             g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
             let _ = g.ledger.save_meta(&g.meta);
-            let seq = g.ledger.last_audit_seq().unwrap_or(0);
-            let sgen = g.meta.service_generation;
-            let locked = g.meta.locked;
-            let reason = g.meta.lock_reason.clone();
-            let os_auth = g.os_auth_in_progress;
-            broadcast_event(
-                &mut g,
-                ServiceEvent {
-                    seq,
-                    service_generation: sgen,
-                    kind: ServiceEventKind::LifecycleChanged {
-                        locked,
-                        reason,
-                        os_auth_in_progress: os_auth,
-                    },
+            let event = ServiceEvent {
+                seq: g.ledger.last_audit_seq().unwrap_or(0),
+                service_generation: g.meta.service_generation,
+                kind: ServiceEventKind::LifecycleChanged {
+                    locked: g.meta.locked,
+                    reason: g.meta.lock_reason.clone(),
+                    os_auth_in_progress: g.os_auth_in_progress,
                 },
-            );
+            };
+            broadcast_event(&mut g, event);
         }
 
         if cfg.spend_guard_enabled.is_some() || cfg.daily_cap_micro_usd.is_some() {
@@ -2651,11 +2509,13 @@ impl DesktopService {
             });
         }
 
-        if stop_rewriter {
+        if cfg.enabled == Some(false)
+            || cfg.paused == Some(true)
+            || desired_rewrite_mode == Some(FirewallRewriteMode::Off)
+        {
             rt.stop_rewriter_worker();
         }
-        rt.invalidate_probes();
-        let _ = rt.refresh_tor_probe_sync();
+        rt.refresh_probes();
         rt.sync_door_config_and_readiness();
         if need_server_reconcile {
             rt.reconcile_server(cfg.restart);
@@ -2686,7 +2546,7 @@ impl DesktopService {
     /// `CompositeUpstreamAdapter` credential handle without restarting the active port bind.
     pub fn door_gateway_reload_credentials(&self) {
         let rt = {
-            let g = self.inner.lock().expect("service lock");
+            let g = self.lock_inner();
             if g.meta.locked {
                 return;
             }
@@ -2714,39 +2574,31 @@ impl DesktopService {
     pub fn door_gateway_set_paranoid_mode(&self, enabled: bool) -> DoorGatewaySnapshot {
         let rt = self.door_rt();
         if rt.closed.load(Ordering::Acquire) {
-            lock_unpoison(&rt.state).action_error =
-                Some("CloakDoor gateway has been shut down.".to_owned());
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
+            return self.door_action_error(&rt, GATEWAY_CLOSED);
         }
         let _paranoid_guard = lock_unpoison(&rt.paranoid_op_lock);
         if rt.closed.load(Ordering::Acquire) {
-            lock_unpoison(&rt.state).action_error =
-                Some("CloakDoor gateway has been shut down.".to_owned());
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
+            return self.door_action_error(&rt, GATEWAY_CLOSED);
         }
         let already = rt.paranoid_enabled_atomic.load(Ordering::Acquire);
         let (session_locked, mut cur_profile) = {
-            let g = self.inner.lock().expect("service lock");
+            let g = self.lock_inner();
             (g.meta.locked, wire_to_profile(&g.meta.security_profile))
         };
         if already == enabled {
             if !session_locked {
-                rt.invalidate_probes();
-                let _ = rt.refresh_tor_probe_sync();
+                rt.refresh_probes();
                 rt.sync_door_config_and_readiness();
             }
             return self.door_gateway_snapshot();
         }
         if session_locked {
-            lock_unpoison(&rt.state).action_error = Some(if enabled {
-                "Unlock Cloak before turning on Paranoid Mode.".to_owned()
+            let message = if enabled {
+                UNLOCK_TO_ENABLE
             } else {
-                "Unlock Cloak before turning off Paranoid Mode.".to_owned()
-            });
-            rt.notify_ui();
-            return self.door_gateway_snapshot();
+                "Unlock Cloak before turning off Paranoid Mode."
+            };
+            return self.door_action_error(&rt, message);
         }
         let (prev_cover, prev_rewrite_mode, prev_rewrite_enabled) = {
             let st = lock_unpoison(&rt.state);
@@ -2761,18 +2613,15 @@ impl DesktopService {
             let _ = self.refresh_local_models_off_lock();
             // Re-check lock & posture after off-lock model discovery to close lock-transition races.
             let (locked_now, cur_save_history) = {
-                let g = self.inner.lock().expect("service lock");
+                let g = self.lock_inner();
                 cur_profile = wire_to_profile(&g.meta.security_profile);
                 (g.meta.locked, g.workspace_agent.save_history_enabled)
             };
-            if locked_now || rt.closed.load(Ordering::Acquire) {
-                lock_unpoison(&rt.state).action_error = Some(if locked_now {
-                    "Unlock Cloak before turning on Paranoid Mode.".to_owned()
-                } else {
-                    "CloakDoor gateway has been shut down.".to_owned()
-                });
-                rt.notify_ui();
-                return self.door_gateway_snapshot();
+            if locked_now {
+                return self.door_action_error(&rt, UNLOCK_TO_ENABLE);
+            }
+            if rt.closed.load(Ordering::Acquire) {
+                return self.door_action_error(&rt, GATEWAY_CLOSED);
             }
             // Save the proposed posture without publishing it to other windows before the write succeeds.
             let enable = |c: &mut CloakConfig| {
@@ -2794,12 +2643,7 @@ impl DesktopService {
                 persist_paranoid_state(&rt.data_dir, &persisted)
             };
             if let Err(err) = result {
-                let mut st = lock_unpoison(&rt.state);
-                st.policy_error = Some(err.clone());
-                st.action_error = Some(err);
-                drop(st);
-                rt.notify_ui();
-                return self.door_gateway_snapshot();
+                return self.door_policy_error(&rt, err);
             }
             let (prev_cfg, applied_route) = {
                 let mut st = lock_unpoison(&rt.state);
@@ -2817,9 +2661,7 @@ impl DesktopService {
             };
             if cur_profile != SecurityProfile::AnonCloud
                 && let Err(err) = self.handle_lifecycle_event(
-                    crate::domains::types::LifecycleEvent::SecurityProfileChanged(
-                        SecurityProfile::AnonCloud,
-                    ),
+                    LifecycleEvent::SecurityProfileChanged(SecurityProfile::AnonCloud),
                 )
             {
                 let mut st = lock_unpoison(&rt.state);
@@ -2858,27 +2700,13 @@ impl DesktopService {
             }
             {
                 let _io = lock_unpoison(&rt.policy_io_lock);
-                match persist_policy_fields(
-                    &rt.data_dir,
-                    PolicyFieldPatch {
-                        cover_traffic: Some(true),
-                        rewrite_enabled: Some(true),
-                        ..PolicyFieldPatch::default()
-                    },
-                ) {
-                    Ok(saved) => {
-                        let mut st = lock_unpoison(&rt.state);
-                        st.policy = saved;
-                        st.policy_error = None;
-                    }
-                    Err(err) => {
-                        lock_unpoison(&rt.state).policy_error = Some(err);
-                    }
+                if let Err(err) = rt.save_policy_patch(PolicyFieldPatch::privacy(true, true)) {
+                    lock_unpoison(&rt.state).policy_error = Some(err);
                 }
             }
             let _ = self.workspace_set_default_save_history(false);
             {
-                let mut g = self.inner.lock().expect("service lock");
+                let mut g = self.lock_inner();
                 g.workspace_agent.paranoid_mode = true;
                 g.workspace_agent.save_history_enabled = false;
                 let mut cleared_disclosure = false;
@@ -2888,19 +2716,14 @@ impl DesktopService {
                     {
                         continue;
                     }
-                    let t = std::sync::Arc::make_mut(thread_arc);
-                    let had_prompt = t.pending_cloud_prompt.take().is_some();
-                    let had_inspector = t.cloud_inspector.take().is_some();
-                    if had_prompt || had_inspector {
-                        cleared_disclosure = true;
-                        if t.staged_patch.is_none()
-                            && matches!(
-                                t.run_state,
-                                crate::domains::workspace_agent::AgentRunState::AwaitingApproval { .. }
-                            )
-                        {
-                            t.run_state = crate::domains::workspace_agent::AgentRunState::Ready;
-                        }
+                    let t = Arc::make_mut(thread_arc);
+                    t.pending_cloud_prompt = None;
+                    t.cloud_inspector = None;
+                    cleared_disclosure = true;
+                    if t.staged_patch.is_none()
+                        && matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
+                    {
+                        t.run_state = AgentRunState::Ready;
                     }
                 }
                 g.workspace_agent.sync_worker_contract_for_active();
@@ -2935,20 +2758,14 @@ impl DesktopService {
             };
             {
                 let _io = lock_unpoison(&rt.policy_io_lock);
-                let mut next_err: Option<String> = None;
-                match persist_policy_fields(
-                    &rt.data_dir,
-                    PolicyFieldPatch {
-                        cover_traffic: Some(restored_cover),
-                        rewrite_enabled: Some(restored_rewrite_enabled),
-                        ..PolicyFieldPatch::default()
-                    },
-                ) {
+                let patch = PolicyFieldPatch::privacy(restored_cover, restored_rewrite_enabled);
+                let mut next_err = match persist_policy_fields(&rt.data_dir, patch) {
                     Ok(saved) => {
                         lock_unpoison(&rt.state).policy = saved;
+                        None
                     }
-                    Err(err) => next_err = Some(err),
-                }
+                    Err(err) => Some(err),
+                };
                 if let Err(err) = clear_paranoid_state(&rt.data_dir) {
                     next_err = Some(match next_err {
                         Some(prev) => format!("{prev} {err}"),
@@ -2958,9 +2775,8 @@ impl DesktopService {
                 lock_unpoison(&rt.state).policy_error = next_err;
             }
             if cur_profile != saved_profile
-                && let Err(err) = self.handle_lifecycle_event(
-                    crate::domains::types::LifecycleEvent::SecurityProfileChanged(saved_profile),
-                )
+                && let Err(err) = self
+                    .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(saved_profile))
             {
                 lock_unpoison(&rt.state).action_error = Some(err.to_string());
             }
@@ -2968,14 +2784,13 @@ impl DesktopService {
                 let _ = self.workspace_set_default_save_history(prev_hist);
             }
             {
-                let mut g = self.inner.lock().expect("service lock");
+                let mut g = self.lock_inner();
                 g.workspace_agent.paranoid_mode = false;
                 g.workspace_agent.sync_worker_contract_for_active();
             }
         }
 
-        rt.invalidate_probes();
-        let _ = rt.refresh_tor_probe_sync();
+        rt.refresh_probes();
         rt.sync_door_config_and_readiness();
         rt.reconcile_cover_worker(false);
         if enabled {
@@ -3017,11 +2832,7 @@ impl DesktopService {
                     rt.generation.fetch_add(1, Ordering::SeqCst);
                     rt.server_gen.fetch_add(1, Ordering::SeqCst);
                 }
-                rt.stop_cover_worker(true);
-                rt.stop_managed_tor_async();
-                rt.stop_rewriter_worker();
-                rt.sync_door_config_and_readiness();
-                rt.reconcile_server(false);
+                rt.suspend_listener(true);
             }
             DoorLifecycleAction::DoorPaused(paused) => {
                 {
@@ -3031,23 +2842,13 @@ impl DesktopService {
                     rt.server_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 if paused {
-                    rt.stop_cover_worker(false);
-                    rt.stop_managed_tor_async();
-                    rt.stop_rewriter_worker();
+                    rt.suspend_listener(false);
                 } else {
-                    rt.ensure_managed_tor_async();
-                }
-                rt.sync_door_config_and_readiness();
-                rt.reconcile_server(false);
-                if !paused {
-                    rt.reconcile_cover_worker(false);
+                    rt.resume_listener();
                 }
             }
             DoorLifecycleAction::ProfileChanged(profile) => {
-                {
-                    let mut st = lock_unpoison(&rt.state);
-                    st.security_profile = profile;
-                }
+                lock_unpoison(&rt.state).security_profile = profile;
                 if profile.allows_any_cloud() {
                     rt.ensure_managed_tor_async();
                 } else {
@@ -3065,30 +2866,18 @@ impl DesktopService {
                     rt.server_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 if offline {
-                    rt.stop_cover_worker(true);
-                    rt.stop_managed_tor_async();
-                    rt.stop_rewriter_worker();
+                    rt.suspend_listener(true);
                 } else {
-                    rt.invalidate_probes();
-                    let _ = rt.refresh_tor_probe_sync();
-                    rt.ensure_managed_tor_async();
-                }
-                rt.sync_door_config_and_readiness();
-                rt.reconcile_server(false);
-                if !offline {
-                    rt.reconcile_cover_worker(false);
+                    rt.refresh_probes();
+                    rt.resume_listener();
                 }
             }
             DoorLifecycleAction::TorChanged(available) => {
-                {
-                    let mut st = lock_unpoison(&rt.state);
-                    st.tor_available_flag = available;
-                }
+                lock_unpoison(&rt.state).tor_available_flag = available;
                 if !available {
                     rt.stop_managed_tor_async();
                 } else {
-                    rt.invalidate_probes();
-                    let _ = rt.refresh_tor_probe_sync();
+                    rt.refresh_probes();
                     rt.ensure_managed_tor_async();
                 }
                 rt.sync_door_config_and_readiness();
@@ -3106,15 +2895,11 @@ impl DesktopService {
                         rt.generation.fetch_add(1, Ordering::SeqCst);
                         rt.server_gen.fetch_add(1, Ordering::SeqCst);
                     }
-                    was_suspended && st.enabled && !st.paused && !st.offline
+                    was_suspended && st.can_run()
                 };
                 if should_resume {
-                    rt.invalidate_probes();
-                    let _ = rt.refresh_tor_probe_sync();
-                    rt.ensure_managed_tor_async();
-                    rt.sync_door_config_and_readiness();
-                    rt.reconcile_server(false);
-                    rt.reconcile_cover_worker(false);
+                    rt.refresh_probes();
+                    rt.resume_listener();
                 }
             }
         }
@@ -3123,7 +2908,7 @@ impl DesktopService {
 
     pub(crate) fn sync_door_gateway_from_meta(&self) {
         let (profile, paused, offline, tor, ro_dir) = {
-            let g = self.inner.lock().expect("service lock");
+            let g = self.lock_inner();
             (
                 wire_to_profile(&g.meta.security_profile),
                 g.meta.apps_paused,

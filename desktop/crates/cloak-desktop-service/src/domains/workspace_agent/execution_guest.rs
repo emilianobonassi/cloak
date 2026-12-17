@@ -801,9 +801,7 @@ impl CheckPlan {
         )))]
         {
             let _ = (image, &launcher.binary, job, label, on_step);
-            Err(static_linux_vm_pack_availability()
-                .unavailable_message()
-                .unwrap_or_else(|| "Unsupported host. No command ran.".into()))
+            Err(ResolvedHostLauncher::unsupported())
         }
     }
 
@@ -829,7 +827,7 @@ impl CheckPlan {
             return Err(format!("{reason} No command ran."));
         }
         on_step("Verifying files and pinned Linux guest image".into());
-        let launcher = resolve_host_launcher(data_dir)?;
+        let launcher = ResolvedHostLauncher::resolve(data_dir)?;
         let plan = Arc::clone(self);
         let data_dir = data_dir.to_path_buf();
         let cancel_prep = Arc::clone(cancel.0);
@@ -975,57 +973,242 @@ pub(super) struct ResolvedHostLauncher {
     pub manifest_path: PathBuf,
 }
 
-fn resolve_host_launcher(data_dir: &Path) -> Result<ResolvedHostLauncher, String> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        let _ = data_dir;
-        let binary =
-            locate_helper_binary("cloak-check-host").ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-        verify_macos_bundled_helper(&binary, "cloak-check-host")?;
-        Ok(ResolvedHostLauncher { binary })
+fn unpublished_pack(linux: bool, arch: &str) -> String {
+    if linux {
+        format!("Linux guest pack not yet published for {arch}")
+    } else {
+        "Windows x64 guest pack not yet published".to_owned()
     }
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(target_os = "windows", target_arch = "x86_64"),
-    ))]
-    {
+}
+
+fn missing_host_helper(linux: bool) -> String {
+    let helper = if linux {
+        "firecracker binary"
+    } else {
+        "cloak-check-host.exe Hyper-V HCS helper"
+    };
+    format!("{helper} not staged in this build.")
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl ResolvedHostLauncher {
+    fn probe(data_dir: &Path) -> GuestRuntimeProbe {
+        GuestRuntimeProbe {
+            has_pack: locate_guest_pack_dir(data_dir).is_some(),
+            has_host: locate_helper_binary("cloak-check-host").is_some(),
+            has_service: locate_helper_binary("cloak-check-linux-arm64").is_some(),
+            has_published_pack: true,
+            prereq: ProbePrereqKind::None,
+        }
+    }
+
+    fn verified_helper(name: &str) -> Result<PathBuf, String> {
+        let binary = locate_helper_binary(name).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        verify_macos_bundled_helper(&binary, name)?;
+        Ok(binary)
+    }
+
+    fn resolve(_data_dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            binary: Self::verified_helper("cloak-check-host")?,
+        })
+    }
+
+    fn prepare(
+        data_dir: &Path,
+        recipe: CheckRecipe,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedGuestImage, String> {
+        let pack_dir =
+            locate_guest_pack_dir(data_dir).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        let service_path = Self::verified_helper("cloak-check-linux-arm64")?;
+        let notebook_path = (recipe == CheckRecipe::Notebook)
+            .then(|| locate_helper_binary("cloak-notebook-arm64.cpio"))
+            .flatten();
+        PreparedGuestImage::prepare_from_paths(
+            recipe,
+            &pack_dir,
+            &service_path,
+            notebook_path.as_deref(),
+            &GuestPackPins::default(),
+            cancel,
+        )
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64"),
+))]
+impl ResolvedHostLauncher {
+    fn pack_names(pins: &manifest::ResolvedManifestGuestPins) -> (String, String) {
+        let kernel = default_kernel_file_name(std::env::consts::OS, std::env::consts::ARCH);
+        (
+            manifest::leaf_file_name(&pins.kernel_rel_path, kernel),
+            manifest::leaf_file_name(&pins.initrd_rel_path, "initrd.gz"),
+        )
+    }
+
+    fn locate_service(
+        manifest: Option<&manifest::ResolvedManifestGuestPins>,
+        default_name: &str,
+    ) -> Option<PathBuf> {
+        let leaf = manifest.map(|m| manifest::leaf_file_name(&m.service_rel_path, default_name));
+        let manifest_leaf = leaf.as_deref().unwrap_or(default_name);
+        let names = if manifest_leaf == default_name {
+            vec![default_name]
+        } else {
+            vec![manifest_leaf, default_name]
+        };
+        cloak_core::sidecar_integrity::locate_installed_sidecar(
+            "CLOAK_CHECK_SERVICE_BIN",
+            &names,
+            &["", "binaries", "guest", "../Resources", "../Helpers"],
+            &["", "binaries", "guest"],
+            &[],
+            false,
+        )
+        .and_then(|p| manifest::resolve_non_symlink_path(&p).ok())
+    }
+
+    fn probe(data_dir: &Path) -> GuestRuntimeProbe {
+        let virt_prereq = probe_virtualization();
+        if virt_prereq == ProbePrereqKind::FixtureSkipped {
+            return GuestRuntimeProbe::unavailable(virt_prereq);
+        }
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let host_bin = locate_host_binary();
+        let manifest = manifest::load_manifest_guest_pins(data_dir, os, arch);
+        let service_default = expected_service_binary_name(arch).unwrap_or("");
+        let has_published_pack = manifest
+            .as_ref()
+            .is_some_and(|m| m.has_published_pack_archive);
+        let has_pack = if let Some(m) = &manifest {
+            let (kernel, initrd) = Self::pack_names(m);
+            locate_guest_pack_dir_for(data_dir, &kernel, &initrd)
+        } else {
+            locate_guest_pack_dir(data_dir)
+        }
+        .is_some();
+        let has_service = !service_default.is_empty()
+            && Self::locate_service(manifest.as_ref(), service_default).is_some();
+        let prereq = match (&manifest, host_bin.as_deref()) {
+            _ if virt_prereq != ProbePrereqKind::None => virt_prereq,
+            (None, _) => ProbePrereqKind::ManifestMissingOrUnpinned,
+            (_, None) => ProbePrereqKind::HostHelperMissing,
+            (Some(m), Some(bin)) => {
+                let verified =
+                    manifest::verify_helper_binary_strict(bin, &m.manifest_path, HOST_HELPER_LABEL);
+                if verified.is_err() {
+                    ProbePrereqKind::HostHelperUnverified
+                } else if !has_service {
+                    ProbePrereqKind::ServiceMissing
+                } else if !has_pack && !has_published_pack {
+                    ProbePrereqKind::PackNotPublished
+                } else {
+                    ProbePrereqKind::None
+                }
+            }
+        };
+        GuestRuntimeProbe {
+            has_pack,
+            has_host: host_bin.is_some() && prereq != ProbePrereqKind::HostHelperUnverified,
+            has_service,
+            has_published_pack,
+            prereq,
+        }
+    }
+
+    fn resolve(data_dir: &Path) -> Result<Self, String> {
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let linux = os == "linux";
         let resolved = manifest::load_manifest_guest_pins(data_dir, os, arch).ok_or_else(|| {
-            if os == "linux" {
-                format!("Linux guest pack not yet published for {arch} (missing pinned manifest entries).")
-            } else {
-                "Windows x64 guest pack not yet published (missing pinned manifest entries).".to_owned()
-            }
+            format!(
+                "{} (missing pinned manifest entries).",
+                unpublished_pack(linux, arch)
+            )
         })?;
-        let binary = locate_host_binary().ok_or_else(|| {
-            if os == "linux" {
-                "firecracker binary not staged in this build.".to_owned()
-            } else {
-                "cloak-check-host.exe Hyper-V HCS helper not staged in this build.".to_owned()
-            }
-        })?;
+        let binary = locate_host_binary().ok_or_else(|| missing_host_helper(linux))?;
         manifest::verify_helper_binary_strict(&binary, &resolved.manifest_path, HOST_HELPER_LABEL)?;
-        Ok(ResolvedHostLauncher {
+        Ok(Self {
             binary,
             manifest_path: resolved.manifest_path,
         })
     }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(target_os = "windows", target_arch = "x86_64"),
-    )))]
-    {
-        let _ = data_dir;
-        Err(static_linux_vm_pack_availability()
+
+    fn prepare(
+        data_dir: &Path,
+        recipe: CheckRecipe,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedGuestImage, String> {
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let resolved = manifest::load_manifest_guest_pins(data_dir, os, arch).ok_or_else(|| {
+            format!(
+                "No pinned {os}/{arch} guest pack manifest entries are configured in \
+                 this build. No command ran."
+            )
+        })?;
+        let (kernel_name, initrd_name) = Self::pack_names(&resolved);
+        let pack_dir = locate_guest_pack_dir_for(data_dir, &kernel_name, &initrd_name)
+            .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        let service_name = expected_service_binary_name(arch)
+            .ok_or_else(|| format!("Unsupported guest architecture '{arch}'. No command ran."))?;
+        let service_path =
+            Self::locate_service(Some(&resolved), service_name).ok_or_else(|| {
+                format!("Linux guest check service ({service_name}) is not staged in this build.")
+            })?;
+        let spec = GuestInitrdSpec {
+            kernel_file_name: &kernel_name,
+            initrd_file_name: &initrd_name,
+            target_os: os,
+            target_arch: arch,
+            require_modules: false,
+            check_kernel_magic: true,
+        };
+        PreparedGuestImage::prepare_with_spec(
+            recipe,
+            &pack_dir,
+            &service_path,
+            None,
+            &resolved.pins,
+            &spec,
+            cancel,
+        )
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64"),
+)))]
+impl ResolvedHostLauncher {
+    fn probe(_data_dir: &Path) -> GuestRuntimeProbe {
+        GuestRuntimeProbe::unavailable(ProbePrereqKind::UnsupportedArch)
+    }
+
+    fn unsupported() -> String {
+        static_linux_vm_pack_availability()
             .unavailable_message()
-            .unwrap_or_else(|| "Unsupported host. No command ran.".into()))
+            .unwrap_or_else(|| "Unsupported host. No command ran.".into())
+    }
+
+    fn resolve(_data_dir: &Path) -> Result<Self, String> {
+        Err(Self::unsupported())
+    }
+
+    fn prepare(
+        _data_dir: &Path,
+        _recipe: CheckRecipe,
+        _cancel: &AtomicBool,
+    ) -> Result<PreparedGuestImage, String> {
+        Err(Self::unsupported())
     }
 }
 
@@ -1099,90 +1282,7 @@ impl PreparedGuestImage {
         recipe: CheckRecipe,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let pack_dir =
-                locate_guest_pack_dir(data_dir).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-            let service_path = locate_helper_binary("cloak-check-linux-arm64")
-                .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-            verify_macos_bundled_helper(&service_path, "cloak-check-linux-arm64")?;
-            let notebook_path = (recipe == CheckRecipe::Notebook)
-                .then(|| locate_helper_binary("cloak-notebook-arm64.cpio"))
-                .flatten();
-            Self::prepare_from_paths(
-                recipe,
-                &pack_dir,
-                &service_path,
-                notebook_path.as_deref(),
-                &GuestPackPins::default(),
-                cancel,
-            )
-        }
-        #[cfg(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(target_os = "windows", target_arch = "x86_64"),
-        ))]
-        {
-            let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-            let resolved =
-                manifest::load_manifest_guest_pins(data_dir, os, arch).ok_or_else(|| {
-                    format!(
-                        "No pinned {os}/{arch} guest pack manifest entries are configured in \
-                         this build. No command ran."
-                    )
-                })?;
-            let kernel_name = manifest::leaf_file_name(
-                &resolved.kernel_rel_path,
-                default_kernel_file_name(os, arch),
-            );
-            let initrd_name = manifest::leaf_file_name(&resolved.initrd_rel_path, "initrd.gz");
-            let pack_dir = locate_guest_pack_dir_for(data_dir, &kernel_name, &initrd_name)
-                .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-            let service_name = expected_service_binary_name(arch).ok_or_else(|| {
-                format!("Unsupported guest architecture '{arch}'. No command ran.")
-            })?;
-            let service_leaf = manifest::leaf_file_name(&resolved.service_rel_path, service_name);
-            let service_path =
-                locate_service_binary(&service_leaf, service_name).ok_or_else(|| {
-                    format!(
-                        "Linux guest check service ({service_name}) is not staged in this build."
-                    )
-                })?;
-            let spec = GuestInitrdSpec {
-                kernel_file_name: &kernel_name,
-                initrd_file_name: &initrd_name,
-                target_os: os,
-                target_arch: arch,
-                require_modules: false,
-                check_kernel_magic: true,
-            };
-            Self::prepare_with_spec(
-                recipe,
-                &pack_dir,
-                &service_path,
-                None,
-                &resolved.pins,
-                &spec,
-                cancel,
-            )
-        }
-        #[cfg(not(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(target_os = "windows", target_arch = "x86_64"),
-        )))]
-        {
-            let _ = (data_dir, recipe, cancel);
-            Err(static_linux_vm_pack_availability()
-                .unavailable_message()
-                .unwrap_or_else(|| "Unsupported host. No command ran.".into()))
-        }
+        ResolvedHostLauncher::prepare(data_dir, recipe, cancel)
     }
 
     /// Assembles a minimal allowlisted newc cpio initrd from verified pinned-SHA artifacts.
@@ -1223,12 +1323,9 @@ impl PreparedGuestImage {
         spec: &GuestInitrdSpec<'_>,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
-        if spec.kernel_file_name.is_empty()
-            || matches!(spec.kernel_file_name, "." | "..")
-            || spec.kernel_file_name.contains(['/', '\\', '\0'])
-            || spec.initrd_file_name.is_empty()
-            || matches!(spec.initrd_file_name, "." | "..")
-            || spec.initrd_file_name.contains(['/', '\\', '\0'])
+        if [spec.kernel_file_name, spec.initrd_file_name]
+            .into_iter()
+            .any(|name| matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']))
         {
             return Err("Refused unsafe guest artifact filename. No command ran.".into());
         }
@@ -1371,11 +1468,11 @@ impl PreparedGuestImage {
             let path = reader.entry().name().trim_start_matches("./").to_owned();
             let want = required.remove(path.as_str()) || optional.remove(path.as_str());
             if want {
+                let too_large =
+                    || format!("Base archive entry '{path}' exceeded size safety limit.");
                 let sz = u64::from(reader.entry().file_size());
                 if sz > MAX_INITRD_SINGLE_ENTRY_BYTES {
-                    return Err(format!(
-                        "Base archive entry '{path}' exceeded size safety limit."
-                    ));
+                    return Err(too_large());
                 }
                 let mut data = Vec::with_capacity(sz as usize);
                 reader
@@ -1384,9 +1481,7 @@ impl PreparedGuestImage {
                     .read_to_end(&mut data)
                     .map_err(|e| format!("Could not extract '{path}' from base archive: {e}"))?;
                 if data.len() as u64 > MAX_INITRD_SINGLE_ENTRY_BYTES {
-                    return Err(format!(
-                        "Base archive entry '{path}' exceeded size safety limit."
-                    ));
+                    return Err(too_large());
                 }
                 total_extracted = total_extracted.saturating_add(data.len());
                 if total_extracted > MAX_INITRD_TOTAL_BYTES {
@@ -1399,14 +1494,11 @@ impl PreparedGuestImage {
                 .map_err(|e| format!("Could not advance base Linux archive: {e}"))?;
         }
         drop(base);
-        if !required.is_empty() {
+        if let Some(missing) = required.first() {
             return Err(if spec.target_os.eq_ignore_ascii_case("macos") {
                 MISSING_PACK_MSG.to_owned()
             } else {
-                format!(
-                    "Base Linux initrd is missing required entry '{}'. No command ran.",
-                    required.iter().next().copied().unwrap_or("unknown")
-                )
+                format!("Base Linux initrd is missing required entry '{missing}'. No command ran.")
             });
         }
         if cancel.load(Ordering::Relaxed) {
@@ -1659,14 +1751,11 @@ fn locate_guest_pack_dir_for(
     kernel_name: &str,
     initrd_name: &str,
 ) -> Option<PathBuf> {
-    if let Ok(override_dir) = std::env::var("CLOAK_GUEST_PACK_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if has_guest_pack_pair(&candidate, kernel_name, initrd_name) {
-                return Some(candidate);
-            }
-        }
+    if let Ok(dir) = std::env::var("CLOAK_GUEST_PACK_DIR")
+        && !dir.trim().is_empty()
+        && has_guest_pack_pair(Path::new(dir.trim()), kernel_name, initrd_name)
+    {
+        return Some(PathBuf::from(dir.trim()));
     }
     let active = data_dir.join("runtimes/guest");
     if has_guest_pack_pair(&active, kernel_name, initrd_name) {
@@ -1702,30 +1791,6 @@ pub fn locate_guest_pack_dir(data_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    all(target_os = "windows", target_arch = "x86_64"),
-))]
-fn locate_service_binary(manifest_leaf: &str, default_name: &str) -> Option<PathBuf> {
-    let names = if manifest_leaf == default_name {
-        vec![default_name]
-    } else {
-        vec![manifest_leaf, default_name]
-    };
-    cloak_core::sidecar_integrity::locate_installed_sidecar(
-        "CLOAK_CHECK_SERVICE_BIN",
-        &names,
-        &["", "binaries", "guest", "../Resources", "../Helpers"],
-        &["", "binaries", "guest"],
-        &[],
-        false,
-    )
-    .and_then(|p| manifest::resolve_non_symlink_path(&p).ok())
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn verify_macos_bundled_helper(path: &Path, label: &str) -> Result<(), String> {
     cloak_core::storage::reject_symlink_path(path).map_err(|e| format!("{label} rejected: {e}"))?;
@@ -1755,17 +1820,12 @@ pub fn locate_helper_binary(name: &str) -> Option<PathBuf> {
         })
     };
     let exe = std::env::current_exe().ok()?;
-    if let Some(resolved) = is_regular(&exe.with_file_name(name)) {
-        return Some(resolved);
-    }
-    if let Some(contents_dir) = exe.parent().and_then(Path::parent) {
-        for sub in ["Helpers", "Resources"] {
-            if let Some(resolved) = is_regular(&contents_dir.join(sub).join(name)) {
-                return Some(resolved);
-            }
-        }
-    }
-    None
+    is_regular(&exe.with_file_name(name)).or_else(|| {
+        let contents = exe.parent()?.parent()?;
+        ["Helpers", "Resources"]
+            .into_iter()
+            .find_map(|sub| is_regular(&contents.join(sub).join(name)))
+    })
 }
 
 fn platform_app_data_dir() -> Option<PathBuf> {
@@ -1870,38 +1930,7 @@ pub(crate) struct GuestRuntimeProbe {
 
 impl GuestRuntimeProbe {
     pub(crate) fn probe(data_dir: &Path) -> Self {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            Self {
-                has_pack: locate_guest_pack_dir(data_dir).is_some(),
-                has_host: locate_helper_binary("cloak-check-host").is_some(),
-                has_service: locate_helper_binary("cloak-check-linux-arm64").is_some(),
-                has_published_pack: true,
-                prereq: ProbePrereqKind::None,
-            }
-        }
-        #[cfg(any(
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(target_os = "windows", target_arch = "x86_64"),
-        ))]
-        {
-            Self::probe_manifest_host(data_dir)
-        }
-        #[cfg(not(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(target_os = "windows", target_arch = "x86_64"),
-        )))]
-        {
-            let _ = data_dir;
-            Self::unavailable(ProbePrereqKind::UnsupportedArch)
-        }
+        ResolvedHostLauncher::probe(data_dir)
     }
 
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -1911,70 +1940,6 @@ impl GuestRuntimeProbe {
             has_host: false,
             has_service: false,
             has_published_pack: false,
-            prereq,
-        }
-    }
-
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(target_os = "windows", target_arch = "x86_64"),
-    ))]
-    fn probe_manifest_host(data_dir: &Path) -> Self {
-        let virt_prereq = probe_virtualization();
-        if virt_prereq == ProbePrereqKind::FixtureSkipped {
-            return Self::unavailable(virt_prereq);
-        }
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let host_bin = locate_host_binary();
-        let manifest = manifest::load_manifest_guest_pins(data_dir, os, arch);
-        let service_default = expected_service_binary_name(arch).unwrap_or("");
-        let has_published_pack = manifest
-            .as_ref()
-            .is_some_and(|m| m.has_published_pack_archive);
-        let has_pack = if let Some(m) = &manifest {
-            let kernel =
-                manifest::leaf_file_name(&m.kernel_rel_path, default_kernel_file_name(os, arch));
-            let initrd = manifest::leaf_file_name(&m.initrd_rel_path, "initrd.gz");
-            locate_guest_pack_dir_for(data_dir, &kernel, &initrd)
-        } else {
-            locate_guest_pack_dir(data_dir)
-        }
-        .is_some();
-        let service_leaf = manifest
-            .as_ref()
-            .map(|m| manifest::leaf_file_name(&m.service_rel_path, service_default));
-        let has_service = !service_default.is_empty()
-            && locate_service_binary(
-                service_leaf.as_deref().unwrap_or(service_default),
-                service_default,
-            )
-            .is_some();
-        let prereq = match (&manifest, host_bin.as_deref()) {
-            _ if virt_prereq != ProbePrereqKind::None => virt_prereq,
-            (None, _) => ProbePrereqKind::ManifestMissingOrUnpinned,
-            (_, None) => ProbePrereqKind::HostHelperMissing,
-            (Some(m), Some(bin)) => {
-                let verified =
-                    manifest::verify_helper_binary_strict(bin, &m.manifest_path, HOST_HELPER_LABEL);
-                if verified.is_err() {
-                    ProbePrereqKind::HostHelperUnverified
-                } else if !has_service {
-                    ProbePrereqKind::ServiceMissing
-                } else if !has_pack && !has_published_pack {
-                    ProbePrereqKind::PackNotPublished
-                } else {
-                    ProbePrereqKind::None
-                }
-            }
-        };
-        Self {
-            has_pack,
-            has_host: host_bin.is_some() && prereq != ProbePrereqKind::HostHelperUnverified,
-            has_service,
-            has_published_pack,
             prereq,
         }
     }
@@ -2045,32 +2010,26 @@ pub fn classify_availability(
         };
     }
     let linux = os.eq_ignore_ascii_case("linux");
-    let (os_title, helper) = if linux {
+    let os_title = if linux {
         if !matches!(norm_arch, "x86_64" | "aarch64") || prereq == UnsupportedArch {
             return UnsupportedHost(format!(
                 "Linux KVM/Firecracker isolated checks require x86_64 or aarch64 (detected {arch})."
             ));
         }
-        ("Linux", "firecracker binary")
+        "Linux"
     } else if os.eq_ignore_ascii_case("windows") {
         if norm_arch != "x86_64" || prereq == UnsupportedArch {
             return UnsupportedHost(format!(
                 "Windows 11 Hyper-V HCS isolated checks require x64 (detected {arch})."
             ));
         }
-        ("Windows", "cloak-check-host.exe Hyper-V HCS helper")
+        "Windows"
     } else {
         return UnsupportedHost(format!(
             "No isolated Linux guest backend is available for {os}/{arch}."
         ));
     };
-    let unpublished = || {
-        if linux {
-            format!("Linux guest pack not yet published for {arch}")
-        } else {
-            "Windows x64 guest pack not yet published".to_owned()
-        }
-    };
+    let unpublished = || unpublished_pack(linux, arch);
     let needs_host = |mut reason: String| {
         if !has_pack && !has_published_pack {
             reason.push_str(&format!(
@@ -2117,7 +2076,7 @@ pub fn classify_availability(
         PackNotPublished => PackNotPublishedYet(format!("{}.", unpublished())),
         // An explicit probe failure takes precedence over the presence flags.
         _ if prereq == HostHelperMissing || (!has_host && prereq != ServiceMissing) => {
-            needs_host(format!("{helper} not staged in this build."))
+            needs_host(missing_host_helper(linux))
         }
         _ if prereq == ServiceMissing || !has_service => {
             let svc = expected_service_binary_name(norm_arch).unwrap_or("cloak-check-linux-amd64");
