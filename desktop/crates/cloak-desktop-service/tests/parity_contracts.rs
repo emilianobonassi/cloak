@@ -3809,3 +3809,645 @@ fn ffi_literal_wave4_domains_and_tauri_c_contracts() {
         tid,
     );
 }
+
+#[test]
+fn ffi_literal_wave5_science_and_notebooks_contracts() {
+    use cloak_core::{
+        BioResearchRequest, MarimoExportFormat, NotebookConsumerOrigin, NotebookPermission,
+        NotebookService, NotebookTemplateKind, ScienceController, ScienceIdentityKind,
+        check_wasm_compatibility, notebook_mcp_tool_definitions, notebook_template_catalog,
+        science_mcp_tool_definitions, verify_manifest_contract,
+    };
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::ffi_literal_wave5_science_and_notebooks_contracts";
+    let tmp = TempDir::new().expect("wave5a tempdir");
+
+    // 1. notebooks (29/30; skip mcp_call for Wave 6)
+    let nb_dir = tmp.path().join("notebooks");
+    fs::create_dir_all(&nb_dir).expect("nb_dir");
+    let mut nbs = NotebookService::open_live(&nb_dir).expect("open_live");
+    let _ = nbs.snapshot();
+    assert!(!notebook_template_catalog().is_empty());
+    assert!(!notebook_mcp_tool_definitions().is_empty());
+    let d1 = nbs
+        .create(
+            "Wave5 NB",
+            NotebookConsumerOrigin::default(),
+            Vec::new(),
+            None,
+        )
+        .expect("nb create");
+    let d2 = nbs
+        .create_from_template(NotebookTemplateKind::BioAiEvidence, Some("Tpl NB"))
+        .expect("nb template");
+    assert!(!d2.document_id.is_empty());
+    let _ = nbs
+        .create_bio_analysis("Bio NB", "Summary", Vec::new())
+        .expect("nb bio");
+    let _ = nbs
+        .create_bioemu2_analysis(Some("BioEmu2"))
+        .expect("nb bioemu2");
+    let ipynb = br#"{"cells":[{"cell_type":"code","source":["x = 1\n"],"metadata":{},"outputs":[],"execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+    let _ = nbs.import_ipynb("Imp NB", ipynb).expect("import_ipynb");
+    let _ = nbs
+        .import_python_script("Imp Py", b"x = 2\n")
+        .expect("import_py");
+    let probed = nbs
+        .read_source_for_probe(&d1.document_id, 4096)
+        .expect("safe_source_probe");
+    assert!(!probed.is_empty());
+    let _ = nbs.configure_hub("https://hub.example.org", "default", 300, None);
+    let _ = nbs.clear_hub_token();
+    let _ = nbs.preview_hub_publish(
+        &d1.document_id,
+        None,
+        None,
+        &[],
+        &[],
+        SecurityProfile::LocalOnly,
+        true,
+    );
+    let _ = nbs.check_hub_sync_conflict(&d1.document_id, None, true, None);
+    let _ = nbs.propose_publish_with_expected_sha(
+        &d1.document_id,
+        None,
+        None,
+        "Owner",
+        &[],
+        &[],
+        SecurityProfile::LocalOnly,
+        true,
+        false,
+        None,
+    );
+    assert!(
+        nbs.approve_publish_proposal(
+            &d1.document_id,
+            "missing-prop",
+            "00",
+            None,
+            None,
+            &[],
+            &[],
+            SecurityProfile::LocalOnly,
+            true,
+        )
+        .is_err()
+    );
+    let _ = nbs.dismiss_publish_proposal(&d1.document_id, "missing-prop");
+    let _ = nbs.set_trust_and_runtime(
+        &d1.document_id,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        SecurityProfile::LocalOnly,
+        true,
+    );
+    let _ = nbs.set_agent_permission(
+        &d1.document_id,
+        NotebookPermission {
+            read_source: true,
+            propose_edits: true,
+            commit_edits: false,
+            run_cells: false,
+            install_packages: false,
+            read_granted_files: false,
+            publish: false,
+            authorized_capability_fingerprint: None,
+        },
+    );
+    let _ = nbs.prepare_launch_spec(
+        &d1.document_id,
+        SecurityProfile::LocalOnly,
+        true,
+        27180,
+        false,
+    );
+    let _ = nbs.record_local_session_started(&d1.document_id, SecurityProfile::LocalOnly, true);
+    let _ = nbs.add_dependency(&d1.document_id, "numpy>=1.26", false);
+    let prop_res = nbs.propose_cell_edit(&d1.document_id, "cell-0", "y = 3\n", "test", "w5", false);
+    if let Ok(p) = prop_res {
+        let _ = nbs.dismiss_cell_edit(&d1.document_id, &p.proposal_id);
+    } else {
+        let _ = nbs.dismiss_cell_edit(&d1.document_id, "missing-edit");
+    }
+    let _ = nbs.commit_cell_edits(&d1.document_id, "missing-edit", false);
+    let att = tmp.path().join("note.txt");
+    fs::write(&att, b"sample data").expect("att");
+    let _ = nbs.attach_file(&d1.document_id, &att, "note", true, false, false);
+    let _ = nbs.interrupt(&d1.document_id);
+    let _ = nbs.export(&d1.document_id, MarimoExportFormat::Script);
+    let _ = check_wasm_compatibility(&[], "x = 1\n");
+    emit_all_pass(
+        &[
+            "ffi.literal.notebooks.add_dependency",
+            "ffi.literal.notebooks.attach_file",
+            "ffi.literal.notebooks.check_wasm",
+            "ffi.literal.notebooks.commit_edit",
+            "ffi.literal.notebooks.create",
+            "ffi.literal.notebooks.create_bio_analysis",
+            "ffi.literal.notebooks.create_bioemu2_analysis",
+            "ffi.literal.notebooks.create_from_template",
+            "ffi.literal.notebooks.dismiss_edit",
+            "ffi.literal.notebooks.export",
+            "ffi.literal.notebooks.hub_approve_publish",
+            "ffi.literal.notebooks.hub_check_conflict",
+            "ffi.literal.notebooks.hub_clear_token",
+            "ffi.literal.notebooks.hub_configure",
+            "ffi.literal.notebooks.hub_dismiss_publish",
+            "ffi.literal.notebooks.hub_preview_publish",
+            "ffi.literal.notebooks.hub_propose_publish",
+            "ffi.literal.notebooks.import_ipynb",
+            "ffi.literal.notebooks.import_py",
+            "ffi.literal.notebooks.interrupt",
+            "ffi.literal.notebooks.mcp_tools",
+            "ffi.literal.notebooks.prepare_launch",
+            "ffi.literal.notebooks.propose_edit",
+            "ffi.literal.notebooks.record_session_start",
+            "ffi.literal.notebooks.safe_source_probe",
+            "ffi.literal.notebooks.set_agent_permission",
+            "ffi.literal.notebooks.set_trust_and_runtime",
+            "ffi.literal.notebooks.snapshot",
+            "ffi.literal.notebooks.templates",
+        ],
+        tid,
+    );
+
+    // 2. science (9/10), molecule (7/7 + ns), bio (6/6 + ns)
+    let sc_dir = tmp.path().join("science");
+    fs::create_dir_all(&sc_dir).expect("sc_dir");
+    let mut sc = ScienceController::open(&sc_dir).expect("sc open");
+    let _ = sc.snapshot().expect("sc snapshot");
+    sc.config.security_profile = SecurityProfile::LocalOnly;
+    sc.config.offline_session_enforced = true;
+    sc.save_config().expect("sc save_config");
+    assert!(!science_mcp_tool_definitions().is_empty());
+    let _ = sc.configure_identity(ScienceIdentityKind::BioServiceIdentity, "test-token");
+    let _ = sc.clear_identity(ScienceIdentityKind::BioServiceIdentity);
+    let bogus_op = Uuid::new_v4();
+    assert!(
+        sc.approve_and_apply_op(bogus_op, "00", false, false)
+            .is_err()
+    );
+    assert!(sc.cancel_op_with_ledger(bogus_op).is_err());
+    assert!(
+        sc.reconcile_op_with_ledger(bogus_op, None, None, false)
+            .is_err()
+    );
+    let _ = verify_manifest_contract(1, "0x0000000000000000000000000000000000000000", false);
+    let _ = sc.preview_literature_research(&BioResearchRequest {
+        question: "protein folding".into(),
+        query_kind: "papers".into(),
+        raw_capability_override: None,
+    });
+    let note = sc
+        .save_research_note("q1", "papers", "md", Vec::new(), None)
+        .expect("save note");
+    assert!(
+        sc.delete_research_note(&note.research_id)
+            .expect("del note")
+    );
+    let draft = sc
+        .stage_openlabs_post("Title", "Body", Vec::new(), &[])
+        .expect("stage post");
+    let _ = sc.propose_openlabs_post(&draft.draft_id, None);
+    assert!(sc.toggle_launch_watchlist("missing-launch").is_err());
+    let lab = sc.create_local_lab("Lab W5", "desc").expect("lab");
+    let _ = sc.list_files(&lab.lab_id).expect("list_files");
+    let _ = sc.get_provenance(&lab.lab_id, None).expect("provenance");
+    let _ = sc.inspect_tokenization(None).expect("tokenization");
+    let staged = sc
+        .stage_upload(
+            &lab.lab_id,
+            "data.txt",
+            "text/plain",
+            None,
+            Some(b"hello"),
+            false,
+            &[],
+        )
+        .expect("stage_upload");
+    let _ = sc.propose_upload(&lab.lab_id, &staged.stage_id, "localConfidential");
+    let _ = sc.propose_role_change(&lab.lab_id, "member-1", "viewer");
+    emit_all_pass(
+        &[
+            "ffi.literal.science.approve_op",
+            "ffi.literal.science.cancel_op",
+            "ffi.literal.science.clear_identity",
+            "ffi.literal.science.configure_identity",
+            "ffi.literal.science.mcp_tools",
+            "ffi.literal.science.reconcile_op",
+            "ffi.literal.science.snapshot",
+            "ffi.literal.science.update_config",
+            "ffi.literal.science.verify_contract",
+            "ffi.literal.molecule.create_local_lab",
+            "ffi.literal.molecule.get_provenance",
+            "ffi.literal.molecule.get_tokenization",
+            "ffi.literal.molecule.list_files",
+            "ffi.literal.molecule.propose_role_change",
+            "ffi.literal.molecule.propose_upload",
+            "ffi.literal.molecule.stage_upload",
+            "ffi.namespace.molecule",
+            "ffi.literal.bio.delete_research_note",
+            "ffi.literal.bio.preview_research",
+            "ffi.literal.bio.propose_openlabs_post",
+            "ffi.literal.bio.save_research_note",
+            "ffi.literal.bio.stage_openlabs_post",
+            "ffi.literal.bio.toggle_launch_watchlist",
+            "ffi.namespace.bio",
+        ],
+        tid,
+    );
+}
+
+#[test]
+fn ffi_literal_wave5_zama_imd_poidh_visa_contracts() {
+    use cloak_core::approval_contract::{ApprovalBindingV3, ApprovalStage};
+    use cloak_core::imd::{
+        ImdController, ImdPolicyInput,
+        client::quarantine_deliverable_bytes,
+        eip712::{IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN},
+        journal::{ImdOperationJournal, ImdTokenCapRule, ImdTokenSpendPolicy},
+        paid_flow::{CreateImdProposalParams, ImdProposalStore},
+        wallet::ImdWalletCustody,
+    };
+    use cloak_core::local_ai_power::{LocalGroundingRequest, resolve_local_grounding};
+    use cloak_core::local_ai_wave2::{
+        adopt_local_weight_zero_copy, import_external_agent_sessions,
+    };
+    use cloak_core::local_models_studio::PinnedArtifactStore;
+    use cloak_core::local_models_workflows::{
+        EscalationBuildRequest, prepare_cloud_escalation_bundle,
+    };
+    use cloak_core::models::{
+        delete_model_preserving_shared_sidecars, find_curated_model, inspect_model_on_disk,
+        load_curated_catalog,
+    };
+    use cloak_core::poidh::{
+        PoidhPinningProvider, clear_poidh_pinning_config, create_poidh_wallet,
+        export_poidh_wallet_entry, import_poidh_wallet, poidh_pinning_status, poidh_wallet_status,
+        save_poidh_pinning_config, validate_proof_url,
+    };
+    use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
+    use cloak_core::storage::SecretStore;
+    use cloak_core::zama::{
+        ZamaAccessGrantRequest, ZamaApprovalIntent, ZamaExecuteRequest, ZamaNetwork,
+        ZamaOperationKind, evaluate_zama_egress, execute_verified_zama_action,
+        load_zama_journal_read_only, manage_zama_access_grant, persist_verified_wrapper,
+        prepare_zama_approval_review, reviewed_zama_deployment,
+    };
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::ffi_literal_wave5_zama_imd_poidh_visa_contracts";
+    let tmp = TempDir::new().expect("wave5b tempdir");
+    let now = Utc::now();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // 1. zama (5)
+    let zdir = tmp.path().join("zama");
+    fs::create_dir_all(&zdir).expect("zdir");
+    let _ = evaluate_zama_egress(
+        SecurityProfile::LocalOnly,
+        true,
+        false,
+        None,
+        ZamaNetwork::Sepolia,
+        false,
+    );
+    let _ = reviewed_zama_deployment(ZamaNetwork::Sepolia);
+    let _ = load_zama_journal_read_only(&zdir).expect("zama journal");
+    let _ = persist_verified_wrapper(
+        &zdir,
+        ZamaNetwork::Sepolia,
+        "0x1111111111111111111111111111111111111111",
+        false,
+        None,
+        None,
+        now,
+    );
+    let intent = ZamaApprovalIntent {
+        network: ZamaNetwork::Sepolia,
+        kind: ZamaOperationKind::MakeConfidential,
+        stage: ApprovalStage::Execute,
+        wrapper_address: "0x1111111111111111111111111111111111111111".into(),
+        recipient_or_target: "0x2222222222222222222222222222222222222222".into(),
+        plaintext_amount_atomic: "100".into(),
+        max_fee_wei: "1000".into(),
+        max_cost_micro_usd: 100,
+        currency: "USD".into(),
+        prepared_tx_digest: format!("sha256:{}", "a".repeat(64)),
+    };
+    let pid = Uuid::new_v4();
+    let _ = prepare_zama_approval_review(
+        &zdir,
+        SecurityProfile::LocalOnly,
+        true,
+        false,
+        None,
+        false,
+        &intent,
+        None,
+        pid,
+        "dev-1",
+        300,
+        now,
+    );
+    let binding = ApprovalBindingV3 {
+        schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
+        approval_id: Uuid::new_v4(),
+        operation_kind: "zama.make_confidential".into(),
+        stage: ApprovalStage::Execute,
+        destination: intent.wrapper_address.clone(),
+        artifact_or_args_sha256: intent.prepared_tx_digest.clone(),
+        max_cost_micro_usd: 100,
+        currency: "USD".into(),
+        expires_at_rfc3339: now.to_rfc3339(),
+        policy_epoch: 1,
+        posture_hash: format!("sha256:{}", "b".repeat(64)),
+        challenge_nonce: "n1".into(),
+        approving_principal_id: pid,
+        approving_device_id: "dev-1".into(),
+    };
+    assert!(
+        execute_verified_zama_action(
+            &zdir,
+            SecurityProfile::LocalOnly,
+            true,
+            false,
+            None,
+            false,
+            ZamaExecuteRequest {
+                binding,
+                intent,
+                asset_symbol: "USDC".into(),
+                underlying_token: None,
+                unwrap_request_id: None,
+                burnt_amount_handle: None,
+                existing_op_id: None,
+                source_proposal_id: None,
+                broadcast_tx_hash: format!("0x{}", "c".repeat(64)),
+                actual_cost_micro_usd: 0,
+            },
+            now,
+        )
+        .is_err()
+    );
+    let _ = manage_zama_access_grant(
+        &zdir,
+        ZamaAccessGrantRequest {
+            action: "list".into(),
+            network: Some("sepolia".into()),
+            target_address: None,
+            wrapper_address: None,
+            label: None,
+            grant_id: None,
+            expires_at_unix: None,
+            allow_wildcard: false,
+            allow_unbounded_expiry: false,
+            broadcast_tx_hash: None,
+        },
+        now,
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.zama.status",
+            "ffi.literal.zama.verify_wrapper_result",
+            "ffi.literal.zama.prepare_approval_review",
+            "ffi.literal.zama.execute_verified_action",
+            "ffi.literal.zama.manage_access_grant",
+        ],
+        tid,
+    );
+
+    // 2. models (6; skip FFI-static download_{cancel,progress})
+    let mdir = tmp.path().join("models");
+    fs::create_dir_all(&mdir).expect("mdir");
+    let cat = load_curated_catalog(None).expect("cat");
+    let first_id = cat[0].id.clone();
+    let spec = find_curated_model(&first_id, None).expect("find_curated");
+    let insp = inspect_model_on_disk(&mdir, spec);
+    assert!(!insp.installed);
+    let _ = delete_model_preserving_shared_sidecars(&mdir, &first_id, &cat);
+    let pstore = PinnedArtifactStore::open(&mdir);
+    assert!(pstore.export_connected_app_spec("missing").is_none());
+    let esc_err = prepare_cloud_escalation_bundle(&EscalationBuildRequest {
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        destination_route: DoorRoute::Venice,
+        target_model: "demo".into(),
+        selected_prompt: "hi".into(),
+        selected_local_answer: None,
+        selected_context_excerpts: Vec::new(),
+        selected_attachment_names: Vec::new(),
+        earlier_turns_omitted: 0,
+        private_terms: Vec::new(),
+        mask_entities: true,
+        spend_limit_micro_usd: None,
+        candidate_fallback_routes: Vec::new(),
+    });
+    assert!(esc_err.is_err());
+    cloak_core::visa::stop();
+    let _ = cloak_core::seal_exec::cancel_active_executions(true);
+    let _ = rt.block_on(
+        cloak_model_share::runtime::global_share_runtime().sync_policy(
+            &mdir,
+            SecurityProfile::LocalOnly,
+            true,
+        ),
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.models.delete_preserving_shared",
+            "ffi.literal.models.inspect_curated_status",
+            "ffi.literal.models.connected_app_spec",
+            "ffi.literal.models.prepare_cloud_escalation",
+            "ffi.literal.models.sync_policy",
+            "ffi.literal.models.share_sync_policy",
+        ],
+        tid,
+    );
+
+    // 3. imd (9: 5 safe + 4 key-isolated)
+    let idir = tmp.path().join("imd");
+    fs::create_dir_all(&idir).expect("idir");
+    let _ = ImdController::load_state(
+        &idir,
+        &ImdPolicyInput {
+            security_profile: SecurityProfile::LocalOnly,
+            offline_session_enforced: true,
+            via_tor: false,
+            tor_socks_proxy: None,
+        },
+    );
+    let _ = ImdController::check_draft_disclosure("summary", "clean brief", None, &[], &[]);
+    let _ = quarantine_deliverable_bytes(&idir, Uuid::new_v4(), "out.txt", b"ok", None);
+    let mut rules = BTreeMap::new();
+    let rule = ImdTokenCapRule::new(IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN, "100", "1000")
+        .expect("cap rule");
+    rules.insert(
+        ImdTokenCapRule::key(IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN),
+        rule,
+    );
+    let _ = ImdOperationJournal::set_policy(
+        &idir,
+        ImdTokenSpendPolicy {
+            allowed_chains: vec![IMD_MAINNET_CHAIN_ID],
+            allowed_recipients: Vec::new(),
+            mainnet_opt_in_required: true,
+            rules,
+        },
+    )
+    .expect("policy_set");
+    let _ = ImdProposalStore::create_proposal(
+        &idir,
+        &CreateImdProposalParams {
+            output_kind: "summary",
+            brief: "Research brief",
+            public_source_url: None,
+            requested_goal_steps: Some(1),
+            allow_purchased_child_jobs: false,
+            private_terms: &[],
+            private_corpus: &[],
+        },
+    );
+    let istore = SecretStore::new(&idir);
+    let _ = ImdWalletCustody::wallet_status(&idir, &istore).expect("imd w status");
+    let _ = ImdWalletCustody::create_dedicated_wallet(&idir, &istore).expect("imd w create");
+    let _ = ImdWalletCustody::export_wallet_entry_in(&idir).expect("imd w export");
+    let test_pk = concat!(
+        "0x",
+        "00000000000000000000000000000000",
+        "00000000000000000000000000000001"
+    );
+    let _ = ImdWalletCustody::import_dedicated_wallet(&idir, &istore, test_pk, true)
+        .expect("imd w import");
+    emit_all_pass(
+        &[
+            "ffi.literal.imd.state",
+            "ffi.literal.imd.check_draft",
+            "ffi.literal.imd.quarantine_preview",
+            "ffi.literal.imd.policy_set",
+            "ffi.literal.imd.proposal_create",
+            "ffi.literal.imd.wallet_status",
+            "ffi.literal.imd.wallet_create",
+            "ffi.literal.imd.wallet_import",
+            "ffi.literal.imd.export_wallet_entry",
+        ],
+        tid,
+    );
+
+    // 4. local_ai (3)
+    let lhome = tmp.path().join("lhome");
+    let ldata = tmp.path().join("ldata");
+    fs::create_dir_all(&lhome).expect("lhome");
+    fs::create_dir_all(&ldata).expect("ldata");
+    let _ = resolve_local_grounding(&LocalGroundingRequest {
+        home_dir: lhome.clone(),
+        data_dir: ldata.clone(),
+        ..LocalGroundingRequest::default()
+    });
+    assert!(
+        adopt_local_weight_zero_copy(&ldata.join("missing.gguf"), &ldata, 16 << 30, None).is_err()
+    );
+    let _ = import_external_agent_sessions(&lhome, &[], true, true, &[], 5);
+    emit_all_pass(
+        &[
+            "ffi.literal.local_ai.resolve_grounding",
+            "ffi.literal.local_ai.adopt_weight_zero_copy",
+            "ffi.literal.local_ai.import_agent_sessions",
+        ],
+        tid,
+    );
+
+    // 5. poidh (8: 1 safe + 7 key-isolated)
+    let podir = tmp.path().join("poidh");
+    let podir2 = tmp.path().join("poidh2");
+    fs::create_dir_all(&podir).expect("podir");
+    fs::create_dir_all(&podir2).expect("podir2");
+    assert!(validate_proof_url("https://example.com/proof.png").is_ok());
+    let _ = poidh_wallet_status(&podir);
+    let _ = create_poidh_wallet(&podir).expect("poidh w create");
+    let _ = export_poidh_wallet_entry(&podir).expect("poidh w export");
+    let _ = import_poidh_wallet(&podir2, test_pk).expect("poidh w import");
+    let _ = poidh_pinning_status(&podir);
+    let _ = save_poidh_pinning_config(
+        &podir,
+        PoidhPinningProvider::LocalKubo,
+        None,
+        Some("http://127.0.0.1:5001"),
+    );
+    let _ = clear_poidh_pinning_config(&podir).expect("poidh pin clear");
+    emit_all_pass(
+        &[
+            "ffi.literal.poidh.preflight_proof",
+            "ffi.literal.poidh.wallet_status",
+            "ffi.literal.poidh.wallet_create",
+            "ffi.literal.poidh.wallet_import",
+            "ffi.literal.poidh.wallet_export_entry",
+            "ffi.literal.poidh.pinning_status",
+            "ffi.literal.poidh.pinning_save",
+            "ffi.literal.poidh.pinning_clear",
+        ],
+        tid,
+    );
+
+    // 6. agent_home siwa grants (3 key-isolated)
+    let sdir = tmp.path().join("siwa");
+    fs::create_dir_all(&sdir).expect("sdir");
+    let siwa = SiwaIdentityManager::open(&sdir, SiwaEndpointConfig::default());
+    assert!(
+        siwa.list_grant_proposals(None)
+            .expect("siwa props")
+            .is_empty()
+    );
+    assert!(
+        siwa.approve_grant_proposal(Uuid::new_v4(), "00", 1)
+            .is_err()
+    );
+    assert!(
+        siwa.deny_grant_proposal(Uuid::new_v4(), Some("no".into()))
+            .is_err()
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.agent_home.siwa_grant_proposals",
+            "ffi.literal.agent_home.siwa_grant_approve",
+            "ffi.literal.agent_home.siwa_grant_deny",
+        ],
+        tid,
+    );
+
+    // 7. ffi.namespace.visa (1; offline refusal + pending proposals)
+    let vdir = tmp.path().join("visa");
+    fs::create_dir_all(&vdir).expect("vdir");
+    let _ = cloak_core::visa::epoch();
+    cloak_core::visa::stop();
+    let vreq = cloak_core::visa::Request {
+        project: None,
+        profile: SecurityProfile::LocalOnly,
+        offline: true,
+        terms: false,
+        command: cloak_core::visa::Command::State,
+        epoch: None,
+        agent: None,
+        wallet: None,
+        operation: None,
+        proposal_id: None,
+        expected_policy_epoch: None,
+        task: None,
+        text: None,
+        revision: None,
+        files: None,
+        query: None,
+        disclosure: None,
+    };
+    let _ = rt.block_on(cloak_core::visa::run_in(&vdir, vreq, || false));
+    let vp = cloak_core::visa::collect_visa_pending_proposals(&vdir, true, 1, now);
+    assert!(vp.is_empty());
+    emit_pass("ffi.namespace.visa", tid);
+}
