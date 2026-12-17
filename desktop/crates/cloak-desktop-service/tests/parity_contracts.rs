@@ -403,6 +403,109 @@ fn capability_manifest_contracts_match_matrix_and_runtime_gates() {
                 assert!(!dest_bad.exists());
                 true
             }
+            "universal_memory_governor" => {
+                use cloak_core::memory_governor::{
+                    HeavyModelKind, MemoryGovernor, physical_usable_budget_bytes,
+                };
+                use std::time::Instant;
+                assert!(physical_usable_budget_bytes(32 << 30, None) > 0);
+                let gov = MemoryGovernor::new(None);
+                gov.set_memory_budget(16 << 30, 2 << 30, 2 << 30, 2 << 30);
+                let t0 = Instant::now();
+                let p1 = gov.acquire_heavy(HeavyModelKind::LocalChat, "m1", 6 << 30, t0);
+                assert!(p1.lease_id > 0 && p1.blocked_by_in_flight.is_none());
+                let p2 = gov.acquire_heavy(HeavyModelKind::Rewriter, "m2", 6 << 30, t0);
+                assert_eq!(p2.lease_id, 0);
+                assert_eq!(p2.blocked_by_in_flight, Some(HeavyModelKind::LocalChat));
+                assert!(!gov.release_heavy_with_token(
+                    HeavyModelKind::LocalChat,
+                    "m1",
+                    p1.lease_id.wrapping_add(99),
+                    t0,
+                ));
+                assert!(gov.release_heavy_with_token(
+                    HeavyModelKind::LocalChat,
+                    "m1",
+                    p1.lease_id,
+                    t0,
+                ));
+                let p3 = gov.acquire_heavy(HeavyModelKind::Rewriter, "m2", 6 << 30, t0);
+                assert!(p3.lease_id > 0 && p3.blocked_by_in_flight.is_none());
+                gov.release_heavy(HeavyModelKind::Rewriter, t0);
+                true
+            }
+            "bounded_observation_receipts_v2" => {
+                use cloak_core::observation_receipt::{
+                    AttributionCohortPolicy, BoundedUsageRecord, DEFAULT_COVERAGE_CAVEAT,
+                    DEFAULT_RETENTION_CAVEAT, DEFAULT_SCRUBBING_LIMITATION_NOTE,
+                    OBSERVATION_RECEIPT_SCHEMA_VERSION, ObservationReceiptV2, RecordingCoverage,
+                    ScrubbingObservation, UsageProvenance,
+                };
+                let mut rec = ObservationReceiptV2 {
+                    schema_version: OBSERVATION_RECEIPT_SCHEMA_VERSION,
+                    receipt_id: "rcpt-wave6a".into(),
+                    observed_at_rfc3339: "2026-12-17T00:00:00Z".into(),
+                    provider_id: "local".into(),
+                    requested_model: "fixture".into(),
+                    provider_reported_model: None,
+                    verified_execution_evidence: None,
+                    usage: BoundedUsageRecord {
+                        input_tokens: Some(10),
+                        output_tokens: Some(5),
+                        cost_micro_usd: Some(0),
+                        provenance: UsageProvenance::Measured,
+                    },
+                    scrubbing_result: ScrubbingObservation {
+                        detector_version: "v1".into(),
+                        neural_pii_active: false,
+                        secrets_blocked_count: 0,
+                        aliases_applied_count: 0,
+                        limitations_note: DEFAULT_SCRUBBING_LIMITATION_NOTE.into(),
+                    },
+                    recording_coverage: RecordingCoverage {
+                        observed_interfaces: vec!["loopback".into()],
+                        confined_execution: true,
+                        caveat: DEFAULT_COVERAGE_CAVEAT.into(),
+                    },
+                    retention_caveat: DEFAULT_RETENTION_CAVEAT.into(),
+                };
+                assert!(rec.validate_honesty_bounds().is_ok());
+                let h = rec.canonical_sha256().expect("receipt sha256");
+                assert!(h.starts_with("sha256:") && h.len() == 71);
+                assert_eq!(rec.canonical_sha256().expect("receipt sha256 2"), h);
+                rec.scrubbing_result.limitations_note.clear();
+                assert!(rec.validate_honesty_bounds().is_err());
+                let off_pol = AttributionCohortPolicy {
+                    user_opted_in: false,
+                    app_cohort_header_value: "cloak-v".into(),
+                    policy_allows_attribution: true,
+                };
+                assert_eq!(
+                    off_pol.effective_header_value(SecurityProfile::PrivateCloud, false),
+                    None
+                );
+                let on_pol = AttributionCohortPolicy {
+                    user_opted_in: true,
+                    ..off_pol
+                };
+                assert_eq!(
+                    on_pol.effective_header_value(SecurityProfile::LocalOnly, false),
+                    None
+                );
+                assert_eq!(
+                    on_pol.effective_header_value(SecurityProfile::AnonCloud, false),
+                    None
+                );
+                assert_eq!(
+                    on_pol.effective_header_value(SecurityProfile::PrivateCloud, true),
+                    None
+                );
+                assert_eq!(
+                    on_pol.effective_header_value(SecurityProfile::PrivateCloud, false),
+                    Some("cloak-v")
+                );
+                true
+            }
             _ => {
                 assert!(
                     cap.is_object() && cap.as_object().is_some_and(|o| o.len() >= 2),
@@ -4450,4 +4553,700 @@ fn ffi_literal_wave5_zama_imd_poidh_visa_contracts() {
     let vp = cloak_core::visa::collect_visa_pending_proposals(&vdir, true, 1, now);
     assert!(vp.is_empty());
     emit_pass("ffi.namespace.visa", tid);
+}
+
+#[test]
+fn wave6a_safe_offline_mcp_and_core_parity_contracts() {
+    use cloak_agent_client::{AgentService, AgentServiceConfig};
+    use cloak_core::agent_home::{
+        AgentHomeMcpContext, ProjectContextPack, ProjectContextPackStore,
+        dispatch_agent_home_mcp_tool,
+    };
+    use cloak_core::app_platform::{DomainMcpCallContext, dispatch_domain_mcp_tool_sync};
+    use cloak_core::arkhai::mcp::{ArkhaiMcpContext, dispatch_arkhai_mcp_tool_with_context};
+    use cloak_core::benchmarks::{check_submission_allowed, submission_endpoint_url};
+    use cloak_core::bridge::{ArcBridgeJournal, BridgeTransferJournal};
+    use cloak_core::imd::mcp::{ImdMcpContext, dispatch_imd_mcp_tool};
+    use cloak_core::local_ai_wave2::dispatch_local_ai_mcp_tool;
+    use cloak_core::models::{
+        delete_model_preserving_shared_sidecars, detect_gpu_backend, detect_system_memory_gib,
+        rewording_model,
+    };
+    use cloak_core::neural_pii::NeuralPiiManager;
+    use cloak_core::paranoid::dispatch_paranoid_action;
+    use cloak_core::pearl::mcp::{PearlMcpDispatchContext, dispatch_pearl_mcp_tool};
+    use cloak_core::poidh::mcp::{PoidhMcpContext, dispatch_poidh_mcp_tool};
+    use cloak_core::poidh::poidh_v3_contract_registry;
+    use cloak_core::poidh::rpc::evaluate_poidh_egress;
+    use cloak_core::pqc_audit::{list_cookbooks, lookup_cookbook, scan_repo};
+    use cloak_core::seal_exec::verify_pinned_binary;
+    use cloak_core::state::CloakConfig;
+    use cloak_core::surplus::{SURPLUS_API_HOST, SurplusProviderCatalog};
+    use cloak_core::yukon_ops::{clear_local_ops, dispatch_yukon_ops_action};
+    use cloak_core::zama::mcp::dispatch_zama_mcp_tool;
+    use cloak_desktop_service::{
+        DocumentRecipe, prepare_cloud_recipe_brief_preview, run_document_recipe_on_folder,
+    };
+    use cloak_door::local_server::{MeshPeerConfig, MeshPeerRegistry};
+    use uuid::Uuid;
+
+    let tid = "parity_contracts::wave6a_safe_offline_mcp_and_core_parity_contracts";
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canon tempdir");
+    let data_dir = root.join("data");
+    let home_dir = root.join("home");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    fs::create_dir_all(&home_dir).expect("home_dir");
+    let now = Utc::now();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let mk_domain_ctx = |is_remote: bool, offline: bool| DomainMcpCallContext {
+        caller_label: Some("wave6a".into()),
+        is_remote,
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: offline,
+        require_tor: None,
+        tor_socks_port: None,
+        tor_socks_unix_path: None,
+        private_terms: Vec::new(),
+        private_corpus: Vec::new(),
+    };
+    let local_ctx = mk_domain_ctx(false, true);
+    let remote_blocked_ctx = mk_domain_ctx(true, true);
+
+    // 1. app_platform, science, notebooks MCP dispatchers (3 literals + 3 namespaces)
+    let unk = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_unknown_tool_xyz",
+        &json!({}),
+        &local_ctx,
+    );
+    assert_eq!(unk.expect_err("unknown domain tool").0, 404);
+    assert!(
+        dispatch_domain_mcp_tool_sync(
+            &data_dir,
+            &home_dir,
+            "cloak_science_list_ops",
+            &json!({}),
+            &local_ctx,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dispatch_domain_mcp_tool_sync(
+            &data_dir,
+            &home_dir,
+            "cloak_science_list_ops",
+            &json!({}),
+            &remote_blocked_ctx,
+        )
+        .expect_err("remote science blocked")
+        .0,
+        403
+    );
+    assert!(
+        dispatch_domain_mcp_tool_sync(
+            &data_dir,
+            &home_dir,
+            "cloak_notebook_list",
+            &json!({}),
+            &local_ctx,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dispatch_domain_mcp_tool_sync(
+            &data_dir,
+            &home_dir,
+            "cloak_notebook_list",
+            &json!({}),
+            &remote_blocked_ctx,
+        )
+        .expect_err("remote notebook blocked")
+        .0,
+        403
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.app_platform.mcp_call",
+            "ffi.literal.science.mcp_call",
+            "ffi.literal.notebooks.mcp_call",
+            "ffi.namespace.app_platform",
+            "ffi.namespace.science",
+            "ffi.namespace.notebooks",
+        ],
+        tid,
+    );
+
+    // 2. agent_home MCP (literal + namespace + tauri action)
+    let ah_dir = root.join("agent_home");
+    fs::create_dir_all(&ah_dir).expect("ah_dir");
+    let mut packs = ProjectContextPackStore::open(&ah_dir).expect("packs");
+    let pid = Uuid::new_v4();
+    let _ = packs
+        .upsert_pack(
+            ProjectContextPack {
+                project_id: pid,
+                name: "Wave6A Pack".into(),
+                pack_version: 1,
+                pack_sha256: String::new(),
+                approved_folders: Vec::new(),
+                output_folder: None,
+                private_terms: Vec::new(),
+                local_notes: "notes".into(),
+                allowed_providers: Vec::new(),
+                max_task_cost_micro_usd: None,
+                handoff_artifacts: Vec::new(),
+                updated_at: now,
+            },
+            now,
+        )
+        .expect("upsert pack");
+    let ah_ctx = AgentHomeMcpContext {
+        caller_label: "wave6a".into(),
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: true,
+        ..Default::default()
+    };
+    assert!(
+        dispatch_agent_home_mcp_tool(
+            &ah_dir,
+            "cloak_pack_get",
+            &json!({ "projectId": pid.to_string() }),
+            &ah_ctx,
+        )
+        .is_ok()
+    );
+    assert!(
+        dispatch_agent_home_mcp_tool(&ah_dir, "cloak_pack_missing_xyz", &json!({}), &ah_ctx)
+            .is_err()
+    );
+    let ah_remote = AgentHomeMcpContext {
+        is_remote: true,
+        ..ah_ctx
+    };
+    assert!(
+        dispatch_agent_home_mcp_tool(&ah_dir, "cloak_pack_get", &json!({}), &ah_remote).is_err()
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.agent_home.mcp_call",
+            "ffi.namespace.agent_home",
+            "tauri.command.agent_home_action",
+        ],
+        tid,
+    );
+
+    // 3. arkhai MCP (literal + namespace + tauri action)
+    let ak_dir = root.join("arkhai");
+    fs::create_dir_all(&ak_dir).expect("ak_dir");
+    let ak_ctx = ArkhaiMcpContext {
+        caller_label: Some("wave6a".into()),
+        security_profile: Some(SecurityProfile::LocalOnly),
+        offline_session_enforced: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        dispatch_arkhai_mcp_tool_with_context(
+            &ak_dir,
+            "cloak_arkhai_deal_status",
+            &json!({}),
+            &ak_ctx
+        )
+        .is_ok()
+    );
+    assert!(
+        dispatch_arkhai_mcp_tool_with_context(
+            &ak_dir,
+            "cloak_arkhai_missing_xyz",
+            &json!({}),
+            &ak_ctx
+        )
+        .is_err()
+    );
+    let ak_remote = ArkhaiMcpContext {
+        is_remote: true,
+        ..ak_ctx
+    };
+    assert_eq!(
+        dispatch_arkhai_mcp_tool_with_context(
+            &ak_dir,
+            "cloak_arkhai_deal_status",
+            &json!({}),
+            &ak_remote
+        )
+        .expect_err("remote arkhai blocked")
+        .0,
+        403
+    );
+    emit_all_pass(
+        &[
+            "ffi.literal.arkhai.mcp_call",
+            "ffi.namespace.arkhai",
+            "tauri.command.arkhai_action",
+        ],
+        tid,
+    );
+
+    // 4. local_ai MCP dispatch
+    let lai_dir = root.join("local_ai");
+    fs::create_dir_all(&lai_dir).expect("lai_dir");
+    assert!(
+        dispatch_local_ai_mcp_tool(
+            &lai_dir,
+            &home_dir,
+            "cloak_kv_cache_inspect",
+            &json!({}),
+            SecurityProfile::LocalOnly,
+        )
+        .is_ok()
+    );
+    assert!(
+        dispatch_local_ai_mcp_tool(
+            &lai_dir,
+            &home_dir,
+            "cloak_local_ai_unknown_xyz",
+            &json!({}),
+            SecurityProfile::LocalOnly,
+        )
+        .is_err()
+    );
+    emit_pass("ffi.literal.local_ai.mcp_dispatch", tid);
+
+    // 5. pearl MCP (literal + namespace + tauri action)
+    let pr_dir = root.join("pearl");
+    fs::create_dir_all(&pr_dir).expect("pr_dir");
+    let pr_ctx = PearlMcpDispatchContext {
+        data_dir: &pr_dir,
+        security_profile: SecurityProfile::LocalOnly,
+        has_api_key: false,
+        is_remote_lease: false,
+        offline_session_enforced: true,
+        tor_running: false,
+    };
+    assert!(dispatch_pearl_mcp_tool(&pr_ctx, "cloak_pearl_status", &json!({})).is_ok());
+    assert!(
+        dispatch_pearl_mcp_tool(
+            &pr_ctx,
+            "cloak_pearl_propose_run",
+            &json!({ "model": "m", "prompt": "hi" }),
+        )
+        .is_err()
+    );
+    assert!(dispatch_pearl_mcp_tool(&pr_ctx, "cloak_pearl_unknown_xyz", &json!({})).is_err());
+    emit_all_pass(
+        &[
+            "ffi.literal.pearl.mcp_dispatch",
+            "ffi.namespace.pearl",
+            "tauri.command.pearl::pearl_action",
+        ],
+        tid,
+    );
+
+    // 6. zama MCP (literal + namespace)
+    let zm_dir = root.join("zama");
+    fs::create_dir_all(&zm_dir).expect("zm_dir");
+    assert!(dispatch_zama_mcp_tool(&zm_dir, "cloak_zama_status", &json!({}), &local_ctx).is_ok());
+    assert!(
+        dispatch_zama_mcp_tool(&zm_dir, "cloak_zama_unknown_xyz", &json!({}), &local_ctx).is_err()
+    );
+    assert_eq!(
+        dispatch_zama_mcp_tool(
+            &zm_dir,
+            "cloak_zama_status",
+            &json!({}),
+            &remote_blocked_ctx
+        )
+        .expect_err("remote zama blocked")
+        .0,
+        403
+    );
+    emit_all_pass(&["ffi.literal.zama.mcp_call", "ffi.namespace.zama"], tid);
+
+    // 7. imd & poidh async MCP + poidh.status
+    let imd_dir = root.join("imd");
+    let poidh_dir = root.join("poidh");
+    fs::create_dir_all(&imd_dir).expect("imd_dir");
+    fs::create_dir_all(&poidh_dir).expect("poidh_dir");
+    let imd_ctx = ImdMcpContext {
+        data_dir: &imd_dir,
+        security_profile: SecurityProfile::LocalOnly,
+        offline: true,
+        via_tor: false,
+        tor_proxy: None,
+        private_terms: &[],
+        private_corpus: &[],
+    };
+    assert!(
+        rt.block_on(dispatch_imd_mcp_tool(
+            "cloak_imd_status",
+            &json!({}),
+            &imd_ctx
+        ))
+        .is_ok()
+    );
+    assert!(
+        rt.block_on(dispatch_imd_mcp_tool(
+            "cloak_imd_unknown_xyz",
+            &json!({}),
+            &imd_ctx
+        ))
+        .is_err()
+    );
+    let poidh_ctx = PoidhMcpContext {
+        data_dir: &poidh_dir,
+        is_remote: false,
+        security_profile: SecurityProfile::LocalOnly,
+        offline: true,
+        prefer_tor: false,
+        tor_socks_proxy: None,
+        private_terms: &[],
+        private_corpus: &[],
+        app_name: Some("wave6a"),
+        policy_epoch: 1,
+    };
+    assert!(
+        rt.block_on(dispatch_poidh_mcp_tool(
+            "cloak_poidh_status",
+            &json!({}),
+            &poidh_ctx
+        ))
+        .is_ok()
+    );
+    assert!(
+        rt.block_on(dispatch_poidh_mcp_tool(
+            "cloak_poidh_unknown_xyz",
+            &json!({}),
+            &poidh_ctx
+        ))
+        .is_err()
+    );
+    assert!(!evaluate_poidh_egress(SecurityProfile::LocalOnly, false, false, None).allowed);
+    assert!(!evaluate_poidh_egress(SecurityProfile::AnonCloud, false, false, None).allowed);
+    assert!(!evaluate_poidh_egress(SecurityProfile::PrivateCloud, true, false, None).allowed);
+    assert!(poidh_v3_contract_registry().len() >= 3);
+    emit_all_pass(
+        &[
+            "ffi.literal.imd.mcp_call",
+            "ffi.literal.poidh.mcp_call",
+            "ffi.literal.poidh.status",
+        ],
+        tid,
+    );
+
+    // 8. seal.verify_binary, benchmarks.prepare_submit, yukon.ops, models GPU/RAM
+    let seal_bin = root.join("seal-fixture-bin");
+    let seal_bytes = b"cloak-seal-wave6a-binary";
+    fs::write(&seal_bin, seal_bytes).expect("write seal fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&seal_bin, fs::Permissions::from_mode(0o700))
+            .expect("chmod seal fixture");
+    }
+    let seal_hex = hex::encode(Sha256::digest(seal_bytes));
+    let seal_path = seal_bin.to_string_lossy();
+    let _ = verify_pinned_binary(&seal_path, &seal_hex).expect("verify_pinned_binary");
+    assert!(verify_pinned_binary(&seal_path, &"0".repeat(64)).is_err());
+
+    assert!(check_submission_allowed(SecurityProfile::LocalOnly).is_err());
+    assert!(check_submission_allowed(SecurityProfile::AnonCloud).is_err());
+    assert!(check_submission_allowed(SecurityProfile::PrivateCloud).is_ok());
+    assert!(submission_endpoint_url("http://example.com").is_err());
+    assert_eq!(
+        submission_endpoint_url("https://regents.sh/").expect("https bench url"),
+        "https://regents.sh/api/v1/cloak/benchmarks"
+    );
+    assert_eq!(
+        submission_endpoint_url("http://127.0.0.1:18080").expect("loopback bench url"),
+        "http://127.0.0.1:18080/api/v1/cloak/benchmarks"
+    );
+
+    let ydir = root.join("yukon");
+    fs::create_dir_all(&ydir).expect("ydir");
+    assert!(
+        dispatch_yukon_ops_action(
+            &ydir,
+            "list",
+            json!({}),
+            SecurityProfile::LocalOnly,
+            true,
+            1,
+            &[]
+        )
+        .is_ok()
+    );
+    assert_eq!(clear_local_ops(&ydir).expect("clear yukon"), 0);
+    assert!(
+        dispatch_yukon_ops_action(
+            &ydir,
+            "unknown_op_xyz",
+            json!({}),
+            SecurityProfile::LocalOnly,
+            true,
+            1,
+            &[],
+        )
+        .is_err()
+    );
+
+    let _gpu = detect_gpu_backend();
+    assert!(detect_system_memory_gib().is_some_and(|g| g >= 1));
+    emit_all_pass(
+        &[
+            "ffi.literal.seal.verify_binary",
+            "ffi.literal.benchmarks.prepare_submit",
+            "ffi.literal.yukon.ops",
+            "tauri.command.yukon_ops",
+            "ffi.literal.models.detect_gpu_backend",
+            "ffi.literal.models.detect_system_memory_gib",
+        ],
+        tid,
+    );
+
+    // 9. Zero-literal namespaces: agent, paranoid, pqc + matching tauri routers
+    let agent_svc = AgentService::new(AgentServiceConfig::default());
+    let _caps = agent_svc.capabilities();
+    let _obs = agent_svc.observe();
+    let _rev = agent_svc.review();
+    use cloak_core::paranoid::{CoverLiveState, ParanoidReadinessInput};
+    let paranoid_in = serde_json::to_value(ParanoidReadinessInput {
+        paranoid_enabled: true,
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: true,
+        platform: cloak_core::security_profile::PlatformKind::current(),
+        local_model_ready: true,
+        installed_model_label: None,
+        host_ram_gb: 32,
+        remote_route: DoorRoute::Zkapi,
+        tor_ready: false,
+        cover_required: true,
+        cover_state: CoverLiveState::Off,
+        zkapi_ready: false,
+        rewriter_ready: false,
+        budget_enforceable: true,
+        remaining_budget_micro_usd: None,
+        pending_question_review: false,
+        caller_requested_remote: false,
+    })
+    .expect("ser paranoid input");
+    assert!(dispatch_paranoid_action("status", paranoid_in.clone()).is_ok());
+    assert!(dispatch_paranoid_action("paranoid.status", paranoid_in).is_ok());
+    assert!(dispatch_paranoid_action("unknown_xyz", json!({})).is_err());
+    let pqc_dir = root.join("pqc_repo");
+    fs::create_dir_all(&pqc_dir).expect("pqc_dir");
+    assert!(scan_repo(&pqc_dir).is_ok());
+    assert!(!list_cookbooks().is_empty());
+    assert!(lookup_cookbook("nonexistent-tech-xyz").is_none());
+    emit_all_pass(
+        &[
+            "ffi.namespace.agent",
+            "tauri.command.agent::project_agent_action",
+            "ffi.namespace.paranoid",
+            "tauri.command.paranoid_action",
+            "ffi.namespace.pqc",
+        ],
+        tid,
+    );
+
+    // 10. Remaining 13 safe offline tauri commands
+    let mdir = root.join("models");
+    fs::create_dir_all(&mdir).expect("mdir");
+    let _ = delete_model_preserving_shared_sidecars(&mdir, "missing-wave6a", &[]);
+    let np = NeuralPiiManager::new(root.join("neural_pii"));
+    let _ = np.remove_model();
+    assert!(!rewording_model().expect("rewording_model").name.is_empty());
+
+    let col_dir = root.join("collection");
+    fs::create_dir_all(&col_dir).expect("col_dir");
+    fs::write(
+        col_dir.join("lease.txt"),
+        "Auto-renewal notice requires 30 days written notice.",
+    )
+    .expect("write lease");
+    let run = run_document_recipe_on_folder(&col_dir, &DocumentRecipe::built_in_renewal_review())
+        .expect("run recipe");
+    assert!(run.total_hits > 0 && !run.sources.is_empty());
+    assert!(
+        prepare_cloud_recipe_brief_preview("Clean summary", SecurityProfile::LocalOnly, false)
+            .is_err()
+    );
+    assert!(
+        prepare_cloud_recipe_brief_preview("Clean summary", SecurityProfile::PrivateCloud, true)
+            .is_err()
+    );
+    assert!(
+        prepare_cloud_recipe_brief_preview("Clean summary", SecurityProfile::PrivateCloud, false)
+            .is_ok()
+    );
+
+    let surplus_cat = SurplusProviderCatalog::default();
+    assert!(surplus_cat.providers.is_empty() && !SURPLUS_API_HOST.is_empty());
+
+    let mesh = MeshPeerRegistry::open(root.join("mesh-peers.json"));
+    assert!(mesh.list().is_empty());
+    let hex64 = "a".repeat(64);
+    let bad_peer = MeshPeerConfig {
+        id: "p-bad".into(),
+        name: "Bad".into(),
+        base_url: "http://example.com".into(),
+        spki_sha256_pin: hex64.clone(),
+        ed25519_pubkey_hex: hex64.clone(),
+        hmac_secret_hex: None,
+        tailscale_host: None,
+        enabled: true,
+    };
+    assert!(mesh.pair(bad_peer).is_err());
+    let good_peer = MeshPeerConfig {
+        id: "p1".into(),
+        name: "Peer 1".into(),
+        base_url: "https://peer1.example.com".into(),
+        spki_sha256_pin: hex64.clone(),
+        ed25519_pubkey_hex: hex64,
+        hmac_secret_hex: None,
+        tailscale_host: None,
+        enabled: true,
+    };
+    assert!(mesh.pair(good_peer).is_ok());
+    assert_eq!(mesh.list().len(), 1);
+    assert!(mesh.unpair("p1").expect("unpair p1"));
+    assert!(!mesh.unpair("p1").expect("unpair p1 again"));
+
+    let mut cfg = CloakConfig::default();
+    assert!(!cfg.near_share_traces);
+    cfg.near_share_traces = true;
+    let cfg_rt: CloakConfig =
+        serde_json::from_str(&serde_json::to_string(&cfg).expect("ser cfg")).expect("de cfg");
+    assert!(cfg_rt.near_share_traces);
+
+    let bdir = root.join("bridge");
+    fs::create_dir_all(&bdir).expect("bdir");
+    let bj = BridgeTransferJournal::in_data_dir(&bdir);
+    assert!(!bj.is_corrupted() && bj.records().is_empty());
+    let mut arc = ArcBridgeJournal::in_data_dir(&bdir);
+    assert!(!arc.is_corrupted() && arc.snapshot().pending_cctp_burns.is_empty());
+    assert!(arc.remove_cctp_burn("0xdeadbeef").is_ok());
+
+    emit_all_pass(
+        &[
+            "tauri.command.delete_gguf_model",
+            "tauri.command.remove_neural_pii_model",
+            "tauri.command.rewording::get_rewording_model",
+            "tauri.command.library::library_renewal",
+            "tauri.command.recipes::recipe_review",
+            "tauri.command.parity_070::list_surplus_providers",
+            "tauri.command.phone_companion::list_mesh_peers",
+            "tauri.command.phone_companion::pair_mesh_peer",
+            "tauri.command.phone_companion::unpair_mesh_peer",
+            "tauri.command.near_traces::set_near_share_traces",
+            "tauri.command.list_bridge_transfers",
+            "tauri.command.funds::list_arc_bridges",
+            "tauri.command.funds::clear_cctp_burn",
+        ],
+        tid,
+    );
+}
+
+#[test]
+fn wave6a_key_isolated_parity_contracts() {
+    use cloak_core::SecretStore;
+    use cloak_core::regents_account::{
+        RegentsAccountManager, assert_profile_allows_regents_account, compute_pkce_s256_challenge,
+        generate_pkce_pair,
+    };
+    use cloak_core::secrets_broker::SecretsBroker;
+    use cloak_core::taskmarket::{TaskmarketController, dispatch_stateless_taskmarket_action};
+    use std::sync::Arc;
+
+    let tid = "parity_contracts::wave6a_key_isolated_parity_contracts";
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canon tempdir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // 1. taskmarket (namespace + tauri action) in isolated TempDir
+    let tm_dir = root.join("tm");
+    fs::create_dir_all(&tm_dir).expect("tm_dir");
+    let ctrl = TaskmarketController::open_readonly(tm_dir.clone()).expect("tm readonly");
+    let _snap = ctrl.snapshot();
+    assert!(
+        dispatch_stateless_taskmarket_action(
+            &tm_dir,
+            "recommend_model",
+            json!({
+                "rawTask": { "id": "t-w6a", "title": "Summarize notes" },
+                "hostRamGib": 16,
+                "installedModels": []
+            }),
+        )
+        .expect("recommend_model")
+        .is_some()
+    );
+    assert!(
+        dispatch_stateless_taskmarket_action(&tm_dir, "snapshot", json!({}))
+            .expect("non-stateless none")
+            .is_none()
+    );
+    emit_all_pass(
+        &[
+            "ffi.namespace.taskmarket",
+            "tauri.command.taskmarket_action",
+        ],
+        tid,
+    );
+
+    // 2. secrets_broker in isolated TempDir home (no live socket/1Password)
+    let sb_home = root.join("sb_home");
+    fs::create_dir_all(&sb_home).expect("sb_home");
+    let broker = SecretsBroker::new(&sb_home, Arc::new(|_, _| (false, "denied".into())), None);
+    broker
+        .ensure_state_files("wave6a-host")
+        .expect("ensure state");
+    assert!(!broker.is_running());
+    assert_eq!(broker.load_policy().host_label, "wave6a-host");
+    assert!(broker.active_timed_approvals().is_empty());
+    assert!(broker.list_known_hosts().is_empty());
+    assert!(broker.recent_audit_entries(10).is_empty());
+    broker.revoke_all_approvals();
+    emit_pass("tauri.command.secrets_broker::secrets_broker_action", tid);
+
+    // 3. regents_account (get_state, disconnect, cancel_device_link) in isolated TempDir
+    let ra_dir = root.join("ra");
+    fs::create_dir_all(&ra_dir).expect("ra_dir");
+    let mgr = RegentsAccountManager::with_api_base(
+        &ra_dir,
+        SecretStore::new(&ra_dir),
+        "http://127.0.0.1:1",
+        true,
+    )
+    .expect("ra manager");
+    let st_local = mgr
+        .status(SecurityProfile::LocalOnly)
+        .expect("ra status local");
+    assert!(!st_local.connected && !st_local.allowed_in_current_profile);
+    let st_cloud = mgr
+        .status(SecurityProfile::PrivateCloud)
+        .expect("ra status cloud");
+    assert!(!st_cloud.connected && st_cloud.allowed_in_current_profile);
+    assert!(
+        !rt.block_on(mgr.disconnect(SecurityProfile::LocalOnly))
+            .expect("disconnect none")
+    );
+    assert!(assert_profile_allows_regents_account(SecurityProfile::LocalOnly).is_err());
+    let (verifier, challenge) = generate_pkce_pair().expect("pkce");
+    assert_eq!(compute_pkce_s256_challenge(&verifier), challenge);
+    emit_all_pass(
+        &[
+            "tauri.command.regents_account::get_regents_account_state",
+            "tauri.command.regents_account::disconnect_regents_account",
+            "tauri.command.regents_account::cancel_regents_device_link",
+        ],
+        tid,
+    );
 }

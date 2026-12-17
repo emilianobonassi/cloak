@@ -972,7 +972,7 @@ fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
             );
             assert!(window.find(dom_id).visible(), "{dom_id}");
             if sub == WorkSubRoute::Darkbloom && !mac_silicon {
-                assert!(window.find("darkbloom-nonhost-actions").visible());
+                assert!(window.find("darkbloom-nonhost-open-taskmarket").visible());
             }
         });
         for &id in ids {
