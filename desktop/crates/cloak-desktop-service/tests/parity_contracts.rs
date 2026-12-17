@@ -5547,6 +5547,41 @@ impl MockLoopbackHttp {
                             String::new(),
                             br#"{"repoId":"org/m","revision":"main"}"#.to_vec(),
                         ),
+                        (
+                            "GET",
+                            "/model-matrix-allowed.v1.json"
+                            | "/model-matrix-allowed.v1.sig"
+                            | "/model-matrix-recommended.v1.json"
+                            | "/model-matrix-recommended.v1.sig",
+                        ) => (
+                            "200 OK",
+                            "application/octet-stream",
+                            String::new(),
+                            b"tampered-wave7".to_vec(),
+                        ),
+                        ("GET", "/api/benchmarks") => (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            br#"{"benchmarks":[]}"#.to_vec(),
+                        ),
+                        ("GET", "/rl/api/benchmarks") => (
+                            "429 Too Many Requests",
+                            "application/json",
+                            "Retry-After: 5\r\n".into(),
+                            br#"{"error":"rate_limited"}"#.to_vec(),
+                        ),
+                        ("GET", p)
+                            if p.starts_with("/Supertone/supertonic-3/resolve/3cadd1ee6394adea1bd021217a0e650ede09a323/")
+                                && p.ends_with("/tiny.json") =>
+                        {
+                            (
+                                "200 OK",
+                                "application/octet-stream",
+                                String::new(),
+                                b"supertonic-wave7".to_vec(),
+                            )
+                        }
                         _ => ("404 Not Found", "text/plain", String::new(), b"not found".to_vec()),
                     };
                     let hdr = format!(
@@ -5959,4 +5994,252 @@ fn wave6b_loopback_http_parity_contracts() {
         ],
         tid,
     );
+}
+
+#[test]
+fn wave7_offline_and_loopback_parity_contracts() {
+    use cloak_core::ai_profile::AiProfileData;
+    use cloak_core::library_archive::{
+        IntelligenceBundle, open_archive_bytes, save_archive, seal_intelligence_archive,
+    };
+    use cloak_core::model_matrix::{MachineSpecQuery, ModelMatrixStore};
+    use cloak_core::refresh_model_matrix_ota;
+    use cloak_core::yukon::{YukonReply, YukonRequest, run_with_base as yukon_run_with_base};
+    use cloak_desktop_service::domains::types::LifecycleEvent;
+    use cloak_desktop_service::domains::voice::{SupertonicFilePin, VoicePackState};
+    use cloak_desktop_service::service::DesktopService;
+    use cloak_model_share::storage_interop::discover_default_model_dirs_for_home;
+    use std::time::{Duration, Instant};
+
+    let tid = "parity_contracts::wave7_offline_and_loopback_parity_contracts";
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canon tempdir");
+    let srv = MockLoopbackHttp::start();
+    let base = srv.base_url.as_str();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // 1. Cross-seed roots discovery (2 offline rows; zero host HOME or env reads).
+    let fake_home = root.join("home");
+    let hf_hub = fake_home.join(".cache/huggingface/hub");
+    let ollama_blobs = fake_home.join(".ollama/models/blobs");
+    fs::create_dir_all(&hf_hub).expect("hf_hub");
+    fs::create_dir_all(&ollama_blobs).expect("ollama_blobs");
+    let roots = discover_default_model_dirs_for_home(Some(&fake_home), false);
+    assert!(
+        roots.iter().any(|r| Path::new(&r.path) == hf_hub),
+        "missing hf_hub"
+    );
+    assert!(
+        roots.iter().any(|r| Path::new(&r.path) == ollama_blobs),
+        "missing ollama_blobs"
+    );
+    let uniq_paths: BTreeSet<&str> = roots.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(uniq_paths.len(), roots.len(), "duplicate cross-seed roots");
+    emit_all_pass(
+        &[
+            "ffi.literal.models.cross_seed_roots",
+            "tauri.command.list_cross_seed_roots",
+        ],
+        tid,
+    );
+
+    // 2. Intelligence backup v2 archive round-trip + wrong-password refusal (2 offline rows).
+    let bundle = IntelligenceBundle {
+        profile: AiProfileData::default(),
+        user_memory: "Prefers concise local answers.".into(),
+        notes_memory: "Wave 7 note.".into(),
+        projects: Vec::new(),
+        recipes: Vec::new(),
+        inbox_items: None,
+        exported_at: Utc::now(),
+    };
+    let sealed = seal_intelligence_archive(&bundle, None, "correct-horse-wave7").expect("seal v2");
+    let arch_path = root.join("intel-v2.cloaklibrary");
+    save_archive(&arch_path, &sealed).expect("save v2");
+    assert!(
+        save_archive(&arch_path, &sealed).is_err(),
+        "save_archive must refuse clobbering existing file"
+    );
+    let disk_bytes = fs::read(&arch_path).expect("read v2");
+    let opened = open_archive_bytes(&disk_bytes, "correct-horse-wave7").expect("open v2");
+    assert_eq!(opened.version, 2);
+    assert!(opened.collection.is_none());
+    let restored = opened.intelligence.expect("intelligence payload");
+    assert_eq!(restored.user_memory, bundle.user_memory);
+    assert_eq!(restored.notes_memory, bundle.notes_memory);
+    assert!(open_archive_bytes(&disk_bytes, "wrong-pass").is_err());
+    emit_all_pass(
+        &[
+            "tauri.command.parity_070::export_intelligence_backup_v2",
+            "tauri.command.parity_070::restore_intelligence_backup_v2",
+        ],
+        tid,
+    );
+
+    // 3. Model matrix OTA refresh via loopback (3 rows: LocalOnly offline + tampered sig refusal).
+    let mm_store = ModelMatrixStore::new(&root.join("mm-data"));
+    let query = MachineSpecQuery {
+        platform: "macos".into(),
+        ram_gib: 64,
+        vram_gib: None,
+        backend: Some("metal".into()),
+        chip_tier: 2,
+        free_disk_gib: Some(200),
+    };
+    let off = rt.block_on(refresh_model_matrix_ota(
+        &mm_store,
+        SecurityProfile::LocalOnly,
+        false,
+        &query,
+        &[],
+        Some(base),
+    ));
+    assert_eq!(off.status, "offline");
+    assert!(!off.added_model_ids.is_empty());
+    let tampered = rt.block_on(refresh_model_matrix_ota(
+        &mm_store,
+        SecurityProfile::PrivateCloud,
+        false,
+        &query,
+        &[],
+        Some(base),
+    ));
+    assert_eq!(tampered.status, "unavailable");
+    let reqs = srv.recorded_requests();
+    for suffix in [
+        "/model-matrix-allowed.v1.json",
+        "/model-matrix-allowed.v1.sig",
+        "/model-matrix-recommended.v1.json",
+        "/model-matrix-recommended.v1.sig",
+    ] {
+        assert!(
+            reqs.iter().any(|(m, p)| m == "GET" && p == suffix),
+            "expected GET {suffix}"
+        );
+    }
+    emit_all_pass(
+        &[
+            "ffi.literal.local_ai.refresh_model_matrix",
+            "ffi.namespace.local_ai",
+            "tauri.command.refresh_model_matrix",
+        ],
+        tid,
+    );
+
+    // 4. Yukon read loopback (2 rows: Cancel, policy block, 200 Catalog, 429 RateLimited).
+    let guidance_url = format!("{base}/g.md");
+    let cancelled = rt
+        .block_on(yukon_run_with_base(
+            base,
+            &guidance_url,
+            SecurityProfile::LocalOnly,
+            true,
+            false,
+            None,
+            YukonRequest::Cancel {
+                request_id: "w7-cancel".into(),
+            },
+        ))
+        .expect("cancel");
+    assert!(matches!(cancelled, YukonReply::Cancelled));
+    let blocked = rt
+        .block_on(yukon_run_with_base(
+            base,
+            &guidance_url,
+            SecurityProfile::LocalOnly,
+            false,
+            false,
+            None,
+            YukonRequest::Catalog { request_id: None },
+        ))
+        .expect_err("local only blocked");
+    assert_eq!(blocked.code, "yukon_policy_blocked");
+    let blocked_off = rt
+        .block_on(yukon_run_with_base(
+            base,
+            &guidance_url,
+            SecurityProfile::PrivateCloud,
+            true,
+            false,
+            None,
+            YukonRequest::Catalog { request_id: None },
+        ))
+        .expect_err("offline blocked");
+    assert_eq!(blocked_off.code, "yukon_policy_blocked");
+    let cat = rt
+        .block_on(yukon_run_with_base(
+            base,
+            &guidance_url,
+            SecurityProfile::PrivateCloud,
+            false,
+            false,
+            None,
+            YukonRequest::Catalog { request_id: None },
+        ))
+        .expect("catalog 200");
+    assert!(matches!(cat, YukonReply::Catalog { ref tracks, .. } if tracks.is_empty()));
+    let rl_base = format!("{base}/rl");
+    let rl = rt
+        .block_on(yukon_run_with_base(
+            &rl_base,
+            &guidance_url,
+            SecurityProfile::PrivateCloud,
+            false,
+            false,
+            None,
+            YukonRequest::Catalog { request_id: None },
+        ))
+        .expect("catalog 429");
+    assert!(matches!(
+        rl,
+        YukonReply::RateLimited {
+            retry_after_secs: 5,
+            ..
+        }
+    ));
+    emit_all_pass(&["ffi.literal.yukon.read", "ffi.namespace.yukon"], tid);
+
+    // 5. Supertonic 3 pinned offline voice download via loopback (1 row).
+    let svc = DesktopService::open_production(&root.join("svc"), None).expect("open_production");
+    let payload = b"supertonic-wave7";
+    let pins = vec![SupertonicFilePin {
+        rel_path: "tiny.json".into(),
+        bytes: payload.len() as u64,
+        sha256: hex::encode(Sha256::digest(payload)),
+    }];
+    assert!(
+        svc.voice_start_supertonic_download_with_pins_from_base(
+            pins.clone(),
+            base.to_owned(),
+            1 << 20,
+            false,
+        )
+        .is_err(),
+        "default LocalOnly must refuse Supertonic download"
+    );
+    svc.handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+        SecurityProfile::PrivateCloud,
+    ))
+    .expect("switch to PrivateCloud");
+    svc.voice_start_supertonic_download_with_pins_from_base(pins, base.to_owned(), 1 << 20, false)
+        .expect("start pinned loopback download");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        match svc.voice_snapshot().pack_state {
+            VoicePackState::Ready { .. } => {
+                ready = true;
+                break;
+            }
+            VoicePackState::Failed { reason } => {
+                panic!("Supertonic loopback download failed: {reason}");
+            }
+            _ => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    assert!(ready, "Supertonic download did not reach Ready in 10s");
+    emit_all_pass(&["tauri.command.supertonic::download_offline_voice"], tid);
 }
