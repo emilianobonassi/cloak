@@ -177,6 +177,7 @@ struct CloudActivityView: View {
     private func tint(for id: String) -> Color {
         switch id.lowercased() {
         case "venice": .purple; case "boundless": .blue; case "near": .teal; case "phala": .green
+        case "blackthorn": .purple
         case "pearl": .mint; case "zkapi": .indigo; case "surplus": .orange; case "orbio", "orbio_incognito", "orbio_gateway": .cyan
         case "opengradient", "open_gradient", "opengradient_private", "opengradient_verified": .pink
         default: .secondary

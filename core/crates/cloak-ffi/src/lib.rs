@@ -20,6 +20,7 @@ macro_rules! ffi_params {
     }};
 }
 
+mod blackthorn;
 mod dispatch;
 mod handles;
 mod pqc;
@@ -425,7 +426,104 @@ mod tests {
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 20);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 21);
+        let bt_dir = tempfile::tempdir().unwrap();
+        let bt_status = call_ok(
+            "blackthorn.status",
+            json!({
+                "dataDir": bt_dir.path(),
+                "securityProfile": "privateCloud",
+                "hasApiKey": true,
+                "offlineSessionEnforced": false,
+                "torRunning": false
+            }),
+        );
+        assert!(bt_status["knownModels"].as_array().unwrap().len() >= 2);
+        let bt_mcp = call_ok(
+            "blackthorn.mcp_dispatch",
+            json!({
+                "dataDir": bt_dir.path(),
+                "name": "cloak_blackthorn_status",
+                "arguments": {},
+                "securityProfile": "privateCloud",
+                "hasApiKey": true,
+                "isRemoteLease": false,
+                "offlineSessionEnforced": false,
+                "torRunning": false
+            }),
+        );
+        assert_eq!(bt_mcp["provider"], "blackthorn");
+        assert_eq!(bt_mcp["cpuTeeInTrustChain"], false);
+        assert_eq!(
+            call_ok("blackthorn.mcp_tools", json!({}))["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let bt_saved = call_ok(
+            "blackthorn.save_config",
+            json!({
+                "dataDir": bt_dir.path(),
+                "bridgePort": 8123,
+                "selectedModelId": "qwen4-35b-a3b-bllm",
+                "requireVerifiedAttestation": true,
+                "viaTorAttestation": true,
+                "dailySpendCapMicroUsd": 2500000,
+                "perRequestCapMicroUsd": 250000
+            }),
+        );
+        assert_eq!(bt_saved["config"]["bridgePort"], 8123);
+        let bt_rec = call_ok(
+            "blackthorn.record_receipt",
+            json!({
+                "dataDir": bt_dir.path(),
+                "receipt": {
+                    "id": "bt-rcpt-1",
+                    "timestamp": "2026-12-17T00:00:00Z",
+                    "model": "qwen4-35b-a3b-bllm",
+                    "promptTokens": 1200,
+                    "cachedPromptTokens": 800,
+                    "completionTokens": 300,
+                    "estimatedMicroUsd": 4200,
+                    "policySha256": null,
+                    "weightsSha256": null,
+                    "gpuHardware": "NVIDIA H100 NVL",
+                    "mpcPartyCount": 3,
+                    "verified": true
+                }
+            }),
+        );
+        assert_eq!(bt_rec["receipts"].as_array().unwrap().len(), 1);
+        let bt_cleared = call_ok("blackthorn.clear_receipts", json!({ "dataDir": bt_dir.path() }));
+        assert!(bt_cleared["receipts"].as_array().unwrap().is_empty());
+        assert_eq!(bt_cleared["spendLedger"]["totalRequests"], 1);
+        assert_eq!(bt_cleared["spendLedger"]["totalCachedTokens"], 800);
+        // P1-2: persisted viaTorAttestation cannot be downgraded to direct HTTPS via FFI.
+        call_err(
+            "blackthorn.verify_live",
+            json!({
+                "dataDir": bt_dir.path(),
+                "securityProfile": "privateCloud",
+                "offlineSessionEnforced": false,
+                "viaTor": false,
+                "includeCliVerify": true
+            }),
+        );
+        // Remote MCP lease is refused for blackthorn domain tools (remoteAllowedByDefault = false).
+        call_err(
+            "blackthorn.mcp_dispatch",
+            json!({
+                "dataDir": bt_dir.path(),
+                "name": "cloak_blackthorn_status",
+                "arguments": {},
+                "securityProfile": "privateCloud",
+                "hasApiKey": true,
+                "isRemoteLease": true,
+                "offlineSessionEnforced": false,
+                "torRunning": false
+            }),
+        );
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
         assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);

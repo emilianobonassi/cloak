@@ -196,6 +196,7 @@ impl PrimeModelProfile {
             DoorRoute::Malibu => Some("malibu"),
             DoorRoute::Antseed => Some("antseed"),
             DoorRoute::Chutes => Some("chutes"),
+            DoorRoute::Blackthorn => Some("blackthorn"),
             _ => None,
         };
         let lower = raw_id.map(str::to_ascii_lowercase).unwrap_or_default();

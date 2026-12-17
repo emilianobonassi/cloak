@@ -19,6 +19,7 @@ public struct LocalContextSnapshot: Sendable {
     public let securityProfile: String
     public let pearlHasAPIKey: Bool
     public let pearlDataDir: String?
+    public let blackthornHasAPIKey: Bool
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
     public let onDomainProposal: (@MainActor @Sendable (String) -> Void)?
@@ -34,6 +35,7 @@ public struct LocalContextSnapshot: Sendable {
         offlineSessionEnforced: Bool = false,
         tokenTor: Bool = true, privateTerms: [String] = [],
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
+        blackthornHasAPIKey: Bool = false,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
         onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil,
@@ -53,6 +55,7 @@ public struct LocalContextSnapshot: Sendable {
             ?? "localOnly"
         self.pearlHasAPIKey = pearlHasAPIKey
         self.pearlDataDir = pearlDataDir
+        self.blackthornHasAPIKey = blackthornHasAPIKey
         self.taskmarketTorSocketProvider = taskmarketTorSocketProvider
         self.onTaskmarketProposal = onTaskmarketProposal
         self.onDomainProposal = onDomainProposal
@@ -464,6 +467,17 @@ enum LocalContextAPI {
                 outcome = await domainToolData(op: "poidh.mcp_call", name: poidh, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pearl where pearl.hasPrefix("cloak_pearl_"):
                 outcome = await pearlToolData(name: pearl, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
+            case let bt where bt.hasPrefix("cloak_blackthorn_"):
+                outcome = await blackthornToolData(
+                    name: bt,
+                    args: args,
+                    isRemote: remoteLease != nil,
+                    purpose: purpose,
+                    endpoint: endpoint,
+                    app: app,
+                    pc: pc,
+                    snapshot: snapshot
+                )
             case "cloak_regents_describe", "cloak_regents_prepare",
                  "cloak_models_matrix", "cloak_models_adopt_scan", "cloak_sessions_import_scrub",
                  "cloak_kv_cache_inspect", "cloak_lora_plan_or_propose", "cloak_speculative_check", "cloak_routines_manage":
@@ -710,6 +724,56 @@ enum LocalContextAPI {
             snapshot.onDomainProposal?(name)
         }
         return result
+    }
+
+    private static func blackthornToolData(
+        name: String,
+        args: [String: Any],
+        isRemote: Bool,
+        purpose: String?,
+        endpoint: String,
+        app: AgentApp,
+        pc: PermissionCenter,
+        snapshot: LocalContextSnapshot
+    ) async -> Result<[String: Any], APIError> {
+        await dispatchRawFFITool(
+            name: name,
+            encodeErr: "Could not encode Blackthorn MCP arguments.",
+            defaultPurpose: "Arcium Blackthorn MCP tool \(name)",
+            endpoint: endpoint,
+            scope: .readProjects,
+            purpose: purpose,
+            app: app,
+            pc: pc,
+            buildPayload: {
+                var payload: [String: Any] = [
+                    "name": name,
+                    "arguments": args,
+                    "securityProfile": snapshot.securityProfile,
+                    "hasApiKey": snapshot.blackthornHasAPIKey,
+                    "isRemoteLease": isRemote,
+                    "offlineSessionEnforced": snapshot.offlineSessionEnforced,
+                    "torRunning": (snapshot.taskmarketTorSocketProvider?() ?? "").isEmpty == false,
+                ]
+                if let dir = snapshot.pearlDataDir ?? snapshot.taskmarketDataDir, !dir.isEmpty {
+                    payload["dataDir"] = dir
+                }
+                return payload
+            },
+            invoke: {
+                await invokeDetachedRawFFI("blackthorn.mcp_dispatch", fallbackCode: "blackthorn_error", rawParamsJSON: $0)
+            },
+            statusForCode: {
+                switch $0 {
+                case "blackthorn_profile_blocked", "blackthorn_offline_blocked", "permission_forbidden":
+                    403
+                case "blackthorn_network_error":
+                    503
+                default:
+                    400
+                }
+            }
+        )
     }
 
     private static func runAuthorizedRead(

@@ -48,6 +48,11 @@ public struct ProviderKeychain: Sendable {
     public static let phala = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.phala"), account: "phala", label: "Regents Cloak Phala key")
     public static let chutes = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.chutes"), account: "chutes", label: "Regents Cloak Chutes key")
     public static let pearl = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.pearl"), account: "pearl", label: "Regents Cloak Pearl Inference key")
+    public static let blackthorn = ProviderKeychain(
+        service: KeychainStore.service("sh.regents.cloak.blackthorn"),
+        account: "blackthorn",
+        label: "Regents Cloak Arcium Blackthorn key"
+    )
     public static let marimoHub = ProviderKeychain(service: KeychainStore.service("sh.regents.cloak.marimohub"), account: "marimohub", label: "Regents Cloak self-hosted marimoHub token")
 
     private var item: [String: Any] {

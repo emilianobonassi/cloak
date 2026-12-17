@@ -63,6 +63,7 @@ macro_rules! rt_cmds {
 mod agent; mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
+mod blackthorn;
 mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
@@ -514,7 +515,16 @@ impl CloakRuntime {
                 }
             });
         });
-        door_state.set_context_backend(Arc::new(parity_070::TauriContextBackend::new(Arc::clone(&parity), door_state.clone(), Arc::clone(&rag_index)).with_taskmarket_runtime(Arc::clone(&tor_manager), Arc::clone(&taskmarket_gate)).with_taskmarket_proposal_hook(proposal_hook)));
+        door_state.set_context_backend(Arc::new(
+            parity_070::TauriContextBackend::new(
+                Arc::clone(&parity),
+                door_state.clone(),
+                Arc::clone(&rag_index),
+            )
+            .with_credentials(Arc::clone(&credentials))
+            .with_taskmarket_runtime(Arc::clone(&tor_manager), Arc::clone(&taskmarket_gate))
+            .with_taskmarket_proposal_hook(proposal_hook),
+        ));
         let memory_governor = Arc::new(cloak_core::MemoryGovernor::default());
         memory_governor.set_heavy_idle_timeout(door_state.config().free_memory.after());
         if let Some(gib) = detect_system_memory_gib() { memory_governor.set_memory_budget(gib.saturating_mul(1_073_741_824), if gib >= 24 { 2u64 << 30 } else { 1u64 << 30 }, 0, 2u64 << 30); }
@@ -752,7 +762,9 @@ impl CloakRuntime {
         let cfg = self.door_state.config();
         let (profile, sw) = (cfg.effective_security_profile(), &cfg.firewall_snapshot);
         let ok = |r: DoorRoute| profile.allows_route(r) && match r {
-            DoorRoute::Local | DoorRoute::Antseed => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
+            DoorRoute::Local | DoorRoute::Antseed | DoorRoute::Blackthorn => true,
+            DoorRoute::Near => !sw.near_tor,
+            DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
             DoorRoute::Pearl => !cfg.pearl_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
@@ -2332,7 +2344,7 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
         turn_id: request.turn_id.to_string(), sent_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         route: request.route, model: request.model.clone(), destination: request.route.destination_host().into(),
         via_tor: match request.route {
-            DoorRoute::Local | DoorRoute::Antseed => false,
+            DoorRoute::Local | DoorRoute::Antseed | DoorRoute::Blackthorn => false,
             DoorRoute::Near => fw.near_tor,
             DoorRoute::Zkapi => true,
             DoorRoute::PrimeInference => cfg.prime_tor,
@@ -2419,6 +2431,13 @@ async fn resolve_compat_route_auth(
 ) -> Result<(bool, Option<String>), AppError> {
     if route == DoorRoute::Antseed {
         return Ok((false, Some(String::new())));
+    }
+    if route == DoorRoute::Blackthorn {
+        let saved = lock_state(&rt.credentials)
+            .ok()
+            .and_then(|c| c.provider_api_key("blackthorn").map(str::to_string))
+            .unwrap_or_default();
+        return Ok((false, Some(saved)));
     }
     let via_tor = match route {
         DoorRoute::PrimeInference => cfg.prime_tor,
@@ -2770,7 +2789,8 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
         | DoorRoute::Antseed
         | DoorRoute::Chutes
         | DoorRoute::OrbioGateway
-        | DoorRoute::Pearl) => {
+        | DoorRoute::Pearl
+        | DoorRoute::Blackthorn) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -2780,7 +2800,14 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
                 Err(err) => return Err(err),
             };
-            let mut base = vec![if route == DoorRoute::Antseed { "Local P2P buyer (127.0.0.1:8377)" } else { transport_chip(via_tor) }];
+            let transport_label = if route == DoorRoute::Antseed {
+                "Local P2P buyer (127.0.0.1:8377)"
+            } else if route == DoorRoute::Blackthorn {
+                "Local Blackthorn GPU-CC bridge (127.0.0.1)"
+            } else {
+                transport_chip(via_tor)
+            };
+            let mut base = vec![transport_label];
             if route == DoorRoute::Chutes { base.push("Standard HTTPS (not client-encrypted)"); }
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
@@ -2804,7 +2831,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                     } else {
                         None
                     };
-                    match if route == DoorRoute::Antseed {
+                    match if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
                         cloak_door::CompatTransport::direct().map_err(|e| AppError::Runtime(e.message))
                     } else {
                         compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await
@@ -2982,6 +3009,7 @@ fn record_cloud_usage_receipt(rt: &CloakRuntime, turn_id: &str, route: DoorRoute
         DoorRoute::Near => (FK::AccountCredit, CS::Unknown, None, "NEAR TEE"),
         DoorRoute::Phala => (FK::AccountCredit, CS::Unknown, nz, "Phala"),
         DoorRoute::Pearl => (FK::AccountCredit, CS::Unknown, nz, "Pearl Inference"),
+        DoorRoute::Blackthorn => (FK::AccountCredit, CS::Unknown, nz, "Arcium Blackthorn"),
         DoorRoute::PrimeInference => (FK::AccountCredit, CS::Unknown, nz, "Prime Inference"),
         DoorRoute::OpenRouter => (FK::AccountCredit, CS::Unknown, nz, "OpenRouter"),
         DoorRoute::Engy => (FK::AccountCredit, CS::Unknown, nz, "Engy (SN53)"),
@@ -3554,10 +3582,11 @@ rt_cmds! { async
             | DoorRoute::Antseed
             | DoorRoute::Chutes
             | DoorRoute::OrbioGateway
-            | DoorRoute::Pearl) => {
+            | DoorRoute::Pearl
+            | DoorRoute::Blackthorn) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
-                let tr = if route == DoorRoute::Antseed {
+                let tr = if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
                     cloak_door::CompatTransport::direct()
                         .map_err(|e| AppError::Runtime(e.message))?
                 } else {
@@ -5871,7 +5900,7 @@ pub fn run() {
             orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             science::science_action, science::notebooks_action,
-            visa::visa_action, visa::visa_stop, visa::open_visa_url,
+            visa::visa_action, visa::visa_stop, visa::open_visa_url, blackthorn::blackthorn_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

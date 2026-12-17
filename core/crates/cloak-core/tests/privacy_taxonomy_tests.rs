@@ -10,7 +10,7 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     let mut ctx = RuntimePrivacyContext::default();
     let tax = reg.evaluate_taxonomy(&ctx);
     assert_eq!(tax.tags.len(), 6);
-    assert_eq!(tax.providers.len(), 16);
+    assert_eq!(tax.providers.len(), 17);
     let modes_of = |id: &str| {
         tax.providers.iter().find(|p| p.provider_id == id).expect(id).modes.clone()
     };
@@ -69,6 +69,12 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     let phala = modes_of("phala");
     assert!(provider_matches_tags(&phala, &[CloudPrivacyTag::Attested, CloudPrivacyTag::Zdr]));
     assert!(!provider_matches_tags(&phala, &[CloudPrivacyTag::E2ee]) && !provider_matches_tags(&phala, &[CloudPrivacyTag::AnonNet]));
+
+    // Arcium Blackthorn: GPU-only CC + 3-party MPC (e2ee+attested), no CPU TEE, never claims Unlinkable/AnonNet.
+    let bt = modes_of("blackthorn");
+    assert!(provider_matches_tags(&bt, &[CloudPrivacyTag::E2ee, CloudPrivacyTag::Attested]));
+    assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Standard]));
+    assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Unlinkable]));
 
     // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML are Standard.
     for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu"] {

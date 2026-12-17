@@ -787,6 +787,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: false,
     },
+    DomainMcpDescriptor {
+        domain_id: "blackthorn",
+        display_name: "Arcium Blackthorn",
+        sphere: "cloud",
+        tab_id: "blackthorn",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_blackthorn_"],
+        read_tools: crate::blackthorn::BLACKTHORN_MCP_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -832,6 +846,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::darkbloom_mcp::darkbloom_mcp_tool_definitions());
     out.extend(crate::antseed_mcp::antseed_mcp_tool_definitions());
     out.extend(crate::visa::visa_mcp_tool_definitions());
+    out.extend(crate::blackthorn::blackthorn_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out.extend(crate::siwa_identity::siwa_mcp_tool_definitions());
     out.extend(swarm_mcp_tool_definitions());

@@ -5,7 +5,7 @@ export type FirewallRewriteMode = "review" | "automatic" | "off";
 export type DoorRoute =
   | "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
-  | "malibu" | "antseed" | "chutes" | "phala" | "pearl"
+  | "malibu" | "antseed" | "chutes" | "phala" | "pearl" | "blackthorn"
   | "orbio_incognito" | "orbio_gateway"
   | "opengradient_private" | "opengradient_verified";
 export type TripwireDecision = "block" | "scrubAndSend" | "rerouteLocal";
@@ -161,6 +161,112 @@ export interface NearAttestationResultDto {
   summary: string;
 }
 export interface PhalaCheckResultDto { ok: boolean; summary: string; proof: PhalaProof | null; }
+export interface BlackthornVerifyCheckDto {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+export interface BlackthornPolicySummaryDto {
+  policySha256: string;
+  gpuRootSha384: string;
+  secretLabel: string | null;
+  requiresMeasurements: boolean;
+  pinnedProgramWrites: number;
+  pinnedLaunchWrites: number;
+  modelWeightsSha256: string | null;
+  memoryRegionCount: number;
+}
+export interface BlackthornAttestationBundleDto {
+  verified: boolean;
+  verifiedAt: string;
+  host: string;
+  viaTor: boolean;
+  cpuTeeInTrustChain: boolean;
+  trustModelSummary: string;
+  policy: BlackthornPolicySummaryDto;
+  transparencyLogged: boolean;
+  transparencyReleaseDate: string | null;
+  transparencySourceRevision: string | null;
+  transparencyModelName: string | null;
+  rekorLogIndex: number | null;
+  rekorIntegratedTime: number | null;
+  mpcPartyCount: number;
+  mpcRosterMatchesPinned: boolean;
+  checks: BlackthornVerifyCheckDto[];
+  cliChecks: BlackthornVerifyCheckDto[];
+  summary: string;
+}
+export interface BlackthornModelSpecDto {
+  id: string;
+  displayName: string;
+  weightsSha256: string;
+  contextTokens: number;
+  maxOutputTokens: number;
+  defaultTemperature: string;
+  hardware: string;
+  huggingfaceUrl: string | null;
+  textOnly: boolean;
+  supportsTools: boolean;
+  supportsStreaming: boolean;
+  supportsPrefixCache: boolean;
+}
+export interface BlackthornReceiptDto {
+  id: string;
+  timestamp: string;
+  model: string;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  completionTokens: number;
+  estimatedMicroUsd: number;
+  policySha256: string | null;
+  weightsSha256: string | null;
+  gpuHardware: string;
+  mpcPartyCount: number;
+  verified: boolean;
+}
+export interface BlackthornBridgeProbeDto {
+  reachable: boolean;
+  baseUrl: string;
+  models: string[];
+  checkedAt: string;
+  detail: string;
+}
+export interface BlackthornStatusSnapshotDto {
+  state: {
+    revision: number;
+    config: {
+      bridgePort: number;
+      attestationHost: string;
+      selectedModelId: string;
+      viaTorAttestation: boolean;
+      requireVerifiedAttestation: boolean;
+      dailySpendCapMicroUsd: number;
+      perRequestCapMicroUsd: number;
+    };
+    lastAttestation: BlackthornAttestationBundleDto | null;
+    lastBridgeModels: string[];
+    lastBridgeCheckedAt: string | null;
+    receipts: BlackthornReceiptDto[];
+  };
+  spend: {
+    utcDay: string;
+    settledTodayMicroUsd: number;
+    dailyCapMicroUsd: number;
+    remainingTodayMicroUsd: number | null;
+    totalRequests: number;
+    totalCachedTokens: number;
+  };
+  cli: {
+    installed: boolean;
+    path: string | null;
+    version: string | null;
+    supportsFullAttestation: boolean;
+    platformNote: string;
+  };
+  knownModels: BlackthornModelSpecDto[];
+  hasApiKey: boolean;
+  doorPort: number;
+}
 export interface VeniceConnectionCheckDto { ok: boolean; modelCount: number; sampleModels: string[]; viaTor: boolean; latencyMs: number; summary: string; }
 export interface VaultWalletDto { id: string; kind: VaultWalletKind; address: string; label: string; createdAt: string; }
 export interface VaultExportResultDto { path: string; entryCount: number; sha256Prefix: string; summary: string; }
@@ -924,7 +1030,9 @@ export const DOOR_ROUTE_META: Record<DoorRoute, { label: string; shortLabel: str
   malibu: { label: "Malibu", shortLabel: "Malibu" },
   antseed: { label: "Antseed P2P", shortLabel: "Antseed" },
   chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
-  phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl Inference", shortLabel: "Pearl" },
+  phala: { label: "Phala", shortLabel: "Phala" },
+  pearl: { label: "Pearl Inference", shortLabel: "Pearl" },
+  blackthorn: { label: "Arcium Blackthorn", shortLabel: "Blackthorn" },
   orbio_incognito: { label: "Orbio Incognito", shortLabel: "Orbio (Incognito)" },
   orbio_gateway: { label: "Orbio Gateway", shortLabel: "Orbio" },
   opengradient_private: { label: "OpenGradient Private", shortLabel: "OG Private" },

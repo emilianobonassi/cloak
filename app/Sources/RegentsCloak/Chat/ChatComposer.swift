@@ -326,6 +326,7 @@ struct Compose: View {
             case .malibu: return "malibu"
             case .chutes: return "chutes"
             case .pearl: return "pearl"
+            case .blackthorn: return "blackthorn"
             }
         }
     }

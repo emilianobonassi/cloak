@@ -16,6 +16,13 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "zkapi", title: "Anon Inference", subtitle: () => "Anonymous · ETH deposit", tab: "zkapi", group: "private" },
   { route: "near", title: "NEAR TEE", subtitle: () => "Encrypted cloud · NEAR key", tab: "near", group: "private" },
   { route: "phala", title: "Phala", subtitle: () => "Verified hardware · Phala key", tab: "phala", group: "private" },
+  {
+    route: "blackthorn",
+    title: "Arcium Blackthorn",
+    subtitle: () => "GPU-only CC + 3-party MPC · No CPU TEE",
+    tab: "blackthorn",
+    group: "private",
+  },
   { route: "tempo", title: "Boundless", subtitle: () => "Tempo USDC.e · Local rewrite", tab: "boundless", group: "private" },
   { route: "venice", title: "Venice", subtitle: (s) => `No-logging · ${s.venicePays === "key" ? "DIEM / key" : "Base USDC"}`, tab: "venice", group: "private" },
   { route: "surplus", title: "Surplus", subtitle: () => "Discounted no-logging · Base USDC", tab: "surplus", group: "private" },
@@ -208,6 +215,12 @@ export function evaluateCloudProviderState(
     }
     case "antseed":
       return mk(true, "Configure", "Local proxy", "Routes through local Antseed P2P buyer (127.0.0.1:8377)");
+    case "blackthorn": {
+      const hasKey = Boolean(creds?.configuredProviders?.includes("blackthorn"));
+      return hasKey
+        ? mk(true, "Configure", "GPU-CC + MPC", "Arcium Blackthorn key saved · local bridge 127.0.0.1:8000")
+        : mk(false, "Add key", "No key", "Add an Arcium Blackthorn API key in Cloud AI -> Blackthorn");
+    }
     default:
       if (route === "chutes" && state.chutesE2eeEnabled) {
         return mk(false, "Configure", "E2EE blocked", "Chutes encrypted mode isn't ready yet — chat is blocked (501) until supported");

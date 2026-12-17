@@ -122,6 +122,11 @@ impl Parity070State {
             DoorRoute::Near => ("NEAR AI account", None, false),
             DoorRoute::Phala => ("Phala account", Some("Verified TEE gateway · zero retention".into()), false),
             DoorRoute::Pearl => ("Pearl prepaid USD key", Some("Dynamic catalog · Store prompts: Unknown / user declared".into()), false),
+            DoorRoute::Blackthorn => (
+                "Arcium Blackthorn key",
+                Some("GPU-only CC + 3-party MPC (no CPU TEE); sealed via local blackthorn serve".into()),
+                false,
+            ),
             DoorRoute::Venice => match cfg.venice_pays {
                 cloak_core::VenicePays::Key => ("Venice API key", (!has_venice_key).then(|| "No Venice key saved yet.".into()), !has_venice_key),
                 cloak_core::VenicePays::Wallet => ("Venice Base USDC wallet", Some("Paid per turn on Base".into()), false),
@@ -210,10 +215,18 @@ pub struct TauriContextBackend {
     parity: Arc<Parity070State>, door_state: cloak_door::DoorState, rag_index: Arc<Mutex<cloak_core::LocalFolderRagIndex>>,
     tor_manager: Option<Arc<cloak_core::TorManager>>, taskmarket_gate: Option<Arc<tokio::sync::Mutex<()>>>,
     on_tm_proposal: Option<TmProposalHook>,
+    credentials: Option<Arc<Mutex<cloak_core::EncryptedCredentialStore>>>,
 }
 impl TauriContextBackend {
     pub fn new(parity: Arc<Parity070State>, door_state: cloak_door::DoorState, rag_index: Arc<Mutex<cloak_core::LocalFolderRagIndex>>) -> Self {
-        Self { parity, door_state, rag_index, tor_manager: None, taskmarket_gate: None, on_tm_proposal: None }
+        Self { parity, door_state, rag_index, tor_manager: None, taskmarket_gate: None, on_tm_proposal: None, credentials: None }
+    }
+    pub fn with_credentials(
+        mut self,
+        credentials: Arc<Mutex<cloak_core::EncryptedCredentialStore>>,
+    ) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
     pub fn with_taskmarket_runtime(mut self, tor_manager: Arc<cloak_core::TorManager>, taskmarket_gate: Arc<tokio::sync::Mutex<()>>) -> Self {
         self.tor_manager = Some(tor_manager); self.taskmarket_gate = Some(taskmarket_gate); self
@@ -309,6 +322,16 @@ impl ContextBackend for TauriContextBackend {
         Some((profile, port, unix))
     }
     fn offline_session_enforced(&self) -> bool { self.door_state.config().offline_session_enforced }
+    fn blackthorn_has_api_key(&self) -> bool {
+        self.credentials
+            .as_ref()
+            .and_then(|c| c.lock().ok())
+            .and_then(|c| {
+                c.provider_api_key("blackthorn")
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false)
+    }
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { self.taskmarket_gate.clone() }
     fn on_taskmarket_proposal(&self, operation: &serde_json::Value) {
         if let Some(ref hook) = self.on_tm_proposal { hook(operation); }
@@ -844,7 +867,25 @@ mod tests {
         let mem_dir = local_memory::memories_dir(&rt.data_dir);
         fs::create_dir_all(&mem_dir).unwrap(); fs::write(mem_dir.join("USER.md"), "Secret user profile").unwrap(); fs::write(mem_dir.join("MEMORY.md"), "Secret notes").unwrap();
         rt.door_state.update_config(|c| c.local_use_memory = false);
-        let backend = TauriContextBackend::new(Arc::clone(&rt.parity), rt.door_state.clone(), Arc::clone(&rt.rag_index));
+        let backend = TauriContextBackend::new(
+            Arc::clone(&rt.parity),
+            rt.door_state.clone(),
+            Arc::clone(&rt.rag_index),
+        )
+        .with_credentials(Arc::clone(&rt.credentials));
+        assert!(!backend.blackthorn_has_api_key());
+        rt.credentials
+            .lock()
+            .unwrap()
+            .set_provider_api_key("blackthorn", Some("bt-test-key".into()))
+            .unwrap();
+        assert!(backend.blackthorn_has_api_key());
+        rt.credentials
+            .lock()
+            .unwrap()
+            .set_provider_api_key("blackthorn", None)
+            .unwrap();
+        assert!(!backend.blackthorn_has_api_key());
         let disabled_mem = backend.read_memory();
         assert!(backend.taskmarket_data_dir() == rt.data_dir && disabled_mem.user_md.is_empty() && disabled_mem.memory_md.is_empty());
         rt.door_state.update_config(|c| c.local_use_memory = true);

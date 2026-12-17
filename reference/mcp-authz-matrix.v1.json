@@ -191,6 +191,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "siwa-mcp-site-coupling"
+    },
+    {
+      "domainId": "blackthorn",
+      "prefixes": ["cloak_blackthorn_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": false,
+      "reviewedBy": "blackthorn-cloud-provider"
     }
   ]
 }

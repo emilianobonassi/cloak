@@ -12,6 +12,7 @@ type LogoAssetSpec =
 const ASSETS: Partial<Record<IntegrationLogoId, LogoAssetSpec>> = {
   near: { file: "near.svg", tile: "round" },
   phala: { file: "phala.svg", tile: "round" },
+  blackthorn: { file: "blackthorn.svg", tile: "round" },
   boundless: { file: "boundless.svg", mono: true },
   venice: { file: "venice.png", tile: "light" },
   surplus: { file: "surplus.png", tile: "light" },

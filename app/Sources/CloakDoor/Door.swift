@@ -115,11 +115,12 @@ public final class Door {
         case akashMl = "akashml", malibu, antseed, chutes
         case orbioIncognito = "orbio_incognito", orbioGateway = "orbio_gateway"
         case openGradientPrivate = "opengradient_private", openGradientVerified = "opengradient_verified", phala, pearl
+        case blackthorn
         public var id: Self { self }; public var isCloud: Bool { self != .local }
         public var isCompatCloud: Bool {
             switch self {
             case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-                 .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+                 .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .blackthorn:
                 true
             default:
                 false
@@ -136,7 +137,11 @@ public final class Door {
         case .antseed: "Antseed"
         case .chutes: "Chutes"
         case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
-        case .openGradientPrivate: "OpenGradient Private"; case .openGradientVerified: "OpenGradient Verified"; case .phala: "Phala"; case .pearl: "Pearl"
+        case .openGradientPrivate: "OpenGradient Private"
+        case .openGradientVerified: "OpenGradient Verified"
+        case .phala: "Phala"
+        case .pearl: "Pearl"
+        case .blackthorn: "Arcium Blackthorn"
         } }
         public var title: String { switch self {
         case .local: "Local · Free"; case .near: "NEAR AI"; case .venice: "Venice · DIEM / Credits or Base USDC"
@@ -149,12 +154,19 @@ public final class Door {
         case .chutes: "Chutes (SN64) · API Key"
         case .orbioIncognito: "Orbio Incognito · Attested Private Text"; case .orbioGateway: "Orbio Gateway · Standard Cloud"
         case .openGradientPrivate: "OpenGradient Private · Confidential OHTTP"; case .openGradientVerified: "OpenGradient Verified · Base $OPG x402"
-        case .phala: "Phala · Hardware TEE"; case .pearl: "Pearl Inference · Prepaid USD Key"
+        case .phala: "Phala · Hardware TEE"
+        case .pearl: "Pearl Inference · Prepaid USD Key"
+        case .blackthorn: "Arcium Blackthorn · GPU-Only MPC & CC"
         } }
         public var usesSpendLedger: Bool { self != .local && self != .near }
         /// Hardware-attested / encrypted enclave routes that must fail closed and never silently downgrade.
         public var requiresStrictPrivacyBoundary: Bool {
-            switch self { case .near, .phala, .orbioIncognito, .openGradientPrivate, .openGradientVerified: true; default: false }
+            switch self {
+            case .near, .phala, .orbioIncognito, .openGradientPrivate, .openGradientVerified, .blackthorn:
+                true
+            default:
+                false
+            }
         }
     }
 
@@ -312,6 +324,7 @@ public final class Door {
             case .openGradientPrivate: "Confidential OHTTP · OpenGradient TEE"; case .openGradientVerified: "Pinned TLS + Base $OPG x402 · OpenGradient TEE"
             case .phala: "Hardware-checked Phala gateway"
             case .pearl: "HTTPS · Pearl Inference"
+            case .blackthorn: "Local GPU-CC sealing bridge (127.0.0.1:8000) · Arcium Blackthorn"
             } }
             self.boundlessAttribution = boundlessAttribution; self.neuralDetector = neuralDetector
             self.autoFailoverRoutes = autoFailoverRoutes; self.onRailOutcome = onRailOutcome; self.contextProvider = contextProvider
@@ -1059,7 +1072,7 @@ public final class Door {
         case .surplus: fresh = try await fetch("surplus_unavailable", parts.surplusModels)
         case .phala: fresh = try await fetch("phala_unavailable", parts.phalaModels)
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .blackthorn:
             fresh = try await fetch("provider_unavailable") { try await parts.compatModels(route) }
         }
         if route != .local { modelsCache[route] = (fresh, .now) }; return fresh
@@ -1092,7 +1105,7 @@ public final class Door {
             throw Failure(404, "pearl_model_not_found", "Model '\(askedModel)' is not in Pearl's live /models catalog. Refresh models and choose an available model explicitly.")
         case .local, .near, .venice, .surplus, .phala, .primeInference, .openRouter, .engy, .deepInfra,
              .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway,
-             .openGradientPrivate, .openGradientVerified:
+             .openGradientPrivate, .openGradientVerified, .blackthorn:
             let pref: String? = route == .venice ? parts.preferredVeniceModel() : (route == .surplus ? parts.preferredSurplusModel() : nil)
             if let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
             if let pref, ids.contains(pref) { return pref }; if let first = ordered.first { return first }
@@ -1289,7 +1302,7 @@ public final class Door {
         switch route {
         case .local: way = .local; case .near: way = .near; case .venice: way = .venice(parts.venicePays()); case .surplus: way = .surplus; case .zkapi: way = .payer; case .phala: way = .phala
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .blackthorn:
             way = .compat(route)
         case .tempo:
             let key = try await sealing()
@@ -1413,7 +1426,7 @@ public final class Door {
         case .zkapi: .ethereum
         case .venice: venicePays == .key ? nil : .base
         case .surplus, .openGradientVerified, .antseed: .base
-        case .near, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra,
+        case .near, .phala, .pearl, .blackthorn, .primeInference, .openRouter, .engy, .deepInfra,
              .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate:
             nil
         case .tempo, .local: .tempo
@@ -1427,6 +1440,13 @@ public final class Door {
         case .near: ("near", "NEAR credits", "NEAR AI account (API key)", "Reserved up to \(estStr) compute budget (NEAR AI account · \(Near.encryptionLabel)).")
         case .phala: ("phala", "Phala credits", "Phala account (API key)", "Reserved up to \(estStr) local spend budget (Phala account).")
         case .pearl: ("pearl", "Pearl USD credits", "Pearl Inference account (prepaid USD key)", "Reserved up to \(estStr) local spend budget (Pearl prepaid USD credits).")
+        case .blackthorn:
+            (
+                "blackthorn",
+                "Blackthorn credits",
+                "Arcium Blackthorn portal credits (GPU-CC + MPC)",
+                "Reserved up to \(estStr) local spend budget (Arcium Blackthorn)."
+            )
         case .orbioIncognito:
             ("orbio_incognito", "Orbio credits", "Orbio account (OAuth · Incognito attested)", "Reserved up to \(estStr) local spend budget (Orbio Incognito attested private text).")
         case .orbioGateway:
@@ -1444,7 +1464,21 @@ public final class Door {
             (route.rawValue, "\(route.providerName) credits", "\(route.providerName) account (API key)", "Reserved up to \(estStr) local spend budget (\(route.providerName) account).")
         case .tempo, .local: ("boundless", spec?.stableAsset ?? "USDC.e", "Tempo USDC.e wallet (Boundless)", "Reserved up to \(estStr) (pending settlement).")
         }
-        let leaves = (route == .near || route == .orbioIncognito || route == .openGradientPrivate) ? (effectivePolicy.maskEntities ? "Encrypted & alias-shielded prompt" : (route == .orbioIncognito ? "E2EE attested prompt (Orbio Incognito)" : (route == .openGradientPrivate ? "OHTTP HPKE-sealed prompt (OpenGradient TEE)" : "E2EE prompt (\(Near.encryptionLabel))"))) : (effectivePolicy.maskEntities ? "Rewritten & alias-shielded prompt" : "Rewritten prompt only")
+        let leaves: String = if route == .blackthorn {
+            effectivePolicy.maskEntities
+                ? "Encrypted & alias-shielded prompt (Blackthorn GPU-only CC + MPC)"
+                : "AES-256-GCM sealed prompt via local Blackthorn bridge (GPU-only CC + MPC)"
+        } else if route == .near || route == .orbioIncognito || route == .openGradientPrivate {
+            effectivePolicy.maskEntities
+                ? "Encrypted & alias-shielded prompt"
+                : (route == .orbioIncognito
+                    ? "E2EE attested prompt (Orbio Incognito)"
+                    : (route == .openGradientPrivate
+                        ? "OHTTP HPKE-sealed prompt (OpenGradient TEE)"
+                        : "E2EE prompt (\(Near.encryptionLabel))"))
+        } else {
+            effectivePolicy.maskEntities ? "Rewritten & alias-shielded prompt" : "Rewritten prompt only"
+        }
         let quote = SpendQuote(idempotencyKey: listed.uuidString, appID: side == .mac ? app : nil, service: "Connected App · \(appRecord?.name ?? "Connected App")",
                                provider: slug, network: netID, expectedChainID: spec?.chainID, asset: asset, maxMicroUSD: est, leavesThisMac: leaves, fundingKind: funding)
         let holdID: UUID?

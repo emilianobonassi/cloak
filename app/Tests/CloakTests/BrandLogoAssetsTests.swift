@@ -5,7 +5,7 @@ import Testing
 @Suite("Brand Logo Assets")
 struct BrandLogoAssetsTests {
     private static let prodLogos: [String] = [
-        "akashml", "antseed", "arkhai", "aztec", "base", "bio", "boundless", "chutes",
+        "akashml", "antseed", "arkhai", "aztec", "base", "bio", "blackthorn", "boundless", "chutes",
         "darkbloom", "darkbloom-wordmark", "deepinfra", "engy", "imd", "malibu",
         "molecule", "near", "opengradient-dark", "opengradient-light",
         "openrouter-dark", "openrouter-light", "orbio", "pearl", "phala", "poidh",
